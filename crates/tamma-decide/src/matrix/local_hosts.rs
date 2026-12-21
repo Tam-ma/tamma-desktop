@@ -1124,36 +1124,38 @@ pub(crate) fn curlrc_paths(
 }
 
 /// Every file `name` (`CURL_HOME`, `WGETRC`) may point the program at, one per value the agent's
-/// shell may see (`None`: unset or empty, so the program's default); only when `home_dir` is that
-/// shell's own home (`HOME`, or `USERPROFILE`, among the values it may see). `None` when nothing
-/// is known of that environment.
+/// shell may see (`None`: unset or empty, so the program's default); skipped only when the shell
+/// names a home (`HOME` or `USERPROFILE`) that differs from `home_dir`. `None` when nothing is
+/// known of that environment.
 fn rc_env_paths(
     home_dir: Option<&Path>,
     name: &str,
     env: &InheritedEnv,
 ) -> Option<Vec<Option<PathBuf>>> {
+    let values: Vec<Option<PathBuf>> = env
+        .candidates(name)?
+        .into_iter()
+        .map(|v| v.filter(|v| !v.is_empty()).map(PathBuf::from))
+        .collect();
     let shell_homes: Vec<&std::ffi::OsStr> = env
         .candidates("HOME")?
         .into_iter()
         .chain(env.candidates("USERPROFILE")?)
         .flatten()
         .collect();
-    let canonical =
-        |p: &Path| super::host_disk::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let own_home = home_dir.is_some_and(|home_dir| {
-        shell_homes
-            .iter()
-            .any(|h| canonical(home_dir) == canonical(Path::new(h)))
-    });
-    if !own_home {
-        return Some(vec![None]);
+    if !shell_homes.is_empty() {
+        let canonical =
+            |p: &Path| super::host_disk::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let own_home = home_dir.is_some_and(|home_dir| {
+            shell_homes
+                .iter()
+                .any(|h| canonical(home_dir) == canonical(Path::new(h)))
+        });
+        if !own_home {
+            return Some(vec![None]);
+        }
     }
-    Some(
-        env.candidates(name)?
-            .into_iter()
-            .map(|v| v.filter(|v| !v.is_empty()).map(PathBuf::from))
-            .collect(),
-    )
+    Some(values)
 }
 
 /// Returns `true` if a `.wgetrc` / `wgetrc` file's text contains any active (non-blank,
@@ -2239,5 +2241,27 @@ mod tests {
             curl[..2],
             [home.join("launch/.curlrc"), home.join("desktop/.curlrc")]
         );
+    }
+
+    /// Unsetting `HOME` (and `USERPROFILE`) never hides an inherited `CURL_HOME` or `WGETRC`,
+    /// and never turns an unknown environment fail-open.
+    #[test]
+    fn unsetting_home_still_reads_curl_home_wgetrc_and_fails_closed_when_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let env = InheritedEnv::from_vars([
+            ("HOME", home.as_os_str()),
+            ("CURL_HOME", home.join("curl").as_os_str()),
+            ("WGETRC", home.join("wget/options").as_os_str()),
+        ])
+        .without(["HOME", "USERPROFILE"]);
+        let curl = curlrc_paths(Some(&home), None, &env).unwrap();
+        assert_eq!(curl.first(), Some(&home.join("curl/.curlrc")));
+        let wget = wgetrc_paths(Some(&home), None, &[], &env).unwrap();
+        assert_eq!(wget.last(), Some(&home.join("wget/options")));
+
+        let unknown = InheritedEnv::unknown().without(["HOME", "USERPROFILE"]);
+        assert_eq!(curlrc_paths(Some(&home), None, &unknown), None);
+        assert_eq!(wgetrc_paths(Some(&home), None, &[], &unknown), None);
     }
 }

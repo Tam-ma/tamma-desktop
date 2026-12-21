@@ -5287,7 +5287,8 @@ impl State {
             {
                 if !args.is_empty() {
                     let script = args.join(" ");
-                    if !super::matcher::is_in_simple_subset(&script) {
+                    if sep != ";" || self.cond > 0 || !super::matcher::is_in_simple_subset(&script)
+                    {
                         self.nested_shell = true;
                     }
                     return self.inner(&script, depth, parts);

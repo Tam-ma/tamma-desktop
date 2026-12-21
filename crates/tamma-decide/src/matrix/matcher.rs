@@ -3956,7 +3956,19 @@ fn names_surely_unset_before(parts: &[(String, SegmentSep)]) -> Vec<Vec<String>>
             words(p).iter().any(|w| {
                 matches!(
                     base(w).as_str(),
-                    "readonly" | "declare" | "typeset" | "local" | "enable" | "builtin" | "command"
+                    "readonly"
+                        | "declare"
+                        | "typeset"
+                        | "local"
+                        | "enable"
+                        | "builtin"
+                        | "command"
+                        | "source"
+                        | "."
+                        | "eval"
+                        | "alias"
+                        | "shopt"
+                        | "trap"
                 )
             })
         })
@@ -18255,18 +18267,23 @@ fn git_config_files_for_env(
     if line_set && exact {
         return Some(());
     }
-    let using_real_home = env
+    let xdg_values = env.candidates("XDG_CONFIG_HOME")?;
+    let shell_homes: Vec<&std::ffi::OsStr> = env
         .candidates("HOME")?
         .into_iter()
         .chain(env.candidates("USERPROFILE")?)
         .flatten()
-        .any(|h| &canonicalize_if_exists(PathBuf::from(h)) == home);
+        .collect();
     let default_xdg = home.join(".config/git/config");
-    if !using_real_home {
+    if !shell_homes.is_empty()
+        && !shell_homes
+            .iter()
+            .any(|h| &canonicalize_if_exists(PathBuf::from(h)) == home)
+    {
         paths.push((default_xdg, false));
         return Some(());
     }
-    for xdg in env.candidates("XDG_CONFIG_HOME")? {
+    for xdg in xdg_values {
         paths.push((
             xdg.filter(|v| !v.is_empty()).map_or_else(
                 || default_xdg.clone(),

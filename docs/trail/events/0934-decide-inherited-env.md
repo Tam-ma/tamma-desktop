@@ -118,6 +118,17 @@ Shepherd rulings on the re-review at `e1b77291a`:
     could not be read or saved is denied with its denial written; when the store refuses that
     write too, the WARN says so (before, it was denied with no row and no log).
     `tool_allowlist::classify` and `is_pure_read_codex_shell` had no caller and are gone.
+13. Cross-model security review caught three `unset`/`eval` bypasses, all fixed:
+    - Flattened `eval` inside a conditional or nested context (`sep != ";" || self.cond > 0`)
+      sets `Flat::nested_shell = true`, so `false && eval 'unset GIT_CONFIG_GLOBAL'; git fetch gl`
+      cannot drop its `&&` separator and act as an unconditional `unset`.
+    - `names_surely_unset_before`'s line-wide drop list now includes `source`, `.`, `eval`,
+      `alias`, `shopt`, and `trap` so opaque shell-state commands before `unset` cannot mark a
+      variable read-only or override `unset`.
+    - `rc_env_paths` (`CURL_HOME`, `WGETRC`) and `git_config_files_for_env` (`XDG_CONFIG_HOME`)
+      check `env.candidates(name)?` first (so `InheritedEnv::unknown()` stays fail-closed even
+      when `HOME`/`USERPROFILE` are unset) and only skip those variables when `shell_homes` is
+      non-empty and differs from `home_dir`, so `unset HOME` / `env -u HOME` never hides them.
 
 ## What we learned
 - The map's own examples were checked against tammad's environment. With `line` set, the

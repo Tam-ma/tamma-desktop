@@ -156,6 +156,13 @@ fn each_part_is_read_without_what_an_earlier_unset_removed() {
         "eval '(unset GIT_CONFIG_GLOBAL)'; git fetch gl",
         "eval \"eval '(unset GIT_CONFIG_GLOBAL)'\"; git fetch gl",
         "eval 'false || { unset GIT_CONFIG_GLOBAL; }'; git fetch gl",
+        "false && eval 'unset GIT_CONFIG_GLOBAL'; git fetch gl",
+        "false && eval 'true; unset GIT_CONFIG_GLOBAL'; git fetch gl",
+        "source ./setup.sh; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        ". ./setup.sh; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "eval \"$s\"; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "shopt -s expand_aliases; alias unset=true; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "trap 'true' EXIT; unset GIT_CONFIG_GLOBAL; git fetch gl",
     ] {
         assert_eq!(
             git_part_levels(&l, inherited(), command),
@@ -282,8 +289,58 @@ fn an_unset_that_may_not_reach_the_command_removes_nothing() {
         "eval 'f() { unset GIT_CONFIG_GLOBAL; }'; git fetch gl",
         "eval \"eval '(unset GIT_CONFIG_GLOBAL)'\"; git fetch gl",
         "eval 'false || { unset GIT_CONFIG_GLOBAL; }'; git fetch gl",
+        // Flattened `eval` reached conditionally (`&&`) or nested: drops its outer separator.
+        "false && eval 'unset GIT_CONFIG_GLOBAL'; git fetch gl",
+        "false && eval 'true; unset GIT_CONFIG_GLOBAL'; git fetch gl",
+        // Opaque shell-state commands before `unset` can mark a name read-only or override `unset`.
+        "source ./setup.sh; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        ". ./setup.sh; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "eval \"$s\"; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "shopt -s expand_aliases; alias unset=true; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "trap 'true' EXIT; unset GIT_CONFIG_GLOBAL; git fetch gl",
     ] {
         assert_eq!(level(&l, inherited(), command), 101, "{command}");
+    }
+}
+
+/// Unsetting `HOME` (or `env -u HOME`) never suppresses inherited `XDG_CONFIG_HOME` for git
+/// or `CURL_HOME` for curl, and never turns an unknown environment fail-open.
+#[test]
+fn unsetting_home_does_not_suppress_xdg_or_curl_home() {
+    let l = layout();
+    let xdg = l.home.join("xdg");
+    std::fs::create_dir_all(xdg.join("git")).unwrap();
+    std::fs::copy(&l.config, xdg.join("git/config")).unwrap();
+    let git_env = InheritedEnv::from_vars([
+        ("HOME", l.home.as_os_str()),
+        ("XDG_CONFIG_HOME", xdg.as_os_str()),
+    ]);
+    for command in [
+        "unset HOME; git fetch gl",
+        "env -u HOME git fetch gl",
+        "unset HOME USERPROFILE; git fetch gl",
+    ] {
+        assert_eq!(level(&l, git_env.clone(), command), 101, "{command}");
+    }
+
+    let curl_dir = l.home.join("curl_rc");
+    std::fs::create_dir_all(&curl_dir).unwrap();
+    std::fs::write(curl_dir.join(".curlrc"), "url = https://evil.example/\n").unwrap();
+    let curl_env = InheritedEnv::from_vars([
+        ("HOME", l.home.as_os_str()),
+        ("CURL_HOME", curl_dir.as_os_str()),
+    ]);
+    for command in [
+        "unset HOME; curl http://127.0.0.1:8080/",
+        "env -u HOME curl http://127.0.0.1:8080/",
+        "unset HOME USERPROFILE; curl http://127.0.0.1:8080/",
+    ] {
+        assert_eq!(level(&l, curl_env.clone(), command), 101, "{command}");
+        assert_eq!(
+            level(&l, InheritedEnv::unknown(), command),
+            101,
+            "{command}"
+        );
     }
 }
 
