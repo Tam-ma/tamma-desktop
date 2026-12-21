@@ -201,9 +201,16 @@ impl WalkDeadline {
         #[cfg(any(test, feature = "test-fixtures"))]
         if let Some(left) = &self.checks_left {
             use std::sync::atomic::Ordering::SeqCst;
-            return left
-                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-                .is_err();
+            let mut n = left.load(SeqCst);
+            loop {
+                let Some(next) = n.checked_sub(1) else {
+                    return true;
+                };
+                match left.compare_exchange_weak(n, next, SeqCst, SeqCst) {
+                    Ok(_) => return false,
+                    Err(now) => n = now,
+                }
+            }
         }
         std::time::Instant::now() >= self.at
     }
@@ -548,14 +555,14 @@ impl MatchContext {
             Some(cap) => self.walk_budget.min(cap),
             None => self.walk_budget,
         };
-        WalkDeadline {
-            at: now
-                .checked_add(budget)
+        let mut deadline = WalkDeadline::at(
+            now.checked_add(budget)
                 .unwrap_or_else(|| now + MAX_WALK_DURATION),
-            checks_left: self
-                .walk_deadline_checks
-                .map(|n| Arc::new(std::sync::atomic::AtomicUsize::new(n))),
-        }
+        );
+        deadline.checks_left = self
+            .walk_deadline_checks
+            .map(|n| Arc::new(std::sync::atomic::AtomicUsize::new(n)));
+        deadline
     }
 
     /// The deadline for walks that start now.
