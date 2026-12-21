@@ -32,6 +32,8 @@ pub fn plain_label(key: &str) -> Option<&'static str> {
         "forge.read" => "Read pull requests and online test runs",
         "git.fetch" => "Download new commits without changing files",
         "project.read" => "List projects or read another project's chat",
+        "project.repos.find" => "Look for the Git repositories in a project's folder",
+        "project.repos.record" => "Keep Tamma's list of a project's repositories",
         "tracker.read" => "Read issues, boards and comments",
         "design.read" => "Read the design service and existing designs",
         "agent.analyze.security" => "Draft a security analysis",
