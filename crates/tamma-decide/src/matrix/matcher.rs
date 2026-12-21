@@ -7790,7 +7790,12 @@ fn evaluate_env_assignments(
 ) -> Option<Classification> {
     let mut best: Option<Classification> = None;
     let mut consider = |c: Classification| {
-        if best.as_ref().is_none_or(|b| c.level > b.level) {
+        if best.as_ref().is_none_or(|b| {
+            c.level > b.level
+                || (c.level == b.level
+                    && c.action_id == "fs.read.secrets"
+                    && b.action_id != "fs.read.secrets")
+        }) {
             best = Some(c);
         }
     };
@@ -8713,7 +8718,12 @@ fn classify_bash_within(
 
     let mut best: Option<Classification> = None;
     let mut consider = |c: Classification| {
-        if best.as_ref().is_none_or(|b| c.level > b.level) {
+        if best.as_ref().is_none_or(|b| {
+            c.level > b.level
+                || (c.level == b.level
+                    && c.action_id == "fs.read.secrets"
+                    && b.action_id != "fs.read.secrets")
+        }) {
             best = Some(c);
         }
     };
@@ -18333,7 +18343,10 @@ fn evaluate_configured_remote_url_risk(
         }
     } else {
         for (idx, (urls, pushurls)) in cfg.remotes.values().enumerate() {
-            if (idx & 255) == 0 && ctx.note_if_past(&walk_deadline, OutOfTime::GitConfigRead) {
+            if (idx & 255) == 0 && walk_deadline.passed() {
+                if worst == RemoteUrlRisk::SafeNetwork {
+                    ctx.note_out_of_time(OutOfTime::GitConfigRead);
+                }
                 return worse_remote_url_risk(worst, RemoteUrlRisk::InsideProjectOrLocal);
             }
             for u in urls {

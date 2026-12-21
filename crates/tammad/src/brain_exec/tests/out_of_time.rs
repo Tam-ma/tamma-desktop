@@ -1244,3 +1244,53 @@ fn file_tool_target_handles_canonical_list_and_non_claude_grep() {
         None
     );
 }
+
+#[test]
+fn a_compound_timeout_before_a_secret_read_refuses_as_secret_not_time() {
+    let (_dir, repo) = node_repo();
+    std::fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
+    let policy = step_policy(true, Some(&repo));
+    let call = bash("rg foo . && cat .env");
+    let classified = out_of_time(&policy).classify("", "", Some(&repo), &call);
+    assert!(
+        classified.out_of_time.is_some(),
+        "expected segment 1 walk to time out: {:?}",
+        classified.request.action
+    );
+    assert_eq!(time_is_why(&policy, Some(&repo), &call, &classified), None);
+    let (judged, held) = judged_and_held(&policy, &repo, &call, &classified);
+    assert!(judged.contains("secret"), "{judged}");
+    assert!(held.contains("secret"), "{held}");
+    for reason in [judged, held] {
+        assert!(
+            !reason.contains("in time") && !reason.contains("Try it again"),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn a_timed_out_pinned_check_names_time_not_project_files_changed() {
+    let (_dir, repo) = node_repo();
+    let expired_policy = tamma_providers::approvals::ReadPolicy {
+        walk_deadline: Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now),
+        ),
+        ..step_policy(true, Some(&repo))
+    };
+    let call = bash("npm run test");
+    let mut classified = out_of_time(&expired_policy).classify("", "", Some(&repo), &call);
+    if classified.out_of_time.is_none() {
+        classified.out_of_time = Some(tamma_decide::matrix::OutOfTime::FolderWalk);
+    }
+    let check = classified.out_of_time.unwrap();
+    assert_eq!(
+        time_is_why(&expired_policy, Some(&repo), &call, &classified),
+        Some(check)
+    );
+    let (judged, held) = judged_and_held(&expired_policy, &repo, &call, &classified);
+    assert_eq!(judged, out_of_time_refusal(check));
+    assert_eq!(held, out_of_time_refusal(check));
+}
