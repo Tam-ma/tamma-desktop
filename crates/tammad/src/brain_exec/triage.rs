@@ -15,7 +15,6 @@ use serde_json::Value;
 use tamma_brain_client::protocol::{ExactCall, Role};
 use tamma_brain_client::triage::{allow_tamma_label, TriageReceipt, ALLOWED_KINDS};
 use tamma_brain_client::{CallOutcome, CallStatus, StepContext};
-use tamma_workflows::decision::CHOICE_SPLIT;
 use tamma_workflows::engine::WorkflowRow;
 use tamma_workflows::issues::IssueRef;
 use tamma_workflows::triage_markers::{TriageChild, MAX_TRIAGE_CHILDREN};
@@ -70,14 +69,40 @@ pub(crate) struct TriageLocal {
 }
 
 impl TriageLocal {
-    /// Forgets the drafted decision (kind, priority, automation, split, cause): a draft that
-    /// failed or that a review rejected must never reach `labels.write`.
+    /// Clears the prior drafted decision (kind, priority, automation, split, cause) before a
+    /// new `decision.draft` turn starts so a failed revision round does not leave a stale
+    /// local fallback draft behind (for pre-D15-2b Brain servers that omit explicit `labels`).
     fn drop_draft(&mut self) {
         self.decision = TriageReceipt {
             clarity: self.decision.clarity.take(),
             ..Default::default()
         };
     }
+}
+
+/// Validates Brain-supplied final labels on a `labels.write` directive against
+/// [`tamma_brain_client::triage::ALLOWED_TAMMA_LABELS`] (D15-2b).
+///
+/// Returns `None` when the directive carried no explicit `labels` (backward compatibility with
+/// pre-D15-2b Brain servers). When `raw` is non-empty, only allowlisted `tamma:` labels
+/// survive (deduplicated, preserving order); if every entry was rejected, fails closed to
+/// `[tamma:error]`.
+pub(crate) fn brain_supplied_labels(raw: &[String]) -> Option<Vec<String>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut labels: Vec<String> = Vec::new();
+    for entry in raw {
+        if let Some(clean) = allow_tamma_label(entry) {
+            if !labels.iter().any(|existing| existing == clean) {
+                labels.push(clean.to_owned());
+            }
+        }
+    }
+    if labels.is_empty() {
+        labels.push(ERROR_LABEL.to_owned());
+    }
+    Some(labels)
 }
 
 /// What a triage stage asks its local turn to return, in the closed vocabulary.
@@ -273,7 +298,9 @@ impl DaemonExecutor {
         }
     }
 
-    /// `labels.write`: adds the decided `tamma:` labels; never removes a label.
+    /// `labels.write`: adds the Brain-supplied `tamma:` labels verbatim (validated against
+    /// `ALLOWED_TAMMA_LABELS`), falling back to local decision state only when an older
+    /// pre-D15-2b Brain directive omits `labels`. Never removes a label.
     fn triage_labels_write(&self, ctx: &StepContext<'_>) -> CallOutcome {
         let (Some(target), Some(w)) = (&self.triage, self.workflows.upgrade()) else {
             return CallOutcome::blocked("triage.no_issue");
@@ -290,7 +317,8 @@ impl DaemonExecutor {
         ) {
             return CallOutcome::blocked("governance.denied");
         }
-        let labels = decision_labels(&self.triage_state().decision);
+        let labels = brain_supplied_labels(&ctx.directive.labels)
+            .unwrap_or_else(|| decision_labels(&self.triage_state().decision));
         match w.triage_labels_write(&target.project_id, &target.issue, ctx.run_id, &labels) {
             Ok(()) => CallOutcome::default(),
             Err(e) => {
@@ -360,9 +388,9 @@ impl DaemonExecutor {
         }
     }
 
-    /// One read-only turn of a triage stage. A new draft replaces the old one, and a draft
-    /// that fails or that a review does not approve is forgotten, so `labels.write` then
-    /// writes `tamma:error` rather than a rejected decision.
+    /// One read-only turn of a triage stage. A new `decision.draft` replaces any prior local
+    /// draft, but review votes (negative or failed/retried) never wipe the draft: Brain alone
+    /// tallies panel votes and supplies the final `tamma:` labels on `labels.write` (D15-2b).
     fn triage_turn(
         &self,
         ctx: &StepContext<'_>,
@@ -371,89 +399,10 @@ impl DaemonExecutor {
         max_turns: Option<u16>,
         delivery: &mut Delivery,
     ) -> CallOutcome {
-        let stage = ctx.directive.stage_id.as_str();
-        let draft = stage == "decision.draft";
-        if draft {
+        if ctx.directive.stage_id == "decision.draft" {
             self.triage_state().drop_draft();
         }
-        let outcome = self.triage_stage_turn(ctx, role, allowed_tools, max_turns, delivery);
-        let rejected =
-            outcome.status != CallStatus::Succeeded || outcome.review_approved == Some(false);
-        if rejected && (draft || tamma_brain_client::triage::is_desktop_triage_review_stage(stage))
-        {
-            self.triage_state().drop_draft();
-        }
-        outcome
-    }
-
-    /// The triage size fork (#204) on a drafted decision: small / medium / large / split. The
-    /// rule takes `split` when the draft proposed one and otherwise the draft's own size
-    /// (`medium` when it named none). Hard cap: `split` is not allowed once this run filed
-    /// sub-issues. Jev sees closed facts only (split proposed, needs a person, ambiguous); the
-    /// issue's text, labels and the draft's size words never leave this computer. Returns the
-    /// step only when Jev settled the fork, so the draft stays as the turn wrote it otherwise.
-    fn triage_size_fork(
-        &self,
-        ctx: &StepContext<'_>,
-        w: &tamma_workflows::Workflows,
-        target: &TriageTarget,
-        draft: &TriageReceipt,
-        size: Option<&str>,
-    ) -> Option<&'static str> {
-        use tamma_workflows::decision::{
-            ForkAsk, ForkFacts, WorkflowFork, CHOICE_LARGE, CHOICE_MEDIUM, CHOICE_SMALL,
-        };
-        let (split_proposed, needs_person, ambiguous, filed_here) = {
-            let state = self.triage_state();
-            (
-                draft.split == Some(true),
-                draft.automation.as_deref() == Some("needs-human"),
-                state.decision.clarity.as_deref() == Some("ambiguous"),
-                state.filed.is_some(),
-            )
-        };
-        // Sub-issues this run filed before a restart count too: the split cap is on record.
-        let filed = filed_here || matches!(w.triage_split_filed(ctx.run_id), Ok(Some(_)));
-        let mut allowed = vec![CHOICE_SMALL, CHOICE_MEDIUM, CHOICE_LARGE];
-        if !filed {
-            allowed.push(CHOICE_SPLIT);
-        }
-        let rule = if split_proposed && !filed {
-            CHOICE_SPLIT
-        } else {
-            match size.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-                Some("small") => CHOICE_SMALL,
-                Some("large") => CHOICE_LARGE,
-                _ => CHOICE_MEDIUM,
-            }
-        };
-        let ask = ForkAsk::new(WorkflowFork::TriageSize, &allowed, rule)?.with_facts(ForkFacts {
-            split_proposed: Some(split_proposed),
-            needs_person: Some(needs_person),
-            ambiguous: Some(ambiguous),
-            ..ForkFacts::new(WorkflowFork::TriageSize)
-        });
-        let run_id = self
-            .workflow
-            .as_ref()
-            .map_or(ctx.run_id, |wf| wf.workflow_id.as_str());
-        // Each Brain-issued `decision.draft` step is its own fork: a retry of the same step
-        // replays its stored step, and a restart never reuses another draft's.
-        let key = format!(
-            "triage:{}:triage_size:{}",
-            ctx.run_id, ctx.directive.step_id
-        );
-        match w.workflow_fork(&target.project_id, run_id, &key, &ask) {
-            Ok(step) if step.by_jev() => Some(step.choice),
-            Ok(_) => None,
-            Err(e) => {
-                tracing::warn!(
-                    code = e.stable_code().unwrap_or("unknown"),
-                    "triage size fork fell back to the draft"
-                );
-                None
-            }
-        }
+        self.triage_stage_turn(ctx, role, allowed_tools, max_turns, delivery)
     }
 
     /// One read-only turn of a triage stage in the run's worktree, its answer mapped onto the
@@ -512,7 +461,9 @@ impl DaemonExecutor {
                 let Some(t) = triage.filter(|t| t.kind.is_some() && t.automation.is_some()) else {
                     return needs_revision();
                 };
-                let mut draft = TriageReceipt {
+                // D15-2b: send the closed triage facts untouched; Brain alone decides `split`
+                // (zero Desktop `triage_size_fork` / Jev override in Full mode).
+                let draft = TriageReceipt {
                     kind: t.kind,
                     priority: t.priority,
                     automation: t.automation,
@@ -520,11 +471,6 @@ impl DaemonExecutor {
                     cause_unknown: t.cause_unknown,
                     ..Default::default()
                 };
-                let size = answer.as_ref().and_then(|a| a["size"].as_str());
-                let fork = self.triage_size_fork(ctx, &w, target, &draft, size);
-                if let Some(choice) = fork {
-                    draft.split = Some(choice == CHOICE_SPLIT);
-                }
                 let mut state = self.triage_state();
                 state.decision = TriageReceipt {
                     clarity: state.decision.clarity.take(),
@@ -623,5 +569,33 @@ mod tests {
         );
         let untitled = json!({"children": [{"title": "  ", "body": "b"}, {"body": "c"}]});
         assert!(children_of(&untitled).is_empty());
+    }
+
+    #[test]
+    fn brain_supplied_labels_validate_against_allowlist_and_fallback_only_when_empty() {
+        assert_eq!(brain_supplied_labels(&[]), None);
+        assert_eq!(
+            brain_supplied_labels(&[
+                "tamma:backend-bug".into(),
+                "TAMMA:P1".into(),
+                "tamma:auto".into(),
+                "tamma:p1".into(),
+                "human-label".into(),
+            ]),
+            Some(vec![
+                "tamma:backend-bug".into(),
+                "tamma:p1".into(),
+                "tamma:auto".into(),
+            ])
+        );
+        assert_eq!(
+            brain_supplied_labels(&["tamma:needs-human".into()]),
+            Some(vec!["tamma:needs-human".into()])
+        );
+        // Non-empty directive labels with zero allowlisted entries fail closed to `tamma:error`.
+        assert_eq!(
+            brain_supplied_labels(&["custom-human".into(), "../etc/passwd".into()]),
+            Some(vec![ERROR_LABEL.into()])
+        );
     }
 }

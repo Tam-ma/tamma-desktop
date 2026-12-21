@@ -437,7 +437,7 @@ fn held_tool_call_clear_allow_waits_on_no_disk_and_refusals_stay_durable() {
     );
     // The answer stands for bounded recovery while its record is queued.
     assert!(matches!(
-        wf.lookup_held_tool_decision("clear-allow").unwrap(),
+        wf.held_tool_decision_for_tests("clear-allow").unwrap(),
         Some(HeldToolDecision::Allow { .. })
     ));
     wf.pause_held_records_for_tests(false);
@@ -477,7 +477,7 @@ fn held_tool_call_clear_allow_waits_on_no_disk_and_refusals_stay_durable() {
         "a refusal is committed before it is answered"
     );
     assert!(matches!(
-        wf.lookup_held_tool_decision("hard-refusal").unwrap(),
+        wf.held_tool_decision_for_tests("hard-refusal").unwrap(),
         Some(HeldToolDecision::Deny { .. })
     ));
 }
@@ -534,7 +534,7 @@ fn held_tool_call_allow_cut_off_before_its_record_is_rebuilt_at_restart() {
         audits[0]
     );
     assert!(matches!(
-        wf.lookup_held_tool_decision("cut-off").unwrap(),
+        wf.held_tool_decision_for_tests("cut-off").unwrap(),
         Some(HeldToolDecision::Allow {
             decider: "rules",
             ..
@@ -2515,10 +2515,27 @@ fn above_dial(key: &str) -> HeldToolCall<'_> {
 }
 
 fn denied_row(wf: &tamma_workflows::service::Workflows, key: &str) -> String {
-    match wf.lookup_held_tool_decision(key).unwrap() {
+    match wf.held_tool_decision_for_tests(key).unwrap() {
         Some(HeldToolDecision::Deny { reason, .. }) => reason,
         other => panic!("{key}: no terminal denial was written: {other:?}"),
     }
+}
+
+/// #1029: a written denial is read back even when bounded reads are slow, as on a loaded
+/// Windows runner. "Not read in time" is never taken for "not written".
+#[test]
+fn a_written_denial_is_found_when_bounded_reads_are_slow() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.record_held_denial(
+        "slow-read",
+        tamma_workflows::engine::HeldDenial::Refused,
+        "Refused for the test.",
+        1,
+        None,
+    );
+    wf.hold_bounded_reads_for_tests(std::time::Duration::from_millis(600));
+    assert_eq!(denied_row(&wf, "slow-read"), "Refused for the test.");
 }
 
 /// Design point (b) on every denial path: a terminal `refuse` or `expired` row is written before
