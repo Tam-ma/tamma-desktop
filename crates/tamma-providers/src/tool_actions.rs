@@ -1510,17 +1510,21 @@ enum Cwd {
     Conflict,
 }
 
+/// Every field a harness names a call's working folder in: [`cwd`] reads them, and so does the
+/// secret floor ([`crate::approvals::reads_secret_file_in`]).
+pub(crate) const CWD_KEYS: &[&str] = &[
+    "cwd",
+    "directory",
+    "workingDirectory",
+    "workdir",
+    "Cwd",
+    "WorkingDirectory",
+];
+
 fn cwd(input: &Value) -> Cwd {
     let mut found: Option<String> = None;
-    for key in [
-        "cwd",
-        "directory",
-        "workingDirectory",
-        "workdir",
-        "Cwd",
-        "WorkingDirectory",
-    ] {
-        match &input[key] {
+    for key in CWD_KEYS {
+        match &input[*key] {
             Value::Null => {}
             Value::String(s) if s.is_empty() => {}
             Value::String(s) => match &found {

@@ -7276,8 +7276,8 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
 /// [`reads_secret_file`], each path the call names also judged where it lands (#1021): the
 /// secret floor of a step's call, held or its own.
 ///
-/// A relative path is joined onto the turn's `root` and each folder the call names (`cwd`,
-/// `workdir`). Each path is judged three ways, and is a secret when any says so: as written
+/// A relative path is joined onto the turn's `root` and each folder the call names (every
+/// spelling [`crate::tool_actions::CWD_KEYS`] lists). Each path is judged three ways, and is a secret when any says so: as written
 /// with `..` resolved by name, where the system lands it ([`landing`]: links followed through
 /// the whole path, a linked folder on the way included), and where it lands once its `..` are
 /// resolved by name. A `..` that can't be followed on disk is judged by name, never as clean.
@@ -7307,9 +7307,10 @@ pub fn reads_secret_file_in(root: Option<&Path>, req: &ApprovalRequest) -> bool 
     let bases: Vec<PathBuf> = match root {
         None => Vec::new(),
         Some(root) => {
-            let named: Vec<PathBuf> = ["cwd", "workdir"]
+            let named: Vec<PathBuf> = crate::tool_actions::CWD_KEYS
                 .iter()
                 .filter_map(|k| req.input[*k].as_str())
+                .filter(|dir| !dir.is_empty())
                 .map(|dir| root.join(dir))
                 .collect();
             if named.is_empty() {
@@ -7361,8 +7362,9 @@ fn lexical(path: &Path) -> PathBuf {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !matches!(out.components().next_back(), Some(Component::Normal(_))) || !out.pop()
-                {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
                     out.push(part);
                 }
             }
@@ -7415,8 +7417,10 @@ fn names_secret(
     word: &dyn Fn(&str) -> bool,
 ) -> bool {
     // Every field a harness names a file in (`file_path`, `filePath`, `paths`,
-    // `locations[].path` …), the gate's own shapes and the raw request alike.
-    if crate::tool_actions::paths(&req.input, true)
+    // `locations[].path` …), the gate's own shapes and the raw request alike. Not `patterns`:
+    // the gate's own shapes have put a pattern that names a file in a path field already, and
+    // on a call it has no shape for, a pattern may be search text (`credentials`).
+    if crate::tool_actions::paths(&req.input, false)
         .iter()
         .any(|p| secret_path(p))
     {
@@ -9349,6 +9353,11 @@ mod tests {
             None,
             &call("Bash", json!({"cmd": "cat .env"}))
         ));
+        // A call the gate has no shape for may carry search text in `patterns`: no path.
+        assert!(!reads_secret_file_in(
+            None,
+            &call("websearch", json!({"patterns": ["credentials"]}))
+        ));
     }
 
     /// #1021: a link is the file it opens, whether the call names it whole or from the turn's
@@ -9389,6 +9398,19 @@ mod tests {
             assert!(secret(json!({"file_path": at(name)})), "{name}");
         }
         assert!(secret(json!({"file_path": "../link.txt", "cwd": "src"})));
+        // Each folder spelling a harness names counts, two that disagree included.
+        std::fs::create_dir_all(repo.join("b")).unwrap();
+        link("../.env", "b/inner.txt");
+        assert!(secret(json!({"file_path": "inner.txt", "workdir": "b"})));
+        assert!(!secret(json!({"file_path": "inner.txt"})));
+        let acp = ApprovalRequest {
+            tool_set: Some(crate::tool_actions::ToolSet::Acp),
+            ..call(
+                "edit: Update file",
+                json!({"locations": [{"path": "inner.txt"}], "cwd": "a", "directory": "b"}),
+            )
+        };
+        assert!(reads_secret_file_in(Some(repo.as_path()), &acp));
         // A `..` is judged by name as well as where the system lands it: through a part that
         // isn't there (which the system can't follow) and after a linked folder (where the
         // system goes up from the link's target).

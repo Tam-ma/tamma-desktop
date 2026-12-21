@@ -32,7 +32,9 @@ weighed, whatever the classification says. The check reads a multi-edit's own pa
 A third review found the check's view narrower than the matrix's, and a fourth found where
 it was wider. The floor (`reads_secret_file_in`) now:
 - reads every field a harness names a file in (`tool_actions::paths`, so `locations[].path`,
-  `filePath` and `paths` count), and a command in `cmd` as well as `command`;
+  `filePath` and `paths` count, but not `patterns`, which may be search text), a command in
+  `cmd` as well as `command`, and every folder spelling a harness uses (`CWD_KEYS`). The
+  rootless `reads_secret_file` reads the same fields, which widens its four policy callers;
 - judges each path three ways: as written with `..` resolved by name, where the system lands it
   (links followed through the whole path, a linked folder on the way included), and where it
   lands once its `..` are resolved by name. A `..` the system can't follow is judged by name,
@@ -58,7 +60,7 @@ call runs can't see is #1031.
 - A guard that checks only `additional` entries misses a primary entry. Check all entries.
 - A path check must read every place a tool's input names a path. A shape that lists its files
   (`changes[].path`, `move_path`) slips past a check written for one `file_path`.
-- A floor must see what the rules see, and no more. Call the rules' own predicate rather than a
+- A floor must see at least what the rules see. Call the rules' own predicate rather than a
   neighbour with the same lists, and judge the path where it lands and as it is written.
 - A glob is a pattern, not a name: a name check that treats `*` as "could be `.env`" refuses
   every `ls src/*`.

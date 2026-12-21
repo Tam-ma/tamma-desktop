@@ -21605,6 +21605,40 @@ mod tests {
         assert_ne!(id(shell), "fs.read.secrets");
     }
 
+    /// #1021: a path is judged from its root down; outside the root, or with none, whole.
+    #[test]
+    fn a_sensitive_path_is_judged_below_its_root() {
+        let root = Path::new("/w/.aws/repo");
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/repo/.env"),
+            Some(root)
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/.aws/repo/notes.txt"),
+            Some(root)
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/.aws/repo/a/../b.txt"),
+            Some(root)
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/notes.txt"),
+            Some(root)
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/repo/notes.txt"),
+            None
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/repo/.ssh/id_rsa.pub"),
+            Some(Path::new("/w/repo"))
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/repo/id_rsa.pub"),
+            Some(Path::new("/w/repo"))
+        ));
+    }
+
     /// The matcher's path rule holds no string of its own: its folder rules are the shared
     /// list's, so a folder rule cannot be added here only.
     #[test]
