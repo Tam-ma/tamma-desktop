@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
 use tamma_workflows::decision::DECISION_MADE_EVENT;
-use tamma_workflows::engine::{HeldToolCall, HeldToolDecision, WorkflowRow};
+use tamma_workflows::engine::{HeldToolCall, HeldToolDecision, ToolCallRefusal, WorkflowRow};
 
 fn start_running_workflow(h: &Harness, wf: &tamma_workflows::service::Workflows) -> WorkflowRow {
     let started = wf
@@ -61,6 +61,8 @@ fn held_tool_call_allows_within_dial_and_records_audit_event() {
         started_at: None,
         deadline: None,
         decision_key: None,
+        out_of_time: None,
+        outside_allowlist: true,
     };
     let decision = wf
         .authorize_held_tool_call(Some(&row), &call, || false)
@@ -112,6 +114,8 @@ fn held_tool_call_denies_hard_refusal_and_disabled_policy_immediately() {
         started_at: None,
         deadline: None,
         decision_key: None,
+        out_of_time: None,
+        outside_allowlist: true,
     };
     let res = wf
         .authorize_held_tool_call(Some(&row), &secret_call, || false)
@@ -142,6 +146,8 @@ fn held_tool_call_denies_hard_refusal_and_disabled_policy_immediately() {
         started_at: None,
         deadline: None,
         decision_key: None,
+        out_of_time: None,
+        outside_allowlist: true,
     };
     let res = wf
         .authorize_held_tool_call(Some(&row), &role_call, || false)
@@ -170,6 +176,54 @@ fn held_tool_call_denies_hard_refusal_and_disabled_policy_immediately() {
     }
 }
 
+/// #1008: a refusal is recorded as one (`refuse`, naming the check that ran out of time) before
+/// it is answered, and never claims a commit, even for a call the dial would allow.
+#[test]
+fn a_recorded_tool_call_refusal_is_written_as_refused_and_never_claims() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+    let commits_before = wf.durable_commits_for_tests();
+
+    let reason = wf.record_tool_call_refusal(
+        Some(&row),
+        &ToolCallRefusal {
+            step: "implement",
+            tool_call: "Bash",
+            action_key: "shell.run.local",
+            level: Some(10),
+            reason: "Refused: Tamma could not check this call in time.",
+            started_at: Some(Instant::now()),
+            out_of_time: Some("git index check"),
+            outside_allowlist: false,
+        },
+    );
+
+    assert_eq!(reason, "Refused: Tamma could not check this call in time.");
+    assert_eq!(
+        wf.durable_commits_for_tests() - commits_before,
+        1,
+        "the refusal is committed once, before it is answered"
+    );
+    wf.flush();
+    let audits: Vec<_> = h
+        .events_of(DECISION_MADE_EVENT)
+        .into_iter()
+        .filter(|e| e["step"] == "implement")
+        .collect();
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0]["outcome"], "refuse");
+    assert_eq!(audits[0]["toolCall"], "Bash");
+    assert_eq!(audits[0]["outOfTime"], "git index check");
+    assert_eq!(
+        audits[0]["outsideAllowlist"], false,
+        "a step's own call is not held"
+    );
+    assert!(audits[0]["decisionMs"].is_u64());
+}
+
 #[test]
 fn held_tool_call_escalates_above_dial_and_honors_person_accept_and_deny() {
     for accept in [true, false] {
@@ -194,6 +248,8 @@ fn held_tool_call_escalates_above_dial_and_honors_person_accept_and_deny() {
                 started_at: None,
                 deadline: None,
                 decision_key: None,
+                out_of_time: None,
+                outside_allowlist: true,
             };
             wf_worker
                 .authorize_held_tool_call(Some(&row_worker), &call, || false)
@@ -297,6 +353,8 @@ fn held_tool_call_rules_decision_p99_reports_against_100ms_target() {
                 started_at: None,
                 deadline: None,
                 decision_key: None,
+                out_of_time: None,
+                outside_allowlist: true,
             }
         } else {
             HeldToolCall {
@@ -311,6 +369,8 @@ fn held_tool_call_rules_decision_p99_reports_against_100ms_target() {
                 started_at: None,
                 deadline: None,
                 decision_key: None,
+                out_of_time: None,
+                outside_allowlist: true,
             }
         };
         let t0 = Instant::now();
@@ -400,6 +460,8 @@ fn read_under_dial(key: &str) -> HeldToolCall<'_> {
         started_at: Some(started),
         deadline: Some(started + std::time::Duration::from_millis(100)),
         decision_key: Some(key),
+        out_of_time: None,
+        outside_allowlist: true,
     }
 }
 
@@ -801,6 +863,8 @@ impl tamma_providers::driver::ApprovalHandler for EscalatingHeldHandler {
             started_at: Some(Instant::now()),
             deadline: None,
             decision_key: Some(gate.decision_key()),
+            out_of_time: None,
+            outside_allowlist: true,
         };
         let decided = match self.wf.authorize_held_tool_call_with_commit(
             Some(&self.row),
@@ -989,6 +1053,8 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
                 started_at: Some(Instant::now()),
                 deadline: None,
                 decision_key: Some(gate_worker.decision_key()),
+                out_of_time: None,
+                outside_allowlist: true,
             };
             let claims = std::sync::atomic::AtomicUsize::new(0);
             let res = wf_worker.authorize_held_tool_call_with_commit(
@@ -1241,6 +1307,8 @@ impl tamma_providers::driver::ApprovalHandler for DelayedPostClaimHandler {
             started_at: Some(Instant::now()),
             deadline: None,
             decision_key: Some(gate.decision_key()),
+            out_of_time: None,
+            outside_allowlist: true,
         };
         let res = self.wf.authorize_held_tool_call_with_commit(
             Some(&self.row),
@@ -1356,6 +1424,8 @@ fn held_tool_call_worker_win_waits_past_2s_and_automated_approval_respects_timeo
             started_at: Some(Instant::now()),
             deadline: None,
             decision_key: Some(gate.decision_key()),
+            out_of_time: None,
+            outside_allowlist: true,
         };
         let decision = wf
             .authorize_held_tool_call_with_commit(
@@ -1402,6 +1472,8 @@ fn held_tool_call_past_target_keeps_the_rules_outcome_and_warns() {
         started_at: Some(past_deadline - std::time::Duration::from_millis(100)),
         deadline: Some(past_deadline),
         decision_key: Some(key),
+        out_of_time: None,
+        outside_allowlist: true,
     };
 
     // 1) Past the target with NO workflow inbox -> still allowed (never turned into a denial).
@@ -1495,6 +1567,8 @@ fn held_tool_call_past_target_keeps_the_rules_outcome_and_warns() {
             started_at: Some(past_deadline - std::time::Duration::from_millis(100)),
             deadline: Some(past_deadline),
             decision_key: None,
+            out_of_time: None,
+            outside_allowlist: true,
         };
         let res = wf
             .authorize_held_tool_call(Some(&row), &call, || false)
@@ -1733,6 +1807,8 @@ fn held_tool_call_worker_send_failure_recovers_durable_decision_in_bounded_time(
                 started_at: Some(Instant::now()),
                 deadline: None,
                 decision_key: Some(gate.decision_key()),
+                out_of_time: None,
+                outside_allowlist: true,
             };
             let res = self
                 .wf
@@ -1892,6 +1968,8 @@ fn held_tool_call_slow_commit_never_delays_or_changes_an_automatic_allow() {
                 started_at: Some(gate_ctx.started_at),
                 deadline: Some(gate_ctx.deadline),
                 decision_key: Some(gate.decision_key()),
+                out_of_time: None,
+                outside_allowlist: true,
             };
             match self.wf.authorize_held_tool_call_with_commit(
                 self.row.as_ref(),
@@ -2063,6 +2141,8 @@ fn held_tool_call_bounded_recovery_denies_within_its_wall_time_while_the_writer_
                 started_at: Some(started),
                 deadline: Some(started + std::time::Duration::from_millis(100)),
                 decision_key: Some(gate.decision_key()),
+                out_of_time: None,
+                outside_allowlist: true,
             };
             let _ = self
                 .wf
@@ -2172,6 +2252,8 @@ fn held_tool_call_rollback_escalation_does_not_publish_task_after_timeout() {
                 started_at: Some(gate_ctx.started_at),
                 deadline: Some(gate_ctx.deadline),
                 decision_key: Some(gate.decision_key()),
+                out_of_time: None,
+                outside_allowlist: true,
             };
             match self.wf.authorize_held_tool_call_with_commit(
                 Some(&self.row),
@@ -2497,6 +2579,53 @@ fn notes_once_stored(
         .collect();
     assert_eq!(found.len(), n, "{kind}: {found:?}");
     found
+}
+
+/// A held call put to a person with no card of its own: the card's text says whether the call
+/// is outside the step's allowed tools, and a step's own call is not.
+#[test]
+fn a_held_ask_without_a_card_says_whether_the_call_is_outside_the_allowed_tools() {
+    for outside_allowlist in [true, false] {
+        let h = Harness::new();
+        let wf = Arc::new(h.open());
+        wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        let row = start_running_workflow(&h, &wf);
+
+        let wf_worker = wf.clone();
+        let row_worker = row.clone();
+        let handle = std::thread::spawn(move || {
+            let call = HeldToolCall {
+                outside_allowlist,
+                ..above_dial("held-ask-text")
+            };
+            wf_worker
+                .authorize_held_tool_call(Some(&row_worker), &call, || false)
+                .unwrap()
+        });
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let task = loop {
+            let inbox = wf
+                .task_inbox(json!({"workflow_id": row.workflow_id}))
+                .unwrap();
+            let list = inbox["tasks"].as_array().unwrap();
+            if let Some(t) = list.iter().find(|t| t["action_key"] == "shell.run.local") {
+                break t.clone();
+            }
+            assert!(Instant::now() < deadline, "the ask never appeared");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let summary = task["summary"].as_str().unwrap();
+        assert!(summary.contains("'Bash'"), "{summary}");
+        assert_eq!(
+            summary.contains("outside its allowed tools"),
+            outside_allowlist,
+            "{summary}"
+        );
+        respond(&wf, &task, "reject", json!({}));
+        handle.join().unwrap();
+    }
 }
 
 fn hard_refusal(key: &str) -> HeldToolCall<'_> {

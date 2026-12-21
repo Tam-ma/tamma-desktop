@@ -172,6 +172,8 @@ async fn an_inherited_git_dir_blocks_a_recovered_commit() {
                 started_at: None,
                 deadline: None,
                 decision_key: Some(gate.decision_key()),
+                out_of_time: None,
+                outside_allowlist: false,
             },
             || false,
         )
@@ -328,6 +330,8 @@ async fn a_recovered_denial_is_steered_with_the_launchs_environment() {
                 started_at: None,
                 deadline: None,
                 decision_key: Some(gate.decision_key()),
+                out_of_time: None,
+                outside_allowlist: false,
             },
             || false,
         )

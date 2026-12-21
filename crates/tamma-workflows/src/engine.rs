@@ -2435,6 +2435,9 @@ pub(crate) struct StartParams {
     preview_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     visual_verify: Option<Value>,
+    /// What a step's tool call whose check ran out of time gets ([`crate::tool_checks`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_checks: Option<crate::tool_checks::ToolChecks>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) brief: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2841,6 +2844,7 @@ impl Workflows {
                 "repo_id": p.repo_id, "repo_path": repo_path, "base_ref": p.base_ref,
                 "test_command": p.test_command, "lint_command": p.lint_command, "build_command": p.build_command,
                 "preview_command": p.preview_command, "preview_url": p.preview_url, "visual_verify": p.visual_verify,
+                "tool_checks": p.tool_checks,
                 "brief": p.brief, "title": p.title, "input": p.input,
                 "started_by": principal, "confirmed_commands": confirmed, "captures_chat_inputs": true,
                 "requirements": requirements_run.as_ref().map(|run_id| json!({"state": "gathering", "run_id": run_id})),
@@ -7759,6 +7763,35 @@ pub struct HeldToolCall<'a> {
     /// rows (`outcome: "proceed" | "refuse"`) so the caller can recover a durably committed
     /// decision in bounded time if the worker's in-memory channel fails after `WORKER_WON`.
     pub decision_key: Option<&'a str>,
+    /// The check that ran out of time when the call is refused or held because of it (#1008):
+    /// recorded on its decision, and on the person's answer, as `outOfTime`.
+    pub out_of_time: Option<&'static str>,
+    /// Whether the call is outside the step's `allowed_tools` (a held call, recorded as
+    /// `outsideAllowlist`). A step's own call (`false`) put to a person is routed as a cloud
+    /// action's ask is ([`Workflows::authorize_cloud_action_described`]).
+    pub outside_allowlist: bool,
+}
+
+/// A step's tool call Tamma refused before any decision, as
+/// [`Workflows::record_tool_call_refusal`] records it.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolCallRefusal<'a> {
+    /// Step name / stage id.
+    pub step: &'a str,
+    /// Canonical tool call name (never raw untrusted arguments).
+    pub tool_call: &'a str,
+    /// What the rules say the call is.
+    pub action_key: &'a str,
+    /// Its classified level, when narrower than the catalog default.
+    pub level: Option<u8>,
+    /// Why it was refused: the text the harness is answered with.
+    pub reason: &'a str,
+    /// When the harness asked, so `decisionMs` is end to end.
+    pub started_at: Option<std::time::Instant>,
+    /// The check that ran out of time, if that is why (#1008): recorded as `outOfTime`.
+    pub out_of_time: Option<&'static str>,
+    /// Whether the call is outside the step's `allowed_tools` (`outsideAllowlist`).
+    pub outside_allowlist: bool,
 }
 
 /// The decision row of `decision_key`, if one is decided: `escalated` (asked and not answered
@@ -7897,6 +7930,36 @@ impl Workflows {
         cancelled: impl Fn() -> bool,
     ) -> Result<HeldToolDecision> {
         self.authorize_held_tool_call_with_commit(workflow, call, cancelled, || true)
+    }
+
+    /// Records a step's tool call refused before any decision (a terminal `refuse` row, written
+    /// before it is answered) and returns the reason to answer with. A refusal never claims a
+    /// commit: the claim is an allow's. A refusal whose row could not be written is refused
+    /// all the same, with its own reason.
+    pub fn record_tool_call_refusal(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        refusal: &ToolCallRefusal<'_>,
+    ) -> String {
+        let call = HeldToolCall {
+            step: refusal.step,
+            tool_call: refusal.tool_call,
+            action_key: refusal.action_key,
+            level: refusal.level,
+            hard_refusal: Some(refusal.reason),
+            role_denied: None,
+            title: "",
+            card: None,
+            started_at: refusal.started_at,
+            deadline: None,
+            decision_key: None,
+            out_of_time: refusal.out_of_time,
+            outside_allowlist: refusal.outside_allowlist,
+        };
+        match self.authorize_held_tool_call_with_commit(workflow, &call, || false, || false) {
+            Ok(HeldToolDecision::Deny { reason, .. }) => reason,
+            _ => refusal.reason.to_owned(),
+        }
     }
 
     /// Same as [`Self::authorize_held_tool_call`], with an atomic `try_claim_commit` callback:
@@ -8102,9 +8165,12 @@ impl Workflows {
                 ("toolCall", json!(call.tool_call)),
                 ("actionKey", json!(call.action_key)),
                 ("decisionMs", json!(decision_ms)),
-                ("outsideAllowlist", json!(true)),
+                ("outsideAllowlist", json!(call.outside_allowlist)),
                 ("overTarget", json!(over)),
             ];
+            if let Some(check) = call.out_of_time {
+                extra.push(("outOfTime", json!(check)));
+            }
             if matches!(
                 audit.outcome,
                 DecisionOutcome::Proceed | DecisionOutcome::Refuse
@@ -8279,7 +8345,7 @@ impl Workflows {
                     "action_key": call.action_key,
                     "step": call.step,
                     "tool_call": call.tool_call,
-                    "outside_allowlist": true,
+                    "outside_allowlist": call.outside_allowlist,
                 });
                 if let Some(card) = &call.card {
                     subject_val[crate::tasks::LOCAL_SUMMARY] = json!(card.local);
@@ -8302,12 +8368,21 @@ impl Workflows {
                     .as_ref()
                     .map(|c| c.shared.to_owned())
                     .unwrap_or_else(|| {
-                        format!(
-                            "Step '{}' requested '{}' ({}) outside its allowed tools.",
-                            call.step, call.tool_call, call.action_key,
-                        )
+                        // A card with no summary of its own says whether the call is outside
+                        // the step's allowed tools: a step's own call put to a person is not.
+                        if call.outside_allowlist {
+                            format!(
+                                "Step '{}' requested '{}' ({}) outside its allowed tools.",
+                                call.step, call.tool_call, call.action_key,
+                            )
+                        } else {
+                            format!(
+                                "Step '{}' requested '{}' ({}), one of its allowed tools.",
+                                call.step, call.tool_call, call.action_key,
+                            )
+                        }
                     });
-                let (bm, _fresh) = open_bookmark(
+                let (bm, fresh) = open_bookmark(
                     tx,
                     &gate,
                     &json!({
@@ -8315,11 +8390,33 @@ impl Workflows {
                         "stage_id": stage_id,
                         "step": call.step,
                         "tool_call": call.tool_call,
-                        "outside_allowlist": true,
+                        "outside_allowlist": call.outside_allowlist,
                     }),
                     "action-approval/v1",
                     &now,
                 )?;
+                // A step's own call put to a person is routed in the project's agent channel,
+                // as a cloud action's ask is ([`Self::action_gate_inner`]), naming the audit
+                // emitted above: one escalation row per ask. A call the rules refuse here is
+                // answered at once and recorded as refused above; there is no ask to route, so,
+                // unlike a cloud action's gate, a refused one is not routed.
+                if fresh && !call.outside_allowlist {
+                    let resolved = match call.level {
+                        None => crate::policy::decide(tx, call.action_key)?,
+                        Some(lvl) => crate::policy::decide_at_level(tx, call.action_key, lvl)?,
+                    };
+                    crate::orc::agent::route_audited_action_gate(
+                        tx,
+                        &wf,
+                        &stage_id,
+                        call.action_key,
+                        call.level,
+                        &resolved,
+                        &bm.bookmark_id,
+                        &audit.audit_id,
+                        &now,
+                    )?;
+                }
                 if bm.is_open() {
                     create_task(
                         tx,
@@ -8527,14 +8624,17 @@ impl Workflows {
                     } else {
                         ChoiceId::deny()
                     });
-                    let extra = [
+                    let mut extra = vec![
                         ("step", json!(call.step)),
                         ("toolCall", json!(call.tool_call)),
                         ("actionKey", json!(call.action_key)),
                         ("decisionMs", json!(decision_ms)),
-                        ("outsideAllowlist", json!(true)),
+                        ("outsideAllowlist", json!(call.outside_allowlist)),
                         ("decisionKey", json!(&decision_key_owned)),
                     ];
+                    if let Some(check) = call.out_of_time {
+                        extra.push(("outOfTime", json!(check)));
+                    }
                     emit_decision_audit_with_extra_keyed(tx, &audit, &extra)?;
                     let deny_reason = format!(
                         "Denied by the person for '{}' ({}). Continue without using it.",
