@@ -165,6 +165,9 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
                 Some(action) => ops::accounts_action(&ctx, action).await,
             },
             Some(Command::Quotas(args)) => ops::quotas(&ctx, &args).await,
+            Some(Command::Widget { action }) => match action {
+                cli::WidgetAction::Snapshot(args) => ops::widget_snapshot(&ctx, &args).await,
+            },
             Some(Command::Cost(args)) => ops::cost(&ctx, &args).await,
             Some(Command::Storage(args)) => ops::storage(&ctx, &args, json_mode).await,
             Some(Command::Context { action }) => ops::context(&ctx, &action).await,

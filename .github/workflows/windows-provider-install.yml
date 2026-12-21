@@ -38,7 +38,14 @@ jobs:
           - pi
     steps:
       - uses: actions/checkout@v4
+      # The toolchain step gives this job the same cache key as main's CI jobs.
+      - uses: dtolnay/rust-toolchain@stable
+      # Reads the cache that daemon-windows (ci-and-security.yml) saves on main: no run of this
+      # workflow would save one often enough to be there.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: daemon-windows
+          save-if: false
       - name: Where Node.js is, as a person's install leaves it
         shell: pwsh
         run: |

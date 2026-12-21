@@ -12,18 +12,17 @@
 
 #[path = "support/foreign_env.rs"]
 mod foreign_env;
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 
 use std::path::PathBuf;
 
-use tamma_decide::matrix::host_disk::{hermetic_env, HermeticEnv};
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, Classification, CommandMap, MatchContext,
     ShippedLevels, ToolCall,
 };
 
 struct Layout {
-    /// The test's own environment: none of this process's variables (`foreign_env`).
-    _env: HermeticEnv,
     _tmp: tempfile::TempDir,
     home: PathBuf,
     state: PathBuf,
@@ -64,7 +63,6 @@ fn layout(run_dirs: usize) -> Layout {
         std::fs::create_dir(scratch.join(format!("roombook-{n}"))).unwrap();
     }
     Layout {
-        _env: hermetic_env(&[]),
         _tmp: tmp,
         home,
         state,
@@ -74,7 +72,7 @@ fn layout(run_dirs: usize) -> Layout {
 }
 
 fn ctx(l: &Layout, sandbox_verified: bool) -> MatchContext {
-    MatchContext::for_run(&l.wt)
+    walk_budget::for_run(&l.wt)
         .with_cwd(&l.wt)
         .with_home_dir(&l.home)
         .with_state_root(&l.state)

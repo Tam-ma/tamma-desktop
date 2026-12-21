@@ -117,7 +117,10 @@ them, honoring any minimum new-test count explicitly requested in the ticket (ke
 behaviors as separate test cases rather than merging below the requested count). Test \
 modules, HTTP handlers, Worker fetch/Durable Objects, and UI logic directly via in-process calls \
 or lightweight stubs instead of writing custom headless-browser/CDP harnesses or spawning dev \
-servers (`wrangler dev`, `vite`, etc.) inside unit tests. Tests must not read git history (such \
+servers (`wrangler dev`, `vite`, etc.) inside unit tests. Give every test a plain static string \
+literal title: never `${...}` template interpolation, a loop variable or a computed title, and \
+never an unnamed test, since Tamma tells new tests from old ones by their titles and refuses red \
+when it cannot name a failing test. Tests must not read git history (such \
 as `git show`), the network, or files outside the project; verify existing behaviour by running \
 it. Run the project's test command. The plan's guards must pass before and after the change. \
 Every other new test must fail first for missing behaviour. Do not commit: the run's git folder \

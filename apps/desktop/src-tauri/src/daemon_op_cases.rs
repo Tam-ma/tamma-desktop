@@ -133,6 +133,7 @@ cases! {
     OrcDismissStart "orc_dismiss_start" => "orc.dismiss_start", r#"{"project_id":"p1","proposal_id":"proposal-2"}"#;
     OrcStartProposal "orc_start_proposal" => "orc.start_proposal", r#"{"project_id":"p1","proposal_id":"prop-1"}"#;
     WorkflowStatus "workflow_status" => "workflow.status", r#"{"workflow_id":"wf-5"}"#;
+    WorkflowNestedChanges "workflow_nested_changes" => "workflow.nested_changes", r#"{"workflow_id":"wf-5"}"#;
     WorkflowTiming "workflow_timing" => "workflow.timing", r#"{"workflow_id":"wf-5"}"#;
     WorkflowStatusAnswer "workflow_status_answer" => "workflow.status_answer", r#"{"project_id":"p1"}"#;
     WorkflowResume "workflow_resume" => "workflow.resume", r#"{"workflow_id":"wf-1","force_retest":true,"wait":false}"#;
@@ -211,6 +212,7 @@ cases! {
         => r#"{"instance_id":"acct","credit_id":"credit","window_id":"win","command_id":"<uuid>"}"#;
     BudgetStatus "budget_status" => "provider.budget.status", "{}";
     UsageTotals "usage_totals" => "provider.usage.totals", r#"{"run_id":"wf-1","group_by":["role","account"]}"#;
+    UsageWidget "usage_widget" => "provider.usage.widget", r#"{"refresh":true}"#;
     HandoffPlan "handoff_plan" => "provider.handoff.plan", r#"{"workflow_id":"wf-1","target_instance_id":"claude-max"}"#;
     GovernanceDialGet "governance_dial_get" => "governance.dial.get", "{}";
     GovernanceEnvironmentsList "governance_environments_list" => "governance.environments.list", "{}";

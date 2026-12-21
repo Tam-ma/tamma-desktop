@@ -38,7 +38,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # The toolchain step gives this job the same cache key as main's CI jobs.
+      - uses: dtolnay/rust-toolchain@stable
+      # Reads the cache that daemon-windows (ci-and-security.yml) saves on main: no run of this
+      # workflow would save one often enough to be there.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: daemon-windows
+          save-if: false
       - name: Verify Windows account folder paths and ownership
         if: matrix.package == 'native-codex'
         run: cargo test -p tamma-providers --lib account_folder::review_regressions
@@ -117,11 +124,18 @@ jobs:
         if: matrix.install == 'npm' || matrix.install == 'npm-custom-prefix'
         with:
           node-version: 22
+      # The toolchain step gives this job the same cache key as main's CI jobs.
+      - uses: dtolnay/rust-toolchain@stable
+      # Reads the cache that desktop-tauri-windows (ci-and-security.yml) saves on main: no run
+      # of this workflow would save one often enough to be there. `workspaces` must list the
+      # same folders in the same order as that job, or the cache does not match.
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: desktop-tauri-windows
+          save-if: false
           workspaces: |
-            . -> target
             apps/desktop/src-tauri
+            . -> target
       - name: Install Claude Code with the native installer
         if: matrix.install == 'native' || matrix.install == 'native-registry-only'
         shell: pwsh

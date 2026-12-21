@@ -49,6 +49,9 @@ async fn verify(params: Value, checks: &[&str]) -> (CallOutcome, bool, String) {
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {

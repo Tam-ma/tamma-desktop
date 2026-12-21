@@ -56,6 +56,13 @@ a normal one changes that file too, and only a `--locked` command there shows it
 CI starts by itself only for pull requests into `main`. A stacked one needs
 `gh workflow run ci-and-security.yml --ref <branch>`.
 
+A cross-model review caught two read-safety gaps in `flow_tooling.rs`: `walk()` used
+`Path::is_file()` on `<id>/<version>.json` (following symlinks via `stat`, unlike the directory
+check's `DirEntry::file_type()`), `read_capped()` checked `metadata().len()` before `fs::read`
+(TOCTOU and zero-len special files), and `Against::Folder` read without a size cap. `walk()` now
+uses `file.file_type()` so symlinked version files are reported as stray, `read_capped()` uses
+`File::open` + `Read::take(cap + 1)`, and `Against::Folder` enforces `MAX_VERSION_BYTES`.
+
 ## Open
 - `tamma flow check` runs #954's step rules too, through the loader's one function, and the
   catalog's `actions` lists the worktree actions: the multi-repo follow-up.

@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 513 | 442 |
-| network | 123 | 123 |
-| durable_state | 715 | 288 |
-| **all** | **1354** | **853** |
+| fs_write | 517 | 448 |
+| network | 122 | 122 |
+| durable_state | 713 | 288 |
+| **all** | **1355** | **858** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -145,7 +145,7 @@ acts **Tamma itself** performs outside a turn.
 | `restore.rs` | `remove_inside`: 2 fs_write; `restore`: 2 fs_write | none |
 | `secret_hook.rs` | `install_for`: 1 fs_write; `remove`: 1 fs_write; `replace`: 4 fs_write; `save`: 4 fs_write; `write_new`: 1 fs_write | none |
 | `setup.rs` | `append_log`: 2 fs_write; `spawn_deps_install`: 2 fs_write; `spawn_setup`: 2 fs_write | none |
-| `worktrees.rs` | `create_checkout_inside`: 2 fs_write; `remove_inner`: 1 fs_write | none |
+| `worktrees.rs` | `create_checkout_inside`: 2 fs_write; `remove_inner`: 1 fs_write; `restore`: 5 fs_write | none |
 
 ## The event store itself: events, projections, blobs, backups
 
@@ -217,7 +217,6 @@ acts **Tamma itself** performs outside a turn.
 | `evidence.rs` | `fill`: 1 fs_write; `real_dir`: 1 fs_write; `remove_tree`: 5 fs_write; `seal`: 2 fs_write; `write_folder`: 3 fs_write | none |
 | `exact_proof.rs` | `prove`: 2 fs_write | none |
 | `fast_path/investigation.rs` | `save_findings`: 1 durable_state | WORKFLOW.INVESTIGATION.SAVED |
-| `flow_store.rs` | `flows_usable`: 1 durable_state; `remove`: 1 fs_write; `say_flows`: 1 durable_state; `write`: 1 fs_write | (event via helper), ORC.FLOWS.RECOVERED, ORC.MESSAGE.APPENDED |
 | `git_commit_push.rs` | `cp_report`: 1 durable_state; `cp_update`: 1 durable_state; `git_commit_push_start`: 3 durable_state | (event via helper) [REPO.COMMIT_PUSH.HOOKS_CHECKED, REPO.COMMIT_PUSH.RECORDED] |
 | `handoff.rs` | `project_clone_tool`: 1 fs_write; `project_create_tool`: 1 fs_write; `thread_launch_tool`: 1 durable_state; `thread_send_tool`: 1 durable_state | ORC.HANDOFF.OPENED, ORC.HANDOFF.REPORTED, ORC.PROJECT.CLONED, ORC.PROJECT.CREATED |
 | `inputs.rs` | `forget`: 1 durable_state; `keep`: 1 durable_state | none [WORKFLOW.INPUT.MISSING, WORKFLOW.INPUTS.RECORDED] |
@@ -245,7 +244,7 @@ acts **Tamma itself** performs outside a turn.
 | `test_command.rs` | `clear_unconfirmed`: 1 durable_state; `note_lint_skipped`: 1 durable_state; `resolve`: 1 durable_state; `test_command_gate`: 2 durable_state; `test_command_resume`: 1 durable_state | (event via helper), LAWH.DECISION.LOCKED, TASK.GATE.RESOLVED, TEST_COMMAND.CARD.ANSWERED, TEST_COMMAND.LINT.SKIPPED [TEST_COMMAND.CARD.ASKED, TEST_COMMAND.RUN.NOT_DONE, TEST_COMMAND.START.CONFIRMED] |
 | `triage_markers.rs` | `reconcile_triage_marker`: 1 durable_state; `triage_marker_clear`: 1 durable_state; `triage_marker_set`: 1 durable_state | TRIAGE.MARKER.CLEANED |
 | `tutorial.rs` | `seed_finished`: 2 durable_state, 1 fs_write; `store`: 1 durable_state | none |
-| `visual_verify.rs` | `accept_visual_findings`: 1 durable_state; `capture_and_save`: 1 fs_write; `ensure_safe_artifacts_dir`: 1 fs_write; `probe_loopback_ready`: 1 network; `start_preview_command_with_probe`: 1 network | (event via helper) [VISUAL_VERIFY.ARTIFACTS.INSIDE_REPO, WORKFLOW.VISUAL_VERIFY.COMPLETED] |
+| `visual_verify.rs` | `accept_visual_findings`: 1 durable_state; `capture_and_save`: 1 fs_write; `create`: 1 fs_write; `ensure_safe_artifacts_dir`: 1 fs_write; `probe_loopback_ready`: 1 network; `start_preview_command_with_probe`: 1 network | (event via helper) [VISUAL_VERIFY.ARTIFACTS.INSIDE_REPO, WORKFLOW.VISUAL_VERIFY.COMPLETED] |
 | `watch.rs` | `github_nudge`: 1 durable_state; `wake_project`: 4 durable_state; `watch_cancel_for`: 1 durable_state; `watch_create`: 1 durable_state; `watch_recover`: 1 durable_state | (event via helper), ORC.TRIGGER.INTERRUPTED, ORC.TRIGGER.RECEIVED, ORC.WATCH.CANCELLED, ORC.WATCH.CREATED |
 
 ## Threads: tree, prompts, transfer
@@ -387,7 +386,6 @@ acts **Tamma itself** performs outside a turn.
 | File | Function: sites | Event today |
 |---|---|---|
 | `decisions/keychain.rs` | `record`: 4 fs_write | none |
-| `flow_store.rs` | `<module>`: 1 network | none |
 | `ipc/gateway/mod.rs` | `<module>`: 1 network; `gateway_rpc_ws`: 1 network; `listen`: 1 network | none |
 | `ipc/gateway/peer_relay.rs` | `<module>`: 1 network; `send_peer_via_relay`: 1 network | none |
 | `ipc/gateway/relay.rs` | `<module>`: 1 network; `connect`: 1 network | none |

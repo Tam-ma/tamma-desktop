@@ -1,0 +1,54 @@
+name: TammaUsageWidgets
+options:
+  bundleIdPrefix: app.tamma
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGNING_ALLOWED: NO
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  TammaUsageMenuBar:
+    type: application
+    platform: macOS
+    sources:
+      - path: App
+      - path: Shared
+    info:
+      path: App/Info.plist
+    settings:
+      base:
+        PRODUCT_NAME: Tamma Usage
+        PRODUCT_BUNDLE_IDENTIFIER: app.tamma.usage-widget
+    dependencies:
+      - target: TammaUsageWidgetExtension
+        embed: true
+  TammaUsageWidgetExtension:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Widget
+      - path: Shared
+    info:
+      path: Widget/Info.plist
+    settings:
+      base:
+        PRODUCT_NAME: TammaUsageWidgetExtension
+        PRODUCT_BUNDLE_IDENTIFIER: app.tamma.usage-widget.extension
+        SKIP_INSTALL: YES
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: AppIntents.framework
+schemes:
+  TammaUsageMenuBar:
+    build:
+      targets:
+        TammaUsageMenuBar: all
+        TammaUsageWidgetExtension: all

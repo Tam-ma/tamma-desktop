@@ -131,6 +131,15 @@ jobs:
       - name: Profile pruning tests
         run: python3 -I scripts/ci/test-prune-profraw.py
 
+  flow-review-harness:
+    name: Flow Review Harness Contract Tests (D15-25)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Flow review harness & trace bundle contract tests
+        run: python3 -I scripts/test_flow_review_publish.py
+
   docs-link-audit:
     name: Docs Relative Link Audit
     runs-on: ubuntu-latest
@@ -266,10 +275,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # Every Rust cache in this file is saved only by runs on main (`save-if`), and PRs restore
+      # main's. A PR's own copy can be read by that PR alone, and those copies filled the
+      # repository's 10 GB limit and pushed main's caches out.
       # One cache for the Linux workspace jobs. Only this job saves it: Clippy and the doc
       # tests build the dependencies both ways, so it holds what the other jobs need too.
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: rust-workspace
       - name: Format & Clippy
         run: |
@@ -413,6 +426,7 @@ jobs:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: shell-reader-musl
       - name: Build the static reader and test it
         env:
@@ -445,7 +459,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Reads daemon-windows' cache instead of saving one: the dependencies overlap, and a
+      # smaller total keeps main's caches from being evicted.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: daemon-windows
+          save-if: false
       - run: cargo test --locked -p tamma-connectors --lib http::https
       - run: cargo test --locked -p tamma-connectors --lib vault::windows_acl
       - run: cargo test --locked -p tamma-decide --test replay
@@ -467,6 +486,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --locked -p tamma-core -p tammad -p tamma-context --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-core
       - run: cargo test --locked -p tammad --lib
@@ -536,6 +557,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Seatbelt end to end: self-test, confined spawns, the per-spawn report (#316).
       - run: cargo clippy --locked -p tamma-sandbox --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-sandbox
@@ -564,7 +587,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Reads daemon-windows' cache instead of saving one: the dependencies overlap, and a
+      # smaller total keeps main's caches from being evicted.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: daemon-windows
+          save-if: false
       # Install, chain and remove with Windows paths (LF only, quoted forward-slash path).
       - run: cargo test --locked -p tamma-git --test secret_hook
       # Real `git commit`s run the hook through Git for Windows' sh and the built tamma.exe.
@@ -584,6 +612,7 @@ jobs:
     timeout-minutes: 60
     outputs:
       archived: ${{ steps.upload.outcome == 'success' }}
+      archive-sha256: ${{ steps.archive.outputs.sha256 }}
     defaults:
       run:
         shell: bash
@@ -594,6 +623,7 @@ jobs:
       # Windows cache (about 410 MB) would add to a repository already over its 10 GB cache limit.
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: rust-workspace-windows
       # Every target that does not build on Windows, in one pass.
       - name: Build all tests
@@ -618,8 +648,13 @@ jobs:
         run: cargo build --locked -p tamma-saqr-ffi --lib
       # The archive holds the test binaries, the workspace's own binaries and what
       # .config/nextest.toml adds for the ci profile; the shards extract it at the same path.
+      # Its sha256 goes to the shards, which check their download against it.
       - name: Archive tests
-        run: cargo nextest archive --locked --workspace --profile ci --archive-file nextest-archive.tar.zst
+        id: archive
+        run: |
+          cargo nextest archive --locked --workspace --profile ci --archive-file nextest-archive.tar.zst
+          sha=$(sha256sum nextest-archive.tar.zst | cut -d' ' -f1)
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
       - name: Upload test archive
         id: upload
         uses: actions/upload-artifact@v4
@@ -703,9 +738,51 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
-      - uses: actions/download-artifact@v4
+      # A download can end short with no error: in run 50674711791 shard 3/6's copy failed to
+      # unpack ("incomplete frame"). So the copy is checked against the build job's sha256, and a
+      # missing or different copy is downloaded once more into retry/. The second copy is used
+      # where it lies, so nothing depends on deleting or replacing the first one (a virus scanner
+      # may still hold it open). A second bad copy fails the shard and says so.
+      - name: Download test archive
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
         with:
           name: nextest-archive-windows
+      - name: Check test archive
+        id: check
+        env:
+          WANT: ${{ needs.rust-workspace-windows.outputs.archive-sha256 }}
+        run: |
+          if [ -z "$WANT" ]; then
+            echo "::error::the build job reported no sha256 for the test archive"
+            exit 1
+          fi
+          got=$(sha256sum nextest-archive.tar.zst 2>/dev/null | cut -d' ' -f1 || true)
+          if [ "$got" = "$WANT" ]; then
+            echo "archive=nextest-archive.tar.zst" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::test archive sha256 '${got}', expected '${WANT}': downloading it again"
+          fi
+      - name: Download test archive (second try)
+        if: steps.check.outputs.archive == ''
+        uses: actions/download-artifact@v4
+        with:
+          name: nextest-archive-windows
+          path: retry
+      - name: Check test archive (second try)
+        id: recheck
+        if: steps.check.outputs.archive == ''
+        env:
+          WANT: ${{ needs.rust-workspace-windows.outputs.archive-sha256 }}
+        run: |
+          got=$(sha256sum retry/nextest-archive.tar.zst 2>/dev/null | cut -d' ' -f1 || true)
+          if [ "$got" != "$WANT" ]; then
+            echo "::error::the test archive was damaged in both downloads: sha256 '${got}', expected '${WANT}' from the build job"
+            exit 1
+          fi
+          echo "second download matches the build job's sha256"
+          echo "archive=retry/nextest-archive.tar.zst" >> "$GITHUB_OUTPUT"
       # One process per test with a time limit (see .config/nextest.toml): a test that hangs
       # fails by itself and the rest of the shard still runs. The archive is extracted into
       # this checkout's target folder, the same path the build job used, so paths compiled
@@ -715,7 +792,7 @@ jobs:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
         run: >-
           cargo nextest run --profile ci
-          --archive-file nextest-archive.tar.zst
+          --archive-file ${{ steps.check.outputs.archive || steps.recheck.outputs.archive }}
           --extract-to . --extract-overwrite
           --workspace-remap .
           --partition hash:${{ matrix.shard }}/${{ strategy.job-total }}
@@ -774,6 +851,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             apps/desktop/src-tauri
             . -> target
@@ -827,6 +905,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             apps/desktop/src-tauri
             . -> target

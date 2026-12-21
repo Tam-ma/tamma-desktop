@@ -4,6 +4,8 @@
 
 #[path = "support/foreign_env.rs"]
 mod foreign_env;
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 
 use std::path::{Path, PathBuf};
 
@@ -80,7 +82,7 @@ fn layout() -> Layout {
 
 impl Layout {
     fn ctx(&self, sandbox_verified: bool) -> MatchContext {
-        MatchContext::for_run(&self.wt)
+        walk_budget::for_run(&self.wt)
             .with_cwd(&self.wt)
             .with_home_dir(&self.home)
             .with_state_root(&self.state)
