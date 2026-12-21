@@ -83,6 +83,10 @@ pub struct Git {
     /// Options every command from this value starts with (after Tamma's own), for a guarded
     /// repository ([`crate::repo_guard`]).
     defaults: Vec<OsString>,
+    /// The repository every command from this value runs in, as `(GIT_DIR, GIT_COMMON_DIR)`,
+    /// set after the inherited Git variables are scrubbed: Git then never looks for the
+    /// repository nor reads a `commondir` file ([`Self::pinned_to`]).
+    pinned: Option<(PathBuf, PathBuf)>,
 }
 
 /// Captured process output.
@@ -206,6 +210,7 @@ impl Git {
             binary,
             version,
             defaults: Vec::new(),
+            pinned: None,
         })
     }
 
@@ -218,8 +223,9 @@ impl Git {
         &self.binary
     }
 
-    /// The same git, with `options` (`-c key=value` pairs) before every command's own
-    /// arguments.
+    /// The same git, with `options` before every command's own arguments: `-c key=value`
+    /// pairs for a guarded repository, or `--git-dir=` and `--work-tree=` for a repository
+    /// checked once and pinned.
     pub fn with_defaults<I, S>(&self, options: I) -> Git
     where
         I: IntoIterator<Item = S>,
@@ -228,6 +234,18 @@ impl Git {
         let mut git = self.clone();
         git.defaults
             .extend(options.into_iter().map(|o| o.as_ref().to_owned()));
+        git
+    }
+
+    /// The same git, run in the repository whose Git directory is `git_dir` and common
+    /// directory `common_dir`: every command has `GIT_DIR` and `GIT_COMMON_DIR` set to them, so
+    /// Git neither searches for a repository nor follows a `commondir` file. Git joins names
+    /// to them with `/`, which a Windows `\\?\` path does not take as a separator, so they are
+    /// given in their plain form.
+    pub fn pinned_to(&self, git_dir: &Path, common_dir: &Path) -> Git {
+        let plain = |p: &Path| tamma_core::paths::simplified(p).to_owned();
+        let mut git = self.clone();
+        git.pinned = Some((plain(git_dir), plain(common_dir)));
         git
     }
 
@@ -308,11 +326,15 @@ impl Git {
                 let (name, kind) = candidates.remove(0);
                 let out = self
                     .cmd(repo)
-                    .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+                    .args(["rev-parse", "--verify", "--end-of-options"])
                     .arg(format!("{name}^{{commit}}"))
                     .run_allow_fail()?;
                 if !out.success() {
-                    return Err(invalid("does not resolve to a commit"));
+                    // With Git's own words: a repository it cannot read fails here too.
+                    return Err(invalid(&format!(
+                        "does not resolve to a commit ({})",
+                        out.stderr.trim()
+                    )));
                 }
                 let oid = out.text();
                 if !is_full_oid(&oid) {
@@ -530,6 +552,10 @@ impl<'a> GitCmd<'a> {
         }
         for key in SCRUBBED_ENV {
             cmd.env_remove(key);
+        }
+        if let Some((git_dir, common_dir)) = &self.git.pinned {
+            cmd.env("GIT_DIR", git_dir)
+                .env("GIT_COMMON_DIR", common_dir);
         }
         // On Windows, programs git starts by name (hooks' tools, ssh, credential helpers) are
         // never taken from the working folder (a worktree).

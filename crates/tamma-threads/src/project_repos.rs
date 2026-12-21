@@ -135,8 +135,52 @@ fn load(tx: &rusqlite::Connection, project_id: &str) -> rusqlite::Result<Vec<Pro
 /// Whether `path` is still a Git checkout inside `root` (the canonical project folder). A
 /// folder swapped for a link that leads elsewhere is not.
 fn still_there(path: &str, root: &Path) -> bool {
+    live_path(path, root).is_some()
+}
+
+/// The project folder and its repository list as stored, read without touching the disk.
+pub(crate) fn listed(
+    db: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<(Option<String>, Vec<ProjectRepo>)> {
+    Ok((stored_root(db, project_id)?, load(db, project_id)?))
+}
+
+/// `path` canonicalized again, while it is still a Git checkout inside `root`.
+pub(crate) fn live_path(path: &str, root: &Path) -> Option<PathBuf> {
     canonicalize(path)
-        .is_ok_and(|real| real.starts_with(root) && real.join(".git").symlink_metadata().is_ok())
+        .ok()
+        .filter(|real| real.starts_with(root) && real.join(".git").symlink_metadata().is_ok())
+}
+
+/// The project folder (canonical) and the project's active repositories as they are now:
+/// `(repo_id, folder)`, each stored folder canonicalized again and kept only while it is still a
+/// checkout inside the project folder.
+pub(crate) fn live_repos(
+    db: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<(PathBuf, Vec<(String, PathBuf)>)> {
+    let root = project_root(db, project_id)?;
+    let live = load(db, project_id)?
+        .into_iter()
+        .filter(|r| r.state == "active")
+        .filter_map(|r| live_path(&r.path, &root).map(|p| (r.repo_id, p)))
+        .collect();
+    Ok((root, live))
+}
+
+/// The stored folder of the project's active repository `repo_id`, and the project folder it
+/// must still be inside: whoever uses it checks that again, at use.
+pub(crate) fn recorded_repo(
+    db: &rusqlite::Connection,
+    project_id: &str,
+    repo_id: &str,
+) -> Result<Option<(String, PathBuf)>> {
+    let root = project_root(db, project_id)?;
+    Ok(load(db, project_id)?
+        .into_iter()
+        .find(|r| r.state == "active" && r.repo_id == repo_id)
+        .map(|r| (r.path, root)))
 }
 
 /// Whether a repository listed at `listed` moves to `here`, another checkout of it: when `here`
@@ -164,15 +208,33 @@ fn active_ids(tx: &rusqlite::Connection, project_id: &str) -> rusqlite::Result<(
 
 /// The project folder, canonical, as every recorded path is.
 fn project_root(db: &rusqlite::Connection, project_id: &str) -> Result<PathBuf> {
-    let path: Option<String> = db
+    canonical_root(stored_root(db, project_id)?)
+}
+
+/// The project folder as stored, `None` for a project that is gone.
+fn stored_root(db: &rusqlite::Connection, project_id: &str) -> Result<Option<String>> {
+    Ok(db
         .query_row(
             "SELECT path FROM projects WHERE id = ?1",
             [project_id],
             |r| r.get(0),
         )
-        .optional()?;
-    let path = path.ok_or_else(|| ThreadsError::not_found("project"))?;
-    canonicalize(&path).map_err(|_| ThreadsError::invalid("the project folder is not there"))
+        .optional()?)
+}
+
+/// The project folder stored as `stored` (`None`: the project is gone), canonical. Both
+/// refusals carry [`codes::PROJECT_GONE`].
+pub(crate) fn canonical_root(stored: Option<String>) -> Result<PathBuf> {
+    let path = stored.ok_or_else(|| {
+        ThreadsError::coded(
+            tamma_core::ErrorCode::NotFound,
+            codes::PROJECT_GONE,
+            "the project is no longer there",
+        )
+    })?;
+    canonicalize(&path).map_err(|_| {
+        ThreadsError::invalid_coded(codes::PROJECT_GONE, "the project folder is not there")
+    })
 }
 
 fn root_name(root: &Path) -> String {
@@ -541,6 +603,29 @@ impl RepoRegistry for Threads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_or_project_folder_that_is_gone_is_refused_with_its_own_code() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT NOT NULL)")
+            .unwrap();
+        let gone = tempfile::tempdir().unwrap().path().join("moved-away");
+        db.execute(
+            "INSERT INTO projects (id, path) VALUES ('p1', ?1)",
+            [gone.to_string_lossy()],
+        )
+        .unwrap();
+        for (id, message) in [
+            ("p1", "the project folder is not there"),
+            ("p2", "the project is no longer there"),
+        ] {
+            let e = project_root(&db, id).unwrap_err();
+            assert_eq!(
+                (e.stable_code(), e.message.as_str()),
+                (Some("PROJECT.GONE"), message)
+            );
+        }
+    }
 
     fn taken(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| (*s).to_owned()).collect()
