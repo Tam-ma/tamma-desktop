@@ -125,7 +125,7 @@ fn a_secret_read_is_refused_as_secret_even_when_a_check_ran_out_of_time() {
 
     assert_eq!(time_is_why(&policy, Some(&repo), &call, &classified), None);
     let (judged, held) = judged_and_held(&policy, &repo, &call, &classified);
-    assert_eq!(judged, "Refused: this reads a secret file.");
+    assert_eq!(judged, "Refused: this reads or writes a secret file.");
     assert!(held.contains("secret file"), "{held}");
     for reason in [judged, held] {
         assert!(
@@ -133,6 +133,36 @@ fn a_secret_read_is_refused_as_secret_even_when_a_check_ran_out_of_time() {
             "{reason}"
         );
     }
+}
+
+#[test]
+fn a_secret_write_is_refused_as_a_write_even_when_a_check_ran_out_of_time() {
+    let (_dir, repo) = node_repo();
+    let policy = step_policy(true, Some(&repo));
+    let call = ApprovalRequest {
+        request_id: "r".into(),
+        tool_name: "Write".into(),
+        input: serde_json::json!({"file_path": repo.join(".env"), "content": "TOKEN=1\n"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: None,
+    };
+    let classified = classified_as_late(&policy, &repo, &call);
+    assert!(
+        classified
+            .request
+            .action
+            .all_entries()
+            .any(|e| e.action_id == "fs.read.secrets"),
+        "{:?}",
+        classified.request.action
+    );
+
+    assert_eq!(time_is_why(&policy, Some(&repo), &call, &classified), None);
+    let (judged, held) = judged_and_held(&policy, &repo, &call, &classified);
+    assert_eq!(judged, "Refused: this writes a secret file.");
+    assert!(held.contains("secret"), "{held}");
+    assert!(!held.contains("in time"), "{held}");
 }
 
 #[test]

@@ -35,6 +35,11 @@ refused. Part 1 of #1008.
 - A zero cap fires only a check's entry test. A loop's own time-out needs a deadline that
   passes at a chosen check (`with_walk_deadline_after_checks`, test fixtures only); with it,
   the index scan's extension loop turned out to report time as a possible secret.
+- Read every "refused anyway" lookup once and derive both the reason and "time is why" from
+  that one pass (`refusal`). Two copies of the order drift, and two lookups under load can
+  disagree.
+- Check an action id against the catalog before matching it: `fs.write.secrets` doesn't
+  exist (a `Write` to `.env` is `fs.read.secrets`), so a branch for it never runs.
 
 ## Keep doing
 Test time-outs with a deadline the test controls (a zero cap, or one that passes after a set
