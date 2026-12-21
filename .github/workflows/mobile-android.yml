@@ -64,6 +64,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Rust — build the tamma-saqr-ffi cdylib and check the pinned Kotlin/Swift bindings
         working-directory: .
@@ -151,6 +153,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: android-jni-release
 
       - name: Build native Rust jniLibs (arm64-v8a, armeabi-v7a, x86_64)
