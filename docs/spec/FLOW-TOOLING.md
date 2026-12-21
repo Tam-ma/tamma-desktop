@@ -94,6 +94,10 @@ the pointer stops at a key above it (see below).
 The app's loader runs the same checks on each definition it loads (all but `path`, `size`,
 `duplicate`, `flow_range` and the version rules, which need the files around it), so it never
 accepts what `check` refuses there. Its reasons name a problem and a pointer, never a value.
+The loader also runs the step rules from #954 that `check` does not run yet: each step's
+action fits how the flow runs (`repos.*` as its own run, `worktree.*` inline), at its level in
+the shipped matrix; no action is a step twice; steps run in their actions' order; and an inline
+flow names every worktree step. Those reasons name the step's id.
 
 | Code | Found when | `needs` |
 |---|---|---|
@@ -141,7 +145,8 @@ A change needs at least:
 
 ### Triggers
 
-`catalog.triggers` is a closed list: `project-added`, `project-opened` and `person-request`. A
+`catalog.triggers` is a closed list: `project-added`, `project-opened`, `person-request`, and
+the checkout triggers of inline flows, `workflow-checkout` and `thread-checkout` (#954). A
 published version with a misspelled trigger would never start and could not be corrected, so a
 name nothing fires is refused, by the check and by the app's loader. The change that adds a call
 site adds its trigger, with the engine version it first appeared in, so `engine_too_low` covers

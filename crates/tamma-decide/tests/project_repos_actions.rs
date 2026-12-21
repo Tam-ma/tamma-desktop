@@ -33,3 +33,19 @@ fn recording_them_is_tammas_own_bookkeeping_at_level_0() {
         Some("project.repos.record")
     );
 }
+
+#[test]
+fn the_worktree_flow_reads_its_checkouts_at_level_0_and_makes_them_as_worktree_create() {
+    let m = shipped_matrix();
+    let status = m.action_by_id("worktree.status").unwrap();
+    assert_eq!(status.level, 0);
+    assert!(status.traits.flags.contains(&MatrixFlag::ReadOnly));
+    assert_eq!(
+        m.canonical_action_id("platform-task:worktree.status"),
+        Some("worktree.status")
+    );
+    assert_eq!(
+        m.canonical_action_id("effect:worktree.create"),
+        Some("worktree.create")
+    );
+}

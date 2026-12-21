@@ -1249,6 +1249,20 @@ where    = ["in"]
 aliases  = ["effect:worktree.create"]
 
 [[action]]
+id       = "worktree.status"
+level    = 0
+about    = "Look up the checkout Tamma already registered for a run or a thread, before making one."
+examples = ["the run.worktrees.prepare flow finds the checkout an earlier attempt made"]
+match    = []
+judged   = true                 # picked by the shared flow run.worktrees.prepare
+traits   = { group = "code-write", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "git"
+verb     = ["read"]
+where    = ["tamma"]
+aliases  = ["platform-task:worktree.status"]
+note     = "New. A read of Tamma's own worktree list: level 0."
+
+[[action]]
 id       = "agent.implement"
 level    = 25
 about    = "Start writing code for an accepted plan."

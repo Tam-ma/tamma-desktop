@@ -289,6 +289,12 @@
       "locked": false
     },
     {
+      "about": "Look up the checkout Tamma already registered for a run or a thread, before making one.",
+      "id": "worktree.status",
+      "level": 0,
+      "locked": false
+    },
+    {
       "about": "Start writing code for an accepted plan.",
       "id": "agent.implement",
       "level": 25,

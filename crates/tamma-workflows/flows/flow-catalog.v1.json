@@ -4317,10 +4317,15 @@
       "action:repos.find": 1,
       "action:repos.record": 1,
       "action:repos.report": 1,
+      "action:worktree.create": 1,
+      "action:worktree.reuse": 1,
+      "action:worktree.status": 1,
       "kind:action": 1,
       "trigger:person-request": 1,
       "trigger:project-added": 1,
-      "trigger:project-opened": 1
+      "trigger:project-opened": 1,
+      "trigger:thread-checkout": 1,
+      "trigger:workflow-checkout": 1
     }
   },
   "flowFloors": [],
@@ -4359,6 +4364,14 @@
     {
       "id": "person-request",
       "title": "The person asked for it"
+    },
+    {
+      "id": "workflow-checkout",
+      "title": "A run's checkout is made"
+    },
+    {
+      "id": "thread-checkout",
+      "title": "A thread's checkout is made"
     }
   ],
   "version": 1
