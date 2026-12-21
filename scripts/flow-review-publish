@@ -809,8 +809,8 @@ def build_lite_entry(
 def _map_runner_terminal(last_line: str) -> str | None:
     """Map an explicit Tamma.FlowRunner terminal marker to a canonical terminal end.
 
-    Returns `None` when `last_line` is missing or not an explicit runner terminal line
-    (never synthesizes a terminal end for incomplete/truncated runs).
+    Returns `None` when `last_line` is missing, lacks an explicit terminal prefix, or
+    carries an unrecognized token (e.g. `finished: incomplete`).
     """
     raw = last_line.strip()
     if not raw or raw.startswith("<-") or raw.startswith("->"):
@@ -820,15 +820,31 @@ def _map_runner_terminal(last_line: str) -> str | None:
     if not sep or prefix.strip() not in ("finished", "ended", "terminal"):
         return None
     val = rest.strip()
-    if "complete" in val:
-        return "completed"
-    if "cancel" in val:
+    if not val or any(ch.isspace() for ch in val):
+        return None
+    head, sep, detail = val.partition(":")
+    if sep and (not detail or head not in ("halt", "halted", "escalate", "escalated", "fail", "failed", "error", "abort", "aborted")):
+        return None
+    if head == "halt" and detail in ("cancel", "cancelled", "canceled"):
         return "cancelled"
-    if "halt" in val or "escalat" in val or "abort" in val:
-        return "halted"
-    if "fail" in val or "error" in val:
-        return "failed"
-    return None
+    exact_map = {
+        "complete": "completed",
+        "completed": "completed",
+        "cancel": "cancelled",
+        "cancelled": "cancelled",
+        "canceled": "cancelled",
+        "halt": "halted",
+        "halted": "halted",
+        "escalate": "halted",
+        "escalated": "halted",
+        "abort": "halted",
+        "aborted": "halted",
+        "not_delivered": "halted",
+        "fail": "failed",
+        "failed": "failed",
+        "error": "failed",
+    }
+    return exact_map.get(head)
 
 
 def build_full_entry_from_expected(
@@ -1264,6 +1280,9 @@ def validate_trace_entry(
         for st in (entry.get("stages") or [])
         if isinstance(st, dict) and isinstance(st.get("stage_id"), str) and st.get("stage_id")
     }
+    if not declared_stage_ids:
+        identity_valid = False
+        errors.append(f"{tag}: entry has no declared stages to bind trace directives against")
 
     if not directives:
         roles_valid = False
@@ -1283,7 +1302,7 @@ def validate_trace_entry(
         if not d_sid or d_sid != r_sid:
             identity_valid = False
             errors.append(f"{tag}: directive stage_id {d_sid!r} != receipt stage_id {r_sid!r}")
-        if declared_stage_ids and d_sid not in declared_stage_ids:
+        if d_sid not in declared_stage_ids:
             identity_valid = False
             errors.append(f"{tag}: trace stage_id {d_sid!r} is not declared on {entry_def!r}")
         if d.get("is_ai_turn"):
@@ -1336,6 +1355,10 @@ def validate_trace_entry(
             if ev_def != entry_def:
                 identity_valid = False
                 errors.append(f"{tag}: event definitionId {ev_def!r} != entry {entry_def!r}")
+            ev_run_id = ev.get("runId")
+            if not isinstance(ev_run_id, str) or ev_run_id != run_id:
+                identity_valid = False
+                errors.append(f"{tag}: event runId {ev_run_id!r} != trace run_id {run_id!r}")
             if ev.get("terminal") is True:
                 gen = ev.get("generation")
                 if not isinstance(gen, int) or isinstance(gen, bool) or gen < 1:

@@ -629,6 +629,43 @@ class TestFlowReviewPublishContract(unittest.TestCase):
             self.assertNotEqual(row["status"], "done", f"Reused trace must not mark {jid} done")
             self.assertEqual(row["status"], "blocked_invalid_evidence")
 
+    def test_12_event_run_id_empty_stages_and_incomplete_terminal_are_rejected(self) -> None:
+        # 1) Unrecognized terminal tokens like `finished: incomplete` must map to None,
+        # while exact FlowRunner tokens (including `kind:reason`) map cleanly.
+        self.assertIsNone(FRP._map_runner_terminal("finished: incomplete"))
+        self.assertIsNone(FRP._map_runner_terminal("finished: complete with errors"))
+        self.assertEqual(FRP._map_runner_terminal("finished: complete"), "completed")
+        self.assertEqual(FRP._map_runner_terminal("finished: escalate:blocked"), "halted")
+        self.assertEqual(FRP._map_runner_terminal("finished: halt:cancelled"), "cancelled")
+        self.assertEqual(FRP._map_runner_terminal("finished: not_delivered"), "halted")
+
+        # 2) Mismatched event runId must fail validation
+        bad_run_id = copy.deepcopy(self.captured_fixture["entries"]["local:adl.triage"])
+        bad_run_id["trace"]["events"][-1]["runId"] = "other-shared-run-id"
+        tc, rv, tv, _ = FRP.validate_trace_entry(
+            bad_run_id,
+            expected_job_id="triage",
+            expected_tier="local",
+            expected_definition_id="adl.triage",
+        )
+        self.assertFalse(tc)
+        self.assertFalse(rv)
+        self.assertFalse(tv)
+
+        # 3) Clearing declared stages must NOT bypass stage membership validation
+        empty_stages = copy.deepcopy(self.captured_fixture["entries"]["local:adl.triage"])
+        empty_stages["stages"] = []
+        tc2, rv2, tv2, _ = FRP.validate_trace_entry(
+            empty_stages,
+            expected_job_id="triage",
+            expected_tier="local",
+            expected_definition_id="adl.triage",
+        )
+        self.assertFalse(tc2)
+        self.assertFalse(rv2)
+        self.assertFalse(tv2)
+
+
 
 
 if __name__ == "__main__":
