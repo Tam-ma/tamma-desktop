@@ -312,8 +312,8 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
                 args: json!({}),
             },
             ToolCall {
-                tool: "mcp.invoke".into(),
-                args: json!({}),
+                tool: "secret.request".into(),
+                args: json!({"secret_name": "DEPLOY_TOKEN", "purpose": "contract test"}),
             },
             ToolCall {
                 tool: "nope".into(),
@@ -376,6 +376,11 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         .unwrap();
     wf.orc_steer_mirror(json!({"sub_thread_id": "st-1", "project_id": "proj", "text": "go"}))
         .unwrap();
+    // No flow to run is said in the chat, and once one can run that notice is over.
+    assert!(wf
+        .say_flows(tamma_workflows::flow_store::Notice::Missing)
+        .unwrap());
+    wf.flows_usable().unwrap();
 
     // D4-6 schedules.
     wf.schedule_create(json!({"schedule_id": "c1", "definition_id": "adl.triage", "trigger": {"kind": "cron", "expr": "*/5 * * * *"}}), "local:test").unwrap();
@@ -1164,9 +1169,6 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // ORC.TOOL.FAILED (see orc_governance).
                         "ORC.START.BAD_ARGUMENTS",
                         "ORC.START.NO_FOLDER",
-                        // A start refused while the thread's requirements run is open, carried
-                        // in ORC.TOOL.DENIED (#529).
-                        "WORKFLOW.START.REQUIREMENTS_OPEN",
                         // Recorded only when a docs step fails after writing (a commit the
                         // secret guard stops); a refused check writes nothing and records no
                         // rollback. Produced by tests/spec_files_guard.rs

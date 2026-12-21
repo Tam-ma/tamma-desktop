@@ -227,7 +227,7 @@ describe("Tamma AI workflow start UI", () => {
     await tammaAi.setEnabled(true);
     // The CLI has enabled cloud planning after the desktop cached a local status.
     tammaAi.status = { ...tammaAi.status!, enabled: false };
-    const send = vi.spyOn(daemon, "sendOrc").mockResolvedValue(null);
+    const send = vi.spyOn(daemon, "enqueueChat").mockResolvedValue(undefined);
     render(Composer);
     const box = screen.getByRole("textbox");
     await userEvent.type(box, "Fix the counter");
@@ -245,7 +245,7 @@ describe("Tamma AI workflow start UI", () => {
 
   it("dismisses an outstanding notice when planning switches back to this computer", async () => {
     await tammaAi.setEnabled(true);
-    const send = vi.spyOn(daemon, "sendOrc").mockResolvedValue(null);
+    const send = vi.spyOn(daemon, "enqueueChat").mockResolvedValue(undefined);
     render(Composer);
     await userEvent.type(screen.getByRole("textbox"), "Fix the counter");
     await userEvent.click(screen.getByRole("button", {name: "Send"}));

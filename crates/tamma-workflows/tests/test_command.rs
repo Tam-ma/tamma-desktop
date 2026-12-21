@@ -1842,6 +1842,52 @@ fn a_plain_yes_to_tammas_question_about_the_checks_starts_the_work() {
     assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
 }
 
+/// #980 review: a yes that waited in the chat queue answers nothing Tamma asked after it was
+/// written, so it never confirms the commands; the same yes written after the question does.
+#[test]
+fn a_waiting_yes_never_confirms_checks_tamma_asked_about_after_it_was_written() {
+    for before in [true, false] {
+        let (h, repo) = Harness::new().with_git();
+        let project = Project::new().undeclared();
+        let (wf, chat) = at_dial_75(&h, &project, &repo);
+        wf.set_chat_queue_runner(Arc::new(|_| {}));
+        let write = || {
+            wf.orc_queue_enqueue(
+                json!({"text": "Yes, confirmed all 3", "project_id": "shop"}),
+                PERSON,
+                None,
+                true,
+            )
+            .unwrap();
+        };
+        if before {
+            write();
+        }
+        say(
+            &chat,
+            &wf,
+            PERSON,
+            "Please build GRID-112.",
+            GRIDCALC_QUESTIONS,
+            vec![],
+        );
+        if !before {
+            write();
+        }
+        chat.queued.lock().unwrap().push(ChatReply {
+            text: "Starting.".into(),
+            tool_calls: vec![gridcalc_start()],
+            provider_instance_id: Some("tamma-chat".into()),
+            output_tokens: 5,
+            models: Default::default(),
+        });
+        wf.orc_queue_drain("shop").unwrap();
+        let confirmed = h.events_of("TEST_COMMAND.START.CONFIRMED").len();
+        let cards = h.events_of("ORC.TOOL.APPROVAL_REQUIRED").len();
+        assert_eq!((confirmed, cards), if before { (0, 1) } else { (1, 0) });
+    }
+}
+
 /// What a chat reply never confirms: a check the person did not name or was not asked about,
 /// one named by Tamma alone (prompt injection reaches Tamma's text, never the person's), one
 /// they negated, one from anyone but the local person, and any start the setting asks about.

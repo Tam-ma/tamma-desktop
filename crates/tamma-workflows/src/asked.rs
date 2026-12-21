@@ -1658,18 +1658,46 @@ fn quoted(text: &str, any_shape: bool) -> Vec<String> {
     out
 }
 
+/// Whether `text` is a wildcard glob pattern (`notify.*`, `/api/*`, `event:*`, `room-*`,
+/// `*.csv`) rather than a literal string a program prints verbatim. Formulas (`=B2*C2`) and
+/// multiplication expressions (`amount * rate`) are not globs.
+fn is_wildcard_glob(text: &str) -> bool {
+    let t = text.trim();
+    if t.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    if let Some(ext) = t.strip_prefix("*.") {
+        return !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+    }
+    let Some(stem) = t.strip_suffix('*') else {
+        return false;
+    };
+    // A separator right before the `*`, after a word character: `notify.*`, `/api/*`, `room-*`.
+    // Require at least one ASCII alphanumeric in `stem` so punctuation-only forms like `--*`
+    // are not treated as globs.
+    stem.bytes().any(|b| b.is_ascii_alphanumeric())
+        && match stem.as_bytes() {
+            [.., prev, b'.' | b'/' | b':' | b'_' | b'-'] => {
+                prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-')
+            }
+            _ => false,
+        }
+}
+
 /// Whether `text` is a pattern for many strings, not one: an ellipsis ("…" or "...") after a
-/// symbol, a digit, a space or the start holds the place of a value ("€… → $…"). One after a
-/// letter ("Saving…") is part of the text. Tabby i20t: AC-29's "€… → $…" was checked as a
-/// string to show, though no page could ever show it.
+/// symbol, a digit, a space or the start holds the place of a value ("€… → $…"), or a wildcard
+/// glob (`notify.*`, `*.csv`). An ellipsis after a letter ("Saving…") is part of the text.
+/// Tabby i20t: AC-29's "€… → $…" was checked as a string to show, though no page could ever
+/// show it.
 fn is_pattern(text: &str) -> bool {
-    [
-        text.match_indices('…').collect::<Vec<_>>(),
-        text.match_indices("...").collect(),
-    ]
-    .concat()
-    .into_iter()
-    .any(|(at, _)| !text[..at].ends_with(char::is_alphabetic))
+    is_wildcard_glob(text)
+        || [
+            text.match_indices('…').collect::<Vec<_>>(),
+            text.match_indices("...").collect(),
+        ]
+        .concat()
+        .into_iter()
+        .any(|(at, _)| !text[..at].ends_with(char::is_alphabetic))
 }
 
 /// Whether quoted text is a format with named placeholders ("<CURRENCY> <amount with two
@@ -2395,19 +2423,37 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         // A failure stated before a colon, then what the program shows ("The last half hour
         // can never be booked: the page says "…""): that string is the bug as it is now, not
         // an ask. An imperative or a modal after the colon still asks ("…: show `…`").
-        if reports_the_failure(&text[start..at]) {
+        // Similarly, bullets under a failure-describing lead-in ("… goes wrong …:") or
+        // diagnostic observation lines/lead-ins ("What we checked: …; the logs show `…`") quote
+        // current symptoms rather than asked outputs unless the string's clause asks for output
+        // (an asking modal, "instead", or an imperative output verb).
+        let clause_before = &text[from..at];
+        let clause_after = &text[end..to];
+        if reports_the_failure(&text[start..at])
+            || lead.is_some_and(|l| {
+                lead_reports_failure(l, &text[start..at], clause_before, clause_after)
+            })
+            || is_diagnostic_observation(
+                lead,
+                observation_scope(text, at),
+                &text[start..at],
+                clause_before,
+                clause_after,
+            )
+        {
             continue;
         }
-        // Commands (`npm run settle`) and HTTP routes (`PATCH /api/groups/:id/expenses/:expenseId`)
-        // are invocations / endpoints rather than program output (see `exact_to_show`'s contract):
+        // Commands (`npm run settle`), HTTP routes (`PATCH /api/groups/:id/expenses/:expenseId`)
+        // and repository file paths (`src/observe.js`) are invocations / endpoints / locations
+        // rather than program output (see `exact_to_show`'s contract):
         // do not inherit an output verb from an earlier clause, require a definite output verb
         // (not `maybe_output` like "writes"/"puts") when governed from before, and require passive
         // phrasing (`\`npm test\` is shown`) when governed from after.
-        let invocation_or_route = is_command(exact) || is_http_route(exact);
+        let not_output = is_command(exact) || is_http_route(exact) || is_repo_file_path(exact);
         let mut before = lower_words(&text[from..at]);
         // A clause that starts with the string ("…, `B` and `C`") reads on from the clause
         // before it: the words that govern that one govern this one.
-        if !invocation_or_route
+        if !not_output
             && before
                 .iter()
                 .all(|w| matches!(w.as_str(), "or" | "and" | "the" | "a" | "an"))
@@ -2428,10 +2474,10 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         // ("`PATCH /api/...` returns 200") is what acts, not what is printed, unless the output
         // word after it is passive ("`npm test` is shown").
         let after = lower_words(&text[end..to]);
-        if asks_output(&before, !invocation_or_route)
+        if asks_output(&before, !not_output)
             || (asks_output(&after, false)
                 && !shows_another(&after)
-                && (!invocation_or_route || output_is_passive(&after)))
+                && (!not_output || output_is_passive(&after)))
         {
             return true;
         }
@@ -2449,6 +2495,38 @@ fn is_bare_number(exact: &str) -> bool {
     let frac = parts.next();
     let all_digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
     parts.next().is_none() && all_digits(whole) && frac.is_none_or(all_digits)
+}
+
+/// Whether `exact` is a relative repository file path (`src/observe.js`,
+/// `docs/legacy-export.md`, `test/app.test.js`) rather than a literal UI/log output string.
+/// Requires a relative directory separator (never leading `/`, so HTTP routes are untouched)
+/// and a known source/doc/data file extension.
+fn is_repo_file_path(exact: &str) -> bool {
+    const EXTS: &[&str] = &[
+        "js", "mjs", "cjs", "ts", "tsx", "jsx", "rs", "py", "go", "rb", "java", "kt", "swift",
+        "cs", "cpp", "cc", "c", "h", "hpp", "svelte", "vue", "html", "css", "scss", "json", "toml",
+        "yaml", "yml", "md", "csv", "sql", "sh", "txt", "xml", "env", "log", "lock", "ini", "cfg",
+        "conf", "out", "err",
+    ];
+    // A leading `/`, a URL (`https://…`) or a space fails the segment check below.
+    if !exact.contains('/') {
+        return false;
+    }
+    let segments: Vec<&str> = exact.split('/').collect();
+    if segments.iter().any(|seg| {
+        seg.is_empty()
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@'))
+    }) {
+        return false;
+    }
+    // `split` yields at least one segment, the file name.
+    let file = segments[segments.len() - 1];
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && EXTS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
 /// Whether `exact` is a command a person runs: a known runner, then at least one argument
@@ -2644,6 +2722,109 @@ fn reports_the_failure(head: &str) -> bool {
     let verb = after.iter().position(|w| output_word(w));
     failure.iter().any(|w| FAILURE.contains(&w.as_str()))
         && verb.is_some_and(|v| v > 0 && !after[..v].iter().any(|w| ASKING.contains(&w.as_str())))
+}
+
+/// Words that turn a quoted symptom into an ask ("it should say `…` instead").
+const SYMPTOM_ASKING: &[&str] = &[
+    "must", "should", "shall", "will", "needs", "need", "please", "instead",
+];
+
+/// Whether the string's clause asks for output rather than reporting a current symptom:
+/// an asking modal/adverb in `head`, `"instead"` in the clause after the quote, or an
+/// imperative output verb starting the string's own clause (`"show \"…\""`).
+fn symptom_clause_asks(head: &str, clause_before: &str, clause_after: &str) -> bool {
+    let head_ws = lower_words(head);
+    if head_ws.iter().any(|w| SYMPTOM_ASKING.contains(&w.as_str())) {
+        return true;
+    }
+    let after_ws = lower_words(clause_after);
+    if after_ws.iter().any(|w| w == "instead") {
+        return true;
+    }
+    let before_ws = lower_words(clause_before);
+    before_ws.first().is_some_and(|w| output_word(w))
+}
+
+/// Whether `lead` introduces a list of bug symptoms ("… goes wrong a few times a week:",
+/// "What breaks:", "Current failures:") rather than a conditional specification ("When
+/// validation fails:", "On failure:"), and the item's clause does not ask for new output.
+fn lead_reports_failure(lead: &str, head: &str, clause_before: &str, clause_after: &str) -> bool {
+    const FAILURE_WORDS: &[&str] = &[
+        "wrong", "broken", "breaks", "fails", "failed", "failing", "failure", "failures", "bug",
+        "bugs", "symptoms",
+    ];
+    const CONDITION_LEADS: &[&str] = &["when", "if", "whenever", "unless", "on"];
+    let lead_ws = lower_words(lead);
+    if lead_ws
+        .first()
+        .is_some_and(|w| CONDITION_LEADS.contains(&w.as_str()))
+    {
+        return false;
+    }
+    if asks_output(&lead_ws, true) || lead_ws.iter().any(|w| SYMPTOM_ASKING.contains(&w.as_str())) {
+        return false;
+    }
+    if !lead_ws.iter().any(|w| FAILURE_WORDS.contains(&w.as_str())) {
+        return false;
+    }
+    !symptom_clause_asks(head, clause_before, clause_after)
+}
+
+/// Slice from the start of the period/newline-delimited sentence containing byte index `at`
+/// (keeping `;` within the same observation so `"What we checked: …; the logs show …"` stays
+/// in scope while a following sentence after `.` or `\n` does not).
+fn observation_scope(text: &str, at: usize) -> &str {
+    let mut start = 0;
+    let chars: Vec<(usize, char)> = text[..at].char_indices().collect();
+    for (k, &(i, c)) in chars.iter().enumerate() {
+        match c {
+            '\n' => start = i + 1,
+            '.' | '!' | '?' => {
+                let mut n = k + 1;
+                while chars.get(n).is_some_and(|&(_, ch)| "\"'”’`)]".contains(ch)) {
+                    n += 1;
+                }
+                if chars.get(n).is_some_and(|&(_, ch)| ch.is_whitespace()) {
+                    start = chars[n].0;
+                }
+            }
+            _ => {}
+        }
+    }
+    &text[start..]
+}
+
+fn has_diagnostic_prefix(text: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "what we checked:",
+        "we checked:",
+        "what we saw:",
+        "we saw:",
+        "what we observed:",
+        "we observed:",
+        "observed:",
+        "what happened:",
+        "symptoms:",
+        "diagnosis:",
+    ];
+    let lower = text.trim_start().to_ascii_lowercase();
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+/// Whether `scope` (the current period/newline sentence) or `lead` is a diagnostic
+/// observation ("What we checked: …; the logs show `…`") rather than an output ask, and the
+/// item's clause does not ask for output.
+fn is_diagnostic_observation(
+    lead: Option<&str>,
+    scope: &str,
+    head: &str,
+    clause_before: &str,
+    clause_after: &str,
+) -> bool {
+    if !has_diagnostic_prefix(scope) && !lead.is_some_and(has_diagnostic_prefix) {
+        return false;
+    }
+    !symptom_clause_asks(head, clause_before, clause_after)
 }
 
 /// The byte index of the last ": " in `text` that is outside a quoted string: `"…"`, `“…”`,
@@ -5121,5 +5302,155 @@ mod tests {
         }
         let formula = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
         assert!(exact_changes(&formula, "All test cases pass with `=B2*C2`.", true).is_empty());
+    }
+
+    #[test]
+    fn wildcard_globs_and_repo_file_paths_do_not_trigger_exact_to_show() {
+        assert!(is_pattern("notify.*"));
+        assert!(is_pattern("/api/*"));
+        assert!(is_pattern("*.csv"));
+        assert!(is_pattern("event:*"));
+        assert!(!is_pattern("=B2*C2"));
+        assert!(!is_pattern("amount * rate"));
+        assert!(!is_pattern("*bold*"));
+
+        assert!(is_repo_file_path("src/observe.js"));
+        assert!(is_repo_file_path("docs/legacy-export.md"));
+        assert!(is_repo_file_path("data/legacy-export.csv"));
+        assert!(is_repo_file_path("data/support/migration-2026-11-03.log"));
+        assert!(!is_repo_file_path("/api/rooms.json"));
+        assert!(!is_repo_file_path("report.csv"));
+        // Each glob shape and each near miss.
+        assert!(is_pattern("room-*"));
+        assert!(is_pattern(" notify.* "));
+        assert!(is_pattern("snake_*"));
+        assert!(!is_pattern("*"));
+        assert!(!is_pattern("*."));
+        assert!(!is_pattern("*.c-s"));
+        assert!(!is_pattern("-*"));
+        assert!(!is_pattern("--*"));
+        assert!(!is_pattern("__*"));
+        assert!(!is_pattern("a.-*"));
+        assert!(!is_pattern("a*b"));
+        assert!(!is_pattern("Prices exclude VAT.*"));
+        assert!(!is_pattern("Required field:*"));
+        // Each path shape and each near miss.
+        assert!(is_repo_file_path("src/App.TSX"));
+        assert!(is_repo_file_path("node_modules/@scope/pkg.json"));
+        assert!(!is_repo_file_path(""));
+        assert!(!is_repo_file_path("https://example.com/a.js"));
+        assert!(!is_repo_file_path("src/my file.js"));
+        assert!(!is_repo_file_path("src//a.js"));
+        assert!(!is_repo_file_path("src/a$.js"));
+        assert!(!is_repo_file_path("src/Makefile"));
+        assert!(!is_repo_file_path("src/.js"));
+        assert!(!is_repo_file_path("assets/logo.png"));
+
+        let ledger = build(&[
+            message(
+                "m1",
+                "- Every request, approval and decline is a notify event in the log (`notify.*`, with the booking id and the team).\n\
+                 - Logs through `src/observe.js`, with the request id; never log titles, request bodies or headers.\n\
+                 - Writes imported rows into `src/store.js`.\n\
+                 - Support has customer reports since release 0.5.0 (log: `data/support/migration-2026-11-03.log`).",
+            ),
+        ]);
+        let asked: Vec<String> = exact_to_show(&ledger, None)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert!(!asked.iter().any(|s| s == "notify.*"), "{asked:?}");
+        assert!(!asked.iter().any(|s| s == "src/observe.js"), "{asked:?}");
+        assert!(!asked.iter().any(|s| s == "src/store.js"), "{asked:?}");
+        assert!(
+            !asked
+                .iter()
+                .any(|s| s == "data/support/migration-2026-11-03.log"),
+            "{asked:?}"
+        );
+
+        // Explicit display verbs or exact marks on a path still work.
+        let explicit = build(&[message(
+            "m2",
+            "The error banner must show `src/observe.js` when setup fails.",
+        )]);
+        let explicit_asked: Vec<String> = exact_to_show(&explicit, None)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert!(
+            explicit_asked.iter().any(|s| s == "src/observe.js"),
+            "{explicit_asked:?}"
+        );
+    }
+
+    #[test]
+    fn bug_symptom_bullets_and_diagnostic_observations_are_not_exact_to_show() {
+        let msg = concat!(
+            "Since the new offices moved in, the Monday rush goes wrong a few times a week:\n",
+            "- meetings that people cancelled come back an hour later, and then cancelling them again says \"no such booking\" or the slot can't be booked.\n",
+            "- if a room is missing it should say \"Room not found\" instead.\n",
+            "\n",
+            "What we checked: `npm run load` passes on a fresh server; the logs show `store.write.slow` warnings at those times, so we suspected the disk.\n",
+            "Show the utilization CSV header `room_id,room_name,week`.\n",
+        );
+        let ledger = build(&[message("m1", msg)]);
+        let asked: Vec<String> = exact_to_show(&ledger, None)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        for not in ["no such booking", "store.write.slow", "npm run load"] {
+            assert!(!asked.contains(&not.to_owned()), "{not}: {asked:?}");
+        }
+        assert!(asked.contains(&"Room not found".to_owned()), "{asked:?}");
+        assert!(
+            asked.contains(&"room_id,room_name,week".to_owned()),
+            "{asked:?}"
+        );
+
+        // Conditional failure lead-ins, imperative bullets, trailing "instead", sentence-scoped
+        // diagnostic lines, and diagnostic lead-ins with bulleted symptoms.
+        let edge_msg = concat!(
+            "When validation fails:\n",
+            "- the form says \"Required field\".\n",
+            "\n",
+            "On failure:\n",
+            "- the banner displays \"Try again\".\n",
+            "\n",
+            "What breaks:\n",
+            "- cancelling again says \"stale slot\" and breaks.\n",
+            "- show \"Booking removed\".\n",
+            "- the page says \"Slot cleared\" instead.\n",
+            "\n",
+            "What we checked: the logs show `disk.slow`. The status badge shows \"Healthy\".\n",
+            "\n",
+            "What we saw:\n",
+            "- the worker logs `queue.stalled`.\n",
+            "- print \"Queue recovered\".\n",
+        );
+        let edge_ledger = build(&[message("m2", edge_msg)]);
+        let edge_asked: Vec<String> = exact_to_show(&edge_ledger, None)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        for dropped in ["stale slot", "disk.slow", "queue.stalled"] {
+            assert!(
+                !edge_asked.contains(&dropped.to_owned()),
+                "{dropped}: {edge_asked:?}"
+            );
+        }
+        for kept in [
+            "Required field",
+            "Try again",
+            "Booking removed",
+            "Slot cleared",
+            "Healthy",
+            "Queue recovered",
+        ] {
+            assert!(
+                edge_asked.contains(&kept.to_owned()),
+                "{kept}: {edge_asked:?}"
+            );
+        }
     }
 }

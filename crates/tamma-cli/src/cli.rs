@@ -60,6 +60,11 @@ pub enum Command {
     Accounts(AccountsArgs),
     /// 5h / weekly / monthly usage and limits per account.
     Quotas(QuotasArgs),
+    /// Usage & limits widget snapshot for OS widgets (macOS, Windows).
+    Widget {
+        #[command(subcommand)]
+        action: WidgetAction,
+    },
     /// Spend ledger (actual / estimated / imputed) and configured budget caps.
     Cost(CostArgs),
     /// What Tamma keeps on this computer and how much room each part takes.
@@ -133,6 +138,12 @@ pub enum Command {
     Attach(AttachArgs),
     /// Open TammaDesktop on a workflow (or the inbox).
     Desktop(DesktopArgs),
+    /// Flow definitions: check a folder of them, or print this engine's catalog. Runs offline,
+    /// with no daemon and no state root.
+    Flow {
+        #[command(subcommand)]
+        action: FlowAction,
+    },
     /// Tamma AI (paid): mode switch, sign-in, device key and remote Brain workflow runs.
     /// Free mode (the default) keeps everything local and never contacts the Brain.
     Ai {
@@ -594,6 +605,19 @@ pub struct QuotasArgs {
     /// Limit to one provider instance.
     #[arg(long, value_name = "ID")]
     pub instance: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WidgetAction {
+    /// Output the content-free WidgetSnapshotV1 payload (refreshes cache when --refresh is set).
+    Snapshot(WidgetSnapshotArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WidgetSnapshotArgs {
+    /// Request a quiet (non-model) probe of stale accounts before emitting the snapshot.
+    #[arg(long)]
+    pub refresh: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1202,6 +1226,24 @@ pub struct AttachArgs {
     /// Verify the attachment and print it instead of opening the TUI.
     #[arg(long)]
     pub no_tui: bool,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum FlowAction {
+    /// Check folders of `<id>/<major.minor.patch>.json` definitions. Exit 0: no findings;
+    /// 1: findings; 2: a folder or index could not be read. Output names ids, versions,
+    /// hashes and JSON pointers, never a definition's values.
+    Check {
+        /// Folders to check, merged (an id in two of them is a finding).
+        #[arg(required = true, value_name = "FOLDER")]
+        folders: Vec<PathBuf>,
+        /// What was published before: a folder like the ones checked, or a store index.
+        /// Repeat to merge several. Published versions must be here unchanged.
+        #[arg(long, value_name = "FOLDER|INDEX")]
+        against: Vec<PathBuf>,
+    },
+    /// Print the engine API version, the definition schema and the action catalog.
+    Engine,
 }
 
 #[derive(Debug, Args)]

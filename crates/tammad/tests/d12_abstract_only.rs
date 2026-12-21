@@ -227,27 +227,9 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
     assert_eq!(wire.requests().len(), 2 * p1_p2_calls, "P2 calls");
     let before_p3 = wire.requests().len();
 
-    // 3. P3 (model size): MARKER in task prompt -> sends only abstract ModelSizeState.
+    // 3. P3 (model size) is unconditionally removed (D15-5 / Owner Rule 3):
+    //    `provider.routing.select` must make zero Jev calls even with P3 enabled.
     jev.enable_only("P3");
-    wire.on(
-        "POST",
-        "/systemone",
-        HttpResponse::json(
-            200,
-            &json!({
-                "model": MODEL,
-                "usage": {"input_tokens": 50},
-                "answers": {
-                    "complexity": {
-                        "type": "score",
-                        "score": 0.2,
-                        "confidence": 0.9,
-                        "probabilities": {"0": 0.8, "1": 0.2}
-                    }
-                }
-            }),
-        ),
-    );
     c.call(
         "provider.account.register",
         json!({"instance_id": "primary", "driver": "claude", "account_home": "isolated", "models": ["mini", "max"]}),
@@ -269,20 +251,22 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
     )
     .await
     .unwrap();
-    c.call(
-        "provider.routing.select",
-        json!({
-            "workflow_id": "wf-p3",
-            "role": "implementer",
-            "task": format!("Rewrite src/{MARKER}/engine.rs to handle {MARKER} safely")
-        }),
-    )
-    .await
-    .unwrap();
+    let selected = c
+        .call(
+            "provider.routing.select",
+            json!({
+                "workflow_id": "wf-p3",
+                "role": "implementer",
+                "task": format!("Rewrite src/{MARKER}/engine.rs to handle {MARKER} safely")
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected["selected"]["model"], "max");
     assert_eq!(
         wire.requests().len() - before_p3,
-        1,
-        "P3 should record 1 request"
+        0,
+        "P3 is removed (D15-5) and must record 0 requests"
     );
 
     // 4. P4 (approvals): Bash command arguments, MCP tool name, AND non-MCP custom tool name containing MARKER.
@@ -360,7 +344,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
     );
     assert_eq!(
         wire.requests().len() - before_p3,
-        4,
+        3,
         "P4 should record 3 requests (shell + mcp + custom tool)"
     );
 
@@ -416,7 +400,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
     common::assert_ended(&wf_p5);
     assert_eq!(
         wire.requests().len() - before_p3,
-        5,
+        4,
         "P5 should record 1 request"
     );
 
@@ -466,7 +450,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
     assert_eq!(wf_p6["status"], "failed");
     assert_eq!(
         wire.requests().len() - before_p3,
-        6,
+        5,
         "P6 should record 1 request"
     );
 
@@ -523,7 +507,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
     .unwrap();
     assert_eq!(
         wire.requests().len() - before_p3,
-        7,
+        6,
         "P7 should record 1 request"
     );
 
@@ -601,7 +585,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
     );
     assert_eq!(
         wire.requests().len() - before_p3,
-        8,
+        7,
         "acting JevDecider should record 1 request"
     );
     let reqs = wire.requests();
@@ -675,7 +659,6 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
         [
             "approval",
             "failure_triage",
-            "model_size",
             "module",
             "notification",
             "review_triage"
@@ -683,7 +666,7 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
         .into_iter()
         .map(str::to_owned)
         .collect(),
-        "every active Jev decision point must be exercised"
+        "every active Jev decision point must be exercised (P3 model_size removed in D15-5)"
     );
     assert!(
         saw_external_tool,
@@ -729,7 +712,7 @@ async fn full_mode_sends_real_context_only_as_untrusted_data() {
             with_context.insert(kind);
         }
     }
-    // P1–P7 each sent the real context.
+    // Active points (P1, P2, P4–P7; P3 model_size removed in D15-5) each sent the real context.
     assert_eq!(
         with_context,
         [
@@ -737,7 +720,6 @@ async fn full_mode_sends_real_context_only_as_untrusted_data() {
             "chat_intent",
             "clarity",
             "failure_triage",
-            "model_size",
             "notification",
             "review_triage"
         ]

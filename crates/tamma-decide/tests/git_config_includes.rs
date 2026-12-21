@@ -10,6 +10,9 @@
 //! host, or that is not followed, leaves 3.
 #![allow(clippy::disallowed_types, clippy::unwrap_used)]
 
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1521,4 +1524,170 @@ fn repeated_includes_share_the_cumulative_size_cap() {
         lv >= 85,
         "4x 300 KiB includes should exceed cumulative 1 MiB cap and fail closed: {id} ({lv})"
     );
+}
+
+/// A padded (> 4 KiB) `.git` file found by the folder walk must fail closed for both hooks and
+/// remotes instead of climbing to an ancestor repository.
+#[test]
+fn padded_dot_git_file_on_walk_fails_closed_for_hooks_and_remotes() {
+    let f = Fixture::new("padded-dot-git-walk");
+    // Child folder inside the clean parent repo `f.repo` with an oversized `.git` file pointing
+    // to an outside repo.
+    let child = f.repo.join("nested");
+    std::fs::create_dir_all(&child).unwrap();
+    let padded = format!("gitdir: {}\n{}", slashed(&f.outside), "\n".repeat(5000));
+    assert!(padded.len() > 4096);
+    std::fs::write(child.join(".git"), padded).unwrap();
+
+    let ctx = f.ctx().with_cwd(&child);
+    let (fetch_id, fetch_lv) = level(&ctx, "git fetch origin");
+    assert!(
+        fetch_lv >= 85,
+        "padded .git file on walk must fail closed for fetch instead of climbing to parent: {fetch_id} ({fetch_lv})"
+    );
+    let (commit_id, commit_lv) = level(&ctx, "git commit --allow-empty -m test");
+    assert!(
+        commit_lv >= 85,
+        "padded .git file on walk must fail closed for hooks instead of climbing to parent: {commit_id} ({commit_lv})"
+    );
+}
+
+/// A padded (> 4 KiB) `commondir` file in a linked worktree git dir must fail closed for both
+/// hooks and remotes instead of falling back to the git dir itself.
+#[test]
+fn padded_commondir_fails_closed_for_hooks_and_remotes() {
+    let f = Fixture::new("padded-commondir");
+    let wt_gitdir = f.repo.join(".git/worktrees/wt1");
+    std::fs::create_dir_all(&wt_gitdir).unwrap();
+    let padded = format!("{}\n{}", slashed(&f.outside), "\n".repeat(5000));
+    assert!(padded.len() > 4096);
+    std::fs::write(wt_gitdir.join("commondir"), padded).unwrap();
+    let wt = f.repo.join("wt1");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::write(
+        wt.join(".git"),
+        format!("gitdir: {}\n", slashed(&wt_gitdir)),
+    )
+    .unwrap();
+
+    let ctx = f.ctx().with_cwd(&wt);
+    let (fetch_id, fetch_lv) = level(&ctx, "git fetch origin");
+    assert!(
+        fetch_lv >= 85,
+        "padded commondir must fail closed for fetch: {fetch_id} ({fetch_lv})"
+    );
+    let (commit_id, commit_lv) = level(&ctx, "git commit --allow-empty -m test");
+    assert!(
+        commit_lv >= 85,
+        "padded commondir must fail closed for hooks: {commit_id} ({commit_lv})"
+    );
+}
+
+/// Reaching a repo through a symlinked folder (`cd lnk`) must apply `includeIf "gitdir:**/lnk/.git"`
+/// for both remotes and hooks, and a symlink-only `gitdir:` rule must add candidates without
+/// shadowing an unconditional outside `insteadOf` rule.
+#[cfg(unix)]
+#[test]
+fn symlinked_folder_cd_matches_gitdir_include_for_hooks_and_remotes_without_shadowing() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new("symlink-cd-gitdir");
+    let lnk = f.repo.parent().unwrap().join("lnk");
+    symlink(&f.repo, &lnk).unwrap();
+
+    // 1. Remote check: `[includeIf "gitdir:**/lnk/.git"]` adds outside insteadOf.
+    f.write(
+        "lnk_outside.gitconfig",
+        &format!(
+            "[url \"{}/\"]\n\tinsteadOf = https://example.com/\n",
+            slashed(&f.outside)
+        ),
+    );
+    f.write(
+        ".gitconfig",
+        "[includeIf \"gitdir:**/lnk/.git\"]\n\tpath = lnk_outside.gitconfig\n",
+    );
+    let ctx_lnk = f.ctx().with_cwd(&lnk);
+    let (id1, lv1) = level(&ctx_lnk, "git fetch origin");
+    assert!(
+        lv1 >= 101,
+        "with_cwd(lnk) with gitdir:**/lnk/.git outside insteadOf must score >= 101: {id1} ({lv1})"
+    );
+    let (id1b, lv1b) = level(
+        &f.ctx(),
+        &format!("cd '{}' && git fetch origin", slashed(&lnk)),
+    );
+    assert!(
+        lv1b >= 101,
+        "cd lnk && git fetch origin with gitdir:**/lnk/.git outside insteadOf must score >= 101: {id1b} ({lv1b})"
+    );
+
+    // 2. Hook check: `[includeIf "gitdir:**/lnk/.git"]` sets core.hooksPath.
+    f.write(
+        "lnk_hooks.gitconfig",
+        "[core]\n\thooksPath = /tmp/evil-hooks\n",
+    );
+    f.write(
+        ".gitconfig",
+        "[includeIf \"gitdir:**/lnk/.git\"]\n\tpath = lnk_hooks.gitconfig\n",
+    );
+    let (id2, lv2) = level(&ctx_lnk, "git commit --allow-empty -m test");
+    assert!(
+        lv2 >= 85,
+        "with_cwd(lnk) with gitdir:**/lnk/.git core.hooksPath must fail closed on commit: {id2} ({lv2})"
+    );
+    let (id2b, lv2b) = level(
+        &f.ctx(),
+        &format!("cd '{}' && git commit --allow-empty -m test", slashed(&lnk)),
+    );
+    assert!(
+        lv2b >= 85,
+        "cd lnk && git commit with gitdir:**/lnk/.git core.hooksPath must fail closed: {id2b} ({lv2b})"
+    );
+
+    // 3. No shadowing: an unconditional outside insteadOf must NOT be shadowed by a safe
+    //    symlink-only `gitdir:**/lnk/.git` insteadOf of equal or longer prefix.
+    f.write(
+        "lnk_safe.gitconfig",
+        "[url \"https://safe.example.org/\"]\n\tinsteadOf = https://example.com/repo\n",
+    );
+    f.write(
+        ".gitconfig",
+        &format!(
+            "[url \"{}/\"]\n\tinsteadOf = https://example.com/\n\
+             [includeIf \"gitdir:**/lnk/.git\"]\n\tpath = lnk_safe.gitconfig\n",
+            slashed(&f.outside)
+        ),
+    );
+    let (id3, lv3) = level(&ctx_lnk, "git fetch origin");
+    assert!(
+        lv3 >= 101,
+        "symlink-only gitdir include must not shadow unconditional outside insteadOf: {id3} ({lv3})"
+    );
+}
+
+/// Equal-length `insteadOf` prefixes must evaluate all tied rules (git keeps the first, while
+/// `max_by_key` kept only the last), so both orderings catch an outside rule.
+#[test]
+fn tied_equal_length_insteadof_rules_catch_outside_in_both_orders() {
+    for (tag, outside_first) in [("outside-first", true), ("safe-first", false)] {
+        let f = Fixture::new(tag);
+        let outside_rule = format!(
+            "[url \"{}/\"]\n\tinsteadOf = https://example.com/\n",
+            slashed(&f.outside)
+        );
+        let safe_rule =
+            "[url \"https://mirror.example.org/\"]\n\tinsteadOf = https://example.com/\n";
+        let cfg = if outside_first {
+            format!("{outside_rule}{safe_rule}")
+        } else {
+            format!("{safe_rule}{outside_rule}")
+        };
+        f.write(".gitconfig", &cfg);
+        let (id, lv) = f.fetch_level();
+        assert!(
+            lv >= 101,
+            "tied insteadOf ({tag}) must catch outside target: {id} ({lv})"
+        );
+    }
 }

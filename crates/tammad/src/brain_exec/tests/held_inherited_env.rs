@@ -172,6 +172,8 @@ async fn an_inherited_git_dir_blocks_a_recovered_commit() {
                 started_at: None,
                 deadline: None,
                 decision_key: Some(gate.decision_key()),
+                out_of_time: None,
+                outside_allowlist: false,
             },
             || false,
         )
@@ -237,12 +239,16 @@ async fn a_steps_approvals_read_the_environment_the_agent_was_launched_with() {
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: vec![],
     };
     let call = ExactCall::ProviderTurn {
         role: Role::Implementer,
         tier: ModelTier::Balanced,
         allowed_tools: vec!["read_file".into(), "edit_file".into(), "bash".into()],
         max_turns: Some(8),
+        skill: None,
     };
     let step = |run_id: &str, name: &str| {
         w.account
@@ -324,6 +330,8 @@ async fn a_recovered_denial_is_steered_with_the_launchs_environment() {
                 started_at: None,
                 deadline: None,
                 decision_key: Some(gate.decision_key()),
+                out_of_time: None,
+                outside_allowlist: false,
             },
             || false,
         )

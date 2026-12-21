@@ -1905,7 +1905,8 @@ pub fn test_markers(text: &str) -> u32 {
 }
 
 /// The worktree's changed files with a hash of each one's content (`git status`, untracked
-/// files included, paths relative to the worktree). A deleted file hashes as `deleted`.
+/// files included, paths relative to the worktree). A deleted file hashes as `deleted`, and so
+/// does a nested repository that changed.
 pub fn dirty_files(git: &tamma_git::Git, root: &Path) -> Vec<(String, String)> {
     let Ok(out) = git
         .cmd(root)
@@ -1928,6 +1929,10 @@ pub fn dirty_files(git: &tamma_git::Git, root: &Path) -> Vec<(String, String)> {
             Err(_) => "deleted".to_owned(),
         };
         files.insert(path, hash);
+    }
+    // `git status` does not look inside nested repositories (their own settings name programs).
+    for nested in tamma_git::nested::changed(git, root, true).unwrap_or_default() {
+        files.insert(nested.to_string_lossy().into_owned(), "deleted".to_owned());
     }
     files.into_iter().collect()
 }
@@ -8898,6 +8903,44 @@ mod tests {
             !ran.exists(),
             "the checkout's own `remote.origin.uploadpack` ran during an n/a check"
         );
+    }
+
+    /// [`dirty_files`] names a nested repository edited inside, and never runs its filter.
+    #[cfg(unix)]
+    #[test]
+    fn dirty_files_names_an_edited_nested_repository_without_running_its_filter() {
+        let repo = Repo::new(&[("a.txt", "a\n")]);
+        let nested = repo.dir.path().join("n");
+        std::fs::create_dir(&nested).unwrap();
+        let g = |at: &Path, args: &[&str]| {
+            let out = repo.git.cmd(at).checkpoint_identity().args(args).run();
+            out.unwrap();
+        };
+        g(&nested, &["init", "-q"]);
+        std::fs::write(nested.join(".gitattributes"), "*.x filter=own\n").unwrap();
+        std::fs::write(nested.join("v.x"), "v\n").unwrap();
+        g(&nested, &["add", "-A"]);
+        g(&nested, &["commit", "-q", "-m", "nested"]);
+        g(repo.dir.path(), &["add", "n"]);
+        g(repo.dir.path(), &["commit", "-q", "-m", "track n"]);
+        assert!(super::dirty_files(&repo.git, repo.dir.path()).is_empty());
+
+        let keep = tempfile::tempdir().unwrap();
+        let (prog, ran) = marker_program(keep.path(), "clean", "cat");
+        g(
+            &nested,
+            &["config", "filter.own.clean", &prog.to_string_lossy()],
+        );
+        // As long as before, so git has to read it, through the filter, to see the edit.
+        std::fs::write(nested.join("v.x"), "e\n").unwrap();
+        assert_eq!(
+            super::dirty_files(&repo.git, repo.dir.path()),
+            [("n".to_owned(), "deleted".to_owned())]
+        );
+        assert!(!ran.exists(), "the nested repository's filter ran");
+        // Control: git inside it does run it.
+        g(&nested, &["status", "--porcelain"]);
+        assert!(ran.exists());
     }
 
     /// A repository the agent made inside the checkout (a gitlink once added) is dirty-checked by

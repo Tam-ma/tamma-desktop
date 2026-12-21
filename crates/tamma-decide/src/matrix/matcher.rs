@@ -69,6 +69,28 @@ enum TreeWalkOutcome {
 enum IndexCheckOutcome {
     Clean,
     MayContainSensitive,
+    /// The scan stopped at the walk deadline: it may hold a secret file, and time is why.
+    TimedOut,
+}
+
+/// How a git config file read ended ([`parse_git_config_into`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitConfigRead {
+    Clean,
+    /// Unreadable, too large, an `[include]`, or malformed: fails closed.
+    FailedClosed,
+    /// Stopped at the walk deadline: fails closed, and time is why.
+    TimedOut,
+}
+
+impl GitConfigRead {
+    /// Whether the read fails closed, recording in `ctx` a read that stopped at its deadline.
+    fn failed_closed_in(self, ctx: &MatchContext) -> bool {
+        if self == Self::TimedOut {
+            ctx.note_out_of_time(OutOfTime::GitConfigRead);
+        }
+        self != Self::Clean
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,14 +184,54 @@ struct PathEvalState {
     canon_suffix_cache: FastMap<std::ffi::OsString, Option<PathBuf>>,
     /// Whether a path escapes a root by a link ([`escapes_root_via_symlink`]).
     escapes_cache: FastMap<[std::ffi::OsString; 3], bool>,
-    /// The repository each folder is in ([`resolve_git_repo_for_dir`]).
-    git_repo_cache: FastMap<std::ffi::OsString, Option<GitRepoInfo>>,
+    /// The repository each folder is in ([`resolve_git_repo_lookup_for_dir`]).
+    git_repo_cache: FastMap<std::ffi::OsString, GitRepoLookup>,
     /// The rules matched against a whole command, for one matrix ([`whole_bash_rules`]).
     whole_bash_rules: Option<(usize, RuleIndexes)>,
     total_tree_walk_entries: usize,
     /// When the walks of this classification must stop, together: set by the first walk to
     /// `ctx.walk_budget` from then.
-    walk_deadline: Option<std::time::Instant>,
+    walk_deadline: Option<WalkDeadline>,
+}
+
+/// When a classification's walks must stop, together ([`MatchContext::walk_deadline_from_now`]).
+#[derive(Debug, Clone)]
+struct WalkDeadline {
+    at: std::time::Instant,
+    /// Test fixtures only ([`MatchContext::with_walk_deadline_after_checks`]): how many more
+    /// checks pass before the deadline does, whatever the clock says. Not in shipped builds.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    checks_left: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl WalkDeadline {
+    /// A deadline at `at`, read from the clock.
+    fn at(at: std::time::Instant) -> Self {
+        Self {
+            at,
+            #[cfg(any(test, feature = "test-fixtures"))]
+            checks_left: None,
+        }
+    }
+
+    /// Whether the deadline has passed. In a shipped build, exactly `now >= at`.
+    fn passed(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        if let Some(left) = &self.checks_left {
+            use std::sync::atomic::Ordering::SeqCst;
+            let mut n = left.load(SeqCst);
+            loop {
+                let Some(next) = n.checked_sub(1) else {
+                    return true;
+                };
+                match left.compare_exchange_weak(n, next, SeqCst, SeqCst) {
+                    Ok(_) => return false,
+                    Err(now) => n = now,
+                }
+            }
+        }
+        std::time::Instant::now() >= self.at
+    }
 }
 
 impl PathEvalState {
@@ -316,6 +378,9 @@ pub struct MatchContext {
     /// `path_is_inside_state_root` and `classify_unix_socket` reject symlink aliases and `..`
     /// components that canonicalization would otherwise erase.
     raw_run_root: Option<PathBuf>,
+    /// Pre-canonicalization `cwd` spelling passed to [`Self::with_cwd`] (for `includeIf "gitdir:"`
+    /// matching against symlinked working directories).
+    raw_cwd: Option<PathBuf>,
     /// Pre-canonicalization `scratch_root` spelling passed to [`Self::with_scratch_root`].
     raw_scratch_root: Option<PathBuf>,
     /// Pre-canonicalization `read_roots` spellings passed to [`Self::with_read_roots`].
@@ -328,9 +393,48 @@ pub struct MatchContext {
     /// Test builds only: a shipped build always uses `MAX_WALK_DURATION`.
     #[cfg(any(test, feature = "test-fixtures"))]
     walk_budget: std::time::Duration,
+    /// Test fixtures only: the walk deadline passes after this many checks of it
+    /// ([`Self::with_walk_deadline_after_checks`]).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    walk_deadline_checks: Option<usize>,
     /// Optional tighter walk cap for latency-bounded paths (e.g. held tool-call rules gate).
     /// Can only shorten the walk budget; never exceeds `MAX_WALK_DURATION`.
     walk_cap: Option<std::time::Duration>,
+    /// The first check that stopped at its walk deadline ([`OutOfTime`]). Shared by every clone,
+    /// so it outlives each classification's fresh [`PathEvalState`]: build one context per
+    /// request to read it for that request.
+    out_of_time: Arc<std::sync::OnceLock<OutOfTime>>,
+}
+
+/// A check that stopped at the walk deadline before it finished. Its answer then fails closed
+/// (a walk reads as escaping, a git file as unreadable, the index as holding a secret), so
+/// a call a quiet machine allows can be refused on a busy one. [`MatchContext::out_of_time`]
+/// tells the caller the refusal is about time, not the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutOfTime {
+    /// The walk for links that leave the folder (reading a directory).
+    LinkWalk,
+    /// The walk of a folder's files (secret files, ignored files).
+    FolderWalk,
+    /// The repository's `packed-refs`.
+    GitRefsRead,
+    /// The repository's or the person's git settings.
+    GitConfigRead,
+    /// The scan of the git index for secret files.
+    GitIndexCheck,
+}
+
+impl OutOfTime {
+    /// A short name for the check, for messages and audit rows.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LinkWalk => "link walk",
+            Self::FolderWalk => "folder walk",
+            Self::GitRefsRead => "git refs read",
+            Self::GitConfigRead => "git config read",
+            Self::GitIndexCheck => "git index check",
+        }
+    }
 }
 
 impl Default for MatchContext {
@@ -372,6 +476,7 @@ impl Default for MatchContext {
             git_dirs_tainted: false,
             eval_state: Arc::new(Mutex::new(PathEvalState::default())),
             raw_run_root: None,
+            raw_cwd: None,
             raw_scratch_root: None,
             raw_read_roots: Vec::new(),
             #[cfg(test)]
@@ -379,7 +484,10 @@ impl Default for MatchContext {
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
             #[cfg(any(test, feature = "test-fixtures"))]
             walk_budget: MAX_WALK_DURATION,
+            #[cfg(any(test, feature = "test-fixtures"))]
+            walk_deadline_checks: None,
             walk_cap: None,
+            out_of_time: Arc::new(std::sync::OnceLock::new()),
         }
     }
 }
@@ -422,7 +530,9 @@ impl MatchContext {
     }
 
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
-        self.cwd = Some(canonicalize_if_exists(cwd.into()));
+        let raw = cwd.into();
+        self.raw_cwd = Some(raw.clone());
+        self.cwd = Some(canonicalize_if_exists(raw));
         self
     }
 
@@ -465,6 +575,16 @@ impl MatchContext {
         self
     }
 
+    /// Tests that reach a check's time-out inside its loop: each classification's walk
+    /// deadline passes after `checks` checks of it, whatever the clock says, so a test picks
+    /// which check stops. Not in shipped builds (the `test-fixtures` feature).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[doc(hidden)]
+    pub fn with_walk_deadline_after_checks(mut self, checks: usize) -> Self {
+        self.walk_deadline_checks = Some(checks);
+        self
+    }
+
     /// Tightens the recursive walk deadline for latency-bounded paths (e.g. the 100 ms
     /// held-call rules gate). Can only shorten the budget; never exceeds `MAX_WALK_DURATION`.
     pub fn with_walk_cap(mut self, cap: std::time::Duration) -> Self {
@@ -474,23 +594,29 @@ impl MatchContext {
 
     /// The deadline for walks that start now.
     #[cfg(any(test, feature = "test-fixtures"))]
-    fn walk_deadline_from_now(&self) -> std::time::Instant {
+    fn walk_deadline_from_now(&self) -> WalkDeadline {
         let now = std::time::Instant::now();
         let budget = match self.walk_cap {
             Some(cap) => self.walk_budget.min(cap),
             None => self.walk_budget,
         };
-        now.checked_add(budget)
-            .unwrap_or_else(|| now + MAX_WALK_DURATION)
+        let mut deadline = WalkDeadline::at(
+            now.checked_add(budget)
+                .unwrap_or_else(|| now + MAX_WALK_DURATION),
+        );
+        deadline.checks_left = self
+            .walk_deadline_checks
+            .map(|n| Arc::new(std::sync::atomic::AtomicUsize::new(n)));
+        deadline
     }
 
     /// The deadline for walks that start now.
     #[cfg(not(any(test, feature = "test-fixtures")))]
-    fn walk_deadline_from_now(&self) -> std::time::Instant {
+    fn walk_deadline_from_now(&self) -> WalkDeadline {
         let budget = self
             .walk_cap
             .map_or(MAX_WALK_DURATION, |cap| cap.min(MAX_WALK_DURATION));
-        std::time::Instant::now() + budget
+        WalkDeadline::at(std::time::Instant::now() + budget)
     }
 
     /// Returns a fresh working clone with canonicalized existing roots and a clean per-call cache/budget.
@@ -498,6 +624,9 @@ impl MatchContext {
         let mut c = self.clone();
         if c.raw_run_root.is_none() {
             c.raw_run_root = c.run_root.clone();
+        }
+        if c.raw_cwd.is_none() {
+            c.raw_cwd = c.cwd.clone();
         }
         if c.raw_scratch_root.is_none() {
             c.raw_scratch_root = c.scratch_root.clone();
@@ -519,6 +648,36 @@ impl MatchContext {
         c.xdg_config_home = c.xdg_config_home.map(canonicalize_if_exists);
         c.eval_state = Arc::new(Mutex::new(PathEvalState::default()));
         c
+    }
+
+    /// The first check of this context's classifications that stopped at its walk deadline, if
+    /// any. A context built for one request answers for that request.
+    pub fn out_of_time(&self) -> Option<OutOfTime> {
+        self.out_of_time.get().copied()
+    }
+
+    /// This context, recording the checks that stop at their deadline where `other` does, so
+    /// a caller that classifies one request on several contexts reads them all from one.
+    #[must_use]
+    pub fn sharing_out_of_time_with(mut self, other: &MatchContext) -> Self {
+        self.out_of_time = Arc::clone(&other.out_of_time);
+        self
+    }
+
+    /// Records that `check` stopped at the walk deadline (the first such check is kept).
+    fn note_out_of_time(&self, check: OutOfTime) {
+        let _ = self.out_of_time.set(check);
+    }
+
+    /// Whether `deadline` has passed, recording `check` as stopped by it when it has. Call it
+    /// only where the check stops because the deadline passed.
+    #[must_use]
+    fn note_if_past(&self, deadline: &WalkDeadline, check: OutOfTime) -> bool {
+        let past = deadline.passed();
+        if past {
+            self.note_out_of_time(check);
+        }
+        past
     }
 
     fn is_path_budget_exceeded(&self) -> bool {
@@ -852,6 +1011,10 @@ pub struct Classification {
 /// Stable code for a shell part whose program, or program and subcommand, the command map does
 /// not know. The part fails closed: it asks at every dial value and counts as a failure.
 pub const ACTION_MISSING: &str = "ACTION.MISSING";
+
+/// The action a classification fails closed as when it can't name the call: a check that
+/// stopped (out of time, over its budget) or a call no rule knows. It asks at every dial value.
+pub const UNKNOWN_ACTION: &str = "unknown";
 
 /// The action id for a shell structure that cannot be reduced to known parts.
 pub const SHELL_OPAQUE: &str = "shell.opaque";
@@ -1401,7 +1564,7 @@ fn unknown_classification(parts: u16) -> Classification {
     traits.insert(ActionTrait::UnknownAction);
     traits.insert(ActionTrait::AlwaysHuman);
     Classification {
-        action_id: "unknown".to_owned(),
+        action_id: UNKNOWN_ACTION.to_owned(),
         about: "Unknown action".to_owned(),
         level: ALWAYS_HUMAN,
         shipped_level: ALWAYS_HUMAN,
@@ -3147,6 +3310,30 @@ fn windows_file_name_for_protection(name: &str) -> &str {
         .next()
         .unwrap_or(name)
         .trim_end_matches(['.', ' '])
+}
+
+/// Rewrites every normal component of `path` with [`windows_file_name_for_protection`] so
+/// folder-based secret checks (`~/.ssh./authorized_keys`, `.aws /config`, `.kube./config::$DATA`)
+/// see the same names Windows resolves on disk. This spelling never establishes scope.
+fn windows_path_for_protection(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => match part.to_str() {
+                Some(s) => {
+                    let cleaned = windows_file_name_for_protection(s);
+                    if cleaned.is_empty() {
+                        out.push(part);
+                    } else {
+                        out.push(cleaned);
+                    }
+                }
+                None => out.push(part),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn windows_protection_spelling(path: &str) -> &str {
@@ -6623,7 +6810,7 @@ fn classify_bash(
     // Why the reader left the script unread, for an opaque part of the older reading it keeps.
     let mut reader_cause = None;
     if let Some((action_id, part, reason, cause)) = unsupported {
-        if whole.level < ALWAYS_HUMAN || whole.action_id == "unknown" {
+        if whole.level < ALWAYS_HUMAN || whole.action_id == UNKNOWN_ACTION {
             let opaque = cause.map(|c| (c, Some(command)));
             return unreadable_opaque(matrix, resolver, action_id, part, reason, opaque);
         }
@@ -7549,8 +7736,10 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
     let Some(start) = ctx.cwd.as_deref().or(ctx.run_root.as_deref()) else {
         return true;
     };
-    let Some(repo) = resolve_git_repo_for_dir(start, ctx) else {
-        return false;
+    let repo = match resolve_git_repo_lookup_for_dir(start, ctx) {
+        GitRepoLookup::Found(repo) => repo,
+        GitRepoLookup::None => return false,
+        GitRepoLookup::Unknown => return true,
     };
     if ctx
         .run_root
@@ -7675,15 +7864,16 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
     // `~/` in an include is the shell's home: each it may have is weighed.
     files.iter().any(|f| {
         homes
             .iter()
-            .any(|h| git_config_may_set_hooks_path(f, &repo, ctx, h.as_deref(), walk_deadline))
+            .any(|h| git_config_may_set_hooks_path(f, &repo, ctx, h.as_deref(), &walk_deadline))
     })
 }
 
@@ -7697,7 +7887,7 @@ fn git_config_may_set_hooks_path(
     repo: &GitRepoInfo,
     ctx: &MatchContext,
     home: Option<&Path>,
-    walk_deadline: std::time::Instant,
+    walk_deadline: &WalkDeadline,
 ) -> bool {
     let mut includes = GitConfigIncludes::for_repo(repo, ctx, walk_deadline);
     includes.home = home;
@@ -7711,11 +7901,13 @@ fn git_config_may_set_hooks_path(
         &mut Vec::new(),
         walk_deadline,
         &mut includes,
-    );
+    )
+    .failed_closed_in(ctx);
     if !failed && !git_config_includes_writable(&includes, ctx) {
         return includes.saw_hooks_path;
     }
-    if std::time::Instant::now() >= walk_deadline {
+    if walk_deadline.passed() {
+        ctx.note_out_of_time(OutOfTime::GitConfigRead);
         return true;
     }
     let meta = match super::host_disk::metadata(path) {
@@ -7928,7 +8120,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
     });
     let shape_subcommand_given = shape.subcommand.is_some();
     let fallback = matches!(cls.matched_by, MatchedBy::Fallback)
-        && (is_r3_fallback_action(&cls.action_id) || cls.action_id == "unknown");
+        && (is_r3_fallback_action(&cls.action_id) || cls.action_id == UNKNOWN_ACTION);
     // An env prefix or an elevated wrapper disqualifies the map but is not opaque: it keeps the
     // fallback's own level. Only text the pass cannot read (eval, `sh -c "$X"`, grammar it
     // refuses) is `shell.opaque`.
@@ -7941,7 +8133,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
             .action_by_id(SHELL_OPAQUE)
             .map_or(cls.level, |a| a.level)
             .max(cls.level);
-        let id = if lvl > cls.level || cls.action_id != "unknown" {
+        let id = if lvl > cls.level || cls.action_id != UNKNOWN_ACTION {
             SHELL_OPAQUE.to_owned()
         } else {
             cls.action_id.clone()
@@ -7956,7 +8148,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
         )
     {
         (cls.action_id.clone(), cls.level, ACTION_MISSING.to_owned())
-    } else if cls.action_id == "unknown" {
+    } else if cls.action_id == UNKNOWN_ACTION {
         // Where it runs or what it touches is unknown (a `cd` to a computed folder): 101.
         (cls.action_id.clone(), cls.level, "unknown".to_owned())
     } else if fallback {
@@ -8047,7 +8239,12 @@ fn evaluate_env_assignments(
 ) -> Option<Classification> {
     let mut best: Option<Classification> = None;
     let mut consider = |c: Classification| {
-        if best.as_ref().is_none_or(|b| c.level > b.level) {
+        if best.as_ref().is_none_or(|b| {
+            c.level > b.level
+                || (c.level == b.level
+                    && c.action_id == "fs.read.secrets"
+                    && b.action_id != "fs.read.secrets")
+        }) {
             best = Some(c);
         }
     };
@@ -8970,7 +9167,12 @@ fn classify_bash_within(
 
     let mut best: Option<Classification> = None;
     let mut consider = |c: Classification| {
-        if best.as_ref().is_none_or(|b| c.level > b.level) {
+        if best.as_ref().is_none_or(|b| {
+            c.level > b.level
+                || (c.level == b.level
+                    && c.action_id == "fs.read.secrets"
+                    && b.action_id != "fs.read.secrets")
+        }) {
             best = Some(c);
         }
     };
@@ -12626,8 +12828,9 @@ fn walk_for_escaping_symlinks(
     };
 
     let walk_deadline = ctx.eval_state.lock().ok().map(|mut s| {
-        *s.walk_deadline
+        s.walk_deadline
             .get_or_insert_with(|| ctx.walk_deadline_from_now())
+            .clone()
     });
 
     let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
@@ -12688,9 +12891,16 @@ fn walk_for_escaping_symlinks(
                 };
                 for entry in entries.flatten() {
                     visited_entries += 1;
+                    let over_count = visited_entries > MAX_SYMLINK_WALK_ENTRIES;
+                    // Time is noted only when it alone stops the walk: no escape found yet (that
+                    // one stands whatever the clock says). The clock is read at 256 and 512
+                    // entries, never past the cap: the walk stops at 513.
                     let timed_out = (visited_entries & 255) == 0
-                        && walk_deadline.is_some_and(|d| std::time::Instant::now() >= d);
-                    if visited_entries > MAX_SYMLINK_WALK_ENTRIES || timed_out {
+                        && walk_deadline.as_ref().is_some_and(WalkDeadline::passed);
+                    if timed_out && root_outcome == SymlinkWalkOutcome::Clean {
+                        ctx.note_out_of_time(OutOfTime::LinkWalk);
+                    }
+                    if over_count || timed_out {
                         if root_outcome == SymlinkWalkOutcome::Clean {
                             root_outcome = SymlinkWalkOutcome::Outside;
                         }
@@ -12799,6 +13009,19 @@ pub fn is_sensitive_path(path: &Path) -> bool {
     is_sensitive_file_path(path)
 }
 
+/// [`is_sensitive_path`] for a path as the system opens it, judged from `root` down. The path
+/// is placed as the matcher places it (on Windows one spelling, `..` resolved, and the trailing
+/// dots and spaces Windows drops removed). When it lies below `root`, only its part below
+/// `root` is judged, so a checkout kept under a folder such as `.aws` is not all secret. A path
+/// outside `root`, or with no `root`, is judged whole.
+pub fn is_sensitive_path_below(path: &Path, root: Option<&Path>) -> bool {
+    let placed = normalize_path(path);
+    match root.and_then(|root| plat_path::below(&placed, &normalize_path(root))) {
+        Some(rel) => is_sensitive_file_path(Path::new(&rel)),
+        None => is_sensitive_file_path(&placed),
+    }
+}
+
 /// Scans a searched directory (used by native `Grep` / `Glob` tools) for reachable sensitive
 /// files, hard-linked / non-regular files in read roots, and escaping symlinks.
 ///
@@ -12882,7 +13105,12 @@ fn is_sensitive_file_path(path: &Path) -> bool {
         }
     }
     // The folder rules are the shared list's, so a folder cannot be secret here only.
-    tamma_sensitive_paths::secret_place(path)
+    if cfg!(windows) {
+        let cleaned = windows_path_for_protection(path);
+        tamma_sensitive_paths::secret_place(&cleaned)
+    } else {
+        tamma_sensitive_paths::secret_place(path)
+    }
 }
 
 /// Returns true if a `.gitignore` / `.git/info/exclude` file may contain a `!` negation rule
@@ -12993,14 +13221,15 @@ fn walk_single_root_for_sensitive_files(
         .lock()
         .ok()
         .map(|mut s| {
-            let deadline = *s
+            let deadline = s
                 .walk_deadline
-                .get_or_insert_with(|| ctx.walk_deadline_from_now());
+                .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone();
             (s.total_tree_walk_entries, deadline)
         })
         .unwrap_or_else(|| (0, ctx.walk_deadline_from_now()));
 
-    if prior_entries >= entry_cap || std::time::Instant::now() >= walk_deadline {
+    if prior_entries >= entry_cap || ctx.note_if_past(&walk_deadline, OutOfTime::FolderWalk) {
         if let Ok(mut s) = ctx.eval_state.lock() {
             s.tree_walk_cache.insert(
                 (root_key, follow_links, skip_dotfiles),
@@ -13025,7 +13254,10 @@ fn walk_single_root_for_sensitive_files(
         for entry in entries.flatten() {
             local_entries += 1;
             let over_count = prior_entries.saturating_add(local_entries) > entry_cap;
-            let timed_out = (local_entries & 63) == 0 && std::time::Instant::now() >= walk_deadline;
+            // Time is noted only when it alone stops the walk, not past the entry cap.
+            let timed_out = !over_count
+                && (local_entries & 63) == 0
+                && ctx.note_if_past(&walk_deadline, OutOfTime::FolderWalk);
             if over_count || timed_out {
                 outcome = TreeWalkOutcome::OverBudget;
                 break 'bfs;
@@ -17738,41 +17970,82 @@ struct GitRepoInfo {
     written_git_dir: Option<PathBuf>,
 }
 
+/// Result of discovering the git repository for a folder or `--git-dir`/`GIT_DIR`.
+/// `Unknown` means a `.git` file or `commondir` was present but oversized, non-regular, or
+/// unreadable, so callers must fail closed rather than climb to an ancestor repository or fall
+/// back to the git dir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitRepoLookup {
+    Found(GitRepoInfo),
+    None,
+    Unknown,
+}
+
+impl GitRepoLookup {
+    fn into_option(self) -> Option<GitRepoInfo> {
+        match self {
+            GitRepoLookup::Found(r) => Some(r),
+            GitRepoLookup::None | GitRepoLookup::Unknown => None,
+        }
+    }
+}
+
 /// The repository a git command uses, in git's order: the git dir it names (`--git-dir` or
 /// `GIT_DIR`), else the one around its folder, with `GIT_COMMON_DIR` applied (after `cd`, `git -C` or
-/// `env -C`). `None` when there is none, an unknown folder (`cd "$X"`) included. The fetch
-/// check, which only raises a score, falls back to the run's repo then; checks that lower one
-/// don't.
-fn git_repo_for_command(
+/// `env -C`). `Unknown` when a `.git` file or `commondir` exists but cannot be read within bounds.
+fn git_repo_lookup_for_command(
     ctx: &MatchContext,
     run_root: &Path,
     dirs: &CommandGitDirs,
-) -> Option<GitRepoInfo> {
-    let repo = match &dirs.git_dir {
+) -> GitRepoLookup {
+    let lookup = match &dirs.git_dir {
         Some(gd) => git_repo_at_git_dir(gd, ctx),
-        None => resolve_git_repo_for_dir(
+        None => resolve_git_repo_lookup_for_dir(
             dirs.discovery_dir
                 .as_deref()
                 .or(ctx.cwd.as_deref())
                 .unwrap_or(run_root),
             ctx,
         ),
-    }?;
-    Some(dirs.apply(repo, ctx))
+    };
+    match lookup {
+        GitRepoLookup::Found(repo) => GitRepoLookup::Found(dirs.apply(repo, ctx)),
+        other => other,
+    }
+}
+
+/// The repository a git command uses, as an `Option` (`None` when absent or `Unknown`).
+fn git_repo_for_command(
+    ctx: &MatchContext,
+    run_root: &Path,
+    dirs: &CommandGitDirs,
+) -> Option<GitRepoInfo> {
+    git_repo_lookup_for_command(ctx, run_root, dirs).into_option()
 }
 
 /// Whether the remotes a git network command reads can't be known, so the remote check fails
 /// closed: offline, or with no run folder on disk (the run's configured remotes are not read),
-/// after an earlier part set `GIT_DIR` or `GIT_COMMON_DIR`, or when the line names a git dir
-/// or common dir Tamma can't open ([`CommandGitDirs::unusable`]).
+/// after an earlier part set `GIT_DIR` or `GIT_COMMON_DIR`, when the line names a git dir or
+/// common dir Tamma can't open ([`CommandGitDirs::unusable`]), or when a `.git` file / `commondir`
+/// is oversized or unreadable ([`GitRepoLookup::Unknown`]).
 fn git_remotes_unknown(dirs: &CommandGitDirs, ctx: &MatchContext) -> bool {
-    super::host_disk::offline()
-        || !ctx
-            .run_root
-            .as_deref()
-            .is_some_and(super::host_disk::exists)
-        || ctx.git_dirs_tainted
-        || dirs.unusable
+    if super::host_disk::offline() || ctx.git_dirs_tainted || dirs.unusable {
+        return true;
+    }
+    let Some(run_root) = ctx
+        .run_root
+        .as_deref()
+        .filter(|r| super::host_disk::exists(r))
+    else {
+        return true;
+    };
+    matches!(
+        git_repo_lookup_for_command(ctx, run_root, dirs),
+        GitRepoLookup::Unknown
+    ) || matches!(
+        resolve_git_repo_lookup_for_dir(run_root, ctx),
+        GitRepoLookup::Unknown
+    )
 }
 
 /// `ctx` with its folder set to where git runs ([`CommandGitDirs::discovery_dir`]): a remote that
@@ -17889,8 +18162,9 @@ impl CommandGitDirs {
 
 /// The repository whose git dir is `gd`, as git opens it for `GIT_DIR`: a folder, or a gitfile
 /// (`gitdir: <path>`) naming one. Its common dir is the one its `commondir` file names (a linked
-/// worktree), else itself. `None` when it is neither.
-fn git_repo_at_git_dir(gd: &Path, ctx: &MatchContext) -> Option<GitRepoInfo> {
+/// worktree), else itself. Returns `Unknown` if `commondir` is present but oversized, non-regular,
+/// or unreadable.
+fn git_repo_at_git_dir(gd: &Path, ctx: &MatchContext) -> GitRepoLookup {
     let (git_dir, written_git_dir) = if super::host_disk::is_dir(gd) {
         let written = normalize_path(gd);
         let git_dir = ctx
@@ -17900,10 +18174,16 @@ fn git_repo_at_git_dir(gd: &Path, ctx: &MatchContext) -> Option<GitRepoInfo> {
         (git_dir, written)
     } else {
         // git matches `includeIf "gitdir:"` against the folder a gitfile names, resolved.
-        (named_gitfile_target(gd, ctx)?, None)
+        let Some(target) = named_gitfile_target(gd, ctx) else {
+            return GitRepoLookup::None;
+        };
+        (target, None)
     };
-    Some(GitRepoInfo {
-        common_dir: git_common_dir_of(&git_dir, ctx),
+    let Some(common_dir) = git_common_dir_of(&git_dir, ctx) else {
+        return GitRepoLookup::Unknown;
+    };
+    GitRepoLookup::Found(GitRepoInfo {
+        common_dir,
         git_dir,
         written_git_dir,
     })
@@ -17970,102 +18250,157 @@ fn gitfile_target(file: &Path, ctx: &MatchContext) -> Option<PathBuf> {
     )
 }
 
-/// The common dir of git dir `gd`: what its `commondir` file names, else `gd` itself.
-fn git_common_dir_of(gd: &Path, ctx: &MatchContext) -> PathBuf {
+/// The common dir of git dir `gd`: what its `commondir` file names, else `gd` itself when
+/// `commondir` does not exist (or is empty). Returns `None` (fail closed) when `commondir` exists
+/// but is oversized (> [`MAX_GITFILE_BYTES`]), non-regular, or unreadable.
+fn git_common_dir_of(gd: &Path, ctx: &MatchContext) -> Option<PathBuf> {
     let commondir = gd.join("commondir");
-    let ok_file = super::host_disk::metadata(&commondir)
-        .ok()
-        .is_some_and(|m| m.is_file() && m.len() <= MAX_GITFILE_BYTES);
-    if !ok_file {
-        return gd.to_path_buf();
+    let meta = match super::host_disk::metadata(&commondir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(gd.to_path_buf()),
+        Err(_) => return None,
+        Ok(m) => m,
+    };
+    if !meta.is_file() || meta.len() > MAX_GITFILE_BYTES {
+        return None;
     }
-    super::host_disk::read_to_string(&commondir)
-        .ok()
-        .and_then(|c| {
-            let t = c.trim();
-            if t.is_empty() {
-                None
-            } else {
-                let cp = Path::new(t);
-                let joined = if cp.is_absolute() {
-                    cp.to_path_buf()
-                } else {
-                    gd.join(cp)
-                };
-                Some(
-                    ctx.cached_canonicalize(&joined)
-                        .unwrap_or_else(|| normalize_path(&joined)),
-                )
-            }
-        })
-        .unwrap_or_else(|| gd.to_path_buf())
+    let c = super::host_disk::read_to_string(&commondir).ok()?;
+    let t = c.trim();
+    if t.is_empty() {
+        return Some(gd.to_path_buf());
+    }
+    let cp = Path::new(t);
+    let joined = if cp.is_absolute() {
+        cp.to_path_buf()
+    } else {
+        gd.join(cp)
+    };
+    Some(
+        ctx.cached_canonicalize(&joined)
+            .unwrap_or_else(|| normalize_path(&joined)),
+    )
 }
 
 /// Locates the git repository (`git_dir` and `common_dir`, handling both `.git/` directories,
 /// worktree/submodule `.git` pointer files with `commondir`, and bare repos with `HEAD`+`objects/`+`refs/`)
 /// by walking ancestors from `start`. Never spawns `git`.
 fn resolve_git_repo_for_dir(start: &Path, ctx: &MatchContext) -> Option<GitRepoInfo> {
-    // Looked at once per classification for each folder: each git part of a line asks.
+    resolve_git_repo_lookup_for_dir(start, ctx).into_option()
+}
+
+fn resolve_git_repo_lookup_for_dir(start: &Path, ctx: &MatchContext) -> GitRepoLookup {
+    // Only use `ctx.raw_cwd` when `start` is `ctx.cwd` AND `ctx.raw_cwd` still canonicalizes to
+    // the same directory as `start` (an in-line `cd` updates `ctx.cwd` without updating
+    // `ctx.raw_cwd`, so a stale `raw_cwd` must never hijack the lookup or cache key).
+    let effective_raw: &Path = if ctx.cwd.as_deref() == Some(start) {
+        ctx.raw_cwd
+            .as_deref()
+            .filter(|raw| {
+                *raw != start && ctx.cached_canonicalize(raw) == ctx.cached_canonicalize(start)
+            })
+            .unwrap_or(start)
+    } else {
+        start
+    };
+    // Looked at once per classification for each folder spelling (two symlink spellings of the
+    // same repo differ in `written_git_dir` for `includeIf "gitdir:"`).
     if let Some(hit) = ctx
         .eval_state
         .lock()
         .ok()
-        .and_then(|s| s.git_repo_cache.get(start.as_os_str()).cloned())
+        .and_then(|s| s.git_repo_cache.get(effective_raw.as_os_str()).cloned())
     {
         return hit;
     }
-    let repo = resolve_git_repo_for_dir_uncached(start, ctx);
+    let repo = resolve_git_repo_lookup_for_dir_uncached(start, effective_raw, ctx);
     if let Ok(mut s) = ctx.eval_state.lock() {
         s.git_repo_cache
-            .insert(start.as_os_str().to_os_string(), repo.clone());
+            .insert(effective_raw.as_os_str().to_os_string(), repo.clone());
     }
     repo
 }
 
-fn resolve_git_repo_for_dir_uncached(start: &Path, ctx: &MatchContext) -> Option<GitRepoInfo> {
+fn resolve_git_repo_lookup_for_dir_uncached(
+    start: &Path,
+    raw_start_in: &Path,
+    ctx: &MatchContext,
+) -> GitRepoLookup {
     let mut cur = ctx
         .cached_canonicalize(start)
         .unwrap_or_else(|| normalize_path(start));
+    let raw_start = normalize_path(raw_start_in);
+    let mut raw_cur = (raw_start_in == start
+        || ctx.cached_canonicalize(raw_start_in).as_deref() == Some(cur.as_path()))
+    .then_some(raw_start);
     // If `start` does not exist yet on disk, walk up to its nearest existing ancestor.
     if super::host_disk::offline() {
-        return None;
+        return GitRepoLookup::None;
     }
     while !cur.exists() {
-        let parent = cur.parent()?;
+        let Some(parent) = cur.parent() else {
+            return GitRepoLookup::None;
+        };
         cur = parent.to_path_buf();
+        raw_cur = raw_cur.and_then(|r| r.parent().map(Path::to_path_buf));
     }
     if !cur.is_dir() {
-        cur = cur.parent()?.to_path_buf();
+        let Some(parent) = cur.parent() else {
+            return GitRepoLookup::None;
+        };
+        cur = parent.to_path_buf();
+        raw_cur = raw_cur.and_then(|r| r.parent().map(Path::to_path_buf));
     }
     for _ in 0..64 {
         let dot_git = cur.join(".git");
-        if let Ok(meta) = super::host_disk::symlink_metadata(&dot_git) {
+        if super::host_disk::symlink_metadata(&dot_git).is_ok() {
+            let Ok(meta) = super::host_disk::metadata(&dot_git) else {
+                // Broken symlink or unreadable `.git` entry: fail closed instead of climbing
+                // past it to a parent repository.
+                return GitRepoLookup::Unknown;
+            };
             if meta.is_dir() {
                 let gd = ctx
                     .cached_canonicalize(&dot_git)
                     .unwrap_or_else(|| normalize_path(&dot_git));
-                return Some(GitRepoInfo {
+                let written_git_dir = raw_cur
+                    .as_deref()
+                    .map(|r| normalize_path(&r.join(".git")))
+                    .filter(|raw_gd| {
+                        raw_gd != &gd
+                            && ctx.cached_canonicalize(raw_gd).as_deref() == Some(gd.as_path())
+                    });
+                return GitRepoLookup::Found(GitRepoInfo {
                     common_dir: gd.clone(),
+                    git_dir: gd,
+                    written_git_dir,
+                });
+            }
+            if meta.is_file() {
+                let Some(gd) = gitfile_target(&dot_git, ctx) else {
+                    // Oversized, unreadable, or malformed `.git` file: fail closed instead of
+                    // climbing to an ancestor repo.
+                    return GitRepoLookup::Unknown;
+                };
+                let Some(common_dir) = git_common_dir_of(&gd, ctx) else {
+                    return GitRepoLookup::Unknown;
+                };
+                return GitRepoLookup::Found(GitRepoInfo {
+                    common_dir,
                     git_dir: gd,
                     written_git_dir: None,
                 });
             }
-            if meta.is_file() {
-                if let Some(gd) = gitfile_target(&dot_git, ctx) {
-                    return Some(GitRepoInfo {
-                        common_dir: git_common_dir_of(&gd, ctx),
-                        git_dir: gd,
-                        written_git_dir: None,
-                    });
-                }
-            }
+            // Non-regular `.git` entry (e.g. FIFO/socket): fail closed.
+            return GitRepoLookup::Unknown;
         }
         // Bare repository markers (`HEAD` + `objects/` + `refs/`).
         if cur.join("HEAD").is_file() && cur.join("objects").is_dir() && cur.join("refs").is_dir() {
-            return Some(GitRepoInfo {
+            let written_git_dir = raw_cur.as_deref().map(normalize_path).filter(|raw_gd| {
+                raw_gd != &cur && ctx.cached_canonicalize(raw_gd).as_deref() == Some(cur.as_path())
+            });
+            return GitRepoLookup::Found(GitRepoInfo {
                 common_dir: cur.clone(),
                 git_dir: cur,
-                written_git_dir: None,
+                written_git_dir,
             });
         }
         let Some(parent) = cur.parent() else {
@@ -18075,8 +18410,13 @@ fn resolve_git_repo_for_dir_uncached(start: &Path, ctx: &MatchContext) -> Option
             break;
         }
         cur = parent.to_path_buf();
+        raw_cur = raw_cur.and_then(|r| {
+            r.parent()
+                .filter(|p| *p != r.as_path())
+                .map(Path::to_path_buf)
+        });
     }
-    None
+    GitRepoLookup::None
 }
 
 fn worse_remote_url_risk(a: RemoteUrlRisk, b: RemoteUrlRisk) -> RemoteUrlRisk {
@@ -18227,12 +18567,13 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
-    if std::time::Instant::now() >= walk_deadline {
+    if ctx.note_if_past(&walk_deadline, OutOfTime::GitRefsRead) {
         if let Ok(mut s) = ctx.eval_state.lock() {
             s.git_packed_refs_cache
                 .insert(repo.common_dir.clone(), None);
@@ -18250,7 +18591,9 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
             .and_then(|content| {
                 let mut refs = HashSet::new();
                 for (line_idx, line) in content.lines().enumerate() {
-                    if (line_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
+                    if (line_idx & 1023) == 0
+                        && ctx.note_if_past(&walk_deadline, OutOfTime::GitRefsRead)
+                    {
                         return None;
                     }
                     let t = line.trim();
@@ -18286,12 +18629,13 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
 /// and inline keys on the same line after `[section]` headers. Fails closed (`true`) on
 /// non-`NotFound` I/O errors (or any `NotFound` when `require_exists` is true), size >
 /// `MAX_GIT_CONFIG_BYTES` (1 MiB), entry count > `MAX_GIT_CONFIG_ENTRIES` (10k),
-/// malformed headers/lines, or exceeding the 150ms deadline.
+/// malformed headers/lines, or exceeding the 150ms deadline
+/// ([`GitConfigRead::TimedOut`], told apart so only a real time-out is reported as one).
 ///
-/// Follows `[include] path` and `[includeIf "<condition>"] path` as git does
-/// ([`GitConfigIncludes`]): into the same tables, under the same deadline and entry cap. A missing
-/// include is skipped; an include that is a folder or unreadable, a cycle, nesting deeper than
-/// git's 10 levels, a `hasconfig:` condition or a path Tamma cannot place fails closed.
+/// Follows `[include]`/`[includeIf]` as git does ([`GitConfigIncludes`]): into the same tables,
+/// under the same deadline and entry cap. A missing include is skipped; an include that is a
+/// folder or unreadable, a cycle, nesting deeper than git's 10 levels, a `hasconfig:` condition
+/// or a path Tamma cannot place fails closed.
 #[allow(clippy::too_many_arguments)]
 fn parse_git_config_into(
     path: &Path,
@@ -18300,9 +18644,9 @@ fn parse_git_config_into(
     remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
     instead_of: &mut Vec<GitUrlRewrite>,
     push_instead_of: &mut Vec<GitUrlRewrite>,
-    walk_deadline: std::time::Instant,
+    walk_deadline: &WalkDeadline,
     includes: &mut GitConfigIncludes<'_>,
-) -> bool {
+) -> GitConfigRead {
     // `stack` holds the files being read, outermost first: its length is this file's include
     // depth (0 for the top file). git refuses an include past `MAX_INCLUDE_DEPTH` only once it
     // knows the file is there (config.c, `handle_path_include`):
@@ -18311,20 +18655,24 @@ fn parse_git_config_into(
     //             die(_(include_depth_advice), MAX_INCLUDE_DEPTH, path, ...);
     // `access_or_die` lets ENOENT and ENOTDIR through, so a missing file is skipped at any depth.
     if includes.stack.len() > MAX_GIT_CONFIG_INCLUDE_DEPTH {
-        return !matches!(
-            super::host_disk::metadata(path),
-            Err(e) if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            )
-        );
+        return match super::host_disk::metadata(path) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                GitConfigRead::Clean
+            }
+            _ => GitConfigRead::FailedClosed,
+        };
     }
     let canon = super::host_disk::canonicalize(path).unwrap_or_else(|_| normalize_path(path));
     if includes.stack.contains(&canon) {
-        return true;
+        return GitConfigRead::FailedClosed;
     }
     includes.stack.push(canon);
-    let failed = parse_git_config_file(
+    let result = parse_git_config_file(
         path,
         collect_remotes,
         require_exists,
@@ -18335,7 +18683,7 @@ fn parse_git_config_into(
         includes,
     );
     includes.stack.pop();
-    failed
+    result
 }
 
 /// git's own limit on nested includes (`MAX_INCLUDE_DEPTH` in config.c): ten levels below the
@@ -18351,7 +18699,7 @@ struct GitConfigIncludes<'a> {
     /// Home, for `~/` in include paths and `gitdir:` patterns.
     home: Option<&'a Path>,
     /// When the walks of this classification stop: `gitdir:` matching is charged to it too.
-    walk_deadline: std::time::Instant,
+    walk_deadline: &'a WalkDeadline,
     /// Every include path met, resolved, whether the file exists or not: a file the agent may
     /// write before git reads it makes the config one Tamma cannot judge
     /// ([`git_config_includes_writable`]).
@@ -18364,8 +18712,9 @@ struct GitConfigIncludes<'a> {
     /// Cumulative bytes read across the top config and every included file, capped by
     /// `MAX_GIT_CONFIG_BYTES` so diamond or repeated includes cannot amplify memory/I/O.
     bytes_read: u64,
-    /// Nesting depth inside `[includeIf "onbranch:..."]` includes: rules read at depth > 0 are
-    /// conditional and must never shadow unconditional rules.
+    /// Nesting depth inside conditional includes (`onbranch:` or a `gitdir:` pattern that matched
+    /// only one of the repo's spellings): rules read at depth > 0 add candidates without ever
+    /// shadowing unconditional rules.
     onbranch_depth: usize,
     /// When true, `parse_git_config_file` records whether any read file mentions `hookspath`.
     track_hooks_path: bool,
@@ -18378,7 +18727,7 @@ impl<'a> GitConfigIncludes<'a> {
     fn new(
         git_dirs: Vec<PathBuf>,
         home: Option<&'a Path>,
-        walk_deadline: std::time::Instant,
+        walk_deadline: &'a WalkDeadline,
     ) -> Self {
         Self {
             git_dirs,
@@ -18399,13 +18748,17 @@ impl<'a> GitConfigIncludes<'a> {
     fn for_repo(
         repo: &GitRepoInfo,
         ctx: &'a MatchContext,
-        walk_deadline: std::time::Instant,
+        walk_deadline: &'a WalkDeadline,
     ) -> Self {
         let mut git_dirs = vec![repo.git_dir.clone()];
-        git_dirs.extend(repo.written_git_dir.clone());
+        if let Some(written) = &repo.written_git_dir {
+            if !git_dirs.contains(written) {
+                git_dirs.push(written.clone());
+            }
+        }
         if let (Some(run), Some(raw)) = (ctx.run_root.as_deref(), ctx.raw_run_root.as_deref()) {
             let raw_git_dir = normalize_path(&raw.join(".git"));
-            if repo.git_dir == run.join(".git") && raw_git_dir != repo.git_dir {
+            if repo.git_dir == run.join(".git") && !git_dirs.contains(&raw_git_dir) {
                 git_dirs.push(raw_git_dir);
             }
         }
@@ -18470,7 +18823,7 @@ fn path_touches_writable_root(
     target: &Path,
     given: &[PathBuf],
     resolved_roots: &[PathBuf],
-    walk_deadline: std::time::Instant,
+    walk_deadline: &WalkDeadline,
 ) -> bool {
     const MAX_SYMLINK_HOPS: usize = 40;
     enum Step {
@@ -18503,7 +18856,7 @@ fn path_touches_writable_root(
                 .any(|r| super::plat_path::within(p, r))
     };
 
-    if std::time::Instant::now() >= walk_deadline {
+    if walk_deadline.passed() {
         return true;
     }
     let written = normalize_path(target);
@@ -18517,7 +18870,7 @@ fn path_touches_writable_root(
     let mut hops = 0usize;
 
     while let Some(step) = queue.pop_front() {
-        if std::time::Instant::now() >= walk_deadline {
+        if walk_deadline.passed() {
             return true;
         }
         match step {
@@ -18672,7 +19025,7 @@ fn git_config_include_condition(
         return None;
     };
     // Each header is charged to the walk deadline: a config can hold thousands of them.
-    if std::time::Instant::now() >= includes.walk_deadline {
+    if includes.walk_deadline.passed() {
         return None;
     }
     // As git's `prepare_include_condition_pattern` (config.c): `~/` from home; `./` from the
@@ -18697,7 +19050,9 @@ fn git_config_include_condition(
     }
     let (lit, rest) = pat.split_at(literal);
     // git matches the git dir resolved through links, then as given (`include_by_gitdir`).
-    let mut matched = false;
+    // If a pattern matches only one spelling (e.g. symlink spelling vs canonical), treat it as
+    // conditional (`OnBranch`) so its rules add candidates without shadowing unconditional rules.
+    let mut matched_count = 0usize;
     for dir in &includes.git_dirs {
         let text = git_config_slashed(dir)?;
         let (Some(head), Some(tail)) = (text.get(..literal), text.get(literal..)) else {
@@ -18708,14 +19063,16 @@ fn git_config_include_condition(
         } else {
             head == lit
         };
-        if same {
-            matched |= git_wildmatch(rest, tail, icase, includes.walk_deadline)?;
+        if same && git_wildmatch(rest, tail, icase, includes.walk_deadline)? {
+            matched_count += 1;
         }
     }
-    Some(if matched {
+    Some(if matched_count == 0 {
+        IncludeCondition::No
+    } else if matched_count == includes.git_dirs.len() {
         IncludeCondition::Always
     } else {
-        IncludeCondition::No
+        IncludeCondition::OnBranch
     })
 }
 
@@ -18740,7 +19097,7 @@ fn git_wildmatch(
     pattern: &str,
     text: &str,
     icase: bool,
-    walk_deadline: std::time::Instant,
+    walk_deadline: &WalkDeadline,
 ) -> Option<bool> {
     const MAX_WILDMATCH_BYTES: usize = 4096;
     const MAX_WILDMATCH_STAR_RUNS: usize = 32;
@@ -18770,7 +19127,7 @@ struct Wildmatch<'a> {
     p: &'a [u8],
     t: &'a [u8],
     icase: bool,
-    deadline: std::time::Instant,
+    deadline: &'a WalkDeadline,
 }
 
 impl Wildmatch<'_> {
@@ -18899,7 +19256,7 @@ impl Wildmatch<'_> {
         ti: usize,
         memo: &mut HashMap<(usize, usize), Option<bool>>,
     ) -> Option<bool> {
-        if std::time::Instant::now() >= self.deadline {
+        if self.deadline.passed() {
             return None;
         }
         let (p, t) = (self.p, self.t);
@@ -18961,9 +19318,9 @@ fn parse_git_config_file(
     remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
     instead_of: &mut Vec<GitUrlRewrite>,
     push_instead_of: &mut Vec<GitUrlRewrite>,
-    walk_deadline: std::time::Instant,
+    walk_deadline: &WalkDeadline,
     includes: &mut GitConfigIncludes<'_>,
-) -> bool {
+) -> GitConfigRead {
     const MAX_GIT_CONFIG_LINE_BYTES: usize = 64 * 1024;
 
     enum Section {
@@ -18979,34 +19336,40 @@ fn parse_git_config_file(
     let included = includes.stack.len() > 1;
 
     if path == Path::new("/dev/null") {
-        return false;
+        return GitConfigRead::Clean;
     }
-    if std::time::Instant::now() >= walk_deadline {
-        return true;
+    if walk_deadline.passed() {
+        return GitConfigRead::TimedOut;
     }
     let meta = match super::host_disk::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return require_exists,
-        Err(_) => return true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if require_exists {
+                GitConfigRead::FailedClosed
+            } else {
+                GitConfigRead::Clean
+            }
+        }
+        Err(_) => return GitConfigRead::FailedClosed,
         Ok(m) => m,
     };
     // Real git warns and treats a directory in `GIT_CONFIG_GLOBAL` / optional global config
     // as empty rather than aborting; required repo `.git/config` or non-regular files (FIFOs,
     // sockets, oversized files) still fail closed.
     if meta.is_dir() && !require_exists && !included {
-        return false;
+        return GitConfigRead::Clean;
     }
     if !meta.is_file()
         || meta.len() > MAX_GIT_CONFIG_BYTES
         || includes.bytes_read.saturating_add(meta.len()) > MAX_GIT_CONFIG_BYTES
     {
-        return true;
+        return GitConfigRead::FailedClosed;
     }
     let Ok(raw_content) = super::read_meter::read_to_string(path) else {
-        return true;
+        return GitConfigRead::FailedClosed;
     };
     includes.bytes_read = includes.bytes_read.saturating_add(raw_content.len() as u64);
     if includes.bytes_read > MAX_GIT_CONFIG_BYTES {
-        return true;
+        return GitConfigRead::FailedClosed;
     }
     // L5: Strip leading UTF-8 BOM (`\u{feff}`) before parsing.
     let content = raw_content.strip_prefix('\u{feff}').unwrap_or(&raw_content);
@@ -19016,8 +19379,8 @@ fn parse_git_config_file(
     let mut pending = String::new();
     let mut continuing = false;
     for (phys_idx, phys) in content.lines().enumerate() {
-        if (phys_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
-            return true;
+        if (phys_idx & 1023) == 0 && walk_deadline.passed() {
+            return GitConfigRead::TimedOut;
         }
         if !continuing {
             let trimmed_start = phys.trim_start();
@@ -19032,26 +19395,26 @@ fn parse_git_config_file(
         if trailing_bs % 2 == 1 {
             pending.push_str(&phys[..phys.len() - 1]);
             if pending.len() > MAX_GIT_CONFIG_LINE_BYTES {
-                return true;
+                return GitConfigRead::FailedClosed;
             }
             continuing = true;
         } else if continuing {
             pending.push_str(phys);
             if pending.len() > MAX_GIT_CONFIG_LINE_BYTES {
-                return true;
+                return GitConfigRead::FailedClosed;
             }
             logical_lines.push(std::mem::take(&mut pending));
             continuing = false;
         } else {
             if phys.len() > MAX_GIT_CONFIG_LINE_BYTES {
-                return true;
+                return GitConfigRead::FailedClosed;
             }
             logical_lines.push(phys.to_owned());
         }
     }
     if continuing {
         // Dangling trailing backslash at EOF -> fail closed.
-        return true;
+        return GitConfigRead::FailedClosed;
     }
     if includes.track_hooks_path
         && !includes.saw_hooks_path
@@ -19065,8 +19428,8 @@ fn parse_git_config_file(
 
     let mut section = Section::None;
     for (line_idx, line) in logical_lines.iter().enumerate() {
-        if (line_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
-            return true;
+        if (line_idx & 1023) == 0 && walk_deadline.passed() {
+            return GitConfigRead::TimedOut;
         }
         let mut rem = line.trim();
         while !rem.is_empty() {
@@ -19075,7 +19438,7 @@ fn parse_git_config_file(
             }
             if rem.starts_with('[') {
                 let Some(close_idx) = find_git_config_section_close(rem) else {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 };
                 let inner = rem[1..close_idx].trim();
                 rem = rem[close_idx + 1..].trim();
@@ -19085,14 +19448,14 @@ fn parse_git_config_file(
                     .unwrap_or(inner.len());
                 let sec_head = &inner[..head_end];
                 if sec_head.is_empty() {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 }
                 let rest = &inner[head_end..];
                 let subsection: Option<String> = if rest.is_empty() {
                     None
                 } else if let Some(dot_sub) = rest.strip_prefix('.') {
                     if dot_sub.is_empty() {
-                        return true;
+                        return GitConfigRead::FailedClosed;
                     }
                     Some(dot_sub.to_ascii_lowercase())
                 } else if rest.chars().next().is_some_and(char::is_whitespace) {
@@ -19101,12 +19464,12 @@ fn parse_git_config_file(
                         None
                     } else {
                         let Some(sub) = parse_git_config_quoted_subsection(r) else {
-                            return true;
+                            return GitConfigRead::FailedClosed;
                         };
                         Some(sub)
                     }
                 } else {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 };
                 if sec_head.eq_ignore_ascii_case("include") {
                     if subsection.is_none() {
@@ -19122,7 +19485,13 @@ fn parse_git_config_file(
                                 section = Section::Include { onbranch: true }
                             }
                             Some(IncludeCondition::No) => {}
-                            None => return true,
+                            None => {
+                                return if includes.walk_deadline.passed() {
+                                    GitConfigRead::TimedOut
+                                } else {
+                                    GitConfigRead::FailedClosed
+                                };
+                            }
                         }
                     }
                 } else if let Some(sub) = subsection {
@@ -19136,7 +19505,7 @@ fn parse_git_config_file(
                 if remotes.len() + instead_of.len() + push_instead_of.len() + includes.count
                     > MAX_GIT_CONFIG_ENTRIES
                 {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 }
                 continue;
             }
@@ -19145,10 +19514,10 @@ fn parse_git_config_file(
             if let Some((key_raw, val_raw)) = rem.split_once('=') {
                 let key = key_raw.trim();
                 if !is_valid_git_config_key(key) {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 }
                 let Some(val) = parse_git_config_value(val_raw) else {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 };
                 if !val.is_empty() {
                     match &section {
@@ -19184,17 +19553,17 @@ fn parse_git_config_file(
                                 + includes.count
                                 > MAX_GIT_CONFIG_ENTRIES
                             {
-                                return true;
+                                return GitConfigRead::FailedClosed;
                             }
                             let Some(target) = git_config_include_path(&val, path, includes.home)
                             else {
-                                return true;
+                                return GitConfigRead::FailedClosed;
                             };
                             includes.targets.push(target.clone());
                             if *onbranch {
                                 includes.onbranch_depth += 1;
                             }
-                            let child_failed = parse_git_config_into(
+                            let child_res = parse_git_config_into(
                                 &target,
                                 collect_remotes,
                                 false,
@@ -19207,8 +19576,8 @@ fn parse_git_config_file(
                             if *onbranch {
                                 includes.onbranch_depth -= 1;
                             }
-                            if child_failed {
-                                return true;
+                            if child_res != GitConfigRead::Clean {
+                                return child_res;
                             }
                         }
                         Section::Include { .. } | Section::None => {}
@@ -19216,7 +19585,7 @@ fn parse_git_config_file(
                     if remotes.len() + instead_of.len() + push_instead_of.len() + includes.count
                         > MAX_GIT_CONFIG_ENTRIES
                     {
-                        return true;
+                        return GitConfigRead::FailedClosed;
                     }
                 }
                 break;
@@ -19225,13 +19594,13 @@ fn parse_git_config_file(
                 // validate key name; fail closed on malformed non-key lines.
                 let key_part = rem.split(['#', ';']).next().unwrap_or(rem).trim();
                 if !is_valid_git_config_key(key_part) {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 }
                 break;
             }
         }
     }
-    false
+    GitConfigRead::Clean
 }
 
 /// System gitconfig paths inspected for `url.<base>.insteadOf` / `pushInsteadOf` rewrites (L6).
@@ -19503,8 +19872,9 @@ fn load_global_git_url_rules(
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
@@ -19519,7 +19889,7 @@ fn load_global_git_url_rules(
     }
 
     if !rules.failed_closed {
-        let mut includes = GitConfigIncludes::for_repo(repo, ctx, walk_deadline);
+        let mut includes = GitConfigIncludes::for_repo(repo, ctx, &walk_deadline);
         for (path, require_exists) in paths {
             if parse_git_config_into(
                 &path,
@@ -19528,9 +19898,11 @@ fn load_global_git_url_rules(
                 &mut dummy_remotes,
                 &mut rules.instead_of,
                 &mut rules.push_instead_of,
-                walk_deadline,
+                &walk_deadline,
                 &mut includes,
-            ) {
+            )
+            .failed_closed_in(ctx)
+            {
                 rules.failed_closed = true;
                 break;
             }
@@ -19583,13 +19955,14 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
     let mut cfg = GitConfigRemotes::default();
-    let mut includes = GitConfigIncludes::for_repo(repo, ctx, walk_deadline);
+    let mut includes = GitConfigIncludes::for_repo(repo, ctx, &walk_deadline);
     if parse_git_config_into(
         &repo.common_dir.join("config"),
         true,
@@ -19597,9 +19970,11 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         &mut cfg.remotes,
         &mut cfg.instead_of,
         &mut cfg.push_instead_of,
-        walk_deadline,
+        &walk_deadline,
         &mut includes,
-    ) {
+    )
+    .failed_closed_in(ctx)
+    {
         cfg.failed_closed = true;
     }
     if !cfg.failed_closed
@@ -19611,9 +19986,10 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
             &mut cfg.remotes,
             &mut cfg.instead_of,
             &mut cfg.push_instead_of,
-            walk_deadline,
+            &walk_deadline,
             &mut includes,
         )
+        .failed_closed_in(ctx)
     {
         cfg.failed_closed = true;
     }
@@ -19642,15 +20018,29 @@ fn rewrite_git_remote_urls(
     is_push: bool,
 ) -> Option<Vec<String>> {
     let apply_tables = |u: &str, a: &[GitUrlRewrite], b: &[GitUrlRewrite]| -> Option<Vec<String>> {
-        let uncond_best = a
+        let max_uncond_len = a
             .iter()
             .chain(b.iter())
             .filter(|r| r.unconditional && !r.prefix.is_empty() && u.starts_with(r.prefix.as_str()))
-            .max_by_key(|r| r.prefix.len());
+            .map(|r| r.prefix.len())
+            .max();
         let mut out = Vec::new();
-        let min_cond_len = if let Some(best) = uncond_best {
-            out.push(format!("{}{}", best.base, &u[best.prefix.len()..]));
-            best.prefix.len()
+        let min_cond_len = if let Some(max_len) = max_uncond_len {
+            // Evaluate every unconditional rule tied for the longest prefix (git keeps the first,
+            // while Rust's `max_by_key` would keep only the last).
+            for r in a.iter().chain(b.iter()) {
+                if r.unconditional && r.prefix.len() == max_len && u.starts_with(r.prefix.as_str())
+                {
+                    let cand = format!("{}{}", r.base, &u[r.prefix.len()..]);
+                    if !out.contains(&cand) {
+                        if out.len() >= MAX_GIT_CONFIG_ENTRIES {
+                            return None;
+                        }
+                        out.push(cand);
+                    }
+                }
+            }
+            max_len
         } else {
             out.push(u.to_owned());
             0
@@ -19711,7 +20101,7 @@ fn evaluate_configured_remote_url_risk(
         .eval_state
         .lock()
         .ok()
-        .and_then(|s| s.walk_deadline)
+        .and_then(|s| s.walk_deadline.clone())
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
     let mut worst = if cfg.failed_closed || global_rules.failed_closed {
@@ -19772,7 +20162,10 @@ fn evaluate_configured_remote_url_risk(
         }
     } else {
         for (idx, (urls, pushurls)) in cfg.remotes.values().enumerate() {
-            if (idx & 255) == 0 && std::time::Instant::now() >= walk_deadline {
+            if (idx & 255) == 0 && walk_deadline.passed() {
+                if worst == RemoteUrlRisk::SafeNetwork {
+                    ctx.note_out_of_time(OutOfTime::GitConfigRead);
+                }
                 return worse_remote_url_risk(worst, RemoteUrlRisk::InsideProjectOrLocal);
             }
             for u in urls {
@@ -19897,8 +20290,13 @@ pub fn git_index_may_hold_secrets(dir: &Path, ctx: &MatchContext) -> bool {
     if super::host_disk::offline() {
         return true;
     }
-    resolve_git_repo_for_dir(dir, ctx)
-        .is_some_and(|repo| repo_index_check_sensitive(&repo, ctx) != IndexCheckOutcome::Clean)
+    match resolve_git_repo_lookup_for_dir(dir, ctx) {
+        GitRepoLookup::Found(repo) => {
+            repo_index_check_sensitive(&repo, ctx) != IndexCheckOutcome::Clean
+        }
+        GitRepoLookup::None => false,
+        GitRepoLookup::Unknown => true,
+    }
 }
 
 fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCheckOutcome {
@@ -19915,11 +20313,15 @@ fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCh
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
-    let outcome = scan_git_index_for_sensitive_paths(&repo.git_dir.join("index"), walk_deadline);
+    let outcome = scan_git_index_for_sensitive_paths(&repo.git_dir.join("index"), &walk_deadline);
+    if outcome == IndexCheckOutcome::TimedOut {
+        ctx.note_out_of_time(OutOfTime::GitIndexCheck);
+    }
     if let Ok(mut s) = ctx.eval_state.lock() {
         s.git_index_check_cache
             .insert(repo.git_dir.clone(), outcome);
@@ -19929,13 +20331,13 @@ fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCh
 
 fn scan_git_index_for_sensitive_paths(
     index_path: &Path,
-    walk_deadline: std::time::Instant,
+    walk_deadline: &WalkDeadline,
 ) -> IndexCheckOutcome {
     const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
     const MAX_INDEX_ENTRIES: u32 = 200_000;
 
-    if std::time::Instant::now() >= walk_deadline {
-        return IndexCheckOutcome::MayContainSensitive;
+    if walk_deadline.passed() {
+        return IndexCheckOutcome::TimedOut;
     }
 
     // Fresh `git init` has no `.git/index` yet -> Clean. Any other I/O error fails closed.
@@ -19967,8 +20369,8 @@ fn scan_git_index_for_sensitive_paths(
     let mut prev_path: Vec<u8> = Vec::new();
 
     for entry_idx in 0..count {
-        if (entry_idx & 255) == 0 && std::time::Instant::now() >= walk_deadline {
-            return IndexCheckOutcome::MayContainSensitive;
+        if (entry_idx & 255) == 0 && walk_deadline.passed() {
+            return IndexCheckOutcome::TimedOut;
         }
         let Some(fixed_end) = offset.checked_add(62) else {
             return IndexCheckOutcome::MayContainSensitive;
@@ -20074,8 +20476,8 @@ fn scan_git_index_for_sensitive_paths(
     }
     let ext_limit = data.len() - 20;
     while offset < ext_limit {
-        if std::time::Instant::now() >= walk_deadline {
-            return IndexCheckOutcome::MayContainSensitive;
+        if walk_deadline.passed() {
+            return IndexCheckOutcome::TimedOut;
         }
         let Some(hdr_end) = offset.checked_add(8) else {
             return IndexCheckOutcome::MayContainSensitive;
@@ -23264,6 +23666,64 @@ mod tests {
         assert_ne!(id(shell), "fs.read.secrets");
     }
 
+    /// #1021: a path is judged from its root down; outside the root, or with none, whole.
+    #[test]
+    fn a_sensitive_path_is_judged_below_its_root() {
+        let root = Path::new("/w/.aws/repo");
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/repo/.env"),
+            Some(root)
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/.aws/repo/notes.txt"),
+            Some(root)
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/.aws/repo/a/../b.txt"),
+            Some(root)
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/notes.txt"),
+            Some(root)
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/repo/notes.txt"),
+            None
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/repo/.ssh/id_rsa.pub"),
+            Some(Path::new("/w/repo"))
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/repo/id_rsa.pub"),
+            Some(Path::new("/w/repo"))
+        ));
+    }
+
+    /// #1021: on Windows, trailing dots/spaces and alternate data streams on parent directory
+    /// segments resolve to the same directory on disk, so secret-folder detection must see the
+    /// cleaned component names too.
+    #[test]
+    fn windows_path_for_protection_cleans_secret_parent_dirs() {
+        for (raw, expected_secret) in [
+            ("/home/dev/.ssh./authorized_keys", true),
+            ("/home/dev/.ssh /authorized_keys", true),
+            ("/home/dev/.aws./credentials", true),
+            ("/home/dev/.kube./config::$DATA", true),
+            ("~/.ssh./authorized_keys", true),
+            ("/home/dev/src/notes.txt", false),
+            ("/home/dev/src./notes.txt", false),
+        ] {
+            let cleaned = windows_path_for_protection(Path::new(raw));
+            assert_eq!(
+                tamma_sensitive_paths::secret_place(&cleaned),
+                expected_secret,
+                "{raw} -> {}",
+                cleaned.display()
+            );
+        }
+    }
+
     /// The matcher's path rule holds no string of its own: its folder rules are the shared
     /// list's, so a folder rule cannot be added here only.
     #[test]
@@ -24728,3 +25188,371 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/unit/matcher_operands.rs"]
 mod matcher_operands;
+
+/// #1008: each check that stops at the walk deadline says which it was, and a check that fails
+/// closed for a real reason with time left says nothing about time. A zero walk cap puts the
+/// deadline in the past: no sleep, no load.
+#[cfg(test)]
+mod out_of_time_tests {
+    use super::*;
+
+    /// A repository with `README.md` in its index, and the context of a run in it.
+    fn repo() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        std::fs::write(root.join("README.md"), "hi\n").unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["add", "README.md"]);
+        (tmp, root)
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        tamma_git::Git::system()
+            .unwrap()
+            .cmd(dir)
+            .args(args.iter().copied())
+            .run()
+            .unwrap();
+    }
+
+    fn with_time(root: &Path) -> MatchContext {
+        MatchContext::for_run(root)
+            .with_cwd(root)
+            .with_inherited_env(InheritedEnv::empty_known())
+            .prepare_for_classification()
+    }
+
+    fn late(root: &Path) -> MatchContext {
+        MatchContext::for_run(root)
+            .with_cwd(root)
+            .with_inherited_env(InheritedEnv::empty_known())
+            .with_walk_cap(std::time::Duration::ZERO)
+            .prepare_for_classification()
+    }
+
+    #[test]
+    fn the_link_walk_past_its_deadline_says_so() {
+        let (_tmp, root) = repo();
+        // The walk looks at the clock every 256 entries.
+        let dir = root.join("many");
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..300 {
+            std::fs::write(dir.join(format!("f{i}")), "").unwrap();
+        }
+        let ctx = late(&root);
+        walk_for_escaping_symlinks(
+            crate::matrix::shipped_matrix(),
+            &ctx,
+            &[dir.to_string_lossy().into_owned()],
+            false,
+            &ShippedLevels,
+        );
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::LinkWalk));
+    }
+
+    #[test]
+    fn the_folder_walk_past_its_deadline_says_so() {
+        let (_tmp, root) = repo();
+        let ctx = late(&root);
+        let outcome = walk_single_root_for_sensitive_files(
+            crate::matrix::shipped_matrix(),
+            &ctx,
+            &root,
+            root.clone(),
+            false,
+            false,
+            &ShippedLevels,
+        );
+        assert_eq!(outcome, TreeWalkOutcome::OverBudget);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::FolderWalk));
+    }
+
+    #[test]
+    fn the_refs_read_past_its_deadline_says_so() {
+        let (_tmp, root) = repo();
+        let ctx = late(&root);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(load_repo_packed_refs(&repo, &ctx).is_none());
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitRefsRead));
+    }
+
+    #[test]
+    fn the_config_read_past_its_deadline_says_so() {
+        let (_tmp, root) = repo();
+        let ctx = late(&root);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(load_repo_git_config_remotes(&repo, &ctx).failed_closed);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
+    }
+
+    // Inside each check's loop: a deadline that passes after a set number of checks of it
+    // (`with_walk_deadline_after_checks`) picks which check stops, whatever the clock says.
+
+    /// A deadline that passes after `checks` checks of it.
+    fn after_checks(checks: usize) -> WalkDeadline {
+        WalkDeadline {
+            at: std::time::Instant::now() + std::time::Duration::from_secs(3600),
+            checks_left: Some(Arc::new(std::sync::atomic::AtomicUsize::new(checks))),
+        }
+    }
+
+    /// A run's context whose walk deadline passes after `checks` checks of it.
+    fn tripping_after(root: &Path, checks: usize) -> MatchContext {
+        MatchContext::for_run(root)
+            .with_cwd(root)
+            .with_inherited_env(InheritedEnv::empty_known())
+            .with_walk_deadline_after_checks(checks)
+            .prepare_for_classification()
+    }
+
+    /// How many checks of its walk deadline `ctx`'s classification made, of `given` (fewer
+    /// than `given`).
+    fn checks_made(ctx: &MatchContext, given: usize) -> usize {
+        let state = ctx.eval_state.lock().unwrap();
+        let left = state
+            .walk_deadline
+            .as_ref()
+            .unwrap()
+            .checks_left
+            .as_ref()
+            .unwrap();
+        given - left.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_deadline_without_a_count_reads_the_clock() {
+        assert!(!WalkDeadline::at(
+            std::time::Instant::now() + std::time::Duration::from_secs(3600)
+        )
+        .passed());
+        assert!(WalkDeadline::at(std::time::Instant::now()).passed());
+        let counted = after_checks(2);
+        assert!(!counted.passed() && !counted.passed());
+        assert!(counted.passed() && counted.passed());
+    }
+
+    #[test]
+    fn the_index_scan_says_time_ran_out_inside_its_entry_and_extension_loops() {
+        let (_tmp, root) = repo();
+        // `write-tree` adds the TREE extension after the entries.
+        git(&root, &["write-tree"]);
+        let index = root.join(".git/index");
+        // Checks: on entry, at entry 0, then once per extension.
+        assert_eq!(
+            scan_git_index_for_sensitive_paths(&index, &after_checks(100)),
+            IndexCheckOutcome::Clean
+        );
+        assert_eq!(
+            scan_git_index_for_sensitive_paths(&index, &after_checks(1)),
+            IndexCheckOutcome::TimedOut
+        );
+        assert_eq!(
+            scan_git_index_for_sensitive_paths(&index, &after_checks(2)),
+            IndexCheckOutcome::TimedOut
+        );
+    }
+
+    #[test]
+    fn the_config_read_says_time_ran_out_inside_its_line_loops() {
+        let (_tmp, root) = repo();
+        let config = root.join(".git/config");
+        let read = |checks: usize| {
+            let deadline = after_checks(checks);
+            let mut includes = GitConfigIncludes::new(Vec::new(), None, &deadline);
+            parse_git_config_into(
+                &config,
+                true,
+                true,
+                &mut BTreeMap::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &deadline,
+                &mut includes,
+            )
+        };
+        // Checks: on entry, at physical line 0, at logical line 0.
+        assert_eq!(read(100), GitConfigRead::Clean);
+        assert_eq!(read(1), GitConfigRead::TimedOut, "the physical-line loop");
+        assert_eq!(read(2), GitConfigRead::TimedOut, "the logical-line loop");
+    }
+
+    #[test]
+    fn the_refs_read_says_time_ran_out_inside_its_line_loop() {
+        let (_tmp, root) = repo();
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        git(&root, &["pack-refs", "--all"]);
+        let ctx = tripping_after(&root, 1000);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(load_repo_packed_refs(&repo, &ctx).is_some_and(|refs| !refs.is_empty()));
+        assert_eq!(checks_made(&ctx, 1000), 2, "on entry and at line 0");
+
+        let ctx = tripping_after(&root, 1);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(load_repo_packed_refs(&repo, &ctx).is_none());
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitRefsRead));
+    }
+
+    #[test]
+    fn the_folder_walk_says_time_ran_out_inside_its_loop_and_not_at_its_entry_cap() {
+        let (_tmp, root) = repo();
+        let dir = root.join("many");
+        std::fs::create_dir(&dir).unwrap();
+        // The walk looks at the clock every 64 entries.
+        for i in 0..70 {
+            std::fs::write(dir.join(format!("f{i}")), "").unwrap();
+        }
+        let walk = |ctx: &MatchContext| {
+            walk_single_root_for_sensitive_files(
+                crate::matrix::shipped_matrix(),
+                ctx,
+                &dir,
+                dir.clone(),
+                false,
+                false,
+                &ShippedLevels,
+            )
+        };
+        let ctx = tripping_after(&root, 1000);
+        assert_eq!(walk(&ctx), TreeWalkOutcome::Clean);
+        assert_eq!(checks_made(&ctx, 1000), 2, "on entry and at entry 64");
+
+        let ctx = tripping_after(&root, 1);
+        assert_eq!(walk(&ctx), TreeWalkOutcome::OverBudget);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::FolderWalk));
+
+        // Stopped by the entry cap at entry 64, where the deadline would pass too: the cap is
+        // why, not time.
+        let ctx = MatchContext::for_run(&root)
+            .with_cwd(&root)
+            .with_tree_walk_entry_cap(63)
+            .with_walk_deadline_after_checks(1)
+            .prepare_for_classification();
+        assert_eq!(walk(&ctx), TreeWalkOutcome::OverBudget);
+        assert_eq!(ctx.out_of_time(), None);
+    }
+
+    #[test]
+    fn the_link_walk_does_not_blame_time_once_it_found_an_escape() {
+        let (_tmp, root) = repo();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = root.join("many");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        // The escape is in the first folder the walk reads; the walk looks at the clock every
+        // 256 entries, all of them in `sub`, read after it.
+        let link = dir.join("out");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(outside.path(), &link).unwrap();
+        for i in 0..300 {
+            std::fs::write(dir.join("sub").join(format!("f{i}")), "").unwrap();
+        }
+        let walk = |ctx: &MatchContext| {
+            walk_for_escaping_symlinks(
+                crate::matrix::shipped_matrix(),
+                ctx,
+                &[dir.to_string_lossy().into_owned()],
+                false,
+                &ShippedLevels,
+            )
+        };
+        let with_time = tripping_after(&root, usize::MAX);
+        let found = walk(&with_time).expect("the escape was not found");
+        assert!(
+            found.level > 1 && found.level < ALWAYS_HUMAN,
+            "the escape stops the walk at once ({}); this test needs one it walks on past",
+            found.level
+        );
+        assert_eq!(with_time.out_of_time(), None);
+
+        // The deadline passes at entry 256, after the escape: the escape is why, not time.
+        let late = tripping_after(&root, 0);
+        assert_eq!(walk(&late).map(|c| c.level), Some(found.level));
+        assert_eq!(late.out_of_time(), None);
+    }
+
+    #[test]
+    fn the_remote_check_says_time_ran_out_inside_its_remote_loop() {
+        let (_tmp, root) = repo();
+        git(
+            &root,
+            &["remote", "add", "origin", "https://example.invalid/sample"],
+        );
+        let risk = |ctx: &MatchContext| {
+            let repo = resolve_git_repo_for_dir(&root, ctx).unwrap();
+            evaluate_configured_remote_url_risk(&repo, None, false, &[], ctx)
+        };
+        let ctx = tripping_after(&root, 1000);
+        assert_eq!(risk(&ctx), RemoteUrlRisk::SafeNetwork);
+        assert_eq!(ctx.out_of_time(), None);
+        // The remote loop's check is the last one the call makes: stop only that one.
+        let made = checks_made(&ctx, 1000);
+        let ctx = tripping_after(&root, made - 1);
+        assert_eq!(risk(&ctx), RemoteUrlRisk::InsideProjectOrLocal);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
+    }
+
+    #[test]
+    fn the_global_config_read_says_time_ran_out() {
+        let (_tmp, root) = repo();
+        let global = root.join("global.gitconfig");
+        std::fs::write(
+            &global,
+            "[url \"https://example.invalid/\"]\n\tinsteadOf = ex:\n",
+        )
+        .unwrap();
+        // Only the global config is read: no system config, and a global one named here.
+        let env = vec![
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            ("GIT_CONFIG_GLOBAL".to_owned(), global.display().to_string()),
+        ];
+        let ctx = tripping_after(&root, 100);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(!load_global_git_url_rules(&env, &repo, &ctx).failed_closed);
+        assert_eq!(ctx.out_of_time(), None);
+        let ctx = tripping_after(&root, 1);
+        assert!(load_global_git_url_rules(&env, &repo, &ctx).failed_closed);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
+    }
+
+    #[test]
+    fn a_config_that_fails_closed_with_time_left_does_not_blame_time() {
+        let (_tmp, root) = repo();
+        let config = root.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[include]\n\tpath = other.config\n");
+        std::fs::write(&config, text).unwrap();
+        let ctx = with_time(&root);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(
+            load_repo_git_config_remotes(&repo, &ctx).failed_closed,
+            "an [include] did not fail closed"
+        );
+        assert_eq!(ctx.out_of_time(), None);
+    }
+
+    #[test]
+    fn an_index_holding_a_secret_with_time_left_does_not_blame_time() {
+        let (_tmp, root) = repo();
+        std::fs::write(root.join(".env"), "TOKEN=1\n").unwrap();
+        git(&root, &["add", ".env"]);
+        let ctx = with_time(&root);
+        assert!(
+            git_index_may_hold_secrets(&root, &ctx),
+            "a tracked .env was not found"
+        );
+        assert_eq!(ctx.out_of_time(), None);
+    }
+}

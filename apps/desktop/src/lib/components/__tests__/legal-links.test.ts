@@ -134,7 +134,7 @@ describe("legal links in the app", () => {
 
   it("the message box notice links the privacy policy next to the list of what is sent", async () => {
     await tammaAi.setEnabled(true);
-    vi.spyOn(daemon, "sendOrc").mockResolvedValue(null);
+    vi.spyOn(daemon, "enqueueChat").mockResolvedValue(undefined);
     render(Composer);
     await userEvent.type(screen.getByRole("textbox"), "Fix the counter");
     await userEvent.click(screen.getByRole("button", { name: "Send" }));

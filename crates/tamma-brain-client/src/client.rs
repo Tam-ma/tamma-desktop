@@ -376,6 +376,7 @@ impl RemoteWorkflowBrain {
                 run_context: req.run_context.clone(),
                 capabilities: req.capabilities.clone(),
                 follow_up_of: None,
+                client_facts: req.client_facts.clone(),
             };
             validate_start(&safe)?;
             return self.post(path, &safe, None).await;

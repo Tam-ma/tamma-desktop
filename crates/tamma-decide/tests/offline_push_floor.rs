@@ -5,6 +5,9 @@
 //! `cargo test` runs every test of a binary in one process.
 #![allow(clippy::disallowed_types)]
 
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
+
 use tamma_decide::matrix::git_write::GIT_PUSH_SHELL;
 use tamma_decide::matrix::host_disk::go_offline;
 use tamma_decide::matrix::{

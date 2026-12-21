@@ -1,4 +1,5 @@
 import type { McpServerWire } from "../connectors/mcp-servers";
+import type { FlowTrigger } from "./flow-triggers";
 
 export type AccountHome = "system" | "isolated" | { custom: string };
 /**
@@ -87,6 +88,20 @@ export type DaemonOp =
       model?: ChatModelPick;
       options?: TurnOptions;
     }
+  | {
+      op: "orc_queue_enqueue";
+      project_id: string;
+      text: string;
+      attachments?: { name: string; content: string; mime_type?: string }[];
+      command_id?: string;
+      model?: ChatModelPick;
+      options?: TurnOptions;
+    }
+  | { op: "orc_queue_edit"; project_id: string; queue_id: string; text: string; seen?: string }
+  | { op: "orc_queue_remove"; project_id: string; queue_id: string }
+  | { op: "orc_queue_send_again"; project_id: string; queue_id: string }
+  | { op: "orc_queue_resume"; project_id: string }
+  | { op: "orc_queue_list"; project_id: string }
   | { op: "orc_approve_start"; project_id: string; proposal_id: string; test_command?: string; lint_command?: string }
   | { op: "orc_dismiss_start"; project_id: string; proposal_id: string }
   | { op: "orc_start_proposal"; project_id: string; proposal_id: string }
@@ -108,6 +123,8 @@ export type DaemonOp =
   | { op: "orc_peer_reply"; project_id: string; message_id: string; text: string; metadata?: Record<string, unknown> }
   | { op: "orc_peer_retry_offline"; force?: boolean }
   | { op: "workflow_status"; workflow_id: string }
+  // Names of nested repositories that hold back a finished run; never in an event.
+  | { op: "workflow_nested_changes"; workflow_id: string }
   | { op: "workflow_timing"; workflow_id: string }
   // The Overview's status: runs `status-answer` and returns its sourced claims (never posts to the chat).
   | { op: "workflow_status_answer"; project_id: string }
@@ -151,6 +168,7 @@ export type DaemonOp =
       until_ms?: number;
       group_by?: ("run" | "role" | "agent" | "account" | "project" | "model" | "day" | "week")[];
     }
+  | { op: "usage_widget"; refresh?: boolean }
     | { op: "quota_probe"; instance_id: string }
   | { op: "limits_try_again"; instance_id: string }
   | { op: "provider_quota_probe"; instance_id: string }
@@ -230,7 +248,7 @@ export type DaemonOp =
   | { op: "project_repos_list"; project_id: string }
   | { op: "project_repos_add"; project_id: string; path: string }
   | { op: "project_repos_remove"; project_id: string; name: string }
-  | { op: "project_repos_discover"; project_id: string; trigger: "project-opened" | "person-request" }
+  | { op: "project_repos_discover"; project_id: string; trigger: FlowTrigger }
   | { op: "project_jev_reasoning_get"; project_id: string }
   | { op: "project_jev_reasoning_set"; project_id: string; enabled: boolean }
   | { op: "secret_hook_status" }

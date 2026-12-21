@@ -72,6 +72,33 @@ it("restores Check again after a failed resume so the person can retry", async (
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+it("names the nested repositories that hold work back, from the local read only", async () => {
+  const request = vi.spyOn(daemon, "request").mockResolvedValue({ project: '"libs/n"', checkout: null });
+  const ready = { ...completion("merge_branch"), verdict: "ready_to_merge" as const,
+    readyToMerge: { branch: "tamma/run", command: "git merge tamma/run", message: "Merge it." } };
+  render(RunCompletionCard, { completion: ready });
+  expect(await screen.findByTestId("completion-nested-project")).toHaveTextContent('"libs/n"');
+  expect(screen.queryByTestId("completion-nested-checkout")).toBeNull();
+  expect(request).toHaveBeenCalledWith("daemon_call", { op: { op: "workflow_nested_changes", workflow_id: "run" } });
+  cleanup();
+
+  // Landed, and its checkout was kept.
+  request.mockResolvedValue({ project: null, checkout: '"vendored"' });
+  render(RunCompletionCard, { completion: { ...completion("continue"), verdict: "all_done", nextStep: null,
+    checks: [{ id: "landed", ok: true, reason: "" }] } });
+  expect(await screen.findByTestId("completion-nested-checkout")).toHaveTextContent('\u2068"vendored"\u2069');
+  cleanup();
+
+  // No answer: the card stays as it is. Work that isn't done yet doesn't ask.
+  request.mockRejectedValue(new Error("offline"));
+  render(RunCompletionCard, { completion: ready });
+  expect(screen.getByTestId("ready-to-merge-message")).toHaveTextContent("Merge it.");
+  cleanup();
+  request.mockClear();
+  render(RunCompletionCard, { completion: completion("continue") });
+  expect(request.mock.calls.filter(([, args]) => (args as { op: { op: string } }).op.op === "workflow_nested_changes")).toEqual([]);
+});
+
 it("drops the step once the run moved on, but keeps the merge step of work ready to merge", () => {
   render(RunCompletionCard, { completion: { ...completion("continue"), closed: true } });
   expect(screen.queryByTestId("completion-next-step")).not.toBeInTheDocument();

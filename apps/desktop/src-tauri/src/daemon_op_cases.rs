@@ -133,10 +133,19 @@ cases! {
     OrcDismissStart "orc_dismiss_start" => "orc.dismiss_start", r#"{"project_id":"p1","proposal_id":"proposal-2"}"#;
     OrcStartProposal "orc_start_proposal" => "orc.start_proposal", r#"{"project_id":"p1","proposal_id":"prop-1"}"#;
     WorkflowStatus "workflow_status" => "workflow.status", r#"{"workflow_id":"wf-5"}"#;
+    WorkflowNestedChanges "workflow_nested_changes" => "workflow.nested_changes", r#"{"workflow_id":"wf-5"}"#;
     WorkflowTiming "workflow_timing" => "workflow.timing", r#"{"workflow_id":"wf-5"}"#;
     WorkflowStatusAnswer "workflow_status_answer" => "workflow.status_answer", r#"{"project_id":"p1"}"#;
     WorkflowResume "workflow_resume" => "workflow.resume", r#"{"workflow_id":"wf-1","force_retest":true,"wait":false}"#;
     OrcChat "orc_chat" => "orc.chat", r#"{"project_id":"p","text":"message","command_id":"web-id"}"#;
+    OrcQueueEnqueue "orc_queue_enqueue" => "orc.queue.enqueue", r#"{"project_id":"p","text":" message ","model":{"instance_id":"claude-1","model":"opus"}}"#
+        => r#"{"project_id":"p","text":"message","command_id":"<uuid>","model":{"instance_id":"claude-1","model":"opus"}}"#;
+    OrcQueueEdit "orc_queue_edit" => "orc.queue.edit", r#"{"project_id":"p","queue_id":"q1","text":" again ","seen":"{}"}"#
+        => r#"{"project_id":"p","queue_id":"q1","text":"again","seen":"{}"}"#;
+    OrcQueueRemove "orc_queue_remove" => "orc.queue.remove", r#"{"project_id":"p","queue_id":"q1"}"#;
+    OrcQueueSendAgain "orc_queue_send_again" => "orc.queue.send_again", r#"{"project_id":"p","queue_id":"q1"}"#;
+    OrcQueueResume "orc_queue_resume" => "orc.queue.resume", r#"{"project_id":"p"}"#;
+    OrcQueueList "orc_queue_list" => "orc.queue.list", r#"{"project_id":"p"}"#;
     OrcPeerSend "orc_peer_send" => "orc.peer.send", r#"{"from_project_id":"p1","to_project_id":"p2","text":"hi","message_id":"sent-id"}"#;
     OrcPeerStatus "orc_peer_status" => "orc.peer.status", r#"{"project_id":"p1","message_id":"m1"}"#;
     OrcPeerMessages "orc_peer_messages" => "orc.peer.messages", r#"{"project_id":"p1"}"#;
@@ -211,6 +220,7 @@ cases! {
         => r#"{"instance_id":"acct","credit_id":"credit","window_id":"win","command_id":"<uuid>"}"#;
     BudgetStatus "budget_status" => "provider.budget.status", "{}";
     UsageTotals "usage_totals" => "provider.usage.totals", r#"{"run_id":"wf-1","group_by":["role","account"]}"#;
+    UsageWidget "usage_widget" => "provider.usage.widget", r#"{"refresh":true}"#;
     HandoffPlan "handoff_plan" => "provider.handoff.plan", r#"{"workflow_id":"wf-1","target_instance_id":"claude-max"}"#;
     GovernanceDialGet "governance_dial_get" => "governance.dial.get", "{}";
     GovernanceEnvironmentsList "governance_environments_list" => "governance.environments.list", "{}";

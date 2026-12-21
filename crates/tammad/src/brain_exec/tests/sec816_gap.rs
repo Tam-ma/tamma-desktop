@@ -230,6 +230,9 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -243,9 +246,7 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
         required_checks: vec!["test".into()],
     };
     tokio::task::block_in_place(|| {
-        watching_gates_running_checks(&run.w.wf, &run.row.workflow_id, &cancel, || {
-            exec.execute(&ctx, &call)
-        })
+        watching_gates_running_checks(&run.row.workflow_id, &cancel, || exec.execute(&ctx, &call))
     })
 }
 
@@ -938,10 +939,13 @@ print(json.dumps({
             directive_hash: "0".repeat(64),
             expires_at_ms: 0,
             watermark_id: String::new(),
+            review_vote: None,
+            output_schema: None,
+            labels: Vec::new(),
         };
         let mut delivery = Delivery::default();
         let (outcome, gated) = tokio::task::block_in_place(|| {
-            watching_gates_running_checks(&run.w.wf, &run.row.workflow_id, &cancel, || {
+            watching_gates_running_checks(&run.row.workflow_id, &cancel, || {
                 let ctx = StepContext {
                     run_id: "run-bug1",
                     depth: 0,

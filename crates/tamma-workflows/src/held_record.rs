@@ -567,6 +567,11 @@ impl HeldRecorder {
         self.injected_commit_failure()
     }
 
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn queued_for_tests(&self) -> usize {
+        lock(&self.queue).records.len()
+    }
+
     /// A held refusal's or ask's own commit, failed by tests as a broken store would.
     pub(crate) fn injected_commit_failure(&self) -> Result<()> {
         #[cfg(feature = "test-fixtures")]

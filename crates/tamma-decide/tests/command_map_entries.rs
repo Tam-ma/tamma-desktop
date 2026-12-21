@@ -3,6 +3,8 @@
 //! exact-argv matching, separable S1 flag, `StateRoot` 101 lock, and `CommandShape` redaction.
 #![allow(clippy::disallowed_types)]
 
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -82,8 +84,7 @@ fn make_repo(tag: &str, with_env: bool) -> (Tmp, PathBuf, PathBuf, PathBuf, Matc
     git_run(&repo, &["add", "src/main.rs", ".gitignore"]);
     git_run(&repo, &["commit", "-q", "-m", "init"]);
 
-    let ctx = MatchContext::for_run(&repo)
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let ctx = walk_budget::for_run(&repo)
         .with_project_root(&repo)
         .with_home_dir(&home)
         .with_state_root(&state_root)
@@ -163,9 +164,7 @@ fn per_form_validation_drops_bad_or_unknown_forms_without_rejecting_map() {
     assert_eq!(map.form_count(), 2);
     assert_eq!(map.dropped_forms().len(), 8);
 
-    let ctx = MatchContext::for_run("/workspace/run-1")
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
-        .with_log_fallbacks(false);
+    let ctx = walk_budget::for_run("/workspace/run-1").with_log_fallbacks(false);
     let ls = check_shell_command(matrix, &map, &ctx, "ls -l");
     assert_eq!(ls.classification.level, 0);
     assert_eq!(ls.matched_form_id.as_deref(), Some("ls.valid"));

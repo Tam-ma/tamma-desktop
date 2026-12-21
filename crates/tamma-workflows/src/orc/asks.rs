@@ -224,6 +224,125 @@ pub(crate) fn awaiting_person(
     })
 }
 
+/// One question of a run, as [`with_person`] names it.
+pub(crate) fn wait_key(kind: &str, id: &str, wait_id: &str) -> String {
+    format!("{kind}:{id}/{wait_id}")
+}
+
+/// Whether the wait `wait_id` of `(kind, id)` has been put to the person: on its card, or by
+/// the Orchestrator in chat (as soon as its question is there, before the turn that asked ends).
+fn put_to_person(conn: &Connection, kind: &str, id: &str, wait_id: &str) -> Result<bool> {
+    let held = crate::inputs::kept(conn, SCOPE, &key(kind, id))?
+        .filter(|e| e["wait_id"].as_str() == Some(wait_id));
+    let Some(held) = held else { return Ok(true) };
+    Ok(held["awaiting_chat"] == true
+        || conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orc_messages
+             WHERE causation_id = ?1 AND kind = 'orc' AND json_extract(body, '$.asks') = 1)",
+            [held["message_id"].as_str()],
+            |r| r.get(0),
+        )?)
+}
+
+/// Every question of `project`'s runs that is the person's to answer now, as [`wait_key`]s:
+/// what a message written now can answer, and one written before cannot.
+pub(crate) fn with_person(conn: &Connection, project: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT '{DEVRUN}', run_id, json_extract(wait, '$.wait_id') FROM dev_runs
+         WHERE project_id = ?1 AND status = 'active' AND phase = 'human' AND wait IS NOT NULL
+         UNION ALL
+         SELECT '{REQUIREMENTS}', run_id, json_extract(wait, '$.wait_id') FROM requirements_runs
+         WHERE project_id = ?1 AND status = 'active' AND phase = 'human' AND wait IS NOT NULL
+         UNION ALL
+         SELECT '{ESCALATION}', bookmark_id, bookmark_id FROM bookmarks
+         JOIN workflows USING (workflow_id)
+         WHERE workflows.project_id = ?1 AND closed_at IS NULL"
+    ))?;
+    let open = stmt
+        .query_map([project], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (kind, id, wait_id) in open {
+        if put_to_person(conn, &kind, &id, &wait_id)? {
+            out.push(wait_key(&kind, &id, &wait_id));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the question `wf` stopped with was the person's to answer when they wrote.
+pub(crate) fn saw_stop(written: &super::queue::Written, wf: &WorkflowRow) -> bool {
+    wf.escalation
+        .as_ref()
+        .and_then(|e| e["user_escalation_bookmark"].as_str())
+        .is_some_and(|b| written.waits.contains(&wait_key(ESCALATION, b, b)))
+}
+
+/// Refuses an answer given on a turn for a message the person wrote (`written`) before the
+/// question was put to them: those words do not answer it, and the question is theirs now. One
+/// nobody has put to them yet is the Orchestrator's to answer by itself, whatever message its
+/// turn reads.
+fn written_before(
+    conn: &Connection,
+    project: &str,
+    written: &super::queue::Written,
+    (kind, id, wait_id): (&str, &str, &str),
+) -> Result<()> {
+    if !put_to_person(conn, kind, id, wait_id)? {
+        return Ok(());
+    }
+    // One still held was asked in chat, maybe more than once: the last time counts.
+    let asked_again = || -> Result<bool> {
+        Ok(held(conn, kind, id, wait_id)?
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orc_messages
+                 WHERE project_id = ?1 AND channel = 'chat' AND kind = 'orc' AND seq > ?2
+                   AND json_extract(body, '$.asks') = 1)",
+                params![project, written.seen_seq],
+                |r| r.get(0),
+            )?)
+    };
+    if written.waits.contains(&wait_key(kind, id, wait_id)) && !asked_again()? {
+        return Ok(());
+    }
+    Err(WorkflowError::invalid(WRITTEN_BEFORE))
+}
+
+/// Why words written before a question was put to the person do not answer it.
+const WRITTEN_BEFORE: &str = "The person wrote this message before that question was put to them, so it is no answer to it. The question stays theirs: say so, and leave it to them.";
+
+/// Refuses `workflow.resume` of a run `wf` that stopped with the person's question (its
+/// not-done card) on a turn for words written (`written`) before it stopped: resuming takes the
+/// card as answered, as the "Address …" shortcut does, and only words written with it in view
+/// may. `wf` is read in the transaction that would release it.
+pub(crate) fn resume_after_stop(
+    wf: &WorkflowRow,
+    written: Option<&super::queue::Written>,
+) -> Result<()> {
+    let Some(written) = written else {
+        return Ok(());
+    };
+    // Exactly the card `done_gates::release` would take as answered: a not-done card of a run
+    // stopped for the person, not one held for the Orchestrator.
+    let card = wf.escalation.as_ref().is_some_and(|e| {
+        e["code"] == crate::done_gates::NOT_DONE && e["user_escalation_bookmark"].is_string()
+    });
+    if wf.status == "escalated"
+        && card
+        && !crate::done_gates::held_for_orchestrator(wf)
+        && !saw_stop(written, wf)
+    {
+        return Err(WorkflowError::invalid(WRITTEN_BEFORE));
+    }
+    Ok(())
+}
+
 /// Drops the hold on `(kind, id)`: it was answered.
 pub(crate) fn settled(conn: &Connection, kind: &str, id: &str) -> Result<()> {
     crate::inputs::forget(conn, SCOPE, &key(kind, id))
@@ -255,6 +374,17 @@ enum Target {
     Devrun(String, String),
     Requirements(String, String),
     Escalation(String),
+}
+
+impl Target {
+    /// Its kind, id and wait, as [`held`] takes them.
+    fn wait(&self) -> (&str, &str, &str) {
+        match self {
+            Target::Devrun(id, wait) => (DEVRUN, id, wait),
+            Target::Requirements(id, wait) => (REQUIREMENTS, id, wait),
+            Target::Escalation(bookmark) => (ESCALATION, bookmark, bookmark),
+        }
+    }
 }
 
 /// The one ask of `workflow_id` the Orchestrator may answer (`run_id` picks among several):
@@ -450,7 +580,14 @@ impl Workflows {
     /// module notes), as the Orchestrator. Args: `workflow_id`; optional `run_id`; `choice`
     /// (one of the wait's choices; `request_revision` or `reject` for a stopped run's card);
     /// `answers` `[{question_id, answer}]`; `note` or `feedback` (guidance in its own words).
-    pub(crate) fn workflow_answer(&self, args: &Value, principal: &str) -> Result<Value> {
+    /// `written`: what the person could see when they wrote the queued message this turn reads;
+    /// it answers nothing put to them later ([`written_before`]).
+    pub(crate) fn workflow_answer(
+        &self,
+        args: &Value,
+        principal: &str,
+        written: Option<&super::queue::Written>,
+    ) -> Result<Value> {
         let workflow_id = args["workflow_id"]
             .as_str()
             .ok_or_else(|| WorkflowError::invalid("workflow_id is required"))?;
@@ -465,12 +602,16 @@ impl Workflows {
             .map(|c| c.trim().to_ascii_lowercase());
         let found = self.read(|c| {
             // Only the Orchestrator's own run, never a person's or a schedule's occurrence.
-            if mediating_run(c, true, Some(workflow_id))?.is_none() {
+            let Some(wf) = mediating_run(c, true, Some(workflow_id))? else {
                 return Err(WorkflowError::invalid(
                     "This run is not yours: its questions are the person's to answer.",
                 ));
+            };
+            let found = target(c, workflow_id, args["run_id"].as_str())?;
+            if let (Some(found), Some(written)) = (&found, written) {
+                written_before(c, &wf.project_id, written, found.wait())?;
             }
-            target(c, workflow_id, args["run_id"].as_str())
+            Ok(found)
         })?;
         let Some(found) = found else {
             return Err(WorkflowError::invalid(
@@ -636,4 +777,57 @@ fn release_escalation(tx: &Connection, bookmark: &str, task: &Value, now: &str) 
         now,
     )?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use crate::orc::queue::Written;
+
+    /// #980 fifth review: the floor refuses exactly what `done_gates::release` would consume.
+    #[test]
+    fn a_stale_resume_is_refused_only_for_the_card_release_would_consume() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let graph =
+            serde_json::to_string(&crate::engine::definition("adl.plan").unwrap().stages).unwrap();
+        let stale = Written {
+            seen_seq: 0,
+            waits: vec![],
+        };
+        let mut n = 0;
+        let mut refused = |escalation: Value| -> bool {
+            n += 1;
+            let id = format!("wf-{n}");
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                    project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                    graph, accepted, outputs, escalation, created_at, updated_at)
+                 VALUES (?1, 'adl.plan', 1, 'T-1', 'proj', 'test', 'escalated', 0, 0, 0, '{}', ?2,
+                    '{}', '{}', ?3, '2026-01-01', '2026-01-01')",
+                params![id, graph, escalation.to_string()],
+            )
+            .unwrap();
+            let wf = crate::engine::load_workflow(&conn, &id).unwrap();
+            assert!(
+                resume_after_stop(&wf, None).is_ok(),
+                "no queued words: {escalation}"
+            );
+            resume_after_stop(&wf, Some(&stale)).is_err()
+        };
+        let not_done = crate::done_gates::NOT_DONE;
+        assert!(refused(
+            json!({"code": not_done, "user_escalation_bookmark": "bm-1"})
+        ));
+        // A person-escalated task card (`tasks`): resume does not answer it, so no floor.
+        assert!(!refused(
+            json!({"user_escalation_bookmark": "bm-2", "task_id": "t-1"})
+        ));
+        // Held for the Orchestrator: release leaves it alone.
+        assert!(!refused(
+            json!({"code": not_done, "user_escalation_bookmark": "bm-3",
+            "decides": crate::done_gates::ORCHESTRATOR})
+        ));
+        assert!(!refused(json!({"code": not_done})));
+    }
 }

@@ -80,14 +80,14 @@ fn repository_fetch_and_push_urls_are_read_into_separate_ordered_lists() {
             &mut remotes,
             &mut fetch,
             &mut push,
-            Instant::now() + Duration::from_secs(60),
+            &super::WalkDeadline::at(Instant::now() + Duration::from_secs(60)),
             &mut super::GitConfigIncludes::new(
                 Vec::new(),
                 None,
-                Instant::now() + Duration::from_secs(60),
+                &super::WalkDeadline::at(Instant::now() + Duration::from_secs(60)),
             ),
         );
-        assert!(!incomplete);
+        assert_eq!(incomplete, super::GitConfigRead::Clean);
         if collect {
             let (fetch_urls, push_urls) = &remotes["upstream"];
             assert_eq!(
@@ -1343,8 +1343,8 @@ fn when_only_a_run_root_is_known_the_activity_view_places_the_next_command_in_th
 #[test]
 fn git_wildmatch_follows_gits_pathname_rules() {
     use std::time::{Duration, Instant};
-    let later = Instant::now() + Duration::from_secs(60);
-    let wm = |p: &str, t: &str, icase: bool| super::git_wildmatch(p, t, icase, later);
+    let later = super::WalkDeadline::at(Instant::now() + Duration::from_secs(60));
+    let wm = |p: &str, t: &str, icase: bool| super::git_wildmatch(p, t, icase, &later);
     let yes = [
         ("/home/me/work/**", "/home/me/work/repo/.git", false),
         ("**/repo/.git", "/home/me/work/repo/.git", false),
@@ -1425,7 +1425,12 @@ fn git_wildmatch_follows_gits_pathname_rules() {
     assert_eq!(wm("/a/**/c", "/a/c", false), Some(true));
     // A `*` past the walk deadline stops matching and fails closed.
     assert_eq!(
-        super::git_wildmatch("/home/*/x", "/home/me/x", false, Instant::now()),
+        super::git_wildmatch(
+            "/home/*/x",
+            "/home/me/x",
+            false,
+            &super::WalkDeadline::at(Instant::now()),
+        ),
         None
     );
 }
@@ -1436,10 +1441,10 @@ fn git_wildmatch_follows_gits_pathname_rules() {
 fn git_include_conditions_follow_git_or_fail_closed() {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
-    let later = Instant::now() + Duration::from_secs(60);
+    let later = super::WalkDeadline::at(Instant::now() + Duration::from_secs(60));
     let home = PathBuf::from("/h");
     let git_dir = PathBuf::from("/h/work/repo/.git");
-    let inc = super::GitConfigIncludes::new(vec![git_dir.clone()], Some(home.as_path()), later);
+    let inc = super::GitConfigIncludes::new(vec![git_dir.clone()], Some(home.as_path()), &later);
     let cfg = Path::new("/h/.gitconfig");
     let cond = |c: &str| super::git_config_include_condition(c, cfg, &inc);
     use super::IncludeCondition;
@@ -1457,14 +1462,15 @@ fn git_include_conditions_follow_git_or_fail_closed() {
     assert_eq!(cond("gitdir/i:~/WORK/"), Some(IncludeCondition::Always));
     assert_eq!(cond("gitdir:~/WORK/"), Some(IncludeCondition::No));
 
-    let no_home = super::GitConfigIncludes::new(vec![git_dir.clone()], None, later);
+    let no_home = super::GitConfigIncludes::new(vec![git_dir.clone()], None, &later);
     assert_eq!(
         super::git_config_include_condition("gitdir:~/work/", cfg, &no_home),
         None,
         "~/ with no home"
     );
     // Each header is charged to the deadline, even one with no wildcard to match.
-    let late = super::GitConfigIncludes::new(vec![git_dir], Some(home.as_path()), Instant::now());
+    let now = super::WalkDeadline::at(Instant::now());
+    let late = super::GitConfigIncludes::new(vec![git_dir], Some(home.as_path()), &now);
     assert_eq!(
         super::git_config_include_condition("gitdir:/h/work/repo/.git", cfg, &late),
         None
@@ -1479,8 +1485,8 @@ fn a_git_dir_that_is_not_unicode_fails_closed() {
     use std::time::{Duration, Instant};
     let dir = PathBuf::from(std::ffi::OsStr::from_bytes(b"/h/w\xff/.git"));
     assert_eq!(super::git_config_slashed(&dir), None);
-    let inc =
-        super::GitConfigIncludes::new(vec![dir], None, Instant::now() + Duration::from_secs(60));
+    let later = super::WalkDeadline::at(Instant::now() + Duration::from_secs(60));
+    let inc = super::GitConfigIncludes::new(vec![dir], None, &later);
     assert_eq!(
         super::git_config_include_condition("gitdir:/h/**", Path::new("/h/.gitconfig"), &inc),
         None
@@ -1505,7 +1511,7 @@ fn git_config_slashed_writes_paths_as_gitdir_sees_them() {
 #[test]
 fn gitdir_dot_slash_is_relative_to_the_including_file() {
     use std::time::{Duration, Instant};
-    let later = Instant::now() + Duration::from_secs(60);
+    let later = super::WalkDeadline::at(Instant::now() + Duration::from_secs(60));
     let root = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(root.path()).unwrap();
     for dir in [
@@ -1524,7 +1530,7 @@ fn gitdir_dot_slash_is_relative_to_the_including_file() {
         std::fs::write(base.join(file), "").unwrap();
     }
     let at = |git_dir: &str, cfg: &str, cond: &str| {
-        let inc = super::GitConfigIncludes::new(vec![base.join(git_dir)], None, later);
+        let inc = super::GitConfigIncludes::new(vec![base.join(git_dir)], None, &later);
         super::git_config_include_condition(cond, &base.join(cfg), &inc)
     };
     use super::IncludeCondition;
@@ -1608,11 +1614,9 @@ fn git_config_resolved_location_follows_the_kernel() {
 
     let ctx = super::MatchContext::for_run(base.join("real"))
         .with_inherited_env(super::InheritedEnv::empty_known());
-    let mut inc = super::GitConfigIncludes::new(
-        Vec::new(),
-        None,
-        std::time::Instant::now() + std::time::Duration::from_secs(60),
-    );
+    let later =
+        super::WalkDeadline::at(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    let mut inc = super::GitConfigIncludes::new(Vec::new(), None, &later);
     inc.targets.push(relative);
     assert!(super::git_config_includes_writable(&inc, &ctx));
 }
@@ -1649,11 +1653,13 @@ fn an_include_met_past_the_deadline_counts_as_writable() {
     std::fs::create_dir_all(base.join("run")).unwrap();
     let ctx = super::MatchContext::for_run(base.join("run"))
         .with_inherited_env(super::InheritedEnv::empty_known());
-    let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut inc = super::GitConfigIncludes::new(Vec::new(), None, later);
+    let later =
+        super::WalkDeadline::at(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    let mut inc = super::GitConfigIncludes::new(Vec::new(), None, &later);
     inc.targets.push(base.join("elsewhere/x.inc"));
     assert!(!super::git_config_includes_writable(&inc, &ctx));
-    inc.walk_deadline = std::time::Instant::now();
+    let now = super::WalkDeadline::at(std::time::Instant::now());
+    inc.walk_deadline = &now;
     assert!(super::git_config_includes_writable(&inc, &ctx));
 }
 

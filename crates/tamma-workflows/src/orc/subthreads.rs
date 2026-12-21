@@ -592,9 +592,19 @@ fn finish_side_quest(tx: &Connection, q: FinishQuest<'_>) -> Result<Option<Strin
     Ok(Some(message_id))
 }
 
-/// Background threads that may run in one project at once; one more is refused with a tool
-/// answer that says so.
-pub const MAX_LIVE_SIDE_QUESTS: usize = 4;
+/// Minimum default concurrency for live sub-threads in one project when hardware
+/// parallelism is lower or unavailable, so 5+ concurrent flows are never blocked under
+/// the removed hardcoded cap of 4 (Lawh D-9).
+pub const MIN_DEFAULT_SUBTHREAD_CONCURRENCY: usize = 8;
+
+/// Hardware-derived default concurrency limit for live sub-threads in one project:
+/// `std::thread::available_parallelism()`, floored at [`MIN_DEFAULT_SUBTHREAD_CONCURRENCY`].
+pub fn default_subthread_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(MIN_DEFAULT_SUBTHREAD_CONCURRENCY)
+        .max(MIN_DEFAULT_SUBTHREAD_CONCURRENCY)
+}
 
 const LIVE_SIDE_QUESTS_SQL: &str = "SELECT json_extract(payload, '$.sideQuestId') FROM outbox
      WHERE event_type = 'ORC.SIDE_QUEST.STARTED'
@@ -671,6 +681,19 @@ impl Workflows {
         crate::service::lock(&self.side_quest_runner).clone()
     }
 
+    /// Configures the per-project concurrent sub-thread limit at runtime (`Some(n)` clamps to
+    /// `>= 1`; `None` reverts to the hardware-derived [`default_subthread_concurrency`]).
+    pub fn set_max_concurrent_subthreads(&self, limit: Option<usize>) {
+        *crate::service::lock(&self.max_concurrent_subthreads) = limit.map(|n| n.max(1));
+    }
+
+    /// Effective per-project concurrent sub-thread limit: user-configured override if set,
+    /// otherwise hardware-derived [`default_subthread_concurrency`].
+    pub fn max_concurrent_subthreads(&self) -> usize {
+        crate::service::lock(&self.max_concurrent_subthreads)
+            .unwrap_or_else(default_subthread_concurrency)
+    }
+
     /// Starts `q` on a background thread through `run` and answers the Orchestrator's turn at
     /// once: `(status, result)` for its tool result.
     pub(crate) fn start_side_quest(&self, q: &NewQuest<'_>, run: &SideQuestRunner) -> Value {
@@ -685,8 +708,9 @@ impl Workflows {
             (q.call.tool.clone(), None)
         };
         let id = format!("sq-{}", new_id());
+        let limit = self.max_concurrent_subthreads();
         let emitted = self.tx(|tx| {
-            if live_side_quests(tx, q.project)?.len() >= MAX_LIVE_SIDE_QUESTS {
+            if live_side_quests(tx, q.project)?.len() >= limit {
                 return Ok(false);
             }
             let mut payload = json!({
@@ -717,7 +741,7 @@ impl Workflows {
             Ok(true) => {}
             Ok(false) => {
                 return json!({"tool": q.call.tool, "status": "denied", "reason": format!(
-                    "{MAX_LIVE_SIDE_QUESTS} background threads are already running in this project. \
+                    "{limit} background threads are already running in this project. \
                      Wait for one to finish (its result comes back to you as a message), then start this one."
                 )})
             }
@@ -894,7 +918,7 @@ impl Workflows {
                 cloud_enabled: false,
                 original_request: None,
                 asked_from: None,
-                new_request: false,
+                queued: None,
             };
             let r = self.orc_tool(&orc_id, project, &call, &chat, start, root.as_ref());
             let status = match r["status"].as_str() {
@@ -1160,5 +1184,14 @@ mod tests {
                 "quest_event({label}) must use outbox_side_quests without scanning outbox:\n{plan}"
             );
         }
+    }
+
+    #[test]
+    fn default_subthread_concurrency_uses_hardware_and_exceeds_old_cap_of_four() {
+        let default = default_subthread_concurrency();
+        assert!(
+            default >= MIN_DEFAULT_SUBTHREAD_CONCURRENCY,
+            "default concurrency ({default}) must be hardware-derived and >= 8 (never capped at 4)"
+        );
     }
 }

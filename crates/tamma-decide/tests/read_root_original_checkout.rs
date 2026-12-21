@@ -11,6 +11,8 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -99,8 +101,7 @@ impl WorktreeFixture {
     }
 
     fn ctx(&self, with_read_root: bool, sandbox_verified: bool) -> MatchContext {
-        let mut ctx = MatchContext::for_run(&self.wt)
-            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+        let mut ctx = walk_budget::for_run(&self.wt)
             .with_cwd(&self.wt)
             .with_state_root(&self.state_root)
             .with_sandbox_verified(sandbox_verified);
@@ -458,8 +459,7 @@ fn git_chdir_into_unrelated_repo_in_read_root_asks() {
     git(&other_repo, &["add", "-A"]);
     git(&other_repo, &["commit", "-qm", "init"]);
 
-    let ctx = MatchContext::for_run(&fx.wt)
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let ctx = walk_budget::for_run(&fx.wt)
         .with_cwd(&fx.wt)
         .with_read_roots([other_repo.clone()]);
     let (id, level) = classify_bash(

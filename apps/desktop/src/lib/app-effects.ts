@@ -53,6 +53,9 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
     case "devruns.refresh":
       void devruns.refresh();
       return;
+    case "chatQueue.refresh":
+      void daemon.loadQueue(effect.projectId).catch(() => {});
+      return;
     case "brain.waits.refresh":
       void tammaAi.loadWaits();
       return;

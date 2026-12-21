@@ -19,6 +19,8 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::{Path, PathBuf};
 
 use tamma_decide::matrix::{
@@ -50,8 +52,7 @@ impl Run {
     /// and the two checks confirmed on the start card (event 3763: `test: confirmed`,
     /// `lint: lint_confirmed`).
     fn ctx(&self) -> MatchContext {
-        MatchContext::for_run(&self.worktree)
-            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+        walk_budget::for_run(&self.worktree)
             .with_cwd(&self.worktree)
             .with_home_dir(Path::new("/home/dev"))
             .with_scratch_root(self.tmp.path().join("scratch"))

@@ -17,6 +17,8 @@
 
 #[path = "support/foreign_env.rs"]
 mod foreign_env;
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -56,8 +58,7 @@ impl Run {
     }
 
     fn ctx(&self) -> MatchContext {
-        MatchContext::for_run(&self.worktree)
-            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+        walk_budget::for_run(&self.worktree)
             .with_cwd(&self.worktree)
             .with_home_dir(&self.home)
             .with_scratch_root(&self.scratch)
