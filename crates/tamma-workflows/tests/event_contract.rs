@@ -312,8 +312,8 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
                 args: json!({}),
             },
             ToolCall {
-                tool: "mcp.invoke".into(),
-                args: json!({}),
+                tool: "secret.request".into(),
+                args: json!({"secret_name": "DEPLOY_TOKEN", "purpose": "contract test"}),
             },
             ToolCall {
                 tool: "nope".into(),
@@ -1164,9 +1164,6 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // ORC.TOOL.FAILED (see orc_governance).
                         "ORC.START.BAD_ARGUMENTS",
                         "ORC.START.NO_FOLDER",
-                        // A start refused while the thread's requirements run is open, carried
-                        // in ORC.TOOL.DENIED (#529).
-                        "WORKFLOW.START.REQUIREMENTS_OPEN",
                         // Recorded only when a docs step fails after writing (a commit the
                         // secret guard stops); a refused check writes nothing and records no
                         // rollback. Produced by tests/spec_files_guard.rs

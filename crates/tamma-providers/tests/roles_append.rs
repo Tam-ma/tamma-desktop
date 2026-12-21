@@ -522,6 +522,10 @@ fn a_roles_save_records_its_offers_in_the_same_save_as_its_rankings() {
 /// Opens a hub with `claude-1` ranked in every role and `claude-2` / `claude-3` signed in
 /// but never offered (they were signed out when Roles was saved). The Roles page checks
 /// `claude-1` first (it is ranked), then `claude-2`, then `claude-3`.
+///
+/// Registering an account starts a catalog refresh in the background that offers the account
+/// once it is known to be signed in. It is waited for here: one still running when a test's
+/// Roles page has found `claude-2` signed in would offer it then, before the test changes it.
 fn two_unoffered_accounts(dir: &std::path::Path) -> (Arc<ProviderHub>, Arc<ScriptedFactory>) {
     use tamma_providers::setup::{AuthState, AuthStatus};
     let factory = ScriptedFactory::new();
@@ -529,6 +533,7 @@ fn two_unoffered_accounts(dir: &std::path::Path) -> (Arc<ProviderHub>, Arc<Scrip
     for id in ["claude-1", "claude-2", "claude-3"] {
         add(&factory, &hub, id, "claude", &["opus"]);
     }
+    wait_for_background(&hub);
     for id in ["claude-2", "claude-3"] {
         factory
             .account(id)

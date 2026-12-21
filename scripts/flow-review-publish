@@ -1,0 +1,2601 @@
+#!/usr/bin/env python3
+"""Epic D15 Wave 7 (Story D15-25): Owner Flow Catalog Review Harness & Real Trace Bundle Loader.
+
+Reads:
+  - schemas/flow-catalog.v1.json (120 jobs across 6 areas, 15 canonical roles, unified terminal ends)
+  - crates/tamma-decide/src/matrix/action-matrix-v2.toml (shipped action keys & levels)
+  - Local definitions (17): crates/tamma-workflows/src/{engine.rs,local_catalog.rs,repo_hygiene.rs,git_commit_push.rs,status_answer.rs}
+  - Lite definitions (40): Tam-ma/flows@origin/main:lite/reference/1.3.0.json
+  - Full definitions (120): Tam-ma/flows@origin/main:brain/<id>/1.0.0.json
+  - Real captured runner traces ONLY:
+      * Full: Tam-ma/flows@origin/main:expected/brain/<id>/1.0.0.json (Tamma.FlowRunner captures)
+      * Optional --captured-traces-dir (<dir>/{local,lite,full}/<definition_id>.json) for real
+        captured runs from tamma-workflows, tamma-brain-flows, or Tamma.FlowRunner.
+    NEVER manufactures synthetic/mocked receipts or executed_role values from static definitions.
+    Any tier entry without a real captured trace is explicitly recorded as `trace_source: "pending_real_run"`
+    with `trace: null`, which blocks `epic_exit_ready` until genuine captured evidence exists.
+
+Outputs:
+  - Trace bundle (docs/stories/epic-D15/trace-bundle.v1.json) covering all 177 tier entries
+    (17 Local + 40 Lite + 120 Full) with strict separation between captured traces and pending runs.
+  - Self-contained Lawh review bundle (index.html with strictly 120 <section id="job-<job_id>"> sections,
+    dark/light data-lawh-mode support, zero external CDNs, full HTML escaping; decisions.json with strictly
+    120 1-per-job decisions).
+  - Optional 6-area split bundle (16+14+14+27+26+23 = 120 decisions, each <= 50 for Lawh's per-page limit)
+    plus master hub page linking all 6 area pages.
+  - Per-job status tracker sync (docs/stories/epic-D15/review-status.yaml) recomputing EVERY job's status
+    strictly from verified Lawh decision records (`status == "answered"` and `answer.decides == True`) and
+    real non-synthetic trace evidence (never trusting previously persisted `done` rows).
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover
+    tomllib = None
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CATALOG = REPO_ROOT / "schemas" / "flow-catalog.v1.json"
+DEFAULT_ACTION_MATRIX = REPO_ROOT / "crates" / "tamma-decide" / "src" / "matrix" / "action-matrix-v2.toml"
+DEFAULT_TRACE_BUNDLE = REPO_ROOT / "docs" / "stories" / "epic-D15" / "trace-bundle.v1.json"
+DEFAULT_STATUS_FILE = REPO_ROOT / "docs" / "stories" / "epic-D15" / "review-status.yaml"
+
+CANONICAL_ROLES: tuple[str, ...] = (
+    "orchestrator",
+    "product_owner",
+    "developer",
+    "devops",
+    "sre",
+    "tester",
+    "architect",
+    "reviewer",
+    "pentester",
+    "tech_writer",
+    "ux_designer",
+    "researcher",
+    "dba",
+    "scrum_master",
+    "support",
+)
+CANONICAL_ROLE_SET = frozenset(CANONICAL_ROLES)
+
+TERMINAL_ENDS: tuple[str, ...] = ("completed", "failed", "cancelled", "halted")
+TERMINAL_END_SET = frozenset(TERMINAL_ENDS)
+
+CAPTURED_TRACE_SOURCES: frozenset[str] = frozenset(
+    {
+        "captured_elsa_runner",
+        "captured_lite_runner",
+        "captured_local_runner",
+    }
+)
+PENDING_TRACE_SOURCE = "pending_real_run"
+
+LEGACY_ROLE_MAP: dict[str, str] = {
+    "orc": "orchestrator",
+    "chat": "orchestrator",
+    "implementer": "developer",
+    "debugger": "developer",
+    "repairer": "developer",
+    "coder": "developer",
+    "senior_developer": "developer",
+    "planner": "architect",
+    "analyst": "product_owner",
+    "triager": "product_owner",
+    "security": "pentester",
+    "writer": "tech_writer",
+    "tech-writer": "tech_writer",
+    "ux-designer": "ux_designer",
+    "lead": "product_owner",
+}
+
+AREA_META: dict[str, dict[str, str]] = {
+    "understand_and_design": {
+        "title": "Understand & Design",
+        "slug": "understand-and-design",
+        "description": "Triage, requirements, research, planning, specs, architecture, and UX design.",
+    },
+    "code_and_test": {
+        "title": "Code & Test",
+        "slug": "code-and-test",
+        "description": "End-to-end delivery, TDD coding, testing suites, refactoring, and coverage gates.",
+    },
+    "debug_performance_and_databases": {
+        "title": "Debug, Performance & Databases",
+        "slug": "debug-performance-and-databases",
+        "description": "Root-cause debugging, bisect, flake hunting, perf/load tests, and database operations.",
+    },
+    "review_ship_ops_security_and_support": {
+        "title": "Review, Ship, Ops, Security & Support",
+        "slug": "review-ship-ops-security-and-support",
+        "description": "PR review, git hygiene, releases, incidents, rollbacks, security audits, and support.",
+    },
+    "devops_sre_and_infrastructure": {
+        "title": "DevOps, SRE & Infrastructure",
+        "slug": "devops-sre-and-infrastructure",
+        "description": "Onboarding, CI/CD, containers, hosting, IaC, SLOs, resilience, and freezes.",
+    },
+    "docs_team_pm_scrum_and_status": {
+        "title": "Docs, Team, PM, Scrum & Status",
+        "slug": "docs-team-pm-scrum-and-status",
+        "description": "Documentation, diagrams, Scrum ceremonies, project management, and live status answers.",
+    },
+}
+
+AREA_ORDER: tuple[str, ...] = tuple(AREA_META.keys())
+
+REACH_LABELS: dict[str, str] = {
+    "O": "Orchestrator / chat",
+    "M": "Manual API / UI",
+    "S": "Schedule / webhook / parent",
+    "D": "Desktop / Local",
+    "A": "Admin Studio",
+}
+
+TOOL_TO_ACTION_MAP: dict[str, str] = {
+    "read": "fs.read",
+    "read_file": "fs.read",
+    "grep": "fs.read",
+    "glob": "fs.read",
+    "search": "fs.read",
+    "write": "fs.write",
+    "edit": "fs.write",
+    "fs_read": "fs.read",
+    "fs_write": "fs.write",
+    "fs_write_agent_instructions": "fs.write.agent_instructions",
+    "fs_write_ci": "fs.write.ci",
+    "fs_write_infra": "fs.write.infra",
+    "git_read": "git.read",
+    "git_commit": "git.commit",
+    "git_push": "git.push",
+    "git_branch": "git.branch.create",
+    "forge_read": "forge.read",
+    "tracker_read": "tracker.read",
+    "design_read": "design.read",
+    "browser_open_local": "browser.open.local",
+    "device_simulator_input": "device.simulator.input",
+    "shell_run": "shell.run",
+    "test_run": "shell.run",
+}
+
+
+def esc(value: Any) -> str:
+    """Escape text safely for both HTML text nodes and quoted attributes."""
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def normalize_role(role: str | None) -> tuple[str | None, str | None]:
+    """Return (canonical_role, raw_legacy_alias_if_different)."""
+    if not role:
+        return None, None
+    cleaned = role.strip()
+    if cleaned in CANONICAL_ROLE_SET:
+        return cleaned, None
+    mapped = LEGACY_ROLE_MAP.get(cleaned)
+    if mapped:
+        return mapped, cleaned
+    return cleaned, cleaned
+
+
+def load_catalog(path: Path = DEFAULT_CATALOG) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_action_matrix(path: Path = DEFAULT_ACTION_MATRIX) -> dict[str, dict[str, Any]]:
+    raw = path.read_text(encoding="utf-8")
+    if tomllib is not None:
+        data = tomllib.loads(raw)
+        return {
+            a["id"]: {
+                "id": a["id"],
+                "level": int(a["level"]),
+                "scope": a.get("scope"),
+                "about": a.get("about", ""),
+            }
+            for a in data.get("action", [])
+            if "id" in a and "level" in a
+        }
+    actions: dict[str, dict[str, Any]] = {}
+    blocks = re.split(r"(?m)^\[\[action\]\]\s*$", raw)[1:]
+    for blk in blocks:
+        m_id = re.search(r'(?m)^id\s*=\s*"([^"]+)"', blk)
+        m_lvl = re.search(r"(?m)^level\s*=\s*(\d+)", blk)
+        m_about = re.search(r'(?m)^about\s*=\s*"([^"]*)"', blk)
+        if m_id and m_lvl:
+            actions[m_id.group(1)] = {
+                "id": m_id.group(1),
+                "level": int(m_lvl.group(1)),
+                "scope": None,
+                "about": m_about.group(1) if m_about else "",
+            }
+    return actions
+
+
+def resolve_action_entry(key: str, matrix: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    clean = key.strip()
+    if clean.startswith("effect:"):
+        clean = clean[len("effect:") :]
+    if clean in matrix:
+        entry = matrix[clean]
+        return {"key": entry["id"], "level": entry["level"], "about": entry["about"], "in_matrix": True}
+    mapped = TOOL_TO_ACTION_MAP.get(clean)
+    if mapped and mapped in matrix:
+        entry = matrix[mapped]
+        return {"key": entry["id"], "level": entry["level"], "about": entry["about"], "in_matrix": True}
+    dotted = clean.replace("_", ".")
+    if dotted in matrix:
+        entry = matrix[dotted]
+        return {"key": entry["id"], "level": entry["level"], "about": entry["about"], "in_matrix": True}
+    return {
+        "key": clean,
+        "level": 101,
+        "about": "Gate action not yet listed as a dedicated row in action-matrix-v2.toml (policy.unknown = always ask at level 101).",
+        "in_matrix": False,
+    }
+
+
+def _git_show(repo: Path, ref: str, rel_path: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", str(repo), "show", f"{ref}:{rel_path}"],
+        text=True,
+        stderr=subprocess.PIPE,
+    )
+
+
+def _git_ls_tree_names(repo: Path, ref: str, prefix: str) -> set[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "ls-tree", "--name-only", ref, prefix],
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        return set()
+    return {line.strip().split("/")[-1] for line in proc.stdout.splitlines() if line.strip()}
+
+
+def _git_rev_parse(repo: Path, ref: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", ref],
+        text=True,
+        stderr=subprocess.PIPE,
+    ).strip()
+
+
+# ---------------------------------------------------------------------------
+# Local (17) real Rust definition parser
+# ---------------------------------------------------------------------------
+
+def _parse_local_catalog_rs(path: Path) -> dict[str, dict[str, Any]]:
+    src = path.read_text(encoding="utf-8")
+    defs: dict[str, dict[str, Any]] = {}
+    fn_blocks = re.split(r"(?m)^pub fn \w+\(\) -> WorkflowDefinition \{", src)[1:]
+    for blk in fn_blocks:
+        m_id = re.search(r'id:\s*"([^"]+)"\.into\(\)', blk)
+        m_title = re.search(r'title:\s*"([^"]+)"\.into\(\)', blk)
+        m_desc = re.search(r'description:\s*"([^"]+)"\.into\(\)', blk)
+        if not m_id:
+            continue
+        def_id = m_id.group(1)
+        stages = []
+        for m in re.finditer(
+            r'stage\(\s*"([^"]+)",\s*K::(\w+),\s*"([^"]+)",\s*"([^"]+)",\s*"([^"]+)",\s*&\[([^\]]*)\]',
+            blk,
+            re.S,
+        ):
+            sid, doc_type, role, action, brief, _ = m.groups()
+            canon, raw_alias = normalize_role(role)
+            stages.append(
+                {
+                    "stage_id": sid,
+                    "title": f"{sid} ({doc_type})",
+                    "role": canon,
+                    "raw_role": raw_alias,
+                    "skill": None,
+                    "kind": "lifecycle",
+                    "is_ai_turn": True,
+                    "action": action,
+                    "allowed_tools": ["fs.read", "fs.write"] if canon in ("developer", "tester") else ["fs.read"],
+                    "human_approval_action": None,
+                    "human_approval_question": None,
+                    "proof_kind": doc_type.lower(),
+                    "brief": brief,
+                }
+            )
+        defs[def_id] = {
+            "definition_id": def_id,
+            "title": m_title.group(1) if m_title else def_id,
+            "description": m_desc.group(1) if m_desc else "",
+            "source": "crates/tamma-workflows/src/local_catalog.rs",
+            "stages": stages,
+            "pools": ["desktop"],
+        }
+    return defs
+
+
+def _parse_local_op_file(path: Path, def_id: str, default_role: str, extra_actions: list[str]) -> dict[str, Any]:
+    src = path.read_text(encoding="utf-8")
+    m_def = re.search(r"pub fn definition\(\) -> WorkflowDefinition \{(.*?)\n\}", src, re.S)
+    blk = m_def.group(1) if m_def else src
+    m_title = re.search(r'title:\s*"([^"]+)"\.into\(\)', blk)
+    m_desc = re.search(r'description:\s*"([^"]+)"\.into\(\)', blk)
+    stages = []
+    for m in re.finditer(r'step\("([^"]+)",\s*LocalOp::(\w+)\)', blk):
+        sid, op_name = m.groups()
+        is_gate = "Approve" in op_name or sid == "approve"
+        is_ai = def_id == "status-answer" and sid in ("classify", "gather", "reconcile", "answer", "fix-stale")
+        stage_role = default_role
+        if def_id == "status-answer" and sid in ("gather", "reconcile"):
+            stage_role = "researcher"
+        action_list = list(extra_actions)
+        if sid == "commit":
+            action_list = ["git.commit"]
+        elif sid == "push":
+            action_list = ["git.push"]
+        elif sid == "hygiene-check":
+            action_list = ["git.read", "fs.read"]
+        elif sid == "apply":
+            action_list = ["fs.write", "git.commit"]
+        stages.append(
+            {
+                "stage_id": sid,
+                "title": f"{sid} ({op_name})",
+                "role": stage_role,
+                "raw_role": None,
+                "skill": None,
+                "kind": "human_gate" if is_gate else ("work" if is_ai else "local_op"),
+                "is_ai_turn": is_ai,
+                "action": op_name,
+                "allowed_tools": action_list,
+                "human_approval_action": "git.push" if (is_gate and def_id == "git-commit-push") else ("fs.write" if is_gate else None),
+                "human_approval_question": f"Approve {def_id} action?" if is_gate else None,
+                "proof_kind": "claim_source_check" if def_id == "status-answer" else "local_op_receipt",
+                "brief": f"LocalOp::{op_name} in {path.name}",
+            }
+        )
+    rel = str(path.relative_to(REPO_ROOT)).replace("\\", "/")
+    return {
+        "definition_id": def_id,
+        "title": m_title.group(1) if m_title else def_id,
+        "description": m_desc.group(1) if m_desc else "",
+        "source": rel,
+        "stages": stages,
+        "pools": ["desktop"],
+    }
+
+
+def _parse_engine_rs_catalog(path: Path) -> dict[str, dict[str, Any]]:
+    src = path.read_text(encoding="utf-8")
+    m_cat = re.search(r"pub fn catalog\(\) -> Vec<WorkflowDefinition> \{(.*?)^\}", src, re.S | re.M)
+    if not m_cat:
+        raise RuntimeError(f"Could not locate pub fn catalog() in {path}")
+    blk = m_cat.group(1)
+
+    named_lc: dict[str, dict[str, Any]] = {}
+    for m in re.finditer(
+        r'let\s+(?:mut\s+)?(\w+)\s*=\s*(?:settled\(\s*)?lc\(\s*"([^"]+)",\s*K::(\w+),\s*"([^"]+)",\s*"([^"]+)",\s*("[^"]*"|\w+),\s*&\[([^\]]*)\],\s*(\d+)',
+        blk,
+        re.S,
+    ):
+        var, sid, doc_type, role, action, brief_expr, _, _ = m.groups()
+        canon, raw_alias = normalize_role(role)
+        brief = brief_expr.strip('"') if brief_expr.startswith('"') else f"Constant {brief_expr}"
+        named_lc[var] = {
+            "stage_id": sid,
+            "title": f"{sid} ({doc_type})",
+            "role": canon,
+            "raw_role": raw_alias,
+            "skill": None,
+            "kind": "lifecycle",
+            "is_ai_turn": True,
+            "action": action,
+            "allowed_tools": ["fs.read"],
+            "human_approval_action": None,
+            "human_approval_question": None,
+            "proof_kind": doc_type.lower(),
+            "brief": brief,
+        }
+
+    delivery_stages = [
+        {
+            "stage_id": "push",
+            "title": "push (Effect)",
+            "role": "orchestrator",
+            "raw_role": None,
+            "skill": None,
+            "kind": "effect",
+            "is_ai_turn": False,
+            "action": "effect:git.push",
+            "allowed_tools": ["git.push"],
+            "human_approval_action": "git.push",
+            "human_approval_question": "Approve governed git.push?",
+            "proof_kind": "effect_receipt",
+            "brief": "Governed effect:git.push.",
+        },
+        {
+            "stage_id": "pr",
+            "title": "pr (Effect)",
+            "role": "orchestrator",
+            "raw_role": None,
+            "skill": None,
+            "kind": "effect",
+            "is_ai_turn": False,
+            "action": "effect:forge.pr.create",
+            "allowed_tools": ["forge.pr.create"],
+            "human_approval_action": "forge.pr.create",
+            "human_approval_question": "Approve governed forge.pr.create?",
+            "proof_kind": "effect_receipt",
+            "brief": "Governed effect:forge.pr.create.",
+        },
+        {
+            "stage_id": "merge",
+            "title": "merge (Effect)",
+            "role": "orchestrator",
+            "raw_role": None,
+            "skill": None,
+            "kind": "effect",
+            "is_ai_turn": False,
+            "action": "effect:forge.pr.merge",
+            "allowed_tools": ["forge.pr.merge"],
+            "human_approval_action": "forge.pr.merge",
+            "human_approval_question": "Approve governed forge.pr.merge?",
+            "proof_kind": "effect_receipt",
+            "brief": "Governed effect:forge.pr.merge.",
+        },
+    ]
+
+    m_triage = re.search(
+        r'id:\s*"adl\.triage"\.into\(\).*?title:\s*"([^"]+)"\.into\(\).*?description:\s*"([^"]+)"\.into\(\).*?lc\("([^"]+)",\s*K::(\w+),\s*"([^"]+)",\s*"([^"]+)",\s*"([^"]+)"',
+        blk,
+        re.S,
+    )
+    if not m_triage:
+        raise RuntimeError("Could not parse adl.triage from engine.rs")
+    tr_title, tr_desc, tr_sid, tr_doc, tr_role, tr_act, tr_brief = m_triage.groups()
+    tr_canon, tr_raw = normalize_role(tr_role)
+
+    return {
+        "adl.issue-to-pr": {
+            "definition_id": "adl.issue-to-pr",
+            "title": "Fix and merge",
+            "description": "Research -> ambiguity -> plan -> test spec -> isolated worktree TDD -> visual UI check -> diff review -> governed push / PR / merge.",
+            "source": "crates/tamma-workflows/src/engine.rs",
+            "pools": ["desktop"],
+            "stages": [
+                named_lc["research"],
+                named_lc["ambiguity"],
+                named_lc["plan"],
+                named_lc["test_spec"],
+                {
+                    "stage_id": "implement",
+                    "title": "implement (Worktree TDD)",
+                    "role": "developer",
+                    "raw_role": None,
+                    "skill": None,
+                    "kind": "implement",
+                    "is_ai_turn": True,
+                    "action": "implement-worktree-tdd",
+                    "allowed_tools": ["fs.read", "fs.write", "shell.run"],
+                    "human_approval_action": None,
+                    "human_approval_question": None,
+                    "proof_kind": "test_counts_and_red_hash",
+                    "brief": "Isolated worktree TDD loop (red -> green -> local verify/debug).",
+                },
+                {
+                    "stage_id": "visual_verify",
+                    "title": "visual_verify (VisualVerify)",
+                    "role": "tester",
+                    "raw_role": None,
+                    "skill": None,
+                    "kind": "visual_verify",
+                    "is_ai_turn": True,
+                    "action": "visual-verify",
+                    "allowed_tools": ["fs.read", "browser.open.local"],
+                    "human_approval_action": None,
+                    "human_approval_question": None,
+                    "proof_kind": "visual_verify_receipt",
+                    "brief": "Visual UI verification against plan and test spec.",
+                },
+                named_lc["diff_review"],
+                *delivery_stages,
+            ],
+        },
+        "adl.spec": {
+            "definition_id": "adl.spec",
+            "title": "Write the spec",
+            "description": "Research -> reviewed epic -> reviewed stories with acceptance criteria -> write spec docs -> governed push / PR / merge.",
+            "source": "crates/tamma-workflows/src/engine.rs",
+            "pools": ["desktop"],
+            "stages": [
+                named_lc["research"],
+                named_lc["epic"],
+                named_lc["stories"],
+                {
+                    "stage_id": "docs",
+                    "title": "docs (LocalOp::WriteDocs)",
+                    "role": "orchestrator",
+                    "raw_role": None,
+                    "skill": None,
+                    "kind": "local_op",
+                    "is_ai_turn": False,
+                    "action": "LocalOp::WriteDocs",
+                    "allowed_tools": ["fs.write"],
+                    "human_approval_action": None,
+                    "human_approval_question": None,
+                    "proof_kind": "local_op_receipt",
+                    "brief": "Write accepted epic and story markdown files into the repository.",
+                },
+                *delivery_stages,
+            ],
+        },
+        "adl.plan": {
+            "definition_id": "adl.plan",
+            "title": "Research and plan",
+            "description": "Research -> ambiguity -> reviewed plan (read-only).",
+            "source": "crates/tamma-workflows/src/engine.rs",
+            "pools": ["desktop"],
+            "stages": [named_lc["research"], named_lc["ambiguity"], named_lc["plan"]],
+        },
+        "adl.triage": {
+            "definition_id": "adl.triage",
+            "title": tr_title,
+            "description": tr_desc,
+            "source": "crates/tamma-workflows/src/engine.rs",
+            "pools": ["desktop"],
+            "stages": [
+                {
+                    "stage_id": tr_sid,
+                    "title": f"{tr_sid} ({tr_doc})",
+                    "role": tr_canon,
+                    "raw_role": tr_raw,
+                    "skill": None,
+                    "kind": "lifecycle",
+                    "is_ai_turn": True,
+                    "action": tr_act,
+                    "allowed_tools": ["fs.read", "tracker.read"],
+                    "human_approval_action": None,
+                    "human_approval_question": None,
+                    "proof_kind": tr_doc.lower(),
+                    "brief": tr_brief,
+                }
+            ],
+        },
+    }
+
+
+def load_all_local_definitions(repo_root: Path = REPO_ROOT) -> dict[str, dict[str, Any]]:
+    wf_src = repo_root / "crates" / "tamma-workflows" / "src"
+    defs: dict[str, dict[str, Any]] = {}
+    defs.update(_parse_engine_rs_catalog(wf_src / "engine.rs"))
+    defs.update(_parse_local_catalog_rs(wf_src / "local_catalog.rs"))
+    defs["repo-hygiene"] = _parse_local_op_file(
+        wf_src / "repo_hygiene.rs", "repo-hygiene", "orchestrator", ["git.read", "fs.read"]
+    )
+    defs["git-commit-push"] = _parse_local_op_file(
+        wf_src / "git_commit_push.rs", "git-commit-push", "orchestrator", ["git.read", "git.commit", "git.push"]
+    )
+    defs["status-answer"] = _parse_local_op_file(
+        wf_src / "status_answer.rs",
+        "status-answer",
+        "orchestrator",
+        ["fs.read", "git.read", "forge.read", "tracker.read"],
+    )
+    return defs
+
+
+# ---------------------------------------------------------------------------
+# Action resolution & Real Captured Trace Loaders (ZERO synthetic receipts)
+# ---------------------------------------------------------------------------
+
+def _infer_bookkeeping_actions(stage: dict[str, Any], matrix: dict[str, dict[str, Any]]) -> list[str]:
+    text = f"{stage.get('stage_id', '')} {stage.get('brief', '')}".lower()
+    inferred: list[str] = []
+    if any(k in text for k in ("pull request", "_pr", "deliver_spec", "open_pr")):
+        inferred.append("forge.pr.create")
+    if any(k in text for k in ("review verdict", "inline comments", "rerequest", "reply")):
+        inferred.append("forge.pr.review.comment")
+    if any(k in text for k in ("post_scan", "comment on the pr", "findings on the pr")):
+        inferred.append("forge.pr.comment")
+    if any(k in text for k in ("collect_threads", "fetch all unresolved")):
+        inferred.append("forge.read")
+    if any(k in text for k in ("push_synced", "push")):
+        inferred.append("git.push")
+    if any(k in text for k in ("sync_base", "fetch latest")):
+        inferred.append("git.fetch")
+    if any(k in text for k in ("prune", "delete_scratch", "remove")):
+        inferred.append("git.branch.delete.local")
+    if any(k in text for k in ("create_scratch", "worktree")):
+        inferred.append("git.branch.create")
+    if any(k in text for k in ("create_children", "file_health_issues", "child issues", "tracker issues")):
+        inferred.append("tracker.issue.create")
+    if any(k in text for k in ("record_", "attach", "label", "sprint", "backlog", "update")):
+        inferred.append("tracker.issue.update")
+    if any(k in text for k in ("store_adr", "document", "audit summary", "report", "handover")):
+        inferred.append("tracker.doc.draft")
+    if any(k in text for k in ("notify", "announce", "status update", "message")):
+        inferred.append("message.send.team")
+    if any(k in text for k in ("deploy", "release")):
+        inferred.append("deploy.production")
+    valid = [k for k in inferred if k in matrix]
+    if not valid:
+        valid = ["data.read"]
+    return valid
+
+
+def _collect_stage_actions(stage: dict[str, Any], matrix: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: dict[str, dict[str, Any]] = {}
+    if stage.get("is_ai_turn"):
+        mt = resolve_action_entry("model.turn", matrix)
+        seen[mt["key"]] = {"key": mt["key"], "level": mt["level"], "in_matrix": mt["in_matrix"]}
+    for tool in stage.get("allowed_tools") or []:
+        entry = resolve_action_entry(tool, matrix)
+        seen[entry["key"]] = {"key": entry["key"], "level": entry["level"], "in_matrix": entry["in_matrix"]}
+    ha = stage.get("human_approval_action")
+    if ha:
+        entry = resolve_action_entry(ha, matrix)
+        seen[entry["key"]] = {"key": entry["key"], "level": entry["level"], "in_matrix": entry["in_matrix"]}
+    if not seen:
+        for bk in _infer_bookkeeping_actions(stage, matrix):
+            entry = resolve_action_entry(bk, matrix)
+            seen[entry["key"]] = {"key": entry["key"], "level": entry["level"], "in_matrix": entry["in_matrix"]}
+    return sorted(seen.values(), key=lambda x: (-x["level"], x["key"]))
+
+
+def _load_external_captured_trace(
+    captured_dir: Path | None, tier: str, definition_id: str
+) -> tuple[str, dict[str, Any] | None, str | None]:
+    """Load a genuine captured trace JSON from --captured-traces-dir if present."""
+    if captured_dir is None:
+        return PENDING_TRACE_SOURCE, None, None
+    candidates = [
+        captured_dir / tier / f"{definition_id}.json",
+        captured_dir / tier / definition_id / "1.0.0.json",
+    ]
+    for path in candidates:
+        if path.exists():
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            source_map = {
+                "local": "captured_local_runner",
+                "lite": "captured_lite_runner",
+                "full": "captured_elsa_runner",
+            }
+            trace_source = str(doc.get("trace_source") or source_map[tier])
+            trace_obj = doc.get("trace") if isinstance(doc.get("trace"), dict) else doc
+            trace_copy = dict(trace_obj)
+            trace_copy["is_captured"] = trace_source in CAPTURED_TRACE_SOURCES
+            return trace_source, trace_copy, str(path.name)
+    return PENDING_TRACE_SOURCE, None, None
+
+
+def build_local_entry(
+    job: dict[str, Any],
+    local_def: dict[str, Any],
+    matrix: dict[str, dict[str, Any]],
+    captured_dir: Path | None = None,
+) -> dict[str, Any]:
+    stages_out = []
+    human_gates = []
+    declared_ai_roles: set[str] = set()
+
+    for st in local_def["stages"]:
+        actions = _collect_stage_actions(st, matrix)
+        st_enriched = {**st, "action_keys": actions}
+        stages_out.append(st_enriched)
+        if st.get("is_ai_turn") and st.get("role"):
+            declared_ai_roles.add(st["role"])
+        if st.get("human_approval_action"):
+            human_gates.append(
+                {
+                    "stage_id": st["stage_id"],
+                    "action": st["human_approval_action"],
+                    "question": st.get("human_approval_question") or f"Approve {st['human_approval_action']}?",
+                }
+            )
+
+    trace_source, trace_obj, trace_file = _load_external_captured_trace(
+        captured_dir, "local", local_def["definition_id"]
+    )
+    return {
+        "tier": "local",
+        "job_id": job["job_id"],
+        "definition_id": local_def["definition_id"],
+        "title": local_def["title"],
+        "description": local_def["description"],
+        "source": local_def["source"],
+        "trace_source": trace_source,
+        "trace_file": trace_file,
+        "pools": local_def.get("pools", ["desktop"]),
+        "limits": {},
+        "gates": {},
+        "human_gates": human_gates,
+        "declared_ai_roles": sorted(declared_ai_roles),
+        "stages": stages_out,
+        "possible_ends": list(TERMINAL_ENDS) + (["paused"] if human_gates else []),
+        "trace": trace_obj,
+    }
+
+
+def build_lite_entry(
+    job: dict[str, Any],
+    wf: dict[str, Any],
+    flows_sha: str,
+    matrix: dict[str, dict[str, Any]],
+    captured_dir: Path | None = None,
+) -> dict[str, Any]:
+    stages_out = []
+    human_gates = []
+    declared_ai_roles: set[str] = set()
+
+    for st in wf.get("stages", []):
+        canon, raw_alias = normalize_role(st.get("role"))
+        exact_calls = st.get("exact_calls") or []
+        has_turn = any(isinstance(c, dict) and c.get("type") == "provider_turn" for c in exact_calls)
+        if has_turn and canon:
+            declared_ai_roles.add(canon)
+        allowed_tools: list[str] = []
+        for c in exact_calls:
+            if isinstance(c, dict):
+                for t in c.get("allowed_tools") or []:
+                    if t not in allowed_tools:
+                        allowed_tools.append(t)
+        if not allowed_tools:
+            allowed_tools = ["fs.read"] if has_turn else ["tracker.read"]
+        is_gate = st.get("kind") == "gate" or "approve" in st["stage_id"] or st["stage_id"] == "wait"
+        ha = None
+        if st["stage_id"] in ("push", "commit_push"):
+            ha = "git.push"
+        elif st["stage_id"] in ("open_pr", "merge", "merge_local"):
+            ha = "forge.pr.merge" if "merge" in st["stage_id"] else "forge.pr.create"
+        elif is_gate:
+            ha = "doc.accept.plan"
+        if ha:
+            human_gates.append(
+                {
+                    "stage_id": st["stage_id"],
+                    "action": ha,
+                    "question": f"Lite gate at stage {st['stage_id']} ({ha})",
+                }
+            )
+        st_obj = {
+            "stage_id": st["stage_id"],
+            "title": st.get("title") or st["stage_id"],
+            "role": canon or "orchestrator",
+            "raw_role": raw_alias,
+            "skill": st.get("skill"),
+            "kind": st.get("kind") or "work",
+            "is_ai_turn": has_turn,
+            "allowed_tools": allowed_tools,
+            "human_approval_action": ha,
+            "human_approval_question": f"Lite gate at {st['stage_id']}" if ha else None,
+            "proof_kind": "acceptance_checks" if st.get("acceptance_checks") else "receipt",
+            "brief": (st.get("template") or "").strip().splitlines()[0][:240] if st.get("template") else st.get("title", ""),
+        }
+        st_obj["action_keys"] = _collect_stage_actions(st_obj, matrix)
+        stages_out.append(st_obj)
+
+    trace_source, trace_obj, trace_file = _load_external_captured_trace(
+        captured_dir, "lite", wf["workflow_id"]
+    )
+    return {
+        "tier": "lite",
+        "job_id": job["job_id"],
+        "definition_id": wf["workflow_id"],
+        "title": wf.get("title") or wf["workflow_id"],
+        "description": wf.get("changelog") or wf.get("title") or "",
+        "source": f"flows@{flows_sha[:7]}:lite/reference/1.3.0.json",
+        "trace_source": trace_source,
+        "trace_file": trace_file,
+        "pools": ["desktop"],
+        "limits": wf.get("limits") or {},
+        "gates": wf.get("gates") or {},
+        "human_gates": human_gates,
+        "declared_ai_roles": sorted(declared_ai_roles),
+        "stages": stages_out,
+        "possible_ends": list(TERMINAL_ENDS) + (["paused"] if human_gates else []),
+        "trace": trace_obj,
+    }
+
+
+def _map_runner_terminal(last_line: str) -> str | None:
+    """Map an explicit Tamma.FlowRunner terminal marker to a canonical terminal end.
+
+    Returns `None` when `last_line` is missing, lacks an explicit terminal prefix, or
+    carries an unrecognized token (e.g. `finished: incomplete`).
+    """
+    raw = last_line.strip()
+    if not raw or raw.startswith("<-") or raw.startswith("->"):
+        return None
+    lower = raw.lower()
+    prefix, sep, rest = lower.partition(":")
+    if not sep or prefix.strip() not in ("finished", "ended", "terminal"):
+        return None
+    val = rest.strip()
+    if not val or any(ch.isspace() for ch in val):
+        return None
+    head, sep, detail = val.partition(":")
+    if sep and (not detail or head not in ("halt", "halted", "escalate", "escalated", "fail", "failed", "error", "abort", "aborted")):
+        return None
+    if head == "halt" and detail in ("cancel", "cancelled", "canceled"):
+        return "cancelled"
+    exact_map = {
+        "complete": "completed",
+        "completed": "completed",
+        "cancel": "cancelled",
+        "cancelled": "cancelled",
+        "canceled": "cancelled",
+        "halt": "halted",
+        "halted": "halted",
+        "escalate": "halted",
+        "escalated": "halted",
+        "abort": "halted",
+        "aborted": "halted",
+        "not_delivered": "halted",
+        "fail": "failed",
+        "failed": "failed",
+        "error": "failed",
+    }
+    return exact_map.get(head)
+
+
+def build_full_entry_from_expected(
+    job: dict[str, Any],
+    brain_doc: dict[str, Any],
+    expected_doc: dict[str, Any],
+    pools: list[str],
+    flows_sha: str,
+    matrix: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Extract a REAL captured Tamma.FlowRunner trace verbatim from expected/brain/<id>/1.0.0.json.
+
+    Never fabricates `receipt.executed_role`: reads `executed_role` strictly from the actual
+    captured receipt JSON (remains `None` if the runner capture did not emit it).
+    """
+    runs = expected_doc.get("runs") or {}
+    run_name = "v3, pass" if "v3, pass" in runs else ("v2, pass" if "v2, pass" in runs else next(iter(runs.keys())))
+    v3_run = runs[run_name]
+    all_directives = expected_doc.get("directives") or {}
+    all_receipts = expected_doc.get("receipts") or {}
+
+    stages_out = []
+    directives_out = []
+    receipts_out = []
+    declared_ai_roles: set[str] = set()
+    recorded_executed_roles: set[str] = set()
+    human_gates = []
+
+    run_id = f"expected-brain-{job['full_id']}-{flows_sha[:7]}"
+    events_out: list[dict[str, Any]] = [
+        {
+            "definitionId": job["full_id"],
+            "runId": run_id,
+            "generation": 1,
+            "eventType": "RUN.STARTED",
+            "status": "running",
+            "outcome": "started",
+            "terminal": False,
+        }
+    ]
+
+    idx = 0
+    while idx < len(v3_run):
+        entry = v3_run[idx]
+        idx += 1
+        if not isinstance(entry, str) or entry not in all_directives:
+            continue
+        d = all_directives[entry]
+        kind = d.get("kind")
+        body = d.get("body") or {}
+        if kind == "complete":
+            continue
+        sid = body.get("stage_id") or entry
+        raw_role = body.get("role")
+        canon, raw_alias = normalize_role(raw_role)
+        ec = body.get("exact_calls") or []
+        has_turn = any(isinstance(c, dict) and c.get("type") == "provider_turn" for c in ec)
+        if has_turn and canon:
+            declared_ai_roles.add(canon)
+
+        allowed_tools: list[str] = []
+        for c in ec:
+            if isinstance(c, dict):
+                for t in c.get("allowed_tools") or []:
+                    if t not in allowed_tools:
+                        allowed_tools.append(t)
+        if not allowed_tools:
+            if sid == "commit":
+                allowed_tools = ["git.commit"]
+            elif sid == "push":
+                allowed_tools = ["git.push"]
+            elif sid == "open_pull_request":
+                allowed_tools = ["forge.pr.create"]
+            elif sid == "merge":
+                allowed_tools = ["forge.pr.merge"]
+            elif "label" in sid or "triage." in sid:
+                allowed_tools = ["tracker.issue.label"]
+            else:
+                allowed_tools = ["fs.read"]
+
+        ha = None
+        hq = None
+        if kind == "await_human":
+            ha = "git.push" if job["full_id"] == "git-commit-push" else "doc.accept.requirements"
+            hq = body.get("question") or body.get("prompt") or f"Human decision at stage {sid}"
+            human_gates.append({"stage_id": sid, "action": ha, "question": hq})
+
+        brief_lines = [ln.strip() for ln in (body.get("brief") or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        brief = brief_lines[0][:240] if brief_lines else f"{kind}: {sid}"
+
+        st_obj = {
+            "stage_id": sid,
+            "title": f"{sid} ({kind})",
+            "role": canon or "orchestrator",
+            "raw_role": raw_alias,
+            "skill": body.get("skill"),
+            "kind": kind,
+            "is_ai_turn": has_turn,
+            "allowed_tools": allowed_tools,
+            "human_approval_action": ha,
+            "human_approval_question": hq,
+            "proof_kind": "elsa_captured_receipt",
+            "brief": brief,
+        }
+        st_obj["action_keys"] = _collect_stage_actions(st_obj, matrix)
+        stages_out.append(st_obj)
+
+        directives_out.append(
+            {
+                "stage_id": sid,
+                "kind": kind,
+                "role": st_obj["role"],
+                "raw_role": raw_alias,
+                "skill": st_obj.get("skill"),
+                "is_ai_turn": has_turn,
+                "human_approval_action": ha,
+            }
+        )
+
+        # Read the real captured receipt verbatim (never fabricate missing receipts or executed_role)
+        has_real_receipt = False
+        receipt_status = None
+        receipt_outcome = None
+        receipt_exec_role = None
+        if idx < len(v3_run) and isinstance(v3_run[idx], str) and v3_run[idx].strip().startswith("->"):
+            rkey = v3_run[idx].strip()[2:].strip()
+            rval = all_receipts.get(rkey)
+            if isinstance(rval, dict):
+                has_real_receipt = True
+                receipt_status = rval.get("status")
+                receipt_outcome = rval.get("outcome") or rval.get("action_outcome") or receipt_status
+                receipt_exec_role = rval.get("executed_role")
+                idx += 1
+
+        events_out.append(
+            {
+                "definitionId": job["full_id"],
+                "runId": run_id,
+                "generation": 1,
+                "eventType": "STAGE.STARTED",
+                "stageId": sid,
+                "role": st_obj["role"],
+                "status": "running",
+                "outcome": "started",
+                "terminal": False,
+            }
+        )
+
+        if has_real_receipt:
+            if isinstance(receipt_exec_role, str) and receipt_exec_role:
+                recorded_executed_roles.add(receipt_exec_role)
+            receipts_out.append(
+                {
+                    "stage_id": sid,
+                    "status": receipt_status,
+                    "executed_role": receipt_exec_role,
+                    "directive_role": st_obj["role"],
+                    "raw_role": raw_alias,
+                    "proof_kind": "elsa_captured_receipt",
+                    "outcome": receipt_outcome,
+                }
+            )
+            events_out.append(
+                {
+                    "definitionId": job["full_id"],
+                    "runId": run_id,
+                    "generation": 1,
+                    "eventType": "STAGE.COMPLETED",
+                    "stageId": sid,
+                    "role": st_obj["role"],
+                    "status": "running",
+                    "outcome": str(receipt_status or "unknown"),
+                    "terminal": False,
+                }
+            )
+
+    last_line = str(v3_run[-1]) if v3_run else ""
+    terminal_end = _map_runner_terminal(last_line)
+    if terminal_end is not None:
+        events_out.append(
+            {
+                "definitionId": job["full_id"],
+                "runId": run_id,
+                "generation": 1,
+                "eventType": f"RUN.{terminal_end.upper()}",
+                "status": terminal_end,
+                "outcome": terminal_end,
+                "terminal": True,
+                "reasonCode": terminal_end,
+            }
+        )
+
+    return {
+        "tier": "full",
+        "job_id": job["job_id"],
+        "definition_id": job["full_id"],
+        "title": brain_doc.get("name") or job["title"],
+        "description": brain_doc.get("description") or job["title"],
+        "source": f"flows@{flows_sha[:7]}:expected/brain/{job['full_id']}/1.0.0.json",
+        "trace_source": "captured_elsa_runner",
+        "trace_file": f"expected/brain/{job['full_id']}/1.0.0.json",
+        "pools": pools,
+        "limits": {"captured_scenarios": len(runs)},
+        "gates": {},
+        "human_gates": human_gates,
+        "declared_ai_roles": sorted(declared_ai_roles),
+        "stages": stages_out,
+        "possible_ends": list(TERMINAL_ENDS) + (["paused"] if human_gates else []),
+        "trace": {
+            "is_captured": True,
+            "run_id": run_id,
+            "run_scenario": run_name,
+            "definition_id": job["full_id"],
+            "generation": 1,
+            "directives": directives_out,
+            "receipts": receipts_out,
+            "executed_roles": sorted(recorded_executed_roles),
+            "events": events_out,
+            "terminal_end": terminal_end,
+            "runner_terminal_line": last_line,
+            "captured_variants_count": len(runs),
+        },
+    }
+
+
+def build_full_entry_from_catalog_spec(
+    job: dict[str, Any],
+    brain_doc: dict[str, Any],
+    pools: list[str],
+    flows_sha: str,
+    matrix: dict[str, dict[str, Any]],
+    captured_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Parse static Brain catalogSpec definition; attach ONLY external captured trace if present."""
+    cp = brain_doc.get("customProperties") or {}
+    spec = cp["tamma:catalogSpec"]
+    activities = [a.get("type", "") for a in (brain_doc.get("root") or {}).get("activities") or []]
+    if not (
+        "Tamma.BrainCell.InitCatalogFlow" in activities
+        and "Tamma.BrainCell.PrepareCatalogStep" in activities
+        and "Tamma.BrainCell.FinishCatalogFlow" in activities
+    ):
+        raise RuntimeError(f"Brain definition {job['full_id']} missing compiled Elsa catalog activities")
+
+    stages_out = []
+    human_gates = []
+    declared_ai_roles: set[str] = set()
+
+    for st in spec.get("stages", []):
+        canon, raw_alias = normalize_role(st.get("role"))
+        kind = st.get("kind") or "work"
+        is_ai_turn = kind in ("work", "review", "research", "design")
+        if is_ai_turn and canon:
+            declared_ai_roles.add(canon)
+        ha = st.get("human_approval_action")
+        hq = st.get("human_approval_question")
+        if ha:
+            human_gates.append({"stage_id": st["stage_id"], "action": ha, "question": hq or f"Approve {ha}?"})
+        st_obj = {
+            "stage_id": st["stage_id"],
+            "title": st.get("title") or st["stage_id"],
+            "role": canon or "orchestrator",
+            "raw_role": raw_alias,
+            "skill": st.get("skill"),
+            "kind": kind,
+            "is_ai_turn": is_ai_turn,
+            "allowed_tools": list(st.get("allowed_tools") or []),
+            "human_approval_action": ha,
+            "human_approval_question": hq,
+            "proof_kind": st.get("proof_kind") or "document",
+            "brief": st.get("brief") or st.get("title") or "",
+        }
+        st_obj["action_keys"] = _collect_stage_actions(st_obj, matrix)
+        stages_out.append(st_obj)
+
+    trace_source, trace_obj, trace_file = _load_external_captured_trace(
+        captured_dir, "full", job["full_id"]
+    )
+    return {
+        "tier": "full",
+        "job_id": job["job_id"],
+        "definition_id": job["full_id"],
+        "title": brain_doc.get("name") or job["title"],
+        "description": brain_doc.get("description") or job["title"],
+        "source": f"flows@{flows_sha[:7]}:brain/{job['full_id']}/1.0.0.json",
+        "trace_source": trace_source,
+        "trace_file": trace_file,
+        "pools": pools,
+        "limits": {
+            "max_steps": spec.get("max_steps"),
+            "max_revise_rounds": spec.get("max_revise_rounds"),
+        },
+        "gates": {},
+        "human_gates": human_gates,
+        "declared_ai_roles": sorted(declared_ai_roles),
+        "stages": stages_out,
+        "possible_ends": list(TERMINAL_ENDS) + (["paused"] if human_gates else []),
+        "trace": trace_obj,
+    }
+
+
+def capture_trace_bundle(
+    catalog: dict[str, Any],
+    matrix: dict[str, dict[str, Any]],
+    flows_repo: Path,
+    flows_ref: str = "origin/main",
+    repo_root: Path = REPO_ROOT,
+    captured_dir: Path | None = None,
+) -> dict[str, Any]:
+    flows_sha = _git_rev_parse(flows_repo, flows_ref)
+    local_defs = load_all_local_definitions(repo_root)
+    lite_pack = json.loads(_git_show(flows_repo, flows_ref, "lite/reference/1.3.0.json"))
+    lite_by_id = {w["workflow_id"]: w for w in lite_pack.get("workflows", [])}
+    pools_doc = json.loads(_git_show(flows_repo, flows_ref, "expected/brain/pools.json"))
+    expected_brain_ids = _git_ls_tree_names(flows_repo, flows_ref, "expected/brain/") - {"pools.json"}
+
+    entries: dict[str, dict[str, Any]] = {}
+    counts = {"local": 0, "lite": 0, "full": 0, "captured": 0, "pending_real_run": 0}
+
+    for job in catalog["jobs"]:
+        tiers = job["implemented_tiers"]
+        if "local" in tiers:
+            lid = job["local_id"]
+            if lid not in local_defs:
+                raise RuntimeError(f"Local definition {lid!r} missing from crates/tamma-workflows")
+            entry = build_local_entry(job, local_defs[lid], matrix, captured_dir=captured_dir)
+            entries[f"local:{lid}"] = entry
+            counts["local"] += 1
+            counts["captured" if entry["trace_source"] in CAPTURED_TRACE_SOURCES else "pending_real_run"] += 1
+
+        if "lite" in tiers:
+            lit = job["lite_id"]
+            if lit not in lite_by_id:
+                raise RuntimeError(f"Lite playbook {lit!r} missing from lite/reference/1.3.0.json")
+            entry = build_lite_entry(job, lite_by_id[lit], flows_sha, matrix, captured_dir=captured_dir)
+            entries[f"lite:{lit}"] = entry
+            counts["lite"] += 1
+            counts["captured" if entry["trace_source"] in CAPTURED_TRACE_SOURCES else "pending_real_run"] += 1
+
+        if "full" in tiers:
+            fid = job["full_id"]
+            brain_doc = json.loads(_git_show(flows_repo, flows_ref, f"brain/{fid}/1.0.0.json"))
+            pools = (
+                pools_doc.get(fid, {}).get("1.0.0")
+                or (brain_doc.get("customProperties") or {}).get("tamma:pools")
+                or [job["pool"].lower()]
+            )
+            if fid in expected_brain_ids:
+                exp_doc = json.loads(_git_show(flows_repo, flows_ref, f"expected/brain/{fid}/1.0.0.json"))
+                entry = build_full_entry_from_expected(job, brain_doc, exp_doc, pools, flows_sha, matrix)
+            else:
+                entry = build_full_entry_from_catalog_spec(
+                    job, brain_doc, pools, flows_sha, matrix, captured_dir=captured_dir
+                )
+            entries[f"full:{fid}"] = entry
+            counts["full"] += 1
+            counts["captured" if entry["trace_source"] in CAPTURED_TRACE_SOURCES else "pending_real_run"] += 1
+
+    return {
+        "schema_version": 2,
+        "flows_commit": flows_sha,
+        "flows_ref": flows_ref,
+        "catalog_counts": {
+            "jobs": len(catalog["jobs"]),
+            "local": counts["local"],
+            "lite": counts["lite"],
+            "full": counts["full"],
+            "total_tier_entries": counts["local"] + counts["lite"] + counts["full"],
+            "captured_traces": counts["captured"],
+            "pending_real_runs": counts["pending_real_run"],
+        },
+        "entries": entries,
+    }
+
+
+def validate_trace_entry(
+    entry: dict[str, Any],
+    *,
+    expected_job_id: str | None = None,
+    expected_tier: str | None = None,
+    expected_definition_id: str | None = None,
+) -> tuple[bool, bool, bool, list[str]]:
+    """Strictly validate one tier entry's real trace evidence and its binding to the definition.
+
+    Returns `(traces_captured, executed_roles_valid, terminal_ends_valid, errors)`.
+    """
+    errors: list[str] = []
+    entry_tier = entry.get("tier")
+    entry_def = entry.get("definition_id")
+    entry_job = entry.get("job_id")
+    tag = f"{entry_tier}:{entry_def}"
+    trace_source = entry.get("trace_source")
+    trace = entry.get("trace")
+
+    if trace_source not in CAPTURED_TRACE_SOURCES or not isinstance(trace, dict) or trace.get("is_captured") is not True:
+        errors.append(f"{tag}: pending real run trace (trace_source={trace_source!r})")
+        return False, False, False, errors
+
+    directives = trace.get("directives") or []
+    receipts = trace.get("receipts") or []
+    roles_valid = True
+    term_valid = True
+    identity_valid = True
+
+    # Strict binding of evidence to its catalog entry & definition (blocks trace reuse across entries)
+    if expected_job_id is not None and entry_job != expected_job_id:
+        identity_valid = False
+        errors.append(f"{tag}: entry job_id {entry_job!r} != expected {expected_job_id!r}")
+    if expected_tier is not None and entry_tier != expected_tier:
+        identity_valid = False
+        errors.append(f"{tag}: entry tier {entry_tier!r} != expected {expected_tier!r}")
+    if expected_definition_id is not None and entry_def != expected_definition_id:
+        identity_valid = False
+        errors.append(f"{tag}: entry definition_id {entry_def!r} != expected {expected_definition_id!r}")
+
+    trace_def = trace.get("definition_id")
+    if not isinstance(trace_def, str) or not trace_def or trace_def != entry_def:
+        identity_valid = False
+        errors.append(f"{tag}: trace definition_id {trace_def!r} does not match entry {entry_def!r}")
+    if trace.get("tier") is not None and trace.get("tier") != entry_tier:
+        identity_valid = False
+        errors.append(f"{tag}: trace tier {trace.get('tier')!r} does not match entry {entry_tier!r}")
+    if trace.get("job_id") is not None and trace.get("job_id") != entry_job:
+        identity_valid = False
+        errors.append(f"{tag}: trace job_id {trace.get('job_id')!r} does not match entry {entry_job!r}")
+    run_id = trace.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip():
+        identity_valid = False
+        errors.append(f"{tag}: missing trace run_id")
+
+    declared_stage_ids = {
+        st.get("stage_id")
+        for st in (entry.get("stages") or [])
+        if isinstance(st, dict) and isinstance(st.get("stage_id"), str) and st.get("stage_id")
+    }
+    if not declared_stage_ids:
+        identity_valid = False
+        errors.append(f"{tag}: entry has no declared stages to bind trace directives against")
+
+    if not directives:
+        roles_valid = False
+        errors.append(f"{tag}: empty directives")
+    if not receipts or len(receipts) != len(directives):
+        roles_valid = False
+        errors.append(f"{tag}: receipts count ({len(receipts)}) does not match directives ({len(directives)})")
+
+    seen_exec_roles: set[str] = set()
+    for d, r in zip(directives, receipts):
+        if not isinstance(d, dict) or not isinstance(r, dict):
+            roles_valid = False
+            errors.append(f"{tag}: non-object directive or receipt")
+            continue
+        d_sid = d.get("stage_id")
+        r_sid = r.get("stage_id")
+        if not d_sid or d_sid != r_sid:
+            identity_valid = False
+            errors.append(f"{tag}: directive stage_id {d_sid!r} != receipt stage_id {r_sid!r}")
+        if d_sid not in declared_stage_ids:
+            identity_valid = False
+            errors.append(f"{tag}: trace stage_id {d_sid!r} is not declared on {entry_def!r}")
+        if d.get("is_ai_turn"):
+            er = r.get("executed_role")
+            if not er or er not in CANONICAL_ROLE_SET:
+                roles_valid = False
+                errors.append(f"{tag}/{d_sid}: missing or non-canonical executed_role {er!r}")
+            else:
+                seen_exec_roles.add(er)
+        else:
+            if r.get("executed_role") is not None:
+                roles_valid = False
+                errors.append(f"{tag}/{d_sid}: bookkeeping step must omit executed_role")
+
+    declared_exec = trace.get("executed_roles")
+    if not isinstance(declared_exec, list) or any(er not in CANONICAL_ROLE_SET for er in declared_exec):
+        roles_valid = False
+        errors.append(f"{tag}: non-canonical executed_roles list")
+    elif sorted(seen_exec_roles) != sorted(set(declared_exec)):
+        roles_valid = False
+        errors.append(f"{tag}: executed_roles summary {declared_exec!r} contradicts receipts {sorted(seen_exec_roles)!r}")
+
+    # Strict terminal validation:
+    # (a) final event has terminal == True
+    # (b) max 1 terminal event per generation
+    # (c) summary terminal_end strictly matches final terminal event status AND outcome
+    # (d) every event's definitionId matches entry definition_id
+    term = trace.get("terminal_end")
+    if term not in TERMINAL_END_SET:
+        term_valid = False
+        errors.append(f"{tag}: invalid summary terminal_end {term!r}")
+
+    events = trace.get("events")
+    if not isinstance(events, list) or not events:
+        term_valid = False
+        errors.append(f"{tag}: missing lifecycle events")
+    else:
+        final_ev = events[-1]
+        if not isinstance(final_ev, dict) or final_ev.get("terminal") is not True:
+            term_valid = False
+            errors.append(f"{tag}: final event must have terminal=true")
+
+        term_by_gen: dict[int, int] = {}
+        for ev in events:
+            if not isinstance(ev, dict):
+                term_valid = False
+                errors.append(f"{tag}: non-object event")
+                continue
+            ev_def = ev.get("definitionId")
+            if ev_def != entry_def:
+                identity_valid = False
+                errors.append(f"{tag}: event definitionId {ev_def!r} != entry {entry_def!r}")
+            ev_run_id = ev.get("runId")
+            if not isinstance(ev_run_id, str) or ev_run_id != run_id:
+                identity_valid = False
+                errors.append(f"{tag}: event runId {ev_run_id!r} != trace run_id {run_id!r}")
+            if ev.get("terminal") is True:
+                gen = ev.get("generation")
+                if not isinstance(gen, int) or isinstance(gen, bool) or gen < 1:
+                    term_valid = False
+                    errors.append(f"{tag}: terminal event has invalid generation {gen!r}")
+                else:
+                    term_by_gen[gen] = term_by_gen.get(gen, 0) + 1
+                ev_status = ev.get("status")
+                ev_outcome = ev.get("outcome")
+                if ev_status not in TERMINAL_END_SET or ev_outcome not in TERMINAL_END_SET:
+                    term_valid = False
+                    errors.append(f"{tag}: terminal event has invalid status/outcome ({ev_status!r}/{ev_outcome!r})")
+                if ev_status != ev_outcome:
+                    term_valid = False
+                    errors.append(f"{tag}: terminal event status {ev_status!r} != outcome {ev_outcome!r}")
+                expected_type = f"RUN.{str(ev_status).upper()}"
+                if ev.get("eventType") != expected_type:
+                    term_valid = False
+                    errors.append(f"{tag}: terminal eventType {ev.get('eventType')!r} != {expected_type!r}")
+
+        if not term_by_gen:
+            term_valid = False
+            errors.append(f"{tag}: no terminal event recorded")
+        for gen, count in term_by_gen.items():
+            if count > 1:
+                term_valid = False
+                errors.append(f"{tag}: generation {gen} has {count} terminal events (max 1 allowed)")
+
+        if isinstance(final_ev, dict) and final_ev.get("terminal") is True:
+            if final_ev.get("status") != term or final_ev.get("outcome") != term:
+                term_valid = False
+                errors.append(
+                    f"{tag}: summary terminal_end {term!r} contradicts final event ({final_ev.get('status')!r}/{final_ev.get('outcome')!r})"
+                )
+
+    return identity_valid, (identity_valid and roles_valid), (identity_valid and term_valid), errors
+
+
+# ---------------------------------------------------------------------------
+# Tier delta computation, Decisions & Self-contained Lawh HTML generator
+# ---------------------------------------------------------------------------
+
+def _tier_entries_for_job(job: dict[str, Any], bundle: dict[str, Any]) -> list[dict[str, Any]]:
+    out = []
+    entries = bundle["entries"]
+    if "local" in job["implemented_tiers"] and job.get("local_id"):
+        out.append(entries[f"local:{job['local_id']}"])
+    if "lite" in job["implemented_tiers"] and job.get("lite_id"):
+        out.append(entries[f"lite:{job['lite_id']}"])
+    if "full" in job["implemented_tiers"] and job.get("full_id"):
+        out.append(entries[f"full:{job['full_id']}"])
+    return out
+
+
+def _roles_for_entry(entry: dict[str, Any]) -> list[str]:
+    if entry.get("declared_ai_roles"):
+        return list(entry["declared_ai_roles"])
+    return sorted({st["role"] for st in entry.get("stages") or [] if st.get("is_ai_turn") and st.get("role")})
+
+
+def _compute_tier_additions(tier_entries: list[dict[str, Any]]) -> list[str]:
+    if len(tier_entries) <= 1:
+        return ["Full-only job: starts at Full tier (Elsa Brain Cell / SaaS Cell)."]
+    notes = []
+    for prev, curr in zip(tier_entries, tier_entries[1:]):
+        prev_roles = set(_roles_for_entry(prev))
+        curr_roles = set(_roles_for_entry(curr))
+        added_roles = sorted(curr_roles - prev_roles)
+        prev_skills = {s.get("skill") for s in prev["stages"] if s.get("skill")}
+        curr_skills = {s.get("skill") for s in curr["stages"] if s.get("skill")}
+        added_skills = sorted(curr_skills - prev_skills)
+        prev_gates = {g["action"] for g in prev.get("human_gates") or []}
+        curr_gates = {g["action"] for g in curr.get("human_gates") or []}
+        added_gates = sorted(curr_gates - prev_gates)
+        parts = [f"stages {len(prev['stages'])} -> {len(curr['stages'])}"]
+        if added_roles:
+            parts.append("adds roles: " + ", ".join(added_roles))
+        if added_skills:
+            parts.append("adds skills: " + ", ".join(added_skills))
+        if added_gates:
+            parts.append("adds gates: " + ", ".join(added_gates))
+        if curr.get("trace_source") == "captured_elsa_runner" and isinstance(curr.get("trace"), dict):
+            parts.append(f"{curr['trace'].get('captured_variants_count', 1)} captured Elsa scenarios")
+        notes.append(f"{prev['tier'].title()} -> {curr['tier'].title()}: " + "; ".join(parts))
+    return notes
+
+
+def build_decisions_for_jobs(jobs: list[dict[str, Any]], bundle: dict[str, Any]) -> list[dict[str, Any]]:
+    decisions: list[dict[str, Any]] = []
+    for job in jobs:
+        jid = job["job_id"]
+        tier_entries = _tier_entries_for_job(job, bundle)
+        tier_names = " / ".join(t["tier"].title() for t in tier_entries)
+        all_roles = sorted({r for t in tier_entries for r in _roles_for_entry(t)})
+        captured_ct = sum(1 for t in tier_entries if t.get("trace_source") in CAPTURED_TRACE_SOURCES)
+        max_lvl = 0
+        for t in tier_entries:
+            for st in t["stages"]:
+                for ak in st.get("action_keys") or []:
+                    if ak["level"] > max_lvl:
+                        max_lvl = ak["level"]
+        reach_str = "/".join(job.get("reach") or [])
+        context = (
+            f"{job['title']} · Area: {AREA_META[job['area']]['title']} · "
+            f"Tiers: {tier_names} · Pool: {job['pool']} · Reach: {reach_str} · "
+            f"AI roles: {', '.join(all_roles) if all_roles else 'bookkeeping-only'} · "
+            f"Captured traces: {captured_ct}/{len(tier_entries)} · Max action level: {max_lvl}"
+        )
+        decisions.append(
+            {
+                "key": f"job-{jid}",
+                "section": f"job-{jid}",
+                "question": f"{jid}: approve this flow across its tiers?",
+                "context": context[:3900],
+                "options": [
+                    {
+                        "id": "approve",
+                        "label": "Approve as designed (all tiers)",
+                        "detail": f"Signs off {jid} ({tier_names}) including stages, roles, actions, and captured trace status.",
+                    },
+                    {
+                        "id": "approve-move-tier",
+                        "label": "Approve with tier adjustment (specify in notes)",
+                        "detail": f"Approves {jid} with a requested tier-split placement change noted in comments.",
+                    },
+                    {
+                        "id": "request-changes",
+                        "label": "Request changes (specify in notes)",
+                        "detail": f"Holds sign-off on {jid} until requested stage, role, gate, or action updates land.",
+                    },
+                ],
+            }
+        )
+    return decisions
+
+
+def _level_badge_class(level: int) -> str:
+    if level >= 101:
+        return "lvl-ask"
+    if level >= 80:
+        return "lvl-high"
+    if level >= 50:
+        return "lvl-mid"
+    return "lvl-low"
+
+
+def _render_tier_column(entry: dict[str, Any], matrix: dict[str, dict[str, Any]]) -> str:
+    tier = entry["tier"]
+    def_id = entry["definition_id"]
+    pools = ", ".join(entry.get("pools") or [])
+    trace_source = entry.get("trace_source") or PENDING_TRACE_SOURCE
+    trace = entry.get("trace")
+
+    tier_actions: dict[str, dict[str, Any]] = {}
+    for st in entry["stages"]:
+        for ak in st.get("action_keys") or []:
+            prev = tier_actions.get(ak["key"])
+            if prev is None or ak["level"] > prev["level"]:
+                about = (matrix.get(ak["key"]) or {}).get(
+                    "about",
+                    "Gate action not yet listed as a dedicated row in action-matrix-v2.toml (policy.unknown = always ask at level 101).",
+                )
+                tier_actions[ak["key"]] = {**ak, "about": about}
+    sorted_actions = sorted(tier_actions.values(), key=lambda x: (-x["level"], x["key"]))
+
+    stage_rows = []
+    for st in entry["stages"]:
+        role_html = f'<span class="pill role">{esc(st["role"])}</span>'
+        if st.get("skill"):
+            role_html += f' <span class="pill skill">+{esc(st["skill"])}</span>'
+        if st.get("raw_role"):
+            role_html += f' <span class="muted small">(alias: {esc(st["raw_role"])})</span>'
+        turn_tag = "AI turn" if st.get("is_ai_turn") else "bookkeeping/op"
+        gate_html = ""
+        if st.get("human_approval_action"):
+            gate_html = (
+                f'<div class="gate-inline">Gate: <code>{esc(st["human_approval_action"])}</code>'
+                f' — {esc(st.get("human_approval_question") or "")}</div>'
+            )
+        stage_rows.append(
+            "<tr>"
+            f"<td><code>{esc(st['stage_id'])}</code></td>"
+            f'<td>{role_html}<div class="muted small">{esc(turn_tag)} · {esc(st.get("proof_kind") or "receipt")}</div></td>'
+            f"<td>{esc(st.get('brief') or st.get('title') or '')}{gate_html}</td>"
+            "</tr>"
+        )
+
+    action_pills = "".join(
+        f'<span class="pill {_level_badge_class(int(a["level"]))}" title="{esc(a.get("about") or "")}">'
+        f'{esc(a["key"])} <strong>({esc(a["level"])}{"*" if not a.get("in_matrix", True) else ""})</strong></span>'
+        for a in sorted_actions
+    )
+
+    gates_html = (
+        "".join(
+            f'<li><code>{esc(g["stage_id"])}</code>: <code>{esc(g["action"])}</code> — {esc(g["question"])}</li>'
+            for g in (entry.get("human_gates") or [])
+        )
+        or '<li class="muted">None (governed by action-matrix dial only)</li>'
+    )
+
+    if trace_source in CAPTURED_TRACE_SOURCES and isinstance(trace, dict):
+        trace_rows = []
+        for d, r in zip(trace.get("directives") or [], trace.get("receipts") or []):
+            er = r.get("executed_role")
+            if er:
+                er_label = esc(er)
+            elif d.get("is_ai_turn"):
+                er_label = f"not recorded in stub (directive: {esc(d.get('role'))})"
+            else:
+                er_label = "null (bookkeeping)"
+            trace_rows.append(
+                "<tr>"
+                f"<td><code>{esc(d.get('stage_id'))}</code></td>"
+                f"<td>{esc(d.get('kind'))}</td>"
+                f"<td><code>{er_label}</code></td>"
+                f"<td>{esc(r.get('status'))} / {esc(r.get('outcome'))}</td>"
+                "</tr>"
+            )
+        variants_note = f"{trace.get('captured_variants_count', 1)} captured scenario(s)"
+        trace_html = (
+            '<details class="trace-box trace-captured">'
+            f'<summary>Captured run trace · <code>{esc(trace_source)}</code> · {esc(variants_note)} · '
+            f'terminal: <code>{esc(trace.get("terminal_end"))}</code></summary>'
+            f'<div class="muted small trace-meta">Source: <code>{esc(entry.get("source"))}</code> · '
+            f'Run ID: <code>{esc(trace.get("run_id"))}</code> · '
+            f'Scenario: <code>{esc(trace.get("run_scenario") or "captured")}</code> · '
+            f'Recorded executed_roles: <code>{esc(", ".join(trace.get("executed_roles") or []) or "none recorded on receipts")}</code></div>'
+            '<div class="table-wrap"><table class="trace-table">'
+            "<thead><tr><th>Stage</th><th>Directive</th><th>receipt.executed_role</th><th>Receipt</th></tr></thead>"
+            f'<tbody>{"".join(trace_rows)}</tbody></table></div>'
+            "</details>"
+        )
+    else:
+        trace_html = (
+            '<div class="trace-pending">'
+            f'<strong>Trace status:</strong> <span class="pill lvl-mid">{esc(PENDING_TRACE_SOURCE)}</span> — '
+            "No synthetic or mocked receipt generated. Genuine engine execution trace is required before Epic D15 exit sign-off. "
+            f'<span class="muted small">Definition source: <code>{esc(entry.get("source"))}</code></span>'
+            "</div>"
+        )
+
+    ends_str = ", ".join(entry.get("possible_ends") or list(TERMINAL_ENDS))
+    return (
+        f'<div class="tier-col tier-{esc(tier)}">'
+        '<div class="tier-head">'
+        f'<span class="tier-badge tier-badge-{esc(tier)}">{esc(tier.upper())}</span>'
+        f'<code class="def-id">{esc(def_id)}</code>'
+        f'<span class="muted small">pool: {esc(pools or "desktop")}</span>'
+        "</div>"
+        f'<p class="tier-desc">{esc(entry.get("description") or entry.get("title") or "")}</p>'
+        f'<div class="meta-line"><strong>Stages ({len(entry["stages"])}):</strong> · <strong>Ends:</strong> {esc(ends_str)}</div>'
+        '<div class="table-wrap"><table class="stage-table"><thead><tr><th>Stage</th><th>Role (+ skill)</th><th>Purpose &amp; Gate</th></tr></thead>'
+        f'<tbody>{"".join(stage_rows)}</tbody></table></div>'
+        f'<div class="sub-block"><strong>Human approval gates:</strong><ul class="gate-list">{gates_html}</ul></div>'
+        f'<div class="sub-block"><strong>Action keys &amp; shipped levels:</strong><div class="pill-row">{action_pills}</div></div>'
+        f"{trace_html}"
+        "</div>"
+    )
+
+
+def _render_job_section(job: dict[str, Any], bundle: dict[str, Any], matrix: dict[str, dict[str, Any]]) -> str:
+    jid = job["job_id"]
+    area = job["area"]
+    tier_entries = _tier_entries_for_job(job, bundle)
+    tier_count = len(tier_entries)
+    tier_list = ",".join(t["tier"] for t in tier_entries)
+    all_roles = sorted({r for t in tier_entries for r in _roles_for_entry(t)})
+    all_actions = sorted(
+        {ak["key"] for t in tier_entries for st in t["stages"] for ak in (st.get("action_keys") or [])}
+    )
+    has_gate = any(bool(t.get("human_gates")) for t in tier_entries)
+    has_captured = any(t.get("trace_source") in CAPTURED_TRACE_SOURCES for t in tier_entries)
+    search_blob = " ".join(
+        [
+            jid,
+            job["title"],
+            area,
+            job["pool"],
+            " ".join(all_roles),
+            " ".join(all_actions),
+            " ".join(t["definition_id"] for t in tier_entries),
+            " ".join(st["stage_id"] for t in tier_entries for st in t["stages"]),
+        ]
+    ).lower()
+
+    tier_badges = "".join(
+        f'<span class="tier-badge tier-badge-{esc(t["tier"])}">{esc(t["tier"].title())}</span>'
+        for t in tier_entries
+    )
+    reach_list = job.get("reach") or []
+    reach_badges = "".join(
+        f'<span class="pill reach" title="{esc(REACH_LABELS.get(r, r))}">{esc(r)}</span>'
+        for r in reach_list
+    )
+    reach_text = "/".join(str(r) for r in reach_list)
+    additions = _compute_tier_additions(tier_entries)
+    additions_html = "".join(f"<li>{esc(n)}</li>" for n in additions)
+    cols_html = "".join(_render_tier_column(t, matrix) for t in tier_entries)
+    grid_cls = f"tier-grid cols-{tier_count}"
+
+    return (
+        f'<section id="job-{esc(jid)}" class="job-card" '
+        f'data-job="{esc(jid)}" data-area="{esc(area)}" '
+        f'data-tier-count="{esc(tier_count)}" data-tiers="{esc(tier_list)}" '
+        f'data-pool="{esc(job["pool"].lower())}" '
+        f'data-roles="{esc(",".join(all_roles))}" '
+        f'data-gated="{"true" if has_gate else "false"}" '
+        f'data-captured="{"true" if has_captured else "false"}" '
+        f'data-search="{esc(search_blob)}">'
+        '<div class="job-header">'
+        f'<div><h3 id="heading-job-{esc(jid)}"><code>{esc(jid)}</code> — {esc(job["title"])}</h3>'
+        '<div class="job-meta">'
+        f"{tier_badges}"
+        f'<span class="pill pool">Pool: {esc(job["pool"])}</span>'
+        f'<span class="pill">Reach: {esc(reach_text)}</span>'
+        f'<span class="pill">Decision: <code>job-{esc(jid)}</code></span>'
+        "</div></div>"
+        f'<div class="reach-group">{reach_badges}</div>'
+        "</div>"
+        '<div class="tier-delta"><strong>Tier placement &amp; additions (<code>tier-split</code>):</strong>'
+        f"<ul>{additions_html}</ul></div>"
+        f'<div class="{esc(grid_cls)}">{cols_html}</div>'
+        "</section>"
+    )
+
+
+CSS = """
+:root {
+  color-scheme: dark light;
+  --bg: #0f1117;
+  --surface: #171a23;
+  --surface-2: #1e2230;
+  --border: #2c3244;
+  --text: #e8ecf4;
+  --muted: #98a2b3;
+  --accent: #6ea8fe;
+  --local: #34d399;
+  --lite: #60a5fa;
+  --full: #c084fc;
+  --ask: #f87171;
+  --high: #fb923c;
+  --mid: #facc15;
+  --low: #4ade80;
+}
+html[data-lawh-mode="light"] {
+  --bg: #f7f8fb;
+  --surface: #ffffff;
+  --surface-2: #f1f4f9;
+  --border: #d8dee9;
+  --text: #111827;
+  --muted: #4b5563;
+  --accent: #1d4ed8;
+  --local: #059669;
+  --lite: #2563eb;
+  --full: #7c3aed;
+  --ask: #dc2626;
+  --high: #ea580c;
+  --mid: #ca8a04;
+  --low: #16a34a;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+}
+header.page-head {
+  padding: 24px 28px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+header.page-head h1 { margin: 0 0 6px; font-size: 1.55rem; }
+header.page-head p { margin: 0 0 12px; color: var(--muted); }
+.stats-bar { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+.stat {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 0.86rem;
+}
+.area-links {
+  margin: 16px 28px 0;
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.area-links h2 { margin: 0 0 8px; font-size: 1rem; }
+.area-link-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+.area-link-card {
+  display: block;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  text-decoration: none;
+}
+.area-link-card:hover { border-color: var(--accent); }
+.toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 12px 28px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.toolbar input, .toolbar select {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 10px;
+  font-size: 0.88rem;
+}
+.toolbar input { flex: 1 1 240px; }
+.toolbar .count-pill { margin-left: auto; font-size: 0.84rem; color: var(--muted); }
+main { padding: 18px 28px 60px; max-width: 1680px; margin: 0 auto; }
+h2.area-title {
+  margin: 28px 0 12px;
+  padding-bottom: 6px;
+  border-bottom: 2px solid var(--border);
+  font-size: 1.2rem;
+}
+section.job-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  margin-bottom: 18px;
+}
+.job-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.job-header h3 { margin: 0 0 8px; font-size: 1.05rem; }
+.job-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.tier-delta {
+  margin: 10px 0 12px;
+  padding: 8px 12px;
+  background: var(--surface-2);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  font-size: 0.86rem;
+}
+.tier-delta ul { margin: 4px 0 0; padding-left: 18px; }
+.tier-grid { display: grid; gap: 12px; }
+.tier-grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.tier-grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.tier-grid.cols-1 { grid-template-columns: minmax(0, 1fr); }
+@media (max-width: 1120px) {
+  .tier-grid.cols-3, .tier-grid.cols-2 { grid-template-columns: minmax(0, 1fr); }
+}
+.tier-col {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tier-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.tier-desc { margin: 0; font-size: 0.85rem; color: var(--muted); }
+.meta-line { font-size: 0.82rem; color: var(--muted); }
+.tier-badge {
+  display: inline-block;
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  letter-spacing: 0.03em;
+}
+.tier-badge-local { background: color-mix(in srgb, var(--local) 20%, transparent); color: var(--local); border: 1px solid var(--local); }
+.tier-badge-lite { background: color-mix(in srgb, var(--lite) 20%, transparent); color: var(--lite); border: 1px solid var(--lite); }
+.tier-badge-full { background: color-mix(in srgb, var(--full) 20%, transparent); color: var(--full); border: 1px solid var(--full); }
+.pill {
+  display: inline-block;
+  font-size: 0.75rem;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.pill.role { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.pill.skill { border-color: var(--full); color: var(--full); }
+.pill.lvl-ask { border-color: var(--ask); color: var(--ask); }
+.pill.lvl-high { border-color: var(--high); color: var(--high); }
+.pill.lvl-mid { border-color: var(--mid); color: var(--mid); }
+.pill.lvl-low { border-color: var(--low); color: var(--low); }
+.pill-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+th, td { border: 1px solid var(--border); padding: 5px 7px; text-align: left; vertical-align: top; }
+th { background: var(--surface); font-weight: 600; }
+.sub-block { font-size: 0.82rem; }
+.gate-list { margin: 4px 0 0; padding-left: 18px; }
+.gate-inline { margin-top: 4px; font-size: 0.77rem; color: var(--high); }
+details.trace-box {
+  margin-top: 4px;
+  border: 1px solid var(--local);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: var(--surface);
+  font-size: 0.8rem;
+}
+details.trace-box summary { cursor: pointer; font-weight: 600; }
+.trace-pending {
+  margin-top: 4px;
+  border: 1px dashed var(--mid);
+  border-radius: 6px;
+  padding: 7px 9px;
+  background: var(--surface);
+  font-size: 0.8rem;
+}
+.trace-meta { margin: 6px 0; }
+.muted { color: var(--muted); }
+.small { font-size: 0.76rem; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.85em; }
+.hidden { display: none !important; }
+"""
+
+JS = """
+(function() {
+  window.addEventListener('message', function(ev) {
+    if (ev && ev.data && ev.data.type === 'lawh:theme' && (ev.data.mode === 'dark' || ev.data.mode === 'light')) {
+      document.documentElement.setAttribute('data-lawh-mode', ev.data.mode);
+    }
+  });
+  var q = document.getElementById('f-search');
+  var area = document.getElementById('f-area');
+  var tiers = document.getElementById('f-tiers');
+  var pool = document.getElementById('f-pool');
+  var role = document.getElementById('f-role');
+  var gated = document.getElementById('f-gated');
+  var countEl = document.getElementById('f-count');
+  var cards = Array.prototype.slice.call(document.querySelectorAll('section.job-card'));
+  var areaHeadings = Array.prototype.slice.call(document.querySelectorAll('h2.area-title'));
+
+  function apply() {
+    var sv = (q && q.value || '').trim().toLowerCase();
+    var av = area ? area.value : '';
+    var tv = tiers ? tiers.value : '';
+    var pv = pool ? pool.value : '';
+    var rv = role ? role.value : '';
+    var gv = gated ? gated.checked : false;
+    var visible = 0;
+    var visibleAreas = {};
+    cards.forEach(function(c) {
+      var ok = true;
+      if (sv && (c.getAttribute('data-search') || '').indexOf(sv) === -1) ok = false;
+      if (av && c.getAttribute('data-area') !== av) ok = false;
+      if (tv && c.getAttribute('data-tier-count') !== tv) ok = false;
+      if (pv && c.getAttribute('data-pool') !== pv) ok = false;
+      if (rv && (',' + (c.getAttribute('data-roles') || '') + ',').indexOf(',' + rv + ',') === -1) ok = false;
+      if (gv && c.getAttribute('data-gated') !== 'true') ok = false;
+      c.classList.toggle('hidden', !ok);
+      if (ok) {
+        visible++;
+        visibleAreas[c.getAttribute('data-area')] = true;
+      }
+    });
+    areaHeadings.forEach(function(h) {
+      var a = h.getAttribute('data-area');
+      h.classList.toggle('hidden', !visibleAreas[a]);
+    });
+    if (countEl) countEl.textContent = 'Showing ' + visible + ' of ' + cards.length + ' jobs';
+  }
+  [q, area, tiers, pool, role, gated].forEach(function(el) {
+    if (!el) return;
+    el.addEventListener('input', apply);
+    el.addEventListener('change', apply);
+  });
+  apply();
+})();
+"""
+
+
+def render_html(
+    jobs: list[dict[str, Any]],
+    bundle: dict[str, Any],
+    matrix: dict[str, dict[str, Any]],
+    *,
+    title: str,
+    subtitle: str,
+    area_links: list[dict[str, Any]] | None = None,
+) -> str:
+    areas_present = [a for a in AREA_ORDER if any(j["area"] == a for j in jobs)]
+    local_ct = sum(1 for j in jobs if "local" in j["implemented_tiers"])
+    lite_ct = sum(1 for j in jobs if "lite" in j["implemented_tiers"])
+    full_ct = sum(1 for j in jobs if "full" in j["implemented_tiers"])
+    tier_ct = local_ct + lite_ct + full_ct
+    captured_ct = 0
+    pending_ct = 0
+    for j in jobs:
+        for te in _tier_entries_for_job(j, bundle):
+            if te.get("trace_source") in CAPTURED_TRACE_SOURCES:
+                captured_ct += 1
+            else:
+                pending_ct += 1
+
+    area_options = ['<option value="">All areas</option>'] + [
+        f'<option value="{esc(a)}">{esc(AREA_META[a]["title"])}</option>'
+        for a in areas_present
+    ]
+    role_options = ['<option value="">All canonical roles</option>'] + [
+        f'<option value="{esc(r)}">{esc(r)}</option>' for r in CANONICAL_ROLES
+    ]
+
+    area_links_html = ""
+    if area_links:
+        cards_html = "".join(
+            f'<a class="area-link-card" href="{esc(lk["url"])}">'
+            f'<strong>{esc(lk["title"])}</strong>'
+            f'<div class="muted small">{esc(lk["count"])} jobs · {esc(lk["count"])} decisions · slug: <code>{esc(lk["slug"])}</code></div>'
+            "</a>"
+            for lk in area_links
+        )
+        area_links_html = (
+            '<div class="area-links">'
+            '<h2 id="area-review-pages">Lawh Decision Pages by Area (120 Decisions Total · 1 per Job)</h2>'
+            '<p class="muted small">Lawh allows at most 50 decisions per page; all 120 job sections are shown side-by-side below, and the 120 Approve / Request-changes decisions are split cleanly by area (16 + 14 + 14 + 27 + 26 + 23 = 120, never split per tier).</p>'
+            f'<div class="area-link-grid">{cards_html}</div>'
+            "</div>"
+        )
+
+    body_blocks = []
+    for area in areas_present:
+        area_jobs = [j for j in jobs if j["area"] == area]
+        meta = AREA_META[area]
+        body_blocks.append(
+            f'<h2 id="area-{esc(meta["slug"])}" class="area-title" data-area="{esc(area)}">'
+            f'{esc(meta["title"])} ({len(area_jobs)} jobs) — '
+            f'<span class="muted small">{esc(meta["description"])}</span></h2>'
+        )
+        for job in area_jobs:
+            body_blocks.append(_render_job_section(job, bundle, matrix))
+
+    return (
+        "<!doctype html>\n"
+        '<html lang="en" data-lawh-mode="dark">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{esc(title)}</title>\n"
+        f"<style>{CSS}</style>\n"
+        "</head>\n"
+        "<body>\n"
+        '<header class="page-head">\n'
+        f'<h1 id="top">{esc(title)}</h1>\n'
+        f"<p>{esc(subtitle)}</p>\n"
+        '<div class="stats-bar">'
+        f'<span class="stat"><strong>{len(jobs)}</strong> jobs (1 section per job)</span>'
+        f'<span class="stat"><strong>{tier_ct}</strong> tier definitions ({local_ct} Local · {lite_ct} Lite · {full_ct} Full)</span>'
+        f'<span class="stat"><strong>{captured_ct}</strong> real captured traces · <strong>{pending_ct}</strong> pending real runs (zero synthetic)</span>'
+        f'<span class="stat"><strong>{len(CANONICAL_ROLES)}</strong> canonical roles</span>'
+        f'<span class="stat"><code>flows@{esc(str(bundle.get("flows_commit", ""))[:7])}</code></span>'
+        '<span class="stat"><code>*</code> = gate action defaults to 101 (always ask)</span>'
+        "</div>\n"
+        "</header>\n"
+        f"{area_links_html}\n"
+        '<div class="toolbar">'
+        '<input id="f-search" type="search" placeholder="Filter by job_id, title, stage, role, or action key...">'
+        f'<select id="f-area" aria-label="Filter by area">{"".join(area_options)}</select>'
+        '<select id="f-tiers" aria-label="Filter by tier count">'
+        '<option value="">All tier counts</option>'
+        '<option value="3">3 tiers (Local + Lite + Full)</option>'
+        '<option value="2">2 tiers (Lite + Full)</option>'
+        '<option value="1">1 tier (Full only)</option>'
+        "</select>"
+        '<select id="f-pool" aria-label="Filter by pool">'
+        '<option value="">All pools</option>'
+        '<option value="desktop">Desktop</option>'
+        '<option value="saas">Saas</option>'
+        '<option value="both">Both</option>'
+        "</select>"
+        f'<select id="f-role" aria-label="Filter by role">{"".join(role_options)}</select>'
+        '<label class="small"><input id="f-gated" type="checkbox"> Human-gated only</label>'
+        '<span id="f-count" class="count-pill"></span>'
+        "</div>\n"
+        "<main>\n"
+        f'{"".join(body_blocks)}\n'
+        "</main>\n"
+        f"<script>{JS}</script>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+
+
+def generate_review_package(
+    out_dir: Path,
+    catalog: dict[str, Any],
+    bundle: dict[str, Any],
+    matrix: dict[str, dict[str, Any]],
+    *,
+    area_filter: str | None = None,
+    split_by_area: bool = False,
+    lawh_base_url: str = "https://lawh.hamzalabs.dev/p/tamma",
+) -> dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    jobs = catalog["jobs"]
+    if area_filter:
+        jobs = [j for j in jobs if j["area"] == area_filter]
+        if not jobs:
+            raise ValueError(f"Unknown area: {area_filter}")
+
+    area_links = None
+    area_outputs: list[dict[str, Any]] = []
+    if split_by_area and not area_filter:
+        area_links = []
+        for area in AREA_ORDER:
+            meta = AREA_META[area]
+            area_jobs = [j for j in jobs if j["area"] == area]
+            slug = f"flow-catalog-review-{meta['slug']}"
+            area_dir = out_dir / "areas" / meta["slug"]
+            area_dir.mkdir(parents=True, exist_ok=True)
+            area_html = render_html(
+                area_jobs,
+                bundle,
+                matrix,
+                title=f"Epic D15 Wave 7: {meta['title']} ({len(area_jobs)} Jobs)",
+                subtitle=f"Area review slice of Epic D15 Flow Catalog ({meta['description']}) — 1 section and 1 Approve / Request changes decision per job.",
+            )
+            area_decisions = build_decisions_for_jobs(area_jobs, bundle)
+            (area_dir / "index.html").write_text(area_html, encoding="utf-8")
+            (area_dir / "decisions.json").write_text(json.dumps(area_decisions, indent=2) + "\n", encoding="utf-8")
+            area_links.append(
+                {
+                    "area": area,
+                    "title": meta["title"],
+                    "slug": slug,
+                    "url": f"{lawh_base_url}/{slug}",
+                    "count": len(area_jobs),
+                }
+            )
+            area_outputs.append(
+                {
+                    "area": area,
+                    "slug": slug,
+                    "title": f"Epic D15 Wave 7: {meta['title']} ({len(area_jobs)} Jobs)",
+                    "dir": str(area_dir),
+                    "decisions_count": len(area_decisions),
+                }
+            )
+
+    page_title = (
+        f"Epic D15 Wave 7: {AREA_META[area_filter]['title']} ({len(jobs)} Jobs)"
+        if area_filter
+        else f"Epic D15 Wave 7: Flow Catalog Review ({len(jobs)} Jobs)"
+    )
+    page_subtitle = (
+        "Owner one-by-one review across Local, Lite, and Full tiers: side-by-side stages, canonical roles & skills, "
+        "triggers/pools, human approval gates, action-matrix-v2 shipped levels, ending outcomes, and real captured run traces (zero synthetic traces)."
+    )
+    index_html = render_html(jobs, bundle, matrix, title=page_title, subtitle=page_subtitle, area_links=area_links)
+    decisions = build_decisions_for_jobs(jobs, bundle)
+    (out_dir / "index.html").write_text(index_html, encoding="utf-8")
+    (out_dir / "decisions.json").write_text(json.dumps(decisions, indent=2) + "\n", encoding="utf-8")
+
+    return {
+        "out_dir": str(out_dir),
+        "sections_count": len(jobs),
+        "decisions_count": len(decisions),
+        "areas": area_outputs,
+    }
+
+
+# ---------------------------------------------------------------------------
+# review-status.yaml (strict recomputation — NEVER trusts persisted `done` rows)
+# ---------------------------------------------------------------------------
+
+def _yaml_scalar(val: Any) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    s = str(val)
+    if re.fullmatch(r"[A-Za-z0-9._:/-]+", s) and s not in ("true", "false", "null", "yes", "no"):
+        return s
+    return json.dumps(s)
+
+
+def dump_review_status_yaml(state: dict[str, Any]) -> str:
+    lines = [
+        "# Epic D15 Wave 7 (Story D15-25) per-job Lawh review status.",
+        "# Per-job Done: approving any single job with real captured trace evidence flips its status to `done` immediately.",
+        "# Epic D15 Exit: `epic_exit_ready` flips to `true` only when all 120 jobs are genuinely approved in Lawh",
+        "# (`status == answered` and `answer.decides == true`) AND carry real non-synthetic captured traces with",
+        "# valid canonical executed_role and consistent terminal end states across all tiers.",
+        f"schema_version: {_yaml_scalar(state['schema_version'])}",
+        f"epic: {_yaml_scalar(state['epic'])}",
+        f"story: {_yaml_scalar(state['story'])}",
+        f"lawh_project: {_yaml_scalar(state['lawh_project'])}",
+        f"lawh_slug: {_yaml_scalar(state['lawh_slug'])}",
+        f"total_jobs: {_yaml_scalar(state['total_jobs'])}",
+        f"approved_count: {_yaml_scalar(state['approved_count'])}",
+        f"pending_count: {_yaml_scalar(state['pending_count'])}",
+        f"changes_requested_count: {_yaml_scalar(state['changes_requested_count'])}",
+        f"epic_exit_ready: {_yaml_scalar(state['epic_exit_ready'])}",
+        "jobs:",
+    ]
+    for jid, row in state["jobs"].items():
+        tiers_str = "[" + ", ".join(row["tiers"]) + "]"
+        lines.append(f"  {jid}:")
+        lines.append(f"    area: {_yaml_scalar(row['area'])}")
+        lines.append(f"    title: {_yaml_scalar(row['title'])}")
+        lines.append(f"    tiers: {tiers_str}")
+        lines.append(f"    decision_key: {_yaml_scalar(row['decision_key'])}")
+        lines.append(f"    lawh_status: {_yaml_scalar(row['lawh_status'])}")
+        lines.append(f"    decision: {_yaml_scalar(row['decision'])}")
+        lines.append(f"    status: {_yaml_scalar(row['status'])}")
+        lines.append(f"    approved_at: {_yaml_scalar(row['approved_at'])}")
+        lines.append(f"    traces_captured: {_yaml_scalar(row['traces_captured'])}")
+        lines.append(f"    executed_roles_valid: {_yaml_scalar(row['executed_roles_valid'])}")
+        lines.append(f"    terminal_ends_valid: {_yaml_scalar(row['terminal_ends_valid'])}")
+        lines.append(f"    notes: {_yaml_scalar(row['notes'])}")
+    return "\n".join(lines) + "\n"
+
+
+def _parse_yaml_scalar(raw: str) -> Any:
+    s = raw.strip()
+    if s == "null" or s == "~":
+        return None
+    if s == "true":
+        return True
+    if s == "false":
+        return False
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [x.strip().strip('"').strip("'") for x in inner.split(",")]
+    if s.startswith('"') and s.endswith('"'):
+        return json.loads(s)
+    if re.fullmatch(r"-?\d+", s):
+        return int(s)
+    return s
+
+
+def load_review_status_yaml(path: Path) -> dict[str, Any]:
+    state: dict[str, Any] = {"jobs": {}}
+    in_jobs = False
+    cur_job: str | None = None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            key, _, val = line.partition(":")
+            key = key.strip()
+            if key == "jobs":
+                in_jobs = True
+                cur_job = None
+            else:
+                in_jobs = False
+                state[key] = _parse_yaml_scalar(val)
+        elif in_jobs and indent == 2:
+            cur_job = line.strip().rstrip(":")
+            state["jobs"][cur_job] = {}
+        elif in_jobs and indent == 4 and cur_job is not None:
+            k, _, v = line.strip().partition(":")
+            state["jobs"][cur_job][k.strip()] = _parse_yaml_scalar(v)
+    return state
+
+
+def init_review_status(catalog: dict[str, Any], bundle: dict[str, Any]) -> dict[str, Any]:
+    entries = bundle.get("entries") or {}
+    # Count run_id usage across the entire bundle to reject trace reuse across distinct tier entries
+    run_id_owners: dict[str, set[str]] = {}
+    for ekey, entry in entries.items():
+        if isinstance(entry, dict) and isinstance(entry.get("trace"), dict):
+            rid = entry["trace"].get("run_id")
+            if isinstance(rid, str) and rid.strip():
+                run_id_owners.setdefault(rid.strip(), set()).add(ekey)
+    reused_run_ids = {rid for rid, owners in run_id_owners.items() if len(owners) > 1}
+
+    jobs_map: dict[str, dict[str, Any]] = {}
+    for job in catalog["jobs"]:
+        jid = job["job_id"]
+        expected_pairs: list[tuple[str, str]] = []
+        if "local" in job["implemented_tiers"] and job.get("local_id"):
+            expected_pairs.append(("local", job["local_id"]))
+        if "lite" in job["implemented_tiers"] and job.get("lite_id"):
+            expected_pairs.append(("lite", job["lite_id"]))
+        if "full" in job["implemented_tiers"] and job.get("full_id"):
+            expected_pairs.append(("full", job["full_id"]))
+
+        captured_ok = bool(expected_pairs)
+        roles_ok = bool(expected_pairs)
+        terms_ok = bool(expected_pairs)
+        for tier, def_id in expected_pairs:
+            te = entries.get(f"{tier}:{def_id}")
+            if not isinstance(te, dict):
+                captured_ok = roles_ok = terms_ok = False
+                continue
+            tc, rv, tv, _ = validate_trace_entry(
+                te,
+                expected_job_id=jid,
+                expected_tier=tier,
+                expected_definition_id=def_id,
+            )
+            rid = (te.get("trace") or {}).get("run_id") if isinstance(te.get("trace"), dict) else None
+            if isinstance(rid, str) and rid.strip() in reused_run_ids:
+                tc = rv = tv = False
+            captured_ok = captured_ok and tc
+            roles_ok = roles_ok and rv
+            terms_ok = terms_ok and tv
+        jobs_map[jid] = {
+            "area": job["area"],
+            "title": job["title"],
+            "tiers": list(job["implemented_tiers"]),
+            "decision_key": f"job-{jid}",
+            "lawh_status": "open",
+            "decision": None,
+            "status": "pending",
+            "approved_at": None,
+            "traces_captured": captured_ok,
+            "executed_roles_valid": roles_ok,
+            "terminal_ends_valid": terms_ok,
+            "notes": None,
+        }
+    return {
+        "schema_version": 2,
+        "epic": "D15",
+        "story": "D15-25",
+        "lawh_project": "tamma",
+        "lawh_slug": "flow-catalog-review",
+        "total_jobs": len(jobs_map),
+        "approved_count": 0,
+        "pending_count": len(jobs_map),
+        "changes_requested_count": 0,
+        "epic_exit_ready": False,
+        "jobs": jobs_map,
+    }
+
+
+def _extract_verified_lawh_answer(item: dict[str, Any]) -> tuple[str, str | None, str | None, str | None]:
+    """Strictly extract a trusted Lawh decision answer.
+
+    Per Lawh trust rules:
+      - `status` MUST be `"answered"` (never `open`, `stale`, or `withdrawn`).
+      - `answer` MUST be a dict with `decides is True` and a non-empty `optionId`.
+    """
+    lawh_status = str(item.get("status") or "open").lower()
+    if lawh_status != "answered":
+        return lawh_status, None, None, None
+
+    ans = item.get("answer")
+    if not isinstance(ans, dict) or ans.get("decides") is not True:
+        return lawh_status, None, None, None
+
+    choice = ans.get("optionId")
+    if not isinstance(choice, str) or not choice.strip():
+        return lawh_status, None, None, None
+
+    note = ans.get("notes") if ans.get("notes") is not None else ans.get("note")
+    if isinstance(note, str) and not note.strip():
+        note = None
+    answered_at = ans.get("answeredAt") or ans.get("at") or item.get("updatedAt")
+    ts_iso: str | None = None
+    if isinstance(answered_at, (int, float)):
+        sec = answered_at / 1000.0 if answered_at > 1e11 else float(answered_at)
+        ts_iso = datetime.fromtimestamp(sec, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    elif isinstance(answered_at, str) and answered_at.strip():
+        ts_iso = answered_at.strip()
+    else:
+        ts_iso = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return lawh_status, choice.strip(), ts_iso, str(note) if note else None
+
+
+def sync_review_status(
+    catalog: dict[str, Any],
+    bundle: dict[str, Any],
+    decisions_payloads: list[Any],
+) -> dict[str, Any]:
+    """Recompute EVERY job's review status & epic_exit_ready strictly from verified Lawh records + real traces.
+
+    Never trusts previously persisted `status: done` rows from an older review-status.yaml file.
+    """
+    state = init_review_status(catalog, bundle)
+
+    items: list[dict[str, Any]] = []
+    for payload in decisions_payloads:
+        if isinstance(payload, dict) and isinstance(payload.get("items"), list):
+            items.extend(payload["items"])
+        elif isinstance(payload, list):
+            items.extend(payload)
+
+    by_key = {row["decision_key"]: jid for jid, row in state["jobs"].items()}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "")
+        jid = by_key.get(key)
+        if not jid:
+            continue
+        row = state["jobs"][jid]
+        lawh_status, choice, ts_iso, note = _extract_verified_lawh_answer(item)
+        row["lawh_status"] = lawh_status
+        row["notes"] = note
+        if lawh_status != "answered" or not choice:
+            row["decision"] = None
+            row["status"] = "pending"
+            row["approved_at"] = None
+        elif choice in ("approve", "approve-move-tier"):
+            row["decision"] = choice
+            if row["traces_captured"] and row["executed_roles_valid"] and row["terminal_ends_valid"]:
+                row["status"] = "done"
+                row["approved_at"] = ts_iso
+            else:
+                row["status"] = "blocked_invalid_evidence"
+                row["approved_at"] = None
+        elif choice == "request-changes":
+            row["decision"] = "request-changes"
+            row["status"] = "changes_requested"
+            row["approved_at"] = None
+        else:
+            row["decision"] = choice
+            row["status"] = "pending"
+            row["approved_at"] = None
+
+    done_ct = sum(
+        1
+        for r in state["jobs"].values()
+        if r["status"] == "done"
+        and r["lawh_status"] == "answered"
+        and r["decision"] in ("approve", "approve-move-tier")
+        and r["traces_captured"]
+        and r["executed_roles_valid"]
+        and r["terminal_ends_valid"]
+    )
+    chg_ct = sum(1 for r in state["jobs"].values() if r["status"] == "changes_requested")
+    pend_ct = len(state["jobs"]) - done_ct - chg_ct
+
+    state["total_jobs"] = len(state["jobs"])
+    state["approved_count"] = done_ct
+    state["pending_count"] = pend_ct
+    state["changes_requested_count"] = chg_ct
+    state["epic_exit_ready"] = bool(len(state["jobs"]) == 120 and done_ct == 120)
+    return state
+
+
+# ---------------------------------------------------------------------------
+# Lawh publisher
+# ---------------------------------------------------------------------------
+
+def default_lawh_cli() -> Path:
+    env_cli = os.environ.get("LAWH_CLI")
+    if env_cli:
+        return Path(env_cli)
+    return Path.home() / ".agents" / "skills" / "lawh" / "scripts" / "lawh.mjs"
+
+
+def publish_to_lawh(
+    folder: Path,
+    *,
+    project: str,
+    slug: str,
+    title: str,
+    summary: str,
+    decisions_path: Path | None,
+    status: str = "in_review",
+    lawh_cli: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    cli = lawh_cli or default_lawh_cli()
+    env = dict(os.environ)
+    env.setdefault("LAWH_AGENT", "antigravity")
+    cmd = [
+        "node",
+        str(cli),
+        "publish",
+        str(folder),
+        "--project",
+        project,
+        "--slug",
+        slug,
+        "--title",
+        title,
+        "--summary",
+        summary,
+        "--status",
+        status,
+        "--json",
+    ]
+    if decisions_path is not None:
+        cmd.extend(["--decisions", str(decisions_path)])
+    return subprocess.run(cmd, env=env, text=True, capture_output=True)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Epic D15 Wave 7 Flow Catalog Lawh Review Harness")
+    parser.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG, help="Path to flow-catalog.v1.json")
+    parser.add_argument("--action-matrix", type=Path, default=DEFAULT_ACTION_MATRIX, help="Path to action-matrix-v2.toml")
+    parser.add_argument("--trace-bundle", type=Path, default=DEFAULT_TRACE_BUNDLE, help="Path to trace-bundle.v1.json")
+    parser.add_argument("--flows-repo", type=Path, default=None, help="Optional Tam-ma/flows git repository path")
+    parser.add_argument("--flows-ref", default="origin/main", help="Git ref inside --flows-repo (default: origin/main)")
+    parser.add_argument("--captured-traces-dir", type=Path, default=None, help="Optional directory containing real captured runner traces (<tier>/<definition_id>.json)")
+    parser.add_argument("--capture-traces", type=Path, default=None, help="Write trace bundle to this JSON path")
+    parser.add_argument("--out", type=Path, default=None, help="Output directory for self-contained Lawh HTML + decisions.json")
+    parser.add_argument("--area", default=None, help="Optional single area to render")
+    parser.add_argument("--split-by-area", action="store_true", help="Also emit 6 area sub-bundles (<=50 decisions each)")
+    parser.add_argument("--init-status", action="store_true", help="Initialize review-status.yaml with all 120 jobs")
+    parser.add_argument("--sync-status", action="append", type=Path, default=[], help="Lawh decisions JSON file(s) to sync")
+    parser.add_argument("--status-file", type=Path, default=DEFAULT_STATUS_FILE, help="Path to review-status.yaml")
+    parser.add_argument("--publish", action="store_true", help="Publish single 120-decision page to Lawh")
+    parser.add_argument("--publish-by-area", action="store_true", help="Publish 6 area pages (120 decisions total) + master hub page to Lawh")
+    parser.add_argument("--project", default="tamma", help="Lawh project slug (default: tamma)")
+    parser.add_argument("--slug", default="flow-catalog-review", help="Lawh page slug (default: flow-catalog-review)")
+    parser.add_argument("--lawh-cli", type=Path, default=None, help="Path to lawh.mjs CLI")
+    args = parser.parse_args(argv)
+
+    catalog = load_catalog(args.catalog)
+    matrix = load_action_matrix(args.action_matrix)
+
+    if args.capture_traces is not None:
+        flows_repo = args.flows_repo or Path(os.environ.get("TAMMA_FLOWS_DIR", str(REPO_ROOT.parent / "flows")))
+        bundle = capture_trace_bundle(
+            catalog, matrix, flows_repo, args.flows_ref, REPO_ROOT, captured_dir=args.captured_traces_dir
+        )
+        args.capture_traces.parent.mkdir(parents=True, exist_ok=True)
+        args.capture_traces.write_text(json.dumps(bundle, separators=(",", ":")) + "\n", encoding="utf-8")
+        print(json.dumps({"captured": str(args.capture_traces), "counts": bundle["catalog_counts"]}))
+        if args.out is None and not args.init_status and not args.sync_status:
+            return 0
+    elif args.flows_repo is not None:
+        bundle = capture_trace_bundle(
+            catalog, matrix, args.flows_repo, args.flows_ref, REPO_ROOT, captured_dir=args.captured_traces_dir
+        )
+    else:
+        if not args.trace_bundle.exists():
+            raise SystemExit(
+                f"Trace bundle not found at {args.trace_bundle}. Run with --capture-traces {args.trace_bundle} --flows-repo <flows-path>."
+            )
+        bundle = json.loads(args.trace_bundle.read_text(encoding="utf-8"))
+
+    if args.init_status:
+        state = init_review_status(catalog, bundle)
+        args.status_file.parent.mkdir(parents=True, exist_ok=True)
+        args.status_file.write_text(dump_review_status_yaml(state), encoding="utf-8")
+        print(json.dumps({"initialized": str(args.status_file), "total_jobs": state["total_jobs"]}))
+
+    if args.sync_status:
+        payloads = [json.loads(p.read_text(encoding="utf-8")) for p in args.sync_status]
+        state = sync_review_status(catalog, bundle, payloads)
+        args.status_file.parent.mkdir(parents=True, exist_ok=True)
+        args.status_file.write_text(dump_review_status_yaml(state), encoding="utf-8")
+        print(
+            json.dumps(
+                {
+                    "synced": str(args.status_file),
+                    "approved_count": state["approved_count"],
+                    "pending_count": state["pending_count"],
+                    "changes_requested_count": state["changes_requested_count"],
+                    "epic_exit_ready": state["epic_exit_ready"],
+                }
+            )
+        )
+
+    if args.out is not None:
+        split = args.split_by_area or args.publish_by_area
+        summary = generate_review_package(
+            args.out,
+            catalog,
+            bundle,
+            matrix,
+            area_filter=args.area,
+            split_by_area=split,
+            lawh_base_url=f"https://lawh.hamzalabs.dev/p/{args.project}",
+        )
+        print(json.dumps(summary))
+
+        if args.publish:
+            res = publish_to_lawh(
+                args.out,
+                project=args.project,
+                slug=args.slug,
+                title="Epic D15 Wave 7: Flow Catalog Review (120 Jobs)",
+                summary="Owner one-by-one review across 120 jobs (17 Local, 40 Lite, 120 Full = 177 tier definitions; zero synthetic traces).",
+                decisions_path=args.out / "decisions.json",
+                lawh_cli=args.lawh_cli,
+            )
+            if res.returncode != 0:
+                sys.stderr.write(res.stdout)
+                sys.stderr.write(res.stderr)
+                return res.returncode
+            print(res.stdout.strip())
+
+        if args.publish_by_area:
+            published = []
+            for area_info in summary["areas"]:
+                adir = Path(area_info["dir"])
+                res = publish_to_lawh(
+                    adir,
+                    project=args.project,
+                    slug=area_info["slug"],
+                    title=area_info["title"],
+                    summary=f"Epic D15 Wave 7 area review slice ({area_info['decisions_count']} jobs, 1 decision per job; zero synthetic traces).",
+                    decisions_path=adir / "decisions.json",
+                    lawh_cli=args.lawh_cli,
+                )
+                if res.returncode != 0:
+                    sys.stderr.write(res.stdout)
+                    sys.stderr.write(res.stderr)
+                    return res.returncode
+                published.append({"slug": area_info["slug"], "output": json.loads(res.stdout)})
+            hub_dir = args.out / "_hub_upload"
+            hub_dir.mkdir(parents=True, exist_ok=True)
+            (hub_dir / "index.html").write_text((args.out / "index.html").read_text(encoding="utf-8"), encoding="utf-8")
+            hub_res = publish_to_lawh(
+                hub_dir,
+                project=args.project,
+                slug=args.slug,
+                title="Epic D15 Wave 7: Flow Catalog Review (120 Jobs)",
+                summary="Complete 120-job side-by-side review hub (17 Local / 40 Lite / 120 Full; real captured Elsa traces + honest pending_real_run status) linking all 6 area decision pages.",
+                decisions_path=None,
+                lawh_cli=args.lawh_cli,
+            )
+            if hub_res.returncode != 0:
+                sys.stderr.write(hub_res.stdout)
+                sys.stderr.write(hub_res.stderr)
+                return hub_res.returncode
+            published.append({"slug": args.slug, "output": json.loads(hub_res.stdout)})
+            print(json.dumps({"published_pages": published}, indent=2))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

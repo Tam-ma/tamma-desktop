@@ -392,10 +392,12 @@ async fn a_restart_at_each_wait_resumes_the_same_step_and_the_person_finishes_it
     assert_eq!(after["round"], before["round"]);
     assert_eq!(after["last_error"], Value::Null, "{after}");
     assert_eq!(mock.requirements_runs().len(), 1, "never restarted");
+    assert_eq!(after["thread_id"], work, "{after}");
+    assert_ne!(after["thread_id"], "orc:shop");
     let listed = c
         .call(
             "requirements.resume",
-            json!({"project_id": "shop", "thread_id": "orc:shop"}),
+            json!({"project_id": "shop", "thread_id": after["thread_id"]}),
         )
         .await
         .unwrap();

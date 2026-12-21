@@ -153,7 +153,17 @@ async fn answer_workflow(route_message: bool) {
 
     // Desktop answers; the document then waits for approval.
     if route_message {
-        let held = c.call("orc.chat", json!({"project_id":"shop","text":"New request: Only invoice reviewers in the billing group"})).await.unwrap();
+        let held = c
+            .call(
+                "orc.chat",
+                json!({
+                    "project_id": "shop",
+                    "thread_id": run["thread_id"],
+                    "text": "New request: Only invoice reviewers in the billing group"
+                }),
+            )
+            .await
+            .unwrap();
         assert_eq!(held["requirements"]["route"], "ask");
         let detail = c
             .call("requirements.get", json!({"run_id":run_id}))

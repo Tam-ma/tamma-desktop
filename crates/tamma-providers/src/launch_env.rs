@@ -120,6 +120,7 @@ const FORBIDDEN_EXACT: &[&str] = &[
     "IFS",
     // Programs Git runs.
     "GIT_SSH_COMMAND",
+    "GIT_SSH",
     "GIT_EXEC_PATH",
     // Set by the launcher: no pager for an agent's commands.
     "GIT_PAGER",
@@ -840,6 +841,8 @@ mod tests {
             "ZDOTDIR",
             "IFS",
             "GIT_SSH_COMMAND",
+            "GIT_SSH",
+            "git_ssh",
             "GIT_EXEC_PATH",
             "ELECTRON_RUN_AS_NODE",
         ] {
@@ -848,6 +851,19 @@ mod tests {
         }
         assert!(is_forbidden_override("TAMMA_ANYTHING"));
         assert!(is_forbidden_override("tamma_x"));
+        // An account can't name the program git runs for ssh, either way (a shepherd ruling).
+        for name in ["GIT_SSH_COMMAND", "GIT_SSH", "Git_Ssh"] {
+            let env = BTreeMap::from([(name.to_owned(), "/tmp/x".to_owned())]);
+            assert!(validate_overrides(&env).is_err(), "{name}");
+            let mut reg = Registry::default();
+            let mut spec = InstanceSpec {
+                instance_id: "claude-work".into(),
+                driver: "claude".into(),
+                ..InstanceSpec::default()
+            };
+            spec.env = env;
+            assert!(reg.create(spec, 1).is_err(), "{name}");
+        }
 
         let tmp = tempfile::tempdir().unwrap();
         let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();

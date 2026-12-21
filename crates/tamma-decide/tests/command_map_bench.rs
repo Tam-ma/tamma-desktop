@@ -70,6 +70,7 @@ fn command_map_latency_benchmark() {
     assert!(st.success());
 
     let ctx = MatchContext::for_run(&repo)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&repo)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
