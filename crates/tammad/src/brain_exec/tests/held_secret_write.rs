@@ -229,6 +229,22 @@ fn guarded_writes(repo: &Path) -> Vec<(ApprovalRequest, ToolCategory)> {
             ),
             ToolCategory::Write,
         ),
+        // A public key is no secret by its name, but a secret folder holds it.
+        (
+            request(
+                "Write",
+                json!({"file_path": "~/.ssh/id_ed25519.pub", "content": "ssh-ed25519 A\n"}),
+            ),
+            ToolCategory::Write,
+        ),
+        // An ACP edit the gate has no shape for (its folders disagree), read as it came.
+        (
+            acp(
+                "edit: Update file",
+                json!({"locations": [{"path": ".env"}], "cwd": "a", "workdir": "b"}),
+            ),
+            ToolCategory::Write,
+        ),
     ];
     // Links: to the secret file, named whole or from the step's folder, and a linked folder on
     // the way to a secret folder.
@@ -237,6 +253,9 @@ fn guarded_writes(repo: &Path) -> Vec<(ApprovalRequest, ToolCategory)> {
         path("link.txt"),
         "link.txt".to_owned(),
         "keys/authorized_keys".to_owned(),
+        // A `..` through a part that isn't there, and after a linked folder.
+        "nope/../keys/authorized_keys".to_owned(),
+        "linkdir/../keys/x".to_owned(),
     ] {
         calls.push((
             request("Write", json!({"file_path": file, "content": "TOKEN=2\n"})),
@@ -263,6 +282,8 @@ fn repo_with_guarded_files() -> (tempfile::TempDir, PathBuf) {
     {
         std::os::unix::fs::symlink(".env", repo.join("link.txt")).unwrap();
         std::os::unix::fs::symlink("../home/.ssh", repo.join("keys")).unwrap();
+        std::fs::create_dir_all(repo.join("../home/elsewhere")).unwrap();
+        std::os::unix::fs::symlink("../home/elsewhere", repo.join("linkdir")).unwrap();
     }
     std::fs::write(repo.join("id_rsa"), "key\n").unwrap();
     std::fs::write(repo.join("notes.txt"), "a\n").unwrap();
@@ -389,4 +410,60 @@ async fn a_held_write_to_an_example_env_file_is_still_put_to_a_person() {
             .any(|t| t["title"] == "Edit a file outside a managed worktree?"),
         "{cards}"
     );
+}
+
+/// The controls: a general glob is left to the rules, held or the step's own. In a repository
+/// with no secret file (where `cat ./*` reads none), it is never refused as a secret file, nor
+/// recorded as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_general_glob_is_not_taken_for_a_secret() {
+    let w = world().await;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+    std::fs::write(repo.join("notes.txt"), "a\n").unwrap();
+    let row = run(&w);
+    for (case, command) in ["ls src/*", "cat ./*", "cat cfg/*.json"]
+        .into_iter()
+        .enumerate()
+    {
+        for in_worktree in [false, true] {
+            let at = format!("case {case} (worktree: {in_worktree})");
+            let call = request("Bash", json!({"command": command}));
+            let not_secret = |decision: ApprovalDecision| match decision {
+                ApprovalDecision::Deny { reason } => !reason.contains("secret file"),
+                ApprovalDecision::AllowOnce => true,
+            };
+            let step = writing_step(&w, &repo, row.clone(), in_worktree);
+            let violation = AllowlistViolation {
+                tool_name: call.tool_name.clone(),
+                category: ToolCategory::Shell,
+                allowed_tools: vec!["Read".into()],
+            };
+            let before = held_decisions(&w).len();
+            let gate = ApprovalGate::new();
+            let ((held, _), _) = tokio::task::block_in_place(|| {
+                watching_gates(&w.wf, &row.workflow_id, &step.cancel, || {
+                    step.decide_outside_allowlist(&call, &violation, &gate)
+                })
+            });
+            assert!(not_secret(held), "{at}: held, refused as a secret file");
+            let rows = held_decisions(&w);
+            let keys: Vec<&Value> = rows[before..].iter().map(|r| &r["actionKey"]).collect();
+            assert!(
+                keys.iter()
+                    .all(|k| **k != tamma_providers::approvals::SECRET_FILE_READ_KEY),
+                "{at}: {keys:?}"
+            );
+            let step = writing_step(&w, &repo, row.clone(), in_worktree);
+            let (own, _) = tokio::task::block_in_place(|| {
+                watching_gates(&w.wf, &row.workflow_id, &step.cancel, || step.decide(&call))
+            });
+            assert!(
+                not_secret(own),
+                "{at}: the step's own, refused as a secret file"
+            );
+        }
+    }
 }

@@ -1347,7 +1347,7 @@ fn strings(v: &Value) -> Vec<String> {
 
 /// The files a read, edit or delete names, across harnesses. Every spelling present counts
 /// (a harness may name one file twice, relative and absolute), so none is left unjudged.
-fn paths(input: &Value, with_patterns: bool) -> Vec<String> {
+pub(crate) fn paths(input: &Value, with_patterns: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut add = |found: Vec<String>| {
         for p in found {

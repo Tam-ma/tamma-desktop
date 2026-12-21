@@ -12343,6 +12343,19 @@ pub fn is_sensitive_path(path: &Path) -> bool {
     is_sensitive_file_path(path)
 }
 
+/// [`is_sensitive_path`] for a path as the system opens it, judged from `root` down. The path
+/// is placed as the matcher places it (on Windows one spelling, `..` resolved, and the trailing
+/// dots and spaces Windows drops removed). When it lies below `root`, only its part below
+/// `root` is judged, so a checkout kept under a folder such as `.aws` is not all secret. A path
+/// outside `root`, or with no `root`, is judged whole.
+pub fn is_sensitive_path_below(path: &Path, root: Option<&Path>) -> bool {
+    let placed = normalize_path(path);
+    match root.and_then(|root| plat_path::below(&placed, &normalize_path(root))) {
+        Some(rel) => is_sensitive_file_path(Path::new(&rel)),
+        None => is_sensitive_file_path(&placed),
+    }
+}
+
 /// Scans a searched directory (used by native `Grep` / `Glob` tools) for reachable sensitive
 /// files, hard-linked / non-regular files in read roots, and escaping symlinks.
 ///

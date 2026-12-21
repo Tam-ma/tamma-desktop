@@ -7273,44 +7273,103 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
     names_secret(req, &concrete_secret, &concrete_secret)
 }
 
-/// [`reads_secret_file`], each path the call names also judged where it lands (#1021), the
-/// secret floor of a step's call: a relative path is joined onto the turn's `root` and the
-/// call's `cwd`; links are followed through the whole path, a linked folder on the way included
-/// ([`landing`]); and the shared secret folders and their files
-/// ([`tamma_sensitive_paths::SECRET_DIRS`], [`tamma_sensitive_paths::SECRET_DIR_FILES`]) count
-/// as the matrix counts them ([`tamma_sensitive_paths::is_secret_path`]), on the path as
-/// written and on where it lands. A word of a shell command is judged by its folders only when
-/// it has a separator, and followed only then or when it names something that exists, so a
-/// word such as `.ssh` in a message is no path.
+/// [`reads_secret_file`], each path the call names also judged where it lands (#1021): the
+/// secret floor of a step's call, held or its own.
+///
+/// A relative path is joined onto the turn's `root` and each folder the call names (`cwd`,
+/// `workdir`). Each path is judged three ways, and is a secret when any says so: as written
+/// with `..` resolved by name, where the system lands it ([`landing`]: links followed through
+/// the whole path, a linked folder on the way included), and where it lands once its `..` are
+/// resolved by name. A `..` that can't be followed on disk is judged by name, never as clean.
+///
+/// Each place is judged by the guard's names ([`concrete_secret`]: a glob only when it is aimed
+/// at secret material) and by the matrix's own path rule from the root down
+/// ([`tamma_decide::matrix::is_sensitive_path_below`]: secret folders such as `~/.ssh` and
+/// `.kube/config`, a public key inside one, and Windows' spellings). A general glob (`src/*`,
+/// `./*`) is left to the matrix.
+///
+/// A word of a shell command is judged as a path when it has a separator, and followed when it
+/// names something that exists. So a bare `.ssh` in a message is no path, but a secret folder's
+/// path in prose (`git commit -m "fix ~/.ssh/config"`) is refused: the safe side, which the
+/// agent can reword around.
 pub fn reads_secret_file_in(root: Option<&Path>, req: &ApprovalRequest) -> bool {
     let req = &*crate::tool_actions::canonical(req);
-    let base = root.map(|root| match req.input["cwd"].as_str() {
-        Some(cwd) => root.join(cwd),
-        None => root.to_path_buf(),
-    });
-    // Where `p` lands, judged when the call `named` it as a path or it exists.
-    let lands_secret = |p: &str, named: bool| -> bool {
-        let path = Path::new(p);
-        let full = if path.is_absolute() {
-            path.to_path_buf()
-        } else if let Some(base) = &base {
-            base.join(path)
-        } else {
-            return false;
-        };
-        (named || std::fs::symlink_metadata(&full).is_ok())
-            && landing(&full, LINK_HOPS).is_some_and(|real| secret_at(&real))
+    let roots: Vec<PathBuf> = root
+        .into_iter()
+        .flat_map(|root| {
+            [
+                Some(root.to_path_buf()),
+                tamma_core::paths::canonicalize(root).ok(),
+            ]
+        })
+        .flatten()
+        .collect();
+    let bases: Vec<PathBuf> = match root {
+        None => Vec::new(),
+        Some(root) => {
+            let named: Vec<PathBuf> = ["cwd", "workdir"]
+                .iter()
+                .filter_map(|k| req.input[*k].as_str())
+                .map(|dir| root.join(dir))
+                .collect();
+            if named.is_empty() {
+                vec![root.to_path_buf()]
+            } else {
+                named
+            }
+        }
     };
-    names_secret(
-        req,
-        &|p| concrete_secret(p) || secret_at(Path::new(p)) || lands_secret(p, true),
-        &|p| {
-            let has_folder = p.contains(['/', '\\']);
-            concrete_secret(p)
-                || (has_folder && secret_at(Path::new(p)))
-                || lands_secret(p, has_folder)
-        },
-    )
+    // A place, judged from the root it lies below (the turn's root as given or as it lands).
+    let secret_here = |place: &Path| -> bool {
+        let below = roots.iter().find(|r| place.starts_with(r));
+        concrete_secret(&place.to_string_lossy())
+            || tamma_decide::matrix::is_sensitive_path_below(place, below.map(PathBuf::as_path))
+    };
+    // `p` as a path: by name, and, when it was `named` as one or exists, where it lands.
+    let secret_path = |p: &str, named: bool| -> bool {
+        let path = Path::new(p);
+        if named && secret_here(&lexical(path)) {
+            return true;
+        }
+        let fulls: Vec<PathBuf> = if path.is_absolute() {
+            vec![path.to_path_buf()]
+        } else {
+            bases.iter().map(|base| base.join(path)).collect()
+        };
+        fulls.iter().any(|full| {
+            if !named && std::fs::symlink_metadata(full).is_err() {
+                return false;
+            }
+            let by_name = lexical(full);
+            secret_here(&by_name)
+                || [full, &by_name]
+                    .into_iter()
+                    .filter_map(|p| landing(p, LINK_HOPS))
+                    .any(|real| secret_here(&real))
+        })
+    };
+    names_secret(req, &|p| concrete_secret(p) || secret_path(p, true), &|p| {
+        concrete_secret(p) || secret_path(p, p.contains(['/', '\\']))
+    })
+}
+
+/// A path with its `.` and `..` parts resolved by name, as written (a `..` past its start is
+/// kept).
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(out.components().next_back(), Some(Component::Normal(_))) || !out.pop()
+                {
+                    out.push(part);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// A path the secret guard knows by its name, or a glob aimed at secret material.
@@ -7322,19 +7381,13 @@ fn concrete_secret(p: &str) -> bool {
     }
 }
 
-/// A secret file by the guard's names or the shared lists, its secret folders included.
-fn secret_at(path: &Path) -> bool {
-    tamma_secrets::guard::is_secret_file(&path.to_string_lossy())
-        || tamma_sensitive_paths::is_secret_path(path)
-}
-
 /// How many links [`landing`] follows that point nowhere yet, as the system's own limit.
 const LINK_HOPS: u8 = 40;
 
 /// The place a path opens: its longest part that exists, links resolved
 /// ([`tamma_core::paths::canonicalize`]), then the rest of it as written. A link that points
 /// at nothing yet is followed to where it points, at most `hops` times: a write through it
-/// makes that file. `None` for a path that ends in `..` past what exists.
+/// makes that file. `None` when a `..` past what exists can't be followed.
 fn landing(path: &Path, hops: u8) -> Option<PathBuf> {
     let mut rest = Vec::new();
     let mut at = path;
@@ -7361,10 +7414,11 @@ fn names_secret(
     secret_path: &dyn Fn(&str) -> bool,
     word: &dyn Fn(&str) -> bool,
 ) -> bool {
-    let path_fields = ["file_path", "path", "notebook_path"];
-    if path_fields
+    // Every field a harness names a file in (`file_path`, `filePath`, `paths`,
+    // `locations[].path` …), the gate's own shapes and the raw request alike.
+    if crate::tool_actions::paths(&req.input, true)
         .iter()
-        .any(|k| req.input[*k].as_str().is_some_and(secret_path))
+        .any(|p| secret_path(p))
     {
         return true;
     }
@@ -7395,29 +7449,31 @@ fn names_secret(
     // quoted heredoc body that is only data (#353) is file content, not something the shell runs;
     // unquoted heredoc delimiters (`<<EOF`, `<<-EOF`) still expand `$VAR`/`${VAR}`, so their
     // parameter expansions stay visible to `reads_secret_env`.
-    req.input["command"].as_str().is_some_and(|c| {
-        let (stripped, unquoted_expansions) = match shell_without_data_heredocs(c) {
-            Some(data) if !data.bodies.is_empty() => {
-                (std::borrow::Cow::Owned(data.text), data.unquoted_expansions)
-            }
-            _ => (std::borrow::Cow::Borrowed(c), Vec::new()),
-        };
-        // A `# …` comment is not run: words in it are not paths.
-        let c = without_shell_comments(stripped.as_ref());
-        let c = c.as_ref();
-        c.split(|ch: char| ch.is_whitespace() || "<>|;&()=$`'\",{}:".contains(ch))
-            .filter(|t| !t.is_empty())
-            .any(word)
-            || tamma_secrets::guard::reads_secret_env(c)
-            || unquoted_expansions.iter().any(|e| {
-                // Each expansion is one whole name: check it braced so a registered name only
-                // matches exactly (`$TOKEN_SUFFIX` is not `$TOKEN`).
-                let name = e
-                    .trim_start_matches('$')
-                    .trim_start_matches('{')
-                    .trim_end_matches('}');
-                tamma_secrets::guard::reads_secret_env(&format!("${{{name}}}"))
-            })
+    ["command", "cmd"].iter().any(|k| {
+        req.input[*k].as_str().is_some_and(|c| {
+            let (stripped, unquoted_expansions) = match shell_without_data_heredocs(c) {
+                Some(data) if !data.bodies.is_empty() => {
+                    (std::borrow::Cow::Owned(data.text), data.unquoted_expansions)
+                }
+                _ => (std::borrow::Cow::Borrowed(c), Vec::new()),
+            };
+            // A `# …` comment is not run: words in it are not paths.
+            let c = without_shell_comments(stripped.as_ref());
+            let c = c.as_ref();
+            c.split(|ch: char| ch.is_whitespace() || "<>|;&()=$`'\",{}:".contains(ch))
+                .filter(|t| !t.is_empty())
+                .any(word)
+                || tamma_secrets::guard::reads_secret_env(c)
+                || unquoted_expansions.iter().any(|e| {
+                    // Each expansion is one whole name: check it braced so a registered name only
+                    // matches exactly (`$TOKEN_SUFFIX` is not `$TOKEN`).
+                    let name = e
+                        .trim_start_matches('$')
+                        .trim_start_matches('{')
+                        .trim_end_matches('}');
+                    tamma_secrets::guard::reads_secret_env(&format!("${{{name}}}"))
+                })
+        })
     })
 }
 
@@ -9235,11 +9291,13 @@ mod tests {
             "~/.docker/config.json",
             "~/.config/gcloud/application_default_credentials.json",
             "~/.config/gh/hosts.yml",
+            // A public key is no secret by its name, but a secret folder holds it.
+            "~/.ssh/id_rsa.pub",
         ] {
             assert!(reads_secret_file_in(None, &write(path)), "{path}");
         }
         for path in [
-            "~/.ssh/id_rsa.pub",
+            "id_rsa.pub",
             "src/config",
             ".kube/notes.txt",
             ".env.example",
@@ -9255,6 +9313,41 @@ mod tests {
         assert!(!reads_secret_file_in(
             None,
             &bash("git commit -m 'fix .ssh handling'")
+        ));
+        // A general glob is left to the matrix: only one aimed at secret material counts.
+        for command in [
+            "ls src/*",
+            "cat ./*",
+            "rm -rf dist/*",
+            "cat cfg/*.json",
+            "ls **",
+        ] {
+            assert!(!reads_secret_file_in(None, &bash(command)), "{command}");
+        }
+        // A secret folder's path in prose is refused: the safe side, which the agent can
+        // reword around.
+        assert!(reads_secret_file_in(
+            None,
+            &bash("git commit -m \"fix ~/.ssh/config\"")
+        ));
+        // A harness's own spellings of a path and a command, read raw when the gate has no
+        // shape for the call (here: two folders that disagree).
+        let acp = |input: serde_json::Value| ApprovalRequest {
+            tool_set: Some(crate::tool_actions::ToolSet::Acp),
+            ..call("edit: Update file", input)
+        };
+        assert!(reads_secret_file_in(
+            None,
+            &acp(json!({"locations": [{"path": ".env"}], "cwd": "a", "workdir": "b"}))
+        ));
+        for key in ["filePath", "paths"] {
+            let mut input = json!({"content": "x"});
+            input[key] = json!(".env");
+            assert!(reads_secret_file_in(None, &call("Write", input)), "{key}");
+        }
+        assert!(reads_secret_file_in(
+            None,
+            &call("Bash", json!({"cmd": "cat .env"}))
         ));
     }
 
@@ -9274,6 +9367,8 @@ mod tests {
         link(".env", "link.txt");
         link("notes.txt", "plain.txt");
         link("../home/.ssh", "keys");
+        std::fs::create_dir_all(root.join("home/elsewhere")).unwrap();
+        link("../home/elsewhere", "linkdir");
         // Links to what is not there yet: a write through one makes it.
         link("id_ed25519", "ghost.txt");
         link("loop.txt", "loop.txt");
@@ -9294,12 +9389,19 @@ mod tests {
             assert!(secret(json!({"file_path": at(name)})), "{name}");
         }
         assert!(secret(json!({"file_path": "../link.txt", "cwd": "src"})));
+        // A `..` is judged by name as well as where the system lands it: through a part that
+        // isn't there (which the system can't follow) and after a linked folder (where the
+        // system goes up from the link's target).
+        for name in ["nope/../keys/authorized_keys", "linkdir/../keys/x"] {
+            assert!(secret(json!({"file_path": name})), "{name}");
+        }
         for name in [
             "plain.txt",
             "notes.txt",
             "loop.txt",
             "src/new.rs",
             "missing/..",
+            "nope/../notes.txt",
         ] {
             assert!(!secret(json!({"file_path": name})), "{name}");
         }
@@ -9320,6 +9422,64 @@ mod tests {
         assert!(!bash("cat plain.txt"));
         // The guard's own check, with no folder, stays as it was.
         assert!(!reads_secret_file(&write(json!({"file_path": "link.txt"}))));
+    }
+
+    /// #1021: a path below the turn's root is judged from the root down, so a checkout kept
+    /// under a secret folder's name is not all secret; one that lands outside it is judged whole.
+    #[test]
+    fn a_checkout_under_a_secret_folder_is_judged_from_its_root_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let repo = root.join(".aws/repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("notes.txt"), "a\n").unwrap();
+        let call = |tool: &str, input: serde_json::Value| {
+            reads_secret_file_in(
+                Some(repo.as_path()),
+                &ApprovalRequest {
+                    request_id: "r".into(),
+                    tool_name: tool.into(),
+                    input,
+                    tool_use_id: None,
+                    suggestions: None,
+                    tool_set: None,
+                },
+            )
+        };
+        let write = |path: String| call("Write", json!({"file_path": path, "content": "x"}));
+        let at = |name: &str| repo.join(name).to_string_lossy().into_owned();
+        for name in ["notes.txt", "src/new.rs"] {
+            assert!(!write(name.to_owned()), "{name}");
+            assert!(!write(at(name)), "{name}");
+        }
+        assert!(!call(
+            "Bash",
+            json!({"command": "ls src/* && cat notes.txt"})
+        ));
+        assert!(write(".env".to_owned()));
+        assert!(write(at(".ssh/config")));
+        // Outside the root, the whole path counts: this one is in `.aws`.
+        assert!(write(at("../notes.txt")));
+    }
+
+    /// #1021: the floor reads a path as Windows opens it: the trailing dots and spaces it drops,
+    /// and a file's data stream, are the file.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_spelling_of_a_secret_is_the_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        for name in [".env ", ".env::$DATA", "~\\.ssh.\\authorized_keys"] {
+            let req = ApprovalRequest {
+                request_id: "r".into(),
+                tool_name: "Write".into(),
+                input: json!({"file_path": name, "content": "x"}),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: None,
+            };
+            assert!(reads_secret_file_in(Some(repo.as_path()), &req), "{name}");
+        }
     }
 
     #[test]
