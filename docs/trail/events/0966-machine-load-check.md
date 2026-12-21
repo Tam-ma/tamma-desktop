@@ -117,6 +117,11 @@ check the run really reaches the arm: an accepted check skips its sweep.
 A check that the gate is closed must come after any wait as well as before it: a shutdown that
 lands during a slow read otherwise loses to the read's cut-short answer.
 
+A reading is as old as when it was taken: stamped when the read ends, a clock move during the
+read keeps it fresh forever, and a held step never looks again.
+
+Read a query's extra column by name, not by position, when the shared column list can grow.
+
 ## Open
 - Brain runs are not resumed locally: an `interrupted` run stays so, and on the Brain side
   the run stays open with no receipt.
