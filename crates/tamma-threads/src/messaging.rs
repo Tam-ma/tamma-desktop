@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -9,6 +10,148 @@ use crate::error::{codes, Result, ThreadsError};
 use crate::events::ev;
 use crate::service::{parse, Threads};
 use crate::tree::{clip, is_terminal, load_thread, ThreadRow};
+
+/// What a repository's `.tamma/local.toml` says about agent messages, read from the disk before
+/// the transaction that relies on it.
+#[derive(Debug, Clone, PartialEq)]
+enum FileSays {
+    /// No file (or no `.tamma` folder, or no folder at all for the project's own while the
+    /// project lists no repositories): the repository says nothing.
+    Nothing,
+    /// The file or its folder is there but cannot be read as a settings file: a link, a folder
+    /// where the file should be, a folder that cannot be listed, a file that does not parse or
+    /// that the loader warns about, or an `agents` or `agents.messaging` that is not a table;
+    /// also the folder of an active repository that is gone or now a link. It may hold a no, so
+    /// it counts as one. A file that changes after it was read is read at the next message.
+    Unreadable,
+    Doc(Value),
+}
+
+/// What `<folder>/.tamma/local.toml` says, as [`FileSays`].
+fn read_repository_file(folder: &Path) -> FileSays {
+    let there = |path: &Path, is_kind: fn(&std::fs::Metadata) -> bool| match path.symlink_metadata()
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Ok(meta) if !meta.file_type().is_symlink() && is_kind(&meta) => Some(true),
+        _ => None,
+    };
+    for (path, is_kind) in [
+        (
+            crate::config::local_dir(folder),
+            std::fs::Metadata::is_dir as fn(&std::fs::Metadata) -> bool,
+        ),
+        (
+            crate::config::local_path(folder),
+            std::fs::Metadata::is_file,
+        ),
+    ] {
+        match there(&path, is_kind) {
+            Some(true) => {}
+            Some(false) => return FileSays::Nothing,
+            None => return FileSays::Unreadable,
+        }
+    }
+    let file = crate::config::load_local(folder);
+    if !file.diagnostics.is_empty() {
+        return FileSays::Unreadable;
+    }
+    let agents = file.doc.get("agents");
+    let messaging = agents.and_then(|a| a.get("messaging"));
+    if agents.is_some_and(|a| !a.is_object()) || messaging.is_some_and(|m| !m.is_object()) {
+        return FileSays::Unreadable;
+    }
+    FileSays::Doc(file.doc)
+}
+
+/// Why a repository says no to the setting at `path`, or `None`: what the person set for it
+/// (`own`, kept by Tamma), else what its file says. A repository that says nothing does not
+/// block; one whose file cannot be read may have said no, so it does.
+fn repository_says_no(
+    own: &[(String, Value)],
+    file: &FileSays,
+    path: &str,
+) -> Option<&'static str> {
+    let said = match crate::catalog::runtime_value(own, path) {
+        Some(said) => said.clone(),
+        None => match file {
+            FileSays::Nothing => return None,
+            FileSays::Unreadable => return Some("has a .tamma/local.toml that cannot be read"),
+            FileSays::Doc(doc) => crate::config::get_path(doc, path)?.clone(),
+        },
+    };
+    (said != json!(true)).then_some("turns it off")
+}
+
+/// Agent messaging for one thread, worked out before the transaction that relies on it, so no
+/// file is read and no folder resolved while the database is held.
+#[derive(Debug, Clone)]
+pub(crate) struct MessagingView {
+    thread_id: String,
+    /// What it depends on in the database ([`messaging_inputs`]) when it was worked out.
+    seen: String,
+    /// Each setting's answer, or the error working it out gave: returned only when that
+    /// setting is asked, as when it was worked out inside the transaction.
+    enabled: Result<Option<String>>,
+    cross_project: Result<Option<String>>,
+}
+
+/// Why a message is refused when the project's repositories or the messaging settings changed
+/// between the view and the transaction.
+pub(crate) const MESSAGING_CHANGED: &str =
+    "the project's repositories or messaging settings changed while this was checked; try again";
+
+/// The database half of a [`MessagingView`]: the thread's own folder and repositories, the
+/// project folder and repository list as stored, and every messaging setting the person made.
+/// No disk read. Also gives the stored project folder and list.
+fn messaging_inputs(
+    conn: &Connection,
+    row: &ThreadRow,
+) -> Result<(
+    String,
+    Option<String>,
+    Vec<crate::project_repos::ProjectRepo>,
+)> {
+    let (root, repos) = crate::project_repos::listed(conn, &row.project_id)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT project_key, path, value FROM config_runtime
+         WHERE path = 'agents' OR path = 'agents.messaging' OR path LIKE 'agents.messaging.%'
+         ORDER BY project_key, path",
+    )?;
+    let settings = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let listed: Vec<_> = repos
+        .iter()
+        .map(|r| (&r.repo_id, &r.path, &r.state))
+        .collect();
+    let seen = json!([
+        row.repo_path,
+        crate::delegation::rules_repos_of(row),
+        root,
+        listed,
+        settings
+    ])
+    .to_string();
+    Ok((seen, root, repos))
+}
+
+/// How a refusal names the repository at `folder`: where it is inside the project, or its
+/// folder's name when it is the project folder itself.
+fn repository_name(project: Option<&Path>, folder: &Path) -> String {
+    project
+        .and_then(|root| folder.strip_prefix(root).ok())
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .or_else(|| folder.file_name().map(Path::new))
+        .unwrap_or(folder)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
 
 #[derive(Clone, Deserialize)]
 pub struct AgentToken(String);
@@ -402,23 +545,184 @@ impl Threads {
         std::sync::Arc::new(exec)
     }
 
+    /// Agent messaging for `row`'s work ([`MessagingView`]), worked out now, outside any
+    /// transaction. Why `agents.messaging.<key>` is off, for each key, in order:
+    ///
+    /// 1. What the person set for this one project (`config.set_local` with its folder and the
+    ///    `runtime` scope, kept by Tamma and never in a repository) decides.
+    /// 2. A "no" from any of the project's repositories, its own folder included
+    ///    ([`repository_says_no`]), wins over the machine-wide switch. A repository the thread
+    ///    works in that is gone, or no longer where the project recorded it, may have said no.
+    /// 3. Then the project's config as usual, where the machine-wide switch outranks the rest.
+    ///
+    /// `resolved` is `row`'s config when the caller already has it (so it is not worked out
+    /// again, and cannot fail here).
+    pub(crate) fn messaging_view(
+        &self,
+        row: &ThreadRow,
+        resolved: Option<&crate::config::Resolved>,
+    ) -> Result<MessagingView> {
+        let (seen, root, repos) = self.read(|c| messaging_inputs(c, row))?;
+        let project = row.repo_path.as_deref().map(Path::new);
+        let ids = crate::delegation::rules_repos_of(row);
+        // The disk, from here on: where the repositories are now, and what their files say.
+        let root = if repos.is_empty() && ids.is_empty() {
+            None
+        } else {
+            Some(crate::project_repos::canonical_root(root)?)
+        };
+        let live = |path: &str| {
+            root.as_deref()
+                .and_then(|root| crate::project_repos::live_path(path, root))
+        };
+        let active = || repos.iter().filter(|r| r.state == "active");
+        let mut folders: Vec<PathBuf> = project.map(Path::to_path_buf).into_iter().collect();
+        // An active repository whose folder is gone, or is no longer a checkout inside the
+        // project (a link to elsewhere), may have said no: its file counts as unreadable. Only
+        // a repository taken off the project's list has no say.
+        let mut lost = std::collections::BTreeSet::new();
+        for r in active() {
+            match live(&r.path) {
+                Some(folder) => folders.push(folder),
+                None => {
+                    lost.insert(PathBuf::from(&r.path));
+                    folders.push(PathBuf::from(&r.path));
+                }
+            }
+        }
+        let mut gone = false;
+        for id in &ids {
+            match active()
+                .find(|r| r.repo_id == *id)
+                .and_then(|r| live(&r.path))
+            {
+                Some(folder) => folders.push(folder),
+                None => gone = true,
+            }
+        }
+        let mut asked = std::collections::BTreeSet::new();
+        folders.retain(|folder| asked.insert(folder.clone()));
+        let files: Vec<FileSays> = folders
+            .iter()
+            .map(|f| {
+                if lost.contains(f) {
+                    FileSays::Unreadable
+                } else {
+                    read_repository_file(f)
+                }
+            })
+            .collect();
+        let (own, runtime) = self.read(|c| {
+            let own = folders
+                .iter()
+                .map(|f| crate::catalog::own_overrides(c, &crate::catalog::project_key(Some(f))))
+                .collect::<Result<Vec<_>>>()?;
+            let runtime =
+                crate::catalog::runtime_overrides(c, &crate::catalog::project_key(project))?;
+            Ok((own, runtime))
+        })?;
+        let mut config = None;
+        let mut off = |key: &str| -> Result<Option<String>> {
+            let path = format!("agents.messaging.{key}");
+            let chosen = project
+                .and(own.first())
+                .and_then(|own| crate::catalog::runtime_value(own, &path));
+            if let Some(said) = chosen {
+                return Ok((said != &json!(true))
+                    .then(|| "it is turned off for this project on this computer".to_owned()));
+            }
+            if gone {
+                return Ok(Some(
+                    "a repository this thread works in is no longer in the project".into(),
+                ));
+            }
+            for ((folder, file), own) in folders.iter().zip(&files).zip(&own) {
+                if let Some(why) = repository_says_no(own, file, &path) {
+                    let name = repository_name(project, folder);
+                    return Ok(Some(format!("the repository {name} {why}")));
+                }
+            }
+            let switch_off = |resolved: &crate::config::Resolved| {
+                resolved.value["agents"]["messaging"][key] != true
+            };
+            let off = match resolved {
+                Some(resolved) => switch_off(resolved),
+                None => {
+                    let resolved = match config.take() {
+                        Some(resolved) => resolved,
+                        None => self.resolve_with(row.repo_path.as_deref(), runtime.clone())?,
+                    };
+                    let off = switch_off(&resolved);
+                    config = Some(resolved);
+                    off
+                }
+            };
+            Ok(off.then(|| "it is off in Settings → Agents".to_owned()))
+        };
+        let view = MessagingView {
+            thread_id: row.thread_id.clone(),
+            seen,
+            enabled: off("enabled"),
+            cross_project: off("cross_project"),
+        };
+        self.faults().pass("messaging.after_read");
+        Ok(view)
+    }
+
+    /// The sender's [`MessagingView`], for a message or a wait carrying `token`: `None` when
+    /// the token does not name a thread (the transaction then refuses it as it always did).
+    pub(crate) fn sender_view(&self, token: Option<&AgentToken>) -> Result<Option<MessagingView>> {
+        let Some(token) = token else {
+            return Ok(None);
+        };
+        let from = self.read(|c| {
+            let sender = token.resolve(c)?;
+            load_thread(c, sender.thread_id.as_deref().unwrap_or_default())
+        });
+        match from {
+            Ok(from) => self.messaging_view(&from, None).map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Why `agents.messaging.<key>` is off for `row`, from `view` (worked out before this
+    /// transaction), or `None` when it is on. If what the view depends on in the database
+    /// changed since, or the view is of another thread, it is off: [`MESSAGING_CHANGED`].
+    pub(crate) fn messaging_off(
+        &self,
+        conn: &Connection,
+        row: &ThreadRow,
+        view: Option<&MessagingView>,
+        key: &str,
+    ) -> Result<Option<String>> {
+        let Some(view) = view.filter(|v| v.thread_id == row.thread_id) else {
+            return Ok(Some(MESSAGING_CHANGED.into()));
+        };
+        if messaging_inputs(conn, row)?.0 != view.seen {
+            return Ok(Some(MESSAGING_CHANGED.into()));
+        }
+        match key {
+            "enabled" => view.enabled.clone(),
+            _ => view.cross_project.clone(),
+        }
+    }
+
     pub(crate) fn message_sender(
         &self,
         tx: &Transaction<'_>,
         token: Option<&AgentToken>,
         target: &ThreadRow,
+        view: Option<&MessagingView>,
     ) -> Result<Sender> {
         let Some(token) = token else {
             return Ok(Sender::default());
         };
         let mut sender = token.resolve(tx)?;
         let from = load_thread(tx, sender.thread_id.as_deref().unwrap_or_default())?;
-        let cfg = self.resolve_for_conn(tx, from.repo_path.as_deref())?;
-        let settings = &cfg.value["agents"]["messaging"];
-        if settings["enabled"] != true {
+        if let Some(why) = self.messaging_off(tx, &from, view, "enabled")? {
             return Err(ThreadsError::conflict(
                 codes::AGENT_MESSAGING_DISABLED,
-                "agent messaging is disabled",
+                format!("agent messaging is disabled: {why}"),
             ));
         }
         if from.thread_id == target.thread_id {
@@ -428,10 +732,10 @@ impl Threads {
             ));
         }
         if sender.project.as_deref() != Some(&target.project_id) {
-            if settings["cross_project"] != true {
+            if let Some(why) = self.messaging_off(tx, &from, view, "cross_project")? {
                 return Err(ThreadsError::conflict(
                     codes::AGENT_MESSAGING_DISABLED,
-                    "cross-project messaging is disabled",
+                    format!("cross-project messaging is disabled: {why}"),
                 ));
             }
             if self
@@ -487,6 +791,7 @@ impl Threads {
             return Err(ThreadsError::invalid("timeout_ms must be 1000–600000"));
         }
         let wait_id = uuid::Uuid::now_v7().to_string();
+        let view = self.sender_view(p.agent_token.as_ref())?;
         let (from, ordinal) = self.tx(|tx| {
             load_thread(tx, &p.thread_id)?;
             let ordinal = if let Some(id) = &p.after_message_id {
@@ -510,14 +815,12 @@ impl Threads {
                         "cannot wait on own thread",
                     ));
                 }
-                if self
-                    .resolve_for_conn(tx, load_thread(tx, &from)?.repo_path.as_deref())?
-                    .value["agents"]["messaging"]["enabled"]
-                    != true
+                if let Some(why) =
+                    self.messaging_off(tx, &load_thread(tx, &from)?, view.as_ref(), "enabled")?
                 {
                     return Err(ThreadsError::conflict(
                         codes::AGENT_MESSAGING_DISABLED,
-                        "agent messaging is disabled",
+                        format!("agent messaging is disabled: {why}"),
                     ));
                 }
                 ev(

@@ -304,6 +304,21 @@ Open **Settings**, then find **Agents**. Changes save immediately to the local c
 
 Cross-project delivery needs both the cross-project setting and the governance decision. The current implementation does not queue a human approval for a rejected cross-project send.
 
+### Which setting wins
+
+For these two settings, the first of these that applies decides. This order is a ruling of the project's supervisor:
+
+1. **What you chose for this one project on this computer.** It is a deliberate choice about that project, so it wins even when a repository or the switch in Settings says otherwise. Set it with `config.set_local`, giving the project's folder as `repo_path` and `"scope": "runtime"`. Tamma keeps it outside the repository. Settings has no control for it.
+2. **A `false` in any of the project's repositories,** the project folder included. It is read from that repository's `.tamma/local.toml`. It counts even when the agent works in another repository of the project. A repository that says nothing doesn't block. A `.tamma/local.toml` that can't be read counts as `false` too, because it may hold one; the refusal names the file so you can fix it. That includes a `.tamma` folder or file that is a link, a folder where the file should be, a `.tamma` folder Tamma can't open, a file Tamma's settings loader warns about, and an `agents` or `agents.messaging` that isn't a table (such as `agents = false`). A missing file says nothing. When the project folder itself is missing, its file says nothing only while the project lists no repositories; once it lists any, a message is refused with `PROJECT.GONE` (`the project folder is not there`), since the repositories can't be found either. A repository of the project whose folder is gone, or is now a link, counts as `false` too: it may have said no. Only a repository taken off the project's list has no say. Tamma reads the files just before a message is sent; a file that changes to `false` after that read counts from the next message.
+
+The only repositories consulted are those of the sender's own project: a cross-project message is not checked against the receiving project's repositories.
+3. **The switch in Settings → Agents,** which applies to every project on this computer.
+4. **The project folder's `true`,** then the default. A `true` in `.tamma/local.toml` is never your choice in the sense of step 1: an agent can write that file.
+
+Step 2 is an exception to the usual [settings order](../architecture/ORCHESTRATOR-THREADS-AND-CONFIG-SYSTEM.md#31-four-layer-configuration-precedence-lowest--highest). A blocked send or wait says what blocked it, such as `cross-project messaging is disabled: the repository services/api turns it off`.
+
+`tamma config resolve` shows steps 1, 3 and 4. It doesn't show a repository's `false` from step 2.
+
 You can inspect the effective values with:
 
 ```sh
@@ -342,7 +357,7 @@ At the daemon RPC layer, messaging conflicts use JSON-RPC code `-32010` and carr
 | Daemon `data.code` | Daemon message and meaning | What to do |
 |---|---|---|
 | `AGENT_TOKEN_INVALID` | `invalid or expired agent token`: the credential is invalid, expired, or revoked. | Do not reuse a credential from an earlier attempt. Start a new attempt with messaging enabled. |
-| `AGENT_MESSAGING_DISABLED` | `agent messaging is disabled`, or `cross-project messaging is disabled` when `cross_project` is off. | Check both Settings → Agents toggles and confirm whether the threads belong to the same project. |
+| `AGENT_MESSAGING_DISABLED` | `agent messaging is disabled: <why>`, or `cross-project messaging is disabled: <why>`. The reason names the repository that turns it off, if one does. | If a repository turns it off, change its `.tamma/local.toml`. Otherwise check both Settings → Agents toggles and confirm whether the threads belong to the same project. |
 | `AGENT_SELF_SEND` | `cannot send to own thread`. | Send to a different thread or continue the work locally. |
 | `AGENT_SELF_WAIT` | `cannot wait on own thread`. | Remove the wait; waiting on yourself cannot produce a result. |
 | `AGENT_HOP_LIMIT` | `agent message exceeds hop limit`: the message would exceed hop 8. | Stop the forwarding chain. Summarize the state and ask the user or another thread to take the next explicit action. |
@@ -411,7 +426,7 @@ Check **Settings → Agents → Let agents message other threads**, then start a
 
 ### A send reports `AGENT_MESSAGING_DISABLED`
 
-For same-project work, enable **Let agents message other threads**. For different projects, also enable **Allow cross-project messages**. Governance must separately allow the cross-project send.
+For same-project work, enable **Let agents message other threads**. For different projects, also enable **Allow cross-project messages**. Governance must separately allow the cross-project send. If the error names a repository, that repository's `.tamma/local.toml` turns messaging off and wins over both switches (see [Which setting wins](#which-setting-wins)).
 
 ### `auto` queued when you expected a steer
 
