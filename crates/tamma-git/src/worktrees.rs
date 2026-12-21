@@ -129,6 +129,8 @@ impl SavedIndex {
             if let Ok(m) = std::fs::metadata(&lock) {
                 let mut p = m.permissions();
                 if p.readonly() {
+                    // Windows-only: clears the DOS readonly attribute before unlinking our lockfile.
+                    #[allow(clippy::permissions_set_readonly_false)]
                     p.set_readonly(false);
                     let _ = std::fs::set_permissions(&lock, p);
                 }
@@ -2410,5 +2412,28 @@ mod tests {
         assert!(capped.approximate);
 
         assert!(dir_size_excluding_git(&root.join("missing"), MAX_SIZE_WALK_ENTRIES).is_none());
+    }
+
+    #[test]
+    fn saved_index_restore_cleans_up_lock_when_rename_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_dir = tmp.path().join("index");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::write(target_dir.join("keep"), b"x").unwrap();
+        let sample = tmp.path().join("sample");
+        std::fs::write(&sample, b"saved").unwrap();
+        let meta = std::fs::metadata(&sample).unwrap();
+
+        let saved = SavedIndex {
+            path: target_dir.clone(),
+            file: Some((b"saved".to_vec(), meta)),
+        };
+        assert!(saved.restore().is_err());
+        let mut lock = target_dir.into_os_string();
+        lock.push(".lock");
+        assert!(
+            !std::path::Path::new(&lock).exists(),
+            "index.lock leaked after rename failure"
+        );
     }
 }

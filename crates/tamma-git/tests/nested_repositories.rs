@@ -699,12 +699,13 @@ fn a_merge_over_edits_is_refused_only_for_a_nested_repositorys_programs() {
         .unwrap();
     git(&nested, &["config", "--unset", "core.fsmonitor"]);
 
-    for (file, at, key) in [
-        ("f1", &nested, "core.fsmonitor"),
-        ("f2", &deep, "filter.own.clean"),
-        ("f3", &deep, "core.fsmonitor"),
+    for (file, at, key, value) in [
+        ("f1", &nested, "core.fsmonitor", "cat"),
+        ("f2", &deep, "filter.own.clean", "cat"),
+        ("f3", &deep, "core.fsmonitor", "cat"),
+        ("f4", &nested, "remote.origin.promisor", "true"),
     ] {
-        git(at, &["config", key, "cat"]);
+        git(at, &["config", key, value]);
         assert!(merge(file).is_err(), "{file}: {key}");
         git(at, &["config", "--unset", key]);
     }

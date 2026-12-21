@@ -54,6 +54,7 @@ A repository nested in the checkout (`git init n && git add n`) was a second way
 - `git merge` (non-fast-forward, over uncommitted tracked edits) runs `git stash create` to save its state whatever `--no-autostash` or `merge.autostash` say, and that stash enters nested repositories. Check what a command runs with `GIT_TRACE`, not from its options.
 - `git add` can exit 1 and still leave files staged (`add.ignoreErrors`). Put back the saved index file, not `HEAD`: an agent's staged version can be the only copy.
 - Tests setting `GIT_CONFIG_GLOBAL` must also set `GIT_CONFIG_NOSYSTEM=1` so runner `/etc/gitconfig` (such as Ubuntu's `filter.lfs.process`) does not shadow the test's global config.
+- `Permissions::set_readonly(false)` triggers `clippy::permissions_set_readonly_false` even inside a `#[cfg(windows)]` block, which only compiles on Windows CI; annotate Windows-only readonly clears explicitly.
 
 ## Keep doing
 - Prove a guard with a control run: every end-to-end test here also runs the unguarded command and asserts that the marker does appear.
