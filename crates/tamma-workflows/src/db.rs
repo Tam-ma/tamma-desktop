@@ -784,7 +784,13 @@ fn migrate_21(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
-/// Schema 23 (22 is #980's): the processes Tamma started for a project's runs (`processes.rs`), each with
+/// Schema 22: the project chat's message queue ([`crate::orc::queue`]).
+fn migrate_22(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(crate::orc::queue::SCHEMA)?;
+    Ok(())
+}
+
+/// Schema 23: the processes Tamma started for a project's runs (`processes.rs`), each with
 /// its process id and the start time the OS gave it, so a later stop matches both and never
 /// a reused id, and the instance that recorded it (a start stops what an earlier instance
 /// left). Local only: no process id leaves this table.
@@ -837,6 +843,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (19, migrate_19),
     (20, migrate_20),
     (21, migrate_21),
+    (22, migrate_22),
     (23, migrate_23),
 ];
 
@@ -1188,6 +1195,53 @@ mod tests {
             }
             assert_eq!(rows(&conn), before, "{early}");
         }
+    }
+
+    /// A database exactly as the build before the chat queue left it (schema 21: the held tool
+    /// decisions of 20 and the found repositories of 21) opens, keeps its rows and gains the
+    /// queue at 22.
+    #[test]
+    fn schema_21_keeps_its_rows_and_gains_the_chat_queue() {
+        let now = "2026-12-01T00:00:00Z";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let mut conn = Connection::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        for (version, migrate) in MIGRATIONS.iter().filter(|(v, _)| *v <= 21) {
+            migrate(&tx, now).unwrap();
+            set_version(&tx, *version).unwrap();
+        }
+        tx.execute_batch(
+            "INSERT INTO held_tool_decisions (decision_key, state, decider, decision_ms, updated_at)
+             VALUES ('k', 'refuse', 'person', 1, '2026-12-01');
+             INSERT INTO repos_found (workflow_id, rel, path, repo_id)
+             VALUES ('wf-1', 'app', 'app', 'r-1');",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let has = |conn: &Connection, name: &str| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(!has(&conn, "chat_queue"), "that build had no chat queue");
+        drop(conn);
+        let conn = open(&path, now).unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        for name in ["chat_queue", "chat_queue_paused"] {
+            assert!(has(&conn, name), "{name}");
+        }
+        let state: String = conn
+            .query_row("SELECT state FROM held_tool_decisions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "refuse");
+        let found: String = conn
+            .query_row("SELECT repo_id FROM repos_found", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(found, "r-1");
     }
 
     #[test]

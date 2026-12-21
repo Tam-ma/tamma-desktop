@@ -20,6 +20,7 @@ use crate::handoff::ContextHandoff;
 use crate::launch_env::LaunchEnv;
 use crate::registry::ProviderInstance;
 use crate::usage::{UsageSnapshot, WindowKind};
+use tamma_decide::matrix::InheritedEnv;
 
 /// Normalized error taxonomy. Error *text* never drives routing; this kind does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1846,6 +1847,16 @@ pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// durable recovery from SQLite.
 pub const DEFAULT_WORKER_COMMIT_GRACE: Duration = Duration::from_secs(2);
 
+/// How long after the worker's commit grace a caller still reads the store for a decision the
+/// worker committed but did not deliver: one absolute deadline ([`recovery_deadline`]).
+const RECOVERY_READ_WINDOW: Duration = Duration::from_millis(250);
+
+/// The single absolute deadline of a caller's durable recovery read, `grace_deadline` being
+/// when the worker's commit grace ends: a late read's result is discarded after it.
+fn recovery_deadline(grace_deadline: Instant) -> Instant {
+    grace_deadline + RECOVERY_READ_WINDOW
+}
+
 /// The most person-wait time one turn's time limit leaves out. A turn's hard wall-clock
 /// ceiling is its time limit plus this (30 min + 2 h with the drivers' defaults), so a turn
 /// that keeps waiting on people still ends.
@@ -2002,9 +2013,16 @@ pub struct TurnExecutionContext {
     /// checks inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`).
     xdg_config_home: Arc<Mutex<Option<PathBuf>>>,
     claude_config_dir: Arc<Mutex<Option<PathBuf>>>,
+    /// The environment the agent's shell inherits: its `LaunchEnv` together with this process's
+    /// own ([`Self::record_inherited_env`]), for the approval checks' classifier.
+    inherited_env: InheritedEnvSlot,
     /// The provider CLI this dispatch runs, for the turn's `ACT.SESSION.STARTED`.
     cli: CliSlot,
 }
+
+/// The environment the agent's shell inherits, once the turn's launch recorded it
+/// ([`TurnExecutionContext::record_inherited_env`]); shared with the turn's approval policy.
+pub type InheritedEnvSlot = Arc<Mutex<Option<InheritedEnv>>>;
 
 /// Where the hub leaves the CLI a turn's dispatch runs, shared with the turn's act recorder.
 pub type CliSlot = Arc<Mutex<Option<crate::detect::TurnCli>>>;
@@ -2267,6 +2285,7 @@ impl TurnExecutionContext {
             agent_anchor: crate::run_ports::TurnAnchorSlot::new(),
             xdg_config_home: Arc::default(),
             claude_config_dir: Arc::default(),
+            inherited_env: Arc::default(),
             cli: Arc::default(),
         }
     }
@@ -2296,6 +2315,24 @@ impl TurnExecutionContext {
         if let Ok(mut guard) = self.xdg_config_home.lock() {
             *guard = value.filter(|v| !v.is_empty()).map(PathBuf::from);
         }
+    }
+
+    pub fn with_inherited_env_slot(mut self, slot: InheritedEnvSlot) -> Self {
+        self.inherited_env = slot;
+        self
+    }
+
+    /// Records the environment the agent's shell inherits before running a turn: `launch` (the
+    /// child's `LaunchEnv`) and this process's own. A name either holds counts as inherited: the
+    /// shell's profile may export what the launch allowlist dropped, so the classifier is never
+    /// weaker than when it read this process alone. A rule that reads a value weighs both: the
+    /// launch value (or its absence) and this process's.
+    pub fn record_inherited_env<'a>(&self, launch: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        let env = InheritedEnv::launched(launch, tamma_decide::matrix::host_disk::vars_os());
+        *self
+            .inherited_env
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(env);
     }
 
     pub fn with_claude_config_dir_slot(mut self, slot: Arc<Mutex<Option<PathBuf>>>) -> Self {
@@ -2496,6 +2533,21 @@ impl TurnExecutionContext {
         decision
     }
 
+    /// The policy a Codex `shell` call on a read-only step is read with when the handler has no
+    /// live one (every chat turn's): no worktree edits, and the environment this turn recorded
+    /// for the agent's shell. The gate sets its walk budget when the call is read.
+    fn codex_read_fallback_policy(&self) -> crate::approvals::ReadPolicy {
+        crate::approvals::ReadPolicy {
+            worktree_edits: false,
+            inherited_env: self
+                .inherited_env
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            ..Default::default()
+        }
+    }
+
     /// Runs Codex shell pure-read pre-classification (including live policy lookup) AND the
     /// resulting in-allowlist or out-of-allowlist decision inside ONE bounded worker hand-off
     /// under one absolute deadline from `gate_ctx.started_at`.
@@ -2522,6 +2574,7 @@ impl TurnExecutionContext {
         let mut worker_ctx = gate_ctx.clone();
         let gate = Arc::new(ApprovalGate::new());
         let worker_gate = Arc::clone(&gate);
+        let mut fallback = self.codex_read_fallback_policy();
         let handle = std::thread::spawn(move || {
             if worker_gate.is_timed_out() {
                 let _ = tx.send((ApprovalDecision::deny("approval timed out"), false));
@@ -2540,13 +2593,9 @@ impl TurnExecutionContext {
                     Some(c)
                 }
                 None => worker_cwd.as_deref().map(|root| {
-                    let policy = crate::approvals::ReadPolicy {
-                        worktree_edits: false,
-                        walk_cap: Some(walk_cap),
-                        walk_deadline: Some(walk_deadline),
-                        ..Default::default()
-                    };
-                    policy.classify("", "", Some(root), &worker_req)
+                    fallback.walk_cap = Some(walk_cap);
+                    fallback.walk_deadline = Some(walk_deadline);
+                    fallback.classify("", "", Some(root), &worker_req)
                 }),
             };
             if worker_gate.is_timed_out() {
@@ -2643,7 +2692,7 @@ impl TurnExecutionContext {
                     // recovery reads behind a bounded worker hand-off so late results are
                     // immediately discarded at `recover_deadline`.
                     let grace_deadline = Instant::now() + self.worker_commit_grace;
-                    let recover_deadline = grace_deadline + Duration::from_millis(250);
+                    let recover_deadline = recovery_deadline(grace_deadline);
                     let res = match rx.recv_timeout(self.worker_commit_grace) {
                         Ok(res) => res,
                         Err(_) => {
@@ -2758,6 +2807,17 @@ pub fn replay_outcome(sink: &dyn TurnEventSink, outcome: &TurnOutcome) {
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
+
+    /// The recovery read's length, pinned with no clock: the held-call tests prove only that
+    /// the caller answers at this deadline, not how long it is.
+    #[test]
+    fn a_recovery_read_ends_250_ms_after_the_commit_grace() {
+        let grace_deadline = Instant::now();
+        assert_eq!(
+            recovery_deadline(grace_deadline),
+            grace_deadline + Duration::from_millis(250)
+        );
+    }
 
     #[test]
     fn the_tool_log_keeps_each_calls_target_and_first_result_line_per_attempt() {
@@ -3203,5 +3263,200 @@ mod streaming_tests {
         assert_eq!(v, serde_json::json!({"type": "text_delta", "text": "hi"}));
         let d = serde_json::to_value(ApprovalDecision::deny("no")).unwrap();
         assert_eq!(d, serde_json::json!({"decision": "deny", "reason": "no"}));
+    }
+}
+
+#[cfg(test)]
+mod inherited_env_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    /// The agent's shell starts with its `LaunchEnv`, an allowlist, but its profile may export
+    /// what the allowlist dropped: a variable the desktop has still reads as inherited, and a
+    /// value is weighed as the launch gives it (or its absence) and as the desktop has it. Runs
+    /// in a child that has `T` set, so no other test sees it.
+    #[test]
+    #[allow(clippy::disallowed_types)]
+    fn a_variable_the_launch_drops_but_the_desktop_has_is_inherited() {
+        const NAME: &str = "driver::inherited_env_tests::a_variable_the_launch_drops_but_the_desktop_has_is_inherited";
+        const CHILD: &str = "TAMMA_TEST_INHERITED_ENV_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let exec = TurnExecutionContext::default();
+            exec.record_inherited_env([("TAMMA_TEST_SHARED", "launch")]);
+            let env = exec
+                .inherited_env
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("recorded");
+            assert!(env.may_be_set("T"));
+            assert!(!tamma_decide::matrix::is_safe_local_var_name("T", &env));
+            assert_eq!(
+                env.candidates("T"),
+                Some(vec![None, Some(OsStr::new("/etc"))])
+            );
+            assert_eq!(
+                env.candidates("TAMMA_TEST_SHARED"),
+                Some(vec![
+                    Some(OsStr::new("launch")),
+                    Some(OsStr::new("desktop"))
+                ])
+            );
+            // The turn's policy reads it as recorded.
+            let policy = crate::approvals::ReadPolicy {
+                inherited_env: Some(env.clone()),
+                ..Default::default()
+            };
+            assert_eq!(policy.shell_env(), env);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .env("T", "/etc")
+            .env("TAMMA_TEST_SHARED", "desktop")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+    }
+
+    /// A policy no launch recorded an environment for reads this process's, as the classifier
+    /// read it before it took one, and only once.
+    #[test]
+    fn a_policy_without_a_recorded_env_reads_this_process_once() {
+        let policy = crate::approvals::ReadPolicy::default();
+        assert!(policy.process_env.0.get().is_none());
+        assert_eq!(
+            policy.shell_env(),
+            tamma_decide::matrix::InheritedEnv::of_this_process()
+        );
+        assert!(policy.process_env.0.get().is_some());
+        assert!(policy.shell_env().candidates("PATH").is_some());
+        // A recorded environment is the one read, and the process's is never.
+        let recorded = crate::approvals::ReadPolicy {
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        };
+        assert!(!recorded.shell_env().may_be_set("PATH"));
+        assert!(recorded.process_env.0.get().is_none());
+    }
+
+    /// A handler with no live read policy, as every chat turn's, that says which path the
+    /// allowlist gate sent a call down.
+    struct PathSeen;
+
+    impl ApprovalHandler for PathSeen {
+        fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+            ApprovalDecision::deny("decide")
+        }
+        fn decide_judged_with_gate_ctx(
+            &self,
+            _req: &ApprovalRequest,
+            _gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+        ) -> (ApprovalDecision, bool) {
+            (ApprovalDecision::deny("judged"), false)
+        }
+        fn decide_outside_allowlist_with_gate_ctx(
+            &self,
+            _req: &ApprovalRequest,
+            _violation: &crate::tool_allowlist::AllowlistViolation,
+            _gate: &ApprovalGate,
+            _gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+        ) -> (ApprovalDecision, bool) {
+            (ApprovalDecision::deny("outside"), false)
+        }
+    }
+
+    /// Through the gate: it reads a Codex `shell` call with the turn's recorded environment, not
+    /// this process's. A name the line sets for itself is read as a local variable only when the
+    /// shell does not inherit it (`assignment_is_local`): with `tamma_gate_note` recorded,
+    /// `tamma_gate_note=README.md; cat "$tamma_gate_note"` may read what the account set, so the
+    /// call is not a pure read and goes to the outside-allowlist path. A missed walk budget fails
+    /// closed to the same path, so this never fails on correct code. A gate that read this
+    /// process's environment instead (no such name) would judge the call as a read of the
+    /// project's README whenever the read fits the gate's 15 ms walk budget, so that mistake is
+    /// caught on most runs, not all (#991). On Windows no PowerShell line is a pure read, so the
+    /// call goes outside either way.
+    #[test]
+    fn the_codex_read_gate_reads_the_turns_recorded_environment() {
+        assert_eq!(std::env::var_os("tamma_gate_note"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("README.md"), "hello").unwrap();
+        let req = ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: "shell".into(),
+            input: serde_json::json!({ "command": "tamma_gate_note=README.md; cat \"$tamma_gate_note\"" }),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Codex),
+        };
+        let exec = TurnExecutionContext::default().with_approvals(Arc::new(PathSeen));
+        assert!(exec.allowlist_read_policy(&req).is_none(), "no live policy");
+        let recorded = InheritedEnv::from_vars([("tamma_gate_note", "/etc/hosts")]);
+        // One level down, on the policy the gate reads the call with (the walk budget left at
+        // its default): the line is a pure read with nothing inherited and not one with the name
+        // recorded, so the gate's answer below is decided by the environment.
+        #[cfg(not(windows))]
+        for (env, pure) in [
+            (InheritedEnv::empty_known(), true),
+            (recorded.clone(), false),
+        ] {
+            *exec.inherited_env.lock().unwrap() = Some(env.clone());
+            let classified = exec
+                .codex_read_fallback_policy()
+                .classify("", "", Some(&root), &req);
+            assert_eq!(
+                crate::tool_allowlist::is_pure_read_from_classified(&classified),
+                pure,
+                "{env:?}"
+            );
+        }
+        *exec.inherited_env.lock().unwrap() = Some(recorded);
+        let allowed = vec!["read".to_owned()];
+        assert_eq!(
+            crate::tool_allowlist::decide(&exec, Some(&allowed), Some(&root), &req),
+            ApprovalDecision::deny("outside")
+        );
+    }
+
+    /// A handler with no live read policy, as every chat turn's.
+    struct NoLivePolicy;
+
+    impl ApprovalHandler for NoLivePolicy {
+        fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+            ApprovalDecision::deny("decide")
+        }
+    }
+
+    /// A handler with no live policy (every chat turn's) still reads a Codex `shell` call on a
+    /// read-only step with the turn's recorded environment: the fallback policy carries exactly
+    /// what the turn recorded, and nothing before it records one. The gate's use of it is
+    /// `the_codex_read_gate_reads_the_turns_recorded_environment`.
+    #[test]
+    fn the_codex_read_check_without_a_live_policy_uses_the_turns_environment() {
+        let req = ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: "shell".into(),
+            input: serde_json::json!({ "command": "cat \"${T}README.md\"" }),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Codex),
+        };
+        let exec = TurnExecutionContext::default().with_approvals(Arc::new(NoLivePolicy));
+        assert!(exec.allowlist_read_policy(&req).is_none(), "no live policy");
+        // Control: before the turn records one, the policy has no environment of its own.
+        assert_eq!(exec.codex_read_fallback_policy().inherited_env, None);
+        for env in [
+            InheritedEnv::empty_known(),
+            InheritedEnv::from_vars([("T", "/etc/")]),
+        ] {
+            *exec.inherited_env.lock().unwrap() = Some(env.clone());
+            let policy = exec.codex_read_fallback_policy();
+            assert_eq!(policy.inherited_env, Some(env.clone()), "{env:?}");
+            assert_eq!(policy.shell_env(), env, "{env:?}");
+            assert!(!policy.worktree_edits);
+        }
     }
 }

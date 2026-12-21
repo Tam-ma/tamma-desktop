@@ -564,7 +564,13 @@ impl ShellFolders {
         }
     }
 
-    fn completed(&mut self, call_id: &str, succeeded: bool, scratch: Option<&std::path::Path>) {
+    fn completed(
+        &mut self,
+        call_id: &str,
+        succeeded: bool,
+        scratch: Option<&std::path::Path>,
+        env: &tamma_decide::matrix::InheritedEnv,
+    ) {
         let Some(command) = self.running.remove(call_id) else {
             return;
         };
@@ -575,6 +581,7 @@ impl ShellFolders {
                     self.pwd.as_deref(),
                     scratch,
                     self.oldpwd.as_deref(),
+                    env,
                 );
             }
             None => self.unknown(),
@@ -677,6 +684,9 @@ struct LiveTurn {
     xdg_config_home: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// Effective `CLAUDE_CONFIG_DIR` passed to the child process via `LaunchEnv`.
     claude_config_dir: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// The environment the agent's shell inherits, as the launch recorded it
+    /// ([`crate::driver::TurnExecutionContext::record_inherited_env`]).
+    inherited_env: crate::driver::InheritedEnvSlot,
     /// The provider CLI the hub found for the turn's dispatch ([`crate::driver::CliSlot`]).
     cli: crate::driver::CliSlot,
     store: EventSink,
@@ -1702,6 +1712,13 @@ impl LiveTurn {
         let claude_dir = self.claude_config_dir.lock().ok().and_then(|g| g.clone());
         let claude_dir_changed =
             claude_dir.is_some() && claude_dir != self.policy.claude_config_dir;
+        let inherited_env = self
+            .inherited_env
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let inherited_env_changed =
+            inherited_env.is_some() && inherited_env != self.policy.inherited_env;
         let session_changed = harness_session_id.is_some()
             && harness_session_id != self.policy.harness_session_id.as_deref();
         // The shell session's `$OLDPWD`, as the turn's shell calls left it: taken only while the
@@ -1717,6 +1734,7 @@ impl LiveTurn {
             && agent_anchor.is_none()
             && !xdg_changed
             && !claude_dir_changed
+            && !inherited_env_changed
             && !session_changed
             && sandbox_verified == self.policy.sandbox_verified
             && shell_oldpwd == self.policy.shell_oldpwd
@@ -1730,6 +1748,7 @@ impl LiveTurn {
                 agent_anchor: agent_anchor.or(self.policy.agent_anchor),
                 xdg_config_home: xdg.or_else(|| self.policy.xdg_config_home.clone()),
                 claude_config_dir: claude_dir.or_else(|| self.policy.claude_config_dir.clone()),
+                inherited_env: inherited_env.or_else(|| self.policy.inherited_env.clone()),
                 harness_session_id: harness_session_id
                     .map(str::to_owned)
                     .or_else(|| self.policy.harness_session_id.clone()),
@@ -1754,6 +1773,7 @@ impl LiveTurn {
 
     /// A tool call ended: when it was a shell command, the session's folders after it.
     fn shell_call_completed(&self, call_id: &str, is_error: bool, exit_code: Option<i32>) {
+        let env = self.shell_env();
         let mut folders = self
             .shell_folders
             .lock()
@@ -1762,7 +1782,19 @@ impl LiveTurn {
             call_id,
             !is_error && exit_code.is_none_or(|c| c == 0),
             self.policy.scratch_dir.as_deref(),
+            &env,
         );
+    }
+
+    /// The environment the agent's shell inherits: as the launch recorded it, else as the
+    /// turn's policy holds it ([`crate::approvals::ReadPolicy::shell_env`]).
+    fn shell_env(&self) -> tamma_decide::matrix::InheritedEnv {
+        let recorded = self
+            .inherited_env
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        recorded.unwrap_or_else(|| self.policy.shell_env())
     }
 
     /// The event sink and handler may arrive in either order. Evaluate once outside the
@@ -1897,6 +1929,7 @@ impl LiveTurn {
                     &crate::tool_actions::canonical(req),
                     baseline,
                     self.policy.dial,
+                    &self.shell_env(),
                 );
                 if review.disposition != Disposition::Run {
                     final_disposition = review.disposition;
@@ -2505,7 +2538,11 @@ impl RegistryApprovals {
         req: &ApprovalRequest,
         decision: ApprovalDecision,
     ) -> ApprovalDecision {
-        match crate::shell_git_guard::check_request(self.turn.cwd.as_deref(), req) {
+        match crate::shell_git_guard::check_request(
+            self.turn.cwd.as_deref(),
+            req,
+            &self.turn.shell_env(),
+        ) {
             Ok(()) => decision,
             Err(blocked) => {
                 let denied = ApprovalDecision::deny(blocked.message());
@@ -2577,6 +2614,7 @@ impl ApprovalHandler for RegistryApprovals {
                         "the request is no longer available"
                     }),
                     req,
+                    &policy.shell_env(),
                 );
             }
             Disposition::Ask => {}
@@ -2621,7 +2659,7 @@ impl ApprovalHandler for RegistryApprovals {
         let decision = if decision.is_allow() {
             self.check_shell_git(req, decision)
         } else {
-            crate::shell_git_guard::steer(decision, req)
+            crate::shell_git_guard::steer(decision, req, &self.turn.shell_env())
         };
         self.turn.act_answer(req, decision.is_allow());
         let (removed, meta) = {
@@ -3322,6 +3360,8 @@ impl ActiveTurnRegistry {
             Arc::new(Mutex::new(spec.approval_policy.xdg_config_home.clone()));
         let claude_dir_slot: Arc<Mutex<Option<std::path::PathBuf>>> =
             Arc::new(Mutex::new(spec.approval_policy.claude_config_dir.clone()));
+        let inherited_env_slot: crate::driver::InheritedEnvSlot =
+            Arc::new(Mutex::new(spec.approval_policy.inherited_env.clone()));
         let cli_slot = crate::driver::CliSlot::default();
         let clock = Arc::new(crate::driver::PersonWaitClock::default());
         let turn = Arc::new(LiveTurn {
@@ -3375,6 +3415,7 @@ impl ActiveTurnRegistry {
             )),
             xdg_config_home: xdg_slot.clone(),
             claude_config_dir: claude_dir_slot.clone(),
+            inherited_env: inherited_env_slot.clone(),
             cli: cli_slot.clone(),
             store: self.store.clone(),
             tools: self.tools.get().cloned(),
@@ -3397,6 +3438,7 @@ impl ActiveTurnRegistry {
             .with_agent_anchor(agent_anchor)
             .with_xdg_config_home_slot(xdg_slot)
             .with_claude_config_dir_slot(claude_dir_slot)
+            .with_inherited_env_slot(inherited_env_slot)
             .with_cli_slot(cli_slot)
             // The registry's own bound fires first so the resolution is recorded.
             .with_approval_timeout(timeout + Duration::from_secs(2));
@@ -6563,4 +6605,7 @@ mod approval_gate_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod approval_latency_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod inherited_env_tests;
 pub mod store_writer;

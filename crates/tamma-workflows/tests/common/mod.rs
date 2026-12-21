@@ -759,7 +759,7 @@ pub fn sample_check() -> Value {
         "requires": {"engine": ">=2", "flows": {tamma_workflows::processes::STOP_FLOW: "^1.0"}},
         "title": "Sample load check",
         "description": "A sample flow for tests.",
-        "triggers": {"person-request": {}, "chat-request": {}, "status-request": {}},
+        "triggers": {"person-request": {}, "project-opened": {}, "status-request": {}},
         "stages": [
             {"kind": "action", "stage_id": "read", "action": "load.read",
              "params": {"top_processes": 6, "volumes": ["tamma_home", "project"],

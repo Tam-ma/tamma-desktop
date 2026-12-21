@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::Path;
 
 use serde::Serialize;
+use tamma_core::act_own::{self, OwnAct};
 
 use crate::error::HubError;
 
@@ -45,35 +46,8 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), HubError> {
         }
         Ok(())
     })();
-    record_state_written(path, bytes.len(), written.is_ok());
+    act_own::record(OwnAct::state_written(path, bytes.len(), written.is_ok()));
     written
-}
-
-/// [`tamma_core::act_events::STATE_WRITTEN`] for one write. Repeated successful saves of one
-/// file fold into a count (the hub saves after every change). A failed save is never folded
-/// into a success: it has its own key, and it is not marked foldable, so at its level in the
-/// shipped matrix each failure is its own event.
-fn record_state_written(path: &Path, bytes: usize, ok: bool) {
-    let shown = tamma_core::act_events::shown_path(&path.to_string_lossy(), None);
-    let mut body = serde_json::Map::new();
-    body.insert("path".into(), serde_json::json!(shown));
-    body.insert("bytes".into(), serde_json::json!(bytes));
-    body.insert(
-        "status".into(),
-        serde_json::json!(if ok { "ok" } else { "failed" }),
-    );
-    tamma_core::act_own::record(tamma_core::act_own::OwnAct {
-        event_type: tamma_core::act_events::STATE_WRITTEN,
-        action_id: "fs.write",
-        // Per file and status: the key stays in memory, never in the event.
-        key: format!(
-            "{}\0{}",
-            path.to_string_lossy(),
-            if ok { "ok" } else { "failed" }
-        ),
-        body,
-        fold: ok,
-    });
 }
 
 /// Moves the written temporary file over `path`. When that fails the temporary file is
@@ -130,6 +104,12 @@ mod tests {
         assert_eq!(written.len(), 1, "{events:?}");
         let stored = &written[0].payload;
         assert!(stored.get("dropped").is_none(), "{stored}");
+        // Exactly what is stored, field by field (the test sink gives every action level 1).
+        assert_eq!(
+            *stored,
+            serde_json::json!({"actionId": "fs.write", "level": 1, "path": shown,
+                "bytes": 7921, "status": "ok"})
+        );
         let p = act::full(act::STATE_WRITTEN, stored);
         assert_eq!(p["actionId"], "fs.write");
         assert_eq!(p["path"], shown);

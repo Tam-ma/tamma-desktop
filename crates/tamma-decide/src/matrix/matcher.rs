@@ -16,6 +16,7 @@ use super::command_map::{
     MapRejectionReason, SegmentMapOutcome,
 };
 use super::git_write::{GitWriteKind, ShellGitWrite};
+use super::inherited_env::InheritedEnv;
 use super::plat_path;
 use super::{
     is_r3_fallback_action, log_fallback_hit, ActionAffects, ActionCost, ActionMatrix, ActionScope,
@@ -68,6 +69,28 @@ enum TreeWalkOutcome {
 enum IndexCheckOutcome {
     Clean,
     MayContainSensitive,
+    /// The scan stopped at the walk deadline: it may hold a secret file, and time is why.
+    TimedOut,
+}
+
+/// How a git config file read ended ([`parse_git_config_into`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitConfigRead {
+    Clean,
+    /// Unreadable, too large, an `[include]`, or malformed: fails closed.
+    FailedClosed,
+    /// Stopped at the walk deadline: fails closed, and time is why.
+    TimedOut,
+}
+
+impl GitConfigRead {
+    /// Whether the read fails closed, recording in `ctx` a read that stopped at its deadline.
+    fn failed_closed_in(self, ctx: &MatchContext) -> bool {
+        if self == Self::TimedOut {
+            ctx.note_out_of_time(OutOfTime::GitConfigRead);
+        }
+        self != Self::Clean
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +154,9 @@ struct PathEvalState {
     glob_match_cache: HashMap<(PathBuf, String), Option<Arc<Vec<std::ffi::OsString>>>>,
     symlink_walk_cache: HashMap<PathBuf, SymlinkWalkOutcome>,
     git_remotes_cache: HashMap<PathBuf, GitConfigRemotes>,
-    git_global_url_rules_cache: Option<GitGlobalUrlRules>,
+    /// With the environment and folder the rules were read for: `env -i`, `unset` and `cd` change
+    /// them within one line, so a later command may read other files.
+    git_global_url_rules_cache: Option<(InheritedEnv, Option<PathBuf>, GitGlobalUrlRules)>,
     git_packed_refs_cache: HashMap<PathBuf, Option<Arc<HashSet<String>>>>,
     git_index_check_cache: HashMap<PathBuf, IndexCheckOutcome>,
     /// The rules each path matches ([`path_rules_matched`]).
@@ -151,7 +176,47 @@ struct PathEvalState {
     total_tree_walk_entries: usize,
     /// When the walks of this classification must stop, together: set by the first walk to
     /// `ctx.walk_budget` from then.
-    walk_deadline: Option<std::time::Instant>,
+    walk_deadline: Option<WalkDeadline>,
+}
+
+/// When a classification's walks must stop, together ([`MatchContext::walk_deadline_from_now`]).
+#[derive(Debug, Clone)]
+struct WalkDeadline {
+    at: std::time::Instant,
+    /// Test fixtures only ([`MatchContext::with_walk_deadline_after_checks`]): how many more
+    /// checks pass before the deadline does, whatever the clock says. Not in shipped builds.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    checks_left: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl WalkDeadline {
+    /// A deadline at `at`, read from the clock.
+    fn at(at: std::time::Instant) -> Self {
+        Self {
+            at,
+            #[cfg(any(test, feature = "test-fixtures"))]
+            checks_left: None,
+        }
+    }
+
+    /// Whether the deadline has passed. In a shipped build, exactly `now >= at`.
+    fn passed(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        if let Some(left) = &self.checks_left {
+            use std::sync::atomic::Ordering::SeqCst;
+            let mut n = left.load(SeqCst);
+            loop {
+                let Some(next) = n.checked_sub(1) else {
+                    return true;
+                };
+                match left.compare_exchange_weak(n, next, SeqCst, SeqCst) {
+                    Ok(_) => return false,
+                    Err(now) => n = now,
+                }
+            }
+        }
+        std::time::Instant::now() >= self.at
+    }
 }
 
 impl PathEvalState {
@@ -219,6 +284,10 @@ pub struct MatchContext {
     pub oldpwd: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
     pub xdg_config_home: Option<PathBuf>,
+    /// The environment the agent's shell inherits ([`InheritedEnv`]); unknown unless the caller
+    /// gives it ([`Self::with_inherited_env`]), so every rule that reads it fails closed. The
+    /// classifier reads no other.
+    pub inherited_env: InheritedEnv,
     pub test_commands: Vec<Vec<String>>,
     pub preview_commands: Vec<Vec<String>>,
     /// Exact loopback `(address / family, port)` targets verified as exclusively owned by this
@@ -262,6 +331,11 @@ pub struct MatchContext {
     /// The line spells [`super::normalize::PROCESS_PIPE`]'s name itself: no word is taken for a
     /// process substitution's pipe. Set for the whole line.
     pub(crate) pipe_name_spelled: bool,
+    /// The line as written runs its parts one after another in this shell: plain commands, no
+    /// group, subshell, loop, condition or background. The parts are read from a flattened line
+    /// that no longer shows these, so whether `unset NAME` reaches a later part
+    /// ([`shell_unset_names`]) is told from the line as written. Set for the whole line.
+    pub(crate) line_runs_in_one_shell: bool,
     pub facts: FactSet,
     pub log_fallbacks: bool,
     /// The project's approved, warned and blocked hosts and this computer's secret HMACs, for
@@ -298,9 +372,48 @@ pub struct MatchContext {
     /// Test builds only: a shipped build always uses `MAX_WALK_DURATION`.
     #[cfg(any(test, feature = "test-fixtures"))]
     walk_budget: std::time::Duration,
+    /// Test fixtures only: the walk deadline passes after this many checks of it
+    /// ([`Self::with_walk_deadline_after_checks`]).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    walk_deadline_checks: Option<usize>,
     /// Optional tighter walk cap for latency-bounded paths (e.g. held tool-call rules gate).
     /// Can only shorten the walk budget; never exceeds `MAX_WALK_DURATION`.
     walk_cap: Option<std::time::Duration>,
+    /// The first check that stopped at its walk deadline ([`OutOfTime`]). Shared by every clone,
+    /// so it outlives each classification's fresh [`PathEvalState`]: build one context per
+    /// request to read it for that request.
+    out_of_time: Arc<std::sync::OnceLock<OutOfTime>>,
+}
+
+/// A check that stopped at the walk deadline before it finished. Its answer then fails closed
+/// (a walk reads as escaping, a git file as unreadable, the index as holding a secret), so
+/// a call a quiet machine allows can be refused on a busy one. [`MatchContext::out_of_time`]
+/// tells the caller the refusal is about time, not the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutOfTime {
+    /// The walk for links that leave the folder (reading a directory).
+    LinkWalk,
+    /// The walk of a folder's files (secret files, ignored files).
+    FolderWalk,
+    /// The repository's `packed-refs`.
+    GitRefsRead,
+    /// The repository's or the person's git settings.
+    GitConfigRead,
+    /// The scan of the git index for secret files.
+    GitIndexCheck,
+}
+
+impl OutOfTime {
+    /// A short name for the check, for messages and audit rows.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LinkWalk => "link walk",
+            Self::FolderWalk => "folder walk",
+            Self::GitRefsRead => "git refs read",
+            Self::GitConfigRead => "git config read",
+            Self::GitIndexCheck => "git index check",
+        }
+    }
 }
 
 impl Default for MatchContext {
@@ -315,6 +428,7 @@ impl Default for MatchContext {
             oldpwd: None,
             home_dir: default_home_dir().map(canonicalize_if_exists),
             xdg_config_home: default_xdg_config_home().map(canonicalize_if_exists),
+            inherited_env: InheritedEnv::unknown(),
             test_commands: Vec::new(),
             preview_commands: Vec::new(),
             run_listeners: Vec::new(),
@@ -329,6 +443,7 @@ impl Default for MatchContext {
             run_commits: Vec::new(),
             sure_first_cd: None,
             pipe_name_spelled: false,
+            line_runs_in_one_shell: false,
             facts: FactSet::new(),
             log_fallbacks: true,
             net: crate::netscan::NetPolicy::default(),
@@ -346,7 +461,10 @@ impl Default for MatchContext {
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
             #[cfg(any(test, feature = "test-fixtures"))]
             walk_budget: MAX_WALK_DURATION,
+            #[cfg(any(test, feature = "test-fixtures"))]
+            walk_deadline_checks: None,
             walk_cap: None,
+            out_of_time: Arc::new(std::sync::OnceLock::new()),
         }
     }
 }
@@ -393,6 +511,12 @@ impl MatchContext {
         self
     }
 
+    /// The environment the agent's shell inherits ([`Self::inherited_env`]).
+    pub fn with_inherited_env(mut self, env: InheritedEnv) -> Self {
+        self.inherited_env = env;
+        self
+    }
+
     /// The shell session's known `$OLDPWD` ([`Self::oldpwd`]). Only an absolute folder is kept.
     pub fn with_oldpwd(mut self, oldpwd: Option<impl Into<PathBuf>>) -> Self {
         self.oldpwd = oldpwd
@@ -426,6 +550,16 @@ impl MatchContext {
         self
     }
 
+    /// Tests that reach a check's time-out inside its loop: each classification's walk
+    /// deadline passes after `checks` checks of it, whatever the clock says, so a test picks
+    /// which check stops. Not in shipped builds (the `test-fixtures` feature).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[doc(hidden)]
+    pub fn with_walk_deadline_after_checks(mut self, checks: usize) -> Self {
+        self.walk_deadline_checks = Some(checks);
+        self
+    }
+
     /// Tightens the recursive walk deadline for latency-bounded paths (e.g. the 100 ms
     /// held-call rules gate). Can only shorten the budget; never exceeds `MAX_WALK_DURATION`.
     pub fn with_walk_cap(mut self, cap: std::time::Duration) -> Self {
@@ -435,23 +569,29 @@ impl MatchContext {
 
     /// The deadline for walks that start now.
     #[cfg(any(test, feature = "test-fixtures"))]
-    fn walk_deadline_from_now(&self) -> std::time::Instant {
+    fn walk_deadline_from_now(&self) -> WalkDeadline {
         let now = std::time::Instant::now();
         let budget = match self.walk_cap {
             Some(cap) => self.walk_budget.min(cap),
             None => self.walk_budget,
         };
-        now.checked_add(budget)
-            .unwrap_or_else(|| now + MAX_WALK_DURATION)
+        let mut deadline = WalkDeadline::at(
+            now.checked_add(budget)
+                .unwrap_or_else(|| now + MAX_WALK_DURATION),
+        );
+        deadline.checks_left = self
+            .walk_deadline_checks
+            .map(|n| Arc::new(std::sync::atomic::AtomicUsize::new(n)));
+        deadline
     }
 
     /// The deadline for walks that start now.
     #[cfg(not(any(test, feature = "test-fixtures")))]
-    fn walk_deadline_from_now(&self) -> std::time::Instant {
+    fn walk_deadline_from_now(&self) -> WalkDeadline {
         let budget = self
             .walk_cap
             .map_or(MAX_WALK_DURATION, |cap| cap.min(MAX_WALK_DURATION));
-        std::time::Instant::now() + budget
+        WalkDeadline::at(std::time::Instant::now() + budget)
     }
 
     /// Returns a fresh working clone with canonicalized existing roots and a clean per-call cache/budget.
@@ -480,6 +620,36 @@ impl MatchContext {
         c.xdg_config_home = c.xdg_config_home.map(canonicalize_if_exists);
         c.eval_state = Arc::new(Mutex::new(PathEvalState::default()));
         c
+    }
+
+    /// The first check of this context's classifications that stopped at its walk deadline, if
+    /// any. A context built for one request answers for that request.
+    pub fn out_of_time(&self) -> Option<OutOfTime> {
+        self.out_of_time.get().copied()
+    }
+
+    /// This context, recording the checks that stop at their deadline where `other` does, so
+    /// a caller that classifies one request on several contexts reads them all from one.
+    #[must_use]
+    pub fn sharing_out_of_time_with(mut self, other: &MatchContext) -> Self {
+        self.out_of_time = Arc::clone(&other.out_of_time);
+        self
+    }
+
+    /// Records that `check` stopped at the walk deadline (the first such check is kept).
+    fn note_out_of_time(&self, check: OutOfTime) {
+        let _ = self.out_of_time.set(check);
+    }
+
+    /// Whether `deadline` has passed, recording `check` as stopped by it when it has. Call it
+    /// only where the check stops because the deadline passed.
+    #[must_use]
+    fn note_if_past(&self, deadline: &WalkDeadline, check: OutOfTime) -> bool {
+        let past = deadline.passed();
+        if past {
+            self.note_out_of_time(check);
+        }
+        past
     }
 
     fn is_path_budget_exceeded(&self) -> bool {
@@ -813,6 +983,10 @@ pub struct Classification {
 /// Stable code for a shell part whose program, or program and subcommand, the command map does
 /// not know. The part fails closed: it asks at every dial value and counts as a failure.
 pub const ACTION_MISSING: &str = "ACTION.MISSING";
+
+/// The action a classification fails closed as when it can't name the call: a check that
+/// stopped (out of time, over its budget) or a call no rule knows. It asks at every dial value.
+pub const UNKNOWN_ACTION: &str = "unknown";
 
 /// The action id for a shell structure that cannot be reduced to known parts.
 pub const SHELL_OPAQUE: &str = "shell.opaque";
@@ -1362,7 +1536,7 @@ fn unknown_classification(parts: u16) -> Classification {
     traits.insert(ActionTrait::UnknownAction);
     traits.insert(ActionTrait::AlwaysHuman);
     Classification {
-        action_id: "unknown".to_owned(),
+        action_id: UNKNOWN_ACTION.to_owned(),
         about: "Unknown action".to_owned(),
         level: ALWAYS_HUMAN,
         shipped_level: ALWAYS_HUMAN,
@@ -3110,6 +3284,30 @@ fn windows_file_name_for_protection(name: &str) -> &str {
         .trim_end_matches(['.', ' '])
 }
 
+/// Rewrites every normal component of `path` with [`windows_file_name_for_protection`] so
+/// folder-based secret checks (`~/.ssh./authorized_keys`, `.aws /config`, `.kube./config::$DATA`)
+/// see the same names Windows resolves on disk. This spelling never establishes scope.
+fn windows_path_for_protection(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => match part.to_str() {
+                Some(s) => {
+                    let cleaned = windows_file_name_for_protection(s);
+                    if cleaned.is_empty() {
+                        out.push(part);
+                    } else {
+                        out.push(cleaned);
+                    }
+                }
+                None => out.push(part),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn windows_protection_spelling(path: &str) -> &str {
     let name_at = path
         .rfind(['/', '\\'])
@@ -3909,6 +4107,186 @@ fn classify_edit(
     best.expect("every path alternative yields a classification")
 }
 
+/// For each part of a line of plain commands, the variables an earlier `unset` surely removed
+/// before it runs, in this shell:
+/// - an `unset` that runs whatever came before it (first, or after `;`) removes them for every
+///   later part;
+/// - one after `&&` may not have run: it removes them only for the parts chained after it by
+///   `&&`, up to the next `;`;
+/// - a later part that names the variable again (`export X=…`, `X=…`, `read X`) may set it: the
+///   removal ends there;
+/// - a later part that may set a variable by a name the line doesn't spell (one of the
+///   normalizer's [`FOLDER_OPAQUE`](super::normalize::FOLDER_OPAQUE) commands, such as `eval`,
+///   `source`, `.`, `read` or `mapfile`; `export` of a name that isn't literal; `printf -v`)
+///   ends every removal there;
+/// - any `||` or pipe on the line, or a word anywhere on it that may make `unset` fail or not be
+///   the builtin (`readonly`, `declare`/`typeset`/`local` with their options, `enable`,
+///   `builtin`, `command`), and nothing is removed.
+fn names_surely_unset_before(parts: &[(String, SegmentSep)]) -> Vec<Vec<String>> {
+    let mut out = vec![Vec::new(); parts.len()];
+    let words = |p: &str| shlex::split(p).unwrap_or_default();
+    // As the normalizer names a command: the last path element (`/usr/bin/env` is `env`).
+    let base = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or(w).to_owned();
+    if parts
+        .iter()
+        .any(|(_, sep)| matches!(sep, SegmentSep::Or | SegmentSep::Pipe))
+        || parts.iter().any(|(p, _)| {
+            words(p).iter().any(|w| {
+                matches!(
+                    base(w).as_str(),
+                    "readonly"
+                        | "declare"
+                        | "typeset"
+                        | "local"
+                        | "enable"
+                        | "builtin"
+                        | "command"
+                        | "source"
+                        | "."
+                        | "eval"
+                        | "alias"
+                        | "shopt"
+                        | "trap"
+                )
+            })
+        })
+    {
+        return out;
+    }
+    // Whether a part may set a variable whose name the line doesn't spell.
+    let sets_unspelled = |p: &str| {
+        let ws = words(p);
+        ws.iter().enumerate().any(|(i, w)| match base(w).as_str() {
+            "export" => ws[i + 1..].iter().any(|a| {
+                let name = a.split_once('=').map_or(a.as_str(), |(n, _)| n);
+                !(name.starts_with('-') && !a.contains('$'))
+                    && !(!name.is_empty()
+                        && !name.starts_with(|c: char| c.is_ascii_digit())
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            }),
+            "printf" => ws[i + 1..]
+                .iter()
+                .any(|a| a.starts_with("-v") || a.contains('%')),
+            "getopts" | "let" => true,
+            "unset" => false,
+            b => super::normalize::FOLDER_OPAQUE.contains(&b),
+        })
+    };
+    let mut sure: Vec<String> = Vec::new();
+    let mut chain: Vec<String> = Vec::new();
+    for i in 1..parts.len() {
+        let (prev, prev_sep) = (&parts[i - 1].0, parts[i - 1].1);
+        let sep = parts[i].1;
+        match shell_unset_names(prev) {
+            Some(names) if matches!(prev_sep, SegmentSep::Start | SegmentSep::Semi) => {
+                sure.extend(names);
+            }
+            Some(names) if sep == SegmentSep::And => chain.extend(names),
+            Some(_) => {}
+            None if sets_unspelled(prev) => {
+                sure.clear();
+                chain.clear();
+            }
+            None => {
+                sure.retain(|n| !prev.contains(n.as_str()));
+                chain.retain(|n| !prev.contains(n.as_str()));
+            }
+        }
+        if sep == SegmentSep::Semi {
+            chain.clear();
+        }
+        out[i] = sure.iter().chain(&chain).cloned().collect();
+    }
+    out
+}
+
+/// For each part of a flattened line, the variables an earlier `unset` surely removed before it
+/// runs: [`names_surely_unset_before`] on the parts when the line runs in one shell
+/// (`line_runs_in_one_shell`), otherwise none.
+///
+/// The part levels are not only a floor under the whole line's: the read lowering
+/// (`tamma_providers::approvals`) and the check-command acceptance (`test_command`) decide from
+/// them. What keeps this safe is that `line_runs_in_one_shell` holds only for a line in the simple
+/// subset that no shell of its own was flattened into (an `eval` of more than plain commands
+/// counts as one), so the flattened parts are a faithful reading of the line. That invariant is
+/// the guard.
+fn part_unsets(f: &super::normalize::Flat, one_shell: bool) -> Vec<Vec<String>> {
+    if !one_shell {
+        return vec![Vec::new(); f.parts.len()];
+    }
+    let parts: Vec<(String, SegmentSep)> = f
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            // A line in the simple subset is split only by these.
+            debug_assert!(
+                i == 0 || matches!(p.sep, ";" | "&&" | "||" | "|"),
+                "separator outside the simple subset: {}",
+                p.sep
+            );
+            let sep = match p.sep {
+                _ if i == 0 => SegmentSep::Start,
+                ";" => SegmentSep::Semi,
+                "&&" => SegmentSep::And,
+                "||" => SegmentSep::Or,
+                // `|`.
+                _ => SegmentSep::Pipe,
+            };
+            (p.text.clone(), sep)
+        })
+        .collect();
+    names_surely_unset_before(&parts)
+}
+
+/// The variables a plain `unset [-v] NAME…` part removes; `None` for anything else (`unset -f`,
+/// `unset -n`, a name that is not one, or another command).
+fn shell_unset_names(part: &str) -> Option<Vec<String>> {
+    let words = shlex::split(part)?;
+    let (first, rest) = words.split_first()?;
+    if first != "unset" {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut options = true;
+    for w in rest {
+        if options && w == "--" {
+            options = false;
+        } else if options && w == "-v" {
+        } else if !w.is_empty()
+            && !w.starts_with(|c: char| c.is_ascii_digit())
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            options = false;
+            names.push(w.clone());
+        } else {
+            return None;
+        }
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+/// What the command `stripped` inherits from a shell with `env`, when its `env -i` / `env -u`
+/// changes it; `None` when it inherits the shell's whole.
+fn command_inherited_env(stripped: &StrippedCommand, env: &InheritedEnv) -> Option<InheritedEnv> {
+    if !stripped.env_cleared && stripped.env_unset.is_empty() {
+        return None;
+    }
+    let base = if stripped.env_cleared {
+        InheritedEnv::empty_known()
+    } else {
+        env.clone()
+    };
+    Some(base.without(&stripped.env_unset))
+}
+
+/// `env -u NAME`: the command neither inherits `name` nor keeps the line's earlier `NAME=val`.
+fn env_unset_name(assignments: &mut Vec<(String, String)>, unset: &mut Vec<String>, name: &str) {
+    // As spelled: the shell's names are case-sensitive (`env -u git_dir` leaves `GIT_DIR`).
+    assignments.retain(|(k, _)| k != name);
+    unset.push(name.to_owned());
+}
+
 /// Wrapper-stripping result for a single shell command segment.
 struct StrippedCommand {
     argv: Vec<String>,
@@ -3917,6 +4295,10 @@ struct StrippedCommand {
     opaque_inner_script: Option<String>,
     extra_scripts: Vec<String>,
     env_assignments: Vec<(String, String)>,
+    /// `env -i` (`-`, `--ignore-environment`): the command inherits nothing from the shell.
+    env_cleared: bool,
+    /// `env -u NAME` (`--unset`): names the command does not inherit from the shell.
+    env_unset: Vec<String>,
     saw_nohup: bool,
     stripped_wrapper: bool,
     chdir_override: Option<String>,
@@ -4268,6 +4650,8 @@ fn strip_wrappers_argv(
             opaque_inner_script: None,
             extra_scripts: Vec::new(),
             env_assignments: Vec::new(),
+            env_cleared: false,
+            env_unset: Vec::new(),
             saw_nohup: false,
             stripped_wrapper: false,
             chdir_override: None,
@@ -4285,6 +4669,8 @@ fn strip_wrappers_argv(
     let mut saw_nohup = false;
     let mut stripped_wrapper = false;
     let mut env_assignments: Vec<(String, String)> = Vec::new();
+    let mut env_cleared = false;
+    let mut env_unset: Vec<String> = Vec::new();
     let mut extra_scripts: Vec<String> = Vec::new();
     let mut wrapper_opaque = false;
     let mut chdir_override: Option<String> = None;
@@ -4441,8 +4827,50 @@ fn strip_wrappers_argv(
                     if flag.starts_with("-P") && flag.len() > 2 {
                         continue;
                     }
-                    if matches!(flag, "-u" | "--unset") && probe < argv.len() {
-                        probe += 1;
+                    // `env` unsets before it sets its own `NAME=val`: `-i` drops what the shell
+                    // and the line's earlier assignments gave, `-u NAME` that one name.
+                    if matches!(flag, "-" | "--ignore-environment") {
+                        env_assignments.clear();
+                        env_unset.clear();
+                        env_cleared = true;
+                        continue;
+                    }
+                    if let Some(name) = flag.strip_prefix("--unset=") {
+                        env_unset_name(&mut env_assignments, &mut env_unset, name);
+                        continue;
+                    }
+                    if flag == "--unset" {
+                        if let Some(name) = argv.get(probe) {
+                            env_unset_name(&mut env_assignments, &mut env_unset, name);
+                            probe += 1;
+                        }
+                        continue;
+                    }
+                    // A cluster of short options (`-i`, `-0v`, `-iu NAME`, `-uNAME`).
+                    if let Some(cluster) = flag.strip_prefix('-').filter(|c| !c.starts_with('-')) {
+                        for (at, c) in cluster.char_indices() {
+                            match c {
+                                'i' => {
+                                    env_assignments.clear();
+                                    env_unset.clear();
+                                    env_cleared = true;
+                                }
+                                '0' | 'v' => {}
+                                'u' => {
+                                    let rest = &cluster[at + 1..];
+                                    if !rest.is_empty() {
+                                        env_unset_name(&mut env_assignments, &mut env_unset, rest);
+                                    } else if let Some(name) = argv.get(probe) {
+                                        env_unset_name(&mut env_assignments, &mut env_unset, name);
+                                        probe += 1;
+                                    }
+                                    break;
+                                }
+                                // An option this reader does not take apart: what it leaves set
+                                // is unknown, so nothing more is removed.
+                                _ => break,
+                            }
+                        }
                     }
                 }
                 if saw_env_option {
@@ -4604,6 +5032,8 @@ fn strip_wrappers_argv(
         opaque_inner_script,
         extra_scripts,
         env_assignments,
+        env_cleared,
+        env_unset,
         saw_nohup,
         stripped_wrapper,
         chdir_override,
@@ -4677,7 +5107,7 @@ fn is_lone_background_amp(bytes: &[u8], i: usize) -> bool {
 /// allowlisted redirection forms (`>`, `>>`, `<`, `2>&1`, `>&2`, `1>&2`, `>/dev/null`,
 /// `2>/dev/null`, `&>/dev/null`, `>/dev/stdout`, `>/dev/stderr`). Anything outside this subset
 /// floors at `shell.run` (85) while deeper analysis still runs to catch 90/95/101 escalations.
-fn is_in_simple_subset(command: &str) -> bool {
+pub(super) fn is_in_simple_subset(command: &str) -> bool {
     let bytes = command.as_bytes();
     // H3: Any control byte other than `\t` and `\n` (`\r`, `\f`, `\v`, NUL, ESC, DEL, etc.)
     // puts the command outside the simple subset -> floor 85.
@@ -6267,6 +6697,7 @@ fn classify_bash(
         ctx.scratch_root.as_deref(),
         start_cwd,
         ctx.oldpwd.as_deref(),
+        &ctx.inherited_env,
     ) {
         super::normalize::Split::Unread(super::normalize::Why::Syntax(error)) => {
             return unreadable(
@@ -6308,6 +6739,11 @@ fn classify_bash(
     let joined = flat.as_ref().map(|f| f.joined());
     let mut whole_ctx = ctx.clone();
     whole_ctx.pipe_name_spelled |= super::normalize::spells_process_pipe(command);
+    // A `bash -c '…'` the normalizer flattened in place runs in a shell of its own: an `unset`
+    // there would look like this shell's.
+    whole_ctx.line_runs_in_one_shell = is_in_simple_subset(command)
+        && !split_shell_segments(command).1
+        && !flat.as_ref().is_some_and(|f| f.nested_shell);
     whole_ctx.sure_first_cd = flat
         .as_ref()
         .and_then(|f| f.sure_cd.as_deref())
@@ -6333,7 +6769,7 @@ fn classify_bash(
     // Why the reader left the script unread, for an opaque part of the older reading it keeps.
     let mut reader_cause = None;
     if let Some((action_id, part, reason, cause)) = unsupported {
-        if whole.level < ALWAYS_HUMAN || whole.action_id == "unknown" {
+        if whole.level < ALWAYS_HUMAN || whole.action_id == UNKNOWN_ACTION {
             let opaque = cause.map(|c| (c, Some(command)));
             return unreadable_opaque(matrix, resolver, action_id, part, reason, opaque);
         }
@@ -6374,10 +6810,22 @@ fn classify_bash(
             // Each part is read on its own, from its text, whether it reads a pipe, whether it
             // held a line break, and where it runs: a part repeated in the same folder
             // (`rg foo src` 250 times) is read once.
-            type Seen<'a> =
-                HashMap<(&'a str, bool, Option<Option<&'a str>>, Option<PathBuf>), Range<usize>>;
+            // A part runs without what an earlier `unset` on the line surely removed, by the
+            // whole-command pass's rule (see `part_unsets` for why the parts may be trusted).
+            let unsets = part_unsets(f, whole_ctx.line_runs_in_one_shell);
+            type Seen<'a> = HashMap<
+                (
+                    &'a str,
+                    bool,
+                    Option<Option<&'a str>>,
+                    Option<PathBuf>,
+                    &'a [String],
+                ),
+                Range<usize>,
+            >;
             let mut seen: Seen<'_> = HashMap::new();
-            for p in &f.parts {
+            for (p, unset) in f.parts.iter().zip(&unsets) {
+                part_ctx.inherited_env = ctx.inherited_env.without(unset);
                 // Track `cd` so each part is placed where it runs (details only: the level
                 // comes from the whole command above).
                 if let Some(dir) = literal_cd_target(&p.text) {
@@ -6413,6 +6861,7 @@ fn classify_bash(
                     p.sep == "|",
                     p.line_breaks.then_some(p.semis.as_deref()),
                     part_ctx.cwd.clone(),
+                    unset.as_slice(),
                 );
                 if let Some(earlier) = seen.get(&key) {
                     parts.extend_from_within(earlier.clone());
@@ -6551,12 +7000,12 @@ fn classify_bash(
 
 /// The words of each command a shell request runs, as the part-by-part pass reads them
 /// (wrappers like `bash -c '…'` and `( … )` opened, redirects left out). `None` when the text
-/// cannot be split into parts.
-pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
+/// cannot be split into parts. `env` is the environment the agent's shell inherits.
+pub fn shell_part_argvs(command: &str, env: &InheritedEnv) -> Option<Vec<Vec<String>>> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    let flat = super::normalize::flatten(command, None, None)?;
+    let flat = super::normalize::flatten(command, None, None, env)?;
     Some(
         flat.parts
             .iter()
@@ -6579,12 +7028,13 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
 /// `/dev/null`: it is no file (the commands inside are parts of their own), and its `/dev/fd`
 /// spelling would read as a path through `/proc` on Linux, where `/dev/fd` is a link to
 /// `/proc/self/fd`. A line that spells the pipe's name itself keeps it, as it keeps
-/// `/dev/fd/63` or `/proc/self/fd/63` written out.
-pub fn shell_flat_text(command: &str) -> Option<String> {
+/// `/dev/fd/63` or `/proc/self/fd/63` written out. `env` is the environment the agent's shell
+/// inherits.
+pub fn shell_flat_text(command: &str, env: &InheritedEnv) -> Option<String> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    let joined = super::normalize::flatten(command, None, None)?.joined();
+    let joined = super::normalize::flatten(command, None, None, env)?.joined();
     Some(if super::normalize::spells_process_pipe(command) {
         joined
     } else {
@@ -6634,12 +7084,16 @@ pub fn shell_net_parts(command: &str, ctx: &MatchContext) -> Vec<crate::netscan:
         ctx.scratch_root.as_deref(),
         start,
         ctx.oldpwd.as_deref(),
+        &ctx.inherited_env,
     ) else {
         return Vec::new();
     };
     let matrix = super::shipped_matrix();
-    let rc =
-        crate::netscan::RcPaths::for_home(ctx.home_dir.as_deref(), ctx.xdg_config_home.as_deref());
+    let rc = crate::netscan::RcPaths::for_home(
+        ctx.home_dir.as_deref(),
+        ctx.xdg_config_home.as_deref(),
+        &ctx.inherited_env,
+    );
     flat.parts
         .iter()
         .filter_map(|p| {
@@ -6668,6 +7122,7 @@ pub fn shell_net_effects(command: &str, ctx: &MatchContext) -> Option<NetEffects
         ctx.scratch_root.as_deref(),
         start,
         ctx.oldpwd.as_deref(),
+        &ctx.inherited_env,
     )?;
     let matrix = super::shipped_matrix();
     let mut effects = NetEffects::default();
@@ -6929,12 +7384,17 @@ pub struct ShellPart {
 /// The commands a shell script runs, flattened as the matcher reads them before classifying
 /// (wrappers like `bash -c '…'` opened, loops and branches unrolled, heredoc bodies dropped).
 /// `cwd` is where the script starts. `None` when the text cannot be read part by part (it is
-/// then `unknown` to the matcher too).
-pub fn shell_parts(command: &str, cwd: Option<&Path>) -> Option<Vec<ShellPart>> {
+/// then `unknown` to the matcher too). `env` is the environment the agent's shell inherits.
+pub fn shell_parts(
+    command: &str,
+    cwd: Option<&Path>,
+    env: &InheritedEnv,
+) -> Option<Vec<ShellPart>> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    let super::normalize::Split::Parts(flat) = super::normalize::split(command, None, cwd) else {
+    let super::normalize::Split::Parts(flat) = super::normalize::split(command, None, cwd, env)
+    else {
         return None;
     };
     Some(
@@ -6974,12 +7434,16 @@ pub fn join_shell_parts<'a>(parts: impl IntoIterator<Item = (&'static str, &'a s
 /// #315's backslash check): the command with each heredoc that is only data taken out, so a
 /// body written to a file is never read as commands. A heredoc a program reads (`python3 -`,
 /// `bash`, `cat <<EOF | sh`) stays. `None` when the part-by-part pass does not read the
-/// command: the caller reads it as written, failing closed.
-pub fn shell_without_data_heredocs(command: &str) -> Option<super::DataHeredocs> {
+/// command: the caller reads it as written, failing closed. `env` is the environment the agent's
+/// shell inherits.
+pub fn shell_without_data_heredocs(
+    command: &str,
+    env: &InheritedEnv,
+) -> Option<super::DataHeredocs> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    super::normalize::without_data_heredocs(command)
+    super::normalize::without_data_heredocs(command, env)
 }
 
 /// The command as a plain list of simple commands (`;`, `&&`, `||`, `|`), as the part-by-part
@@ -6994,14 +7458,20 @@ pub fn shell_plain_list(command: &str) -> Option<Vec<super::PlainStage>> {
 /// Every commit or push a shell command makes, and the folder each runs in (`cd`, `git -C` and
 /// `env -C` followed from `cwd`), for the check that runs before a shell commit or push a
 /// person allowed. Wrappers (`bash -c '…'`, `eval`, `xargs`, `env -S`) are opened. `None` when
-/// the command can't be split into parts: the caller fails closed.
-pub fn shell_git_writes(command: &str, cwd: &Path) -> Option<Vec<ShellGitWrite>> {
+/// the command can't be split into parts: the caller fails closed. `env` is the environment the
+/// agent's shell inherits.
+pub fn shell_git_writes(
+    command: &str,
+    cwd: &Path,
+    env: &InheritedEnv,
+) -> Option<Vec<ShellGitWrite>> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut out = Vec::new();
         let mut other_work = false;
         collect_shell_git_writes(
             command,
             Some(cwd.to_path_buf()),
+            env,
             0,
             &mut other_work,
             &mut out,
@@ -7015,6 +7485,7 @@ pub fn shell_git_writes(command: &str, cwd: &Path) -> Option<Vec<ShellGitWrite>>
 fn collect_shell_git_writes(
     command: &str,
     cwd: Option<PathBuf>,
+    env: &InheritedEnv,
     depth: usize,
     other_work: &mut bool,
     out: &mut Vec<ShellGitWrite>,
@@ -7027,7 +7498,7 @@ fn collect_shell_git_writes(
         return None;
     }
     let matrix = super::shipped_matrix();
-    let flat = super::normalize::flatten(command, None, cwd.as_deref())?;
+    let flat = super::normalize::flatten(command, None, cwd.as_deref(), env)?;
     // A flattened cd can come from a conditional, subshell or nested shell. Only the same
     // literal cd in a simple, top-level list can set the directory for later commands.
     let literal_cds = flat
@@ -7042,7 +7513,9 @@ fn collect_shell_git_writes(
                     .iter()
                     .all(|stage| matches!(stage.sep, "" | ";" | "&&"))
         });
-    let mut here = cwd;
+    // A `GIT_…` variable the shell inherits may send every git command at another repository,
+    // index or config: no commit or push in the line is known to write here.
+    let mut here = cwd.filter(|_| !super::tracked::git_env_set(env));
     for (index, p) in flat.parts.iter().enumerate() {
         if let Some(dir) = literal_cd_target(&p.text) {
             let top_level = literal_cds.as_ref().is_some_and(|stages| {
@@ -7127,7 +7600,7 @@ fn collect_shell_git_writes(
             .iter()
             .chain(stripped.extra_scripts.iter())
         {
-            collect_shell_git_writes(inner, dir.clone(), depth + 1, other_work, out)?;
+            collect_shell_git_writes(inner, dir.clone(), env, depth + 1, other_work, out)?;
         }
         let Some(git_words) = git_argv(&stripped.argv) else {
             if (is_shell_binary(wrapper) || matches!(wrapper, "xargs" | "eval"))
@@ -7275,47 +7748,72 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
             }
         }
     }
+    let env = &ctx.inherited_env;
     if ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]
         .iter()
-        .any(|k| super::host_disk::var_os(k).is_some())
+        .any(|k| env.may_be_set(k))
     {
         return true;
     }
-    let env_path = |k: &str| {
-        super::host_disk::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+    // Every file any value the shell may see points git at (`None`: the variable unset or
+    // empty). Nothing known: a hook may run.
+    let paths = |k: &str| -> Option<Vec<Option<PathBuf>>> {
+        Some(
+            env.candidates(k)?
+                .into_iter()
+                .map(|v| v.filter(|v| !v.is_empty()).map(PathBuf::from))
+                .collect(),
+        )
     };
-    let home = ctx.home_dir.clone().or_else(|| env_path("HOME"));
+    let homes = match &ctx.home_dir {
+        Some(h) => Some(vec![Some(h.clone())]),
+        None => paths("HOME"),
+    };
+    let (Some(globals), Some(xdgs), Some(homes), Some(no_system), Some(systems)) = (
+        paths("GIT_CONFIG_GLOBAL"),
+        paths("XDG_CONFIG_HOME"),
+        homes,
+        env.candidates("GIT_CONFIG_NOSYSTEM"),
+        paths("GIT_CONFIG_SYSTEM"),
+    ) else {
+        return true;
+    };
     let mut files = vec![
         repo.common_dir.join("config"),
         repo.common_dir.join("config.worktree"),
         repo.git_dir.join("config.worktree"),
     ];
-    match env_path("GIT_CONFIG_GLOBAL") {
-        Some(g) => files.push(g),
-        None => {
-            if let Some(h) = &home {
-                files.push(h.join(".gitconfig"));
-            }
-            match (env_path("XDG_CONFIG_HOME"), &home) {
-                (Some(x), _) => files.push(x.join("git/config")),
-                (None, Some(h)) => files.push(h.join(".config/git/config")),
-                (None, None) => {}
+    for global in &globals {
+        match global {
+            Some(g) => files.push(g.clone()),
+            None => {
+                for home in homes.iter().flatten() {
+                    files.push(home.join(".gitconfig"));
+                }
+                for xdg in &xdgs {
+                    match xdg {
+                        Some(x) => files.push(x.join("git/config")),
+                        None => files
+                            .extend(homes.iter().flatten().map(|h| h.join(".config/git/config"))),
+                    }
+                }
             }
         }
     }
-    if super::host_disk::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
-        match env_path("GIT_CONFIG_SYSTEM") {
-            Some(s) => files.push(s),
-            None => files.extend(
-                [
-                    "/etc/gitconfig",
-                    "/usr/local/etc/gitconfig",
-                    "/opt/homebrew/etc/gitconfig",
-                ]
-                .map(PathBuf::from),
-            ),
+    // System config counts unless every value the shell may see sets `GIT_CONFIG_NOSYSTEM`.
+    if no_system.contains(&None) {
+        for system in &systems {
+            match system {
+                Some(s) => files.push(s.clone()),
+                None => files.extend(
+                    [
+                        "/etc/gitconfig",
+                        "/usr/local/etc/gitconfig",
+                        "/opt/homebrew/etc/gitconfig",
+                    ]
+                    .map(PathBuf::from),
+                ),
+            }
         }
     }
     files.iter().any(|f| match super::host_disk::read(f) {
@@ -7517,7 +8015,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
     });
     let shape_subcommand_given = shape.subcommand.is_some();
     let fallback = matches!(cls.matched_by, MatchedBy::Fallback)
-        && (is_r3_fallback_action(&cls.action_id) || cls.action_id == "unknown");
+        && (is_r3_fallback_action(&cls.action_id) || cls.action_id == UNKNOWN_ACTION);
     // An env prefix or an elevated wrapper disqualifies the map but is not opaque: it keeps the
     // fallback's own level. Only text the pass cannot read (eval, `sh -c "$X"`, grammar it
     // refuses) is `shell.opaque`.
@@ -7530,7 +8028,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
             .action_by_id(SHELL_OPAQUE)
             .map_or(cls.level, |a| a.level)
             .max(cls.level);
-        let id = if lvl > cls.level || cls.action_id != "unknown" {
+        let id = if lvl > cls.level || cls.action_id != UNKNOWN_ACTION {
             SHELL_OPAQUE.to_owned()
         } else {
             cls.action_id.clone()
@@ -7545,7 +8043,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
         )
     {
         (cls.action_id.clone(), cls.level, ACTION_MISSING.to_owned())
-    } else if cls.action_id == "unknown" {
+    } else if cls.action_id == UNKNOWN_ACTION {
         // Where it runs or what it touches is unknown (a `cd` to a computed folder): 101.
         (cls.action_id.clone(), cls.level, "unknown".to_owned())
     } else if fallback {
@@ -7636,7 +8134,12 @@ fn evaluate_env_assignments(
 ) -> Option<Classification> {
     let mut best: Option<Classification> = None;
     let mut consider = |c: Classification| {
-        if best.as_ref().is_none_or(|b| c.level > b.level) {
+        if best.as_ref().is_none_or(|b| {
+            c.level > b.level
+                || (c.level == b.level
+                    && c.action_id == "fs.read.secrets"
+                    && b.action_id != "fs.read.secrets")
+        }) {
             best = Some(c);
         }
     };
@@ -8559,7 +9062,12 @@ fn classify_bash_within(
 
     let mut best: Option<Classification> = None;
     let mut consider = |c: Classification| {
-        if best.as_ref().is_none_or(|b| c.level > b.level) {
+        if best.as_ref().is_none_or(|b| {
+            c.level > b.level
+                || (c.level == b.level
+                    && c.action_id == "fs.read.secrets"
+                    && b.action_id != "fs.read.secrets")
+        }) {
             best = Some(c);
         }
     };
@@ -8636,7 +9144,7 @@ fn classify_bash_within(
         );
     }
 
-    let (segments, _saw_background_amp) = split_shell_segments(effective_cmd);
+    let (segments, saw_background_amp) = split_shell_segments(effective_cmd);
     if segments.len() > MAX_BASH_SEGMENTS {
         return oversize(matrix, resolver, "more than 256 commands");
     }
@@ -8762,9 +9270,22 @@ fn classify_bash_within(
         .iter()
         .all(|(_, sep)| matches!(sep, SegmentSep::Start | SegmentSep::And | SegmentSep::Pipe));
     let mut cd_count: usize = 0;
+    // `unset NAME` removes the name for the parts after it only where it surely ran in this
+    // shell: a line of plain commands (no group, subshell, loop, condition or background) run
+    // one after the other (`;`, `&&`).
+    let unset_before = if ctx.line_runs_in_one_shell
+        && in_simple_subset
+        && !saw_background_amp
+        && fn_defs.is_empty()
+    {
+        names_surely_unset_before(&prepared_segments)
+    } else {
+        vec![Vec::new(); prepared_segments.len()]
+    };
 
     for (seg_idx, (seg_clean, sep_before)) in prepared_segments.iter().enumerate() {
         let is_pipe_rhs = *sep_before == SegmentSep::Pipe;
+        current_ctx.inherited_env = ctx.inherited_env.without(&unset_before[seg_idx]);
         let mut s1_floor: Option<Classification> = None;
 
         // Track `cd` / `pushd` / `popd` (including env prefixes, `env cd`, `--`, `-`, `~-`,
@@ -9871,10 +10392,13 @@ fn record_segment_side_effects<F: FnMut(Classification)>(
     // `declare`/`typeset`/`local`, or `printf -v`) taints the cwd/home model for all later
     // segments so `$PWD/...` or `~/...` deletes/writes escalate to 101 rather than staying at 85.
     let mut taint_var = |name: &str| {
-        if matches!(name, "PWD" | "OLDPWD" | "CDPATH") {
+        if ["PWD", "OLDPWD", "CDPATH"]
+            .iter()
+            .any(|n| super::inherited_env::same_name(name, n))
+        {
             current_ctx.pwd_tainted = true;
             current_ctx.cwd = Some(PathBuf::from("/__tamma_outside_unknown__"));
-        } else if name == "HOME" {
+        } else if super::inherited_env::same_name(name, "HOME") {
             current_ctx.home_tainted = true;
         }
     };
@@ -9967,6 +10491,12 @@ struct DirChangeResult {
     input_targets: Vec<String>,
 }
 
+/// Whether `cd` goes to `target` without looking in `$CDPATH`: `.`, `..` and folders that start
+/// with one (the normalizer's rule).
+fn cdpath_skips(target: &str) -> bool {
+    target == "." || target == ".." || target.starts_with("./") || target.starts_with("../")
+}
+
 /// Tracks `cd`, `pushd`, `popd`, `builtin cd`, `command cd`, `env cd`, `VAR=val cd`, `cd -- <dir>`,
 /// `cd -`, `cd ~-` across compound shell segments. Returns `Some(DirChangeResult)` if this segment
 /// was a directory-change statement.
@@ -9983,11 +10513,12 @@ fn try_apply_dir_change(
     }
     let mut i = 0usize;
     let mut stripped_envs: Vec<(String, String)> = Vec::new();
-    let mut cdpath_non_empty = false;
+    // A relative folder is looked up in an inherited `CDPATH` first: the `cd` may land outside.
+    let mut cdpath_non_empty = current_ctx.inherited_env.may_be_non_empty("CDPATH");
     while i < tokens.len() {
         if let Some((k, v)) = split_env_assignment(&tokens[i]) {
             if i + 1 < tokens.len() {
-                if k == "CDPATH" && !v.is_empty() {
+                if super::inherited_env::same_name(k, "CDPATH") && !v.is_empty() {
                     cdpath_non_empty = true;
                 }
                 stripped_envs.push((k.to_owned(), v.to_owned()));
@@ -10003,7 +10534,7 @@ fn try_apply_dir_change(
                     && (tokens[probe].starts_with('-') || is_env_assignment(&tokens[probe]))
                 {
                     if let Some((k, v)) = split_env_assignment(&tokens[probe]) {
-                        if k == "CDPATH" && !v.is_empty() {
+                        if super::inherited_env::same_name(k, "CDPATH") && !v.is_empty() {
                             cdpath_non_empty = true;
                         }
                         env_pairs.push((k.to_owned(), v.to_owned()));
@@ -10140,7 +10671,7 @@ fn try_apply_dir_change(
         || target == "~+"
         || target.starts_with("~-/")
         || target.starts_with('+')
-        || ((cdpath_non_empty || current_ctx.pwd_tainted)
+        || (((cdpath_non_empty && !cdpath_skips(target)) || current_ctx.pwd_tainted)
             && !target.starts_with('/')
             && !target.starts_with('~'))
     {
@@ -12170,8 +12701,9 @@ fn walk_for_escaping_symlinks(
     };
 
     let walk_deadline = ctx.eval_state.lock().ok().map(|mut s| {
-        *s.walk_deadline
+        s.walk_deadline
             .get_or_insert_with(|| ctx.walk_deadline_from_now())
+            .clone()
     });
 
     let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
@@ -12232,9 +12764,16 @@ fn walk_for_escaping_symlinks(
                 };
                 for entry in entries.flatten() {
                     visited_entries += 1;
+                    let over_count = visited_entries > MAX_SYMLINK_WALK_ENTRIES;
+                    // Time is noted only when it alone stops the walk: no escape found yet (that
+                    // one stands whatever the clock says). The clock is read at 256 and 512
+                    // entries, never past the cap: the walk stops at 513.
                     let timed_out = (visited_entries & 255) == 0
-                        && walk_deadline.is_some_and(|d| std::time::Instant::now() >= d);
-                    if visited_entries > MAX_SYMLINK_WALK_ENTRIES || timed_out {
+                        && walk_deadline.as_ref().is_some_and(WalkDeadline::passed);
+                    if timed_out && root_outcome == SymlinkWalkOutcome::Clean {
+                        ctx.note_out_of_time(OutOfTime::LinkWalk);
+                    }
+                    if over_count || timed_out {
                         if root_outcome == SymlinkWalkOutcome::Clean {
                             root_outcome = SymlinkWalkOutcome::Outside;
                         }
@@ -12343,6 +12882,19 @@ pub fn is_sensitive_path(path: &Path) -> bool {
     is_sensitive_file_path(path)
 }
 
+/// [`is_sensitive_path`] for a path as the system opens it, judged from `root` down. The path
+/// is placed as the matcher places it (on Windows one spelling, `..` resolved, and the trailing
+/// dots and spaces Windows drops removed). When it lies below `root`, only its part below
+/// `root` is judged, so a checkout kept under a folder such as `.aws` is not all secret. A path
+/// outside `root`, or with no `root`, is judged whole.
+pub fn is_sensitive_path_below(path: &Path, root: Option<&Path>) -> bool {
+    let placed = normalize_path(path);
+    match root.and_then(|root| plat_path::below(&placed, &normalize_path(root))) {
+        Some(rel) => is_sensitive_file_path(Path::new(&rel)),
+        None => is_sensitive_file_path(&placed),
+    }
+}
+
 /// Scans a searched directory (used by native `Grep` / `Glob` tools) for reachable sensitive
 /// files, hard-linked / non-regular files in read roots, and escaping symlinks.
 ///
@@ -12426,7 +12978,12 @@ fn is_sensitive_file_path(path: &Path) -> bool {
         }
     }
     // The folder rules are the shared list's, so a folder cannot be secret here only.
-    tamma_sensitive_paths::secret_place(path)
+    if cfg!(windows) {
+        let cleaned = windows_path_for_protection(path);
+        tamma_sensitive_paths::secret_place(&cleaned)
+    } else {
+        tamma_sensitive_paths::secret_place(path)
+    }
 }
 
 /// Returns true if a `.gitignore` / `.git/info/exclude` file may contain a `!` negation rule
@@ -12537,14 +13094,15 @@ fn walk_single_root_for_sensitive_files(
         .lock()
         .ok()
         .map(|mut s| {
-            let deadline = *s
+            let deadline = s
                 .walk_deadline
-                .get_or_insert_with(|| ctx.walk_deadline_from_now());
+                .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone();
             (s.total_tree_walk_entries, deadline)
         })
         .unwrap_or_else(|| (0, ctx.walk_deadline_from_now()));
 
-    if prior_entries >= entry_cap || std::time::Instant::now() >= walk_deadline {
+    if prior_entries >= entry_cap || ctx.note_if_past(&walk_deadline, OutOfTime::FolderWalk) {
         if let Ok(mut s) = ctx.eval_state.lock() {
             s.tree_walk_cache.insert(
                 (root_key, follow_links, skip_dotfiles),
@@ -12569,7 +13127,10 @@ fn walk_single_root_for_sensitive_files(
         for entry in entries.flatten() {
             local_entries += 1;
             let over_count = prior_entries.saturating_add(local_entries) > entry_cap;
-            let timed_out = (local_entries & 63) == 0 && std::time::Instant::now() >= walk_deadline;
+            // Time is noted only when it alone stops the walk, not past the entry cap.
+            let timed_out = !over_count
+                && (local_entries & 63) == 0
+                && ctx.note_if_past(&walk_deadline, OutOfTime::FolderWalk);
             if over_count || timed_out {
                 outcome = TreeWalkOutcome::OverBudget;
                 break 'bfs;
@@ -12981,7 +13542,7 @@ fn walk_recursive_search_targets(
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
     let home_norm = ctx.home_dir.as_deref().map(normalize_path);
     let rg_inspects_hidden = cmd0 != "rg"
-        || super::host_disk::var_os("RIPGREP_CONFIG_PATH").is_some_and(|v| !v.is_empty())
+        || ctx.inherited_env.may_be_non_empty("RIPGREP_CONFIG_PATH")
         || argv
             .iter()
             .skip(1)
@@ -14495,7 +15056,9 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::InlineData => !value.starts_with('@'),
             ArgKind::CurlWriteOut => super::local_hosts::curl_write_out_is_safe(value),
             ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
-            ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
+            ArgKind::LocalVarName => {
+                super::normalize::assignment_is_local(value, &self.eff_ctx.inherited_env)
+            }
             ArgKind::InertEnvAssignment => super::command_map::inert_env_assignment(value),
             ArgKind::TestOperand => !value.starts_with('-'),
         }
@@ -14572,12 +15135,12 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 .is_none()
             }
             FormGuard::RejectRecursiveSecretWalkRgDotfiles => {
-                if self
-                    .cmd_env
-                    .iter()
-                    .any(|(k, v)| k == "RIPGREP_CONFIG_PATH" && !v.is_empty())
-                    || super::host_disk::var_os("RIPGREP_CONFIG_PATH")
-                        .is_some_and(|v| !v.is_empty())
+                if self.cmd_env.iter().any(|(k, v)| {
+                    super::inherited_env::same_name(k, "RIPGREP_CONFIG_PATH") && !v.is_empty()
+                }) || self
+                    .eff_ctx
+                    .inherited_env
+                    .may_be_non_empty("RIPGREP_CONFIG_PATH")
                 {
                     return false;
                 }
@@ -14883,6 +15446,14 @@ fn classify_bash_segment_inner(
         *unknown = Unknown::Nothing;
     }
 
+    // `env -i` / `env -u NAME`: the command inherits nothing, or not those names, from the shell.
+    let env_cleared_ctx_owned = command_inherited_env(&stripped, &ctx.inherited_env).map(|env| {
+        let mut c = ctx.clone();
+        c.inherited_env = env;
+        c
+    });
+    let ctx = env_cleared_ctx_owned.as_ref().unwrap_or(ctx);
+
     // Apply `env -C DIR` / `env --chdir DIR` override before git global option peeling and all
     // path resolution so `env -C ~ rm -rf Documents` / `env -C ~ sed -i 1d .zshrc` resolve in DIR.
     let env_chdir_ctx_owned = stripped.chdir_override.as_deref().map(|dir| {
@@ -14941,6 +15512,7 @@ fn classify_bash_segment_inner(
             && super::local_hosts::curlrc_has_dangerous_directives(
                 eff_ctx.home_dir.as_deref(),
                 eff_ctx.xdg_config_home.as_deref(),
+                &eff_ctx.inherited_env,
             )
         {
             ha.unclassifiable = true;
@@ -14950,6 +15522,7 @@ fn classify_bash_segment_inner(
             && super::local_hosts::wgetrc_has_dangerous_directives(
                 eff_ctx.home_dir.as_deref(),
                 eff_ctx.xdg_config_home.as_deref(),
+                &eff_ctx.inherited_env,
             )
         {
             ha.unclassifiable = true;
@@ -15263,6 +15836,7 @@ fn classify_bash_segment_inner(
             let rc = crate::netscan::RcPaths::for_home(
                 eff_ctx.home_dir.as_deref(),
                 eff_ctx.xdg_config_home.as_deref(),
+                &eff_ctx.inherited_env,
             );
             crate::netscan::scan(argv, &eff_ctx.net, &rc)
         })
@@ -17513,12 +18087,13 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
-    if std::time::Instant::now() >= walk_deadline {
+    if ctx.note_if_past(&walk_deadline, OutOfTime::GitRefsRead) {
         if let Ok(mut s) = ctx.eval_state.lock() {
             s.git_packed_refs_cache
                 .insert(repo.common_dir.clone(), None);
@@ -17536,7 +18111,9 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
             .and_then(|content| {
                 let mut refs = HashSet::new();
                 for (line_idx, line) in content.lines().enumerate() {
-                    if (line_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
+                    if (line_idx & 1023) == 0
+                        && ctx.note_if_past(&walk_deadline, OutOfTime::GitRefsRead)
+                    {
                         return None;
                     }
                     let t = line.trim();
@@ -17572,7 +18149,8 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
 /// and inline keys on the same line after `[section]` headers. Fails closed (`true`) on
 /// non-`NotFound` I/O errors (or any `NotFound` when `require_exists` is true), size >
 /// `MAX_GIT_CONFIG_BYTES` (1 MiB), entry count > `MAX_GIT_CONFIG_ENTRIES` (10k),
-/// `[include]`/`[includeIf]` sections, malformed headers/lines, or exceeding the 150ms deadline.
+/// `[include]`/`[includeIf]` sections, malformed headers/lines, or exceeding the 150ms deadline
+/// ([`GitConfigRead::TimedOut`], told apart so only a real time-out is reported as one).
 fn parse_git_config_into(
     path: &Path,
     collect_remotes: bool,
@@ -17580,8 +18158,8 @@ fn parse_git_config_into(
     remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
     instead_of: &mut Vec<(String, String)>,
     push_instead_of: &mut Vec<(String, String)>,
-    walk_deadline: std::time::Instant,
-) -> bool {
+    walk_deadline: &WalkDeadline,
+) -> GitConfigRead {
     const MAX_GIT_CONFIG_LINE_BYTES: usize = 64 * 1024;
 
     enum Section {
@@ -17591,27 +18169,33 @@ fn parse_git_config_into(
     }
 
     if path == Path::new("/dev/null") {
-        return false;
+        return GitConfigRead::Clean;
     }
-    if std::time::Instant::now() >= walk_deadline {
-        return true;
+    if walk_deadline.passed() {
+        return GitConfigRead::TimedOut;
     }
     let meta = match super::host_disk::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return require_exists,
-        Err(_) => return true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if require_exists {
+                GitConfigRead::FailedClosed
+            } else {
+                GitConfigRead::Clean
+            }
+        }
+        Err(_) => return GitConfigRead::FailedClosed,
         Ok(m) => m,
     };
     // Real git warns and treats a directory in `GIT_CONFIG_GLOBAL` / optional global config
     // as empty rather than aborting; required repo `.git/config` or non-regular files (FIFOs,
     // sockets, oversized files) still fail closed.
     if meta.is_dir() && !require_exists {
-        return false;
+        return GitConfigRead::Clean;
     }
     if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
-        return true;
+        return GitConfigRead::FailedClosed;
     }
     let Ok(raw_content) = super::read_meter::read_to_string(path) else {
-        return true;
+        return GitConfigRead::FailedClosed;
     };
     // L5: Strip leading UTF-8 BOM (`\u{feff}`) before parsing.
     let content = raw_content.strip_prefix('\u{feff}').unwrap_or(&raw_content);
@@ -17621,8 +18205,8 @@ fn parse_git_config_into(
     let mut pending = String::new();
     let mut continuing = false;
     for (phys_idx, phys) in content.lines().enumerate() {
-        if (phys_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
-            return true;
+        if (phys_idx & 1023) == 0 && walk_deadline.passed() {
+            return GitConfigRead::TimedOut;
         }
         if !continuing {
             let trimmed_start = phys.trim_start();
@@ -17637,32 +18221,32 @@ fn parse_git_config_into(
         if trailing_bs % 2 == 1 {
             pending.push_str(&phys[..phys.len() - 1]);
             if pending.len() > MAX_GIT_CONFIG_LINE_BYTES {
-                return true;
+                return GitConfigRead::FailedClosed;
             }
             continuing = true;
         } else if continuing {
             pending.push_str(phys);
             if pending.len() > MAX_GIT_CONFIG_LINE_BYTES {
-                return true;
+                return GitConfigRead::FailedClosed;
             }
             logical_lines.push(std::mem::take(&mut pending));
             continuing = false;
         } else {
             if phys.len() > MAX_GIT_CONFIG_LINE_BYTES {
-                return true;
+                return GitConfigRead::FailedClosed;
             }
             logical_lines.push(phys.to_owned());
         }
     }
     if continuing {
         // Dangling trailing backslash at EOF -> fail closed.
-        return true;
+        return GitConfigRead::FailedClosed;
     }
 
     let mut section = Section::None;
     for (line_idx, line) in logical_lines.iter().enumerate() {
-        if (line_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
-            return true;
+        if (line_idx & 1023) == 0 && walk_deadline.passed() {
+            return GitConfigRead::TimedOut;
         }
         let mut rem = line.trim();
         while !rem.is_empty() {
@@ -17671,7 +18255,7 @@ fn parse_git_config_into(
             }
             if rem.starts_with('[') {
                 let Some(close_idx) = find_git_config_section_close(rem) else {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 };
                 let inner = rem[1..close_idx].trim();
                 rem = rem[close_idx + 1..].trim();
@@ -17681,19 +18265,19 @@ fn parse_git_config_into(
                     .unwrap_or(inner.len());
                 let sec_head = &inner[..head_end];
                 if sec_head.is_empty() {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 }
                 if sec_head.eq_ignore_ascii_case("include")
                     || sec_head.eq_ignore_ascii_case("includeif")
                 {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 }
                 let rest = &inner[head_end..];
                 let subsection: Option<String> = if rest.is_empty() {
                     None
                 } else if let Some(dot_sub) = rest.strip_prefix('.') {
                     if dot_sub.is_empty() {
-                        return true;
+                        return GitConfigRead::FailedClosed;
                     }
                     Some(dot_sub.to_ascii_lowercase())
                 } else if rest.chars().next().is_some_and(char::is_whitespace) {
@@ -17702,12 +18286,12 @@ fn parse_git_config_into(
                         None
                     } else {
                         let Some(sub) = parse_git_config_quoted_subsection(r) else {
-                            return true;
+                            return GitConfigRead::FailedClosed;
                         };
                         Some(sub)
                     }
                 } else {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 };
                 if let Some(sub) = subsection {
                     if collect_remotes && sec_head.eq_ignore_ascii_case("remote") {
@@ -17719,7 +18303,7 @@ fn parse_git_config_into(
                 }
                 if remotes.len() + instead_of.len() + push_instead_of.len() > MAX_GIT_CONFIG_ENTRIES
                 {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 }
                 continue;
             }
@@ -17728,10 +18312,10 @@ fn parse_git_config_into(
             if let Some((key_raw, val_raw)) = rem.split_once('=') {
                 let key = key_raw.trim();
                 if !is_valid_git_config_key(key) {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 }
                 let Some(val) = parse_git_config_value(val_raw) else {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 };
                 if !val.is_empty() {
                     match &section {
@@ -17755,7 +18339,7 @@ fn parse_git_config_into(
                     if remotes.len() + instead_of.len() + push_instead_of.len()
                         > MAX_GIT_CONFIG_ENTRIES
                     {
-                        return true;
+                        return GitConfigRead::FailedClosed;
                     }
                 }
                 break;
@@ -17764,13 +18348,13 @@ fn parse_git_config_into(
                 // validate key name; fail closed on malformed non-key lines.
                 let key_part = rem.split(['#', ';']).next().unwrap_or(rem).trim();
                 if !is_valid_git_config_key(key_part) {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 }
                 break;
             }
         }
     }
-    false
+    GitConfigRead::Clean
 }
 
 /// System gitconfig paths inspected for `url.<base>.insteadOf` / `pushInsteadOf` rewrites (L6).
@@ -17782,11 +18366,48 @@ const SYSTEM_GIT_CONFIG_PATHS: &[&str] = &[
     "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig",
 ];
 
-fn env_override_value(cmd_env: &[(String, String)], key: &str) -> Option<String> {
-    if let Some((_, v)) = cmd_env.iter().rev().find(|(k, _)| k == key) {
-        return Some(v.clone());
+/// Every value `key` may hold for the command: the one its own prefix sets, or else each value the
+/// agent's shell may see (`env`), `None` among them when it may be unset. `None` when that cannot
+/// be told: nothing is known of the shell's environment, or a value it may see is not UTF-8 (git
+/// reads it as bytes, so treating it as unset could miss a file or rule git honours).
+fn env_override_values(
+    cmd_env: &[(String, String)],
+    key: &str,
+    env: &InheritedEnv,
+) -> Option<Vec<Option<String>>> {
+    let (given, exact) = line_values(cmd_env, key);
+    let mut out: Vec<Option<String>> = given.into_iter().map(|v| Some(v.to_owned())).collect();
+    if exact {
+        return Some(out);
     }
-    super::host_disk::var(key).ok()
+    // Only another spelling on the line (Windows, where `git_dir=…` is `GIT_DIR`): the line's
+    // value may be the one the program sees, or the inherited one may.
+    for v in env.candidates(key)? {
+        let v = match v {
+            None => None,
+            Some(v) => Some(v.to_str()?.to_owned()),
+        };
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    Some(out)
+}
+
+/// What the line's own `NAME=val` give `name`: the last value of each spelling the platform
+/// takes for it ([`super::inherited_env::same_name`]), and whether one is spelled exactly so
+/// (which then holds, as the program gets it).
+fn line_values<'a>(cmd_env: &'a [(String, String)], name: &str) -> (Vec<&'a str>, bool) {
+    let mut by_spelling: std::collections::BTreeMap<&str, &str> = Default::default();
+    for (k, v) in cmd_env {
+        if super::inherited_env::same_name(k, name) {
+            by_spelling.insert(k, v);
+        }
+    }
+    if let Some(v) = by_spelling.get(name) {
+        return (vec![v], true);
+    }
+    (by_spelling.into_values().collect(), false)
 }
 
 fn git_env_bool_is_true(val: &str) -> bool {
@@ -17804,19 +18425,173 @@ fn git_env_bool_is_true(val: &str) -> bool {
     true
 }
 
+/// The system, global and XDG config files git may read for a command (`require_exists`
+/// beside each), for every value of `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`,
+/// `GIT_CONFIG_GLOBAL`, `HOME` and `XDG_CONFIG_HOME` the shell may see. `None` (fail closed) when
+/// one cannot be told or a path cannot be placed.
+fn git_config_files_for_env(
+    cmd_env: &[(String, String)],
+    ctx: &MatchContext,
+    base_dir: Option<&Path>,
+    paths: &mut Vec<(PathBuf, bool)>,
+) -> Option<()> {
+    let env = &ctx.inherited_env;
+    let place = |paths: &mut Vec<(PathBuf, bool)>, value: &str, require_exists: bool| {
+        let rp = resolve_logical_path_for_ctx(value, base_dir, ctx);
+        if rp.unplaceable {
+            return None;
+        }
+        paths.push((rp.path, require_exists));
+        Some(())
+    };
+    // 1. System gitconfig(s): `GIT_CONFIG_SYSTEM` overrides `GIT_CONFIG_NOSYSTEM` and the
+    //    default paths.
+    let mut default_system = false;
+    for sys_val in env_override_values(cmd_env, "GIT_CONFIG_SYSTEM", env)? {
+        match sys_val {
+            Some(v) if !v.is_empty() => place(paths, &v, true)?,
+            Some(_) => {}
+            None => {
+                for no_system in env_override_values(cmd_env, "GIT_CONFIG_NOSYSTEM", env)? {
+                    default_system |= !no_system.is_some_and(|v| git_env_bool_is_true(&v));
+                }
+            }
+        }
+    }
+    if default_system {
+        for p in SYSTEM_GIT_CONFIG_PATHS {
+            paths.push((PathBuf::from(p), false));
+        }
+    }
+
+    // 2. Global gitconfig(s): `GIT_CONFIG_GLOBAL` overrides `~/.gitconfig` + XDG `git/config`.
+    // L9: A missing (`NotFound`) `GIT_CONFIG_GLOBAL` file counts as empty (matches real git),
+    // while non-`NotFound` I/O errors, directories, > 1 MiB, `[include]`, or bad syntax fail
+    // closed.
+    let mut home_files = false;
+    for glob_val in env_override_values(cmd_env, "GIT_CONFIG_GLOBAL", env)? {
+        match glob_val {
+            Some(v) if !v.is_empty() => place(paths, &v, false)?,
+            Some(_) => {}
+            None => home_files = true,
+        }
+    }
+    let Some(home) = ctx.home_dir.as_ref().filter(|_| home_files) else {
+        return Some(());
+    };
+    paths.push((home.join(".gitconfig"), false));
+    // Respect `$XDG_CONFIG_HOME` only when `ctx.home_dir` is the agent shell's home (or when
+    // explicitly set in `cmd_env`), so tests with an isolated fake `home_dir` read
+    // `<fake_home>/.config/git/config` instead of the developer's ambient XDG config.
+    let (cmd_xdg, exact) = line_values(cmd_env, "XDG_CONFIG_HOME");
+    let mut line_set = false;
+    for xdg in cmd_xdg.into_iter().filter(|v| !v.is_empty()) {
+        let rp = resolve_logical_path_for_ctx(xdg, base_dir, ctx);
+        if rp.unplaceable {
+            return None;
+        }
+        paths.push((rp.path.join("git/config"), false));
+        line_set = true;
+    }
+    // Spelled exactly so, the line's value is the one git sees; another spelling (Windows) may
+    // or may not be, so the inherited folders are read too.
+    if line_set && exact {
+        return Some(());
+    }
+    let xdg_values = env.candidates("XDG_CONFIG_HOME")?;
+    let shell_homes: Vec<&std::ffi::OsStr> = env
+        .candidates("HOME")?
+        .into_iter()
+        .chain(env.candidates("USERPROFILE")?)
+        .flatten()
+        .collect();
+    let default_xdg = home.join(".config/git/config");
+    if !shell_homes.is_empty()
+        && !shell_homes
+            .iter()
+            .any(|h| &canonicalize_if_exists(PathBuf::from(h)) == home)
+    {
+        paths.push((default_xdg, false));
+        return Some(());
+    }
+    for xdg in xdg_values {
+        paths.push((
+            xdg.filter(|v| !v.is_empty()).map_or_else(
+                || default_xdg.clone(),
+                |v| PathBuf::from(v).join("git/config"),
+            ),
+            false,
+        ));
+    }
+    Some(())
+}
+
+/// L8: the `url.*.insteadOf` / `pushInsteadOf` rules `GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_n`
+/// / `GIT_CONFIG_VALUE_n` add for the command. `None` (fail closed) for `GIT_CONFIG_PARAMETERS`
+/// that may be set, a malformed count, an include, a value that cannot be told, or a variable the
+/// shell may see more than one value of.
+fn git_config_env_rules(
+    cmd_env: &[(String, String)],
+    env: &InheritedEnv,
+    rules: &mut GitGlobalUrlRules,
+) -> Option<()> {
+    if env_override_values(cmd_env, "GIT_CONFIG_PARAMETERS", env)?
+        .iter()
+        .flatten()
+        .any(|v| !v.trim().is_empty())
+    {
+        return None;
+    }
+    let one = |key: &str| -> Option<Option<String>> {
+        match env_override_values(cmd_env, key, env)?.as_slice() {
+            [value] => Some(value.clone()),
+            _ => None,
+        }
+    };
+    let Some(count_raw) = one("GIT_CONFIG_COUNT")? else {
+        return Some(());
+    };
+    let trimmed = count_raw.trim();
+    if trimmed.is_empty() {
+        return Some(());
+    }
+    let count = trimmed.parse::<usize>().ok().filter(|c| *c <= 256)?;
+    for idx in 0..count {
+        let key = one(&format!("GIT_CONFIG_KEY_{idx}"))??;
+        let val = one(&format!("GIT_CONFIG_VALUE_{idx}"))??;
+        let kl = key.to_ascii_lowercase();
+        if kl == "include.path" || kl.starts_with("includeif.") {
+            return None;
+        }
+        if kl.starts_with("url.") && !val.is_empty() {
+            if kl.ends_with(".insteadof") && key.len() > "url..insteadof".len() {
+                let base = &key[4..key.len() - ".insteadof".len()];
+                rules.instead_of.push((val, base.to_owned()));
+            } else if kl.ends_with(".pushinsteadof") && key.len() > "url..pushinsteadof".len() {
+                let base = &key[4..key.len() - ".pushinsteadof".len()];
+                rules.push_instead_of.push((val, base.to_owned()));
+            }
+        }
+    }
+    Some(())
+}
+
 /// L3 + L4 + L5 + L6: Loads system gitconfigs, global `~/.gitconfig`, and XDG `git/config` for
 /// `insteadOf`/`pushInsteadOf` rules, honouring `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_SYSTEM`, and
-/// `GIT_CONFIG_GLOBAL` (from command env prefix or process env). Cached once per classification
-/// when no command-local git config env override is present.
+/// `GIT_CONFIG_GLOBAL` (from command env prefix or the inherited env). Cached once per
+/// classification when no command-local git config env override is present.
 fn load_global_git_url_rules(
     cmd_env: &[(String, String)],
     ctx: &MatchContext,
 ) -> GitGlobalUrlRules {
+    // Names compared as the platform does, like the values themselves ([`line_values`]).
     let has_cmd_override = cmd_env.iter().any(|(k, _)| {
+        let k = super::inherited_env::key(std::ffi::OsStr::new(k));
+        let k = k.to_string_lossy();
         k.starts_with("GIT_CONFIG_KEY_")
             || k.starts_with("GIT_CONFIG_VALUE_")
             || matches!(
-                k.as_str(),
+                &*k,
                 "GIT_CONFIG_NOSYSTEM"
                     | "GIT_CONFIG_SYSTEM"
                     | "GIT_CONFIG_GLOBAL"
@@ -17826,13 +18601,12 @@ fn load_global_git_url_rules(
                     | "HOME"
             )
     });
+    let base_dir = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
     if !has_cmd_override {
-        if let Some(hit) = ctx
-            .eval_state
-            .lock()
-            .ok()
-            .and_then(|s| s.git_global_url_rules_cache.clone())
-        {
+        if let Some(hit) = ctx.eval_state.lock().ok().and_then(|s| {
+            let (env, base, rules) = s.git_global_url_rules_cache.as_ref()?;
+            (*env == ctx.inherited_env && base.as_deref() == base_dir).then(|| rules.clone())
+        }) {
             return hit;
         }
     }
@@ -17842,79 +18616,20 @@ fn load_global_git_url_rules(
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
     let mut rules = GitGlobalUrlRules::default();
     let mut dummy_remotes = BTreeMap::new();
     let mut paths: Vec<(PathBuf, bool)> = Vec::new();
-    let base_dir = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
 
-    // 1. System gitconfig(s): `GIT_CONFIG_SYSTEM` overrides `GIT_CONFIG_NOSYSTEM` and default paths.
-    if let Some(sys_val) = env_override_value(cmd_env, "GIT_CONFIG_SYSTEM") {
-        if !sys_val.is_empty() {
-            let rp = resolve_logical_path_for_ctx(&sys_val, base_dir, ctx);
-            if rp.unplaceable {
-                rules.failed_closed = true;
-            } else {
-                paths.push((rp.path, true));
-            }
-        }
-    } else {
-        let no_system = env_override_value(cmd_env, "GIT_CONFIG_NOSYSTEM")
-            .is_some_and(|v| git_env_bool_is_true(&v));
-        if !no_system {
-            for p in SYSTEM_GIT_CONFIG_PATHS {
-                paths.push((PathBuf::from(p), false));
-            }
-        }
-    }
-
-    // 2. Global gitconfig(s): `GIT_CONFIG_GLOBAL` overrides `~/.gitconfig` + XDG `git/config`.
-    // L9: A missing (`NotFound`) `GIT_CONFIG_GLOBAL` file counts as empty (matches real git),
-    // while non-`NotFound` I/O errors, directories, > 1 MiB, `[include]`, or bad syntax fail closed.
-    if let Some(glob_val) = env_override_value(cmd_env, "GIT_CONFIG_GLOBAL") {
-        if !glob_val.is_empty() {
-            let rp = resolve_logical_path_for_ctx(&glob_val, base_dir, ctx);
-            if rp.unplaceable {
-                rules.failed_closed = true;
-            } else {
-                paths.push((rp.path, false));
-            }
-        }
-    } else if let Some(ref home) = ctx.home_dir {
-        paths.push((home.join(".gitconfig"), false));
-        // Respect `$XDG_CONFIG_HOME` only when `ctx.home_dir` is the process's real home (or when
-        // explicitly set in `cmd_env`), so tests with an isolated fake `home_dir` read
-        // `<fake_home>/.config/git/config` instead of the developer's ambient XDG config.
-        let cmd_xdg = cmd_env
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "XDG_CONFIG_HOME")
-            .map(|(_, v)| v.clone())
-            .filter(|v| !v.is_empty());
-        let using_real_home = default_home_dir()
-            .map(canonicalize_if_exists)
-            .is_some_and(|dh| &dh == home);
-        let xdg_path = if let Some(xdg) = cmd_xdg {
-            let rp = resolve_logical_path_for_ctx(&xdg, base_dir, ctx);
-            if rp.unplaceable {
-                rules.failed_closed = true;
-                home.join(".config/git/config")
-            } else {
-                rp.path.join("git/config")
-            }
-        } else if using_real_home {
-            super::host_disk::var_os("XDG_CONFIG_HOME")
-                .filter(|v| !v.is_empty())
-                .map(|v| PathBuf::from(v).join("git/config"))
-                .unwrap_or_else(|| home.join(".config/git/config"))
-        } else {
-            home.join(".config/git/config")
-        };
-        paths.push((xdg_path, false));
+    // Each value the shell may see is weighed: the files of every one are read, and anything
+    // that cannot be told (nothing known, a value that is not UTF-8) fails closed.
+    if git_config_files_for_env(cmd_env, ctx, base_dir, &mut paths).is_none() {
+        rules.failed_closed = true;
     }
 
     if !rules.failed_closed {
@@ -17926,8 +18641,10 @@ fn load_global_git_url_rules(
                 &mut dummy_remotes,
                 &mut rules.instead_of,
                 &mut rules.push_instead_of,
-                walk_deadline,
-            ) {
+                &walk_deadline,
+            )
+            .failed_closed_in(ctx)
+            {
                 rules.failed_closed = true;
                 break;
             }
@@ -17935,59 +18652,20 @@ fn load_global_git_url_rules(
     }
 
     // 3. L8: Honour `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` and
-    //    `GIT_CONFIG_PARAMETERS` (from command env prefix or process env).
+    //    `GIT_CONFIG_PARAMETERS` (from command env prefix or the inherited env).
     if !rules.failed_closed
-        && env_override_value(cmd_env, "GIT_CONFIG_PARAMETERS")
-            .is_some_and(|v| !v.trim().is_empty())
+        && git_config_env_rules(cmd_env, &ctx.inherited_env, &mut rules).is_none()
     {
         rules.failed_closed = true;
-    }
-    if !rules.failed_closed {
-        if let Some(count_raw) = env_override_value(cmd_env, "GIT_CONFIG_COUNT") {
-            let trimmed = count_raw.trim();
-            if !trimmed.is_empty() {
-                match trimmed.parse::<usize>() {
-                    Ok(count) if count <= 256 => {
-                        for idx in 0..count {
-                            let k_name = format!("GIT_CONFIG_KEY_{idx}");
-                            let v_name = format!("GIT_CONFIG_VALUE_{idx}");
-                            let (Some(key), Some(val)) = (
-                                env_override_value(cmd_env, &k_name),
-                                env_override_value(cmd_env, &v_name),
-                            ) else {
-                                rules.failed_closed = true;
-                                break;
-                            };
-                            let kl = key.to_ascii_lowercase();
-                            if kl == "include.path" || kl.starts_with("includeif.") {
-                                rules.failed_closed = true;
-                                break;
-                            }
-                            if kl.starts_with("url.") && !val.is_empty() {
-                                if kl.ends_with(".insteadof") && key.len() > "url..insteadof".len()
-                                {
-                                    let base = &key[4..key.len() - ".insteadof".len()];
-                                    rules.instead_of.push((val, base.to_owned()));
-                                } else if kl.ends_with(".pushinsteadof")
-                                    && key.len() > "url..pushinsteadof".len()
-                                {
-                                    let base = &key[4..key.len() - ".pushinsteadof".len()];
-                                    rules.push_instead_of.push((val, base.to_owned()));
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        rules.failed_closed = true;
-                    }
-                }
-            }
-        }
     }
 
     if !has_cmd_override {
         if let Ok(mut s) = ctx.eval_state.lock() {
-            s.git_global_url_rules_cache = Some(rules.clone());
+            s.git_global_url_rules_cache = Some((
+                ctx.inherited_env.clone(),
+                base_dir.map(Path::to_path_buf),
+                rules.clone(),
+            ));
         }
     }
     rules
@@ -18011,8 +18689,9 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
@@ -18024,8 +18703,10 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         &mut cfg.remotes,
         &mut cfg.instead_of,
         &mut cfg.push_instead_of,
-        walk_deadline,
-    ) {
+        &walk_deadline,
+    )
+    .failed_closed_in(ctx)
+    {
         cfg.failed_closed = true;
     }
     if !cfg.failed_closed
@@ -18037,8 +18718,9 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
             &mut cfg.remotes,
             &mut cfg.instead_of,
             &mut cfg.push_instead_of,
-            walk_deadline,
+            &walk_deadline,
         )
+        .failed_closed_in(ctx)
     {
         cfg.failed_closed = true;
     }
@@ -18103,7 +18785,7 @@ fn evaluate_configured_remote_url_risk(
         .eval_state
         .lock()
         .ok()
-        .and_then(|s| s.walk_deadline)
+        .and_then(|s| s.walk_deadline.clone())
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
     let mut worst = if cfg.failed_closed || global_rules.failed_closed {
@@ -18150,7 +18832,10 @@ fn evaluate_configured_remote_url_risk(
         }
     } else {
         for (idx, (urls, pushurls)) in cfg.remotes.values().enumerate() {
-            if (idx & 255) == 0 && std::time::Instant::now() >= walk_deadline {
+            if (idx & 255) == 0 && walk_deadline.passed() {
+                if worst == RemoteUrlRisk::SafeNetwork {
+                    ctx.note_out_of_time(OutOfTime::GitConfigRead);
+                }
                 return worse_remote_url_risk(worst, RemoteUrlRisk::InsideProjectOrLocal);
             }
             for u in urls {
@@ -18256,11 +18941,15 @@ fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCh
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
-    let outcome = scan_git_index_for_sensitive_paths(&repo.git_dir.join("index"), walk_deadline);
+    let outcome = scan_git_index_for_sensitive_paths(&repo.git_dir.join("index"), &walk_deadline);
+    if outcome == IndexCheckOutcome::TimedOut {
+        ctx.note_out_of_time(OutOfTime::GitIndexCheck);
+    }
     if let Ok(mut s) = ctx.eval_state.lock() {
         s.git_index_check_cache
             .insert(repo.git_dir.clone(), outcome);
@@ -18270,13 +18959,13 @@ fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCh
 
 fn scan_git_index_for_sensitive_paths(
     index_path: &Path,
-    walk_deadline: std::time::Instant,
+    walk_deadline: &WalkDeadline,
 ) -> IndexCheckOutcome {
     const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
     const MAX_INDEX_ENTRIES: u32 = 200_000;
 
-    if std::time::Instant::now() >= walk_deadline {
-        return IndexCheckOutcome::MayContainSensitive;
+    if walk_deadline.passed() {
+        return IndexCheckOutcome::TimedOut;
     }
 
     // Fresh `git init` has no `.git/index` yet -> Clean. Any other I/O error fails closed.
@@ -18308,8 +18997,8 @@ fn scan_git_index_for_sensitive_paths(
     let mut prev_path: Vec<u8> = Vec::new();
 
     for entry_idx in 0..count {
-        if (entry_idx & 255) == 0 && std::time::Instant::now() >= walk_deadline {
-            return IndexCheckOutcome::MayContainSensitive;
+        if (entry_idx & 255) == 0 && walk_deadline.passed() {
+            return IndexCheckOutcome::TimedOut;
         }
         let Some(fixed_end) = offset.checked_add(62) else {
             return IndexCheckOutcome::MayContainSensitive;
@@ -18415,8 +19104,8 @@ fn scan_git_index_for_sensitive_paths(
     }
     let ext_limit = data.len() - 20;
     while offset < ext_limit {
-        if std::time::Instant::now() >= walk_deadline {
-            return IndexCheckOutcome::MayContainSensitive;
+        if walk_deadline.passed() {
+            return IndexCheckOutcome::TimedOut;
         }
         let Some(hdr_end) = offset.checked_add(8) else {
             return IndexCheckOutcome::MayContainSensitive;
@@ -21499,14 +22188,15 @@ mod tests {
     /// A process substitution's pipe is no path in the flat text; one the line spells is kept.
     #[test]
     fn shell_flat_text_writes_a_process_pipe_as_no_file() {
-        let flat = super::shell_flat_text("diff <(cat a) <(cat b)").unwrap();
+        let flat =
+            super::shell_flat_text("diff <(cat a) <(cat b)", &InheritedEnv::empty_known()).unwrap();
         assert!(!flat.contains("/dev/fd"), "{flat}");
         assert!(flat.contains("cat a") && flat.contains("cat b"), "{flat}");
         for line in [
             "diff <(cat a) /dev/fd/tamma-process-pipe",
             "cat /dev/fd/63; diff <(cat a) <(cat b)",
         ] {
-            let flat = super::shell_flat_text(line).unwrap();
+            let flat = super::shell_flat_text(line, &InheritedEnv::empty_known()).unwrap();
             assert!(flat.contains("/dev/fd/"), "{line}: {flat}");
         }
     }
@@ -21518,10 +22208,13 @@ mod tests {
         let script = |body: usize| format!("cat <<'EOF'\n{}\nEOF\n(ls)", "a".repeat(body));
         let small = script(16);
         assert!(small.len() <= super::MAX_BASH_SCRIPT_BYTES);
-        assert!(super::shell_flat_text(&small).is_some());
+        assert!(super::shell_flat_text(&small, &InheritedEnv::empty_known()).is_some());
         let big = script(super::MAX_BASH_SCRIPT_BYTES);
         assert!(big.len() > super::MAX_BASH_SCRIPT_BYTES);
-        assert_eq!(super::shell_flat_text(&big), None);
+        assert_eq!(
+            super::shell_flat_text(&big, &InheritedEnv::empty_known()),
+            None
+        );
     }
 
     /// The approval matcher's folder rules are the shared list's: each `SECRET_DIR_FILES` entry,
@@ -21592,6 +22285,64 @@ mod tests {
         assert_ne!(id(shell), "fs.read.secrets");
     }
 
+    /// #1021: a path is judged from its root down; outside the root, or with none, whole.
+    #[test]
+    fn a_sensitive_path_is_judged_below_its_root() {
+        let root = Path::new("/w/.aws/repo");
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/repo/.env"),
+            Some(root)
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/.aws/repo/notes.txt"),
+            Some(root)
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/.aws/repo/a/../b.txt"),
+            Some(root)
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/notes.txt"),
+            Some(root)
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/repo/notes.txt"),
+            None
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/repo/.ssh/id_rsa.pub"),
+            Some(Path::new("/w/repo"))
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/repo/id_rsa.pub"),
+            Some(Path::new("/w/repo"))
+        ));
+    }
+
+    /// #1021: on Windows, trailing dots/spaces and alternate data streams on parent directory
+    /// segments resolve to the same directory on disk, so secret-folder detection must see the
+    /// cleaned component names too.
+    #[test]
+    fn windows_path_for_protection_cleans_secret_parent_dirs() {
+        for (raw, expected_secret) in [
+            ("/home/dev/.ssh./authorized_keys", true),
+            ("/home/dev/.ssh /authorized_keys", true),
+            ("/home/dev/.aws./credentials", true),
+            ("/home/dev/.kube./config::$DATA", true),
+            ("~/.ssh./authorized_keys", true),
+            ("/home/dev/src/notes.txt", false),
+            ("/home/dev/src./notes.txt", false),
+        ] {
+            let cleaned = windows_path_for_protection(Path::new(raw));
+            assert_eq!(
+                tamma_sensitive_paths::secret_place(&cleaned),
+                expected_secret,
+                "{raw} -> {}",
+                cleaned.display()
+            );
+        }
+    }
+
     /// The matcher's path rule holds no string of its own: its folder rules are the shared
     /// list's, so a folder rule cannot be added here only.
     #[test]
@@ -21607,6 +22358,7 @@ mod tests {
 
     fn test_ctx() -> MatchContext {
         MatchContext::for_run("/workspace/worktrees/run-1")
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
             .with_project_root("/workspace")
             .with_scratch_root("/workspace/scratch/run-1")
             .with_home_dir("/home/dev")
@@ -21626,7 +22378,8 @@ mod tests {
     fn a_name_with_a_direction_mark_is_a_plain_name_in_the_run() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
-        let ctx = MatchContext::for_run(&root);
+        let ctx = MatchContext::for_run(&root)
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known());
         for name in ["x", "\u{202e}x", "caf\u{e9}", "\u{6587}\u{4ef6}"] {
             for command in [format!("ls '{name}'"), format!("ls \"{name}\"")] {
                 let cls = classify_call_with_map(
@@ -21671,7 +22424,8 @@ mod tests {
             assert!(!malformed, "{command:?}");
             let cls = classify_call_with_map(
                 shipped_matrix(),
-                &MatchContext::default(),
+                &MatchContext::default()
+                    .with_inherited_env(crate::matrix::InheritedEnv::empty_known()),
                 &ToolCall::Bash {
                     command: command.to_owned(),
                 },
@@ -21741,6 +22495,7 @@ mod tests {
         let cli = app.join(if cfg!(windows) { "tamma.exe" } else { "tamma" });
         write(&cli, b"fixture");
         let mut ctx = MatchContext::for_run(&repo)
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
             .with_home_dir(&home)
             .with_log_fallbacks(false);
         ctx.bundled_cli = BundledCli::beside(&cli);
@@ -21810,7 +22565,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_path_rules_match_drive_absolute_and_user_home_patterns() {
-        let ctx = MatchContext::for_run(r"C:\Repo").with_project_root(r"C:\Repo");
+        let ctx = MatchContext::for_run(r"C:\Repo")
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+            .with_project_root(r"C:\Repo");
         let path = resolve_logical_path(r"Src\FILE.rs", Some(Path::new(r"c:\repo")), None);
         assert!(path_rule_matches(
             "${project.root}/src/**",
@@ -21888,6 +22645,7 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let ctx = MatchContext::for_run(&wt)
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
             .with_scratch_root(&scratch)
             .with_state_root(&state);
         let typed = r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpITZ3cL\state\worktrees\scratch\wt-1/test.log";
@@ -22027,7 +22785,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_created_links_and_scratch_root_are_case_insensitive() {
-        let ctx = MatchContext::for_run(r"C:\run").with_scratch_root(r"C:\Scratch");
+        let ctx = MatchContext::for_run(r"C:\run")
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+            .with_scratch_root(r"C:\Scratch");
         let scratch = resolve_logical_path(r"c:\SCRATCH", None, None);
         assert!(targets_repo_data(&scratch, &ctx));
         let links = [PathBuf::from(r"C:\run\Link")];
@@ -22906,6 +23666,7 @@ mod tests {
     #[test]
     fn escapes_before_letters_outside_ascii_never_crash_the_classifier() {
         let ctx = MatchContext::for_run("/workspace/worktrees/run-1")
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
             .with_cwd("/workspace/worktrees/run-1");
         let words = ["\\é", "\\\u{1F600}", "a\\Ã\\b", "\\\\é"];
         let shapes = [
@@ -23008,3 +23769,367 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/unit/matcher_operands.rs"]
 mod matcher_operands;
+
+/// #1008: each check that stops at the walk deadline says which it was, and a check that fails
+/// closed for a real reason with time left says nothing about time. A zero walk cap puts the
+/// deadline in the past: no sleep, no load.
+#[cfg(test)]
+mod out_of_time_tests {
+    use super::*;
+
+    /// A repository with `README.md` in its index, and the context of a run in it.
+    fn repo() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        std::fs::write(root.join("README.md"), "hi\n").unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["add", "README.md"]);
+        (tmp, root)
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        tamma_git::Git::system()
+            .unwrap()
+            .cmd(dir)
+            .args(args.iter().copied())
+            .run()
+            .unwrap();
+    }
+
+    fn with_time(root: &Path) -> MatchContext {
+        MatchContext::for_run(root)
+            .with_cwd(root)
+            .with_inherited_env(InheritedEnv::empty_known())
+            .prepare_for_classification()
+    }
+
+    fn late(root: &Path) -> MatchContext {
+        MatchContext::for_run(root)
+            .with_cwd(root)
+            .with_inherited_env(InheritedEnv::empty_known())
+            .with_walk_cap(std::time::Duration::ZERO)
+            .prepare_for_classification()
+    }
+
+    #[test]
+    fn the_link_walk_past_its_deadline_says_so() {
+        let (_tmp, root) = repo();
+        // The walk looks at the clock every 256 entries.
+        let dir = root.join("many");
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..300 {
+            std::fs::write(dir.join(format!("f{i}")), "").unwrap();
+        }
+        let ctx = late(&root);
+        walk_for_escaping_symlinks(
+            crate::matrix::shipped_matrix(),
+            &ctx,
+            &[dir.to_string_lossy().into_owned()],
+            false,
+            &ShippedLevels,
+        );
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::LinkWalk));
+    }
+
+    #[test]
+    fn the_folder_walk_past_its_deadline_says_so() {
+        let (_tmp, root) = repo();
+        let ctx = late(&root);
+        let outcome = walk_single_root_for_sensitive_files(
+            crate::matrix::shipped_matrix(),
+            &ctx,
+            &root,
+            root.clone(),
+            false,
+            false,
+            &ShippedLevels,
+        );
+        assert_eq!(outcome, TreeWalkOutcome::OverBudget);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::FolderWalk));
+    }
+
+    #[test]
+    fn the_refs_read_past_its_deadline_says_so() {
+        let (_tmp, root) = repo();
+        let ctx = late(&root);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(load_repo_packed_refs(&repo, &ctx).is_none());
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitRefsRead));
+    }
+
+    #[test]
+    fn the_config_read_past_its_deadline_says_so() {
+        let (_tmp, root) = repo();
+        let ctx = late(&root);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(load_repo_git_config_remotes(&repo, &ctx).failed_closed);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
+    }
+
+    // Inside each check's loop: a deadline that passes after a set number of checks of it
+    // (`with_walk_deadline_after_checks`) picks which check stops, whatever the clock says.
+
+    /// A deadline that passes after `checks` checks of it.
+    fn after_checks(checks: usize) -> WalkDeadline {
+        WalkDeadline {
+            at: std::time::Instant::now() + std::time::Duration::from_secs(3600),
+            checks_left: Some(Arc::new(std::sync::atomic::AtomicUsize::new(checks))),
+        }
+    }
+
+    /// A run's context whose walk deadline passes after `checks` checks of it.
+    fn tripping_after(root: &Path, checks: usize) -> MatchContext {
+        MatchContext::for_run(root)
+            .with_cwd(root)
+            .with_inherited_env(InheritedEnv::empty_known())
+            .with_walk_deadline_after_checks(checks)
+            .prepare_for_classification()
+    }
+
+    /// How many checks of its walk deadline `ctx`'s classification made, of `given` (fewer
+    /// than `given`).
+    fn checks_made(ctx: &MatchContext, given: usize) -> usize {
+        let state = ctx.eval_state.lock().unwrap();
+        let left = state
+            .walk_deadline
+            .as_ref()
+            .unwrap()
+            .checks_left
+            .as_ref()
+            .unwrap();
+        given - left.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_deadline_without_a_count_reads_the_clock() {
+        assert!(!WalkDeadline::at(
+            std::time::Instant::now() + std::time::Duration::from_secs(3600)
+        )
+        .passed());
+        assert!(WalkDeadline::at(std::time::Instant::now()).passed());
+        let counted = after_checks(2);
+        assert!(!counted.passed() && !counted.passed());
+        assert!(counted.passed() && counted.passed());
+    }
+
+    #[test]
+    fn the_index_scan_says_time_ran_out_inside_its_entry_and_extension_loops() {
+        let (_tmp, root) = repo();
+        // `write-tree` adds the TREE extension after the entries.
+        git(&root, &["write-tree"]);
+        let index = root.join(".git/index");
+        // Checks: on entry, at entry 0, then once per extension.
+        assert_eq!(
+            scan_git_index_for_sensitive_paths(&index, &after_checks(100)),
+            IndexCheckOutcome::Clean
+        );
+        assert_eq!(
+            scan_git_index_for_sensitive_paths(&index, &after_checks(1)),
+            IndexCheckOutcome::TimedOut
+        );
+        assert_eq!(
+            scan_git_index_for_sensitive_paths(&index, &after_checks(2)),
+            IndexCheckOutcome::TimedOut
+        );
+    }
+
+    #[test]
+    fn the_config_read_says_time_ran_out_inside_its_line_loops() {
+        let (_tmp, root) = repo();
+        let config = root.join(".git/config");
+        let read = |checks: usize| {
+            parse_git_config_into(
+                &config,
+                true,
+                true,
+                &mut BTreeMap::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &after_checks(checks),
+            )
+        };
+        // Checks: on entry, at physical line 0, at logical line 0.
+        assert_eq!(read(100), GitConfigRead::Clean);
+        assert_eq!(read(1), GitConfigRead::TimedOut, "the physical-line loop");
+        assert_eq!(read(2), GitConfigRead::TimedOut, "the logical-line loop");
+    }
+
+    #[test]
+    fn the_refs_read_says_time_ran_out_inside_its_line_loop() {
+        let (_tmp, root) = repo();
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        git(&root, &["pack-refs", "--all"]);
+        let ctx = tripping_after(&root, 1000);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(load_repo_packed_refs(&repo, &ctx).is_some_and(|refs| !refs.is_empty()));
+        assert_eq!(checks_made(&ctx, 1000), 2, "on entry and at line 0");
+
+        let ctx = tripping_after(&root, 1);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(load_repo_packed_refs(&repo, &ctx).is_none());
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitRefsRead));
+    }
+
+    #[test]
+    fn the_folder_walk_says_time_ran_out_inside_its_loop_and_not_at_its_entry_cap() {
+        let (_tmp, root) = repo();
+        let dir = root.join("many");
+        std::fs::create_dir(&dir).unwrap();
+        // The walk looks at the clock every 64 entries.
+        for i in 0..70 {
+            std::fs::write(dir.join(format!("f{i}")), "").unwrap();
+        }
+        let walk = |ctx: &MatchContext| {
+            walk_single_root_for_sensitive_files(
+                crate::matrix::shipped_matrix(),
+                ctx,
+                &dir,
+                dir.clone(),
+                false,
+                false,
+                &ShippedLevels,
+            )
+        };
+        let ctx = tripping_after(&root, 1000);
+        assert_eq!(walk(&ctx), TreeWalkOutcome::Clean);
+        assert_eq!(checks_made(&ctx, 1000), 2, "on entry and at entry 64");
+
+        let ctx = tripping_after(&root, 1);
+        assert_eq!(walk(&ctx), TreeWalkOutcome::OverBudget);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::FolderWalk));
+
+        // Stopped by the entry cap at entry 64, where the deadline would pass too: the cap is
+        // why, not time.
+        let ctx = MatchContext::for_run(&root)
+            .with_cwd(&root)
+            .with_tree_walk_entry_cap(63)
+            .with_walk_deadline_after_checks(1)
+            .prepare_for_classification();
+        assert_eq!(walk(&ctx), TreeWalkOutcome::OverBudget);
+        assert_eq!(ctx.out_of_time(), None);
+    }
+
+    #[test]
+    fn the_link_walk_does_not_blame_time_once_it_found_an_escape() {
+        let (_tmp, root) = repo();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = root.join("many");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        // The escape is in the first folder the walk reads; the walk looks at the clock every
+        // 256 entries, all of them in `sub`, read after it.
+        let link = dir.join("out");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(outside.path(), &link).unwrap();
+        for i in 0..300 {
+            std::fs::write(dir.join("sub").join(format!("f{i}")), "").unwrap();
+        }
+        let walk = |ctx: &MatchContext| {
+            walk_for_escaping_symlinks(
+                crate::matrix::shipped_matrix(),
+                ctx,
+                &[dir.to_string_lossy().into_owned()],
+                false,
+                &ShippedLevels,
+            )
+        };
+        let with_time = tripping_after(&root, usize::MAX);
+        let found = walk(&with_time).expect("the escape was not found");
+        assert!(
+            found.level > 1 && found.level < ALWAYS_HUMAN,
+            "the escape stops the walk at once ({}); this test needs one it walks on past",
+            found.level
+        );
+        assert_eq!(with_time.out_of_time(), None);
+
+        // The deadline passes at entry 256, after the escape: the escape is why, not time.
+        let late = tripping_after(&root, 0);
+        assert_eq!(walk(&late).map(|c| c.level), Some(found.level));
+        assert_eq!(late.out_of_time(), None);
+    }
+
+    #[test]
+    fn the_remote_check_says_time_ran_out_inside_its_remote_loop() {
+        let (_tmp, root) = repo();
+        git(
+            &root,
+            &["remote", "add", "origin", "https://example.invalid/sample"],
+        );
+        let risk = |ctx: &MatchContext| {
+            let repo = resolve_git_repo_for_dir(&root, ctx).unwrap();
+            evaluate_configured_remote_url_risk(&repo, None, false, &[], ctx)
+        };
+        let ctx = tripping_after(&root, 1000);
+        assert_eq!(risk(&ctx), RemoteUrlRisk::SafeNetwork);
+        assert_eq!(ctx.out_of_time(), None);
+        // The remote loop's check is the last one the call makes: stop only that one.
+        let made = checks_made(&ctx, 1000);
+        let ctx = tripping_after(&root, made - 1);
+        assert_eq!(risk(&ctx), RemoteUrlRisk::InsideProjectOrLocal);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
+    }
+
+    #[test]
+    fn the_global_config_read_says_time_ran_out() {
+        let (_tmp, root) = repo();
+        let global = root.join("global.gitconfig");
+        std::fs::write(
+            &global,
+            "[url \"https://example.invalid/\"]\n\tinsteadOf = ex:\n",
+        )
+        .unwrap();
+        // Only the global config is read: no system config, and a global one named here.
+        let env = vec![
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            ("GIT_CONFIG_GLOBAL".to_owned(), global.display().to_string()),
+        ];
+        let ctx = tripping_after(&root, 100);
+        assert!(!load_global_git_url_rules(&env, &ctx).failed_closed);
+        assert_eq!(ctx.out_of_time(), None);
+        let ctx = tripping_after(&root, 1);
+        assert!(load_global_git_url_rules(&env, &ctx).failed_closed);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
+    }
+
+    #[test]
+    fn a_config_that_fails_closed_with_time_left_does_not_blame_time() {
+        let (_tmp, root) = repo();
+        let config = root.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[include]\n\tpath = other.config\n");
+        std::fs::write(&config, text).unwrap();
+        let ctx = with_time(&root);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(
+            load_repo_git_config_remotes(&repo, &ctx).failed_closed,
+            "an [include] did not fail closed"
+        );
+        assert_eq!(ctx.out_of_time(), None);
+    }
+
+    #[test]
+    fn an_index_holding_a_secret_with_time_left_does_not_blame_time() {
+        let (_tmp, root) = repo();
+        std::fs::write(root.join(".env"), "TOKEN=1\n").unwrap();
+        git(&root, &["add", ".env"]);
+        let ctx = with_time(&root);
+        assert!(
+            git_index_may_hold_secrets(&root, &ctx),
+            "a tracked .env was not found"
+        );
+        assert_eq!(ctx.out_of_time(), None);
+    }
+}

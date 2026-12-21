@@ -283,6 +283,8 @@ export interface MessageItem {
   answeredAt?: number | null;
   /** Set on the person's reply message when it answered an open question card (`asks: true`). */
   replyToAskId?: string | null;
+  /** Written before Tamma asked its latest question, so it is no answer to it. */
+  beforeQuestion?: boolean;
   senderKind?: SenderKind;
   senderThreadId?: string | null;
   senderAttemptId?: string | null;

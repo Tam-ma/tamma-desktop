@@ -112,6 +112,7 @@ impl Repo {
     /// The level the command map gives `cmd` run by the agent in the checkout.
     fn level_of(&self, cmd: &str, sandbox_verified: bool) -> u8 {
         let ctx = MatchContext::for_run(&self.path)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_sandbox_verified(sandbox_verified)
             .with_log_fallbacks(false);
         check_shell_command(shipped_matrix(), CommandMap::builtin_ref(), &ctx, cmd)
@@ -1274,4 +1275,24 @@ fn staged_file_placeholders_are_dynamic_script_targets() {
     let rep = r.report(false);
     assert!(commands(&rep).contains(&"sh staged-file"), "{rep:?}");
     assert!(codes(&rep).contains(&Opaque::Dynamic), "{rep:?}");
+}
+
+/// No turn here: a hook's commands are read with the environment this process passes on.
+/// `T=…; cat "$T"` reads the checkout's file only while no `T` is inherited: an inherited one
+/// may be exported, and the read is then of a file Tamma cannot place.
+#[test]
+fn a_hooks_commands_are_read_with_this_processs_environment() {
+    use tamma_decide::matrix::host_disk::hermetic_env;
+    let r = repo();
+    r.write("README.md", "hello\n");
+    r.hook(r#"T=README.md; cat "$T""#);
+    let local = {
+        let _env = hermetic_env(&[]);
+        r.report(false).level()
+    };
+    let inherited = {
+        let _env = hermetic_env(&[("T", "/etc")]);
+        r.report(false).level()
+    };
+    assert!(inherited > local, "{local} {inherited}");
 }

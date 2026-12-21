@@ -81,6 +81,7 @@ pub const LIST: crate::shared_flows::Primitive = crate::shared_flows::Primitive 
     mutating: false,
     level: 0,
     title: "List the processes Tamma recorded for the project",
+    description: "Lists the long-lived processes Tamma recorded for this project whose runs have ended. Reads Tamma's own registry and changes nothing.",
     outcomes: &[outcome::LISTED],
     after: &[],
 };
@@ -92,6 +93,7 @@ pub const STOP: crate::shared_flows::Primitive = crate::shared_flows::Primitive 
     mutating: true,
     level: 0,
     title: "Stop the processes Tamma's runs left behind?",
+    description: "Asks each recorded leftover process to end, waits through the grace period, and ends any that remain after verifying process identity and boot.",
     outcomes: &[outcome::DONE],
     after: &["processes.list"],
 };
@@ -103,6 +105,7 @@ pub const REPORT: crate::shared_flows::Primitive = crate::shared_flows::Primitiv
     mutating: false,
     level: 0,
     title: "Report the processes Tamma stopped",
+    description: "Reports counts of the leftover processes stopped, still running, or already gone. Changes nothing.",
     outcomes: &[outcome::STOPPED, outcome::PARTIAL, outcome::NOTHING],
     after: &["processes.stop"],
 };

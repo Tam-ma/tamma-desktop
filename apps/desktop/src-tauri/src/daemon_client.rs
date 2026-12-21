@@ -872,6 +872,20 @@ pub(crate) mod tests {
         );
     }
 
+    /// #976: why a queued chat message was refused reaches the message box as a code it words
+    /// in the person's language.
+    #[test]
+    fn a_refused_chat_message_keeps_its_code() {
+        for code in ["CHAT.QUEUE.FULL", "CHAT.QUEUE.PICKED", "CHAT.TEXT.TOO_LONG"] {
+            let error = crate::daemon_ops::client_error_for_test(ClientError::Rpc(RpcError {
+                code: -32602,
+                message: "Refused.".into(),
+                data: Some(serde_json::json!({"code": code})),
+            }));
+            assert_eq!(error.code, code);
+        }
+    }
+
     #[test]
     fn slow_requests_get_time_to_finish() {
         use tamma_providers::drivers::agy_updates::{HINT_TIMEOUT, UPDATE_TIMEOUT};

@@ -1,0 +1,674 @@
+//! The published flow definitions on this computer (#962 W0): which index is trusted, which
+//! version of each flow a new run uses, and the files behind them. The contract is
+//! `docs/STORE.md` in Tam-ma/flows. Nothing here uses the network: the daemon fetches and hands
+//! the bytes over (`tammad::flow_store`).
+//!
+//! One folder per store address, so a test folder's high `seq` never blocks the real store:
+//!
+//! ```text
+//! index.json                   the signed index in use, as it was fetched
+//! index.etag.json              its ETag, with the sha256 of the index it belongs to
+//! trusted.json                 the highest seq ever trusted, and that payload's sha256
+//! flows/<id>/<version>.json    the versions in use
+//! ```
+//!
+//! Trusting an index writes `trusted.json` first, so a crash between the two writes leaves an
+//! older index that was trusted before. It still loads: the rollback rule is for fetched ones.
+//!
+//! Each flow stands alone. A version not downloaded yet, or with other bytes than the index
+//! says, holds back only its own flow, and never gives way to an older version. Only a version
+//! whose bytes are right but that this app cannot run does.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tamma_core::act_own::{self, OwnAct};
+
+use crate::error::WorkflowError;
+use crate::events::ev;
+use crate::flow_tooling::{
+    hex_sha256, is_flow_id, parse_json, INDEX_SCHEMA, MAX_INDEX_BYTES, MAX_VERSION_BYTES,
+    SIGNED_INDEX_SCHEMA,
+};
+use crate::orc::{ensure_orc, record_message, OrcMessage};
+use crate::provider_health::chat_project;
+use crate::service::Workflows;
+use crate::shared_flows::{self, Broken, FlowVersion, Loaded, SharedFlow, ENGINE_API_VERSION};
+
+/// The store this app reads.
+pub const TARGET: &str = "desktop";
+/// What the signature covers before the payload.
+const SIGNED_PREFIX: &[u8] = b"tamma-flow-index.v1\n";
+/// The channels a store has; the last part of its address names one.
+pub const CHANNELS: [&str; 2] = ["production", "staging"];
+
+/// How many signatures of an index are looked at: more than there are ever keys.
+const MAX_SIGNATURES: usize = 8;
+/// The longest ETag kept.
+const MAX_ETAG_BYTES: usize = 256;
+
+/// A public key whose signature makes an index trusted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedKey {
+    pub key_id: String,
+    pub public_key: [u8; 32],
+}
+
+/// The keys built into the app: the current one and the next (`flows/keys.json`, a copy of the
+/// flows repository's). Dropping one takes a release.
+pub fn built_in_keys() -> Vec<TrustedKey> {
+    #[derive(Deserialize)]
+    struct Keys {
+        keys: Vec<Key>,
+    }
+    #[derive(Deserialize)]
+    struct Key {
+        key_id: String,
+        public_key: String,
+    }
+    let keys: Keys = serde_json::from_str(include_str!("../flows/keys.json"))
+        .expect("the built-in flow keys are valid");
+    keys.keys
+        .into_iter()
+        .map(|k| TrustedKey {
+            key_id: k.key_id,
+            public_key: URL_SAFE_NO_PAD
+                .decode(k.public_key)
+                .ok()
+                .and_then(|b| b.try_into().ok())
+                .expect("a built-in flow key is 32 bytes"),
+        })
+        .collect()
+}
+
+/// Why an index or a version was not taken. Safe to log: it never quotes what was read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Refused {
+    #[error("it is larger than {0} bytes")]
+    TooLarge(usize),
+    #[error("it is not a signed flow index")]
+    NotAnIndex,
+    #[error("its format is not one this app knows")]
+    UnknownSchema,
+    #[error("no built-in key signed it")]
+    Signature,
+    #[error("it is for another target or channel")]
+    OtherStore,
+    #[error("its seq {got} is below {trusted}, the highest one trusted")]
+    Older { got: u64, trusted: u64 },
+    #[error("its seq {0} was trusted before with other content")]
+    Changed(u64),
+    #[error("its size or sha256 is not the one in the index")]
+    WrongBytes,
+    #[error("it could not be saved: {0}")]
+    Save(std::io::ErrorKind),
+}
+
+impl From<std::io::Error> for Refused {
+    fn from(e: std::io::Error) -> Self {
+        Refused::Save(e.kind())
+    }
+}
+
+/// One published version as the index lists it.
+#[derive(Debug, Clone, PartialEq)]
+struct Listed {
+    sha256: String,
+    size: u64,
+    requires: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Entry {
+    active: FlowVersion,
+    versions: BTreeMap<FlowVersion, Listed>,
+}
+
+/// A verified index. A flow whose entry is not usable is `None`: only that flow is off.
+#[derive(Debug, Clone, PartialEq)]
+struct Index {
+    seq: u64,
+    payload_sha256: String,
+    flows: BTreeMap<String, Option<Entry>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Trusted {
+    seq: u64,
+    sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedEtag {
+    etag: String,
+    index_sha256: String,
+}
+
+/// A version the chosen set lacks.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Wanted {
+    pub id: String,
+    pub version: FlowVersion,
+    sha256: String,
+    size: u64,
+}
+
+impl Wanted {
+    /// Where the version is, from the store's address.
+    pub fn path(&self) -> String {
+        version_path(&self.id, self.version)
+    }
+}
+
+/// A version passed over for an older one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub id: String,
+    pub version: FlowVersion,
+    pub sha256: String,
+    pub reason: String,
+}
+
+/// What the saved index and files give now.
+#[derive(Debug, Default)]
+pub struct Chosen {
+    /// What new runs use.
+    pub loaded: Loaded,
+    /// The versions to fetch.
+    pub wanted: Vec<Wanted>,
+    pub skipped: Vec<Skipped>,
+    /// The files the choice read.
+    used: BTreeSet<(String, String)>,
+}
+
+fn version_path(id: &str, version: FlowVersion) -> String {
+    format!("flows/{id}/{version}.json")
+}
+
+/// The saved store of one address.
+#[derive(Debug)]
+pub struct FlowStore {
+    dir: PathBuf,
+    channel: String,
+    keys: Vec<TrustedKey>,
+    trusted: Option<Trusted>,
+    index: Option<Index>,
+}
+
+impl FlowStore {
+    /// Opens what `root` (`TAMMA_HOME/flows`) holds for the store at `address`, whose last part
+    /// names its channel. Nothing saved, or a damaged file, is not an error: there are no
+    /// flows until an index is taken.
+    pub fn open(root: &Path, address: &str, channel: &str, keys: Vec<TrustedKey>) -> FlowStore {
+        let mut store = FlowStore {
+            dir: root.join(&hex_sha256(address.as_bytes())[..16]),
+            channel: channel.to_owned(),
+            keys,
+            trusted: None,
+            index: None,
+        };
+        store.reload();
+        store
+    }
+
+    /// Reads and verifies the saved index again; whether it is usable. One that is not leaves
+    /// the index read before in use.
+    pub fn reload(&mut self) -> bool {
+        let saved = read_capped(&self.dir.join("index.json"), MAX_INDEX_BYTES)
+            .and_then(|bytes| self.verify(&bytes).ok());
+        let usable = saved.is_some();
+        self.index = saved.or(self.index.take());
+        let saved: Option<Trusted> = read_capped(&self.dir.join("trusted.json"), MAX_INDEX_BYTES)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let of_index = self.index.as_ref().map(|i| Trusted {
+            seq: i.seq,
+            sha256: i.payload_sha256.clone(),
+        });
+        // The highest ever trusted: the saved mark, or with none the saved index's own.
+        self.trusted = [self.trusted.take(), of_index, saved]
+            .into_iter()
+            .flatten()
+            .max_by_key(|t| t.seq);
+        usable
+    }
+
+    /// The ETag to ask with: only beside the usable index it came with.
+    pub fn etag(&self) -> Option<String> {
+        self.index.as_ref()?;
+        let saved: SavedEtag = serde_json::from_slice(&read_capped(
+            &self.dir.join("index.etag.json"),
+            MAX_INDEX_BYTES,
+        )?)
+        .ok()?;
+        let index = read_capped(&self.dir.join("index.json"), MAX_INDEX_BYTES)?;
+        (saved.index_sha256 == hex_sha256(&index) && is_etag(&saved.etag)).then_some(saved.etag)
+    }
+
+    /// Forgets the ETag, so the next question has no condition.
+    pub fn drop_etag(&self) {
+        match remove(&self.dir.join("index.etag.json")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(error = %e.kind(), "the flow index's ETag was not deleted");
+            }
+            _ => {}
+        }
+    }
+
+    /// The most recent seq trusted.
+    pub fn seq(&self) -> Option<u64> {
+        self.trusted.as_ref().map(|t| t.seq)
+    }
+
+    /// Takes a fetched index: verifies it, refuses one older than any trusted before, and saves
+    /// it. A refused one changes nothing. An `etag` that is not well-formed, or cannot be saved,
+    /// is only not kept.
+    pub fn take_index(&mut self, bytes: &[u8], etag: Option<&str>) -> Result<(), Refused> {
+        let index = self.verify(bytes)?;
+        if let Some(t) = &self.trusted {
+            if index.seq < t.seq {
+                return Err(Refused::Older {
+                    got: index.seq,
+                    trusted: t.seq,
+                });
+            }
+            if index.seq == t.seq && index.payload_sha256 != t.sha256 {
+                return Err(Refused::Changed(index.seq));
+            }
+        }
+        let trusted = Trusted {
+            seq: index.seq,
+            sha256: index.payload_sha256.clone(),
+        };
+        write(&self.dir.join("trusted.json"), &json_bytes(&trusted)?)?;
+        self.trusted = Some(trusted);
+        write(&self.dir.join("index.json"), bytes)?;
+        self.index = Some(index);
+        if let Some(etag) = etag.filter(|e| is_etag(e)) {
+            let saved = SavedEtag {
+                etag: etag.to_owned(),
+                index_sha256: hex_sha256(bytes),
+            };
+            let saved = json_bytes(&saved)
+                .and_then(|b| write(&self.dir.join("index.etag.json"), &b).map_err(Refused::from));
+            if let Err(reason) = saved {
+                tracing::warn!(%reason, "the flow index was taken without its ETag");
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the bytes fetched for `wanted`, if they are the ones the index lists.
+    pub fn take_version(&self, wanted: &Wanted, bytes: &[u8]) -> Result<(), Refused> {
+        if bytes.len() as u64 != wanted.size || hex_sha256(bytes) != wanted.sha256 {
+            return Err(Refused::WrongBytes);
+        }
+        write(&self.dir.join(wanted.path()), bytes)?;
+        Ok(())
+    }
+
+    /// The version of each flow a new run uses: the newest not above `active` whose every
+    /// requirement this app meets and that loads.
+    pub fn choose(&self) -> Chosen {
+        let mut out = Chosen::default();
+        let Some(index) = &self.index else {
+            out.loaded.no_index = true;
+            return out;
+        };
+        for (id, entry) in &index.flows {
+            match entry {
+                Some(entry) => self.choose_one(id, entry, &mut out),
+                None => out.loaded.broken.push(Broken {
+                    id: id.clone(),
+                    version: None,
+                    reason: "its entry in the flow index is not usable".into(),
+                }),
+            }
+        }
+        out
+    }
+
+    fn choose_one(&self, id: &str, entry: &Entry, out: &mut Chosen) {
+        for (version, listed) in entry.versions.range(..=entry.active).rev() {
+            let reason = match unmet(&listed.requires) {
+                Some(reason) => reason,
+                None => {
+                    let Some(bytes) = self.read_version(id, *version, listed) else {
+                        out.loaded.downloading.insert(id.to_owned());
+                        out.wanted.push(Wanted {
+                            id: id.to_owned(),
+                            version: *version,
+                            sha256: listed.sha256.clone(),
+                            size: listed.size,
+                        });
+                        return;
+                    };
+                    out.used.insert((id.to_owned(), version.to_string()));
+                    match load_version(id, *version, &bytes) {
+                        Ok(flow) => {
+                            out.loaded.flows.push(flow);
+                            return;
+                        }
+                        Err(reason) => reason,
+                    }
+                }
+            };
+            out.skipped.push(Skipped {
+                id: id.to_owned(),
+                version: *version,
+                sha256: listed.sha256.clone(),
+                reason,
+            });
+        }
+        out.loaded.broken.push(Broken {
+            id: id.to_owned(),
+            version: Some(entry.active.to_string()),
+            reason: "this app can run none of its published versions".into(),
+        });
+    }
+
+    /// A saved version, when its bytes are the ones the index lists.
+    fn read_version(&self, id: &str, version: FlowVersion, listed: &Listed) -> Option<Vec<u8>> {
+        read_capped(&self.dir.join(version_path(id, version)), MAX_VERSION_BYTES)
+            .filter(|b| b.len() as u64 == listed.size && hex_sha256(b) == listed.sha256)
+    }
+
+    /// Deletes every version file that neither the choice read nor an unfinished run
+    /// (`running`, as `(id, version)`) uses. One skipped because it does not load stays too, or
+    /// each refresh would fetch it again.
+    pub fn prune(&self, chosen: &Chosen, running: &BTreeSet<(String, String)>) {
+        for flow in entries(&self.dir.join("flows")) {
+            let id = flow.file_name().to_string_lossy().into_owned();
+            for file in entries(&flow.path()) {
+                let name = file.file_name().to_string_lossy().into_owned();
+                let version = name.strip_suffix(".json").unwrap_or(&name).to_owned();
+                let key = (id.clone(), version);
+                if chosen.used.contains(&key) || running.contains(&key) {
+                    continue;
+                }
+                if let Err(e) = remove(&file.path()) {
+                    tracing::warn!(flow = %key.0, version = %key.1, error = %e.kind(), "an unused flow version was not deleted");
+                }
+            }
+        }
+    }
+
+    fn verify(&self, bytes: &[u8]) -> Result<Index, Refused> {
+        if bytes.len() > MAX_INDEX_BYTES {
+            return Err(Refused::TooLarge(MAX_INDEX_BYTES));
+        }
+        let envelope = parse_json(bytes).map_err(|_| Refused::NotAnIndex)?;
+        if envelope["schema"] != SIGNED_INDEX_SCHEMA {
+            return Err(Refused::UnknownSchema);
+        }
+        let payload = envelope["payload"]
+            .as_str()
+            .and_then(|p| URL_SAFE_NO_PAD.decode(p).ok())
+            .ok_or(Refused::NotAnIndex)?;
+        let signed = [SIGNED_PREFIX, &payload].concat();
+        let by_a_key = |s: &Value| {
+            let key = self
+                .keys
+                .iter()
+                .find(|k| s["key_id"] == k.key_id.as_str())?;
+            let sig = URL_SAFE_NO_PAD.decode(s["sig"].as_str()?).ok()?;
+            let sig = Signature::from_slice(&sig).ok()?;
+            let key = VerifyingKey::from_bytes(&key.public_key).ok()?;
+            key.verify_strict(&signed, &sig).ok()
+        };
+        let signatures = envelope["signatures"].as_array();
+        if !signatures.is_some_and(|all| {
+            all.iter()
+                .take(MAX_SIGNATURES)
+                .any(|s| by_a_key(s).is_some())
+        }) {
+            return Err(Refused::Signature);
+        }
+        let doc = parse_json(&payload).map_err(|_| Refused::NotAnIndex)?;
+        if doc["schema"] != INDEX_SCHEMA {
+            return Err(Refused::UnknownSchema);
+        }
+        if doc["target"] != TARGET || doc["channel"] != self.channel.as_str() {
+            return Err(Refused::OtherStore);
+        }
+        let (Some(seq), Some(flows)) = (doc["seq"].as_u64(), doc["flows"].as_object()) else {
+            return Err(Refused::NotAnIndex);
+        };
+        Ok(Index {
+            seq,
+            payload_sha256: hex_sha256(&payload),
+            flows: flows
+                .iter()
+                .map(|(id, e)| (id.clone(), entry(id, e)))
+                .collect(),
+        })
+    }
+}
+
+/// What the person is told when no flow is here to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    /// None was downloaded yet.
+    Missing,
+    /// They are here, and this app can run none of them: it is too old, or the index is at fault.
+    Unusable,
+}
+
+impl Notice {
+    /// The mailbox kind of the message.
+    fn kind(self) -> &'static str {
+        match self {
+            Notice::Missing => "flows.missing",
+            Notice::Unusable => "flows.unusable",
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Notice::Missing => "I couldn't download Tamma's flows yet, so anything that needs one can't start. I'll keep trying. If this computer is offline, connect it to the internet once.",
+            Notice::Unusable => "I downloaded Tamma's flows, but this version of Tamma can't use them, so anything that needs one can't start. I'll keep checking. If there's an update for Tamma, please install it.",
+        }
+    }
+}
+
+impl Chosen {
+    /// What to tell the person after a check: nothing while one flow runs, nor when the store
+    /// has none.
+    pub fn notice(&self) -> Option<Notice> {
+        let loaded = &self.loaded;
+        if !loaded.flows.is_empty() {
+            None
+        } else if loaded.no_index || !loaded.downloading.is_empty() {
+            Some(Notice::Missing)
+        } else {
+            (!loaded.broken.is_empty()).then_some(Notice::Unusable)
+        }
+    }
+}
+
+impl Workflows {
+    /// Tells the person `notice`, in the chat they last wrote in, once until
+    /// [`Self::flows_usable`]. Returns whether it was said now: not when it was before, also
+    /// before a restart, nor while nobody has chatted (the next check tries again).
+    pub fn say_flows(&self, notice: Notice) -> Result<bool, WorkflowError> {
+        let (kind, text) = (notice.kind(), notice.text());
+        let now = self.now();
+        self.tx(|tx| {
+            let said = crate::db::meta(tx, kind)?.is_some();
+            let Some(project) = chat_project(tx)?.filter(|_| !said) else {
+                return Ok(false);
+            };
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                [kind, &now],
+            )?;
+            let orc_id = ensure_orc(tx, &project, &now)?;
+            let id = record_message(
+                tx,
+                &OrcMessage {
+                    channel: "chat",
+                    direction: "outbound",
+                    project_id: &project,
+                    kind,
+                    body: json!({"text": text}),
+                    correlation_id: None,
+                    causation_id: None,
+                },
+                &now,
+            )?;
+            ev(
+                "ORC.MESSAGE.APPENDED",
+                json!({"projectId": project, "text": text, "author": "orc", "messageId": id,
+                    "kind": kind}),
+            )
+            .tag("projectId", &project)
+            .tag("orcId", &orc_id)
+            .emit(tx)?;
+            Ok(true)
+        })
+    }
+
+    /// A flow can run: what was said of there being none is over, so a later notice is told
+    /// again.
+    pub fn flows_usable(&self) -> Result<(), WorkflowError> {
+        self.tx(|tx| {
+            let both = [Notice::Missing.kind(), Notice::Unusable.kind()];
+            let told = tx.execute("DELETE FROM meta WHERE key IN (?1, ?2)", both)?;
+            if told > 0 {
+                ev("ORC.FLOWS.RECOVERED", json!({"notices": told})).emit(tx)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Whether `etag` is one entity tag, `"…"` or `W/"…"`, of a length worth keeping. Never `*`,
+/// which would match any index.
+fn is_etag(etag: &str) -> bool {
+    let opaque = etag.strip_prefix("W/").unwrap_or(etag);
+    let opaque = opaque.strip_prefix('"').and_then(|e| e.strip_suffix('"'));
+    etag.len() <= MAX_ETAG_BYTES
+        && opaque.is_some_and(|e| e.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
+}
+
+/// The flow in `bytes`, or why this app cannot run it. The bytes are never changed: what runs is
+/// what was hashed.
+fn load_version(id: &str, version: FlowVersion, bytes: &[u8]) -> Result<SharedFlow, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "its file is not text")?;
+    let mut one = shared_flows::load(&[(id, text)]);
+    match one.flows.pop() {
+        Some(flow) if flow.version == version => Ok(flow),
+        Some(_) => Err("its file holds another version".to_owned()),
+        None => Err(one.broken.pop().map(|b| b.reason).unwrap_or_default()),
+    }
+}
+
+/// One flow's entry, or `None` when any part of it is not what the contract says.
+fn entry(id: &str, e: &Value) -> Option<Entry> {
+    if !is_flow_id(id) {
+        return None;
+    }
+    let version = |text: &str| FlowVersion::try_from(text.to_owned()).ok();
+    let mut versions = BTreeMap::new();
+    for (name, v) in e["versions"].as_object()? {
+        let number = version(name)?;
+        // The path is never joined as given: it must be the one the contract names.
+        if v["path"] != version_path(id, number).as_str() || !v["requires"].is_object() {
+            return None;
+        }
+        versions.insert(
+            number,
+            Listed {
+                sha256: v["sha256"].as_str()?.to_owned(),
+                size: v["size"].as_u64()?,
+                requires: v["requires"].clone(),
+            },
+        );
+    }
+    let active = version(e["active"].as_str()?)?;
+    versions
+        .contains_key(&active)
+        .then_some(Entry { active, versions })
+}
+
+/// What `requires` asks that this app does not meet. A key it does not know counts as that.
+fn unmet(requires: &Value) -> Option<String> {
+    requires.as_object()?.iter().find_map(|(key, need)| {
+        if key != "engine" {
+            return Some("it requires something this app does not know".to_owned());
+        }
+        (!engine_meets(need.as_str().unwrap_or_default()))
+            .then(|| format!("it needs a newer engine than {ENGINE_API_VERSION}"))
+    })
+}
+
+/// Whether this engine meets `need`: `>=` and numbers with dots between, compared one by one, a
+/// missing one counting as 0. Anything else is not met.
+fn engine_meets(need: &str) -> bool {
+    let numbers: Option<Vec<u32>> = need
+        .strip_prefix(">=")
+        .and_then(|n| n.split('.').map(|part| part.parse().ok()).collect());
+    numbers.is_some_and(|n| match n.split_first() {
+        Some((first, rest)) => {
+            *first < ENGINE_API_VERSION
+                || (*first == ENGINE_API_VERSION && rest.iter().all(|part| *part == 0))
+        }
+        None => false,
+    })
+}
+
+fn json_bytes(value: &impl Serialize) -> Result<Vec<u8>, Refused> {
+    serde_json::to_vec_pretty(value).map_err(|e| Refused::from(std::io::Error::from(e)))
+}
+
+/// The first `cap` bytes of a file and one more, so a larger file is never read whole and never
+/// passes as one of `cap` bytes. A missing or unreadable one is `None`.
+fn read_capped(path: &Path, cap: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
+}
+
+/// Writes all of `bytes` or nothing, and has them on disk before returning. Recorded as Tamma's
+/// own act, also when it fails.
+fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let written = (|| -> std::io::Result<()> {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    act_own::record(OwnAct::state_written(path, bytes.len(), written.is_ok()));
+    written
+}
+
+/// Removes one saved file, recorded as Tamma's own act, also when it fails. A file that is not
+/// there is no act: nothing was removed, and nothing failed to be.
+fn remove(path: &Path) -> std::io::Result<()> {
+    let removed = std::fs::remove_file(path);
+    if !removed
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        act_own::record(OwnAct::state_removed(path, removed.is_ok()));
+    }
+    removed
+}
+
+fn entries(dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten()
+}

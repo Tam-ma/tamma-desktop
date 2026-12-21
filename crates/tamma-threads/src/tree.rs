@@ -2523,6 +2523,11 @@ impl Threads {
         }
         let response = self.tx(|tx| {
             for (thread, _, outcome, detail) in &outcomes {
+                // Models read the stored outcome (`thread.get`); only this reply has the names.
+                let mut detail = detail.clone();
+                if let Some(detail) = detail.as_object_mut() {
+                    detail.remove(crate::error::NESTED);
+                }
                 tx.execute(
                     "INSERT OR REPLACE INTO cleanup_outcomes (thread_id, cancel_id, outcome, detail, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![thread, cancel_id, outcome, detail.to_string(), now()],
@@ -2568,12 +2573,25 @@ impl Threads {
                         json!({"reason": "checkout is no longer registered"}),
                     );
                 };
-                match ws.is_dirty(&rec.worktree_path) {
-                    Ok(true) => (
-                        "preserved_dirty",
-                        json!({"branch": rec.branch, "reason": "uncommitted edits are preserved"}),
-                    ),
-                    Ok(false) => match ws.remove(wt_id, &tamma_git::RemoveOptions::default()) {
+                match ws.dirt(&rec.worktree_path) {
+                    Ok(Some(dirt)) => {
+                        let mut detail = json!({"branch": rec.branch});
+                        match dirt {
+                            tamma_git::Dirt::Own => {
+                                detail["reason"] = json!("uncommitted edits are preserved");
+                            }
+                            tamma_git::Dirt::Nested(nested) => {
+                                detail["reason"] = json!(
+                                    "a repository nested in the checkout has uncommitted edits \
+                                     or can't be checked safely; the checkout is preserved"
+                                );
+                                detail[crate::error::NESTED] =
+                                    json!(tamma_git::nested::names(&nested));
+                            }
+                        }
+                        ("preserved_dirty", detail)
+                    }
+                    Ok(None) => match ws.remove(wt_id, &tamma_git::RemoveOptions::default()) {
                         Ok(o) => ("removed", json!({"branch_retained": o.branch_retained})),
                         Err(e) => (
                             "preserved_foreign",

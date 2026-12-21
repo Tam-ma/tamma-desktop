@@ -79,6 +79,7 @@ pub const READ: crate::shared_flows::Primitive = crate::shared_flows::Primitive 
     mutating: false,
     level: 0,
     title: "Read how busy this computer is",
+    description: "Reads CPU load, free memory, free disk space on the requested volumes, and the busiest processes. Changes nothing.",
     outcomes: &[outcome::READ],
     after: &[],
 };
@@ -90,6 +91,7 @@ pub const JUDGE: crate::shared_flows::Primitive = crate::shared_flows::Primitive
     mutating: false,
     level: 0,
     title: "Judge the reading against the flow's limits",
+    description: "Compares the machine reading and running heavy steps against the flow's limits and queue rules. Changes nothing.",
     outcomes: &[outcome::OK, outcome::BUSY, outcome::UNKNOWN],
     after: &["load.read"],
 };
@@ -101,6 +103,7 @@ pub const LEFTOVERS: crate::shared_flows::Primitive = crate::shared_flows::Primi
     mutating: true,
     level: 0,
     title: "Stop the processes Tamma's ended runs left behind?",
+    description: "Counts recorded processes left behind by ended runs and starts the configured stop flow when the trigger allows it.",
     outcomes: &[
         outcome::NONE,
         outcome::REPORTED,
@@ -118,6 +121,7 @@ pub const REPORT: crate::shared_flows::Primitive = crate::shared_flows::Primitiv
     mutating: false,
     level: 0,
     title: "Report how busy this computer is",
+    description: "Reports the machine load check result in counts and limit names without paths or process ids. Changes nothing.",
     outcomes: &[outcome::OK, outcome::BUSY, outcome::UNKNOWN],
     after: &["load.judge"],
 };

@@ -73,7 +73,10 @@ pub(crate) fn require_rankings(
 ) -> Result<(), RpcError> {
     // Injected workflow ports (not the accounts) do this work.
     let only: Option<&[&str]> = match method {
-        "orc.chat" => Some(&["orchestrator"]),
+        // A queued message is read by the same Chat: refused at Send, not later in the queue.
+        "orc.chat" | "orc.queue.enqueue" | "orc.queue.send_again" | "orc.queue.resume" => {
+            Some(&["orchestrator"])
+        }
         _ => return Ok(()),
     };
     if !state.workflows_use_accounts {
@@ -541,10 +544,16 @@ fn call(
         "provider.quota.snapshot" => {
             hub.quota_snapshot(params::<OptionalInstance>(raw)?.instance_id.as_deref())
         }
-        "provider.quota.probe" => hub.probe(&params::<InstanceParams>(raw)?.instance_id),
+        "provider.quota.probe" => {
+            let res = hub.probe(&params::<InstanceParams>(raw)?.instance_id);
+            if res.is_ok() {
+                super::usage::refresh_widget_snapshot_file(state);
+            }
+            res
+        }
         "provider.limits.try_again" => {
             let id = params::<InstanceParams>(raw)?.instance_id;
-            hub.limit_try_again(&id).map(|mut v| {
+            let res = hub.limit_try_again(&id).map(|mut v| {
                 match v["status"].as_str() {
                     // Back: the work waiting on it resumes now, not at the next minute's check.
                     Some("back") => resume_waiting_work(state, hub),
@@ -553,7 +562,11 @@ fn call(
                     _ => {}
                 }
                 v
-            })
+            });
+            if res.is_ok() {
+                super::usage::refresh_widget_snapshot_file(state);
+            }
+            res
         }
         "provider.quota.redeem" => hub.redeem(params::<RedeemSpec>(raw)?),
         "provider.routing.chain.get" => Ok(hub.effective_chain(params::<RouteSpec>(raw)?)),
@@ -648,8 +661,8 @@ fn resume_oldest_on(state: &ServerState, hub: &ProviderHub, account: &str) -> Op
     None
 }
 
-/// Resumes workflow runs and threads waiting on an account that can run again (the hub
-/// decides per account). Shared by Try again and the daemon's 60-second limits check.
+/// Resumes workflow runs, threads and chat queues waiting on an account that can run again (the
+/// hub decides per account). Shared by Try again and the daemon's 60-second limits check.
 pub(crate) fn resume_waiting_work(state: &ServerState, hub: &ProviderHub) {
     let ready = |accounts: &[String]| hub.ready_to_resume(accounts);
     if let Some(wf) = &state.workflows {
@@ -675,6 +688,15 @@ pub(crate) fn resume_waiting_work(state: &ServerState, hub: &ProviderHub) {
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "resuming waiting work failed"),
         }
+    }
+    read_chat_queues(state);
+}
+
+/// Reads on in every chat queue that holds the person's messages: one paused for an outage looks
+/// whether an account can answer now, and a message a database error left being read is settled.
+pub(crate) fn read_chat_queues(state: &ServerState) {
+    if let Some(Err(e)) = state.workflows.as_ref().map(|wf| wf.chat_queue_tick()) {
+        tracing::warn!(error = %e, "reading the chat queues failed");
     }
 }
 
@@ -720,6 +742,23 @@ pub(crate) async fn dispatch(
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
+    if method == "provider.usage.widget" {
+        let p: super::usage::WidgetParams = params(raw)?;
+        let state = state.clone();
+        return match tokio::task::spawn_blocking(move || {
+            let snap = super::usage::widget_snapshot(&state, p.refresh)?;
+            serde_json::to_value(snap)
+                .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(RpcError::new(
+                ErrorCode::Internal,
+                "widget snapshot task failed",
+            )),
+        };
+    }
     if super::usage::is_usage_method(method) {
         // Reads the event store only: works even when provider state failed to open.
         let store = state.store.clone();

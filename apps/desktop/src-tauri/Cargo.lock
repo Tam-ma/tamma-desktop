@@ -30,6 +30,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ahash"
+version = "0.8.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
+dependencies = [
+ "cfg-if",
+ "getrandom 0.4.3",
+ "once_cell",
+ "serde",
+ "version_check",
+ "zerocopy",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -361,6 +375,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "borrow-or-share"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
+
+[[package]]
 name = "brotli"
 version = "9.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -395,6 +415,12 @@ name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+
+[[package]]
+name = "bytecount"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 
 [[package]]
 name = "bytemuck"
@@ -1183,6 +1209,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "email_address"
+version = "0.2.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ab6bbd053d3cdc62ba3de82aae11530a97bbd5b3a572fbdbcd0f0e545e3ff21"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "embed-resource"
 version = "3.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1289,6 +1324,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
+name = "fancy-regex"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e24cb5a94bcae1e5408b0effca5cd7172ea3c5755049c5f3af4cd283a165298"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1355,6 +1401,17 @@ dependencies = [
  "crc32fast",
  "miniz_oxide 0.9.1",
  "zlib-rs",
+]
+
+[[package]]
+name = "fluent-uri"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1918b65d96df47d3591bed19c5cca17e3fa5d0707318e4b5ef2eae01764df7e5"
+dependencies = [
+ "borrow-or-share",
+ "ref-cast",
+ "serde",
 ]
 
 [[package]]
@@ -1435,6 +1492,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fraction"
+version = "0.15.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e076045bb43dac435333ed5f04caf35c7463631d0dae2deb2638d94dd0a5b872"
+dependencies = [
+ "lazy_static",
+ "num",
 ]
 
 [[package]]
@@ -2545,6 +2612,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsonschema"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1b46a0365a611fbf1d2143104dcf910aada96fafd295bab16c60b802bf6fa1d"
+dependencies = [
+ "ahash",
+ "base64 0.22.1",
+ "bytecount",
+ "email_address",
+ "fancy-regex",
+ "fraction",
+ "idna",
+ "itoa",
+ "num-cmp",
+ "num-traits",
+ "once_cell",
+ "percent-encoding",
+ "referencing",
+ "regex",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "uuid-simd",
+]
+
+[[package]]
 name = "junction"
 version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3034,6 +3127,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-cmp"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63335b2e2c34fae2fb0aa2cecfd9f0832a1e24b3b32ecec612c3426d46dc8aaa"
+
+[[package]]
 name = "num-complex"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3461,6 +3560,12 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "outref"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "pango"
@@ -4065,6 +4170,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "referencing"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8eff4fa778b5c2a57e85c5f2fe3a709c52f0e60d23146e2151cbef5893f420e"
+dependencies = [
+ "ahash",
+ "fluent-uri",
+ "once_cell",
+ "parking_lot",
+ "percent-encoding",
+ "serde_json",
 ]
 
 [[package]]
@@ -5135,7 +5254,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-agy-usage"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "rusqlite",
  "sha2 0.10.9",
@@ -5143,7 +5262,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-brain-client"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5166,7 +5285,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-computer-use"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -5182,7 +5301,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-connectors"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -5205,7 +5324,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-context"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "crc32fast",
  "hex",
@@ -5223,7 +5342,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-core"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "dunce",
  "hex",
@@ -5245,7 +5364,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-decide"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5272,7 +5391,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-desktop"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "command-group",
  "dunce",
@@ -5311,12 +5430,13 @@ dependencies = [
 
 [[package]]
 name = "tamma-git"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "flate2",
  "hex",
  "junction",
  "nix 0.28.0",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -5332,7 +5452,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-lawh"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -5353,7 +5473,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-providers"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "flate2",
  "futures-util",
@@ -5391,7 +5511,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-pty"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "base64 0.22.1",
  "nix 0.28.0",
@@ -5406,7 +5526,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-sandbox"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
@@ -5424,7 +5544,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-saqr"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -5446,7 +5566,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-secrets"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
@@ -5460,11 +5580,11 @@ dependencies = [
 
 [[package]]
 name = "tamma-sensitive-paths"
-version = "0.1.67"
+version = "0.1.68"
 
 [[package]]
 name = "tamma-store"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -5485,7 +5605,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-threads"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5513,9 +5633,12 @@ dependencies = [
 
 [[package]]
 name = "tamma-workflows"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
  "hex",
+ "jsonschema",
  "nix 0.28.0",
  "proc-macro2",
  "quick-xml",
@@ -5550,7 +5673,7 @@ dependencies = [
 
 [[package]]
 name = "tammad"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "bytes",
  "core-foundation 0.10.1",
@@ -5565,6 +5688,7 @@ dependencies = [
  "notify",
  "reqwest 0.12.28",
  "rustix",
+ "rustls",
  "security-framework",
  "security-framework-sys",
  "serde",
@@ -6629,6 +6753,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "uuid-simd"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23b082222b4f6619906941c17eb2297fff4c2fb96cb60164170522942a200bd8"
+dependencies = [
+ "outref",
+ "uuid",
+ "vsimd",
+]
+
+[[package]]
 name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6651,6 +6786,12 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vsimd"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "vswhom"

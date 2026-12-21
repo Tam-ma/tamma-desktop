@@ -7371,6 +7371,68 @@ fn the_orchestrator_answers_a_debug_runs_clarifying_questions() {
     assert_eq!(get(&wf, &id)["answered_by"], "orchestrator");
 }
 
+/// #980: a debugging question put on the person's own card is theirs. A message they wrote
+/// before it was posted is no answer to it, even when the Orchestrator's turn for that message
+/// tries to answer it; one written with the card in view may be passed on.
+#[test]
+fn a_waiting_message_never_answers_a_question_put_on_the_persons_card_after_it() {
+    for written_before_the_question in [true, false] {
+        let f = fx();
+        let wf = f.open();
+        wf.set_chat_queue_runner(Arc::new(|_| {}));
+        let queue = |text: &str| {
+            wf.orc_queue_enqueue(
+                json!({"text": text, "project_id": "proj"}),
+                "local:test",
+                None,
+                true,
+            )
+            .unwrap();
+        };
+        let work = orchestrators_run(&f, &wf);
+        if written_before_the_question {
+            queue("No, keep it exact.");
+        }
+        f.agent.on(
+            Kind::Debug,
+            debug::INTAKE,
+            json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local",
+                "verdict": "clarify", "questions": [{"text": "Should greet trim spaces?", "options": ["Yes", "No"]}]}),
+        );
+        let mut spec = start_spec(&f, Kind::Debug, Some(vec!["cargo".into(), "test".into()]));
+        spec.work_workflow_id = work.clone();
+        let id = wf.devrun_start(&spec).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        let r = get(&wf, &id);
+        assert_eq!(r["wait"]["kind"], "question", "{r}");
+        assert_eq!(r["waiting_for_you"], true, "the card is the person's: {r}");
+        if !written_before_the_question {
+            queue("No, keep it exact.");
+        }
+        let q = r["wait"]["questions"][0]["id"].clone();
+        orc_says(
+            &f,
+            "Answering.",
+            vec![call(
+                "workflow.answer",
+                json!({"workflow_id": work, "choice": "answer",
+                    "answers": [{"question_id": q, "answer": "No: keep it exact."}]}),
+            )],
+        );
+        orc_says(&f, "Done.", vec![]);
+        wf.orc_queue_drain("proj").unwrap();
+        let prompts: Vec<String> = f.h.chat.calls().into_iter().map(|c| c.prompt).collect();
+        let refused = prompts.iter().any(|p| p.contains("before that question"));
+        let r = get(&wf, &id);
+        assert_eq!(refused, written_before_the_question, "{r}\n{prompts:#?}");
+        assert_eq!(
+            r["answered_by"] == "orchestrator",
+            !written_before_the_question,
+            "{r}"
+        );
+    }
+}
+
 #[test]
 fn the_orchestrator_never_answers_a_human_only_floor() {
     let f = fx();

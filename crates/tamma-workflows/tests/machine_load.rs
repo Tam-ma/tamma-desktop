@@ -602,7 +602,7 @@ fn a_status_or_chat_request_only_reports_leftovers() {
     gate(&wf, Machine::new(calm()), flows());
     recorded(&wf, "proj", "run-gone", RECORDED);
 
-    for trigger in ["status-request", "chat-request"] {
+    for trigger in ["status-request", "project-opened"] {
         let run = check(&wf, trigger);
         assert_eq!(run["outputs"]["leftovers"]["leftovers"], 1);
         assert_eq!(
@@ -1309,16 +1309,33 @@ fn a_cancelled_run_and_a_shutdown_leave_the_queue_at_once() {
 }
 
 #[test]
-fn a_flow_asking_past_the_ceilings_gets_them_at_the_gate() {
+fn a_flow_asking_past_the_ceilings_is_refused_and_clamped_at_runtime() {
+    let mut def = common::sample_check();
+    def["stages"][1]["params"]["max_heavy_steps"] = json!(0);
+    def["stages"][1]["params"]["recheck_ms"] = json!(1);
+    let loaded = load(&[(CHECK_FLOW, &def.to_string())]);
+    assert!(loaded.flow(CHECK_FLOW).is_none());
+    let why = &loaded.broken(CHECK_FLOW).unwrap().reason;
+    assert!(why.contains("/stages/1/params/max_heavy_steps"), "{why}");
+    assert!(why.contains("/stages/1/params/recheck_ms"), "{why}");
+    // Defense in depth: runtime clamping enforces the floors when parameters are evaluated directly.
+    let mut ask: tamma_workflows::machine::JudgeParams =
+        serde_json::from_value(common::sample_check()["stages"][1]["params"].clone()).unwrap();
+    ask.max_heavy_steps = 0;
+    ask.recheck_ms = 1;
+    let clamped = ask.clamped();
+    assert_eq!(clamped.max_heavy_steps, 1);
+    assert_eq!(clamped.recheck_ms, CEILINGS.min_recheck_ms);
+
+    // At the floor itself, the gate allows one place and reuses readings across the recheck floor.
     let h = Harness::new();
     let wf = open(&h);
     let machine = Machine::new(calm());
     let flows = judge_with(|p| {
-        p["max_heavy_steps"] = json!(0);
-        p["recheck_ms"] = json!(1);
+        p["max_heavy_steps"] = json!(1);
+        p["recheck_ms"] = json!(CEILINGS.min_recheck_ms);
     });
     gate(&wf, machine.clone(), flows);
-    // Zero places would hold every step forever: the floor is one.
     let (inside, go, first) = hold_a_place(&wf, None, HeavyKind::TestRun);
     inside.recv().unwrap();
     let second = {
@@ -1326,7 +1343,6 @@ fn a_flow_asking_past_the_ceilings_gets_them_at_the_gate() {
         std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 2))
     };
     assert_eq!(wait_for(&h, "held")["over"], json!(["heavy_steps"]));
-    // A look every 1 ms would spin: the reading is reused for the floor's 250 ms.
     let reads = machine.reads();
     later(&h, &wf, 1);
     later(&h, &wf, 248);
@@ -1798,14 +1814,17 @@ fn a_name_the_code_does_not_know_is_refused_at_load() {
     let stop_on = refused_after(|d| d["stages"][2]["params"]["stop_on"] = json!(["person-requst"]));
     assert!(stop_on.contains("person-requst"), "{stop_on}");
     let unknown = refused_after(|d| d["stages"][1]["params"]["on_unknown"]["dsk"] = json!("hold"));
-    assert!(unknown.contains("dsk"), "{unknown}");
+    assert!(unknown.contains("/stages/1/params/on_unknown"), "{unknown}");
     let family = refused_after(|d| d["stages"][1]["params"]["checks"]["lnt"] = json!("build"));
-    assert!(family.contains("lnt"), "{family}");
+    assert!(family.contains("/stages/1/params/checks"), "{family}");
     // The flow a step starts is one the definition declares.
     let undeclared = refused_after(|d| d["requires"]["flows"] = json!({"sample.other": "^1.0"}));
-    assert!(undeclared.contains(STOP_FLOW), "{undeclared}");
+    assert!(
+        undeclared.contains("requires.flows") && undeclared.contains("/stages/2/params/flow"),
+        "{undeclared}"
+    );
     let range = refused_after(|d| d["requires"]["flows"] = json!({STOP_FLOW: ">=1"}));
-    assert!(range.contains("range"), "{range}");
+    assert!(range.contains("/requires/flows"), "{range}");
 }
 
 /// With no check provided, heavy steps go on under the code's own floors: a calm machine runs
@@ -2338,6 +2357,23 @@ fn a_clock_set_back_neither_freezes_the_reading_nor_stretches_the_wait() {
 /// ceiling.
 #[test]
 fn the_load_read_step_gets_tammas_own_volume_and_the_ceilings() {
+    let over_floor = refused_after(|d| {
+        d["stages"][0]["params"]["top_processes"] = json!(CEILINGS.top_processes + 10);
+    });
+    assert!(
+        over_floor.contains("floor") && over_floor.contains("/stages/0/params/top_processes"),
+        "{over_floor}"
+    );
+    let clamped = tamma_workflows::machine::ReadParams {
+        top_processes: CEILINGS.top_processes + 10,
+        volumes: Vec::new(),
+        read_timeout_ms: CEILINGS.read_timeout_ms + 1,
+        cpu_window_ms: CEILINGS.cpu_window_ms + 1,
+    }
+    .clamped();
+    assert_eq!(clamped.top_processes, CEILINGS.top_processes);
+    assert_eq!(clamped.volumes, vec![VolumeRole::TammaHome]);
+
     let h = Harness::new();
     let wf = open(&h);
     let mut reading = calm();
@@ -2348,7 +2384,7 @@ fn the_load_read_step_gets_tammas_own_volume_and_the_ceilings() {
         Machine::new(reading),
         flows_with(|s| {
             s[0]["params"]["volumes"] = json!([]);
-            s[0]["params"]["top_processes"] = json!(CEILINGS.top_processes + 10);
+            s[0]["params"]["top_processes"] = json!(CEILINGS.top_processes);
         }),
     );
     let run = check(&wf, "status-request");

@@ -39,6 +39,8 @@ jobs:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Rust — tamma-saqr-ffi tests (vectors, sessions, queue, push, zero-PTY, Swift bindings)
         run: cargo test -p tamma-saqr-ffi
