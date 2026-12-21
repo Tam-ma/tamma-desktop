@@ -1596,7 +1596,7 @@ impl Workflows {
         if lookup_failed {
             self.gate_event(&asking, "lookup_failed", &Judged::default(), 0);
         }
-        let started = self.clock_ms();
+        let mut started = self.clock_ms();
         // Without a loaded check the gate holds nothing: only the code's disk floor applies.
         let flow = match &policy {
             Policy::Flow(flow) => flow,
@@ -1604,7 +1604,7 @@ impl Workflows {
         };
         let key: GateKey = (paths, gate_processes(flow.read.cpu_window_ms));
         let limits = flow.judge;
-        let full = started.saturating_add(ms(limits.queue_wait_ms));
+        let mut full = started.saturating_add(ms(limits.queue_wait_ms));
         let recheck = ms(limits.recheck_ms);
         let cancelled = || run.is_some_and(|r| !self.run_is_live(r).unwrap_or(true));
 
@@ -1624,20 +1624,39 @@ impl Workflows {
             gate: gate.clone(),
             ticket,
         };
-        let leave = |outcome: &str, judged: &Judged| -> Result<HeavyPermit> {
+        let leave = |outcome: &str, judged: &Judged, started: i64| -> Result<HeavyPermit> {
             self.leave_gate(&asking, outcome, judged, started)
         };
         let mut deadline: Option<i64> = None;
         let mut held: Option<Judged> = None;
         let mut queued = false;
+        // The clock is the wall clock, and it can be set back. When it is, the start and the
+        // deadlines move back with it: time already waited counts, and is not waited again.
+        let mut seen = started;
+        let mut look = |now: i64, started: &mut i64, full: &mut i64, deadline: &mut Option<i64>| {
+            let back = seen.saturating_sub(now).max(0);
+            *started = started.saturating_sub(back);
+            *full = full.saturating_sub(back);
+            *deadline = deadline.map(|d| d.saturating_sub(back));
+            seen = now;
+            now
+        };
         loop {
             if cancelled() {
-                return leave("cancelled", held.as_ref().unwrap_or(&Judged::default()));
+                return leave(
+                    "cancelled",
+                    held.as_ref().unwrap_or(&Judged::default()),
+                    started,
+                );
             }
             let mut state = crate::service::lock(&gate.state);
             if state.closed {
                 drop(state);
-                return leave("closed", held.as_ref().unwrap_or(&Judged::default()));
+                return leave(
+                    "closed",
+                    held.as_ref().unwrap_or(&Judged::default()),
+                    started,
+                );
             }
             if !state.may_look(ticket, kind) {
                 if !queued {
@@ -1654,11 +1673,12 @@ impl Workflows {
                 });
                 continue;
             }
-            let now = self.clock_ms();
+            let now = look(self.clock_ms(), &mut started, &mut full, &mut deadline);
             let fresh = state
                 .last
                 .as_ref()
-                .filter(|(of, at, _)| *of == key && now.saturating_sub(*at) < recheck)
+                // A reading from "after" now (the clock was set back) is stale, not fresh.
+                .filter(|(of, at, _)| *of == key && (0..recheck).contains(&now.saturating_sub(*at)))
                 .map(|(.., r)| r.clone());
             let reading = match fresh {
                 Some(r) => r,
@@ -1713,7 +1733,7 @@ impl Workflows {
             } else {
                 state.kind_only.remove(&ticket);
             }
-            let now = self.clock_ms();
+            let now = look(self.clock_ms(), &mut started, &mut full, &mut deadline);
             if judged.over.is_empty() {
                 self.admit(&gate, state, ticket, kind, run);
                 match &held {
@@ -1753,7 +1773,7 @@ impl Workflows {
                         .any(|l| limits.on_timeout(*l) == OnTimeout::Fail)
                 {
                     drop(state);
-                    return leave("failed", &judged);
+                    return leave("failed", &judged, started);
                 }
                 // Counts are never relaxed: only a measured limit is waited out for later steps.
                 state.exhausted.extend(

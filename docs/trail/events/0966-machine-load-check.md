@@ -122,6 +122,9 @@ read keeps it fresh forever, and a held step never looks again.
 
 Read a query's extra column by name, not by position, when the shared column list can grow.
 
+The wall clock can be set back. A reading whose age is below zero is stale, not fresh, and a
+wait's start and deadlines move back with the clock, or the step looks never again or waits twice.
+
 ## Open
 - Brain runs are not resumed locally: an `interrupted` run stays so, and on the Brain side
   the run stays open with no receipt.

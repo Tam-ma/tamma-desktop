@@ -1303,7 +1303,7 @@ impl Workflows {
     fn open_records(&self, project_id: &str, sweep: bool) -> Result<Vec<(RecordedRow, bool)>> {
         self.read(|c| {
             let mut stmt = c.prepare(&format!(
-                "SELECT {ROW_COLUMNS}, {} FROM recorded_processes p
+                "SELECT {ROW_COLUMNS}, {} AS held FROM recorded_processes p
                  WHERE p.project_id = :project AND p.ended_at IS NULL ORDER BY p.id",
                 held()
             ))?;
@@ -1314,7 +1314,7 @@ impl Workflows {
                         ":sweep": sweep,
                         ":instance": self.instance_id,
                     },
-                    |r| Ok((row_of(r)?, r.get::<_, bool>(10)?)),
+                    |r| Ok((row_of(r)?, r.get::<_, bool>("held")?)),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows
@@ -1394,7 +1394,7 @@ impl Workflows {
         self.read(|c| {
             Ok(c.query_row(
                 &format!(
-                    "SELECT {ROW_COLUMNS}, {} FROM recorded_processes p
+                    "SELECT {ROW_COLUMNS}, {} AS held FROM recorded_processes p
                      WHERE p.id = :id AND p.project_id = :project AND p.ended_at IS NULL",
                     held()
                 ),
@@ -1405,7 +1405,7 @@ impl Workflows {
                     ":instance": self.instance_id,
                 },
                 |r| {
-                    let live: bool = r.get(10)?;
+                    let live: bool = r.get("held")?;
                     Ok(row_of(r)?.map(|row| (row, live)))
                 },
             )
