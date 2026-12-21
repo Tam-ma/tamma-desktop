@@ -327,6 +327,8 @@ pub struct Primitive {
     pub level: u8,
     /// The question a gate shows.
     pub title: &'static str,
+    /// What the step does, for someone building a flow.
+    pub description: &'static str,
     /// Every `outcome` its step can give (a closed set).
     pub outcomes: &'static [&'static str],
 }
@@ -343,6 +345,7 @@ const FIND: Primitive = Primitive {
     action_key: "platform-task:project.repos.find",
     mutating: false,
     title: "Look for the project's repositories",
+    description: "Looks in the project's folder for Git repositories, within the limits given. It reads folder names, each repository's default branch and its remote, and opens none of the project's own files.",
     outcomes: &[outcome::FOUND, outcome::FAILED],
 };
 
@@ -352,6 +355,7 @@ const RECORD: Primitive = Primitive {
     action_key: "effect:project.repos.record",
     mutating: true,
     title: "Record the project's repositories?",
+    description: "Updates Tamma's own list of the project's repositories with what the search found. It is skipped unless a repos.find step before it succeeded. No file or repository changes.",
     outcomes: &[outcome::RECORDED, outcome::SKIPPED, outcome::FAILED],
 };
 
@@ -361,6 +365,7 @@ const REPORT: Primitive = Primitive {
     action_key: "platform-task:project.repos.find",
     mutating: false,
     title: "Report the project's repositories",
+    description: "Says what the search found and what changed in Tamma's list. It fails unless a repos.record step before it succeeded. Changes nothing.",
     outcomes: &[
         outcome::CHANGED,
         outcome::UNCHANGED,
@@ -381,6 +386,7 @@ pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
         action_key: "worktree.status",
         mutating: false,
         title: "Find the checkout already made for this work",
+        description: "Looks up the checkout already registered for this run or thread, and says which of the project's repositories a child thread may work in. Changes nothing.",
         // Inline steps give no outcome a trigger could count.
         outcomes: &[],
     },
@@ -390,6 +396,7 @@ pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
         action_key: "effect:worktree.create",
         mutating: true,
         title: "Use the checkout already made for this work?",
+        description: "Adopts the checkout already registered for the same run or thread, made by an earlier step or before a restart. It takes no parameter.",
         // Inline steps give no outcome a trigger could count.
         outcomes: &[],
     },
@@ -399,6 +406,7 @@ pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
         action_key: "effect:worktree.create",
         mutating: true,
         title: "Make a checkout for this work?",
+        description: "Makes a new checkout on a tamma/ branch, from the base the flow names when the caller names none, and runs its setup command from where the flow says.",
         // Inline steps give no outcome a trigger could count.
         outcomes: &[],
     },

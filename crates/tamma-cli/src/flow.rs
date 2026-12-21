@@ -37,6 +37,12 @@ pub fn run(action: &FlowAction) -> Result<Outcome, CliError> {
 }
 
 fn engine() -> Outcome {
+    let catalog = flow_tooling::catalog();
+    let actions = catalog["actions"]
+        .as_array()
+        .expect("the catalog lists its actions");
+    let all = actions.len();
+    let callable = actions.iter().filter(|a| a["callable"] == true).count();
     let body = json!({
         "engineApiVersion": ENGINE_API_VERSION,
         "definitionSchema": {
@@ -44,12 +50,11 @@ fn engine() -> Outcome {
             "file": flow_tooling::SCHEMA_FILE,
             "schema": flow_tooling::definition_schema(),
         },
-        "catalog": flow_tooling::catalog(),
+        "catalog": catalog,
     });
     let human = format!(
-        "engine {ENGINE_API_VERSION}, definition format {}, {} actions",
+        "engine {ENGINE_API_VERSION}, definition format {}, {all} actions, {callable} of them callable from a flow",
         flow_tooling::DEFINITION_FORMAT,
-        tamma_workflows::shared_flows::PRIMITIVES.len()
     );
     Outcome::ok("flow.engine", body, human)
 }

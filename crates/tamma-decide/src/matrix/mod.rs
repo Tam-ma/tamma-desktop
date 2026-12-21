@@ -1031,7 +1031,7 @@ mod tests {
     fn shipped_matrix_loads_and_validates_cleanly() {
         let m = shipped_matrix();
         assert_eq!(m.schema, EXPECTED_SCHEMA);
-        assert_eq!(m.version, 3);
+        assert_eq!(m.version, 4);
         assert_eq!(m.dial.min, 0);
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);

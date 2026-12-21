@@ -19,10 +19,47 @@ and a C compiler (`build-essential`); no other system package.
 |---|---|
 | `engineApiVersion` | The number `requires.engine` is compared with (`ENGINE_API_VERSION`). |
 | `definitionSchema` | `version` (the definition format), `file`, and `schema` (the JSON Schema). |
-| `catalog` | `flow-catalog.v1.json`: every action with its inputs schema, outcomes, level and floors, every trigger, and the engine version that introduced each feature. |
+| `catalog` | `flow-catalog.v1.json`: every action Tamma has, the ids of the built-in workflows, the levels, every trigger, and the engine version that introduced each feature. See [The catalog](#the-catalog). |
 
 Each release attaches both files as `shared-flow.schema.json` and `flow-catalog.v1.json`, next
 to the `tamma-cli-<platform>` archives. Readers ignore fields they do not know.
+
+## The catalog
+
+`actions` lists everything Tamma can do, not only what a definition can name. **Read `callable`:
+only an entry with `callable: true` can be a step's `action`.** An entry without the field is
+callable, because catalogs from before it listed steps only. Naming any other action is the
+`action` finding, and the app's loader refuses the definition.
+
+| Field of an action | Meaning |
+|---|---|
+| `id` | A step's action, or with `callable: false` an action in Tamma's action matrix. |
+| `callable` | Whether a step can name it. `false` means that no flow step does this yet. |
+| `title`, `description` | For someone building a flow. |
+| `group` | `{id, title}`: what kind of action it is. |
+| `level` | The automation level from which it runs on its own. This is the level Tamma ships with; Settings can change it for one action, `orc.resolve.ambiguity`. |
+| `mutating` | Whether it changes something. For an action that is not a step, `false` only when the matrix marks it read-only. |
+| `matrix_action` | Steps only: the matrix action whose level the step runs at. That action has no entry of its own. Two steps can share one. |
+| `inputs`, `outcomes`, `floors`, `roles` | Steps only. Each property of `inputs` has a `description`. |
+
+Tamma does it on its own if your automation level is at least the action's level; otherwise it
+asks you first.
+
+`levels` says that in words, as `{level, title, description}`, sorted from 0 to 101. Each entry
+covers a range: every level from just after the previous entry's up to its own. To explain an
+action, take the first entry whose `level` is at or above the action's.
+
+| Entry | Covers | Title |
+|---|---|---|
+| 0 | 0 | Never asks |
+| 75, the level Tamma suggests | 1 to 75 | Runs on its own at the suggested level |
+| 100 | 76 to 100 | Asks first, unless you raise the level |
+| 101 | 101 | Always asks |
+
+`built_in` lists, sorted, the ids of the workflows built into Tamma, their other names included.
+A definition can't use one of them: it is the `built_in` finding, and the app's loader refuses it
+too. The list comes from the same table the engine looks a workflow up in. A catalog without the
+field is from before it was added, and says nothing about which ids are taken.
 
 ## `tamma flow check`
 

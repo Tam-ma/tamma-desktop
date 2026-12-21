@@ -2,7 +2,7 @@
 //! (#962 W0). Every flow here is a made-up sample written for these tests.
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -543,7 +543,10 @@ fn the_declared_engine_must_cover_every_feature_the_flow_uses() {
     let catalog = flow_tooling::catalog();
     let listed = catalog["engine"]["features"].as_object().unwrap();
     assert!(listed.contains_key("kind:action"));
-    for p in tamma_workflows::shared_flows::PRIMITIVES {
+    for p in tamma_workflows::shared_flows::PRIMITIVES
+        .iter()
+        .chain(&tamma_workflows::shared_flows::WORKTREE_PRIMITIVES)
+    {
         let v = listed[&format!("action:{}", p.id)].as_u64().unwrap();
         assert!(v >= 1 && v <= u64::from(ENGINE_API_VERSION));
     }
@@ -583,6 +586,52 @@ fn a_built_in_workflows_id_is_a_finding_and_the_loader_refuses_it_too() {
     assert!(load(&[("adl.plan", &taken.to_string())])
         .broken("adl.plan")
         .is_some());
+}
+
+/// Every id the engine lists, it can also look up.
+#[test]
+fn every_listed_built_in_id_has_a_definition() {
+    let ids = tamma_workflows::engine::definition_ids();
+    assert!(!ids.is_empty());
+    for id in ids {
+        // The status answer's other name gives its definition, under its own id.
+        assert!(tamma_workflows::engine::definition(&id).is_some(), "{id}");
+    }
+}
+
+/// The ids the catalog lists as built in are the ones refused, by the check and by the loader.
+#[test]
+fn every_id_the_catalog_lists_as_built_in_is_refused_by_both() {
+    let catalog = flow_tooling::catalog();
+    let ids: Vec<&str> = catalog["built_in"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    assert!(ids.windows(2).all(|w| w[0] < w[1]), "sorted: {ids:?}");
+    // One of each kind: a workflow, the status answer's two names, a cloud playbook.
+    for id in [
+        "adl.plan",
+        tamma_workflows::status_answer::DEFINITION_ID,
+        tamma_workflows::status_answer::DEFINITION_ALIAS,
+        "tamma-ai.issue-to-pr",
+    ] {
+        assert!(ids.contains(&id), "{id}: {ids:?}");
+    }
+    for d in tamma_workflows::engine::catalog() {
+        assert!(ids.contains(&d.id.as_str()), "{}", d.id);
+    }
+    for id in ids {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = sample(id, "1.0.0");
+        write(dir.path(), id, "1.0.0", &taken);
+        assert_eq!(only(&run(&[dir.path()], &[])).code, "built_in", "{id}");
+        assert_eq!(
+            load(&[(id, &taken.to_string())]).broken(id).unwrap().reason,
+            format!("{id} is the id of a workflow built into Tamma")
+        );
+    }
 }
 
 #[test]
@@ -1125,6 +1174,8 @@ fn the_catalog_has_the_agreed_shape_and_its_inputs_match_the_actions() {
         "source",
         "version",
         "actions",
+        "built_in",
+        "levels",
         "triggers",
         "flowFloors",
         "engine",
@@ -1133,16 +1184,32 @@ fn the_catalog_has_the_agreed_shape_and_its_inputs_match_the_actions() {
     }
     assert_eq!(catalog["engine"]["baseline"], 1);
     assert_eq!(catalog["engine"]["current"], ENGINE_API_VERSION);
-    let actions = catalog["actions"].as_array().unwrap();
+    let actions = callable(&catalog);
     assert_eq!(
         actions.len(),
         tamma_workflows::shared_flows::PRIMITIVES.len()
+            + tamma_workflows::shared_flows::WORKTREE_PRIMITIVES.len()
     );
-    for a in actions {
-        for field in [
-            "id", "title", "level", "mutating", "inputs", "roles", "outcomes", "floors",
-        ] {
-            assert!(a.get(field).is_some(), "{}: {field}", a["id"]);
+    for a in &actions {
+        assert_eq!(
+            keys(a),
+            [
+                "callable",
+                "description",
+                "floors",
+                "group",
+                "id",
+                "inputs",
+                "level",
+                "matrix_action",
+                "mutating",
+                "outcomes",
+                "roles",
+                "title"
+            ]
+        );
+        for (name, input) in a["inputs"]["properties"].as_object().into_iter().flatten() {
+            assert!(input["description"].is_string(), "{name}");
         }
         // Every floor names a parameter the inputs schema has, with that maximum.
         for floor in a["floors"].as_array().unwrap() {
@@ -1435,14 +1502,170 @@ fn an_index_that_does_not_read_is_an_error_that_quotes_nothing() {
 fn every_catalog_action_has_inputs_and_the_level_the_action_matrix_gives() {
     let matrix = tamma_decide::matrix::shipped_matrix();
     let catalog = flow_tooling::catalog();
-    for a in catalog["actions"].as_array().unwrap() {
+    for a in callable(&catalog) {
         let p = tamma_workflows::shared_flows::primitive(a["id"].as_str().unwrap()).unwrap();
         // A key the matrix does not know, or an action with no schema, would read as null.
         let id = matrix.canonical_action_id(p.action_key).unwrap();
         let (level, _) = tamma_decide::matrix::effective_level(id).unwrap();
         assert_eq!(a["level"], json!(level), "{}", p.id);
+        assert_eq!(a["matrix_action"], json!(id), "{}", p.id);
         assert!(a["inputs"].is_object(), "{}", p.id);
     }
+}
+
+/// The catalog's entries a definition can name.
+fn callable(catalog: &Value) -> Vec<&Value> {
+    let actions = catalog["actions"].as_array().unwrap().iter();
+    actions.filter(|a| a["callable"] == true).collect()
+}
+
+fn keys(v: &Value) -> Vec<&str> {
+    v.as_object().unwrap().keys().map(String::as_str).collect()
+}
+
+#[test]
+fn the_catalog_lists_every_matrix_action_once() {
+    use tamma_decide::matrix::MatrixFlag;
+    let matrix = tamma_decide::matrix::shipped_matrix();
+    let catalog = flow_tooling::catalog();
+    let actions = catalog["actions"].as_array().unwrap();
+    let ids: BTreeSet<&str> = actions.iter().map(|a| a["id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), actions.len(), "an id is listed twice");
+    let steps = callable(&catalog);
+    let named: BTreeSet<&str> = steps
+        .iter()
+        .map(|a| a["matrix_action"].as_str().unwrap())
+        .collect();
+    for a in &matrix.actions {
+        // As its own non-callable entry or as a step's, never both.
+        let own = actions
+            .iter()
+            .find(|e| e["callable"] == false && e["id"] == a.id.as_str());
+        assert_ne!(own.is_some(), named.contains(a.id.as_str()), "{}", a.id);
+        let Some(own) = own else { continue };
+        assert_eq!(
+            keys(own),
+            [
+                "callable",
+                "description",
+                "group",
+                "id",
+                "level",
+                "mutating",
+                "title"
+            ]
+        );
+        assert_eq!(own["callable"], false, "{}", a.id);
+        assert_eq!(own["level"], json!(a.level), "{}", a.id);
+        let label = tamma_workflows::governance_labels::plain_label(&a.id).unwrap();
+        assert_eq!(own["title"], label);
+        let reads = a.traits.flags.contains(&MatrixFlag::ReadOnly);
+        assert_eq!(own["mutating"], json!(!reads), "{}", a.id);
+    }
+    let expected = matrix.actions.len() - named.len() + steps.len();
+    assert_eq!(actions.len(), expected, "an entry is neither");
+    for a in actions {
+        // The step's own text, or the matrix's; the group is always the matrix action's.
+        let key = a["matrix_action"].as_str().or(a["id"].as_str()).unwrap();
+        let action = matrix.action_by_id(key).unwrap();
+        assert_eq!(a["group"]["id"], action.traits.group.as_str(), "{key}");
+        assert!(a["group"]["title"].is_string(), "{key}");
+        let text = a["description"].as_str().unwrap();
+        let step = tamma_workflows::shared_flows::PRIMITIVES
+            .iter()
+            .chain(&tamma_workflows::shared_flows::WORKTREE_PRIMITIVES)
+            .find(|p| a["callable"] == true && a["id"] == p.id);
+        match step {
+            Some(p) => assert_eq!(text, p.description),
+            None => {
+                let about = action.about.replace("The orchestrator", "Tamma");
+                assert_eq!(text, about.replace("the orchestrator", "Tamma"), "{key}");
+            }
+        }
+        for text in [text, a["title"].as_str().unwrap()] {
+            assert!(!text.is_empty() && !text.ends_with('?'), "{key}: {text}");
+            assert!(!text.contains('`'), "{key}: {text}");
+            assert!(
+                !text.to_lowercase().contains("orchestrator"),
+                "{key}: {text}"
+            );
+        }
+    }
+    // Some of each kind, or the file says nothing.
+    assert_eq!(
+        actions.iter().find(|a| a["id"] == "git.push").unwrap()["mutating"],
+        true
+    );
+    assert_eq!(
+        actions.iter().find(|a| a["id"] == "git.read").unwrap()["mutating"],
+        false
+    );
+}
+
+/// What this pins: the entries are exactly 0, the suggested level, 100 and 101, each with a
+/// title and a description; the ranges then cover every level once by construction.
+#[test]
+fn every_action_has_one_explanation_of_its_level() {
+    let catalog = flow_tooling::catalog();
+    let levels = catalog["levels"].as_array().unwrap();
+    let numbers: Vec<_> = levels
+        .iter()
+        .map(|l| l["level"].as_u64().unwrap())
+        .collect();
+    let suggested = u64::from(tamma_workflows::governance::DIAL_DEFAULT);
+    assert_eq!(numbers, [0, suggested, 100, 101]);
+    assert!(numbers.is_sorted_by(|a, b| a < b));
+    // An entry covers the levels after the one before it, up to its own.
+    let covers = |i: usize, level: u64| {
+        level <= numbers[i]
+            && i.checked_sub(1)
+                .is_none_or(|before| level > numbers[before])
+    };
+    for a in catalog["actions"].as_array().unwrap() {
+        let level = a["level"].as_u64().unwrap();
+        let ranges = (0..numbers.len()).filter(|i| covers(*i, level)).count();
+        assert_eq!(ranges, 1, "{} at {level}", a["id"]);
+    }
+    for l in levels {
+        for text in [&l["title"], &l["description"]] {
+            assert!(text.as_str().is_some_and(|t| !t.is_empty()), "{l}");
+        }
+    }
+}
+
+#[test]
+fn an_action_no_step_does_is_refused_by_the_check_and_the_loader() {
+    let catalog = flow_tooling::catalog();
+    let actions = catalog["actions"].as_array().unwrap();
+    let mut refused = 0;
+    for a in actions.iter().filter(|a| a["callable"] == false) {
+        let mut doc = sample("sample.one", "1.0.0");
+        doc["stages"][0]["action"] = a["id"].clone();
+        let loaded = load(&[("sample.one", &doc.to_string())]);
+        assert!(loaded.flow("sample.one").is_none(), "{}", a["id"]);
+        assert_eq!(
+            loaded.broken("sample.one").unwrap().reason,
+            "a step names an action this engine does not have, at /stages/0/action"
+        );
+        refused += 1;
+    }
+    // Every entry but the steps.
+    assert_eq!(
+        refused,
+        actions.len()
+            - (tamma_workflows::shared_flows::PRIMITIVES.len()
+                + tamma_workflows::shared_flows::WORKTREE_PRIMITIVES.len())
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = sample("sample.one", "1.0.0");
+    doc["stages"][0]["action"] = json!("git.push");
+    write(dir.path(), "sample.one", "1.0.0", &doc);
+    let report = run(&[dir.path()], &[]);
+    let f = only(&report);
+    assert_eq!(
+        (f.code, f.at.as_deref()),
+        ("action", Some("/stages/0/action"))
+    );
 }
 
 #[test]
