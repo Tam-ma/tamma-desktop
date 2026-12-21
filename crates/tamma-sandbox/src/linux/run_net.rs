@@ -263,7 +263,8 @@ mod tests {
             let mut cmd = Cmd::new("/bin/sh");
             cmd.args(["-c", &script])
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped());
+                .stdout(Stdio::piped())
+                .process_group(0);
             let mut child = cmd.spawn().unwrap();
             let started = std::time::Instant::now();
             assert_eq!(
@@ -272,7 +273,11 @@ mod tests {
                 "{script}"
             );
             assert!(started.elapsed() < Duration::from_secs(5), "{script}");
-            let _ = child.kill();
+            // The whole group: `sleep` outlives a shell that is killed alone.
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(child.id() as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
             drop(child.stdin.take());
             child.wait().unwrap();
         }

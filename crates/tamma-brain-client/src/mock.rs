@@ -159,6 +159,7 @@ struct State {
     receipts: Vec<Value>,
     request_bodies: Vec<Value>,
     request_paths: Vec<String>,
+    request_headers: Vec<HashMap<String, String>>,
     playbooks: HashMap<String, VecDeque<StepDirective>>,
     routes: HashMap<String, PlaybookRoutes>,
     v1_only: bool,
@@ -295,6 +296,16 @@ impl MockBrain {
             .insert(id.into(), steps);
     }
 
+    /// Install custom [`StepDirective`]s for a playbook (e.g. D15-2 `review_vote` /
+    /// `output_schema` and D15-2b `labels.write` Brain-supplied `labels`).
+    pub fn set_playbook_directives(&self, id: &str, steps: Vec<StepDirective>) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .playbooks
+            .insert(id.into(), steps.into());
+    }
+
     /// Install where a playbook's verify stages send a failure (`verify` → `repair` in
     /// `issue-to-pr`, `check` → `fix` in `bugfix-fast`) and its `max_loops`. A delivery whose
     /// done checks failed is routed by these, as the cell routes it; a playbook without them
@@ -361,6 +372,20 @@ impl MockBrain {
                     .iter()
                     .cloned()
                     .zip(s.request_bodies.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Workflow API request headers alongside paths (excluding authorization/DPoP secrets).
+    pub fn request_headers(&self) -> Vec<(String, HashMap<String, String>)> {
+        self.state
+            .lock()
+            .map(|s| {
+                s.request_paths
+                    .iter()
+                    .cloned()
+                    .zip(s.request_headers.iter().cloned())
                     .collect()
             })
             .unwrap_or_default()
@@ -661,6 +686,13 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
     };
     st.request_bodies.push(body.clone());
     st.request_paths.push(req.path.clone());
+    st.request_headers.push(
+        req.headers
+            .iter()
+            .filter(|(k, _)| k.as_str() != "authorization" && k.as_str() != DPOP_HEADER)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    );
     let proof = req.headers.get(DPOP_HEADER).cloned().unwrap_or_default();
     // The explicit-Lite paths are served like the ordinary ones here; the proof still has to
     // name the path it was sent to (the choice is signed).
@@ -858,6 +890,13 @@ fn gh_handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
     if req.method == "POST" {
         st.request_bodies.push(body.clone());
         st.request_paths.push(req.path.clone());
+        st.request_headers.push(
+            req.headers
+                .iter()
+                .filter(|(k, _)| k.as_str() != "authorization" && k.as_str() != DPOP_HEADER)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
     }
     let json_accept = req
         .headers
@@ -983,6 +1022,9 @@ fn directive(
         directive_hash: "0".repeat(64),
         expires_at_ms: now_ms() + 600_000,
         watermark_id: format!("wm-{marker}"),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     }
 }
 
@@ -1143,7 +1185,8 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             role: Role::Planner,
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
-            max_turns: 3,
+            max_turns: Some(3),
+            skill: None,
         }]
     } else if full {
         vec![
@@ -1151,7 +1194,8 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
                 role: Role::Planner,
                 tier: ModelTier::Balanced,
                 allowed_tools: vec!["read".into()],
-                max_turns: 4,
+                max_turns: Some(4),
+                skill: None,
             },
             ExactCall::VerifyGate {
                 gate_id: "g1".into(),
@@ -1171,14 +1215,16 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             role: Role::Implementer,
             tier: ModelTier::Balanced,
             allowed_tools: vec![],
-            max_turns: 2,
+            max_turns: Some(2),
+            skill: None,
         }]
     } else if workflow == "provider_turn.v1" {
         vec![ExactCall::ProviderTurn {
             role: Role::Planner,
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
-            max_turns: 3,
+            max_turns: Some(3),
+            skill: None,
         }]
     } else {
         Vec::new()
@@ -1445,7 +1491,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                                     "edit_file".into(),
                                     "run_tests".into(),
                                 ],
-                                max_turns: 40,
+                                max_turns: Some(40),
+                                skill: None,
                             },
                             ExactCall::GitAction {
                                 action_key: "commit".into(),
@@ -1632,7 +1679,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             role: Role::Implementer,
                             tier: ModelTier::Fast,
                             allowed_tools: vec![],
-                            max_turns: 2,
+                            max_turns: Some(2),
+                            skill: None,
                         }],
                     ),
                 });
@@ -1726,7 +1774,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         role: Role::Reviewer,
                         tier: ModelTier::Balanced,
                         allowed_tools: vec!["read".into()],
-                        max_turns: 2,
+                        max_turns: Some(2),
+                        skill: None,
                     }],
                 ));
                 return (

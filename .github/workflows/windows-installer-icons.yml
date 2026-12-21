@@ -59,13 +59,13 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # This job never runs an installer, so nothing it saves to the cache comes from one.
+      # Reads the Daemon & Core (Windows) job's cache from main: it holds the debug builds of
+      # tammad's dependencies. Runs here never save one (this workflow runs only on PRs and by
+      # hand), so nothing this job saves comes from a run that built an installer.
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> target
-          key: installer-icons
+          shared-key: daemon-windows
+          save-if: false
 
       - name: Build tammad and tamma (debug)
         run: cargo build --locked -p tamma-cli -p tammad

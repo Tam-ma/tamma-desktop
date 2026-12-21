@@ -90,9 +90,11 @@ mod shell_tally;
 pub mod sign_ins;
 pub mod suggestions;
 pub mod tool_actions;
+pub mod tool_allowlist;
 pub mod turn_usage;
 pub mod turns;
 pub mod usage;
+pub mod widget_snapshot;
 #[cfg(windows)]
 mod win_elevation;
 

@@ -133,6 +133,9 @@ pub struct Classified {
     pub request: DecisionRequest,
     /// Why the rules ask, when they do.
     pub reason: Option<AskReason>,
+    /// Whether this request satisfied [`ReadPolicy::in_scope`] during the single classification
+    /// pass (including `shell_stays_in_folder` for shell commands without a second walk).
+    pub in_scope: bool,
 }
 
 #[cfg(test)]
@@ -211,6 +214,15 @@ pub struct ReadPolicy {
     /// backends that do not remap `/tmp` (such as macOS Seatbelt) keep literal `/tmp` outside.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_tmp_mounted: bool,
+    /// Optional tighter walk cap for latency-bounded classification paths (such as held
+    /// out-of-allowlist rules checks that must complete within 100 ms). `None` uses the
+    /// matcher's default 150 ms budget.
+    #[serde(skip)]
+    pub walk_cap: Option<std::time::Duration>,
+    /// Optional absolute deadline shared across ALL filesystem walks and checkout/pin checks
+    /// inside a single gate evaluation so multiple sub-checks never add up past the budget.
+    #[serde(skip)]
+    pub walk_deadline: Option<std::time::Instant>,
     /// The turn is a workflow step's (research, plan, implement, a review, a coding or debug
     /// step, a requirements step), never the Orchestrator's chat or a person's own turn. An
     /// agent putting itself to sleep there is never right (supervisor's ruling): a wake-up or
@@ -400,8 +412,13 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Classified {
-        let (request, reason) = self.classify_decision_inner(project_id, run_id, root, req);
-        Classified { request, reason }
+        let (request, reason, in_scope) =
+            self.classify_decision_inner(project_id, run_id, root, req);
+        Classified {
+            request,
+            reason,
+            in_scope,
+        }
     }
 
     /// Evaluates one tool approval through [`DecisionModule::decide`] using today's rules
@@ -470,7 +487,7 @@ impl ReadPolicy {
         run_id: &str,
         root: Option<&Path>,
         req: &ApprovalRequest,
-    ) -> (DecisionRequest, Option<AskReason>) {
+    ) -> (DecisionRequest, Option<AskReason>, bool) {
         #[cfg(test)]
         CLASSIFIER_RUNS.with(|n| n.set(n.get() + 1));
         // Every driver's tool names one of the shapes below, or an action of its own.
@@ -548,12 +565,16 @@ impl ReadPolicy {
         if let Some(sr) = &tamma_endpoints.state_root {
             match_ctx = match_ctx.with_state_root(sr);
         }
+        if let Some(cap) = self.effective_walk_cap() {
+            match_ctx = match_ctx.with_walk_cap(cap);
+        }
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
         let mut net_target: Option<tamma_decide::matrix::NetTargetEvent> = None;
         // The guard that puts the primary action out of scope or forces a person, set wherever
         // either flag is: what [`ask_reason_of`] names when the rules ask for that reason.
         let mut guard: Option<AskReason> = None;
+        let mut shell_stays_in = true;
         let (entry, abstract_view) = match (own, req.tool_name.as_str()) {
             // A tool that is one action whatever it is given.
             (Some(Own::Fixed(id)), _) => {
@@ -896,18 +917,43 @@ impl ReadPolicy {
                         false,
                     )
                 } else {
-                    let raw_path = eff_req.input["file_path"].as_str().unwrap_or("");
+                    let mut paths: Vec<&str> = Vec::new();
+                    if let Some(p) = eff_req.input["file_path"].as_str() {
+                        paths.push(p);
+                    }
+                    if let Some(edits) = eff_req.input["edits"].as_array() {
+                        for edit in edits {
+                            if let Some(p) =
+                                edit["file_path"].as_str().or_else(|| edit["path"].as_str())
+                            {
+                                if !paths.contains(&p) {
+                                    paths.push(p);
+                                }
+                            }
+                        }
+                    }
                     let protected_dep = canonical_root
                         .as_ref()
                         .zip(validated_cwd.as_ref())
-                        .is_some_and(|(r, cwd)| targets_protected_dep_path(r, cwd, raw_path));
-                    let cls = classify_call(
-                        matrix,
-                        &match_ctx,
-                        &ToolCall::Edit {
-                            path: raw_path.to_owned(),
-                        },
-                    );
+                        .is_some_and(|(r, cwd)| {
+                            paths.iter().any(|p| targets_protected_dep_path(r, cwd, p))
+                        });
+                    let cls = if paths.len() > 1 {
+                        let calls: Vec<ToolCall> = paths
+                            .into_iter()
+                            .map(|p| ToolCall::Edit { path: p.to_owned() })
+                            .collect();
+                        classify_step(matrix, &match_ctx, &calls)
+                    } else {
+                        let raw_path = paths.first().copied().unwrap_or("");
+                        classify_call(
+                            matrix,
+                            &match_ctx,
+                            &ToolCall::Edit {
+                                path: raw_path.to_owned(),
+                            },
+                        )
+                    };
                     (cls, protected_dep)
                 };
                 // Only raise level (never lower `fs.write.outside` 101 to 85!).
@@ -1102,6 +1148,7 @@ impl ReadPolicy {
                 // as the command it carries.
                 shape_parts = cls.part_decisions.clone();
                 net_target = cls.net_target.clone();
+                shell_stays_in = shell_stays_in_folder(&cls);
                 let mut abs = AbstractContext::from_classification(&cls);
                 // A read-only turn runs a shell part that changes or runs something in the
                 // folder only as Edit would: it asks. The confirmed test command still runs.
@@ -1323,6 +1370,15 @@ impl ReadPolicy {
             spend.as_ref(),
             self.dial,
         );
+        let request_in_scope =
+            if own.is_none() && matches!(req.tool_name.as_str(), "Bash" | "shell") {
+                !missing_mounted_scratch
+                    && !reads_secret_file(eff_req)
+                    && !entry.out_of_scope
+                    && shell_stays_in
+            } else {
+                in_scope()
+            };
         let request = DecisionRequest {
             project_id: project_id.to_owned(),
             run_id: run_id.to_owned(),
@@ -1352,7 +1408,7 @@ impl ReadPolicy {
             abstract_view,
             choices: ChoiceSet::tool_approval(),
         };
-        (request, ask_reason)
+        (request, ask_reason, request_in_scope)
     }
 
     /// True when the environment access floor denies this request: no person may allow it.
@@ -1903,7 +1959,7 @@ impl ReadPolicy {
     /// unread is all it asks about: the list names every path the call opens, and each is classed
     /// against the floor. Whatever else the floor asks about is ([`Self::floor_beyond_reading`]).
     pub(crate) fn held_beyond_reading(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        let (request, reason) = self.classify_decision_inner("", "", root, req);
+        let (request, reason, _) = self.classify_decision_inner("", "", root, req);
         let action = &request.action;
         let holds = |e: &ActionEntry| {
             !crate::env_access::is_unresolved(e)
@@ -1936,7 +1992,7 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Option<AskReason> {
-        let (request, reason) = self.classify_decision_inner("", "", root, req);
+        let (request, reason, _) = self.classify_decision_inner("", "", root, req);
         let reason = reason?;
         let soft = reason.is_soft_scope_guard();
         let action = &request.action;
@@ -2113,6 +2169,9 @@ impl ReadPolicy {
         if let Some(raw) = run {
             ctx = ctx.with_scratch_root(raw);
         }
+        if let Some(cap) = self.effective_walk_cap() {
+            ctx = ctx.with_walk_cap(cap);
+        }
         let cls = self.classify_shell(&ctx, command);
         let writes = |id: &str| {
             shipped_matrix().action_by_id(id).is_none_or(|a| {
@@ -2173,6 +2232,9 @@ impl ReadPolicy {
             .with_net(self.net.policy());
         if let Some(raw) = run {
             ctx = ctx.with_scratch_root(raw);
+        }
+        if let Some(cap) = self.effective_walk_cap() {
+            ctx = ctx.with_walk_cap(cap);
         }
         let cls = self.classify_shell(&ctx, command);
         // A network request's level, which the rules already held within the dial, is not a
@@ -2366,10 +2428,13 @@ impl ReadPolicy {
         };
         let reviewed = checks.reviewed_checkout.as_deref();
         let baseline = checks.ignored_baseline.as_ref();
+        let deadline = self.effective_walk_deadline();
         self.checkout_memo
             .clean(root, base_oid, baseline, reviewed, || match reviewed {
-                Some(reviewed) => reviewed.matches(root),
-                None => crate::project_checks::worktree_clean_at_base(root, base_oid, baseline),
+                Some(reviewed) => reviewed.matches_until(root, deadline),
+                None => crate::project_checks::worktree_clean_at_base_until(
+                    root, base_oid, baseline, deadline,
+                ),
             })
     }
 
@@ -2640,7 +2705,9 @@ impl ReadPolicy {
             .with_net(self.net.policy());
         // What git in the run starts for a diff, read once from its settings, for the map's
         // patch-diff form. Not read, both stay off and that form does not match.
-        if command.contains("git") {
+        // Avoid spawning `git config` for non-git commands that merely mention `.git` / `.github`
+        // (such as `rg --files --hidden -g '!.git'`).
+        if mentions_git_command(command) {
             let programs = git_programs(cwd);
             ctx = ctx.with_git_programs_off(!programs.diff, !programs.other);
             // `git config --list` prints every setting: read them first, and the map's list
@@ -2664,6 +2731,9 @@ impl ReadPolicy {
         );
         if let Some(sr) = &tamma_endpoints.state_root {
             ctx = ctx.with_state_root(sr);
+        }
+        if let Some(cap) = self.effective_walk_cap() {
+            ctx = ctx.with_walk_cap(cap);
         }
         if crate::run_ports::mentions_loopback(command)
             || command.contains("curl")
@@ -3077,10 +3147,39 @@ impl ReadPolicy {
         })
     }
 
+    fn effective_walk_deadline(&self) -> Option<std::time::Instant> {
+        let from_cap = self.walk_cap.map(|cap| std::time::Instant::now() + cap);
+        match (self.walk_deadline, from_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn effective_walk_cap(&self) -> Option<std::time::Duration> {
+        let from_deadline = self
+            .walk_deadline
+            .map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        match (self.walk_cap, from_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     /// `Some(true)` when `argv` is a pinned project check whose script, hooks and files are
     /// all as pinned; `Some(false)` when it is one but something changed; `None` otherwise.
     fn pinned_check(&self, root: &Path, argv: &[String]) -> Option<bool> {
-        let verdict = self.project_checks.as_ref()?.verify(root, argv)?;
+        let pin = self.project_checks.as_ref()?;
+        let canon = tamma_core::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let deadline = self.effective_walk_deadline();
+        let verdict = self.checkout_memo.verify_pinned(&canon, argv, || {
+            let v = pin.verify_until(&canon, argv, deadline);
+            let timed_out = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+            (v, !timed_out)
+        })?;
         Some(verdict == Verdict::Unchanged)
     }
 
@@ -3107,8 +3206,14 @@ impl ReadPolicy {
                 }
             }
         }
+        let deadline = self.effective_walk_deadline();
         for argv in argvs {
-            if let Some(Verdict::Changed { changes, confirmed }) = pin.verify(&root, &argv) {
+            let verdict = self.checkout_memo.verify_pinned(&root, &argv, || {
+                let v = pin.verify_until(&root, &argv, deadline);
+                let timed_out = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+                (v, !timed_out)
+            });
+            if let Some(Verdict::Changed { changes, confirmed }) = verdict {
                 review.changes.extend(changes);
                 match confirmed {
                     Some(next) => pin = next,
@@ -5372,6 +5477,29 @@ fn rev_kind(cwd: &Path, rev: &str) -> RevKind {
 }
 
 /// The programs git would start in `cwd`. When git can't tell, both kinds count.
+/// True when `command` contains a word-like `git` token (e.g. `git status`, `/usr/bin/git diff`,
+/// `git.exe log`) rather than a dot-prefixed path/glob such as `.git`, `.gitignore`, or `.github`.
+fn mentions_git_command(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = command[start..].find("git") {
+        let idx = start + rel;
+        let prev_ok = idx == 0
+            || !matches!(
+                bytes[idx - 1],
+                b'.' | b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9'
+            );
+        let next = idx + 3;
+        let next_ok = next == bytes.len()
+            || !matches!(bytes[next], b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9');
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = idx + 3;
+    }
+    false
+}
+
 fn git_programs(cwd: &Path) -> GitPrograms {
     let unknown = GitPrograms {
         diff: true,
@@ -7142,47 +7270,214 @@ pub const SECRET_FILE_READ_KEY: &str = "fs.read.secrets";
 /// are left to the matrix's own path and glob rules.
 pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
     let req = &*crate::tool_actions::canonical(req);
-    fn concrete_secret(p: &str) -> bool {
-        if p.contains(['*', '?', '[']) {
-            tamma_secrets::guard::glob_names_secret(p)
+    names_secret(req, &concrete_secret, &concrete_secret)
+}
+
+/// [`reads_secret_file`], each path the call names also judged where it lands (#1021): the
+/// secret floor of a step's call, held or its own.
+///
+/// A relative path is joined onto the turn's `root` and each folder the call names (every
+/// spelling [`crate::tool_actions::CWD_KEYS`] lists). Each path is judged three ways, and is a secret when any says so: as written
+/// with `..` resolved by name, where the system lands it ([`landing`]: links followed through
+/// the whole path, a linked folder on the way included), and where it lands once its `..` are
+/// resolved by name. A `..` that can't be followed on disk is judged by name, never as clean.
+///
+/// Each place is judged by the guard's names ([`concrete_secret`]: a glob only when it is aimed
+/// at secret material) and by the matrix's own path rule from the root down
+/// ([`tamma_decide::matrix::is_sensitive_path_below`]: secret folders such as `~/.ssh` and
+/// `.kube/config`, a public key inside one, and Windows' spellings). A general glob (`src/*`,
+/// `./*`) is left to the matrix.
+///
+/// A word of a shell command is judged as a path when it has a separator, and followed when it
+/// names something that exists. So a bare `.ssh` in a message is no path, but a secret folder's
+/// path in prose (`git commit -m "fix ~/.ssh/config"`) is refused: the safe side, which the
+/// agent can reword around.
+pub fn reads_secret_file_in(root: Option<&Path>, req: &ApprovalRequest) -> bool {
+    let req = &*crate::tool_actions::canonical(req);
+    let roots: Vec<PathBuf> = root
+        .into_iter()
+        .flat_map(|root| {
+            [
+                Some(root.to_path_buf()),
+                tamma_core::paths::canonicalize(root).ok(),
+            ]
+        })
+        .flatten()
+        .collect();
+    let bases: Vec<PathBuf> = match root {
+        None => Vec::new(),
+        Some(root) => {
+            let named: Vec<PathBuf> = crate::tool_actions::CWD_KEYS
+                .iter()
+                .filter_map(|k| req.input[*k].as_str())
+                .filter(|dir| !dir.is_empty())
+                .map(|dir| root.join(dir))
+                .collect();
+            if named.is_empty() {
+                vec![root.to_path_buf()]
+            } else {
+                named
+            }
+        }
+    };
+    // A place, judged from the root it lies below (the turn's root as given or as it lands).
+    let secret_here = |place: &Path| -> bool {
+        let below = roots.iter().find(|r| place.starts_with(r));
+        concrete_secret(&place.to_string_lossy())
+            || tamma_decide::matrix::is_sensitive_path_below(place, below.map(PathBuf::as_path))
+    };
+    // `p` as a path: by name, and, when it was `named` as one or exists, where it lands.
+    let secret_path = |p: &str, named: bool| -> bool {
+        let path = Path::new(p);
+        if named && secret_here(&lexical(path)) {
+            return true;
+        }
+        let fulls: Vec<PathBuf> = if path.is_absolute() {
+            vec![path.to_path_buf()]
         } else {
-            tamma_secrets::guard::is_secret_file(p)
+            bases.iter().map(|base| base.join(path)).collect()
+        };
+        fulls.iter().any(|full| {
+            if !named && std::fs::symlink_metadata(full).is_err() {
+                return false;
+            }
+            let by_name = lexical(full);
+            secret_here(&by_name)
+                || [full, &by_name]
+                    .into_iter()
+                    .filter_map(|p| landing(p, LINK_HOPS))
+                    .any(|real| secret_here(&real))
+        })
+    };
+    names_secret(req, &|p| concrete_secret(p) || secret_path(p, true), &|p| {
+        concrete_secret(p) || secret_path(p, p.contains(['/', '\\']))
+    })
+}
+
+/// A path with its `.` and `..` parts resolved by name, as written (a `..` past its start is
+/// kept).
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(part);
+                }
+            }
+            other => out.push(other),
         }
     }
-    let path_fields = ["file_path", "path", "notebook_path"];
-    if path_fields
+    out
+}
+
+/// A path the secret guard knows by its name, or a glob aimed at secret material.
+fn concrete_secret(p: &str) -> bool {
+    if p.contains(['*', '?', '[']) {
+        tamma_secrets::guard::glob_names_secret(p)
+    } else {
+        tamma_secrets::guard::is_secret_file(p)
+    }
+}
+
+/// How many links [`landing`] follows that point nowhere yet, as the system's own limit.
+const LINK_HOPS: u8 = 40;
+
+/// The place a path opens: its longest part that exists, links resolved
+/// ([`tamma_core::paths::canonicalize`]), then the rest of it as written. A link that points
+/// at nothing yet is followed to where it points, at most `hops` times: a write through it
+/// makes that file. `None` when a `..` past what exists can't be followed.
+fn landing(path: &Path, hops: u8) -> Option<PathBuf> {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(real) = tamma_core::paths::canonicalize(at) {
+            return Some(rest.iter().rev().fold(real, |real, part| real.join(part)));
+        }
+        if hops > 0 {
+            if let Ok(target) = std::fs::read_link(at) {
+                let landed = landing(&at.parent()?.join(target), hops - 1)?;
+                return Some(rest.iter().rev().fold(landed, |real, part| real.join(part)));
+            }
+        }
+        rest.push(at.file_name()?);
+        at = at.parent()?;
+    }
+}
+
+/// Whether a call names a secret: a path field, a patch's change or a multi-edit's edit that
+/// `secret_path` holds secret, a word of its command that `word` does, or the credential
+/// variables Tamma injected.
+fn names_secret(
+    req: &ApprovalRequest,
+    secret_path: &dyn Fn(&str) -> bool,
+    word: &dyn Fn(&str) -> bool,
+) -> bool {
+    // Every field a harness names a file in (`file_path`, `filePath`, `paths`,
+    // `locations[].path` …), the gate's own shapes and the raw request alike. Not `patterns`:
+    // the gate's own shapes have put a pattern that names a file in a path field already, and
+    // on a call it has no shape for, a pattern may be search text (`credentials`).
+    if crate::tool_actions::paths(&req.input, false)
         .iter()
-        .any(|k| req.input[*k].as_str().is_some_and(concrete_secret))
+        .any(|p| secret_path(p))
     {
+        return true;
+    }
+    // A patch writes each change's path and any path it moves one to (#1021): Codex's
+    // `apply_patch`, and the multi-file edits of other harnesses rewritten to it. A patch with
+    // no `changes` names no file here (there is no other field to read its paths from).
+    if req.input["changes"].as_array().is_some_and(|changes| {
+        changes.iter().any(|change| {
+            change["path"].as_str().is_some_and(secret_path)
+                || ["move_path", "movePath"]
+                    .iter()
+                    .any(|k| change["kind"][*k].as_str().is_some_and(secret_path))
+        })
+    }) {
+        return true;
+    }
+    // Each edit of a multi-edit may name its own file, as the classifier reads it.
+    if req.input["edits"].as_array().is_some_and(|edits| {
+        edits.iter().any(|edit| {
+            ["file_path", "path"]
+                .iter()
+                .any(|k| edit[*k].as_str().is_some_and(secret_path))
+        })
+    }) {
         return true;
     }
     // Env dumps (`printenv`, `$GLM_API_KEY` …) read credential variables Tamma injected. A
     // quoted heredoc body that is only data (#353) is file content, not something the shell runs;
     // unquoted heredoc delimiters (`<<EOF`, `<<-EOF`) still expand `$VAR`/`${VAR}`, so their
     // parameter expansions stay visible to `reads_secret_env`.
-    req.input["command"].as_str().is_some_and(|c| {
-        let (stripped, unquoted_expansions) = match shell_without_data_heredocs(c) {
-            Some(data) if !data.bodies.is_empty() => {
-                (std::borrow::Cow::Owned(data.text), data.unquoted_expansions)
-            }
-            _ => (std::borrow::Cow::Borrowed(c), Vec::new()),
-        };
-        // A `# …` comment is not run: words in it are not paths.
-        let c = without_shell_comments(stripped.as_ref());
-        let c = c.as_ref();
-        c.split(|ch: char| ch.is_whitespace() || "<>|;&()=$`'\",{}:".contains(ch))
-            .filter(|t| !t.is_empty())
-            .any(concrete_secret)
-            || tamma_secrets::guard::reads_secret_env(c)
-            || unquoted_expansions.iter().any(|e| {
-                // Each expansion is one whole name: check it braced so a registered name only
-                // matches exactly (`$TOKEN_SUFFIX` is not `$TOKEN`).
-                let name = e
-                    .trim_start_matches('$')
-                    .trim_start_matches('{')
-                    .trim_end_matches('}');
-                tamma_secrets::guard::reads_secret_env(&format!("${{{name}}}"))
-            })
+    ["command", "cmd"].iter().any(|k| {
+        req.input[*k].as_str().is_some_and(|c| {
+            let (stripped, unquoted_expansions) = match shell_without_data_heredocs(c) {
+                Some(data) if !data.bodies.is_empty() => {
+                    (std::borrow::Cow::Owned(data.text), data.unquoted_expansions)
+                }
+                _ => (std::borrow::Cow::Borrowed(c), Vec::new()),
+            };
+            // A `# …` comment is not run: words in it are not paths.
+            let c = without_shell_comments(stripped.as_ref());
+            let c = c.as_ref();
+            c.split(|ch: char| ch.is_whitespace() || "<>|;&()=$`'\",{}:".contains(ch))
+                .filter(|t| !t.is_empty())
+                .any(word)
+                || tamma_secrets::guard::reads_secret_env(c)
+                || unquoted_expansions.iter().any(|e| {
+                    // Each expansion is one whole name: check it braced so a registered name only
+                    // matches exactly (`$TOKEN_SUFFIX` is not `$TOKEN`).
+                    let name = e
+                        .trim_start_matches('$')
+                        .trim_start_matches('{')
+                        .trim_end_matches('}');
+                    tamma_secrets::guard::reads_secret_env(&format!("${{{name}}}"))
+                })
+        })
     })
 }
 
@@ -8935,6 +9230,277 @@ mod tests {
             ("Grep", json!({"pattern": "process.env", "path": "src"})),
         ] {
             assert!(!reads_secret_file(&req(tool, &input)), "{input}");
+        }
+    }
+
+    /// #1021: a patch names its files in `changes`, and may move one onto another path.
+    #[test]
+    fn a_patch_that_writes_or_moves_onto_a_secret_file_reaches_one() {
+        let patch = |input: &serde_json::Value| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: "apply_patch".into(),
+            input: input.clone(),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        };
+        for input in [
+            json!({"changes": [{"path": ".env", "kind": {"type": "add"}}]}),
+            json!({"changes": [{"path": "notes.txt", "kind": {"type": "update", "move_path": ".env"}}]}),
+            json!({"changes": [{"path": "notes.txt", "kind": {"type": "update", "movePath": ".env"}}]}),
+            json!({"changes": [{"path": "src/a.rs"}, {"path": ".env"}]}),
+        ] {
+            assert!(reads_secret_file(&patch(&input)), "{input}");
+        }
+        for input in [
+            json!({"changes": [{"path": "src/a.rs", "kind": {"type": "add"}}]}),
+            json!({"changes": [{"path": ".env.example"}]}),
+        ] {
+            assert!(!reads_secret_file(&patch(&input)), "{input}");
+        }
+        // A multi-edit's edits may each name a file.
+        let multi = |input: serde_json::Value| ApprovalRequest {
+            tool_name: "MultiEdit".into(),
+            input,
+            ..patch(&json!({}))
+        };
+        for key in ["file_path", "path"] {
+            let mut edit = json!({"old_string": "a", "new_string": "b"});
+            edit[key] = json!(".env");
+            assert!(
+                reads_secret_file(&multi(json!({"file_path": "notes.txt", "edits": [edit]}))),
+                "{key}"
+            );
+        }
+        assert!(!reads_secret_file(&multi(json!({"file_path": "notes.txt",
+            "edits": [{"old_string": "a", "new_string": "b"}]}))));
+    }
+
+    /// #1021: the floor's secret folders are the matrix's own lists, on the path as written.
+    #[test]
+    fn a_write_into_a_secret_folder_reaches_a_secret() {
+        let call = |tool: &str, input: serde_json::Value| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        };
+        let write = |path: &str| call("Write", json!({"file_path": path, "content": "x"}));
+        for path in [
+            "~/.ssh/authorized_keys",
+            "/home/a/.aws/credentials",
+            ".kube/config",
+            "~/.docker/config.json",
+            "~/.config/gcloud/application_default_credentials.json",
+            "~/.config/gh/hosts.yml",
+            // A public key is no secret by its name, but a secret folder holds it.
+            "~/.ssh/id_rsa.pub",
+        ] {
+            assert!(reads_secret_file_in(None, &write(path)), "{path}");
+        }
+        for path in [
+            "id_rsa.pub",
+            "src/config",
+            ".kube/notes.txt",
+            ".env.example",
+        ] {
+            assert!(!reads_secret_file_in(None, &write(path)), "{path}");
+        }
+        // A word of a command is a path by its folders only when it has a separator.
+        let bash = |command: &str| call("Bash", json!({"command": command}));
+        assert!(reads_secret_file_in(
+            None,
+            &bash("echo k >> ~/.ssh/authorized_keys")
+        ));
+        assert!(!reads_secret_file_in(
+            None,
+            &bash("git commit -m 'fix .ssh handling'")
+        ));
+        // A general glob is left to the matrix: only one aimed at secret material counts.
+        for command in [
+            "ls src/*",
+            "cat ./*",
+            "rm -rf dist/*",
+            "cat cfg/*.json",
+            "ls **",
+        ] {
+            assert!(!reads_secret_file_in(None, &bash(command)), "{command}");
+        }
+        // A secret folder's path in prose is refused: the safe side, which the agent can
+        // reword around.
+        assert!(reads_secret_file_in(
+            None,
+            &bash("git commit -m \"fix ~/.ssh/config\"")
+        ));
+        // A harness's own spellings of a path and a command, read raw when the gate has no
+        // shape for the call (here: two folders that disagree).
+        let acp = |input: serde_json::Value| ApprovalRequest {
+            tool_set: Some(crate::tool_actions::ToolSet::Acp),
+            ..call("edit: Update file", input)
+        };
+        assert!(reads_secret_file_in(
+            None,
+            &acp(json!({"locations": [{"path": ".env"}], "cwd": "a", "workdir": "b"}))
+        ));
+        for key in ["filePath", "paths"] {
+            let mut input = json!({"content": "x"});
+            input[key] = json!(".env");
+            assert!(reads_secret_file_in(None, &call("Write", input)), "{key}");
+        }
+        assert!(reads_secret_file_in(
+            None,
+            &call("Bash", json!({"cmd": "cat .env"}))
+        ));
+        // A call the gate has no shape for may carry search text in `patterns`: no path.
+        assert!(!reads_secret_file_in(
+            None,
+            &call("websearch", json!({"patterns": ["credentials"]}))
+        ));
+    }
+
+    /// #1021: a link is the file it opens, whether the call names it whole or from the turn's
+    /// folder, and whether the link is the file or a folder on the way to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_through_a_link_reaches_where_it_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("home/.ssh")).unwrap();
+        std::fs::write(repo.join(".env"), "TOKEN=1\n").unwrap();
+        std::fs::write(repo.join("notes.txt"), "a\n").unwrap();
+        let link = |to: &str, name: &str| std::os::unix::fs::symlink(to, repo.join(name)).unwrap();
+        link(".env", "link.txt");
+        link("notes.txt", "plain.txt");
+        link("../home/.ssh", "keys");
+        std::fs::create_dir_all(root.join("home/elsewhere")).unwrap();
+        link("../home/elsewhere", "linkdir");
+        // Links to what is not there yet: a write through one makes it.
+        link("id_ed25519", "ghost.txt");
+        link("loop.txt", "loop.txt");
+        let call = |tool: &str, input: serde_json::Value| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        };
+        let write = |input: serde_json::Value| call("Write", input);
+        let at = |name: &str| repo.join(name).to_string_lossy().into_owned();
+        let secret =
+            |input: serde_json::Value| reads_secret_file_in(Some(repo.as_path()), &write(input));
+        for name in ["link.txt", "keys/authorized_keys", "ghost.txt"] {
+            assert!(secret(json!({"file_path": name})), "{name}");
+            assert!(secret(json!({"file_path": at(name)})), "{name}");
+        }
+        assert!(secret(json!({"file_path": "../link.txt", "cwd": "src"})));
+        // Each folder spelling a harness names counts, two that disagree included.
+        std::fs::create_dir_all(repo.join("b")).unwrap();
+        link("../.env", "b/inner.txt");
+        assert!(secret(json!({"file_path": "inner.txt", "workdir": "b"})));
+        assert!(!secret(json!({"file_path": "inner.txt"})));
+        let acp = ApprovalRequest {
+            tool_set: Some(crate::tool_actions::ToolSet::Acp),
+            ..call(
+                "edit: Update file",
+                json!({"locations": [{"path": "inner.txt"}], "cwd": "a", "directory": "b"}),
+            )
+        };
+        assert!(reads_secret_file_in(Some(repo.as_path()), &acp));
+        // A `..` is judged by name as well as where the system lands it: through a part that
+        // isn't there (which the system can't follow) and after a linked folder (where the
+        // system goes up from the link's target).
+        for name in ["nope/../keys/authorized_keys", "linkdir/../keys/x"] {
+            assert!(secret(json!({"file_path": name})), "{name}");
+        }
+        for name in [
+            "plain.txt",
+            "notes.txt",
+            "loop.txt",
+            "src/new.rs",
+            "missing/..",
+            "nope/../notes.txt",
+        ] {
+            assert!(!secret(json!({"file_path": name})), "{name}");
+        }
+        // With no folder to start from, a relative link is not followed.
+        assert!(!reads_secret_file_in(
+            None,
+            &write(json!({"file_path": "link.txt"}))
+        ));
+        // A word of a command is followed when it names something that is there.
+        let bash = |command: &str| {
+            reads_secret_file_in(
+                Some(repo.as_path()),
+                &call("Bash", json!({"command": command})),
+            )
+        };
+        assert!(bash("cat link.txt"));
+        assert!(bash("echo k >> keys/authorized_keys"));
+        assert!(!bash("cat plain.txt"));
+        // The guard's own check, with no folder, stays as it was.
+        assert!(!reads_secret_file(&write(json!({"file_path": "link.txt"}))));
+    }
+
+    /// #1021: a path below the turn's root is judged from the root down, so a checkout kept
+    /// under a secret folder's name is not all secret; one that lands outside it is judged whole.
+    #[test]
+    fn a_checkout_under_a_secret_folder_is_judged_from_its_root_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let repo = root.join(".aws/repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("notes.txt"), "a\n").unwrap();
+        let call = |tool: &str, input: serde_json::Value| {
+            reads_secret_file_in(
+                Some(repo.as_path()),
+                &ApprovalRequest {
+                    request_id: "r".into(),
+                    tool_name: tool.into(),
+                    input,
+                    tool_use_id: None,
+                    suggestions: None,
+                    tool_set: None,
+                },
+            )
+        };
+        let write = |path: String| call("Write", json!({"file_path": path, "content": "x"}));
+        let at = |name: &str| repo.join(name).to_string_lossy().into_owned();
+        for name in ["notes.txt", "src/new.rs"] {
+            assert!(!write(name.to_owned()), "{name}");
+            assert!(!write(at(name)), "{name}");
+        }
+        assert!(!call(
+            "Bash",
+            json!({"command": "ls src/* && cat notes.txt"})
+        ));
+        assert!(write(".env".to_owned()));
+        assert!(write(at(".ssh/config")));
+        // Outside the root, the whole path counts: this one is in `.aws`.
+        assert!(write(at("../notes.txt")));
+    }
+
+    /// #1021: the floor reads a path as Windows opens it: the trailing dots and spaces it drops,
+    /// and a file's data stream, are the file.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_spelling_of_a_secret_is_the_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        for name in [".env ", ".env::$DATA", "~\\.ssh.\\authorized_keys"] {
+            let req = ApprovalRequest {
+                request_id: "r".into(),
+                tool_name: "Write".into(),
+                input: json!({"file_path": name, "content": "x"}),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: None,
+            };
+            assert!(reads_secret_file_in(Some(repo.as_path()), &req), "{name}");
         }
     }
 

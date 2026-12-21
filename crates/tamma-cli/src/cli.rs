@@ -60,6 +60,11 @@ pub enum Command {
     Accounts(AccountsArgs),
     /// 5h / weekly / monthly usage and limits per account.
     Quotas(QuotasArgs),
+    /// Usage & limits widget snapshot for OS widgets (macOS, Windows).
+    Widget {
+        #[command(subcommand)]
+        action: WidgetAction,
+    },
     /// Spend ledger (actual / estimated / imputed) and configured budget caps.
     Cost(CostArgs),
     /// What Tamma keeps on this computer and how much room each part takes.
@@ -594,6 +599,19 @@ pub struct QuotasArgs {
     /// Limit to one provider instance.
     #[arg(long, value_name = "ID")]
     pub instance: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WidgetAction {
+    /// Output the content-free WidgetSnapshotV1 payload (refreshes cache when --refresh is set).
+    Snapshot(WidgetSnapshotArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WidgetSnapshotArgs {
+    /// Request a quiet (non-model) probe of stale accounts before emitting the snapshot.
+    #[arg(long)]
+    pub refresh: bool,
 }
 
 #[derive(Debug, Args)]

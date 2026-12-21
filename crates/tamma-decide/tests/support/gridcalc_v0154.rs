@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use tamma_decide::matrix::host_disk::{hermetic_env, HermeticEnv};
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, Classification, CommandMap, LocalServiceClass,
     MatchContext, RunListenerTarget, ShippedLevels, ToolCall,
@@ -23,6 +24,8 @@ pub mod more {
 /// The benchmark's layout: a worktree of the project under Tamma's state folder, and the run's
 /// scratch folder (the sandbox's `$TMPDIR`) beside it.
 pub struct Layout {
+    /// The test's own environment: none of this process's variables (`foreign_env`).
+    pub _env: HermeticEnv,
     pub _tmp: tempfile::TempDir,
     pub home: PathBuf,
     pub state: PathBuf,
@@ -49,6 +52,7 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 pub fn layout() -> Layout {
+    let env = hermetic_env(&[]);
     let tmp = tempfile::tempdir().unwrap();
     let base_dir = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let home = base_dir.join("home");
@@ -97,6 +101,7 @@ pub fn layout() -> Layout {
         .unwrap();
     }
     Layout {
+        _env: env,
         _tmp: tmp,
         home,
         state,
@@ -106,9 +111,17 @@ pub fn layout() -> Layout {
     }
 }
 
+/// The walk budget of every context here: the most a test may give.
+const TEST_WALK_BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
+
 impl Layout {
+    /// These tests check what a line is classified as, not how fast: the walks and git reads get
+    /// time enough that a loaded test machine never changes the answer (#1008). The latency test
+    /// times the classification against a bar far below the shipped deadline, so this does not
+    /// change what it checks.
     pub fn ctx(&self, sandbox_verified: bool) -> MatchContext {
         MatchContext::for_run(&self.wt)
+            .with_walk_budget(TEST_WALK_BUDGET)
             .with_cwd(&self.wt)
             .with_home_dir(&self.home)
             .with_state_root(&self.state)

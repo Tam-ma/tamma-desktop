@@ -289,6 +289,12 @@
       "locked": false
     },
     {
+      "about": "Look up the checkout Tamma already registered for a run or a thread, before making one.",
+      "id": "worktree.status",
+      "level": 0,
+      "locked": false
+    },
+    {
       "about": "Start writing code for an accepted plan.",
       "id": "agent.implement",
       "level": 25,
@@ -334,6 +340,18 @@
       "about": "Make a folder a Git repository when the person asks.",
       "id": "git.init",
       "level": 25,
+      "locked": false
+    },
+    {
+      "about": "Look for the Git repositories in a project's folder and its subfolders: folder names, default branch and remote only, no file opened.",
+      "id": "project.repos.find",
+      "level": 0,
+      "locked": false
+    },
+    {
+      "about": "Record in Tamma's own list which Git repositories a project holds, as the project.repos.discover flow found them. No file or repository changes.",
+      "id": "project.repos.record",
+      "level": 0,
       "locked": false
     },
     {
