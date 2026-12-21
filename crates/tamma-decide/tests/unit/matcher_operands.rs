@@ -80,9 +80,9 @@ fn repository_fetch_and_push_urls_are_read_into_separate_ordered_lists() {
             &mut remotes,
             &mut fetch,
             &mut push,
-            Instant::now() + Duration::from_secs(60),
+            &super::WalkDeadline::at(Instant::now() + Duration::from_secs(60)),
         );
-        assert!(!incomplete);
+        assert_eq!(incomplete, super::GitConfigRead::Clean);
         if collect {
             let (fetch_urls, push_urls) = &remotes["upstream"];
             assert_eq!(

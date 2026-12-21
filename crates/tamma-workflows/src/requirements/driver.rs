@@ -26,6 +26,7 @@ use crate::documents::DocumentTypeKey;
 use crate::engine::{load_workflow, WorkflowRow};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
+use crate::orc::queue::Written;
 use crate::service::{lock, new_id, receipt_lookup, receipt_store, Workflows};
 
 /// Requirements runs' ids start with this (the host's kicker drives them like workflows).
@@ -329,17 +330,30 @@ const PERSON_REACHED_TAMMA: &str = "json_extract(u.body, '$.person') = 1
 
 /// Whether a question Tamma asked with `chat.ask` in the project chat is still open: no later
 /// person message reached a Tamma turn. `message_id` (the one being routed) does not count.
-fn tamma_question_open(conn: &Connection, project: &str, message_id: &str) -> Result<bool> {
+/// A message that waited in the chat queue replies only to questions asked before it was
+/// written: `written` for the one being routed, `seen_seq` for those recorded.
+fn tamma_question_open(
+    conn: &Connection,
+    project: &str,
+    message_id: &str,
+    written: Option<&Written>,
+) -> Result<bool> {
     Ok(conn.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM orc_messages q
              WHERE q.project_id = ?1 AND q.channel = 'chat' AND q.kind = 'orc'
-               AND json_extract(q.body, '$.asks') = 1
+               AND json_extract(q.body, '$.asks') = 1 AND q.seq <= ?3
                AND NOT EXISTS(SELECT 1 FROM orc_messages u
                    WHERE u.project_id = ?1 AND u.channel = 'chat' AND u.kind = 'user'
-                     AND u.seq > q.seq AND u.message_id <> ?2 AND {PERSON_REACHED_TAMMA}))"
+                     AND u.seq > q.seq AND u.message_id <> ?2
+                     AND COALESCE(json_extract(u.body, '$.seen_seq'), u.seq) >= q.seq
+                     AND {PERSON_REACHED_TAMMA}))"
         ),
-        params![project, message_id],
+        params![
+            project,
+            message_id,
+            written.map_or(i64::MAX, |w| w.seen_seq)
+        ],
         |r| r.get(0),
     )?)
 }
@@ -443,6 +457,16 @@ fn held_wait(conn: &Connection, row: &RequirementsRunRow) -> Result<bool> {
         ),
         None => Ok(false),
     }
+}
+
+/// Whether the wait `row` is at was the person's to answer when they wrote (`written`).
+fn saw_wait(written: &Written, row: &RequirementsRunRow) -> bool {
+    use crate::orc::asks::{wait_key, REQUIREMENTS};
+    row.wait.as_ref().is_some_and(|w| {
+        written
+            .waits
+            .contains(&wait_key(REQUIREMENTS, &row.run_id, &w.wait_id))
+    })
 }
 
 /// The view of a run the Desktop list and thread show.
@@ -2983,7 +3007,9 @@ impl Workflows {
     /// the answer (or the approval or change); anything that reads as a new request, any
     /// message while the run is still working, a message that could answer both Tamma and the
     /// run, and any answer that can no longer be applied is held and the person is asked
-    /// where it goes: never a second flow, never a dropped answer.
+    /// where it goes: never a second flow, never a dropped answer. A message that waited in the
+    /// chat queue (`written`) answers only the wait that was open when it was written; at any
+    /// other it is held like a message sent while the run worked.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn requirements_chat(
         &self,
@@ -2993,6 +3019,7 @@ impl Workflows {
         message_id: &str,
         text: &str,
         author: ChatAuthor,
+        written: Option<&Written>,
         command_id: Option<&str>,
         normalized: &Value,
     ) -> Result<Option<Value>> {
@@ -3007,10 +3034,10 @@ impl Workflows {
             if held_wait(tx, &row)? {
                 return Ok(None);
             }
-            let waiting = row.phase == phase::HUMAN;
+            let waiting = row.phase == phase::HUMAN && written.is_none_or(|w| saw_wait(w, &row));
             // Only the person replies to Tamma's question: anyone else's message is routed as
             // if Tamma asked nothing, and so held and refused below.
-            let asked = author.person && tamma_question_open(tx, project, message_id)?;
+            let asked = author.person && tamma_question_open(tx, project, message_id, written)?;
             let plan = match route_chat(text, waiting.then_some(row.stage.as_str()), asked) {
                 // A reply to Tamma's open question is a chat turn like any other, as with no run.
                 ChatTarget::Tamma => return Ok(None),

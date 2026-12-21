@@ -84,8 +84,8 @@ pub use matcher::{
     shape_key, shell_flat_text, shell_git_writes, shell_net_effects, shell_net_parts,
     shell_part_argvs, shell_parts, shell_plain_list, shell_without_data_heredocs,
     strip_shell_wrappers, Classification, FactSet, MatchContext, NetEffects, OpaqueCause,
-    PartDecision, ShellCheckResult, ShellPart, StrippedShellWrappers, ToolCall, ACTION_MISSING,
-    REMOTE_NAME, SHELL_OPAQUE,
+    OutOfTime, PartDecision, ShellCheckResult, ShellPart, StrippedShellWrappers, ToolCall,
+    ACTION_MISSING, REMOTE_NAME, SHELL_OPAQUE,
 };
 pub use normalize::assignment_is_local as is_safe_local_var_name;
 pub use risky_services::{
@@ -1031,7 +1031,7 @@ mod tests {
     fn shipped_matrix_loads_and_validates_cleanly() {
         let m = shipped_matrix();
         assert_eq!(m.schema, EXPECTED_SCHEMA);
-        assert_eq!(m.version, 3);
+        assert_eq!(m.version, 4);
         assert_eq!(m.dial.min, 0);
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);

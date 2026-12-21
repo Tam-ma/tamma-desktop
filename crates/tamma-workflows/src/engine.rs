@@ -312,7 +312,6 @@ pub enum StageDef {
     Action {
         stage_id: String,
         action: String,
-        #[serde(default)]
         params: Value,
     },
 }
@@ -736,6 +735,13 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
     .collect()
 }
 
+/// The playbooks a `tamma-ai.<playbook>` workflow runs in the cloud.
+const CLOUD_PLAYBOOKS: [&str; 3] = ["issue-to-pr", "bugfix-fast", "parallel-feature"];
+const CLOUD_PREFIX: &str = "tamma-ai.";
+
+/// A workflow the engine defines: the catalog's, the legacy aliases, or a cloud
+/// playbook. [`definition_ids`] lists from the same set, so an id is listed exactly when it
+/// can be looked up.
 pub fn definition(id: &str) -> Option<WorkflowDefinition> {
     if id == crate::status_answer::DEFINITION_ALIAS {
         return Some(crate::status_answer::definition());
@@ -746,9 +752,8 @@ pub fn definition(id: &str) -> Option<WorkflowDefinition> {
     if id == "adl.git-commit-push" {
         return Some(crate::git_commit_push::definition());
     }
-    if let Some(playbook @ ("issue-to-pr" | "bugfix-fast" | "parallel-feature")) =
-        id.strip_prefix("tamma-ai.")
-    {
+    let cloud = id.strip_prefix(CLOUD_PREFIX);
+    if let Some(playbook) = cloud.and_then(|p| CLOUD_PLAYBOOKS.into_iter().find(|c| *c == p)) {
         return Some(WorkflowDefinition {
             id: id.into(),
             version: 1,
@@ -761,6 +766,21 @@ pub fn definition(id: &str) -> Option<WorkflowDefinition> {
         });
     }
     catalog().into_iter().find(|d| d.id == id)
+}
+
+/// The ids [`definition`] knows, sorted.
+pub fn definition_ids() -> std::collections::BTreeSet<String> {
+    let cloud = CLOUD_PLAYBOOKS.map(|playbook| format!("{CLOUD_PREFIX}{playbook}"));
+    catalog()
+        .into_iter()
+        .map(|d| d.id)
+        .chain([
+            crate::status_answer::DEFINITION_ALIAS.to_owned(),
+            "adl.repo-hygiene".to_owned(),
+            "adl.git-commit-push".to_owned(),
+        ])
+        .chain(cloud)
+        .collect()
 }
 
 /// A persisted workflow instance.
@@ -2193,8 +2213,8 @@ pub fn run_origin(wf: &WorkflowRow) -> &'static str {
         return "orchestrator";
     }
     match wf.params["input"]["trigger"].as_str() {
-        Some("project-added") => "project_added",
-        Some("project-opened") => "project_opened",
+        Some(crate::shared_flows::trigger::PROJECT_ADDED) => "project_added",
+        Some(crate::shared_flows::trigger::PROJECT_OPENED) => "project_opened",
         Some(trigger) if crate::git_commit_push::TRIGGERS.contains(&trigger) => "agent",
         _ => "direct",
     }
@@ -3361,6 +3381,18 @@ impl Workflows {
     /// `workflow.resume`: re-drives a waiting or failed workflow from its latest committed
     /// state (completed stages and committed operations are never re-run).
     pub fn workflow_resume(&self, raw: Value, principal: &str) -> Result<Value> {
+        self.workflow_resume_written(raw, principal, None)
+    }
+
+    /// [`Self::workflow_resume`] on a turn for a queued message the person wrote (`written`):
+    /// a run that stopped with their question since is not theirs to release by those words.
+    /// Checked in the transaction that releases it, against the card it would take as answered.
+    pub(crate) fn workflow_resume_written(
+        &self,
+        raw: Value,
+        principal: &str,
+        written: Option<&crate::orc::queue::Written>,
+    ) -> Result<Value> {
         let p: WorkflowRef = parse(raw)?;
         let now = self.now();
         // If this workflow owns a `desktop-triage` `tamma:triaging` marker and the cell run is
@@ -3432,6 +3464,7 @@ impl Workflows {
                 )?;
             }
             let wf = load_workflow(tx, &p.workflow_id)?;
+            crate::orc::asks::resume_after_stop(&wf, written)?;
             // Any resume lets a paused or stopped requirements step run again now, whoever
             // resumes and whatever held the run (Tamma's own stop, a limits wait, a question):
             // the pause's note asked for Continue. Released in this transaction (undone if the

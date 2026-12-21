@@ -23,6 +23,7 @@ import {
   type ClonePhase,
   type Milestone,
   type ModelTier,
+  type MessageAttachment,
   type OrcItem,
   type PolicyChange,
   type PreviewState,
@@ -98,6 +99,7 @@ export type Effect =
   | { type: "requirements.refresh"; projectId: string }
   /** A debug or coding run changed: reload the runs (and the thread's cards). */
   | { type: "devruns.refresh"; projectId: string }
+  | { type: "chatQueue.refresh"; projectId: string }
   /** A Tamma AI run announced a human wait (`tamma_ai.waiting`): fetch open waits immediately. */
   | { type: "brain.waits.refresh" }
   /** A metadata-only peer event arrived; hydrate message text via `orc_peer_messages`. */
@@ -110,6 +112,8 @@ export interface DaemonState {
   projects: Project[];
   activeProjectId: string | null;
   threads: Record<string, OrcItem[]>;
+  /** The files this window sent, in full, by the message's command id: events carry a preview. */
+  sentFiles: Record<string, MessageAttachment[]>;
   subThreads: SubThread[];
   /** Projected local workflow runs keyed by `workflow_id`. */
   workflowRuns: Record<string, WorkflowRunState>;
@@ -191,6 +195,7 @@ export function initialDaemonState(): DaemonState {
     projects: [],
     activeProjectId: null,
     threads: {},
+    sentFiles: {},
     subThreads: [],
     workflowRuns: {},
     repoHygiene: {},
@@ -324,17 +329,25 @@ export function recordRepoHygiene(state: DaemonState, projectId: string, raw: Re
 export type RepoDiscoveryState = { workflowId: string; status: string; failed: boolean };
 
 /**
- * Why a search cannot run: its flow is not on this computer ("unavailable"), or its definition
- * did not load ("disabled"). About the computer, so it holds for every project.
+ * Why a search cannot run: the store has no such flow ("unavailable"), no flows were downloaded
+ * yet ("not_fetched"), its version is still downloading ("downloading"), or it did not load
+ * ("disabled"). About the computer, so it holds for every project.
  */
-export type RepoSearchOff = "" | "unavailable" | "disabled";
+export type RepoSearchOff = "" | "unavailable" | "not_fetched" | "downloading" | "disabled";
+
+/** The reasons `workflow.shared.run` gives when there is no flow to start. */
+const SEARCH_OFF: Record<string, RepoSearchOff> = {
+  flow_unavailable: "unavailable",
+  flows_not_fetched: "not_fetched",
+  flow_downloading: "downloading",
+};
 
 /**
  * Records the run a `project_repos_discover` answer names (started, joined or recent), and
  * whether this computer can search at all. An answer that names no run leaves the last one.
  */
 export function recordRepoDiscovery(state: DaemonState, projectId: string, raw: Record<string, unknown>): void {
-  state.repoSearchOff = raw["reason"] === "flow_unavailable" ? "unavailable" : "";
+  state.repoSearchOff = (typeof raw["reason"] === "string" && SEARCH_OFF[raw["reason"]]) || "";
   const workflowId = raw["workflow_id"];
   const status = raw["status"];
   if (typeof workflowId !== "string" || typeof status !== "string") return;

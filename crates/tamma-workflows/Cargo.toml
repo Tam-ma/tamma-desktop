@@ -25,6 +25,11 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+base64.workspace = true
+# Verifies the signed flow index (`flow_store`).
+ed25519-dalek.workspace = true
+# The definition format and each action's inputs (`flow_tooling`, `flows/shared-flow.schema.json`).
+jsonschema = { version = "0.30", default-features = false }
 shlex = "2.0"
 # Reads JUnit XML and TRX test reports (devruns::runner_report).
 quick-xml = { version = "0.42", default-features = false }

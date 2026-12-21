@@ -200,7 +200,7 @@ pub struct ActionLevelEntry {
 }
 
 /// Replaces internal terminology (`orchestrator`) with plain-English UI copy (`Tamma`).
-fn plain_english_about(about: &str) -> String {
+pub(crate) fn plain_english_about(about: &str) -> String {
     about
         .replace("The orchestrator", "Tamma")
         .replace("the orchestrator's", "Tamma's")
@@ -858,7 +858,7 @@ mod tests {
     #[test]
     fn shipped_catalog_is_exhaustive_and_clean() {
         let cat = shipped_catalog();
-        assert_eq!(cat.catalog_version, 3);
+        assert_eq!(cat.catalog_version, 4);
         // One descriptor per matrix action; the matrix's own test pins how many there are.
         assert_eq!(cat.descriptors.len(), shipped_matrix().actions.len());
         assert_eq!(validate_catalog(cat), Vec::<Violation>::new());

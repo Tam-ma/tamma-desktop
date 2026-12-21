@@ -258,6 +258,8 @@ pub struct RoleRanking {
 
 /// The shared local flow that finds a project's repositories (`tamma_workflows::shared_flows`).
 const REPOS_DISCOVER_FLOW: &str = "project.repos.discover";
+/// The triggers Desktop fires it with (`tamma_workflows::shared_flows::trigger`).
+const REPOS_DISCOVER_TRIGGERS: [&str; 2] = ["project-opened", "person-request"];
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -314,6 +316,43 @@ pub enum DaemonOp {
         model: Option<ChatModelPick>,
         #[serde(default)]
         options: Option<ChatTurnOptions>,
+    },
+    /// A chat message stored in the project's queue at once; Tamma reads it next.
+    OrcQueueEnqueue {
+        command_id: Option<String>,
+        project_id: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        attachments: Vec<ChatAttachment>,
+        #[serde(default)]
+        model: Option<ChatModelPick>,
+        #[serde(default)]
+        options: Option<ChatTurnOptions>,
+    },
+    OrcQueueEdit {
+        project_id: String,
+        queue_id: String,
+        #[serde(default)]
+        text: String,
+        /// What the queue's list said there was to see when the edit box opened.
+        #[serde(default)]
+        seen: Option<String>,
+    },
+    OrcQueueRemove {
+        project_id: String,
+        queue_id: String,
+    },
+    OrcQueueSendAgain {
+        project_id: String,
+        queue_id: String,
+    },
+    /// The person has a paused queue read on now.
+    OrcQueueResume {
+        project_id: String,
+    },
+    OrcQueueList {
+        project_id: String,
     },
     OrcPeerSend {
         message_id: Option<String>,
@@ -2268,6 +2307,53 @@ fn text(field: &str, v: &str, max: usize) -> Result<String, CommandError> {
     Ok(v.to_owned())
 }
 
+/// Generous transport-safety cap for chat text; the daemon owns the character limit and
+/// returns `CHAT.TEXT.TOO_LONG` with its authoritative `limit` so the UI never disagrees.
+const MAX_CHAT_TEXT_TRANSPORT_BYTES: usize = 1 << 20;
+
+/// A chat message's text (`orc.chat`, `orc.queue.enqueue`, `orc.queue.edit`): no NUL, empty
+/// only when `allow_empty` is true, and bounded only by a transport ceiling so the daemon can
+/// enforce its own character floor and send `CHAT.TEXT.TOO_LONG` with `limit`.
+fn chat_text(input: &str, allow_empty: bool) -> Result<String, CommandError> {
+    let trimmed = input.trim();
+    if (!allow_empty && trimmed.is_empty()) || trimmed.contains('\0') {
+        return Err(bad("Message must be non-empty text without NUL bytes"));
+    }
+    if trimmed.len() > MAX_CHAT_TEXT_TRANSPORT_BYTES {
+        return Err(bad(format!(
+            "Message exceeds transport limit ({MAX_CHAT_TEXT_TRANSPORT_BYTES} bytes)"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// The fields of one chat message (`orc.chat`, `orc.queue.enqueue`): text (which may be
+/// empty only beside files), files, command id, and the person's pick for its turn.
+fn chat_message(
+    m: &mut Map<String, Value>,
+    project_id: &str,
+    text: &str,
+    attachments: &[ChatAttachment],
+    command_id: &Option<String>,
+    model: &Option<ChatModelPick>,
+    options: &Option<ChatTurnOptions>,
+) -> Result<(), CommandError> {
+    m.insert("project_id".into(), json!(id("project_id", project_id)?));
+    let validated_attachments = chat_attachments(attachments)?;
+    m.insert(
+        "text".into(),
+        json!(chat_text(text, validated_attachments.is_some())?),
+    );
+    put(m, "attachments", validated_attachments);
+    m.insert(
+        "command_id".into(),
+        json!(opt_id("command_id", command_id)?.unwrap_or_else(new_command_id)),
+    );
+    put(m, "model", chat_pick(model)?);
+    put(m, "options", chat_options(options)?);
+    Ok(())
+}
+
 fn message(input: &str) -> Result<Value, CommandError> {
     let input = input.trim();
     if input.is_empty() || input.chars().count() > 8000 || input.contains('\0') {
@@ -2557,25 +2643,74 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             model,
             options,
         } => {
-            m.insert("project_id".into(), json!(id("project_id", project_id)?));
-            let validated_attachments = chat_attachments(attachments)?;
-            if validated_attachments.is_some() {
-                let trimmed = text.trim();
-                if trimmed.chars().count() > 8000 || trimmed.contains('\0') {
-                    return Err(bad("Message must contain 0 to 8000 characters"));
-                }
-                m.insert("text".into(), json!(trimmed));
-            } else {
-                m.insert("text".into(), message(text)?);
-            }
-            put(&mut m, "attachments", validated_attachments);
-            m.insert(
-                "command_id".into(),
-                json!(opt_id("command_id", command_id)?.unwrap_or_else(new_command_id)),
-            );
-            put(&mut m, "model", chat_pick(model)?);
-            put(&mut m, "options", chat_options(options)?);
+            chat_message(
+                &mut m,
+                project_id,
+                text,
+                attachments,
+                command_id,
+                model,
+                options,
+            )?;
             "orc.chat"
+        }
+        DaemonOp::OrcQueueEnqueue {
+            project_id,
+            text,
+            attachments,
+            command_id,
+            model,
+            options,
+        } => {
+            chat_message(
+                &mut m,
+                project_id,
+                text,
+                attachments,
+                command_id,
+                model,
+                options,
+            )?;
+            "orc.queue.enqueue"
+        }
+        DaemonOp::OrcQueueEdit {
+            project_id,
+            queue_id,
+            text,
+            seen,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("queue_id".into(), json!(id("queue_id", queue_id)?));
+            // A message with files may be left without text; the daemon checks which it is.
+            m.insert("text".into(), json!(chat_text(text, true)?));
+            if let Some(seen) = seen {
+                m.insert("seen".into(), json!(seen));
+            }
+            "orc.queue.edit"
+        }
+        DaemonOp::OrcQueueRemove {
+            project_id,
+            queue_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("queue_id".into(), json!(id("queue_id", queue_id)?));
+            "orc.queue.remove"
+        }
+        DaemonOp::OrcQueueSendAgain {
+            project_id,
+            queue_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("queue_id".into(), json!(id("queue_id", queue_id)?));
+            "orc.queue.send_again"
+        }
+        DaemonOp::OrcQueueResume { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "orc.queue.resume"
+        }
+        DaemonOp::OrcQueueList { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "orc.queue.list"
         }
         DaemonOp::OrcPeerSend {
             message_id,
@@ -3803,7 +3938,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             trigger,
         } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
-            m.insert("trigger".into(), json!(text("trigger", trigger, 64)?));
+            if !REPOS_DISCOVER_TRIGGERS.contains(&trigger.as_str()) {
+                return Err(bad("trigger must be project-opened or person-request"));
+            }
+            m.insert("trigger".into(), json!(trigger));
             m.insert("flow_id".into(), json!(REPOS_DISCOVER_FLOW));
             m.insert("wait".into(), json!(true));
             "workflow.shared.run"
@@ -5148,7 +5286,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 16] = [
+const SURFACED_CODE_FAMILIES: [&str; 17] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -5156,6 +5294,8 @@ const SURFACED_CODE_FAMILIES: [&str; 16] = [
     "WORKFLOW.",
     "CELL.",
     "BRAIN.",
+    // Why a chat message, or a change to a waiting one, was refused, shown in the UI's language.
+    "CHAT.",
     "CONNECTOR.",
     "GOVERNANCE.",
     "PAIRING.",
@@ -5214,6 +5354,10 @@ fn client_error(e: ClientError) -> CommandError {
     }
 }
 
+/// The largest limit a chat refusal may name. A safety floor on what reaches the webview, far
+/// above the daemon's real limits (50 waiting messages, 8,000 characters).
+const MAX_REFUSAL_LIMIT: u64 = 10_000_000;
+
 /// The daemon's error `data` keys the webview may see, per surfaced code.
 /// Everything else in `data` stays on this side: it can carry paths,
 /// account names or other text the webview has no use for.
@@ -5222,6 +5366,14 @@ fn error_details(code: &str, e: &ClientError) -> Option<Value> {
         return None;
     };
     let data = rpc.data.as_ref()?.as_object()?;
+    if matches!(code, "CHAT.QUEUE.FULL" | "CHAT.TEXT.TOO_LONG") {
+        // The limit the message broke, for the app to say in the person's language.
+        let limit = data
+            .get("limit")
+            .and_then(Value::as_u64)
+            .filter(|n| (1..=MAX_REFUSAL_LIMIT).contains(n))?;
+        return Some(json!({ "limit": limit }));
+    }
     if code != "STATUS_ANSWER.INCOMPLETE" {
         return None;
     }
@@ -5495,6 +5647,28 @@ mod tests {
             REPOS_DISCOVER_FLOW,
             tamma_workflows::shared_flows::REPOS_DISCOVER
         );
+    }
+
+    #[test]
+    fn desktop_fires_the_discovery_flow_only_with_its_own_triggers() {
+        use tamma_workflows::shared_flows::trigger;
+        assert_eq!(
+            REPOS_DISCOVER_TRIGGERS,
+            [trigger::PROJECT_OPENED, trigger::PERSON_REQUEST]
+        );
+        let ask = |trigger: &str| {
+            plan(
+                &op(json!({"op":"project_repos_discover","project_id":"p1","trigger":trigger}))
+                    .unwrap(),
+            )
+        };
+        for trigger in REPOS_DISCOVER_TRIGGERS {
+            assert!(ask(trigger).is_ok(), "{trigger}");
+        }
+        // `project-added` is the daemon's own.
+        for trigger in ["project-added", "project-opend", ""] {
+            assert!(ask(trigger).is_err(), "{trigger}");
+        }
     }
 
     fn op(v: Value) -> Result<DaemonOp, serde_json::Error> {
@@ -7014,6 +7188,49 @@ mod tests {
         }));
         assert_eq!(err.details, None);
         assert!(serde_json::to_value(&err).unwrap().get("details").is_none());
+    }
+
+    #[test]
+    fn a_refused_chat_message_keeps_the_limit_it_broke() {
+        use crate::daemon_client::RpcError;
+        let refused = |data: Value| {
+            client_error(ClientError::Rpc(RpcError {
+                code: -32602,
+                message: "daemon words".into(),
+                data: Some(data),
+            }))
+        };
+        for code in ["CHAT.QUEUE.FULL", "CHAT.TEXT.TOO_LONG"] {
+            let err = refused(json!({"code": code, "limit": 50, "other": "dropped"}));
+            assert_eq!(err.details, Some(json!({"limit": 50})), "{code}");
+            // Only a whole number of a sane size is a limit.
+            for bad in [json!("50"), json!(-1), json!(1.5), json!(10_000_001)] {
+                let err = refused(json!({"code": code, "limit": bad}));
+                assert_eq!(err.details, None, "{code}: {bad}");
+            }
+        }
+        let err = refused(json!({"code": "CHAT.QUEUE.READ", "limit": 50}));
+        assert_eq!(err.details, None);
+    }
+
+    #[test]
+    fn chat_ops_forward_over_limit_text_to_daemon_for_coded_refusal() {
+        let over_limit = "a".repeat(8001);
+        for payload in [
+            json!({"op": "orc_chat", "project_id": "p", "text": over_limit}),
+            json!({"op": "orc_queue_enqueue", "project_id": "p", "text": over_limit}),
+            json!({"op": "orc_queue_edit", "project_id": "p", "queue_id": "q1", "text": over_limit}),
+        ] {
+            let (_method, params) = plan(&op(payload).unwrap()).expect(
+                "daemon_ops must forward >8000-char chat text so tammad returns CHAT.TEXT.TOO_LONG",
+            );
+            assert_eq!(params["text"].as_str().unwrap().len(), 8001);
+        }
+        assert!(
+            plan(&op(json!({"op": "orc_chat", "project_id": "p", "text": "   "})).unwrap())
+                .is_err()
+        );
+        assert!(plan(&op(json!({"op": "orc_queue_edit", "project_id": "p", "queue_id": "q1", "text": "ok\0bad"})).unwrap()).is_err());
     }
 
     #[test]

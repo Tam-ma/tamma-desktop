@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ar } from "../i18n/catalog.ar";
+import { en } from "../i18n/catalog.en";
+import { i18n } from "../i18n/i18n.svelte";
 import type { StoredEvent } from "../ipc/types";
 import { applyStoredEvents, codingStatusLines, codingWaitText, formatAccountDisplayName, MAX_DCB_LOG, providerHealthText, runApprovalCount, runChipText, seqGreater, subThreadWaitsOnApproval } from "./projection";
 import { initialDaemonState, type Effect } from "./reducer";
@@ -702,6 +705,23 @@ describe("live projection", () => {
     expect(hidden).toMatch(/^kimi-code's own plugins or settings are hiding Tamma's tools from the model/);
     expect(hidden).toMatch(/Tamma doesn't change that tool's own config/);
     expect(providerHealthText({ event: "tools_back", account: kimi })).toBe("Tamma's tools reach kimi-code again.");
+  });
+
+  it.each(["flows.missing", "flows.unusable"] as const)("says %s in the person's language", (kind) => {
+    const said = (messageId: string) => ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind, messageId, text: "From the daemon." });
+    const s = live();
+    try {
+      i18n.setLocale("en");
+      applyStoredEvents(s, [said("m1")], false, []);
+      i18n.setExperimental(["arabic"]);
+      i18n.setLocale("ar");
+      applyStoredEvents(s, [said("m2")], false, []);
+    } finally {
+      i18n.setLocale("en");
+      i18n.setExperimental([]);
+    }
+    const texts = (s.threads["shop"] ?? []).flatMap((row) => (row.kind === "message" ? [row.text] : []));
+    expect(texts.slice(-2)).toEqual([en[kind], ar[kind]]);
   });
 
   it("fails over on QUOTA.EXHAUSTED and switches back on QUOTA.RECOVERED", () => {

@@ -159,6 +159,8 @@ pub const FAULT_POINTS: &[&str] = &[
     "workflow.auto_continue.before_resume",
     "workflow.auto_continue.resume",
     "workflow.failed.remove",
+    "orc.queue.settle",
+    "orc.tool.before_record",
 ];
 
 impl Faults {
@@ -418,6 +420,13 @@ pub struct WorkflowState {
     /// Optional user-configured concurrency limit for live sub-threads per project (`None` =
     /// hardware-derived default via `default_subthread_concurrency()`).
     pub(crate) max_concurrent_subthreads: Mutex<Option<usize>>,
+    /// Reads a project's chat queue off the request path (installed by the host; `None` = the
+    /// call that filled the queue reads it).
+    pub(crate) chat_queue_runner: Mutex<Option<crate::orc::queue::ChatQueueRunner>>,
+    /// Projects whose chat queue is being read now → "more came meanwhile".
+    pub(crate) chat_queue_draining: crate::orc::queue::Draining,
+    /// Whether the host is stopping (installed by the host): then no message is picked up.
+    pub(crate) chat_queue_stopping: Mutex<Option<crate::orc::queue::ChatQueueStopping>>,
     /// The issue sources behind `issue.*` and alert watchers (installed by the host).
     pub(crate) issues: Mutex<Option<Arc<crate::issue_sources::IssueSources>>>,
     pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
@@ -537,6 +546,9 @@ impl Workflows {
             ask_wakes: Mutex::new(Vec::new()),
             side_quest_runner: Mutex::new(None),
             max_concurrent_subthreads: Mutex::new(initial_subthread_cap),
+            chat_queue_runner: Mutex::new(None),
+            chat_queue_draining: Mutex::new(HashMap::new()),
+            chat_queue_stopping: Mutex::new(None),
             issues: Mutex::new(None),
             limits: Mutex::new(None),
             thread_switch: Mutex::new(None),
@@ -1461,6 +1473,7 @@ impl Workflows {
         let help_answered = self.recover_help_answers()?;
         let side_quests_interrupted = self.side_quest_recover()?;
         let wakes = self.watch_recover()?;
+        let chat_queues = self.chat_queue_tick()?;
         let mut resumed = Vec::new();
         let requirements = if self.cfg.resume_on_recover {
             match self.requirements_resume(serde_json::json!({})) {
@@ -1522,6 +1535,7 @@ impl Workflows {
             "help_answered": help_answered,
             "side_quests_interrupted": side_quests_interrupted,
             "wakes_redelivered": wakes,
+            "chat_queues_resumed": chat_queues,
             "resumed": resumed,
             "requirements_open": requirements,
             "devruns_open": devruns,

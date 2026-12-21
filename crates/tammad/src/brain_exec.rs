@@ -2693,6 +2693,7 @@ fn held_refusal_message(
     decision: &tamma_decide::decision::DecisionRequest,
     winning: &tamma_decide::decision::Decision,
     ask_reason: Option<tamma_providers::approvals::AskReason>,
+    out_of_time: Option<tamma_decide::matrix::OutOfTime>,
 ) -> String {
     if decision.action.all_entries().any(|e| e.refused) {
         return format!(
@@ -2700,12 +2701,13 @@ fn held_refusal_message(
             winning.action_id,
         );
     }
-    if decision
-        .action
-        .all_entries()
-        .any(|e| is_secret(&e.action_id))
-    {
+    if is_secret(&winning.action_id) || action_has_secret(&decision.action) {
         return SECRET_FILE_REFUSAL.to_owned();
+    }
+    // Nothing refuses the call: a check that ran out of time failed closed, so the rest may be
+    // that, not the call. (The caller passes it only when [`time_is_why`] says so.)
+    if let Some(check) = out_of_time {
+        return out_of_time_refusal(check);
     }
     if let Some(reason) = ask_reason {
         return format!(
@@ -2816,11 +2818,7 @@ fn decide_outside_allowlist_call(
             )
         }
         "Bash" | "shell" if shell_without_command(request) => {
-            hard_refusal = Some(
-                "Refused: no command found in the call, so Tamma cannot tell what it would run. \
-                 Report it instead."
-                    .to_owned(),
-            );
+            hard_refusal = Some(NO_COMMAND_REFUSAL.to_owned());
             (
                 "shell.run".to_owned(),
                 Some(tamma_decide::decision::ALWAYS_HUMAN),
@@ -2833,6 +2831,7 @@ fn decide_outside_allowlist_call(
                 .clone()
                 .unwrap_or_else(|| classify_policy.classify("", "", scope, request));
             let in_scope = classified_all.in_scope;
+            let out_of_time = time_is_why(&classify_policy, scope, request, &classified_all);
             let classified = classified_all.request;
             let ask_reason = classified_all.reason;
             let winning = tamma_decide::decision::DecisionModule::with_rules(classify_policy.dial)
@@ -2883,8 +2882,12 @@ fn decide_outside_allowlist_call(
                             (act, Some(lvl), "Run this project command?")
                         }
                         None => {
-                            hard_refusal =
-                                Some(held_refusal_message(&classified, &winning, ask_reason));
+                            hard_refusal = Some(held_refusal_message(
+                                &classified,
+                                &winning,
+                                ask_reason,
+                                out_of_time,
+                            ));
                             (
                                 winning.action_id,
                                 Some(winning.level),
@@ -2894,7 +2897,12 @@ fn decide_outside_allowlist_call(
                     }
                 }
             } else {
-                hard_refusal = Some(held_refusal_message(&classified, &winning, ask_reason));
+                hard_refusal = Some(held_refusal_message(
+                    &classified,
+                    &winning,
+                    ask_reason,
+                    out_of_time,
+                ));
                 (
                     winning.action_id,
                     Some(winning.level),
@@ -2909,6 +2917,7 @@ fn decide_outside_allowlist_call(
                 .clone()
                 .unwrap_or_else(|| classify_policy.classify("", "", scope, request));
             let in_scope = classified_all.in_scope;
+            let out_of_time = time_is_why(&classify_policy, scope, request, &classified_all);
             let classified = classified_all.request;
             let ask_reason = classified_all.reason;
             let winning = tamma_decide::decision::DecisionModule::with_rules(classify_policy.dial)
@@ -2952,7 +2961,7 @@ fn decide_outside_allowlist_call(
                             step, winning.action_id,
                         )
                     } else {
-                        held_refusal_message(&classified, &winning, ask_reason)
+                        held_refusal_message(&classified, &winning, ask_reason, out_of_time)
                     });
                     let (act, lvl) = if !in_worktree && is_write_tool {
                         (
@@ -3092,7 +3101,10 @@ fn decide_tool_call_with_preclassified(
     if policy.sleep_refused(request) {
         return ApprovalDecision::deny(tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL);
     }
-    let refused = || ApprovalDecision::deny(refusal_reason(policy, scope, request));
+    // The refusal names what the classification that refused found, never a second one's.
+    let refused = |classified: &tamma_providers::approvals::Classified| {
+        ApprovalDecision::deny(refusal_reason(policy, scope, request, classified))
+    };
     if cancel.is_cancelled() {
         return ApprovalDecision::deny("the step was cancelled");
     }
@@ -3101,18 +3113,34 @@ fn decide_tool_call_with_preclassified(
     if tamma_providers::approvals::reads_secret_file_in(scope, request, &policy.shell_env()) {
         return ApprovalDecision::deny(SECRET_FILE_REFUSAL);
     }
+    // One classification per call, under the policy its gate reads, shared by the gate and the
+    // refusal.
+    let classify_with = |p: &tamma_providers::approvals::ReadPolicy| match preclassified {
+        Some(c) => std::borrow::Cow::Borrowed(c),
+        None => std::borrow::Cow::Owned(p.classify("", "", scope, request)),
+    };
+    // A shell call whose command Tamma cannot read (any harness's shell tool) runs nothing it
+    // can judge: refused.
+    if shell_without_command(request) {
+        return ApprovalDecision::deny(NO_COMMAND_REFUSAL);
+    }
     // What the call is, whatever the harness names its tool: Claude Code's `Bash`, Codex's
     // `shell`, OpenCode's and Pi's `bash` and an ACP `execute` tool are all one shell shape.
     let canonical = tamma_providers::tool_actions::canonical(request);
     // The card of a shell call says the exact command and why it needs the person.
     let mut summary = None;
     let (action, level, title) = match canonical.tool_name.as_str() {
-        // A shell call whose command Tamma cannot read runs nothing it can judge: refused.
-        "Bash" | "shell" if shell_without_command(request) => return refused(),
         // A command is decided at the level of what it is ([`shell_gate`]).
         "Bash" | "shell" => {
-            match shell_gate_with_preclassified(policy, scope, request, confinement, preclassified)
-            {
+            let shell_policy = confined_policy(policy, confinement);
+            let classified = classify_with(&shell_policy);
+            match shell_gate_with_preclassified(
+                &shell_policy,
+                scope,
+                request,
+                confinement,
+                Some(&*classified),
+            ) {
                 Some((action, level)) => {
                     summary = Some(shell_card_summary_from_value(
                         &canonical.input["command"],
@@ -3121,14 +3149,25 @@ fn decide_tool_call_with_preclassified(
                     ));
                     (action, Some(level), "Run this project command?")
                 }
-                None => return refused(),
+                None => {
+                    return ApprovalDecision::deny(refusal_reason(
+                        &shell_policy,
+                        scope,
+                        request,
+                        &classified,
+                    ))
+                }
             }
         }
         tool => {
-            let Some(classified) =
-                bounded_classification_with_preclassified(policy, scope, request, preclassified)
-            else {
-                return refused();
+            let classified_all = classify_with(policy);
+            let Some(classified) = bounded_classification_with_preclassified(
+                policy,
+                scope,
+                request,
+                Some(&*classified_all),
+            ) else {
+                return refused(&classified_all);
             };
             match tool {
                 "Write" | "Edit" | "MultiEdit" => (
@@ -3240,15 +3279,7 @@ fn shell_gate_with_preclassified(
     preclassified: Option<&tamma_providers::approvals::Classified>,
 ) -> Option<(String, u8)> {
     use tamma_decide::decision::DecisionModule;
-    // Never credit a command with a verified sandbox unless this attempt is actually confined.
-    let policy = if policy.sandbox_verified && confinement != CheckConfinement::Sandboxed {
-        std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
-            sandbox_verified: false,
-            ..policy.clone()
-        })
-    } else {
-        std::borrow::Cow::Borrowed(policy)
-    };
+    let policy = confined_policy(policy, confinement);
     let classified =
         bounded_classification_with_preclassified(&policy, scope, request, preclassified)?;
     let winning = DecisionModule::with_rules(policy.dial).preview(&classified);
@@ -3261,6 +3292,22 @@ fn shell_gate_with_preclassified(
         winning,
         None,
     )
+}
+
+/// `policy` as a shell call of this attempt is classified: never crediting a command with a
+/// verified sandbox unless this attempt is actually confined.
+fn confined_policy(
+    policy: &tamma_providers::approvals::ReadPolicy,
+    confinement: CheckConfinement,
+) -> std::borrow::Cow<'_, tamma_providers::approvals::ReadPolicy> {
+    if policy.sandbox_verified && confinement != CheckConfinement::Sandboxed {
+        std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
+            sandbox_verified: false,
+            ..policy.clone()
+        })
+    } else {
+        std::borrow::Cow::Borrowed(policy)
+    }
 }
 
 fn shell_gate_from_classified(
@@ -3766,14 +3813,47 @@ pub(crate) enum CheckConfinement {
     SandboxFailed,
 }
 
-/// Why a Tamma AI step's call is refused before any gate, for the agent: it may then report
-/// the blocker rather than retry. Checked in order, the first that applies.
-fn refusal_reason(
+/// The refusal of a shell call whose command Tamma cannot read.
+const NO_COMMAND_REFUSAL: &str = "Refused: no command found in the call, so Tamma cannot tell \
+                                  what it would run. Report it instead.";
+
+/// Why a Tamma AI step's call is refused before any gate, read once from the classification
+/// that refused it: what the agent is told (so it may report the blocker rather than retry),
+/// and the check that ran out of time when time is why ([`time_is_why`]). Its entries are
+/// read, never a fresh classification's; the changed-check, rules and floor lookups make
+/// their own checks (with their own time), each once.
+struct Refusal {
+    reason: String,
+    out_of_time: Option<tamma_decide::matrix::OutOfTime>,
+}
+
+/// Why `request` is refused, from `classified`, in one order: a changed check, a secret, a rule,
+/// the floor or a refused entry first; only when none of those refuses it, a check that ran out
+/// of time; then what the classification says. Each of `policy.refused`, `floor_holds` and
+/// `check_review` is asked once, so the reason and whether time is why never disagree.
+fn refusal(
     policy: &tamma_providers::approvals::ReadPolicy,
     scope: Option<&std::path::Path>,
     request: &ApprovalRequest,
-) -> String {
-    if let Some(review) = policy.check_review(scope, request) {
+    classified: &tamma_providers::approvals::Classified,
+) -> Refusal {
+    let not_time = |reason: String| Refusal {
+        reason,
+        out_of_time: None,
+    };
+    // Attribution checks must not inherit an already-expired classification walk deadline:
+    // otherwise a timed-out pinned check reads as "project files changed" (unreadable) and a
+    // timed-out evidence read drops its floor_roots and reads as "Refused by Tamma's rules".
+    let attribution_policy = if policy.walk_deadline.is_some() || policy.walk_cap.is_some() {
+        std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
+            walk_cap: None,
+            walk_deadline: None,
+            ..policy.clone()
+        })
+    } else {
+        std::borrow::Cow::Borrowed(policy)
+    };
+    if let Some(review) = attribution_policy.check_review(scope, request) {
         let mut changed: Vec<String> = review
             .changes
             .iter()
@@ -3783,36 +3863,95 @@ fn refusal_reason(
             })
             .collect();
         changed.dedup();
-        return format!(
+        return not_time(format!(
             "Refused: the project's {} changed in this run, so the confirmed check no longer \
              runs what was confirmed. Report the change instead of running it.",
             changed.join(", ")
-        );
+        ));
     }
-    if shell_without_command(request) {
-        return "Refused: no command found in the call, so Tamma cannot tell what it would run. \
-                Report it instead."
-            .to_owned();
+    let entries: Vec<_> = classified.request.action.all_entries().collect();
+    if action_has_secret(&classified.request.action) {
+        // The catalog has one secret-file action for reads and writes alike: the call's tool
+        // says which it is.
+        let reaches = match tamma_providers::tool_actions::canonical(request)
+            .tool_name
+            .as_str()
+        {
+            "Write" | "Edit" | "MultiEdit" | "apply_patch" => "writes",
+            "Bash" | "shell" => "reads or writes",
+            _ => "reads",
+        };
+        return not_time(format!("Refused: this {reaches} a secret file."));
     }
-    let classified = policy.classify_decision("", "", scope, request);
-    let entries: Vec<_> = classified.action.all_entries().collect();
-    if entries.iter().any(|e| is_secret(&e.action_id)) {
-        "Refused: this reads a secret file.".to_owned()
-    } else if policy.refused(scope, request)
-        || policy.floor_holds(scope, request)
+    if attribution_policy.refused(scope, request)
+        || attribution_policy.floor_holds(scope, request)
         || entries.iter().any(|e| e.refused)
     {
-        "Refused by Tamma's rules: Tamma's own data, a blocked site, or a path it cannot check."
-            .to_owned()
-    } else if entries.iter().any(|e| e.force_human || e.is_always_human()) {
-        "Refused: only a person may allow this, and a workflow step cannot ask one. Report it \
-         instead."
-            .to_owned()
-    } else if entries.iter().any(|e| e.level.is_none()) {
-        "Refused: Tamma does not know this tool or command.".to_owned()
-    } else {
-        "Outside the approved project worktree or commands.".to_owned()
+        return not_time(
+            "Refused by Tamma's rules: Tamma's own data, a blocked site, or a path it cannot \
+             check."
+                .to_owned(),
+        );
     }
+    if let Some(check) = classified.out_of_time {
+        // Nothing refuses the call: a check that ran out of time failed closed, so the rest of
+        // what the classification says may be that, not the call.
+        return Refusal {
+            reason: out_of_time_refusal(check),
+            out_of_time: Some(check),
+        };
+    }
+    not_time(
+        if entries.iter().any(|e| e.force_human || e.is_always_human()) {
+            "Refused: only a person may allow this, and a workflow step cannot ask one. Report \
+             it instead."
+        } else if entries.iter().any(|e| e.level.is_none()) {
+            "Refused: Tamma does not know this tool or command."
+        } else {
+            "Outside the approved project worktree or commands."
+        }
+        .to_owned(),
+    )
+}
+
+/// What a step's call refused with `classified` is told ([`refusal`]).
+fn refusal_reason(
+    policy: &tamma_providers::approvals::ReadPolicy,
+    scope: Option<&std::path::Path>,
+    request: &ApprovalRequest,
+    classified: &tamma_providers::approvals::Classified,
+) -> String {
+    refusal(policy, scope, request, classified).reason
+}
+
+/// The check that ran out of time, when it is why the call is refused: a check of
+/// `classified` stopped at its time budget and nothing else refuses the call (no changed
+/// check, no secret, no rule, floor or refused entry; [`refusal`]). Otherwise the real reason
+/// stands and time is not mentioned.
+fn time_is_why(
+    policy: &tamma_providers::approvals::ReadPolicy,
+    scope: Option<&std::path::Path>,
+    request: &ApprovalRequest,
+    classified: &tamma_providers::approvals::Classified,
+) -> Option<tamma_decide::matrix::OutOfTime> {
+    classified.out_of_time?;
+    refusal(policy, scope, request, classified).out_of_time
+}
+
+/// Whether any entry or compound shell part in `action` reaches a secret file.
+fn action_has_secret(action: &tamma_decide::decision::ActionRef) -> bool {
+    action.all_entries().any(|e| is_secret(&e.action_id))
+        || action.parts.iter().any(|p| is_secret(&p.action_id))
+}
+
+/// The refusal of a call one of whose checks stopped at its time budget (`check`) and that
+/// nothing else refuses: it says time ran out, not that the call is out of bounds.
+fn out_of_time_refusal(check: tamma_decide::matrix::OutOfTime) -> String {
+    format!(
+        "Refused: Tamma could not check this call in time (its {} ran out of time), so it was \
+         not allowed. Try it again, or report it if it keeps happening.",
+        check.name()
+    )
 }
 
 /// Whether `request` is a harness's shell tool whose command Tamma cannot read: the harness
@@ -5363,6 +5502,7 @@ mod tests {
     mod full_cycle_tools;
     mod held_inherited_env;
     mod held_secret_write;
+    mod out_of_time;
     mod probe816;
     mod role_floor;
     mod sec816_gap;

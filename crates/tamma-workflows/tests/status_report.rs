@@ -155,12 +155,15 @@ fn every_limit_is_the_flows_to_give() {
             assert!(reason.contains(limit), "{limit}: {reason}");
         }
     }
-    // The steps with no parameters take none.
+    // The steps with no parameters take none (and never echo a made-up key).
     for step in [0, 2, 4] {
         let reason = refused(&edited(|f| {
             f["stages"][step]["params"]["loud"] = json!(true);
         }));
-        assert!(reason.contains("loud"), "{reason}");
+        assert!(
+            reason.ends_with(&format!("at /stages/{step}/params")) && !reason.contains("loud"),
+            "{reason}"
+        );
     }
 }
 
@@ -172,79 +175,59 @@ fn a_limit_past_its_ceiling_or_under_its_floor_is_refused_by_name() {
     use tamma_workflows::status_answer::AnswerParams;
     let rows = GatherParams::CEILINGS;
     let answer = AnswerParams::CEILINGS;
-    for (step, limit, bad, between) in [
-        (
-            1,
-            "task_rows",
-            json!(0),
-            format!("between 1 and {}", rows.task_rows),
-        ),
+    for (step, limit, bad, over_floor) in [
+        (1, "task_rows", json!(0), None),
         (
             1,
             "task_rows",
             json!(rows.task_rows + 1),
-            format!("between 1 and {}", rows.task_rows),
+            Some(rows.task_rows as u64),
         ),
-        (
-            1,
-            "run_rows",
-            json!(0),
-            format!("between 1 and {}", rows.run_rows),
-        ),
+        (1, "run_rows", json!(0), None),
         (
             1,
             "event_rows",
             json!(1_000_000),
-            format!("between 1 and {}", rows.event_rows),
+            Some(rows.event_rows as u64),
         ),
-        (
-            1,
-            "note_rows",
-            json!(0),
-            format!("between 1 and {}", rows.note_rows),
-        ),
+        (1, "note_rows", json!(0), None),
         (
             1,
             "link_rows",
             json!(rows.link_rows + 1),
-            format!("between 1 and {}", rows.link_rows),
+            Some(rows.link_rows as u64),
         ),
-        (
-            3,
-            "max_claim_chars",
-            json!(0),
-            format!("between 1 and {}", answer.max_claim_chars),
-        ),
+        (3, "max_claim_chars", json!(0), None),
         (
             3,
             "max_claim_chars",
             json!(answer.max_claim_chars + 1),
-            format!("between 1 and {}", answer.max_claim_chars),
+            Some(answer.max_claim_chars as u64),
         ),
-        (
-            3,
-            "max_claims_per_section",
-            json!(0),
-            format!("between 1 and {}", answer.max_claims_per_section),
-        ),
+        (3, "max_claims_per_section", json!(0), None),
         (
             3,
             "max_claims_per_section",
             json!(answer.max_claims_per_section + 1),
-            format!("between 1 and {}", answer.max_claims_per_section),
+            Some(answer.max_claims_per_section as u64),
         ),
         (
             3,
             "max_gather_loops",
             json!(answer.max_gather_loops + 1),
-            format!("between 0 and {}", answer.max_gather_loops),
+            Some(u64::from(answer.max_gather_loops)),
         ),
     ] {
         let reason = refused(&edited(|f| {
             f["stages"][step]["params"][limit] = bad.clone()
         }));
         assert!(reason.contains(limit), "{limit}: {reason}");
-        assert!(reason.contains(&between), "{limit} {bad}: {reason}");
+        if let Some(ceiling) = over_floor {
+            assert!(
+                reason.contains(&format!("needs <={ceiling}")),
+                "{limit} {bad}: {reason}"
+            );
+        }
     }
     // The floors and the ceilings themselves load.
     let at_bounds = edited(|f| {
@@ -269,8 +252,11 @@ fn an_older_engine_refuses_the_flow_by_name() {
 #[test]
 fn a_deliverable_is_any_step_the_definition_names() {
     let text = edited(|f| f["deliverable"] = json!("summary"));
-    assert_eq!(refused(&text), "the deliverable summary is not a step");
-    assert!(refused(&edited(|f| f["deliverable"] = json!(null))).contains("does not parse"));
+    assert_eq!(
+        refused(&text),
+        "the deliverable is not a step, at /deliverable"
+    );
+    assert!(refused(&edited(|f| f["deliverable"] = json!(null))).ends_with("at /deliverable"));
     // No flow's id asks for one, `status.report` included: the definition decides.
     let text = edited(|f| {
         f["id"] = json!(SHARED_FLOW_ID);
@@ -288,9 +274,10 @@ fn a_trigger_that_runs_each_start_never_also_skips() {
             "each_start_runs": true, "skip_if_completed_within_secs": 60, "outcomes": ["found"],
         });
     });
-    assert_eq!(
-        refused(&text),
-        "trigger person-request runs on each start and also skips after a recent run"
+    assert!(
+        refused(&text).ends_with("at /triggers"),
+        "{}",
+        refused(&text)
     );
 }
 

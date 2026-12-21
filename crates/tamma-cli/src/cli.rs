@@ -138,6 +138,12 @@ pub enum Command {
     Attach(AttachArgs),
     /// Open TammaDesktop on a workflow (or the inbox).
     Desktop(DesktopArgs),
+    /// Flow definitions: check a folder of them, or print this engine's catalog. Runs offline,
+    /// with no daemon and no state root.
+    Flow {
+        #[command(subcommand)]
+        action: FlowAction,
+    },
     /// Tamma AI (paid): mode switch, sign-in, device key and remote Brain workflow runs.
     /// Free mode (the default) keeps everything local and never contacts the Brain.
     Ai {
@@ -1220,6 +1226,24 @@ pub struct AttachArgs {
     /// Verify the attachment and print it instead of opening the TUI.
     #[arg(long)]
     pub no_tui: bool,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum FlowAction {
+    /// Check folders of `<id>/<major.minor.patch>.json` definitions. Exit 0: no findings;
+    /// 1: findings; 2: a folder or index could not be read. Output names ids, versions,
+    /// hashes and JSON pointers, never a definition's values.
+    Check {
+        /// Folders to check, merged (an id in two of them is a finding).
+        #[arg(required = true, value_name = "FOLDER")]
+        folders: Vec<PathBuf>,
+        /// What was published before: a folder like the ones checked, or a store index.
+        /// Repeat to merge several. Published versions must be here unchanged.
+        #[arg(long, value_name = "FOLDER|INDEX")]
+        against: Vec<PathBuf>,
+    },
+    /// Print the engine API version, the definition schema and the action catalog.
+    Engine,
 }
 
 #[derive(Debug, Args)]

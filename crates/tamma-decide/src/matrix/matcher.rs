@@ -69,6 +69,28 @@ enum TreeWalkOutcome {
 enum IndexCheckOutcome {
     Clean,
     MayContainSensitive,
+    /// The scan stopped at the walk deadline: it may hold a secret file, and time is why.
+    TimedOut,
+}
+
+/// How a git config file read ended ([`parse_git_config_into`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitConfigRead {
+    Clean,
+    /// Unreadable, too large, an `[include]`, or malformed: fails closed.
+    FailedClosed,
+    /// Stopped at the walk deadline: fails closed, and time is why.
+    TimedOut,
+}
+
+impl GitConfigRead {
+    /// Whether the read fails closed, recording in `ctx` a read that stopped at its deadline.
+    fn failed_closed_in(self, ctx: &MatchContext) -> bool {
+        if self == Self::TimedOut {
+            ctx.note_out_of_time(OutOfTime::GitConfigRead);
+        }
+        self != Self::Clean
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +176,47 @@ struct PathEvalState {
     total_tree_walk_entries: usize,
     /// When the walks of this classification must stop, together: set by the first walk to
     /// `ctx.walk_budget` from then.
-    walk_deadline: Option<std::time::Instant>,
+    walk_deadline: Option<WalkDeadline>,
+}
+
+/// When a classification's walks must stop, together ([`MatchContext::walk_deadline_from_now`]).
+#[derive(Debug, Clone)]
+struct WalkDeadline {
+    at: std::time::Instant,
+    /// Test fixtures only ([`MatchContext::with_walk_deadline_after_checks`]): how many more
+    /// checks pass before the deadline does, whatever the clock says. Not in shipped builds.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    checks_left: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl WalkDeadline {
+    /// A deadline at `at`, read from the clock.
+    fn at(at: std::time::Instant) -> Self {
+        Self {
+            at,
+            #[cfg(any(test, feature = "test-fixtures"))]
+            checks_left: None,
+        }
+    }
+
+    /// Whether the deadline has passed. In a shipped build, exactly `now >= at`.
+    fn passed(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        if let Some(left) = &self.checks_left {
+            use std::sync::atomic::Ordering::SeqCst;
+            let mut n = left.load(SeqCst);
+            loop {
+                let Some(next) = n.checked_sub(1) else {
+                    return true;
+                };
+                match left.compare_exchange_weak(n, next, SeqCst, SeqCst) {
+                    Ok(_) => return false,
+                    Err(now) => n = now,
+                }
+            }
+        }
+        std::time::Instant::now() >= self.at
+    }
 }
 
 impl PathEvalState {
@@ -310,9 +372,48 @@ pub struct MatchContext {
     /// Test builds only: a shipped build always uses `MAX_WALK_DURATION`.
     #[cfg(any(test, feature = "test-fixtures"))]
     walk_budget: std::time::Duration,
+    /// Test fixtures only: the walk deadline passes after this many checks of it
+    /// ([`Self::with_walk_deadline_after_checks`]).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    walk_deadline_checks: Option<usize>,
     /// Optional tighter walk cap for latency-bounded paths (e.g. held tool-call rules gate).
     /// Can only shorten the walk budget; never exceeds `MAX_WALK_DURATION`.
     walk_cap: Option<std::time::Duration>,
+    /// The first check that stopped at its walk deadline ([`OutOfTime`]). Shared by every clone,
+    /// so it outlives each classification's fresh [`PathEvalState`]: build one context per
+    /// request to read it for that request.
+    out_of_time: Arc<std::sync::OnceLock<OutOfTime>>,
+}
+
+/// A check that stopped at the walk deadline before it finished. Its answer then fails closed
+/// (a walk reads as escaping, a git file as unreadable, the index as holding a secret), so
+/// a call a quiet machine allows can be refused on a busy one. [`MatchContext::out_of_time`]
+/// tells the caller the refusal is about time, not the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutOfTime {
+    /// The walk for links that leave the folder (reading a directory).
+    LinkWalk,
+    /// The walk of a folder's files (secret files, ignored files).
+    FolderWalk,
+    /// The repository's `packed-refs`.
+    GitRefsRead,
+    /// The repository's or the person's git settings.
+    GitConfigRead,
+    /// The scan of the git index for secret files.
+    GitIndexCheck,
+}
+
+impl OutOfTime {
+    /// A short name for the check, for messages and audit rows.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LinkWalk => "link walk",
+            Self::FolderWalk => "folder walk",
+            Self::GitRefsRead => "git refs read",
+            Self::GitConfigRead => "git config read",
+            Self::GitIndexCheck => "git index check",
+        }
+    }
 }
 
 impl Default for MatchContext {
@@ -360,7 +461,10 @@ impl Default for MatchContext {
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
             #[cfg(any(test, feature = "test-fixtures"))]
             walk_budget: MAX_WALK_DURATION,
+            #[cfg(any(test, feature = "test-fixtures"))]
+            walk_deadline_checks: None,
             walk_cap: None,
+            out_of_time: Arc::new(std::sync::OnceLock::new()),
         }
     }
 }
@@ -446,6 +550,16 @@ impl MatchContext {
         self
     }
 
+    /// Tests that reach a check's time-out inside its loop: each classification's walk
+    /// deadline passes after `checks` checks of it, whatever the clock says, so a test picks
+    /// which check stops. Not in shipped builds (the `test-fixtures` feature).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[doc(hidden)]
+    pub fn with_walk_deadline_after_checks(mut self, checks: usize) -> Self {
+        self.walk_deadline_checks = Some(checks);
+        self
+    }
+
     /// Tightens the recursive walk deadline for latency-bounded paths (e.g. the 100 ms
     /// held-call rules gate). Can only shorten the budget; never exceeds `MAX_WALK_DURATION`.
     pub fn with_walk_cap(mut self, cap: std::time::Duration) -> Self {
@@ -455,23 +569,29 @@ impl MatchContext {
 
     /// The deadline for walks that start now.
     #[cfg(any(test, feature = "test-fixtures"))]
-    fn walk_deadline_from_now(&self) -> std::time::Instant {
+    fn walk_deadline_from_now(&self) -> WalkDeadline {
         let now = std::time::Instant::now();
         let budget = match self.walk_cap {
             Some(cap) => self.walk_budget.min(cap),
             None => self.walk_budget,
         };
-        now.checked_add(budget)
-            .unwrap_or_else(|| now + MAX_WALK_DURATION)
+        let mut deadline = WalkDeadline::at(
+            now.checked_add(budget)
+                .unwrap_or_else(|| now + MAX_WALK_DURATION),
+        );
+        deadline.checks_left = self
+            .walk_deadline_checks
+            .map(|n| Arc::new(std::sync::atomic::AtomicUsize::new(n)));
+        deadline
     }
 
     /// The deadline for walks that start now.
     #[cfg(not(any(test, feature = "test-fixtures")))]
-    fn walk_deadline_from_now(&self) -> std::time::Instant {
+    fn walk_deadline_from_now(&self) -> WalkDeadline {
         let budget = self
             .walk_cap
             .map_or(MAX_WALK_DURATION, |cap| cap.min(MAX_WALK_DURATION));
-        std::time::Instant::now() + budget
+        WalkDeadline::at(std::time::Instant::now() + budget)
     }
 
     /// Returns a fresh working clone with canonicalized existing roots and a clean per-call cache/budget.
@@ -500,6 +620,36 @@ impl MatchContext {
         c.xdg_config_home = c.xdg_config_home.map(canonicalize_if_exists);
         c.eval_state = Arc::new(Mutex::new(PathEvalState::default()));
         c
+    }
+
+    /// The first check of this context's classifications that stopped at its walk deadline, if
+    /// any. A context built for one request answers for that request.
+    pub fn out_of_time(&self) -> Option<OutOfTime> {
+        self.out_of_time.get().copied()
+    }
+
+    /// This context, recording the checks that stop at their deadline where `other` does, so
+    /// a caller that classifies one request on several contexts reads them all from one.
+    #[must_use]
+    pub fn sharing_out_of_time_with(mut self, other: &MatchContext) -> Self {
+        self.out_of_time = Arc::clone(&other.out_of_time);
+        self
+    }
+
+    /// Records that `check` stopped at the walk deadline (the first such check is kept).
+    fn note_out_of_time(&self, check: OutOfTime) {
+        let _ = self.out_of_time.set(check);
+    }
+
+    /// Whether `deadline` has passed, recording `check` as stopped by it when it has. Call it
+    /// only where the check stops because the deadline passed.
+    #[must_use]
+    fn note_if_past(&self, deadline: &WalkDeadline, check: OutOfTime) -> bool {
+        let past = deadline.passed();
+        if past {
+            self.note_out_of_time(check);
+        }
+        past
     }
 
     fn is_path_budget_exceeded(&self) -> bool {
@@ -7980,7 +8130,12 @@ fn evaluate_env_assignments(
 ) -> Option<Classification> {
     let mut best: Option<Classification> = None;
     let mut consider = |c: Classification| {
-        if best.as_ref().is_none_or(|b| c.level > b.level) {
+        if best.as_ref().is_none_or(|b| {
+            c.level > b.level
+                || (c.level == b.level
+                    && c.action_id == "fs.read.secrets"
+                    && b.action_id != "fs.read.secrets")
+        }) {
             best = Some(c);
         }
     };
@@ -8903,7 +9058,12 @@ fn classify_bash_within(
 
     let mut best: Option<Classification> = None;
     let mut consider = |c: Classification| {
-        if best.as_ref().is_none_or(|b| c.level > b.level) {
+        if best.as_ref().is_none_or(|b| {
+            c.level > b.level
+                || (c.level == b.level
+                    && c.action_id == "fs.read.secrets"
+                    && b.action_id != "fs.read.secrets")
+        }) {
             best = Some(c);
         }
     };
@@ -12537,8 +12697,9 @@ fn walk_for_escaping_symlinks(
     };
 
     let walk_deadline = ctx.eval_state.lock().ok().map(|mut s| {
-        *s.walk_deadline
+        s.walk_deadline
             .get_or_insert_with(|| ctx.walk_deadline_from_now())
+            .clone()
     });
 
     let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
@@ -12599,9 +12760,16 @@ fn walk_for_escaping_symlinks(
                 };
                 for entry in entries.flatten() {
                     visited_entries += 1;
+                    let over_count = visited_entries > MAX_SYMLINK_WALK_ENTRIES;
+                    // Time is noted only when it alone stops the walk: no escape found yet (that
+                    // one stands whatever the clock says). The clock is read at 256 and 512
+                    // entries, never past the cap: the walk stops at 513.
                     let timed_out = (visited_entries & 255) == 0
-                        && walk_deadline.is_some_and(|d| std::time::Instant::now() >= d);
-                    if visited_entries > MAX_SYMLINK_WALK_ENTRIES || timed_out {
+                        && walk_deadline.as_ref().is_some_and(WalkDeadline::passed);
+                    if timed_out && root_outcome == SymlinkWalkOutcome::Clean {
+                        ctx.note_out_of_time(OutOfTime::LinkWalk);
+                    }
+                    if over_count || timed_out {
                         if root_outcome == SymlinkWalkOutcome::Clean {
                             root_outcome = SymlinkWalkOutcome::Outside;
                         }
@@ -12922,14 +13090,15 @@ fn walk_single_root_for_sensitive_files(
         .lock()
         .ok()
         .map(|mut s| {
-            let deadline = *s
+            let deadline = s
                 .walk_deadline
-                .get_or_insert_with(|| ctx.walk_deadline_from_now());
+                .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone();
             (s.total_tree_walk_entries, deadline)
         })
         .unwrap_or_else(|| (0, ctx.walk_deadline_from_now()));
 
-    if prior_entries >= entry_cap || std::time::Instant::now() >= walk_deadline {
+    if prior_entries >= entry_cap || ctx.note_if_past(&walk_deadline, OutOfTime::FolderWalk) {
         if let Ok(mut s) = ctx.eval_state.lock() {
             s.tree_walk_cache.insert(
                 (root_key, follow_links, skip_dotfiles),
@@ -12954,7 +13123,10 @@ fn walk_single_root_for_sensitive_files(
         for entry in entries.flatten() {
             local_entries += 1;
             let over_count = prior_entries.saturating_add(local_entries) > entry_cap;
-            let timed_out = (local_entries & 63) == 0 && std::time::Instant::now() >= walk_deadline;
+            // Time is noted only when it alone stops the walk, not past the entry cap.
+            let timed_out = !over_count
+                && (local_entries & 63) == 0
+                && ctx.note_if_past(&walk_deadline, OutOfTime::FolderWalk);
             if over_count || timed_out {
                 outcome = TreeWalkOutcome::OverBudget;
                 break 'bfs;
@@ -17911,12 +18083,13 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
-    if std::time::Instant::now() >= walk_deadline {
+    if ctx.note_if_past(&walk_deadline, OutOfTime::GitRefsRead) {
         if let Ok(mut s) = ctx.eval_state.lock() {
             s.git_packed_refs_cache
                 .insert(repo.common_dir.clone(), None);
@@ -17934,7 +18107,9 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
             .and_then(|content| {
                 let mut refs = HashSet::new();
                 for (line_idx, line) in content.lines().enumerate() {
-                    if (line_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
+                    if (line_idx & 1023) == 0
+                        && ctx.note_if_past(&walk_deadline, OutOfTime::GitRefsRead)
+                    {
                         return None;
                     }
                     let t = line.trim();
@@ -17970,7 +18145,8 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
 /// and inline keys on the same line after `[section]` headers. Fails closed (`true`) on
 /// non-`NotFound` I/O errors (or any `NotFound` when `require_exists` is true), size >
 /// `MAX_GIT_CONFIG_BYTES` (1 MiB), entry count > `MAX_GIT_CONFIG_ENTRIES` (10k),
-/// `[include]`/`[includeIf]` sections, malformed headers/lines, or exceeding the 150ms deadline.
+/// `[include]`/`[includeIf]` sections, malformed headers/lines, or exceeding the 150ms deadline
+/// ([`GitConfigRead::TimedOut`], told apart so only a real time-out is reported as one).
 fn parse_git_config_into(
     path: &Path,
     collect_remotes: bool,
@@ -17978,8 +18154,8 @@ fn parse_git_config_into(
     remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
     instead_of: &mut Vec<(String, String)>,
     push_instead_of: &mut Vec<(String, String)>,
-    walk_deadline: std::time::Instant,
-) -> bool {
+    walk_deadline: &WalkDeadline,
+) -> GitConfigRead {
     const MAX_GIT_CONFIG_LINE_BYTES: usize = 64 * 1024;
 
     enum Section {
@@ -17989,27 +18165,33 @@ fn parse_git_config_into(
     }
 
     if path == Path::new("/dev/null") {
-        return false;
+        return GitConfigRead::Clean;
     }
-    if std::time::Instant::now() >= walk_deadline {
-        return true;
+    if walk_deadline.passed() {
+        return GitConfigRead::TimedOut;
     }
     let meta = match super::host_disk::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return require_exists,
-        Err(_) => return true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if require_exists {
+                GitConfigRead::FailedClosed
+            } else {
+                GitConfigRead::Clean
+            }
+        }
+        Err(_) => return GitConfigRead::FailedClosed,
         Ok(m) => m,
     };
     // Real git warns and treats a directory in `GIT_CONFIG_GLOBAL` / optional global config
     // as empty rather than aborting; required repo `.git/config` or non-regular files (FIFOs,
     // sockets, oversized files) still fail closed.
     if meta.is_dir() && !require_exists {
-        return false;
+        return GitConfigRead::Clean;
     }
     if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
-        return true;
+        return GitConfigRead::FailedClosed;
     }
     let Ok(raw_content) = super::read_meter::read_to_string(path) else {
-        return true;
+        return GitConfigRead::FailedClosed;
     };
     // L5: Strip leading UTF-8 BOM (`\u{feff}`) before parsing.
     let content = raw_content.strip_prefix('\u{feff}').unwrap_or(&raw_content);
@@ -18019,8 +18201,8 @@ fn parse_git_config_into(
     let mut pending = String::new();
     let mut continuing = false;
     for (phys_idx, phys) in content.lines().enumerate() {
-        if (phys_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
-            return true;
+        if (phys_idx & 1023) == 0 && walk_deadline.passed() {
+            return GitConfigRead::TimedOut;
         }
         if !continuing {
             let trimmed_start = phys.trim_start();
@@ -18035,32 +18217,32 @@ fn parse_git_config_into(
         if trailing_bs % 2 == 1 {
             pending.push_str(&phys[..phys.len() - 1]);
             if pending.len() > MAX_GIT_CONFIG_LINE_BYTES {
-                return true;
+                return GitConfigRead::FailedClosed;
             }
             continuing = true;
         } else if continuing {
             pending.push_str(phys);
             if pending.len() > MAX_GIT_CONFIG_LINE_BYTES {
-                return true;
+                return GitConfigRead::FailedClosed;
             }
             logical_lines.push(std::mem::take(&mut pending));
             continuing = false;
         } else {
             if phys.len() > MAX_GIT_CONFIG_LINE_BYTES {
-                return true;
+                return GitConfigRead::FailedClosed;
             }
             logical_lines.push(phys.to_owned());
         }
     }
     if continuing {
         // Dangling trailing backslash at EOF -> fail closed.
-        return true;
+        return GitConfigRead::FailedClosed;
     }
 
     let mut section = Section::None;
     for (line_idx, line) in logical_lines.iter().enumerate() {
-        if (line_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
-            return true;
+        if (line_idx & 1023) == 0 && walk_deadline.passed() {
+            return GitConfigRead::TimedOut;
         }
         let mut rem = line.trim();
         while !rem.is_empty() {
@@ -18069,7 +18251,7 @@ fn parse_git_config_into(
             }
             if rem.starts_with('[') {
                 let Some(close_idx) = find_git_config_section_close(rem) else {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 };
                 let inner = rem[1..close_idx].trim();
                 rem = rem[close_idx + 1..].trim();
@@ -18079,19 +18261,19 @@ fn parse_git_config_into(
                     .unwrap_or(inner.len());
                 let sec_head = &inner[..head_end];
                 if sec_head.is_empty() {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 }
                 if sec_head.eq_ignore_ascii_case("include")
                     || sec_head.eq_ignore_ascii_case("includeif")
                 {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 }
                 let rest = &inner[head_end..];
                 let subsection: Option<String> = if rest.is_empty() {
                     None
                 } else if let Some(dot_sub) = rest.strip_prefix('.') {
                     if dot_sub.is_empty() {
-                        return true;
+                        return GitConfigRead::FailedClosed;
                     }
                     Some(dot_sub.to_ascii_lowercase())
                 } else if rest.chars().next().is_some_and(char::is_whitespace) {
@@ -18100,12 +18282,12 @@ fn parse_git_config_into(
                         None
                     } else {
                         let Some(sub) = parse_git_config_quoted_subsection(r) else {
-                            return true;
+                            return GitConfigRead::FailedClosed;
                         };
                         Some(sub)
                     }
                 } else {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 };
                 if let Some(sub) = subsection {
                     if collect_remotes && sec_head.eq_ignore_ascii_case("remote") {
@@ -18117,7 +18299,7 @@ fn parse_git_config_into(
                 }
                 if remotes.len() + instead_of.len() + push_instead_of.len() > MAX_GIT_CONFIG_ENTRIES
                 {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 }
                 continue;
             }
@@ -18126,10 +18308,10 @@ fn parse_git_config_into(
             if let Some((key_raw, val_raw)) = rem.split_once('=') {
                 let key = key_raw.trim();
                 if !is_valid_git_config_key(key) {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 }
                 let Some(val) = parse_git_config_value(val_raw) else {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 };
                 if !val.is_empty() {
                     match &section {
@@ -18153,7 +18335,7 @@ fn parse_git_config_into(
                     if remotes.len() + instead_of.len() + push_instead_of.len()
                         > MAX_GIT_CONFIG_ENTRIES
                     {
-                        return true;
+                        return GitConfigRead::FailedClosed;
                     }
                 }
                 break;
@@ -18162,13 +18344,13 @@ fn parse_git_config_into(
                 // validate key name; fail closed on malformed non-key lines.
                 let key_part = rem.split(['#', ';']).next().unwrap_or(rem).trim();
                 if !is_valid_git_config_key(key_part) {
-                    return true;
+                    return GitConfigRead::FailedClosed;
                 }
                 break;
             }
         }
     }
-    false
+    GitConfigRead::Clean
 }
 
 /// System gitconfig paths inspected for `url.<base>.insteadOf` / `pushInsteadOf` rewrites (L6).
@@ -18430,8 +18612,9 @@ fn load_global_git_url_rules(
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
@@ -18454,8 +18637,10 @@ fn load_global_git_url_rules(
                 &mut dummy_remotes,
                 &mut rules.instead_of,
                 &mut rules.push_instead_of,
-                walk_deadline,
-            ) {
+                &walk_deadline,
+            )
+            .failed_closed_in(ctx)
+            {
                 rules.failed_closed = true;
                 break;
             }
@@ -18500,8 +18685,9 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
@@ -18513,8 +18699,10 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         &mut cfg.remotes,
         &mut cfg.instead_of,
         &mut cfg.push_instead_of,
-        walk_deadline,
-    ) {
+        &walk_deadline,
+    )
+    .failed_closed_in(ctx)
+    {
         cfg.failed_closed = true;
     }
     if !cfg.failed_closed
@@ -18526,8 +18714,9 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
             &mut cfg.remotes,
             &mut cfg.instead_of,
             &mut cfg.push_instead_of,
-            walk_deadline,
+            &walk_deadline,
         )
+        .failed_closed_in(ctx)
     {
         cfg.failed_closed = true;
     }
@@ -18592,7 +18781,7 @@ fn evaluate_configured_remote_url_risk(
         .eval_state
         .lock()
         .ok()
-        .and_then(|s| s.walk_deadline)
+        .and_then(|s| s.walk_deadline.clone())
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
     let mut worst = if cfg.failed_closed || global_rules.failed_closed {
@@ -18639,7 +18828,10 @@ fn evaluate_configured_remote_url_risk(
         }
     } else {
         for (idx, (urls, pushurls)) in cfg.remotes.values().enumerate() {
-            if (idx & 255) == 0 && std::time::Instant::now() >= walk_deadline {
+            if (idx & 255) == 0 && walk_deadline.passed() {
+                if worst == RemoteUrlRisk::SafeNetwork {
+                    ctx.note_out_of_time(OutOfTime::GitConfigRead);
+                }
                 return worse_remote_url_risk(worst, RemoteUrlRisk::InsideProjectOrLocal);
             }
             for u in urls {
@@ -18745,11 +18937,15 @@ fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCh
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
-    let outcome = scan_git_index_for_sensitive_paths(&repo.git_dir.join("index"), walk_deadline);
+    let outcome = scan_git_index_for_sensitive_paths(&repo.git_dir.join("index"), &walk_deadline);
+    if outcome == IndexCheckOutcome::TimedOut {
+        ctx.note_out_of_time(OutOfTime::GitIndexCheck);
+    }
     if let Ok(mut s) = ctx.eval_state.lock() {
         s.git_index_check_cache
             .insert(repo.git_dir.clone(), outcome);
@@ -18759,13 +18955,13 @@ fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCh
 
 fn scan_git_index_for_sensitive_paths(
     index_path: &Path,
-    walk_deadline: std::time::Instant,
+    walk_deadline: &WalkDeadline,
 ) -> IndexCheckOutcome {
     const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
     const MAX_INDEX_ENTRIES: u32 = 200_000;
 
-    if std::time::Instant::now() >= walk_deadline {
-        return IndexCheckOutcome::MayContainSensitive;
+    if walk_deadline.passed() {
+        return IndexCheckOutcome::TimedOut;
     }
 
     // Fresh `git init` has no `.git/index` yet -> Clean. Any other I/O error fails closed.
@@ -18797,8 +18993,8 @@ fn scan_git_index_for_sensitive_paths(
     let mut prev_path: Vec<u8> = Vec::new();
 
     for entry_idx in 0..count {
-        if (entry_idx & 255) == 0 && std::time::Instant::now() >= walk_deadline {
-            return IndexCheckOutcome::MayContainSensitive;
+        if (entry_idx & 255) == 0 && walk_deadline.passed() {
+            return IndexCheckOutcome::TimedOut;
         }
         let Some(fixed_end) = offset.checked_add(62) else {
             return IndexCheckOutcome::MayContainSensitive;
@@ -18904,8 +19100,8 @@ fn scan_git_index_for_sensitive_paths(
     }
     let ext_limit = data.len() - 20;
     while offset < ext_limit {
-        if std::time::Instant::now() >= walk_deadline {
-            return IndexCheckOutcome::MayContainSensitive;
+        if walk_deadline.passed() {
+            return IndexCheckOutcome::TimedOut;
         }
         let Some(hdr_end) = offset.checked_add(8) else {
             return IndexCheckOutcome::MayContainSensitive;
@@ -23569,3 +23765,367 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/unit/matcher_operands.rs"]
 mod matcher_operands;
+
+/// #1008: each check that stops at the walk deadline says which it was, and a check that fails
+/// closed for a real reason with time left says nothing about time. A zero walk cap puts the
+/// deadline in the past: no sleep, no load.
+#[cfg(test)]
+mod out_of_time_tests {
+    use super::*;
+
+    /// A repository with `README.md` in its index, and the context of a run in it.
+    fn repo() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        std::fs::write(root.join("README.md"), "hi\n").unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["add", "README.md"]);
+        (tmp, root)
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        tamma_git::Git::system()
+            .unwrap()
+            .cmd(dir)
+            .args(args.iter().copied())
+            .run()
+            .unwrap();
+    }
+
+    fn with_time(root: &Path) -> MatchContext {
+        MatchContext::for_run(root)
+            .with_cwd(root)
+            .with_inherited_env(InheritedEnv::empty_known())
+            .prepare_for_classification()
+    }
+
+    fn late(root: &Path) -> MatchContext {
+        MatchContext::for_run(root)
+            .with_cwd(root)
+            .with_inherited_env(InheritedEnv::empty_known())
+            .with_walk_cap(std::time::Duration::ZERO)
+            .prepare_for_classification()
+    }
+
+    #[test]
+    fn the_link_walk_past_its_deadline_says_so() {
+        let (_tmp, root) = repo();
+        // The walk looks at the clock every 256 entries.
+        let dir = root.join("many");
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..300 {
+            std::fs::write(dir.join(format!("f{i}")), "").unwrap();
+        }
+        let ctx = late(&root);
+        walk_for_escaping_symlinks(
+            crate::matrix::shipped_matrix(),
+            &ctx,
+            &[dir.to_string_lossy().into_owned()],
+            false,
+            &ShippedLevels,
+        );
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::LinkWalk));
+    }
+
+    #[test]
+    fn the_folder_walk_past_its_deadline_says_so() {
+        let (_tmp, root) = repo();
+        let ctx = late(&root);
+        let outcome = walk_single_root_for_sensitive_files(
+            crate::matrix::shipped_matrix(),
+            &ctx,
+            &root,
+            root.clone(),
+            false,
+            false,
+            &ShippedLevels,
+        );
+        assert_eq!(outcome, TreeWalkOutcome::OverBudget);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::FolderWalk));
+    }
+
+    #[test]
+    fn the_refs_read_past_its_deadline_says_so() {
+        let (_tmp, root) = repo();
+        let ctx = late(&root);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(load_repo_packed_refs(&repo, &ctx).is_none());
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitRefsRead));
+    }
+
+    #[test]
+    fn the_config_read_past_its_deadline_says_so() {
+        let (_tmp, root) = repo();
+        let ctx = late(&root);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(load_repo_git_config_remotes(&repo, &ctx).failed_closed);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
+    }
+
+    // Inside each check's loop: a deadline that passes after a set number of checks of it
+    // (`with_walk_deadline_after_checks`) picks which check stops, whatever the clock says.
+
+    /// A deadline that passes after `checks` checks of it.
+    fn after_checks(checks: usize) -> WalkDeadline {
+        WalkDeadline {
+            at: std::time::Instant::now() + std::time::Duration::from_secs(3600),
+            checks_left: Some(Arc::new(std::sync::atomic::AtomicUsize::new(checks))),
+        }
+    }
+
+    /// A run's context whose walk deadline passes after `checks` checks of it.
+    fn tripping_after(root: &Path, checks: usize) -> MatchContext {
+        MatchContext::for_run(root)
+            .with_cwd(root)
+            .with_inherited_env(InheritedEnv::empty_known())
+            .with_walk_deadline_after_checks(checks)
+            .prepare_for_classification()
+    }
+
+    /// How many checks of its walk deadline `ctx`'s classification made, of `given` (fewer
+    /// than `given`).
+    fn checks_made(ctx: &MatchContext, given: usize) -> usize {
+        let state = ctx.eval_state.lock().unwrap();
+        let left = state
+            .walk_deadline
+            .as_ref()
+            .unwrap()
+            .checks_left
+            .as_ref()
+            .unwrap();
+        given - left.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_deadline_without_a_count_reads_the_clock() {
+        assert!(!WalkDeadline::at(
+            std::time::Instant::now() + std::time::Duration::from_secs(3600)
+        )
+        .passed());
+        assert!(WalkDeadline::at(std::time::Instant::now()).passed());
+        let counted = after_checks(2);
+        assert!(!counted.passed() && !counted.passed());
+        assert!(counted.passed() && counted.passed());
+    }
+
+    #[test]
+    fn the_index_scan_says_time_ran_out_inside_its_entry_and_extension_loops() {
+        let (_tmp, root) = repo();
+        // `write-tree` adds the TREE extension after the entries.
+        git(&root, &["write-tree"]);
+        let index = root.join(".git/index");
+        // Checks: on entry, at entry 0, then once per extension.
+        assert_eq!(
+            scan_git_index_for_sensitive_paths(&index, &after_checks(100)),
+            IndexCheckOutcome::Clean
+        );
+        assert_eq!(
+            scan_git_index_for_sensitive_paths(&index, &after_checks(1)),
+            IndexCheckOutcome::TimedOut
+        );
+        assert_eq!(
+            scan_git_index_for_sensitive_paths(&index, &after_checks(2)),
+            IndexCheckOutcome::TimedOut
+        );
+    }
+
+    #[test]
+    fn the_config_read_says_time_ran_out_inside_its_line_loops() {
+        let (_tmp, root) = repo();
+        let config = root.join(".git/config");
+        let read = |checks: usize| {
+            parse_git_config_into(
+                &config,
+                true,
+                true,
+                &mut BTreeMap::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &after_checks(checks),
+            )
+        };
+        // Checks: on entry, at physical line 0, at logical line 0.
+        assert_eq!(read(100), GitConfigRead::Clean);
+        assert_eq!(read(1), GitConfigRead::TimedOut, "the physical-line loop");
+        assert_eq!(read(2), GitConfigRead::TimedOut, "the logical-line loop");
+    }
+
+    #[test]
+    fn the_refs_read_says_time_ran_out_inside_its_line_loop() {
+        let (_tmp, root) = repo();
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        git(&root, &["pack-refs", "--all"]);
+        let ctx = tripping_after(&root, 1000);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(load_repo_packed_refs(&repo, &ctx).is_some_and(|refs| !refs.is_empty()));
+        assert_eq!(checks_made(&ctx, 1000), 2, "on entry and at line 0");
+
+        let ctx = tripping_after(&root, 1);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(load_repo_packed_refs(&repo, &ctx).is_none());
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitRefsRead));
+    }
+
+    #[test]
+    fn the_folder_walk_says_time_ran_out_inside_its_loop_and_not_at_its_entry_cap() {
+        let (_tmp, root) = repo();
+        let dir = root.join("many");
+        std::fs::create_dir(&dir).unwrap();
+        // The walk looks at the clock every 64 entries.
+        for i in 0..70 {
+            std::fs::write(dir.join(format!("f{i}")), "").unwrap();
+        }
+        let walk = |ctx: &MatchContext| {
+            walk_single_root_for_sensitive_files(
+                crate::matrix::shipped_matrix(),
+                ctx,
+                &dir,
+                dir.clone(),
+                false,
+                false,
+                &ShippedLevels,
+            )
+        };
+        let ctx = tripping_after(&root, 1000);
+        assert_eq!(walk(&ctx), TreeWalkOutcome::Clean);
+        assert_eq!(checks_made(&ctx, 1000), 2, "on entry and at entry 64");
+
+        let ctx = tripping_after(&root, 1);
+        assert_eq!(walk(&ctx), TreeWalkOutcome::OverBudget);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::FolderWalk));
+
+        // Stopped by the entry cap at entry 64, where the deadline would pass too: the cap is
+        // why, not time.
+        let ctx = MatchContext::for_run(&root)
+            .with_cwd(&root)
+            .with_tree_walk_entry_cap(63)
+            .with_walk_deadline_after_checks(1)
+            .prepare_for_classification();
+        assert_eq!(walk(&ctx), TreeWalkOutcome::OverBudget);
+        assert_eq!(ctx.out_of_time(), None);
+    }
+
+    #[test]
+    fn the_link_walk_does_not_blame_time_once_it_found_an_escape() {
+        let (_tmp, root) = repo();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = root.join("many");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        // The escape is in the first folder the walk reads; the walk looks at the clock every
+        // 256 entries, all of them in `sub`, read after it.
+        let link = dir.join("out");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(outside.path(), &link).unwrap();
+        for i in 0..300 {
+            std::fs::write(dir.join("sub").join(format!("f{i}")), "").unwrap();
+        }
+        let walk = |ctx: &MatchContext| {
+            walk_for_escaping_symlinks(
+                crate::matrix::shipped_matrix(),
+                ctx,
+                &[dir.to_string_lossy().into_owned()],
+                false,
+                &ShippedLevels,
+            )
+        };
+        let with_time = tripping_after(&root, usize::MAX);
+        let found = walk(&with_time).expect("the escape was not found");
+        assert!(
+            found.level > 1 && found.level < ALWAYS_HUMAN,
+            "the escape stops the walk at once ({}); this test needs one it walks on past",
+            found.level
+        );
+        assert_eq!(with_time.out_of_time(), None);
+
+        // The deadline passes at entry 256, after the escape: the escape is why, not time.
+        let late = tripping_after(&root, 0);
+        assert_eq!(walk(&late).map(|c| c.level), Some(found.level));
+        assert_eq!(late.out_of_time(), None);
+    }
+
+    #[test]
+    fn the_remote_check_says_time_ran_out_inside_its_remote_loop() {
+        let (_tmp, root) = repo();
+        git(
+            &root,
+            &["remote", "add", "origin", "https://example.invalid/sample"],
+        );
+        let risk = |ctx: &MatchContext| {
+            let repo = resolve_git_repo_for_dir(&root, ctx).unwrap();
+            evaluate_configured_remote_url_risk(&repo, None, false, &[], ctx)
+        };
+        let ctx = tripping_after(&root, 1000);
+        assert_eq!(risk(&ctx), RemoteUrlRisk::SafeNetwork);
+        assert_eq!(ctx.out_of_time(), None);
+        // The remote loop's check is the last one the call makes: stop only that one.
+        let made = checks_made(&ctx, 1000);
+        let ctx = tripping_after(&root, made - 1);
+        assert_eq!(risk(&ctx), RemoteUrlRisk::InsideProjectOrLocal);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
+    }
+
+    #[test]
+    fn the_global_config_read_says_time_ran_out() {
+        let (_tmp, root) = repo();
+        let global = root.join("global.gitconfig");
+        std::fs::write(
+            &global,
+            "[url \"https://example.invalid/\"]\n\tinsteadOf = ex:\n",
+        )
+        .unwrap();
+        // Only the global config is read: no system config, and a global one named here.
+        let env = vec![
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            ("GIT_CONFIG_GLOBAL".to_owned(), global.display().to_string()),
+        ];
+        let ctx = tripping_after(&root, 100);
+        assert!(!load_global_git_url_rules(&env, &ctx).failed_closed);
+        assert_eq!(ctx.out_of_time(), None);
+        let ctx = tripping_after(&root, 1);
+        assert!(load_global_git_url_rules(&env, &ctx).failed_closed);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
+    }
+
+    #[test]
+    fn a_config_that_fails_closed_with_time_left_does_not_blame_time() {
+        let (_tmp, root) = repo();
+        let config = root.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[include]\n\tpath = other.config\n");
+        std::fs::write(&config, text).unwrap();
+        let ctx = with_time(&root);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(
+            load_repo_git_config_remotes(&repo, &ctx).failed_closed,
+            "an [include] did not fail closed"
+        );
+        assert_eq!(ctx.out_of_time(), None);
+    }
+
+    #[test]
+    fn an_index_holding_a_secret_with_time_left_does_not_blame_time() {
+        let (_tmp, root) = repo();
+        std::fs::write(root.join(".env"), "TOKEN=1\n").unwrap();
+        git(&root, &["add", ".env"]);
+        let ctx = with_time(&root);
+        assert!(
+            git_index_may_hold_secrets(&root, &ctx),
+            "a tracked .env was not found"
+        );
+        assert_eq!(ctx.out_of_time(), None);
+    }
+}

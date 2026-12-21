@@ -323,6 +323,7 @@ pub fn definition() -> WorkflowDefinition {
 const fn read_step(
     id: &'static str,
     title: &'static str,
+    description: &'static str,
     after: &'static [&'static str],
     needs_own_run: bool,
 ) -> Primitive {
@@ -332,6 +333,7 @@ const fn read_step(
         level: 0,
         mutating: false,
         title,
+        description,
         outcomes: &[],
         after,
         needs_own_run,
@@ -339,29 +341,38 @@ const fn read_step(
 }
 
 // Classifying a question makes the flow answer one start.
-pub const CLASSIFY: Primitive =
-    read_step("status.classify", "Classify the status question", &[], true);
+pub const CLASSIFY: Primitive = read_step(
+    "status.classify",
+    "Classify the status question",
+    "Reads the question text and decides which live sources and sections apply. Changes nothing.",
+    &[],
+    true,
+);
 pub const GATHER: Primitive = read_step(
     "status.gather",
     "Gather the live sources",
+    "Reads Tamma's own live records (tasks, runs, events, notes and linked issues) within the row limits given. Changes nothing.",
     &["status.classify"],
     false,
 );
 pub const RECONCILE: Primitive = read_step(
     "status.reconcile",
     "Reconcile the sources",
+    "Compares the gathered live records against older docs or labels so live runtime state wins. Changes nothing.",
     &["status.gather"],
     false,
 );
 pub const ANSWER: Primitive = read_step(
     "status.answer",
     "Answer from the sources",
+    "Builds the status reply from the reconciled sources, checking every claim against a source read in this run. Changes nothing.",
     &["status.gather", "status.reconcile"],
     false,
 );
 pub const FIX_STALE: Primitive = read_step(
     "status.fix_stale",
     "Fix or flag the stale sources",
+    "Flags stale status sources and proposes any needed updates through each edit's own approval gate.",
     &["status.answer"],
     false,
 );
@@ -3010,7 +3021,8 @@ impl Workflows {
         // the run, rather than pretending nothing was recorded.
         let driven = self.drive(&workflow_id);
         let wf = self.read(|c| crate::engine::load_workflow(c, &workflow_id))?;
-        let reply = match output_of(&wf, "status.answer").and_then(|v| v["reply"].as_str()) {
+        let answer = output_of(&wf, "status.answer").and_then(|v| v["reply"].as_str());
+        let reply = match answer {
             Some(reply) => reply.to_owned(),
             None => {
                 if let Err(e) = &driven {
@@ -3065,7 +3077,7 @@ impl Workflows {
             .tag("orcId", orc_id)
             .emit(tx)?;
 
-            let response = json!({
+            let mut response = json!({
                 "message_id": message_id,
                 "reply_id": reply_id,
                 "reply": reply,
@@ -3074,6 +3086,9 @@ impl Workflows {
                 "stale_flagged": stale_count,
                 "replayed": false,
             });
+            if answer.is_none() {
+                response["unavailable"] = json!(true);
+            }
             if let Some(cid) = command_id {
                 let (digest, _) = receipt_lookup(tx, "orc.chat", cid, normalized)?;
                 receipt_store(tx, "orc.chat", cid, &digest, &response)?;
