@@ -59,7 +59,7 @@ fn a_read_whose_check_ran_out_of_time_is_refused_as_that() {
 
     // The reason is the refusing classification's, never a second one's.
     assert_eq!(
-        refusal_reason(&late, Some(&repo), &call, &classified),
+        refusal(&late, Some(&repo), &call, &classified).reason,
         out_of_time_refusal(check),
     );
 }
@@ -103,7 +103,7 @@ fn judged_and_held(
     call: &ApprovalRequest,
     classified: &tamma_providers::approvals::Classified,
 ) -> (String, String) {
-    let judged = refusal_reason(policy, Some(repo), call, classified);
+    let judged = refusal(policy, Some(repo), call, classified).reason;
     let winning = tamma_decide::decision::DecisionModule::with_rules(policy.dial)
         .preview(&classified.request);
     let held = held_refusal_message(

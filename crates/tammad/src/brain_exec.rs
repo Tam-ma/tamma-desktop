@@ -3917,16 +3917,6 @@ fn refusal(
     )
 }
 
-/// What a step's call refused with `classified` is told ([`refusal`]).
-fn refusal_reason(
-    policy: &tamma_providers::approvals::ReadPolicy,
-    scope: Option<&std::path::Path>,
-    request: &ApprovalRequest,
-    classified: &tamma_providers::approvals::Classified,
-) -> String {
-    refusal(policy, scope, request, classified).reason
-}
-
 /// The check that ran out of time, when it is why the call is refused: a check of
 /// `classified` stopped at its time budget and nothing else refuses the call (no changed
 /// check, no secret, no rule, floor or refused entry; [`refusal`]). Otherwise the real reason
