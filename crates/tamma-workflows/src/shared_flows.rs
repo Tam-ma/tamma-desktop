@@ -954,29 +954,15 @@ impl Workflows {
         match action {
             "repos.find" => self.repos_find(wf, params_of(action, params)?),
             "repos.record" => self.repos_record(wf, &params_of::<RecordParams>(action, params)?),
-            "repos.report" => {
-                params_of::<ReportParams>(action, params)?;
-                self.repos_report(wf, stage_id)
-            }
-            "status.classify" => {
-                params_of::<crate::status_answer::NoParams>(action, params)?;
-                self.status_classify(wf, stage_id)
-            }
-            "status.gather" => {
-                let ask: crate::status_answer::GatherParams = params_of(action, params)?;
-                ask.check().map_err(WorkflowError::invalid)?;
-                self.status_gather(wf, ask)
-            }
-            "status.reconcile" => {
-                params_of::<crate::status_answer::NoParams>(action, params)?;
-                self.status_reconcile(wf)
-            }
-            "status.answer" => {
-                let ask: crate::status_answer::AnswerParams = params_of(action, params)?;
-                ask.check().map_err(WorkflowError::invalid)?;
-                self.status_answer_step(wf, &stamp(wf), ask)
-            }
-            _ => self.status_fix_stale(wf, stage_id, &stamp(wf)),
+            "repos.report" => self.repos_report(wf, stage_id),
+            "status.classify" => self.status_classify(wf, stage_id),
+            "status.gather" => self.status_gather(wf, params_of(action, params)?),
+            "status.reconcile" => self.status_reconcile(wf),
+            "status.answer" => self.status_answer_step(wf, &stamp(wf), params_of(action, params)?),
+            "status.fix_stale" => self.status_fix_stale(wf, stage_id, &stamp(wf)),
+            other => Err(WorkflowError::invalid(format!(
+                "unknown shared action {other}"
+            ))),
         }
     }
 
