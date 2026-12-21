@@ -1846,6 +1846,16 @@ pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// durable recovery from SQLite.
 pub const DEFAULT_WORKER_COMMIT_GRACE: Duration = Duration::from_secs(2);
 
+/// How long after the worker's commit grace a caller still reads the store for a decision the
+/// worker committed but did not deliver: one absolute deadline ([`recovery_deadline`]).
+const RECOVERY_READ_WINDOW: Duration = Duration::from_millis(250);
+
+/// The single absolute deadline of a caller's durable recovery read, `grace_deadline` being
+/// when the worker's commit grace ends: a late read's result is discarded after it.
+fn recovery_deadline(grace_deadline: Instant) -> Instant {
+    grace_deadline + RECOVERY_READ_WINDOW
+}
+
 /// The most person-wait time one turn's time limit leaves out. A turn's hard wall-clock
 /// ceiling is its time limit plus this (30 min + 2 h with the drivers' defaults), so a turn
 /// that keeps waiting on people still ends.
@@ -2643,7 +2653,7 @@ impl TurnExecutionContext {
                     // recovery reads behind a bounded worker hand-off so late results are
                     // immediately discarded at `recover_deadline`.
                     let grace_deadline = Instant::now() + self.worker_commit_grace;
-                    let recover_deadline = grace_deadline + Duration::from_millis(250);
+                    let recover_deadline = recovery_deadline(grace_deadline);
                     let res = match rx.recv_timeout(self.worker_commit_grace) {
                         Ok(res) => res,
                         Err(_) => {
@@ -2758,6 +2768,17 @@ pub fn replay_outcome(sink: &dyn TurnEventSink, outcome: &TurnOutcome) {
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
+
+    /// The recovery read's length, pinned with no clock: the held-call tests prove only that
+    /// the caller answers at this deadline, not how long it is.
+    #[test]
+    fn a_recovery_read_ends_250_ms_after_the_commit_grace() {
+        let grace_deadline = Instant::now();
+        assert_eq!(
+            recovery_deadline(grace_deadline),
+            grace_deadline + Duration::from_millis(250)
+        );
+    }
 
     #[test]
     fn the_tool_log_keeps_each_calls_target_and_first_result_line_per_attempt() {

@@ -854,8 +854,11 @@ fn held_tool_call_timeout_cancels_worker_and_closes_bookmark_preventing_late_acc
     let row = start_running_workflow(&h, &wf);
 
     let (worker_done, worker_finished) = std::sync::mpsc::channel();
+    // The worker must open its bookmark and task before the caller times out (the ask is
+    // rolled back when the caller already gave up): 1 s is a generous floor for that on a slow
+    // runner, never a measured bound. The worker polls every 15 ms, so the test stays quick.
     let exec = tamma_providers::driver::TurnExecutionContext::default()
-        .with_approval_timeout(std::time::Duration::from_millis(80))
+        .with_approval_timeout(std::time::Duration::from_secs(1))
         .with_approvals(Arc::new(EscalatingHeldHandler {
             wf: Arc::clone(&wf),
             row: row.clone(),
@@ -2252,9 +2255,11 @@ fn held_tool_call_rollback_escalation_does_not_publish_task_after_timeout() {
     );
 }
 
-/// R6-P1-5: Even if a durable recovery read itself blocks synchronously for 1,200 ms, the caller
-/// MUST return at its single absolute recovery deadline (e.g. 75 ms + 50 ms + 250 ms = 375 ms)
-/// and discard the late result rather than waiting 1.2 s.
+/// R6-P1-5: Even if a durable recovery read never answers, the caller MUST return at its single
+/// absolute recovery deadline and discard the late result. This test proves that order only
+/// (the caller answers while the read is still held); the deadline's length (the commit grace
+/// plus 250 ms) is pinned with no clock by `driver::streaming_tests::
+/// a_recovery_read_ends_250_ms_after_the_commit_grace`.
 #[test]
 fn held_tool_call_bounded_recovery_discards_slow_reader_query_at_deadline() {
     use std::sync::mpsc;
@@ -2304,7 +2309,7 @@ fn held_tool_call_bounded_recovery_discards_slow_reader_query_at_deadline() {
     let (reader_started_tx, reader_started) = mpsc::channel();
     let (release_reader, reader_release) = mpsc::channel();
     // The approval timeout only has to outlast the worker thread's start, so the worker claims
-    // first and the caller takes the recovery path; it is a floor, never a measured bound.
+    // first and the caller takes the recovery path; 1 s is a generous floor for that.
     let exec = tamma_providers::driver::TurnExecutionContext::default()
         .with_approval_timeout(std::time::Duration::from_secs(1))
         .with_worker_commit_grace(std::time::Duration::from_millis(50))

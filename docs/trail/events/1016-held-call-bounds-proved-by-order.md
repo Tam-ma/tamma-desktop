@@ -22,8 +22,12 @@ main's message on Linux and macOS, and the new order passed 10/10.
   after it returns, not after the caller does.
 - Coverage instrumentation turns every wall-clock assert into a flake. It is the slowest runner
   CI has, so a test that passes there by luck is not proven.
-- A timeout that only has to outlast a thread start can be generous. It is a floor, not a
-  measurement.
+- A timeout that only has to outlast a thread start, or a worker opening its ask, gets a 1 s
+  timeout: a generous floor for the slowest runner. The held ask is rolled back when the
+  caller already gave up, so an 80 ms timeout could leave no bookmark to check.
+- A test that proves order no longer catches a deadline that grew too long. Pin the length
+  where code computes it (`recovery_deadline`, the commit grace plus 250 ms) with a unit
+  assert that reads no clock.
 
 ## Keep doing
 Prove "does not wait for X" by holding X and answering while it is held (as #1010 did). Prove
