@@ -896,8 +896,10 @@ impl Workflows {
                 &output_of(wf, "processes.list"),
                 &output_of(wf, "processes.stop"),
             ),
-            // `check_params` above knows every primitive: what is left is `repos.report`.
-            _ => self.repos_report(wf, stage_id),
+            "repos.report" => self.repos_report(wf, stage_id),
+            other => Err(WorkflowError::invalid(format!(
+                "unknown shared action {other}"
+            ))),
         }
     }
 
@@ -1656,9 +1658,12 @@ mod tests {
             (
                 SAMPLE_ID,
                 report_first,
+                // `repos.report` declares `after: ["repos.find", "repos.record"]`, so putting it
+                // first fails its `after` dependency before reaching the position check (which
+                // `create_first` below still exercises).
                 format!(
-                    "step {}: repos.record runs before repos.report",
-                    step(&discover, 1)
+                    "step {} (repos.report) reads a repos.find step, which must come before it",
+                    step(&discover, 2)
                 ),
             ),
             (
