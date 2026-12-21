@@ -23,6 +23,7 @@ pub mod events;
 pub mod failure;
 pub mod import;
 mod messaging;
+pub mod project_repos;
 mod projects;
 mod prompts;
 pub mod providers;
