@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 511 | 442 |
 | network | 122 | 122 |
-| durable_state | 708 | 287 |
-| **all** | **1344** | **851** |
+| durable_state | 710 | 289 |
+| **all** | **1346** | **853** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -185,7 +185,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `db.rs` | `backup_once`: 1 durable_state; `migrate_1`: 1 durable_state; `migrate_10`: 1 durable_state; `migrate_11`: 1 durable_state; `migrate_12`: 1 durable_state; `migrate_13`: 1 durable_state; `migrate_14`: 1 durable_state; `migrate_15`: 1 durable_state; `migrate_16`: 1 durable_state; `migrate_17`: 1 durable_state; `migrate_18`: 1 durable_state; `migrate_19`: 1 durable_state; `migrate_2`: 2 durable_state; `migrate_20`: 1 durable_state; `migrate_21`: 1 durable_state; `migrate_3`: 1 durable_state; `migrate_4`: 1 durable_state; `migrate_5`: 1 durable_state; `migrate_6`: 1 durable_state; `migrate_7`: 1 durable_state; `migrate_8`: 1 durable_state; `migrate_9`: 1 durable_state; `open`: 1 durable_state; `open_readonly`: 1 durable_state; `set_version`: 1 durable_state; `split_orc_state`: 4 durable_state | none [ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
+| `db.rs` | `backup_once`: 1 durable_state; `migrate_1`: 1 durable_state; `migrate_10`: 1 durable_state; `migrate_11`: 1 durable_state; `migrate_12`: 1 durable_state; `migrate_13`: 1 durable_state; `migrate_14`: 1 durable_state; `migrate_15`: 1 durable_state; `migrate_16`: 1 durable_state; `migrate_17`: 1 durable_state; `migrate_18`: 1 durable_state; `migrate_19`: 1 durable_state; `migrate_2`: 2 durable_state; `migrate_20`: 1 durable_state; `migrate_21`: 1 durable_state; `migrate_22`: 1 durable_state; `migrate_3`: 1 durable_state; `migrate_4`: 1 durable_state; `migrate_5`: 1 durable_state; `migrate_6`: 1 durable_state; `migrate_7`: 1 durable_state; `migrate_8`: 1 durable_state; `migrate_9`: 1 durable_state; `open`: 1 durable_state; `open_readonly`: 1 durable_state; `set_version`: 1 durable_state; `split_orc_state`: 4 durable_state | none [ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
 
 ## Dev runs: build, test and serve processes, reports
 
@@ -255,7 +255,7 @@ acts **Tamma itself** performs outside a turn.
 |---|---|---|
 | `crates/tamma-threads/build.rs` | `main`: 1 fs_write | none |
 | `catalog.rs` | `apply_hooked`: 4 durable_state; `write_local`: 5 fs_write | CONFIG.CHANGE.APPLIED, CONFIG.SNAPSHOT.ACTIVATED, CONFIG.VALIDATION.FAILED |
-| `db.rs` | `open`: 7 durable_state, 2 fs_write | none |
+| `db.rs` | `open`: 8 durable_state, 2 fs_write | none |
 | `delegation.rs` | `apply_provider_switch`: 1 durable_state; `checkout`: 2 durable_state; `insert_child`: 1 durable_state; `panel_member_family_changed`: 2 durable_state; `panel_member_settled`: 3 durable_state; `reconcile_pending_checkouts`: 1 durable_state; `record_fork`: 2 durable_state; `thread_panel`: 2 durable_state | (event via helper), PANEL.INDEPENDENCE.LOST, PANEL.REVIEW.CREATED, PANEL.REVIEW.SETTLED, SUBTHREAD.SPAWN.RECORDED, THREAD.CREATE.COMMITTED, THREAD.DELEGATION.ADMITTED, THREAD.TRANSFER.COMMITTED, THREAD.WORKSPACE.READY |
 | `events.rs` | `emit`: 1 durable_state; `mark_delivered`: 1 durable_state | (event via helper) |
 | `import/mod.rs` | `commit`: 7 durable_state; `import_legacy_v1`: 2 fs_write; `import_reauth_complete`: 1 durable_state | CONFIG.IMPORT.COMMITTED, MIGRATION.EVENT.IMPORTED, MIGRATION.IMPORT.COMPLETED, MIGRATION.IMPORT.FAILED, MIGRATION.IMPORT.VERIFIED, MIGRATION.REAUTH.COMPLETED, MIGRATION.REAUTH.REQUIRED, WORKFLOW.IMPORT.PAUSED |

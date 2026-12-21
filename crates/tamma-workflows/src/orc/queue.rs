@@ -116,7 +116,7 @@ impl Written {
     }
 }
 
-/// Schema 21 ([`crate::db`]).
+/// Schema 22 ([`crate::db`]).
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS chat_queue (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,

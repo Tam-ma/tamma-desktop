@@ -14,6 +14,7 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { modelChoices, type ModelChoice } from "../../config/settings-routing";
   import type { MessageKey } from "../../i18n/catalog.en";
+  import ProjectRepos from "./ProjectRepos.svelte";
   import RepoHygieneChanges from "./RepoHygieneChanges.svelte";
   import ProjectsRootSetting from "./ProjectsRootSetting.svelte";
   import { secretHookLine, type SecretHookStatus } from "../../stores/secret-hook";
@@ -374,6 +375,7 @@
             </div>
             {#if h && (h.trackedSecret > 0 || h.secretToReplace > 0)}<p class="basis-full text-xs text-muted" data-testid="repo-hygiene-warning">{i18n.t("hygiene.secretTrackedWarning")}</p>{/if}
             {#if h?.workflowId && showing === h.workflowId}<div class="basis-full"><RepoHygieneChanges workflowId={h.workflowId} /></div>{/if}
+            <div class="basis-full"><ProjectRepos projectId={project.id} /></div>
             {#if cp && (cp.outcome === "blocked-secret" || cp.outcome === "waiting-approval")}
               {@const blocked = cp.outcome === "blocked-secret"}
               <div class="flex basis-full items-center gap-2 text-xs" data-testid="commit-push-{project.id}" data-outcome={cp.outcome}>

@@ -11,6 +11,7 @@
 //! |---|---|
 //! | `document.register` / `validate` / `get` / `list` / `lineage` | D4-1 registry, validators, lineage |
 //! | `workflow.start` / `status` / `list` / `resume` / `cancel` / `bookmarks` | D4-2/D4-3 lifecycle engine and ADL catalog |
+//! | `workflow.shared.run` | Start a shared local flow (such as `project.repos.discover`) on a trigger the flow declares |
 //! | `workflow.status_answer` | D15-26 Overview status: runs `status-answer` for a broad question and returns its sourced claims (never posts to the chat) |
 //! | `workflow.timing` | Where a run's time went, from the event store (served by `run_timing.rs`, not here) |
 //! | `orc.chat` / `steer_mirror` / `tools` / `status` | D4-4 resident orchestrator |
@@ -76,6 +77,8 @@ pub(super) fn call(
         "document.list" => wf.document_list(raw),
         "document.lineage" => wf.document_lineage(raw),
         "workflow.start" => wf.workflow_start(raw, principal),
+        // A shared local flow (`flow_id`), started by a trigger the flow declares.
+        "workflow.shared.run" => wf.shared_flow_run(raw, principal),
         "workflow.status" => wf.workflow_status(raw),
         "workflow.list" => wf.workflow_list(raw),
         "workflow.resume" => wf.workflow_resume(raw, principal),

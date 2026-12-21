@@ -13,7 +13,7 @@ Send was off while the Orchestrator replied, in every project, because `Composer
 `sending` flag and a `sending || session` guard. A daemon restart mid-reply left a message
 unanswered with nothing to show for it, and drafts lived in memory only.
 
-`orc/queue.rs` (schema 21) stores each message at once and reads each project's queue one message
+`orc/queue.rs` (schema 22) stores each message at once and reads each project's queue one message
 per turn, in order, on the daemon's blocking pool. It holds primitives (enqueue, edit, remove, send
 again, list) and floors (50 waiting messages, the chat's own size limits). The claim and each edit
 or removal are one conditional update in one transaction. Once a message is read or removed the

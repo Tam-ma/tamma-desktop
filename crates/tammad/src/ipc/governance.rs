@@ -207,6 +207,11 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         // Local only: the start proposal carries the project folder path and proposed commands.
         "orc.start_proposal" => Some("see a start proposal's commands and folder"),
         "repo.hygiene.run" => Some("run a repository check"),
+        // A project's repository list holds folders and remote addresses: only the person
+        // looks for, sees, adds or takes out its repositories, from Tamma Desktop.
+        "workflow.shared.run" => Some("look for a project's repositories"),
+        "project.repos.list" => Some("see a project's repository folders"),
+        "project.repos.add" | "project.repos.remove" => Some("change a project's repositories"),
         "repo.hygiene.proposal" => Some("see a repository check's file list"),
         "repo.hygiene.keep" | "repo.hygiene.replaced" => Some("change a repository check"),
         "provider.turn.approval.respond" => Some("respond to tool approvals"),
@@ -1131,6 +1136,10 @@ mod tests {
             "repo.hygiene.proposal",
             "repo.hygiene.keep",
             "repo.hygiene.replaced",
+            "workflow.shared.run",
+            "project.repos.list",
+            "project.repos.add",
+            "project.repos.remove",
         ] {
             assert!(required_action(method, None).is_some(), "{method}");
         }
