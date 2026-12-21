@@ -180,6 +180,9 @@ struct State {
     /// v2 dev and requirements starts answer with a non-step `decision`, as a misbehaving
     /// server would (see [`MockBrain::send_v2_start_decisions`]).
     v2_start_decisions: bool,
+    /// v3 starts answer with the unresolved `workflow_id` `auto`, as a misbehaving server
+    /// would (see [`MockBrain::send_unresolved_v3_starts`]).
+    unresolved_v3_starts: bool,
 }
 
 /// How the cell's compiled workflow leaves the playbook's straight path, as far as the mock
@@ -1262,7 +1265,9 @@ fn v3_start(
     token: String,
     d: StepDirective,
 ) -> (u16, Value) {
-    let resolved = if workflow == "auto" {
+    let resolved = if st.unresolved_v3_starts {
+        "auto"
+    } else if workflow == "auto" {
         V3_AUTO_RESOLVED
     } else {
         workflow
@@ -2143,7 +2148,7 @@ fn requirements_start(ctx: &Ctx, st: &mut State, body: &Value, v2: bool) -> (u16
         return (
             200,
             json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": run_id, "pack_version": d.pack_version,
-                   "workflow_version": d.workflow_version, "run_token": token,
+                   "workflow_version": d.workflow_version, "run_token": token, "directive": d,
                    "decision": {"kind": "halt", "body": {"code": "cancelled", "message": "stopped"}}}),
         );
     }
@@ -2491,10 +2496,18 @@ impl MockBrain {
     /// From now on a v2 start answers with a well-formed `decision` that is not a step (and
     /// no `directive`), which a v2 client must refuse: a dev start whose policy opens on a
     /// question (or any other non-step) sends that decision, and a requirements start sends
-    /// a `halt` once its run exists.
+    /// a `halt` once its run exists, beside a first directive the `halt` overrides.
     pub fn send_v2_start_decisions(&self) {
         if let Ok(mut st) = self.state.lock() {
             st.v2_start_decisions = true;
+        }
+    }
+
+    /// From now on a v3 start answers with the unresolved `workflow_id` `auto` (and a first
+    /// step), which the client must refuse before it records the run.
+    pub fn send_unresolved_v3_starts(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.unresolved_v3_starts = true;
         }
     }
 

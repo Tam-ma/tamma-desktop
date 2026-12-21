@@ -181,7 +181,8 @@ async fn a_paid_seat_on_the_full_brain_uses_the_ordinary_paths() {
 
 /// The run exists on the Brain once a requirements start is answered, so its engine is
 /// reported before the answer is checked: a start refused for opening on a `halt` instead of
-/// a step is still reported, once.
+/// a step is still reported, once. The `halt` decides even beside a first directive, so the
+/// start is refused rather than run from that directive.
 #[tokio::test]
 async fn a_requirements_start_refused_after_the_answer_still_reports_its_engine() {
     let s = seat("pro", Engine::Full).await;

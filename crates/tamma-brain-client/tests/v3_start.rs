@@ -203,6 +203,25 @@ async fn a_v3_preflight_wait_pauses_at_once_and_keeps_the_resolved_workflow() {
     assert!(!exec.calls.lock().unwrap().is_empty());
 }
 
+/// A v3 start answered with the unresolved `workflow_id` `auto` is refused by the driver's
+/// start check: no run is recorded and no step runs, though the answer carries a first step.
+#[tokio::test]
+async fn a_v3_start_answered_with_an_unresolved_workflow_is_refused_before_it_is_recorded() {
+    let s = seat(true).await;
+    s.mock.send_unresolved_v3_starts();
+    let exec = Arc::new(Counting::default());
+    let refused = s
+        .svc
+        .run_in_context(start("feature.v1"), context(), exec.clone())
+        .await
+        .err();
+    assert!(refused.is_some(), "an unresolved workflow must be refused");
+    assert_eq!(start_body(&s.mock)["protocol_version"], "v3");
+    assert!(s.svc.store().runs(10, None).unwrap().is_empty());
+    assert!(exec.calls.lock().unwrap().is_empty());
+    assert_eq!(s.mock.count("/v1/workflows/next-step"), 0);
+}
+
 #[tokio::test]
 async fn with_the_gate_off_a_full_brain_start_stays_on_v2() {
     let s = seat(false).await;
