@@ -69,6 +69,7 @@ fn stage(
             subject: None,
             refs: ReferenceSets::default(),
             settle: None,
+            skill: None,
         }),
         review_of: None,
     }
