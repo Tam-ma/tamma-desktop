@@ -507,6 +507,7 @@ fn lc(
             subject: None,
             refs: ReferenceSets::default(),
             settle: None,
+            skill: None,
         }),
         review_of: None,
     }
@@ -558,6 +559,7 @@ fn diagnose_spec(stage_id: &str, n: u32, plan_stage: &str, test_spec_stage: &str
         subject: None,
         refs: ReferenceSets::default(),
         settle: None,
+        skill: None,
     }
 }
 

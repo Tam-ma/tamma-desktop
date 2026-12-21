@@ -294,6 +294,7 @@ async fn a_tester_step_with_a_shell_starts_at_dial_75_without_a_gate() {
         tier: ModelTier::Balanced,
         allowed_tools: vec!["read_file".into(), "bash".into()],
         max_turns: Some(8),
+        skill: None,
     };
     let (outcome, gated) = tokio::task::block_in_place(|| {
         watching_gates(&w.wf, &row.workflow_id, &cancel, || {
@@ -602,6 +603,7 @@ async fn an_editing_steps_confirmed_check_runs_through_execute_without_a_gate() 
         tier: ModelTier::Balanced,
         allowed_tools: vec!["read_file".into(), "edit_file".into(), "bash".into()],
         max_turns: Some(8),
+        skill: None,
     };
     let (_, gated) = tokio::task::block_in_place(|| {
         watching_gates(&w.wf, &row.workflow_id, &cancel, || {
