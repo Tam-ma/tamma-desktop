@@ -1254,7 +1254,7 @@ async fn a_held_call_whose_decision_cannot_be_saved_is_denied_and_says_its_denia
         !logs.contains("a held tool-call denial could not be saved"),
         "the denial was saved: {logs}"
     );
-    match run.w.wf.lookup_held_tool_decision(gate.decision_key()) {
+    match run.w.wf.held_tool_decision_for_tests(gate.decision_key()) {
         Ok(Some(tamma_workflows::engine::HeldToolDecision::Deny {
             decider, reason, ..
         })) => {

@@ -106,10 +106,18 @@ pub fn layout() -> Layout {
     }
 }
 
+/// The walk budget of every context here: the most a test may give.
+const TEST_WALK_BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
+
 impl Layout {
+    /// These tests check what a line is classified as, not how fast: the walks and git reads get
+    /// time enough that a loaded test machine never changes the answer (#1008). The latency test
+    /// times the classification against a bar far below the shipped deadline, so this does not
+    /// change what it checks.
     pub fn ctx(&self, sandbox_verified: bool) -> MatchContext {
         MatchContext::for_run(&self.wt)
             .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+            .with_walk_budget(TEST_WALK_BUDGET)
             .with_cwd(&self.wt)
             .with_home_dir(&self.home)
             .with_state_root(&self.state)
