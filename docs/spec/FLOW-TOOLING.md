@@ -113,7 +113,9 @@ the checkout triggers of inline flows, `workflow-checkout` and `thread-checkout`
 published version with a misspelled trigger would never start and could not be corrected, so a
 name nothing fires is refused, by the check and by the app's loader. The change that adds a call
 site adds its trigger, with the engine version it first appeared in, so `engine_too_low` covers
-triggers too.
+triggers too. One exception, on purpose: `workflow-checkout` is listed before anything fires it, because
+the inline worktree flow names it; runs fire it from #954b. Until then a definition can name it
+and pass, and it never starts.
 
 ### Flows that start flows
 
