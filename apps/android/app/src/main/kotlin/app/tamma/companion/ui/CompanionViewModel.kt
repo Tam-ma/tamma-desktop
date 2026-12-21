@@ -62,7 +62,6 @@ import app.tamma.companion.platform.SaqrBridgeProvider
 import app.tamma.companion.widget.UsageGlanceWidget
 import app.tamma.companion.widget.UsageWidgetSnapshotStore
 import androidx.glance.appwidget.updateAll
-import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -71,6 +70,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.util.concurrent.ConcurrentHashMap
@@ -842,7 +842,7 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
         if (res is RpcCallResult.Ok) {
             val parsed = DaemonProjections.parseQuotas(res.result)
             try {
-                val widgetObj = JSONObject(res.result).optJSONObject("widget")
+                val widgetObj = (res.result as? JsonObject)?.get("widget") as? JsonObject
                 if (widgetObj != null) {
                     val ctx = getApplication<Application>()
                     UsageWidgetSnapshotStore.writeRawJson(ctx, widgetObj.toString())

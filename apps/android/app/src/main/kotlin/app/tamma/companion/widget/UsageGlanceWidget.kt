@@ -21,6 +21,7 @@ import androidx.glance.appwidget.provideContent
 import androidx.glance.background
 import androidx.glance.layout.Alignment
 import androidx.glance.layout.Column
+import androidx.glance.layout.ColumnScope
 import androidx.glance.layout.Row
 import androidx.glance.layout.Spacer
 import androidx.glance.layout.fillMaxSize
@@ -124,7 +125,7 @@ class UsageGlanceWidget : GlanceAppWidget() {
     }
 
     @Composable
-    private fun SmallUsageCard(context: Context, snap: UsageWidgetSnapshotV1) {
+    private fun ColumnScope.SmallUsageCard(context: Context, snap: UsageWidgetSnapshotV1) {
         Text(
             text = context.getString(R.string.usage_widget_title),
             style = TextStyle(fontWeight = FontWeight.Medium, fontSize = 13.sp, color = GlanceTheme.colors.onSurface),
@@ -159,7 +160,7 @@ class UsageGlanceWidget : GlanceAppWidget() {
     }
 
     @Composable
-    private fun MediumUsageCard(context: Context, snap: UsageWidgetSnapshotV1, nowMs: Long, arabic: Boolean) {
+    private fun ColumnScope.MediumUsageCard(context: Context, snap: UsageWidgetSnapshotV1, nowMs: Long, arabic: Boolean) {
         Row(modifier = GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = context.getString(R.string.usage_widget_title),
