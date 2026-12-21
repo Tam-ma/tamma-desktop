@@ -19,6 +19,28 @@ use tamma_workflows::ports::{
     ToolCall,
 };
 
+/// The host's repository list: keeps every repository found.
+#[derive(Debug)]
+struct KeepsAll;
+
+impl tamma_workflows::shared_flows::RepoRegistry for KeepsAll {
+    fn record_found(
+        &self,
+        _project_id: &str,
+        found: &[tamma_git::repos::FoundRepo],
+        _on_gone: tamma_workflows::shared_flows::OnGone,
+        _stamp: &tamma_workflows::shared_flows::FlowStamp,
+    ) -> tamma_workflows::Result<tamma_workflows::shared_flows::RecordSummary> {
+        let n = u32::try_from(found.len()).unwrap();
+        Ok(tamma_workflows::shared_flows::RecordSummary {
+            active: n,
+            added: n,
+            repo_ids: found.iter().map(|f| f.repo_id.clone()).collect(),
+            ..Default::default()
+        })
+    }
+}
+
 #[derive(Debug)]
 struct Escaping;
 
@@ -763,7 +785,36 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
             [],
         )
         .unwrap();
-    h.open().recover().unwrap();
+    let wf = h.open();
+    wf.recover().unwrap();
+
+    // A shared local flow starts (WORKFLOW.SHARED_FLOW.START), and one whose definition did
+    // not load is off and says so once (SHARED_FLOW.DEFINITION.DISABLED).
+    // The project's folder holds one repository, and the host keeps whatever is found, so
+    // the run reaches every step (PROJECT.REPOS.FOUND, then PROJECT.REPOS.DISCOVERED).
+    let root = h.base.join("contract-project");
+    std::fs::create_dir_all(root.join("web")).unwrap();
+    common::git(&root.join("web"), &["init", "-q", "-b", "main"]);
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
+    wf.set_repo_registry(Arc::new(KeepsAll));
+    // A made-up flow, provided by the test (the app ships no definition).
+    wf.set_shared_flows(tamma_workflows::shared_flows::load_dir(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample-flows"),
+    ));
+    wf.shared_flow_run(
+        json!({"flow_id": "sample.repos.scan", "project_id": "proj", "trigger": "project-added", "wait": true}),
+        "local:test",
+    )
+    .unwrap();
+    let broken = tamma_workflows::shared_flows::load(&[("broken.flow", "{")]);
+    let off = wf
+        .shared_flow_run_in(
+            &broken,
+            json!({"flow_id": "broken.flow", "project_id": "proj", "trigger": "project-added"}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(off.stable_code(), Some("WORKFLOW.SHARED_FLOW.DISABLED"));
 }
 
 #[test]
@@ -1060,6 +1111,15 @@ fn every_emitted_event_appends_to_a_real_store() {
     );
     let l = first("LAWH.DECISION.LOCKED");
     assert!(l["decisionId"].is_string() && l["optionId"].is_string());
+    // Projected PROJECT.* events carry the store's key (`project_id`), or the store refuses
+    // them; a definition that did not load says so once.
+    for ty in ["PROJECT.REPOS.FOUND", "PROJECT.REPOS.DISCOVERED"] {
+        let p = first(ty);
+        assert_eq!(p["project_id"], "proj", "{ty}: {p}");
+    }
+    assert_eq!(first("PROJECT.REPOS.DISCOVERED")["outcome"], "changed");
+    let off = first("SHARED_FLOW.DEFINITION.DISABLED");
+    assert_eq!(off["flowId"], "broken.flow", "{off}");
 
     // Coverage: every event literal in the runtime source was produced by the scenario.
     let re = regex::Regex::new(r#""([A-Z][A-Z0-9_]*\.[A-Z][A-Z0-9_]*\.[A-Z][A-Z0-9_]*)""#).unwrap();
@@ -1084,6 +1144,8 @@ fn every_emitted_event_appends_to_a_real_store() {
                     "SCHEDULE.DEFINITION",
                     "REPO.",
                     "STATUS.",
+                    "PROJECT.",
+                    "SHARED_FLOW.",
                 ]
                 .iter()
                 .any(|p| ty.starts_with(p))
@@ -1125,6 +1187,11 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // by the status_fix_stale unit tests
                         // (an_edit_under_the_dial_runs_at_once_without_asking).
                         "STATUS.STALE.UPDATED",
+                        // Closed codes of a refused shared-flow start (a start not made by
+                        // workflow.shared.run, and a flow that is off), carried in the error;
+                        // produced in exercise() and by tests/shared_flows.rs.
+                        "WORKFLOW.SHARED_FLOW.START",
+                        "WORKFLOW.SHARED_FLOW.DISABLED",
                     ]
                     .contains(&ty.as_str())
                 {
