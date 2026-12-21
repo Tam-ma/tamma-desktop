@@ -1,7 +1,7 @@
 ---
 schema: 1
 kind: pr
-pr: 1021
+pr: 1022
 title: A held write to a secret file is refused, with or without a managed worktree
 date: 2026-12-20
 session: e786624e-e9a4-4183-847f-ed2299699a14
