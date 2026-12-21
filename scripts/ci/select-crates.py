@@ -69,6 +69,10 @@ DOCS_SPEC_READERS = {
     "tamma-sensitive-paths": "tests/paths.rs: secret-paths.v1.json matches the shared table",
     "tamma-store": "tests/act_sites.rs: act-sites.v1.json and ACT-EVENTS-COVERAGE.md",
 }
+# Rust files whose string literals mention docs/spec as test data, not as files read from disk.
+DOCS_SPEC_NOT_READS = {
+    "crates/tamma-workflows/tests/orch_tools_contract.rs",
+}
 # A string literal naming docs/spec (or joining "docs" then "spec"), outside a comment.
 DOCS_SPEC_NAMED = re.compile(
     r'^(?!\s*//).*(?:"[^"\n]*docs[/\\]+spec|"docs"\s*\)\s*\.join\(\s*"spec"|"docs"\s*,\s*"spec")',
@@ -292,10 +296,12 @@ def docs_spec_readers(root: str, members: dict[str, str]) -> dict[str, list[str]
             for f in filenames:
                 if not f.endswith(".rs"):
                     continue
+                rel = os.path.relpath(os.path.join(dirpath, f), root).replace(os.sep, "/")
+                if rel in DOCS_SPEC_NOT_READS:
+                    continue
                 with open(os.path.join(dirpath, f), encoding="utf-8", errors="replace") as fh:
                     if DOCS_SPEC_NAMED.search(fh.read()):
-                        rel = os.path.relpath(os.path.join(dirpath, f), root)
-                        found.setdefault(name, []).append(rel.replace(os.sep, "/"))
+                        found.setdefault(name, []).append(rel)
     return found
 
 
@@ -504,7 +510,9 @@ def report(sel: Selection) -> None:
     print(f"scope: {sel.scope}")
     print("packages: " + (" ".join(sel.packages) or "(none)"))
     for r in sel.reasons:
-        print(f"  {r}")
+        # Avoid GitHub Actions workflow command injection if a path contains `::`.
+        safe = r.replace("::", ": :")
+        print(f"  {safe}")
     # The summary first: the outputs, written last, are the answer, and nothing after them
     # can fail the step.
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):

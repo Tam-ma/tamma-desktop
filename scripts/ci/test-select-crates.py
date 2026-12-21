@@ -891,7 +891,6 @@ class ThisRepoTests(unittest.TestCase):
         "crates/tamma-decide/tests/gridcalc_v0154_classify.rs: .github/workflows": "folders made in a temporary project",
         "crates/tamma-decide/tests/review_pr625_escapes.rs: .claude/settings.json": "a command line under test",
         "crates/tamma-jev-eval/src/points.rs: crates/tamma-providers/src/approvals.rs": "`source:` metadata naming the text it mirrors",
-        "crates/tamma-jev-eval/src/points.rs: crates/tamma-providers/src/hub/model_size.rs": "`source:` metadata",
         "crates/tamma-jev-eval/src/points.rs: crates/tamma-workflows/src/lifecycle/clarity.rs": "`source:` metadata",
         "crates/tamma-jev-eval/src/points.rs: crates/tamma-workflows/src/lifecycle/review_triage.rs": "`source:` metadata",
         "crates/tamma-jev-eval/src/points.rs: crates/tamma-workflows/src/orc/intent.rs": "`source:` metadata",
@@ -903,7 +902,10 @@ class ThisRepoTests(unittest.TestCase):
         "crates/tamma-workflows/src/repo_files.rs: .github/workflows": "a folder name the classifier matches",
         "crates/tamma-workflows/src/status_fix_stale.rs: docs/stories/epic-D15/story-D15-26/D15-26-status-answer-and-right-pane-overview.md": "a document path in a recorded event",
         "crates/tamma-workflows/src/visual_verify.rs: apps/desktop/src-tauri/tauri.conf.json": "joined to a temporary monorepo",
+        "crates/tamma-workflows/tests/orch_tools_contract.rs: crates/tamma-core/src/lib.rs": "code.owners request data, not a file read",
+        "crates/tamma-workflows/tests/orch_tools_contract.rs: docs/spec/FLOW-CATALOG.md": "code.owners request data, not a file read",
         "crates/tammad/src/brain_exec/tests/full_cycle_tools.rs: .github/workflows": "folders made in a temporary project",
+        "crates/tammad/src/brain_exec/tests/held_secret_write.rs: .claude/settings.json": "path inside a temporary project",
     }
 
     def test_every_path_a_crate_names_in_another_folder_is_scanned_or_explained(self):
