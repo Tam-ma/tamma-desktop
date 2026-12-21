@@ -3,8 +3,6 @@
 //! and 16 KiB command string).
 #![allow(clippy::disallowed_types)]
 
-#[path = "support/walk_budget.rs"]
-mod walk_budget;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +12,7 @@ use std::time::{Duration, Instant};
 mod scaling;
 
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
-use tamma_decide::matrix::{check_shell_command, shipped_matrix};
+use tamma_decide::matrix::{check_shell_command, shipped_matrix, MatchContext};
 
 struct Tmp(PathBuf);
 impl Tmp {
@@ -71,7 +69,7 @@ fn command_map_latency_benchmark() {
         .expect("git init");
     assert!(st.success());
 
-    let ctx = walk_budget::for_run(&repo)
+    let ctx = MatchContext::for_run(&repo)
         .with_project_root(&repo)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
