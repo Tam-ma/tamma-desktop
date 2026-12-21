@@ -376,6 +376,11 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         .unwrap();
     wf.orc_steer_mirror(json!({"sub_thread_id": "st-1", "project_id": "proj", "text": "go"}))
         .unwrap();
+    // No flow to run is said in the chat, and once one can run that notice is over.
+    assert!(wf
+        .say_flows(tamma_workflows::flow_store::Notice::Missing)
+        .unwrap());
+    wf.flows_usable().unwrap();
 
     // D4-6 schedules.
     wf.schedule_create(json!({"schedule_id": "c1", "definition_id": "adl.triage", "trigger": {"kind": "cron", "expr": "*/5 * * * *"}}), "local:test").unwrap();

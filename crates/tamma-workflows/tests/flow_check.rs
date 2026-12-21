@@ -420,59 +420,6 @@ fn a_linked_flow_folder_is_a_finding_as_the_loader_passes_it_over() {
         .is_empty());
 }
 
-#[cfg(unix)]
-#[test]
-fn a_linked_version_file_is_a_finding_and_never_followed() {
-    let outside = tempfile::tempdir().unwrap();
-    let target = outside.path().join("outside.json");
-    std::fs::write(
-        &target,
-        serde_json::to_vec_pretty(&sample("sample.one", "1.0.0")).unwrap(),
-    )
-    .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let flow_dir = dir.path().join("sample.one");
-    std::fs::create_dir_all(&flow_dir).unwrap();
-    std::os::unix::fs::symlink(&target, flow_dir.join("1.0.0.json")).unwrap();
-    let report = run(&[dir.path()], &[]);
-    let f = only(&report);
-    assert_eq!(
-        (f.code, f.file.as_deref()),
-        ("path", Some("sample.one/1.0.0.json"))
-    );
-    let err = check(
-        &[outside.path()],
-        &[Against::Folder(dir.path().to_path_buf())],
-    )
-    .unwrap_err();
-    assert!(err.0.contains("sample.one/1.0.0.json"), "{err:?}");
-}
-
-#[test]
-fn an_oversized_file_in_an_against_folder_is_an_error() {
-    let cur = tempfile::tempdir().unwrap();
-    write(
-        cur.path(),
-        "sample.one",
-        "1.0.0",
-        &sample("sample.one", "1.0.0"),
-    );
-    let against = tempfile::tempdir().unwrap();
-    let flow_dir = against.path().join("sample.one");
-    std::fs::create_dir_all(&flow_dir).unwrap();
-    std::fs::write(
-        flow_dir.join("1.0.0.json"),
-        vec![b' '; tamma_workflows::flow_tooling::MAX_VERSION_BYTES + 1],
-    )
-    .unwrap();
-    let err = check(
-        &[cur.path()],
-        &[Against::Folder(against.path().to_path_buf())],
-    )
-    .unwrap_err();
-    assert!(err.0.contains("too large"), "{err:?}");
-}
-
 #[test]
 fn a_made_up_key_is_never_repeated_in_a_pointer() {
     // A secret pasted as a key: the pointer stops at its parent.

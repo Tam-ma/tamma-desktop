@@ -25,9 +25,11 @@
   };
 
   // Every reason a search is off has its words.
-  const OFF: Record<RepoSearchOff, "" | "repos.scanOff" | "repos.scanDisabled"> = {
+  const OFF: Record<RepoSearchOff, "" | "repos.scanOff" | "repos.scanNotFetched" | "repos.scanDownloading" | "repos.scanDisabled"> = {
     "": "",
     unavailable: "repos.scanOff",
+    not_fetched: "repos.scanNotFetched",
+    downloading: "repos.scanDownloading",
     disabled: "repos.scanDisabled",
   };
 

@@ -1,0 +1,909 @@
+//! The saved flow store (#962 W0): which index is trusted, which version a run uses, and what
+//! stays on disk. Every flow here is made up, and signed with a key made in the test.
+#![allow(clippy::disallowed_types)]
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use common::Harness;
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tamma_core::act_own;
+use tamma_workflows::flow_store::{built_in_keys, Chosen, FlowStore, Notice, Refused, TrustedKey};
+use tamma_workflows::flow_tooling::{MAX_INDEX_BYTES, MAX_VERSION_BYTES};
+use tamma_workflows::ports::ChatReply;
+use tamma_workflows::shared_flows::ENGINE_API_VERSION;
+
+const ADDRESS: &str = "https://flows.example/production/";
+const ONE: &str = "sample.one";
+const TWO: &str = "sample.two";
+
+fn sha(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn new_key() -> SigningKey {
+    SigningKey::from_bytes(&Sha256::digest(uuid::Uuid::new_v4().as_bytes()).into())
+}
+
+fn flow(id: &str, version: &str) -> Value {
+    json!({
+        "id": id,
+        "version": version,
+        "requires": {"engine": ">=1"},
+        "title": "Sample",
+        "description": "A made-up flow for a test.",
+        "triggers": {"person-request": {}},
+        "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}],
+    })
+}
+
+/// What a version for the next engine requires.
+fn next_engine() -> Value {
+    json!({"engine": format!(">={}", ENGINE_API_VERSION + 1)})
+}
+
+/// A change to a JSON document.
+type Edit<'a> = &'a dyn Fn(&mut Value);
+
+/// A store to publish into: versions, and the index that lists them.
+struct Publisher {
+    keys: Vec<(String, SigningKey)>,
+    files: BTreeMap<String, Vec<u8>>,
+    payload: Value,
+}
+
+impl Publisher {
+    fn new() -> Publisher {
+        Publisher {
+            keys: vec![("test-a".into(), new_key())],
+            files: BTreeMap::new(),
+            payload: json!({"schema": "tamma.flow-index.v1", "target": "desktop",
+                            "channel": "production", "seq": 5, "commit": "0", "flows": {}}),
+        }
+    }
+
+    /// Lists `doc` with `requires` and makes it the active version.
+    fn add(&mut self, id: &str, version: &str, doc: &Value, requires: Value) {
+        self.add_bytes(id, version, serde_json::to_vec(doc).unwrap(), requires);
+    }
+
+    fn add_bytes(&mut self, id: &str, version: &str, bytes: Vec<u8>, requires: Value) {
+        let path = format!("flows/{id}/{version}.json");
+        let flows = &mut self.payload["flows"];
+        flows[id]["source"] = json!("shared");
+        flows[id]["active"] = json!(version);
+        flows[id]["versions"][version] = json!({"path": path, "sha256": sha(&bytes),
+            "size": bytes.len(), "requires": requires});
+        self.files.insert(path, bytes);
+    }
+
+    fn with(flows: &[(&str, &str)]) -> Publisher {
+        let mut p = Publisher::new();
+        for (id, version) in flows {
+            p.add(id, version, &flow(id, version), json!({"engine": ">=1"}));
+        }
+        p
+    }
+
+    fn seq(mut self, seq: u64) -> Publisher {
+        self.payload["seq"] = json!(seq);
+        self
+    }
+
+    fn trusted(&self) -> Vec<TrustedKey> {
+        self.keys
+            .iter()
+            .map(|(id, key)| TrustedKey {
+                key_id: id.clone(),
+                public_key: key.verifying_key().to_bytes(),
+            })
+            .collect()
+    }
+
+    fn index(&self) -> Vec<u8> {
+        signed(&self.payload, &self.keys)
+    }
+}
+
+fn signed(payload: &Value, keys: &[(String, SigningKey)]) -> Vec<u8> {
+    let payload = serde_json::to_vec(payload).unwrap();
+    let covered = [b"tamma-flow-index.v1\n".as_slice(), &payload].concat();
+    let signatures: Vec<Value> = keys
+        .iter()
+        .map(|(id, key)| {
+            json!({"key_id": id, "sig": URL_SAFE_NO_PAD.encode(key.sign(&covered).to_bytes())})
+        })
+        .collect();
+    serde_json::to_vec(&json!({"schema": "tamma.signed-flow-index.v1",
+        "payload": URL_SAFE_NO_PAD.encode(&payload), "signatures": signatures}))
+    .unwrap()
+}
+
+fn open(root: &Path, p: &Publisher) -> FlowStore {
+    FlowStore::open(root, ADDRESS, "production", p.trusted())
+}
+
+/// Fetches all the store wants, as the daemon does.
+fn fetch(store: &FlowStore, p: &Publisher) -> Chosen {
+    loop {
+        let chosen = store.choose();
+        let Some(wanted) = chosen.wanted.first() else {
+            return chosen;
+        };
+        store
+            .take_version(wanted, &p.files[&wanted.path()])
+            .unwrap();
+    }
+}
+
+fn versions(chosen: &Chosen) -> Vec<String> {
+    let flows = chosen.loaded.flows.iter();
+    flows.map(|f| format!("{}@{}", f.id, f.version)).collect()
+}
+
+/// The one folder under `root`: the saved store.
+fn saved(root: &Path) -> PathBuf {
+    let dirs: Vec<_> = std::fs::read_dir(root).unwrap().collect();
+    assert_eq!(dirs.len(), 1);
+    dirs[0].as_ref().unwrap().path()
+}
+
+#[test]
+fn a_signed_index_and_its_versions_are_used_also_after_a_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let p = Publisher::with(&[(ONE, "1.0.0"), (ONE, "1.1.0"), (TWO, "2.0.0")]);
+    let mut store = open(root.path(), &p);
+    let nothing = store.choose();
+    assert!(nothing.loaded.no_index && nothing.loaded.flows.is_empty());
+    store.take_index(&p.index(), None).unwrap();
+    // Only the versions new runs use are wanted, and until they come their flows wait.
+    let first = store.choose();
+    let wanted: Vec<_> = first.wanted.iter().map(|w| w.path()).collect();
+    assert_eq!(
+        wanted,
+        ["flows/sample.one/1.1.0.json", "flows/sample.two/2.0.0.json"]
+    );
+    assert_eq!(
+        first.loaded.downloading,
+        BTreeSet::from([ONE.into(), TWO.into()])
+    );
+    assert!(!first.loaded.no_index);
+    assert_eq!(
+        versions(&fetch(&store, &p)),
+        ["sample.one@1.1.0", "sample.two@2.0.0"]
+    );
+    let again = open(root.path(), &p).choose();
+    assert_eq!(versions(&again), ["sample.one@1.1.0", "sample.two@2.0.0"]);
+    let file = &p.files["flows/sample.one/1.1.0.json"];
+    assert_eq!(again.loaded.flows[0].sha256, sha(file));
+}
+
+#[test]
+fn an_index_that_is_not_this_stores_or_not_signed_is_refused_and_changes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let p = Publisher::with(&[(ONE, "1.0.0")]);
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    fetch(&store, &p);
+    let edited = |edit: &dyn Fn(&mut Value)| {
+        let mut payload = p.payload.clone();
+        payload["seq"] = json!(9);
+        edit(&mut payload);
+        signed(&payload, &p.keys)
+    };
+    let envelope = |edit: &dyn Fn(&mut Value)| {
+        let mut doc: Value = serde_json::from_slice(&p.index()).unwrap();
+        edit(&mut doc);
+        serde_json::to_vec(&doc).unwrap()
+    };
+    let other = [("test-a".to_owned(), new_key())];
+    let unknown = [("test-z".to_owned(), p.keys[0].1.clone())];
+    // A valid signature over the payload without the prefix that says what it is for.
+    let bare = envelope(&|d| {
+        let payload = URL_SAFE_NO_PAD
+            .decode(d["payload"].as_str().unwrap())
+            .unwrap();
+        let sig = p.keys[0].1.sign(&payload).to_bytes();
+        d["signatures"][0]["sig"] = json!(URL_SAFE_NO_PAD.encode(sig));
+    });
+    for (bytes, why) in [
+        (b"not json".to_vec(), Refused::NotAnIndex),
+        (
+            envelope(&|d| d["payload"] = json!("!!")),
+            Refused::NotAnIndex,
+        ),
+        (edited(&|d| d["seq"] = json!("9")), Refused::NotAnIndex),
+        (edited(&|d| d["flows"] = json!([])), Refused::NotAnIndex),
+        (
+            vec![b' '; MAX_INDEX_BYTES + 1],
+            Refused::TooLarge(MAX_INDEX_BYTES),
+        ),
+        (
+            envelope(&|d| d["schema"] = json!("tamma.signed-flow-index.v2")),
+            Refused::UnknownSchema,
+        ),
+        (
+            edited(&|d| d["schema"] = json!("tamma.flow-index.v2")),
+            Refused::UnknownSchema,
+        ),
+        (
+            envelope(&|d| d["signatures"] = json!([])),
+            Refused::Signature,
+        ),
+        (
+            envelope(&|d| d["signatures"][0]["sig"] = json!("AAAA")),
+            Refused::Signature,
+        ),
+        (signed(&p.payload, &other), Refused::Signature),
+        (signed(&p.payload, &unknown), Refused::Signature),
+        (bare, Refused::Signature),
+        (
+            edited(&|d| d["target"] = json!("lite")),
+            Refused::OtherStore,
+        ),
+        (
+            edited(&|d| d["channel"] = json!("staging")),
+            Refused::OtherStore,
+        ),
+    ] {
+        assert_eq!(store.take_index(&bytes, None), Err(why.clone()));
+        assert_eq!(store.seq(), Some(5), "{why}");
+        assert_eq!(versions(&store.choose()), ["sample.one@1.0.0"], "{why}");
+    }
+    assert_eq!(
+        versions(&open(root.path(), &p).choose()),
+        ["sample.one@1.0.0"]
+    );
+}
+
+#[test]
+fn either_built_in_key_is_enough_and_the_app_trusts_two() {
+    let mut p = Publisher::with(&[(ONE, "1.0.0")]);
+    p.keys.push(("test-b".into(), new_key()));
+    let stranger = ("test-z".to_owned(), new_key());
+    for keys in [
+        vec![p.keys[0].clone()],
+        vec![p.keys[1].clone()],
+        p.keys.clone(),
+        vec![stranger, p.keys[1].clone()],
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = open(root.path(), &p);
+        store.take_index(&signed(&p.payload, &keys), None).unwrap();
+    }
+    // Only the first eight signatures are looked at.
+    let strangers = |n: usize| {
+        let mut keys = vec![("test-z".to_owned(), new_key()); n];
+        keys.push(p.keys[0].clone());
+        signed(&p.payload, &keys)
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = open(root.path(), &p);
+    let ninth = store.take_index(&strangers(8), None);
+    assert_eq!(ninth, Err(Refused::Signature));
+    store.take_index(&strangers(7), None).unwrap();
+    let built_in = built_in_keys();
+    assert_eq!(built_in.len(), 2);
+    assert_ne!(built_in[0].public_key, built_in[1].public_key);
+    for key in built_in {
+        ed25519_dalek::VerifyingKey::from_bytes(&key.public_key).unwrap();
+    }
+}
+
+#[test]
+fn an_older_index_or_the_same_seq_with_other_content_is_refused_also_after_a_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let p = Publisher::with(&[(ONE, "1.0.0")]);
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let keys = p.keys.clone();
+    let with_keys = |mut q: Publisher| {
+        q.keys.clone_from(&keys);
+        q.index()
+    };
+    let older = with_keys(Publisher::with(&[(ONE, "1.0.0")]).seq(4));
+    let changed = with_keys(Publisher::with(&[(ONE, "1.0.1")]).seq(5));
+    for _ in 0..2 {
+        assert_eq!(
+            store.take_index(&older, None),
+            Err(Refused::Older { got: 4, trusted: 5 })
+        );
+        assert_eq!(store.take_index(&changed, None), Err(Refused::Changed(5)));
+        // The same index again is fine, and so is a newer one.
+        store.take_index(&p.index(), None).unwrap();
+        store = open(root.path(), &p);
+    }
+    let newer = with_keys(Publisher::with(&[(ONE, "1.0.1")]).seq(6));
+    store.take_index(&newer, None).unwrap();
+    assert_eq!(store.seq(), Some(6));
+}
+
+#[test]
+fn a_crash_between_the_two_writes_leaves_the_older_index_in_use() {
+    let root = tempfile::tempdir().unwrap();
+    let p = Publisher::with(&[(ONE, "1.0.0")]);
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    fetch(&store, &p);
+    // `trusted.json` of seq 7 was written, `index.json` was not.
+    let mut next = Publisher::with(&[(ONE, "1.0.0"), (ONE, "1.1.0")]).seq(7);
+    next.keys.clone_from(&p.keys);
+    let payload = serde_json::to_vec(&next.payload).unwrap();
+    std::fs::write(
+        saved(root.path()).join("trusted.json"),
+        json!({"seq": 7, "sha256": sha(&payload)}).to_string(),
+    )
+    .unwrap();
+    let mut store = open(root.path(), &p);
+    assert_eq!(versions(&store.choose()), ["sample.one@1.0.0"]);
+    // What was saved loads; what is fetched still may not go back.
+    assert!(matches!(
+        store.take_index(&p.index(), None),
+        Err(Refused::Older { got: 5, trusted: 7 })
+    ));
+    store.take_index(&next.index(), None).unwrap();
+    assert_eq!(versions(&fetch(&store, &next)), ["sample.one@1.1.0"]);
+}
+
+#[test]
+fn a_missing_or_damaged_mark_is_taken_from_the_saved_index() {
+    for damage in [
+        None,
+        Some("{"),
+        Some("{\"seq\": 1}"),
+        Some("{\"seq\": 1, \"sha256\": \"0\"}"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let p = Publisher::with(&[(ONE, "1.0.0")]);
+        open(root.path(), &p).take_index(&p.index(), None).unwrap();
+        let mark = saved(root.path()).join("trusted.json");
+        match damage {
+            None => std::fs::remove_file(&mark).unwrap(),
+            Some(text) => std::fs::write(&mark, text).unwrap(),
+        }
+        let mut store = open(root.path(), &p);
+        assert_eq!(store.seq(), Some(5));
+        let mut older = Publisher::with(&[(ONE, "1.0.0")]).seq(4);
+        older.keys.clone_from(&p.keys);
+        assert!(matches!(
+            store.take_index(&older.index(), None),
+            Err(Refused::Older { .. })
+        ));
+        let mut changed = Publisher::with(&[(ONE, "1.0.1")]);
+        changed.keys.clone_from(&p.keys);
+        assert_eq!(
+            store.take_index(&changed.index(), None),
+            Err(Refused::Changed(5))
+        );
+    }
+}
+
+#[test]
+fn a_damaged_index_gives_no_flows_and_the_floor_still_holds() {
+    let root = tempfile::tempdir().unwrap();
+    let p = Publisher::with(&[(ONE, "1.0.0")]);
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), Some("\"e1\"")).unwrap();
+    fetch(&store, &p);
+    assert_eq!(store.etag().as_deref(), Some("\"e1\""));
+    std::fs::write(saved(root.path()).join("index.json"), b"{").unwrap();
+    // What was loaded stays; only a new start has none.
+    assert!(!store.reload());
+    assert_eq!(versions(&store.choose()), ["sample.one@1.0.0"]);
+    assert_eq!(store.etag(), None);
+    let mut store = open(root.path(), &p);
+    let chosen = store.choose();
+    assert!(chosen.loaded.no_index && chosen.loaded.flows.is_empty());
+    assert_eq!(store.etag(), None);
+    let mut older = Publisher::with(&[(ONE, "1.0.0")]).seq(4);
+    older.keys.clone_from(&p.keys);
+    assert!(matches!(
+        store.take_index(&older.index(), None),
+        Err(Refused::Older { .. })
+    ));
+    store.take_index(&p.index(), None).unwrap();
+    assert_eq!(versions(&store.choose()), ["sample.one@1.0.0"]);
+}
+
+#[test]
+fn an_etag_is_used_only_with_the_index_it_came_with() {
+    let root = tempfile::tempdir().unwrap();
+    let p = Publisher::with(&[(ONE, "1.0.0")]);
+    let mut store = open(root.path(), &p);
+    assert_eq!(store.etag(), None);
+    store.take_index(&p.index(), Some("\"e1\"")).unwrap();
+    assert_eq!(open(root.path(), &p).etag().as_deref(), Some("\"e1\""));
+    // With keys that no longer sign it, the saved index is not usable, so neither is its ETag.
+    let other = Publisher::new();
+    assert_eq!(open(root.path(), &other).etag(), None);
+    // The next index came without one.
+    let mut next = Publisher::with(&[(ONE, "1.0.1")]).seq(6);
+    next.keys.clone_from(&p.keys);
+    store.take_index(&next.index(), None).unwrap();
+    assert_eq!(store.etag(), None);
+}
+
+#[test]
+fn only_a_well_formed_etag_is_kept_and_sent() {
+    let longest = format!("\"{}\"", "a".repeat(254));
+    let too_long = format!("\"{}\"", "a".repeat(255));
+    for (etag, usable) in [
+        ("\"e1\"", true),
+        ("W/\"e1\"", true),
+        ("\"\"", true),
+        ("\"!#~\"", true),
+        (longest.as_str(), true),
+        (too_long.as_str(), false),
+        ("*", false),
+        ("", false),
+        ("\"", false),
+        ("e1", false),
+        ("\"e1", false),
+        ("e1\"", false),
+        ("w/\"e1\"", false),
+        ("\"e1\", \"e2\"", false),
+        ("\"e1\"\"e2\"", false),
+        ("\"e 1\"", false),
+        ("\"e\u{e9}\"", false),
+        ("\"e\u{7f}\"", false),
+        ("\"e\r\nx: y\"", false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let p = Publisher::with(&[(ONE, "1.0.0")]);
+        let mut store = open(root.path(), &p);
+        store.take_index(&p.index(), Some(etag)).unwrap();
+        let file = saved(root.path()).join("index.etag.json");
+        assert_eq!(file.exists(), usable, "{etag:?} is saved");
+        let expected = usable.then_some(etag);
+        assert_eq!(store.etag().as_deref(), expected, "{etag:?}");
+        // One that is on disk all the same, beside the right index.
+        let index = sha(&p.index());
+        let on_disk = json!({"etag": etag, "index_sha256": index}).to_string();
+        std::fs::write(&file, on_disk).unwrap();
+        assert_eq!(store.etag().as_deref(), expected, "{etag:?} from disk");
+        store.drop_etag();
+        assert_eq!(open(root.path(), &p).etag(), None);
+    }
+}
+
+#[test]
+fn an_etag_that_cannot_be_saved_or_dropped_does_not_fail_the_index() {
+    let root = tempfile::tempdir().unwrap();
+    let p = Publisher::with(&[(ONE, "1.0.0")]);
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    // A folder where the file goes: neither written nor removed.
+    let in_the_way = saved(root.path()).join("index.etag.json/x");
+    std::fs::create_dir_all(&in_the_way).unwrap();
+    let mut next = Publisher::with(&[(ONE, "1.0.1")]).seq(6);
+    next.keys.clone_from(&p.keys);
+    let _lock = act_own::test_lock();
+    let (sink, seen) = act_own::collect();
+    store.take_index(&next.index(), Some("\"e2\"")).unwrap();
+    store.drop_etag();
+    // An ETag that was never saved: nothing to remove, so no act.
+    let nothing = tempfile::tempdir().unwrap();
+    open(nothing.path(), &p).drop_etag();
+    assert!(act_own::flush());
+    drop(sink);
+    assert!(in_the_way.exists());
+    assert_eq!(store.etag(), None);
+    // Both failures are recorded as failed: the save of the ETag, and its removal.
+    let acts = seen.lock().unwrap().clone();
+    let etag_file =
+        serde_json::to_vec_pretty(&json!({"etag": "\"e2\"", "index_sha256": sha(&next.index())}));
+    let failed = |ty: &str| {
+        acts.iter()
+            .filter(|a| a.event_type == ty && a.payload["status"] == "failed")
+            .map(|a| a.payload["bytes"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        failed("ACT.STATE.WRITTEN"),
+        [json!(etag_file.unwrap().len())],
+        "{acts:?}"
+    );
+    assert_eq!(failed("ACT.STATE.REMOVED"), [Value::Null], "{acts:?}");
+    let saved = open(root.path(), &p);
+    assert_eq!(
+        saved.choose().wanted[0].path(),
+        "flows/sample.one/1.0.1.json"
+    );
+}
+
+#[test]
+fn a_version_that_is_not_text_gives_way_to_the_next_older_one() {
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::with(&[(ONE, "1.0.0")]);
+    // One wrong byte inside the title: replaced by another character it would load.
+    let mut bytes = serde_json::to_vec(&flow(ONE, "1.1.0")).unwrap();
+    let title = bytes.windows(6).position(|w| w == b"Sample").unwrap();
+    bytes[title] = 0xff;
+    p.add_bytes(ONE, "1.1.0", bytes, json!({"engine": ">=1"}));
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    assert_eq!(versions(&chosen), ["sample.one@1.0.0"]);
+    assert_eq!(chosen.skipped.len(), 1);
+    assert_eq!(chosen.skipped[0].reason, "its file is not text");
+}
+
+#[test]
+fn the_notice_tells_flows_that_have_not_come_from_flows_this_app_cannot_run() {
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::new();
+    let mut store = open(root.path(), &p);
+    assert_eq!(store.choose().notice(), Some(Notice::Missing));
+    store.take_index(&p.index(), None).unwrap();
+    assert_eq!(store.choose().notice(), None, "the store has no flows");
+    p.add(TWO, "1.0.0", &flow(TWO, "1.0.0"), next_engine());
+    p.payload["seq"] = json!(6);
+    store.take_index(&p.index(), None).unwrap();
+    assert_eq!(store.choose().notice(), Some(Notice::Unusable));
+    // One of them may still work once it is here.
+    p.add(ONE, "1.0.0", &flow(ONE, "1.0.0"), json!({"engine": ">=1"}));
+    p.payload["seq"] = json!(7);
+    store.take_index(&p.index(), None).unwrap();
+    assert_eq!(store.choose().notice(), Some(Notice::Missing));
+    assert_eq!(fetch(&store, &p).notice(), None, "one flow runs");
+}
+
+#[test]
+fn bytes_other_than_the_index_lists_hold_back_only_their_flow_and_never_an_older_version() {
+    let root = tempfile::tempdir().unwrap();
+    let p = Publisher::with(&[(ONE, "1.0.0"), (ONE, "1.1.0"), (TWO, "1.0.0")]);
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let wanted = store.choose().wanted;
+    let good = &p.files[&wanted[0].path()];
+    let mut same_size = good.clone();
+    same_size[0] = b' ';
+    for bytes in [&same_size[..], &good[1..], b""] {
+        assert_eq!(
+            store.take_version(&wanted[0], bytes),
+            Err(Refused::WrongBytes)
+        );
+    }
+    // The right bytes under another size than the index says are not what it lists.
+    let mut q = Publisher::with(&[(ONE, "1.1.0")]);
+    q.payload["flows"][ONE]["versions"]["1.1.0"]["size"] = json!(good.len() + 1);
+    let other = tempfile::tempdir().unwrap();
+    let mut sized = open(other.path(), &q);
+    sized.take_index(&q.index(), None).unwrap();
+    assert_eq!(
+        sized.take_version(&sized.choose().wanted[0], good),
+        Err(Refused::WrongBytes)
+    );
+    fetch(&store, &p);
+    // Changed on disk later, the same.
+    let file = saved(root.path()).join("flows/sample.one/1.1.0.json");
+    for damage in [same_size, vec![b' '; MAX_VERSION_BYTES + 1]] {
+        std::fs::write(&file, damage).unwrap();
+        let chosen = open(root.path(), &p).choose();
+        assert_eq!(versions(&chosen), ["sample.two@1.0.0"]);
+        assert_eq!(chosen.loaded.downloading, BTreeSet::from([ONE.into()]));
+        assert_eq!(chosen.wanted[0].path(), "flows/sample.one/1.1.0.json");
+    }
+}
+
+#[test]
+fn a_version_this_app_cannot_run_gives_way_to_the_next_older_one() {
+    let newer = format!("it needs a newer engine than {ENGINE_API_VERSION}");
+    let newer = newer.as_str();
+    let one = json!({"engine": ">=1"});
+    let good = flow(ONE, "1.1.0");
+    let edited = |edit: &dyn Fn(&mut Value)| {
+        let mut doc = good.clone();
+        edit(&mut doc);
+        doc
+    };
+    let starts = edited(&|d| d["requires"]["flows"] = json!({"sample.two": "^1.0"}));
+    let misspelled = edited(&|d| d["triggers"] = json!({"project-opend": {}}));
+    for (doc, requires, why) in [
+        (&good, next_engine(), newer),
+        (
+            &good,
+            json!({"engine": format!(">={ENGINE_API_VERSION}.1")}),
+            newer,
+        ),
+        (&good, json!({"engine": "1"}), newer),
+        (&good, json!({"engine": 1}), newer),
+        (
+            &good,
+            json!({"engine": ">=1", "gateway": ">=1"}),
+            "it requires something this app does not know",
+        ),
+        (
+            &misspelled,
+            one.clone(),
+            "a trigger has a name that nothing fires",
+        ),
+        // Until a run can pin the flows it starts, the loader refuses a version that lists one.
+        (
+            &starts,
+            one.clone(),
+            "requires.flows lists a flow no step starts",
+        ),
+        (
+            &flow(ONE, "1.0.9"),
+            one.clone(),
+            "its file holds another version",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut p = Publisher::with(&[(ONE, "1.0.0")]);
+        p.add(ONE, "1.1.0", doc, requires);
+        let mut store = open(root.path(), &p);
+        store.take_index(&p.index(), None).unwrap();
+        let chosen = fetch(&store, &p);
+        assert_eq!(versions(&chosen), ["sample.one@1.0.0"], "{why}");
+        assert_eq!(chosen.skipped.len(), 1);
+        assert_eq!(chosen.skipped[0].version.to_string(), "1.1.0");
+        let reason = &chosen.skipped[0].reason;
+        assert!(reason.contains(why), "{reason}");
+    }
+    // A requirement with more numbers that says no more is met, and so is none at all.
+    for requires in [
+        json!({"engine": format!(">={ENGINE_API_VERSION}.0.0")}),
+        json!({"engine": ">=0.9"}),
+        json!({}),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut p = Publisher::new();
+        p.add(ONE, "1.1.0", &good, requires);
+        let mut store = open(root.path(), &p);
+        store.take_index(&p.index(), None).unwrap();
+        assert_eq!(versions(&fetch(&store, &p)), ["sample.one@1.1.0"]);
+    }
+}
+
+#[test]
+fn nothing_newer_than_active_runs_and_a_flow_with_no_version_left_is_off() {
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::with(&[(ONE, "1.0.0"), (ONE, "1.1.0")]);
+    p.payload["flows"][ONE]["active"] = json!("1.0.0");
+    p.add(TWO, "1.0.0", &flow(TWO, "1.0.0"), next_engine());
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    assert_eq!(versions(&chosen), ["sample.one@1.0.0"]);
+    let off = chosen.loaded.broken(TWO).unwrap();
+    assert_eq!(
+        off.reason,
+        "this app can run none of its published versions"
+    );
+    assert_eq!(off.version.as_deref(), Some("1.0.0"));
+}
+
+#[test]
+fn an_unusable_entry_is_only_that_flow() {
+    let edits: [(&str, Edit<'_>); 9] = [
+        ("a path outside", &|e| {
+            e["versions"]["1.0.0"]["path"] = json!("../../x.json")
+        }),
+        ("another flow's path", &|e| {
+            e["versions"]["1.0.0"]["path"] = json!("flows/sample.two/1.0.0.json")
+        }),
+        ("no hash", &|e| {
+            e["versions"]["1.0.0"]["sha256"] = json!(null)
+        }),
+        ("no size", &|e| e["versions"]["1.0.0"]["size"] = json!("1")),
+        ("no requires", &|e| {
+            e["versions"]["1.0.0"]["requires"] = json!(null)
+        }),
+        ("no versions", &|e| e["versions"] = json!(null)),
+        ("a version that is not one", &|e| {
+            let v = e["versions"]["1.0.0"].clone();
+            e["versions"]["1.0"] = v;
+        }),
+        ("active not listed", &|e| e["active"] = json!("3.0.0")),
+        ("no active", &|e| e["active"] = json!(null)),
+    ];
+    for (what, edit) in edits {
+        let root = tempfile::tempdir().unwrap();
+        let mut p = Publisher::with(&[(ONE, "1.0.0"), (TWO, "1.0.0")]);
+        edit(&mut p.payload["flows"][ONE]);
+        let mut store = open(root.path(), &p);
+        store.take_index(&p.index(), None).unwrap();
+        let chosen = fetch(&store, &p);
+        assert_eq!(versions(&chosen), ["sample.two@1.0.0"], "{what}");
+        let off = chosen.loaded.broken(ONE).unwrap();
+        assert_eq!(
+            off.reason, "its entry in the flow index is not usable",
+            "{what}"
+        );
+    }
+    // An id that is not one here is never asked for, nor joined to a path.
+    for id in ["sample-note", "../../sample.x", "/sample.x"] {
+        let root = tempfile::tempdir().unwrap();
+        let p = Publisher::with(&[(id, "1.0.0"), (TWO, "1.0.0")]);
+        let mut store = open(root.path(), &p);
+        store.take_index(&p.index(), None).unwrap();
+        let wanted = store.choose().wanted;
+        let wanted: Vec<_> = wanted.iter().map(|w| w.path()).collect();
+        assert_eq!(wanted, ["flows/sample.two/1.0.0.json"], "{id}");
+    }
+}
+
+#[test]
+fn each_address_has_its_own_saved_set() {
+    let root = tempfile::tempdir().unwrap();
+    let mut test_store = Publisher::with(&[(ONE, "1.0.0")]).seq(900);
+    test_store.payload["channel"] = json!("production");
+    let mut folder = FlowStore::open(
+        root.path(),
+        "/tmp/store/production",
+        "production",
+        test_store.trusted(),
+    );
+    folder.take_index(&test_store.index(), None).unwrap();
+    let mut real = open(root.path(), &test_store);
+    assert_eq!(real.seq(), None);
+    let mut p = Publisher::with(&[(ONE, "1.0.0")]);
+    p.keys.clone_from(&test_store.keys);
+    real.take_index(&p.index(), None).unwrap();
+    assert_eq!(real.seq(), Some(5));
+}
+
+fn files(root: &Path) -> BTreeSet<String> {
+    let flows = saved(root).join("flows");
+    let mut out = BTreeSet::new();
+    for dir in std::fs::read_dir(flows).unwrap().flatten() {
+        for file in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let (id, name) = (dir.file_name(), file.file_name());
+            out.insert(format!(
+                "{}/{}",
+                id.to_string_lossy(),
+                name.to_string_lossy()
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn pruning_keeps_what_new_runs_and_unfinished_runs_use() {
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::with(&[(ONE, "1.0.0")]);
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    fetch(&store, &p);
+    for (seq, version) in [(6, "1.1.0"), (7, "1.2.0")] {
+        p.add(ONE, version, &flow(ONE, version), json!({"engine": ">=1"}));
+        p.payload["seq"] = json!(seq);
+        store.take_index(&p.index(), None).unwrap();
+        fetch(&store, &p);
+    }
+    // 1.3.0 has the right bytes but does not load: kept, or each check would fetch it again.
+    let mut bad = flow(ONE, "1.3.0");
+    bad["triggers"] = json!({"project-opend": {}});
+    p.add(ONE, "1.3.0", &bad, json!({"engine": ">=1"}));
+    p.payload["seq"] = json!(8);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    assert_eq!(versions(&chosen), ["sample.one@1.2.0"]);
+    let running = BTreeSet::from([(ONE.to_owned(), "1.0.0".to_owned())]);
+    store.prune(&chosen, &running);
+    let kept = [
+        "sample.one/1.0.0.json",
+        "sample.one/1.2.0.json",
+        "sample.one/1.3.0.json",
+    ];
+    assert_eq!(files(root.path()), kept.map(str::to_owned).into());
+    store.prune(&chosen, &BTreeSet::new());
+    let kept = ["sample.one/1.2.0.json", "sample.one/1.3.0.json"];
+    assert_eq!(files(root.path()), kept.map(str::to_owned).into());
+}
+
+#[test]
+fn a_start_says_why_there_is_no_flow_and_a_run_keeps_its_version_and_hash() {
+    let root = tempfile::tempdir().unwrap();
+    let h = Harness::new();
+    let wf = h.open();
+    let folder = h.base.join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    wf.set_registered_project_folder(std::sync::Arc::new(move |_| Ok(Some(folder.clone()))));
+    let start = |id: &str| {
+        let ask = json!({"flow_id": id, "project_id": "proj", "trigger": "person-request"});
+        wf.shared_flow_run(ask, "local:test").unwrap()
+    };
+    let p = Publisher::with(&[(ONE, "1.0.0")]);
+    let mut store = open(root.path(), &p);
+    wf.set_shared_flows(store.choose().loaded);
+    assert_eq!(start(ONE)["reason"], "flows_not_fetched");
+    store.take_index(&p.index(), None).unwrap();
+    wf.set_shared_flows(store.choose().loaded);
+    let waiting = start(ONE);
+    assert_eq!(waiting["reason"], "flow_downloading");
+    assert_eq!(
+        (&waiting["skipped"], &waiting["workflow_id"]),
+        (&json!(true), &json!(null))
+    );
+    assert_eq!(start(TWO)["reason"], "flow_unavailable");
+    wf.set_shared_flows(fetch(&store, &p).loaded);
+    assert!(wf.flow_versions_in_use().unwrap().is_empty());
+    let id = start(ONE)["workflow_id"].as_str().unwrap().to_owned();
+
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let row = |sql: &str| db.query_row(sql, [&id], |r| r.get::<_, String>(0)).unwrap();
+    let params: Value =
+        serde_json::from_str(&row("SELECT params FROM workflows WHERE workflow_id = ?1")).unwrap();
+    assert_eq!(params["input"]["flow_version"], "1.0.0");
+    let hash = sha(&p.files["flows/sample.one/1.0.0.json"]);
+    assert_eq!(params["input"]["flow_sha256"], hash.as_str());
+    for (status, used) in [
+        ("running", true),
+        ("waiting", true),
+        ("escalated", true),
+        ("completed", false),
+        ("cancelled", false),
+    ] {
+        let set = "UPDATE workflows SET status = ?2 WHERE workflow_id = ?1";
+        db.execute(set, [id.as_str(), status]).unwrap();
+        let in_use = wf.flow_versions_in_use().unwrap();
+        assert_eq!(
+            in_use.contains(&(ONE.into(), "1.0.0".into())),
+            used,
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn each_notice_is_said_once_until_a_flow_can_run_again() {
+    let h = Harness::new();
+    let wf = h.open();
+    let both = [Notice::Missing, Notice::Unusable];
+    for notice in both {
+        assert!(!wf.say_flows(notice).unwrap(), "nobody has chatted yet");
+    }
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Sure.".into(),
+        tool_calls: Vec::new(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 3,
+    });
+    let hello = json!({"text": "hello", "project_id": "proj"});
+    wf.orc_chat(hello, "local:test").unwrap();
+    for notice in both {
+        assert!(wf.say_flows(notice).unwrap());
+        assert!(!wf.say_flows(notice).unwrap());
+    }
+    drop(wf);
+    let again = h.open();
+    for notice in both {
+        assert!(!again.say_flows(notice).unwrap(), "also after a restart");
+    }
+    // A flow ran in between, also when that was before a restart: each is told again, once.
+    // Only a change is an event, not every check that finds a flow.
+    again.flows_usable().unwrap();
+    again.flows_usable().unwrap();
+    let recovered = h.events_of("ORC.FLOWS.RECOVERED");
+    assert_eq!(recovered, [json!({"notices": 2})]);
+    drop(again);
+    let later = h.open();
+    for notice in both {
+        assert!(later.say_flows(notice).unwrap());
+        assert!(!later.say_flows(notice).unwrap());
+    }
+    let said = h.events_of("ORC.MESSAGE.APPENDED");
+    for (kind, part) in [
+        ("flows.missing", "I couldn't download"),
+        ("flows.unusable", "If there's an update for Tamma"),
+    ] {
+        let said: Vec<_> = said.iter().filter(|m| m["kind"] == kind).collect();
+        assert_eq!(said.len(), 2, "{kind}");
+        for message in said {
+            assert_eq!(message["projectId"], "proj");
+            assert!(message["text"].as_str().unwrap().contains(part), "{kind}");
+        }
+    }
+}
