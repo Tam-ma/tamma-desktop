@@ -209,6 +209,9 @@ fn step(w: &World, repo: &std::path::Path, workflow: Option<WorkflowRow>) -> Bra
         scope: Some(repo.to_path_buf()),
         cancel: CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
     }
 }
 
@@ -617,7 +620,7 @@ async fn a_held_call_whose_retry_finishes_is_decided_as_without_the_time_out() {
     let gate = tamma_providers::driver::ApprovalGate::new();
 
     let ((decision, _), _) = tokio::task::block_in_place(|| {
-        super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
+        super::shell_approvals::watching_gates(&workflow_id, &step.cancel, || {
             step.decide_outside_allowlist_with_gate_ctx(&call, &outside(&call), &gate, &gate_ctx)
         })
     });
@@ -716,7 +719,7 @@ async fn a_held_call_the_run_says_to_hold_is_put_to_a_person() {
         let gate_ctx = late_gate(&step, &repo, &call);
         let gate = tamma_providers::driver::ApprovalGate::new();
         let ((decision, _), gated) = tokio::task::block_in_place(|| {
-            super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
+            super::shell_approvals::watching_gates(&workflow_id, &step.cancel, || {
                 step.decide_outside_allowlist_with_gate_ctx(
                     &call,
                     &outside(&call),
@@ -794,7 +797,7 @@ async fn hold_never_puts_a_write_to_a_person_on_a_step_that_does_not_write() {
         );
 
         let ((judged, _), judged_gated) = tokio::task::block_in_place(|| {
-            super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
+            super::shell_approvals::watching_gates(&workflow_id, &step.cancel, || {
                 step.decide_judged_with_gate_ctx(&call, &gate_ctx)
             })
         });
@@ -812,7 +815,7 @@ async fn hold_never_puts_a_write_to_a_person_on_a_step_that_does_not_write() {
             call.tool_name
         );
         let ((held, _), held_gated) = tokio::task::block_in_place(|| {
-            super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
+            super::shell_approvals::watching_gates(&workflow_id, &step.cancel, || {
                 step.decide_outside_allowlist_with_gate_ctx(
                     &call,
                     &outside(&call),
@@ -840,7 +843,7 @@ async fn hold_never_puts_a_write_to_a_person_on_a_step_that_does_not_write() {
 /// Runs `call` on both paths, each on a fresh step from `step` (a gate that opens cancels its
 /// step), and returns each decision with whether it was put to a person.
 fn on_both_paths(
-    w: &World,
+    _w: &World,
     workflow_id: &str,
     step: impl Fn() -> BrainStepApprovals,
     repo: &std::path::Path,
@@ -849,7 +852,7 @@ fn on_both_paths(
     let judging = step();
     let gate_ctx = past_deadline_gate(&judging, repo, call);
     let ((judged, _), judged_gated) = tokio::task::block_in_place(|| {
-        super::shell_approvals::watching_gates(&w.wf, workflow_id, &judging.cancel, || {
+        super::shell_approvals::watching_gates(workflow_id, &judging.cancel, || {
             judging.decide_judged_with_gate_ctx(call, &gate_ctx)
         })
     });
@@ -857,7 +860,7 @@ fn on_both_paths(
     let gate_ctx = past_deadline_gate(&holding, repo, call);
     let gate = tamma_providers::driver::ApprovalGate::new();
     let ((held, _), held_gated) = tokio::task::block_in_place(|| {
-        super::shell_approvals::watching_gates(&w.wf, workflow_id, &holding.cancel, || {
+        super::shell_approvals::watching_gates(workflow_id, &holding.cancel, || {
             holding.decide_outside_allowlist_with_gate_ctx(call, &outside(call), &gate, &gate_ctx)
         })
     });
@@ -993,7 +996,7 @@ async fn hold_checks_again_first_and_a_finished_check_that_refuses_stands() {
     let gate = tamma_providers::driver::ApprovalGate::new();
 
     let ((judged, _), judged_gated) = tokio::task::block_in_place(|| {
-        super::shell_approvals::watching_gates(&w.wf, &workflow_id, &judging.cancel, || {
+        super::shell_approvals::watching_gates(&workflow_id, &judging.cancel, || {
             judging.decide_judged_with_gate_ctx(&call, &gate_ctx)
         })
     });
@@ -1007,7 +1010,7 @@ async fn hold_checks_again_first_and_a_finished_check_that_refuses_stands() {
     }
     let holding = with_budget(step(&w, &repo, Some(run)), ALL_THE_TIME);
     let ((held, _), _) = tokio::task::block_in_place(|| {
-        super::shell_approvals::watching_gates(&w.wf, &workflow_id, &holding.cancel, || {
+        super::shell_approvals::watching_gates(&workflow_id, &holding.cancel, || {
             holding.decide_outside_allowlist_with_gate_ctx(&call, &outside(&call), &gate, &gate_ctx)
         })
     });
@@ -1035,7 +1038,7 @@ async fn hold_never_puts_a_refused_call_to_a_person() {
     gate.preclassified = Some(classified_as_late(&step.policy, &repo, &call));
 
     let ((decision, _), gated) = tokio::task::block_in_place(|| {
-        super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
+        super::shell_approvals::watching_gates(&workflow_id, &step.cancel, || {
             step.decide_judged_with_gate_ctx(&call, &gate)
         })
     });
@@ -1210,7 +1213,7 @@ async fn outside_allowlist_secret_write_without_worktree_is_hard_refused() {
     let gate_ctx = past_deadline_gate(&holding, &repo, &call);
     let gate = tamma_providers::driver::ApprovalGate::new();
     let ((decision, _), gated) = tokio::task::block_in_place(|| {
-        super::shell_approvals::watching_gates(&w.wf, &workflow_id, &holding.cancel, || {
+        super::shell_approvals::watching_gates(&workflow_id, &holding.cancel, || {
             holding.decide_outside_allowlist_with_gate_ctx(&call, &outside(&call), &gate, &gate_ctx)
         })
     });

@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use common::{git, Harness};
-use serde_json::json;
+use serde_json::{json, Value};
 use tamma_git::repos::FoundRepo;
 use tamma_workflows::engine::StageDef;
 use tamma_workflows::shared_flows::{
-    load, load_dir, outcome, primitive, FlowStamp, FlowVersion, OnGone, RecordSummary,
+    load, load_dir, outcome, primitive, FlowStamp, FlowVersion, Loaded, OnGone, RecordSummary,
     RepoRegistry, DISABLED_EVENT, FOUND_EVENT, REPOS_EVENT,
 };
 
@@ -809,13 +809,45 @@ fn only_triggers_the_flow_declares_start_it_with_their_rules() {
     let h = harness();
     let root = project(&h);
     let (wf, _) = open(&h, &root, false);
-    let refused = wf
-        .shared_flow_run(
-            json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "schedule"}),
+    let start_in = |flows: &Loaded, flow_id: &str, trigger: Value| {
+        wf.shared_flow_run_in(
+            flows,
+            json!({"flow_id": flow_id, "project_id": "proj", "trigger": trigger}),
             "local:test",
         )
-        .unwrap_err();
-    assert!(refused.message.contains("trigger"), "{}", refused.message);
+    };
+    // A name nothing fires is refused whatever the flow: provided, unknown or off.
+    let off = load(&[("broken.flow", "{")]);
+    let provided = wf.shared_flows();
+    for (flows, flow_id) in [
+        (&*provided, SAMPLE),
+        (&*provided, "no.such.flow"),
+        (&off, "broken.flow"),
+    ] {
+        for name in [json!("chat-request"), json!("project-opend")] {
+            let refused = start_in(flows, flow_id, name.clone()).unwrap_err();
+            assert_eq!(
+                refused.message, "nothing fires that trigger",
+                "{flow_id} {name}"
+            );
+        }
+    }
+    // One that is fired, but that the flow does not declare.
+    let one = load(&[(
+        "sample.one",
+        &json!({
+            "id": "sample.one",
+            "version": "1.0.0",
+            "requires": {"engine": ">=1"},
+            "title": "Sample",
+            "description": "A made-up flow for a test.",
+            "triggers": {"person-request": {}},
+            "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}],
+        })
+        .to_string(),
+    )]);
+    let refused = start_in(&one, "sample.one", json!("project-added")).unwrap_err();
+    assert_eq!(refused.message, "this flow does not start on that trigger");
     // A flow nobody provided runs nothing and says it is unavailable.
     let unknown = wf
         .shared_flow_run(

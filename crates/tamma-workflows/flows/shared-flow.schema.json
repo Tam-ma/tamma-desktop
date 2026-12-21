@@ -21,7 +21,16 @@
       "additionalProperties": false,
       "required": ["engine"],
       "properties": {
-        "engine": { "type": "string", "pattern": "^>=[1-9][0-9]*$" }
+        "engine": { "type": "string", "pattern": "^>=[1-9][0-9]*$" },
+        "flows": {
+          "description": "Every flow a step starts (named in the step's flow parameter), with the caret range of versions it takes: ^major.minor or ^major.minor.patch. A run resolves each range when it starts and keeps that version.",
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$" },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^\\^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(\\.(0|[1-9][0-9]*))?$"
+          }
+        }
       }
     },
     "title": { "type": "string", "minLength": 1 },

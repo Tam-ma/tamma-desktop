@@ -201,8 +201,8 @@ fn orc_chat_uses_only_the_governed_toolset() {
                 args: json!({}),
             },
             ToolCall {
-                tool: "mcp.invoke".into(),
-                args: json!({"server": "x", "tool": "y"}),
+                tool: "secret.request".into(),
+                args: json!({"secret_name": "PROD_API_KEY", "purpose": "verify human approval gate"}),
             },
             ToolCall {
                 tool: "task.respond".into(),
@@ -278,15 +278,25 @@ fn orc_chat_uses_only_the_governed_toolset() {
         .unwrap()
         .iter()
         .any(|t| t == "task.respond"));
-    // At dial 70 workflow control is still automated (shipped 70); MCP always needs a human.
-    let mcp = tools["tools"]
+    assert!(tools["excluded"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["name"] == "mcp.invoke")
+        .any(|t| t == "mcp.invoke"));
+    assert!(tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["name"] != "mcp.invoke"));
+    // At dial 75 workflow control is still automated; secret.request always needs a human.
+    let secret_req = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "secret.request")
         .unwrap()
         .clone();
-    assert_eq!(mcp["decision"], "human");
+    assert_eq!(secret_req["decision"], "human");
 }
 
 #[test]

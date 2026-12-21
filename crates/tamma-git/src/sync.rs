@@ -117,6 +117,7 @@ impl Workspace {
             &crate::hygiene::range_changes(&git, wt, Some(&head_before), &target_oid)?,
             crate::hygiene::Guarded::Commit,
         )?;
+        crate::nested::check_merge(&git, wt, &head_before, &target_oid)?;
         let mut cmd = git.cmd(wt);
         if git.configured_identity(wt)?.is_some() {
             cmd = cmd.repository_identity()?;
@@ -127,6 +128,8 @@ impl Workspace {
             .args([
                 "merge",
                 "--no-edit",
+                // As for `integrate`.
+                "--no-autostash",
                 "--no-verify",
                 "--ff",
                 "--end-of-options",

@@ -4,6 +4,8 @@
 //! to the worst case"; `fs.read.secrets`, `fs.write.outside`, `fs.delete.outside`, the three
 //! locked actions and the 44 always-ask actions never drop below 101).
 #![allow(clippy::disallowed_types)]
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
@@ -50,7 +52,7 @@ impl Drop for TestTempDir {
 }
 
 fn ctx() -> MatchContext {
-    MatchContext::for_run("/workspace/worktrees/run-1")
+    walk_budget::for_run("/workspace/worktrees/run-1")
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")
@@ -518,7 +520,7 @@ fn extra_secret_files_pipe_and_windows_runas_and_symlinks() {
         std::fs::write(outside_dir.join("notes.txt"), "private").expect("write notes");
         symlink(&outside_dir, run_dir.join("docs")).expect("symlink docs -> outside");
 
-        let real_ctx = MatchContext::for_run(&run_dir)
+        let real_ctx = walk_budget::for_run(&run_dir)
             .with_project_root(&run_dir)
             .with_home_dir("/home/dev")
             .with_log_fallbacks(false);

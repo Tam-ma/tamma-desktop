@@ -450,7 +450,7 @@ async fn decide_at_dial(
     for (case, r) in calls(&wt) {
         let cancel = CancellationToken::new();
         let (d, gated) = tokio::task::block_in_place(|| {
-            super::shell_approvals::watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+            super::shell_approvals::watching_gates(&row.workflow_id, &cancel, || {
                 decide_tool_call(
                     &workflows,
                     Some(&row),

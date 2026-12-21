@@ -637,3 +637,56 @@ fn qwen_codes_base_url_and_model_are_plain_settings_that_reach_its_agent() {
     assert!(f.state_file().contains("dashscope.example"));
     assert!(!f.state_file().contains(KEY));
 }
+
+/// The hub records the environment it launches the agent with on the turn's execution context
+/// (`record_inherited_env`), for the turn's approval checks: an account's own variable is one
+/// the agent's shell inherits, though this process does not have it.
+#[test]
+fn the_launch_environment_is_recorded_for_the_turns_approval_checks() {
+    let f = Fixture::new();
+    f.hub
+        .register(
+            serde_json::from_value(json!({
+                "instance_id": "work", "driver": "claude", "account": "work",
+                "account_home": "isolated", "models": ["m"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    f.set("work", "LAUNCH_ONLY_SETTING", "launch", false)
+        .unwrap();
+    f.hub
+        .set_chain(
+            serde_json::from_value(json!({"chain": {
+                "id": "brain", "scope": {"role": "implementer"},
+                "entries": [{"instance_id": "work", "model": "m"}]
+            }}))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(std::env::var_os("LAUNCH_ONLY_SETTING"), None);
+    let slot = crate::driver::InheritedEnvSlot::default();
+    let exec = TurnExecutionContext::new(Arc::new(crate::driver::CollectingSink::new()))
+        .with_inherited_env_slot(slot.clone());
+    let r = f
+        .hub
+        .run_turn_streaming(
+            serde_json::from_value(
+                json!({"workflow_id": "wf-env", "role": "implementer", "input": "go"}),
+            )
+            .unwrap(),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    let env = slot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the launch recorded the agent's environment");
+    assert!(env.candidates("PATH").is_some());
+    assert_eq!(
+        env.candidates("LAUNCH_ONLY_SETTING"),
+        Some(vec![Some(std::ffi::OsStr::new("launch"))])
+    );
+}

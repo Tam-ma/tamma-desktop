@@ -1998,10 +1998,12 @@ pub(crate) fn limits_tick(state: &ServerState) -> LimitsTick {
         .is_some_and(|w| w.unprompted_work_allowed().unwrap_or(false));
     if !automation_on {
         hub.recheck_stale_without_model();
+        crate::ipc::usage::refresh_widget_snapshot_file(state);
         return LimitsTick::ReadsOnly;
     }
     hub.recheck_stale();
     crate::ipc::providers::resume_waiting_work(state, &hub);
+    crate::ipc::usage::refresh_widget_snapshot_file(state);
     LimitsTick::Full
 }
 
@@ -2180,6 +2182,7 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod flow_triggers;
     mod watchdog;
 
     /// The drain closes the provider hub: a thread of this daemon still running afterwards (a
