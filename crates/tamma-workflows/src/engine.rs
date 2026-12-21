@@ -8228,10 +8228,19 @@ impl Workflows {
                     .as_ref()
                     .map(|c| c.shared.to_owned())
                     .unwrap_or_else(|| {
-                        format!(
-                            "Step '{}' requested '{}' ({}) outside its allowed tools.",
-                            call.step, call.tool_call, call.action_key,
-                        )
+                        // A card with no summary of its own says whether the call is outside
+                        // the step's allowed tools: a step's own call put to a person is not.
+                        if call.outside_allowlist {
+                            format!(
+                                "Step '{}' requested '{}' ({}) outside its allowed tools.",
+                                call.step, call.tool_call, call.action_key,
+                            )
+                        } else {
+                            format!(
+                                "Step '{}' requested '{}' ({}), one of its allowed tools.",
+                                call.step, call.tool_call, call.action_key,
+                            )
+                        }
                     });
                 let (bm, fresh) = open_bookmark(
                     tx,

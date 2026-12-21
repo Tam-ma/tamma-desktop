@@ -2888,12 +2888,7 @@ fn decide_outside_allowlist_call(
                     .additional
                     .iter()
                     .any(|e| e.refused || e.force_human);
-                if step_allows_writes
-                    && !in_worktree
-                    && is_write_tool
-                    && !any_refused
-                    && !any_floor
-                    && winning.action_id != "fs.write.secrets"
+                if step_allows_writes && !in_worktree && is_write_tool && !any_refused && !any_floor
                 {
                     // Writing step with no managed worktree: never classify an edit to the
                     // person's original checkout as a worktree edit; route it as
@@ -2906,6 +2901,7 @@ fn decide_outside_allowlist_call(
                     )
                 } else if hold_instead(&classified, out_of_time) {
                     call_out_of_time = out_of_time;
+                    summary = file_tool_card(tool, &canonical.input);
                     (
                         held_action(request, winning.action_id),
                         Some(tamma_decide::decision::ALWAYS_HUMAN),
@@ -2923,11 +2919,7 @@ fn decide_outside_allowlist_call(
                     });
                     let (act, lvl) = if !in_worktree && is_write_tool {
                         (
-                            if winning.action_id == "fs.write.secrets" {
-                                winning.action_id
-                            } else {
-                                "fs.write.outside".to_owned()
-                            },
+                            "fs.write.outside".to_owned(),
                             winning.level.max(tamma_decide::decision::ALWAYS_HUMAN),
                         )
                     } else {
@@ -3179,7 +3171,7 @@ fn decide_tool_call_with_preclassified(
                             request,
                             &action,
                             check,
-                            None,
+                            file_tool_card(tool, &canonical.input).as_ref(),
                             started,
                             || refused(&classified_all, why),
                         ),
@@ -3962,32 +3954,27 @@ fn should_retry(
 }
 
 /// Whether a call refused only because a check ran out of time ([`time_is_why`]: nothing
-/// else refuses it) may be put to a person when the run says to hold it: never one that may
-/// write on a step that does not allow writes. A file read, search or listing by its tool
-/// alone never writes; any other call may, when the rules name it a write or can't name it at
-/// all ([`may_write`]). The other floors (a secret, a rule, the floor, a refused entry, a
-/// changed check) already make the refusal not time's. Both paths ask this.
+/// else refuses it) may be put to a person when the run says to hold it. On a step that does
+/// not allow writes, only a call the late check names a read ([`is_read`], each of its
+/// entries, as [`held_action`] puts them): anything else (a command, a git fallback, a call
+/// it could not name) may write, and is refused as out of time. The other floors (a secret, a
+/// rule, the floor, a refused entry, a changed check) already make the refusal not time's.
+/// Both paths ask this.
 fn may_put_to_person(
     step_allows_writes: bool,
     request: &ApprovalRequest,
     decision: &tamma_decide::decision::DecisionRequest,
 ) -> bool {
-    step_allows_writes || tamma_providers::driver::reads_files_only(request) || !may_write(decision)
+    step_allows_writes
+        || decision
+            .action
+            .all_entries()
+            .all(|e| is_read(&held_action(request, e.action_id.clone())))
 }
 
-/// Whether the rules' classification may write: an entry that writes, deletes, or changes a
-/// config or the dependencies, or one they could not name. A check that stopped fails closed
-/// as [`tamma_decide::matrix::UNKNOWN_ACTION`] in place of what the call is, so a copy whose
-/// walk ran out of time (`cp -rL`) is named nothing. A file tool's check walks nothing and
-/// never runs out of time, so its own name needs no check here.
-fn may_write(decision: &tamma_decide::decision::DecisionRequest) -> bool {
-    decision.action.all_entries().any(|e| {
-        e.action_id.starts_with("fs.write")
-            || e.action_id.starts_with("fs.delete")
-            || e.action_id.starts_with("config.")
-            || e.action_id.starts_with("deps.")
-            || e.action_id == tamma_decide::matrix::UNKNOWN_ACTION
-    })
+/// Whether `action_id` is a read: `fs.read` or one of its kinds.
+fn is_read(action_id: &str) -> bool {
+    action_id == "fs.read" || action_id.starts_with("fs.read.")
 }
 
 /// The action a call held because its check ran out of time is put to a person as: what the
@@ -4003,6 +3990,77 @@ fn held_action(request: &ApprovalRequest, named: String) -> String {
     } else {
         named
     }
+}
+
+/// What a held file read, search or listing acts on, as its card shows it the way a command's
+/// card shows the command: the path (`Read`), the pattern and where it searches (`Grep`), the
+/// pattern and, when given, where (`Glob`). `None` for any other tool, or one that names none.
+fn file_tool_target(tool: &str, input: &serde_json::Value) -> Option<String> {
+    let field = |key: &str| input[key].as_str().filter(|v| !v.is_empty());
+    let path = field("file_path").or_else(|| field("path"));
+    let pattern = field("pattern");
+    match tool {
+        "Read" => path.map(str::to_owned),
+        "Grep" => pattern.map(|p| format!("\"{p}\" in {}", path.unwrap_or("."))),
+        "Glob" => pattern.map(|p| match path {
+            Some(path) => format!("{p} in {path}"),
+            None => p.to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+/// The card of a held file read, search or listing ([`file_tool_target`]), hidden as a
+/// command's card is ([`CardText`]).
+fn file_tool_card(tool: &str, input: &serde_json::Value) -> Option<CardText> {
+    let target = file_tool_target(tool, input)?;
+    let local_fmt = format_command_display(&target, redact_secrets, MAX_CARD_COMMAND_CHARS);
+    let shared_fmt = format_command_display(&target, redact_command, MAX_GATE_COMMAND_CHARS);
+    Some(CardText {
+        local: file_tool_card_text(
+            tool,
+            &local_fmt,
+            "Values that look like secrets are hidden.",
+        ),
+        shared: file_tool_card_text(
+            tool,
+            &shared_fmt,
+            "Values that look like secrets, personal details or local folders are hidden.",
+        ),
+        command_local: local_fmt.display,
+        command_local_truncated: local_fmt.omitted,
+        command_shared: shared_fmt.display,
+        command_shared_truncated: shared_fmt.omitted,
+    })
+}
+
+fn file_tool_card_text(tool: &str, fmt: &FormattedCommand, hidden_note: &str) -> String {
+    let what = match tool {
+        "Read" => "read this file",
+        "Grep" => "search the project's files for this",
+        _ => "list the files that match this",
+    };
+    let mut notes = Vec::new();
+    if fmt.omitted > 0 {
+        notes.push(format!(
+            "It is too long to show whole: the last {} characters are not shown.",
+            fmt.omitted
+        ));
+    }
+    if fmt.hidden {
+        notes.push(hidden_note.to_owned());
+    }
+    notes.push("Tamma could not check it in time, so it needs your OK.".to_owned());
+    let cut = if fmt.omitted > 0 {
+        " [… not shown]"
+    } else {
+        ""
+    };
+    format!(
+        "Tamma AI wants to {what}:\n\n{}{cut}\n\n{}",
+        fmt.prefix,
+        notes.join("\n\n")
+    )
 }
 
 /// The card title of a call held for a person because a check of it ran out of time.

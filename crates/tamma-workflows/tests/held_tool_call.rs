@@ -2523,6 +2523,53 @@ fn notes_once_stored(
     found
 }
 
+/// A held call put to a person with no card of its own: the card's text says whether the call
+/// is outside the step's allowed tools, and a step's own call is not.
+#[test]
+fn a_held_ask_without_a_card_says_whether_the_call_is_outside_the_allowed_tools() {
+    for outside_allowlist in [true, false] {
+        let h = Harness::new();
+        let wf = Arc::new(h.open());
+        wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        let row = start_running_workflow(&h, &wf);
+
+        let wf_worker = wf.clone();
+        let row_worker = row.clone();
+        let handle = std::thread::spawn(move || {
+            let call = HeldToolCall {
+                outside_allowlist,
+                ..above_dial("held-ask-text")
+            };
+            wf_worker
+                .authorize_held_tool_call(Some(&row_worker), &call, || false)
+                .unwrap()
+        });
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let task = loop {
+            let inbox = wf
+                .task_inbox(json!({"workflow_id": row.workflow_id}))
+                .unwrap();
+            let list = inbox["tasks"].as_array().unwrap();
+            if let Some(t) = list.iter().find(|t| t["action_key"] == "shell.run.local") {
+                break t.clone();
+            }
+            assert!(Instant::now() < deadline, "the ask never appeared");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let summary = task["summary"].as_str().unwrap();
+        assert!(summary.contains("'Bash'"), "{summary}");
+        assert_eq!(
+            summary.contains("outside its allowed tools"),
+            outside_allowlist,
+            "{summary}"
+        );
+        respond(&wf, &task, "reject", json!({}));
+        handle.join().unwrap();
+    }
+}
+
 fn hard_refusal(key: &str) -> HeldToolCall<'_> {
     HeldToolCall {
         hard_refusal: Some("Refused: secret file"),

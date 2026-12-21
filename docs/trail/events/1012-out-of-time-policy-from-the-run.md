@@ -37,10 +37,17 @@ was.
   Otherwise one hold writes two escalation rows.
 - Retry only when time alone refuses, and only when the first try had less than the full
   budget. A rule or secret refusal doesn't need a second look.
-- A late check names its call `unknown` (`UNKNOWN_ACTION`, level 101), and that is not
-  `is_unknown()`. A hold has to put a late read as the read it is (`fs.read`). Otherwise the
-  held recorder refuses `unknown` with no card. A floor has to count `unknown` as a possible
-  write.
+- A late check often leaves only `unknown` (`UNKNOWN_ACTION`, level 101), which is not
+  `is_unknown()`, but not always: a late `chmod -R -L` still names its write. A hold has to
+  put a late read as the read it is (`fs.read`); otherwise the held recorder refuses
+  `unknown` with no card.
+- On a step that doesn't write, a floor that lists write names misses what the late check
+  can't name (`shell.run`, git fallbacks, `unknown`). Allow only known reads instead.
+- A card put to a person says what the call acts on: a held search shows its pattern and
+  where, as a command's card shows the command. Its fallback text must not call a step's own
+  tool "outside its allowed tools".
+- Deadlines are read by the link walk, the folder walk, the git config and refs reads, and the
+  git index scan.
 - Pick a test input that really reaches the route. `sed -i` and `rm -rf` never run out of
   time; only commands that follow links through a folder do. The old inputs tested a
   precondition that never held.

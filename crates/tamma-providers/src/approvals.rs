@@ -22,6 +22,7 @@ use tamma_decide::{
         is_sensitive_path, scan_search_dir_for_protection, shell_part_argvs, shell_plain_list,
         shell_without_data_heredocs, shipped_matrix, ActionVerb, ActionWhere, Classification,
         CommandMap, MatchContext, PartDecision, ShippedLevels, ToolCall, SHELL_OPAQUE,
+        UNKNOWN_ACTION,
     },
     netscan::NET_REFUSED,
     Answer, ApprovalState, Candidate, DecisionEngine, DecisionMode, DecisionPoint, DecisionState,
@@ -702,7 +703,7 @@ impl ReadPolicy {
                                     matrix,
                                     &match_ctx,
                                     &ToolCall::ActionId {
-                                        id: "unknown".into(),
+                                        id: UNKNOWN_ACTION.into(),
                                     },
                                 );
                             }
@@ -809,7 +810,7 @@ impl ReadPolicy {
                         matrix,
                         &match_ctx,
                         &ToolCall::ActionId {
-                            id: "unknown".into(),
+                            id: UNKNOWN_ACTION.into(),
                         },
                     );
                     stricter_classification(fallback, raw_cls)
@@ -1676,7 +1677,8 @@ impl ReadPolicy {
         };
         if read.reason != tamma_decide::matrix::ACTION_MISSING
             || read.level >= tamma_decide::decision::ALWAYS_HUMAN
-            || matches!(read.action_id.as_str(), "unknown" | "shell.opaque")
+            || read.action_id == UNKNOWN_ACTION
+            || read.action_id == SHELL_OPAQUE
             || read.raised_by.is_some()
             || read.command != *program
         {
@@ -3836,7 +3838,7 @@ fn shell_stays_in_folder(cls: &Classification) -> bool {
     !cls.action_missing()
         && shell_part_ids(cls).into_iter().all(|id| {
             id != SHELL_OPAQUE
-                && id != "unknown"
+                && id != UNKNOWN_ACTION
                 // A fixed toolchain location or version (`node --version`, `which -a node`,
                 // `ls ~/.nvm/versions/node`): a read outside that names nothing of the person's
                 // own ([`RUN_READS`]). It never stops a line from staying in the folder.
