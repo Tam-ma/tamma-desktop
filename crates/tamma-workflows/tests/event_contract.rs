@@ -312,8 +312,8 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
                 args: json!({}),
             },
             ToolCall {
-                tool: "mcp.invoke".into(),
-                args: json!({}),
+                tool: "secret.request".into(),
+                args: json!({"secret_name": "DEPLOY_TOKEN", "purpose": "contract test"}),
             },
             ToolCall {
                 tool: "nope".into(),
