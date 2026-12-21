@@ -372,10 +372,25 @@ pub struct WorkflowState {
     /// the shipped levels never take. Not in a shipped build.
     #[cfg(feature = "test-fixtures")]
     blocked_actions_for_tests: Mutex<std::collections::HashSet<String>>,
+    /// Test harnesses only: actions whose gate asks the person whatever the policy says. Not
+    /// in a shipped build.
+    #[cfg(feature = "test-fixtures")]
+    asked_actions_for_tests: Mutex<std::collections::HashSet<String>>,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
     pub(crate) project_repos: Mutex<Option<ProjectRepos>>,
+    /// The project repository list the `repos.record` step writes to (installed by the host).
+    pub(crate) repo_registry: Mutex<Option<Arc<dyn crate::shared_flows::RepoRegistry>>>,
+    /// Held while a shared flow's start checks for a run and starts one: two triggers at once
+    /// start one run.
+    pub(crate) shared_flow_starts: Mutex<()>,
+    /// The shared flow definitions the host provided ([`Self::set_shared_flows`]): none until
+    /// it does, and the app ships none of its own.
+    pub(crate) shared_flows: Mutex<Arc<crate::shared_flows::Loaded>>,
+    /// The shared flows (id, version) already reported off by this process: said once each.
+    pub(crate) shared_flows_reported_off:
+        Mutex<std::collections::BTreeSet<(String, Option<String>)>>,
     /// Projects and threads for the hand-off tools (installed by the host).
     pub(crate) project_host: Mutex<Option<Arc<dyn crate::handoff::ProjectHost>>>,
     pub(crate) project_config: Mutex<Option<ProjectConfig>>,
@@ -492,12 +507,18 @@ impl Workflows {
             caller_test_command_confirmed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-fixtures")]
             blocked_actions_for_tests: Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "test-fixtures")]
+            asked_actions_for_tests: Mutex::default(),
             project_config: Mutex::new(None),
             test_command_store: Mutex::new(None),
             role_prompts: Mutex::new(None),
             project_folder: Mutex::new(None),
             registered_project: Mutex::new(None),
             project_repos: Mutex::new(None),
+            repo_registry: Mutex::new(None),
+            shared_flow_starts: Mutex::new(()),
+            shared_flows: Mutex::default(),
+            shared_flows_reported_off: Mutex::default(),
             project_host: Mutex::new(None),
             kicker: Mutex::new(None),
             delayed_kicker: Mutex::new(None),
@@ -741,6 +762,19 @@ impl Workflows {
     #[cfg(feature = "test-fixtures")]
     pub fn block_action_for_tests(&self, action_key: &str) {
         lock(&self.blocked_actions_for_tests).insert(action_key.to_owned());
+    }
+
+    /// Test harnesses only: a step's gate for `action_key` asks the person from now on, so a
+    /// run of it waits (see [`Self::asked_for_tests`]).
+    #[cfg(feature = "test-fixtures")]
+    pub fn ask_person_for_tests(&self, action_key: &str) {
+        lock(&self.asked_actions_for_tests).insert(action_key.to_owned());
+    }
+
+    /// Whether a test harness made the gate for `action_key` ask the person.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn asked_for_tests(&self, action_key: &str) -> bool {
+        lock(&self.asked_actions_for_tests).contains(action_key)
     }
 
     /// Test harnesses only: answer a run's wait as the Orchestrator does through
@@ -1011,6 +1045,20 @@ impl Workflows {
         self.store.flush()
     }
 
+    /// Test-only: a slow bounded read, as on a loaded machine. Another thread holds the bounded
+    /// reads' connection for `hold` from the moment this returns.
+    #[cfg(feature = "test-fixtures")]
+    pub fn hold_bounded_reads_for_tests(&self, hold: Duration) {
+        let store = Arc::clone(&self.store);
+        let (held, is_held) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _conn = lock(&store.bounded_conn);
+            let _ = held.send(());
+            std::thread::sleep(hold);
+        });
+        let _ = is_held.recv();
+    }
+
     /// Test-only: holds the held-record writer (a stop before the record is written).
     #[cfg(feature = "test-fixtures")]
     pub fn pause_held_records_for_tests(&self, paused: bool) {
@@ -1033,6 +1081,13 @@ impl Workflows {
     #[cfg(feature = "test-fixtures")]
     pub fn fail_held_decision_commits_for_tests(&self, fail: bool) {
         self.store.held.set_fail_commits_for_tests(fail);
+    }
+
+    /// Test-only: makes the rules' own commit of a held decision fail, while the denial written
+    /// after it (`record_held_denial`) still commits.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fail_held_rules_commits_for_tests(&self, fail: bool) {
+        self.store.held.set_fail_rules_commits_for_tests(fail);
     }
 
     /// Test-only: held-decision notes the injected note failure refused so far.

@@ -103,6 +103,33 @@ Shepherd rulings on the re-review at `e1b77291a`:
     read on every word; an indirect setter after an `unset` ends every removal.
 11. `GIT_SSH` is refused as an account's variable, like `GIT_SSH_COMMAND`. `GIT_EDITOR` and
     `GIT_SEQUENCE_EDITOR` stay allowed.
+12. Review at `169d2c86f` (shepherd rulings): `home_tainted` stays out of the global git config
+    cache key. Today it changes no level there: a global config that fails closed only lowers
+    a remote to inside or local, never raises it to outside. TAM-133's fix adds it. The
+    part-by-part pass reads each part without what an earlier `unset` surely removed, by the
+    whole-command pass's rule; its repeat cache keys on that too. An `eval` of more than plain
+    commands counts as a shell of its own for `unset`. The part levels are read on their own
+    (the read lowering in `approvals`, `test_command`'s acceptance), so the parts are trusted
+    only for a line in the simple subset with no shell flattened into it: that invariant is the
+    guard. The Codex read check's no-live-policy fallback is built by
+    `codex_read_fallback_policy`; a gate test shows the gate reads the turn's recorded
+    environment (a name the line sets for itself is local only while the shell doesn't inherit
+    it), with a positive control one level down on the policy itself. A held call whose decision
+    could not be read or saved is denied with its denial written; when the store refuses that
+    write too, the WARN says so (before, it was denied with no row and no log).
+    `tool_allowlist::classify` and `is_pure_read_codex_shell` had no caller and are gone.
+13. Cross-model security review caught three `unset`/`eval` bypasses, all fixed:
+    - Flattened `eval` inside a conditional or nested context (`sep != ";" || self.cond > 0`)
+      sets `Flat::nested_shell = true`, so `false && eval 'unset GIT_CONFIG_GLOBAL'; git fetch gl`
+      cannot drop its `&&` separator and act as an unconditional `unset`.
+    - `names_surely_unset_before`'s line-wide drop list now includes `source`, `.`, `eval`,
+      `alias`, `shopt`, and `trap` so opaque shell-state commands before `unset` cannot mark a
+      variable read-only or override `unset`, and `sets_unspelled` treats `printf` format
+      specifiers (`%n`), `getopts`, and `let` as indirect variable setters.
+    - `rc_env_paths` (`CURL_HOME`, `WGETRC`) and `git_config_files_for_env` (`XDG_CONFIG_HOME`)
+      check `env.candidates(name)?` first (so `InheritedEnv::unknown()` stays fail-closed even
+      when `HOME`/`USERPROFILE` are unset) and only skip those variables when `shell_homes` is
+      non-empty and differs from `home_dir`, so `unset HOME` / `env -u HOME` never hides them.
 
 ## What we learned
 - The map's own examples were checked against tammad's environment. With `line` set, the
@@ -162,6 +189,23 @@ Shepherd rulings on the re-review at `e1b77291a`:
   variable and the second, which still inherits it, was scored on that. The cached rules are now
   used only for the same environment and folder. When an input becomes per-command, look at every
   cache that outlives one command.
+- Three tests this PR added had never run before review: `cargo test --workspace` stops at the
+  first failing test binary, so on Linux nothing after `tamma-decide` ran. Each failed for its
+  own reason once it ran: a program from a variable is not read as git, a long uppercase name
+  is never local, and a variable the line never assigns (`cat "${T}README.md"`) is never a pure
+  read, whatever the environment. The last was first blamed on the gate's 15 ms walk budget
+  (#991); running it locally showed it fails every time. When a run stops early, list what it
+  never reached before calling the rest green, and run a failure before naming its cause.
+- That fix exposed a second reader of the line's environment: the part-by-part pass read every
+  part with the line's environment, so `unset GIT_CONFIG_GLOBAL; git fetch gl` was 85 in the
+  whole-command pass and raised to 101 by its fetch part (`fs.write.outside`, matched by
+  fallback). The old one-slot cache hid it by reusing the rules read without the variable. A
+  per-command input must reach every pass that reads the command, not only the first.
+- Flattening drops structure: an `eval` of a compound script loses its brackets and keywords
+  once flattened, so the `unset` rule now treats such an `eval` as a nested shell. Found while
+  asking whether a guard on the joined text could ever fire. A rule that reads flattened parts
+  must know what the flattening threw away, and "the parts only raise the level" was not true:
+  other code decides from the part levels.
 - A held `git commit` is refused by the rules (101) before the commit guard is asked, so a test
   that only sends one passes with the guard broken. `held_inherited_env` starts past the rules
   (an answer worked out beforehand, a recorded allow) and keeps a control that is allowed.
@@ -185,4 +229,10 @@ Shepherd rulings on the re-review at `e1b77291a`:
   `empty_known()` for a shell on another computer.
 - Conservative by design (shepherd ruling): `assignment_is_local` and the tracked-files listing
   do not see an earlier `unset`/`env -u` on the line, and `export -n NAME` is not read. Both can
-  only make Tamma more cautious.
+  only make Tamma more cautious. On Windows a removal (`env -u`, `unset`) takes the exact
+  spelling only, so `unset git_dir` leaves an inherited `GIT_DIR` weighed (item 7 above).
+- TAM-133 (https://linear.app/hamzalabs/issue/TAM-133): after `HOME=` on a line, git's global
+  config is still read from the real home (`git_config_files_for_env` ignores `home_tainted`).
+- Intended: the verify gate's `check_policy` reads tammad's environment. A check runs from an
+  emptied environment that gets back only some of tammad's variables, so tammad's set holds all
+  the check could inherit and can only over-ask.

@@ -67,6 +67,7 @@ mod review_history;
 pub mod role_prompts;
 pub mod schedule;
 pub mod service;
+pub mod shared_flows;
 pub mod spec_docs;
 pub mod status_answer;
 pub mod status_fix_stale;
@@ -79,6 +80,7 @@ pub(crate) mod ux_design;
 mod ux_markup;
 pub mod visual_verify;
 pub mod watch;
+pub mod worktree_flow;
 
 pub use error::{Result, WorkflowError};
 pub use events::{null_sink, store_sink, EventSink, WorkflowEvent};

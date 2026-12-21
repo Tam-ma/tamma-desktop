@@ -307,6 +307,14 @@ pub enum StageDef {
         stage_id: String,
         op: crate::repo_hygiene::LocalOp,
     },
+    /// A step of a shared local flow (see [`crate::shared_flows`]): one primitive action with
+    /// the parameters the flow definition gives it. The action enforces its own floors.
+    Action {
+        stage_id: String,
+        action: String,
+        #[serde(default)]
+        params: Value,
+    },
 }
 
 impl StageDef {
@@ -317,7 +325,8 @@ impl StageDef {
             StageDef::Implement { stage_id, .. }
             | StageDef::VisualVerify { stage_id, .. }
             | StageDef::Effect { stage_id, .. }
-            | StageDef::Local { stage_id, .. } => stage_id,
+            | StageDef::Local { stage_id, .. }
+            | StageDef::Action { stage_id, .. } => stage_id,
         }
     }
 
@@ -326,6 +335,9 @@ impl StageDef {
         match self {
             StageDef::Lifecycle { .. } => false,
             StageDef::Local { op, .. } => op.mutating(),
+            StageDef::Action { action, .. } => {
+                crate::shared_flows::primitive(action).is_none_or(|p| p.mutating)
+            }
             _ => true,
         }
     }
@@ -342,6 +354,8 @@ impl StageDef {
             StageDef::VisualVerify { .. } => crate::visual_verify::ACTION_VISUAL_VERIFY.into(),
             StageDef::Effect { action_key, .. } => action_key.clone(),
             StageDef::Local { op, .. } => op.action_key().into(),
+            StageDef::Action { action, .. } => crate::shared_flows::primitive(action)
+                .map_or_else(|| format!("shared-flow:{action}"), |p| p.action_key.into()),
         }
     }
 
@@ -375,7 +389,7 @@ impl StageDef {
             }
             StageDef::VisualVerify { .. } => crate::visual_verify::VISUAL_VERIFY_EXECUTOR.into(),
             StageDef::Effect { .. } => "forge".into(),
-            StageDef::Local { .. } => "Tamma".into(),
+            StageDef::Local { .. } | StageDef::Action { .. } => "Tamma".into(),
         }
     }
 }
@@ -433,7 +447,7 @@ impl WorkflowDefinition {
                         add(r, &mut roles);
                     }
                 }
-                StageDef::Effect { .. } | StageDef::Local { .. } => {}
+                StageDef::Effect { .. } | StageDef::Local { .. } | StageDef::Action { .. } => {}
             }
         }
         // The design step for interface work joins a run before code is written.
@@ -445,7 +459,10 @@ impl WorkflowDefinition {
 }
 
 pub(crate) fn local_only(stages: &[StageDef]) -> bool {
-    !stages.is_empty() && stages.iter().all(|s| matches!(s, StageDef::Local { .. }))
+    !stages.is_empty()
+        && stages
+            .iter()
+            .all(|s| matches!(s, StageDef::Local { .. } | StageDef::Action { .. }))
 }
 
 /// A versioned catalog entry.
@@ -2146,9 +2163,10 @@ fn stage_actor(stage: &StageDef) -> (&'static str, Option<&str>) {
         // developer), each named on its own turns, so the stage names none.
         StageDef::Implement { .. } => ("agent", None),
         StageDef::Cloud { .. } => ("cloud", None),
-        StageDef::VisualVerify { .. } | StageDef::Effect { .. } | StageDef::Local { .. } => {
-            ("tamma", None)
-        }
+        StageDef::VisualVerify { .. }
+        | StageDef::Effect { .. }
+        | StageDef::Local { .. }
+        | StageDef::Action { .. } => ("tamma", None),
     }
 }
 
@@ -2445,11 +2463,22 @@ impl Workflows {
 
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, false, None)
+        self.start_workflow(raw, principal, false, None, None)
     }
 
     pub(crate) fn start_with_approved_lint(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, true, None)
+        self.start_workflow(raw, principal, true, None, None)
+    }
+
+    /// Starts the shared flow `flow`, from the definitions the caller provided;
+    /// [`crate::Workflows::shared_flow_run`] is its only caller.
+    pub(crate) fn start_shared_flow(
+        &self,
+        raw: Value,
+        principal: &str,
+        flow: WorkflowDefinition,
+    ) -> Result<Value> {
+        self.start_workflow(raw, principal, false, None, Some(flow))
     }
 
     /// A start a Tamma turn makes on its own (#529): refused, in the start's own transaction,
@@ -2461,7 +2490,7 @@ impl Workflows {
         principal: &str,
         thread: &str,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, true, Some(thread))
+        self.start_workflow(raw, principal, true, Some(thread), None)
     }
 
     /// [`Self::workflow_start`] refused the same way while `thread` has an open requirements
@@ -2472,7 +2501,7 @@ impl Workflows {
         principal: &str,
         thread: &str,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, false, Some(thread))
+        self.start_workflow(raw, principal, false, Some(thread), None)
     }
 
     fn start_workflow(
@@ -2481,8 +2510,18 @@ impl Workflows {
         principal: &str,
         approved_proposal: bool,
         unless_open_on: Option<&str>,
+        shared_flow: Option<WorkflowDefinition>,
     ) -> Result<Value> {
         let mut p: StartParams = parse(raw)?;
+        // A shared flow starts only through `workflow.shared.run`, which checks its trigger and
+        // its rule; no other start (a person's, a turn's, a schedule's) can run one.
+        if shared_flow.is_none() && self.shared_flows().knows(&p.definition_id) {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "WORKFLOW.SHARED_FLOW.START",
+                "A shared flow starts only through workflow.shared.run.",
+            ));
+        }
         p.context = p.context.map(|context| context.sanitize_and_bound());
         // The chat's settled questions come only from the Orchestrator's own read of the
         // person's messages (an approved or automated start). A direct start's caller (a CLI,
@@ -2493,7 +2532,11 @@ impl Workflows {
             }
         }
         let normalized = serde_json::to_value(&p)?;
-        let def = definition(&p.definition_id).ok_or_else(|| {
+        let def = match shared_flow {
+            Some(flow) => Some(flow),
+            None => definition(&p.definition_id),
+        };
+        let def = def.ok_or_else(|| {
             WorkflowError::coded(
                 tamma_core::ErrorCode::InvalidParams,
                 "WORKFLOW.DEFINITION.UNKNOWN",
@@ -2903,6 +2946,7 @@ impl Workflows {
                             StageDef::VisualVerify { .. } => "visual_verify",
                             StageDef::Effect { .. } => "effect",
                             StageDef::Local { .. } => "local",
+                            StageDef::Action { .. } => "action",
                         },
                         "action_key": s.action_key(),
                         "state": state,
@@ -3188,8 +3232,17 @@ impl Workflows {
                     "waiting_on": waiting_on(w, tasks, coding.as_ref()), "coding": coding,
                 }));
             }
+            // The shared flows the host provided are listed too, each once, at the version a
+            // start runs; a plain start refuses them.
+            // One that runs inside a checkout is not a run, so it is left out.
+            let shared = self.shared_flows();
+            let as_runs = shared
+                .all_startable()
+                .into_iter()
+                .filter(|f| f.runs == crate::shared_flows::Runs::Workflow);
             let definitions: Vec<Value> = catalog()
                 .into_iter()
+                .chain(as_runs.map(crate::shared_flows::SharedFlow::definition))
                 .map(|d| json!({"id": d.id, "version": d.version, "title": d.title, "description": d.description, "stages": d.stages.iter().map(StageDef::id).collect::<Vec<_>>()}))
                 .collect();
             Ok(json!({"workflows": rows, "definitions": definitions}))
@@ -5382,7 +5435,14 @@ impl Workflows {
         // A local step runs no model and changes nothing without its own approval step.
         let gated = match gated {
             None if matches!(stage, StageDef::Local { .. }) => None,
-            None => self.tutorial_hold(wf, stage.id())?,
+            // A shared flow's step runs no model either; a mutating one asks through its
+            // action's own gate.
+            None => match &stage {
+                StageDef::Action {
+                    stage_id, action, ..
+                } => self.shared_flow_gate(wf, stage_id, action)?,
+                _ => self.tutorial_hold(wf, stage.id())?,
+            },
             held => held,
         };
         // Open points in the approved requirements: the person answers them before planning,
@@ -5654,6 +5714,11 @@ impl Workflows {
                     self.run_effect(wf, stage_id, action_key)?
                 }
                 StageDef::Local { stage_id, op } => self.run_local(wf, stage_id, *op)?,
+                StageDef::Action {
+                    stage_id,
+                    action,
+                    params,
+                } => self.run_shared_action(wf, stage_id, action, params)?,
             }
         };
         let now = self.now();
@@ -7573,6 +7638,42 @@ pub struct HeldToolCall<'a> {
     pub decision_key: Option<&'a str>,
 }
 
+/// The decision row of `decision_key`, if one is decided: `escalated` (asked and not answered
+/// yet) has nothing to recover.
+fn held_decision_row(c: &Connection, decision_key: &str) -> Result<Option<HeldToolDecision>> {
+    let row: Option<(String, String, Option<String>, i64)> = c
+        .prepare_cached(
+            "SELECT state, decider, reason, decision_ms
+                 FROM held_tool_decisions
+                 WHERE decision_key = ?1",
+        )?
+        .query_row([decision_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let Some((state, decider_raw, reason, ms_raw)) = row else {
+        return Ok(None);
+    };
+    let decision_ms = u64::try_from(ms_raw).unwrap_or(0);
+    let decider = match decider_raw.as_str() {
+        "user" => "user",
+        _ => "rules",
+    };
+    match state.as_str() {
+        "proceed" => Ok(Some(HeldToolDecision::Allow {
+            decider,
+            decision_ms,
+        })),
+        "refuse" | "expired" => Ok(Some(HeldToolDecision::Deny {
+            decider,
+            reason: reason.unwrap_or_else(|| "Denied by durable orchestrator decision.".to_owned()),
+            decision_ms,
+        })),
+        // `escalated`: asked and not answered yet, so nothing to recover.
+        _ => Ok(None),
+    }
+}
+
 /// How a held tool call was denied without a decision of the rules or the person, for its
 /// terminal row ([`Workflows::record_held_denial`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7617,61 +7718,42 @@ impl Workflows {
         if decision_key.is_empty() {
             return Ok(None);
         }
-        // An allow the rules gave whose record is still queued: the answer stands.
-        if let Some(decision_ms) = self.store_arc().held.pending(decision_key) {
-            return Ok(Some(HeldToolDecision::Allow {
-                decider: "rules",
-                decision_ms,
-            }));
+        if let Some(queued) = self.queued_held_allow(decision_key) {
+            return Ok(Some(queued));
         }
         let key_owned = decision_key.to_owned();
-        let found = self.read_bounded(deadline, move |c| {
-            use rusqlite::OptionalExtension;
-            let row: Option<(String, String, Option<String>, i64)> = c
-                .prepare_cached(
-                    "SELECT state, decider, reason, decision_ms
-                     FROM held_tool_decisions
-                     WHERE decision_key = ?1",
-                )?
-                .query_row([&key_owned], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })
-                .optional()?;
-            let Some((state, decider_raw, reason, ms_raw)) = row else {
-                return Ok(None);
-            };
-            let decision_ms = u64::try_from(ms_raw).unwrap_or(0);
-            let decider = match decider_raw.as_str() {
-                "user" => "user",
-                _ => "rules",
-            };
-            match state.as_str() {
-                "proceed" => Ok(Some(HeldToolDecision::Allow {
-                    decider,
-                    decision_ms,
-                })),
-                "refuse" | "expired" => Ok(Some(HeldToolDecision::Deny {
-                    decider,
-                    reason: reason
-                        .unwrap_or_else(|| "Denied by durable orchestrator decision.".to_owned()),
-                    decision_ms,
-                })),
-                // `escalated`: asked and not answered yet, so nothing to recover.
-                _ => Ok(None),
-            }
-        })?;
+        let found = self.read_bounded(deadline, move |c| held_decision_row(c, &key_owned))?;
         Ok(found.flatten())
     }
 
-    /// Convenience wrapper around [`Self::lookup_held_tool_decision_until`] with a 250 ms bound.
-    pub fn lookup_held_tool_decision(
+    /// An allow the rules gave whose record is still queued: the answer stands.
+    fn queued_held_allow(&self, decision_key: &str) -> Option<HeldToolDecision> {
+        let decision_ms = self.store_arc().held.pending(decision_key)?;
+        Some(HeldToolDecision::Allow {
+            decider: "rules",
+            decision_ms,
+        })
+    }
+
+    /// Test-only: the held decision of `decision_key`, as
+    /// [`Self::lookup_held_tool_decision_until`] reads it, but waiting up to 30 s for the read.
+    /// A read that does not finish by then is an error, never "no decision".
+    #[cfg(feature = "test-fixtures")]
+    pub fn held_tool_decision_for_tests(
         &self,
         decision_key: &str,
     ) -> Result<Option<HeldToolDecision>> {
-        self.lookup_held_tool_decision_until(
-            decision_key,
-            std::time::Instant::now() + std::time::Duration::from_millis(250),
-        )
+        if let Some(queued) = self.queued_held_allow(decision_key) {
+            return Ok(Some(queued));
+        }
+        let key_owned = decision_key.to_owned();
+        self.read_bounded(
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            move |c| held_decision_row(c, &key_owned),
+        )?
+        .ok_or_else(|| {
+            WorkflowError::internal("the held tool-call decision was not read within 30 s")
+        })
     }
 
     /// Decides a pre-execution tool call held outside a step's `allowed_tools` allowlist using
@@ -8011,7 +8093,7 @@ impl Workflows {
             Wait(String),
         }
         let store = self.store_arc();
-        let step = store.held.injected_commit_failure().and_then(|()| {
+        let step = store.held.injected_rules_commit_failure().and_then(|()| {
             self.tx_commit_or_rollback_deferred_flush(|tx| {
                 if cancelled() {
                     return Ok(TxOutcome::Rollback(()));
@@ -9334,6 +9416,9 @@ impl Workflows {
             None => self.read(|c| crate::policy::decide(c, action_key))?,
             Some(level) => self.read(|c| crate::policy::decide_at_level(c, action_key, level))?,
         };
+        // A shipped build has no test hook here: no branch and no lock.
+        #[cfg(feature = "test-fixtures")]
+        let force_human = force_human || self.asked_for_tests(action_key);
         if force_human && resolved.decision == Decision::Automated {
             resolved.decision = Decision::Human;
             resolved.always_escalate = true;

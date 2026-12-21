@@ -49,6 +49,33 @@ pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     Ok(real)
 }
 
+/// The lines (from 1) of Rust `source` that canonicalize a path some way other than
+/// [`canonicalize`]: `std::fs::canonicalize` (or any `fs::canonicalize`, called or brought in
+/// by `use`) and `Path::canonicalize()`. Both give `\\?\C:\..` on Windows, which never equals
+/// the form [`canonicalize`] gives, so a module that compares paths checks its own source with
+/// this in a test. Text after `//` is not looked at.
+pub fn other_canonicalizers(source: &str) -> Vec<usize> {
+    let word = "canonicalize";
+    let method = format!(".{word}(");
+    let from_fs = format!("fs::{word}");
+    let mut found = Vec::new();
+    let mut in_fs_braces = false;
+    for (n, line) in source.lines().enumerate() {
+        let code = line.split_once("//").map_or(line, |(code, _)| code);
+        in_fs_braces |= code.contains("fs::{");
+        if code.contains(&method)
+            || code.contains(&from_fs)
+            || (in_fs_braces && code.contains(word))
+        {
+            found.push(n + 1);
+        }
+        if code.contains('}') {
+            in_fs_braces = false;
+        }
+    }
+    found
+}
+
 /// `look()`, a look at the disk about `path` of the given `kind`, taken once while a
 /// [`DiskScope`] is open on this thread (each later ask gets the same answer until it closes),
 /// and every time when none is.
@@ -380,6 +407,30 @@ pub fn is_macos_tcc_protected_tmpdir(tmpdir: &Path, home: Option<&Path>) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_canonicalizers_finds_every_other_way_in() {
+        let word = "canonicalize";
+        let source = [
+            format!("let a = tamma_core::paths::{word}(p)?;"),
+            format!("let b = {word}(p)?;"),
+            format!("let c = std::fs::{word}(p)?;"),
+            format!("let d = p.{word}()?;"),
+            format!("use std::fs::{word};"),
+            format!("use std::fs::{{self, {word}}};"),
+            "use std::fs::{".to_owned(),
+            format!("    {word},"),
+            "};".to_owned(),
+            format!("let e = tokio::fs::{word}(p).await?;"),
+            format!("// std::fs::{word} gives the other form"),
+            format!("let f = {word}(p)?; // not p.{word}()"),
+            "use std::fs::{self, File};".to_owned(),
+            format!("let g = {word}(p)?;"),
+        ]
+        .join("\n");
+        assert_eq!(other_canonicalizers(&source), [3, 4, 5, 6, 8, 10]);
+        assert!(other_canonicalizers("").is_empty());
+    }
 
     #[test]
     fn creates_private_root_and_layout() {

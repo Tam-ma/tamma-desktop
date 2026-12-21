@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -757,6 +757,33 @@ fn migrate_20(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 21: what a shared flow's `repos.find` step found, read by its `repos.record` step.
+/// Local only: paths and remote addresses never leave this table except into the host's
+/// project repository list.
+fn migrate_21(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS repos_found (
+            workflow_id TEXT NOT NULL,
+            rel TEXT NOT NULL,
+            path TEXT NOT NULL,
+            repo_id TEXT NOT NULL,
+            default_branch TEXT,
+            remote_url TEXT,
+            PRIMARY KEY (workflow_id, rel)
+        );
+        -- However a discovery run ends (finished, failed or cancelled), the folders it found
+        -- are not kept: the project's own list holds what was recorded. A run row is never
+        -- deleted (runs are kept as history), so ending is the only way out.
+        CREATE TRIGGER IF NOT EXISTS repos_found_ended
+        AFTER UPDATE OF status ON workflows
+        WHEN NEW.status NOT IN ('running', 'waiting', 'escalated', 'pending')
+        BEGIN
+            DELETE FROM repos_found WHERE workflow_id = NEW.workflow_id;
+        END;",
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -778,6 +805,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (18, migrate_18),
     (19, migrate_19),
     (20, migrate_20),
+    (21, migrate_21),
 ];
 
 /// Opens (creating if needed) and migrates the database.
@@ -1149,6 +1177,43 @@ mod tests {
                 "expected outbox_side_quests partial index with no table scan for {event_type}:\n{lookup_plan}"
             );
         }
+    }
+
+    /// Main's schema 20 (the held tool decisions) gains the found repositories at 21 and keeps
+    /// its rows. The file is made by main's own steps, not by taking 21 off a newer one.
+    #[test]
+    fn schema_20_gains_the_found_repositories_and_keeps_the_held_decisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let mut conn = Connection::open(&path).unwrap();
+        for (target, migrate) in MIGRATIONS.iter().filter(|(v, _)| *v <= 20) {
+            let tx = conn.transaction().unwrap();
+            migrate(&tx, "2026-12-01T00:00:00Z").unwrap();
+            set_version(&tx, *target).unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute(
+            "INSERT INTO held_tool_decisions (decision_key, state, decider, decision_ms, updated_at)
+             VALUES ('k1', 'proceed', 'rules', 3, 'now')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), 20);
+        assert!(!has(&conn, "repos_found"));
+        drop(conn);
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert!(backup_path(&path, 20).exists());
+        assert!(has(&conn, "repos_found"));
+        assert!(has(&conn, "repos_found_ended"));
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM held_tool_decisions WHERE decision_key = 'k1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "proceed");
     }
 
     #[test]

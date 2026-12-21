@@ -3963,7 +3963,19 @@ fn names_surely_unset_before(parts: &[(String, SegmentSep)]) -> Vec<Vec<String>>
             words(p).iter().any(|w| {
                 matches!(
                     base(w).as_str(),
-                    "readonly" | "declare" | "typeset" | "local" | "enable" | "builtin" | "command"
+                    "readonly"
+                        | "declare"
+                        | "typeset"
+                        | "local"
+                        | "enable"
+                        | "builtin"
+                        | "command"
+                        | "source"
+                        | "."
+                        | "eval"
+                        | "alias"
+                        | "shopt"
+                        | "trap"
                 )
             })
         })
@@ -3981,7 +3993,10 @@ fn names_surely_unset_before(parts: &[(String, SegmentSep)]) -> Vec<Vec<String>>
                         && !name.starts_with(|c: char| c.is_ascii_digit())
                         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
             }),
-            "printf" => ws[i + 1..].iter().any(|a| a.starts_with("-v")),
+            "printf" => ws[i + 1..]
+                .iter()
+                .any(|a| a.starts_with("-v") || a.contains('%')),
+            "getopts" | "let" => true,
             "unset" => false,
             b => super::normalize::FOLDER_OPAQUE.contains(&b),
         })
@@ -4012,6 +4027,45 @@ fn names_surely_unset_before(parts: &[(String, SegmentSep)]) -> Vec<Vec<String>>
         out[i] = sure.iter().chain(&chain).cloned().collect();
     }
     out
+}
+
+/// For each part of a flattened line, the variables an earlier `unset` surely removed before it
+/// runs: [`names_surely_unset_before`] on the parts when the line runs in one shell
+/// (`line_runs_in_one_shell`), otherwise none.
+///
+/// The part levels are not only a floor under the whole line's: the read lowering
+/// (`tamma_providers::approvals`) and the check-command acceptance (`test_command`) decide from
+/// them. What keeps this safe is that `line_runs_in_one_shell` holds only for a line in the simple
+/// subset that no shell of its own was flattened into (an `eval` of more than plain commands
+/// counts as one), so the flattened parts are a faithful reading of the line. That invariant is
+/// the guard.
+fn part_unsets(f: &super::normalize::Flat, one_shell: bool) -> Vec<Vec<String>> {
+    if !one_shell {
+        return vec![Vec::new(); f.parts.len()];
+    }
+    let parts: Vec<(String, SegmentSep)> = f
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            // A line in the simple subset is split only by these.
+            debug_assert!(
+                i == 0 || matches!(p.sep, ";" | "&&" | "||" | "|"),
+                "separator outside the simple subset: {}",
+                p.sep
+            );
+            let sep = match p.sep {
+                _ if i == 0 => SegmentSep::Start,
+                ";" => SegmentSep::Semi,
+                "&&" => SegmentSep::And,
+                "||" => SegmentSep::Or,
+                // `|`.
+                _ => SegmentSep::Pipe,
+            };
+            (p.text.clone(), sep)
+        })
+        .collect();
+    names_surely_unset_before(&parts)
 }
 
 /// The variables a plain `unset [-v] NAME…` part removes; `None` for anything else (`unset -f`,
@@ -4895,7 +4949,7 @@ fn is_lone_background_amp(bytes: &[u8], i: usize) -> bool {
 /// allowlisted redirection forms (`>`, `>>`, `<`, `2>&1`, `>&2`, `1>&2`, `>/dev/null`,
 /// `2>/dev/null`, `&>/dev/null`, `>/dev/stdout`, `>/dev/stderr`). Anything outside this subset
 /// floors at `shell.run` (85) while deeper analysis still runs to catch 90/95/101 escalations.
-fn is_in_simple_subset(command: &str) -> bool {
+pub(super) fn is_in_simple_subset(command: &str) -> bool {
     let bytes = command.as_bytes();
     // H3: Any control byte other than `\t` and `\n` (`\r`, `\f`, `\v`, NUL, ESC, DEL, etc.)
     // puts the command outside the simple subset -> floor 85.
@@ -6598,10 +6652,22 @@ fn classify_bash(
             // Each part is read on its own, from its text, whether it reads a pipe, whether it
             // held a line break, and where it runs: a part repeated in the same folder
             // (`rg foo src` 250 times) is read once.
-            type Seen<'a> =
-                HashMap<(&'a str, bool, Option<Option<&'a str>>, Option<PathBuf>), Range<usize>>;
+            // A part runs without what an earlier `unset` on the line surely removed, by the
+            // whole-command pass's rule (see `part_unsets` for why the parts may be trusted).
+            let unsets = part_unsets(f, whole_ctx.line_runs_in_one_shell);
+            type Seen<'a> = HashMap<
+                (
+                    &'a str,
+                    bool,
+                    Option<Option<&'a str>>,
+                    Option<PathBuf>,
+                    &'a [String],
+                ),
+                Range<usize>,
+            >;
             let mut seen: Seen<'_> = HashMap::new();
-            for p in &f.parts {
+            for (p, unset) in f.parts.iter().zip(&unsets) {
+                part_ctx.inherited_env = ctx.inherited_env.without(unset);
                 // Track `cd` so each part is placed where it runs (details only: the level
                 // comes from the whole command above).
                 if let Some(dir) = literal_cd_target(&p.text) {
@@ -6637,6 +6703,7 @@ fn classify_bash(
                     p.sep == "|",
                     p.line_breaks.then_some(p.semis.as_deref()),
                     part_ctx.cwd.clone(),
+                    unset.as_slice(),
                 );
                 if let Some(earlier) = seen.get(&key) {
                     parts.extend_from_within(earlier.clone());
@@ -19087,18 +19154,23 @@ fn git_config_files_for_env(
     if line_set && exact {
         return Some(());
     }
-    let using_real_home = env
+    let xdg_values = env.candidates("XDG_CONFIG_HOME")?;
+    let shell_homes: Vec<&std::ffi::OsStr> = env
         .candidates("HOME")?
         .into_iter()
         .chain(env.candidates("USERPROFILE")?)
         .flatten()
-        .any(|h| &canonicalize_if_exists(PathBuf::from(h)) == home);
+        .collect();
     let default_xdg = home.join(".config/git/config");
-    if !using_real_home {
+    if !shell_homes.is_empty()
+        && !shell_homes
+            .iter()
+            .any(|h| &canonicalize_if_exists(PathBuf::from(h)) == home)
+    {
         paths.push((default_xdg, false));
         return Some(());
     }
-    for xdg in env.candidates("XDG_CONFIG_HOME")? {
+    for xdg in xdg_values {
         paths.push((
             xdg.filter(|v| !v.is_empty()).map_or_else(
                 || default_xdg.clone(),
