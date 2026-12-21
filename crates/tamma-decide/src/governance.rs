@@ -3,6 +3,8 @@
 //! path, alias or wrapper form). Such a command always asks, at every dial. Pure text: shared by
 //! the desktop's approval policy and `tamma-shell-reader`.
 
+use crate::matrix::InheritedEnv;
+
 /// Whether `token` names a Tamma program (`tamma`, `tammad`, `tamma-*`), by path or not, with
 /// or without a Windows or script suffix.
 pub fn is_tamma_binary(token: &str) -> bool {
@@ -27,7 +29,7 @@ pub fn is_env_assignment(word: &str) -> bool {
 }
 
 /// Checks whether tokenized argv for one simple command invokes a Tamma governance/policy action.
-fn argv_is_governance(words: &[String]) -> bool {
+fn argv_is_governance(words: &[String], env: &InheritedEnv) -> bool {
     if words.is_empty() {
         return false;
     }
@@ -81,7 +83,7 @@ fn argv_is_governance(words: &[String]) -> bool {
                     let arg = words[j].to_ascii_lowercase();
                     if matches!(arg.as_str(), "-c" | "/c" | "-lc" | "-command" | "--command") {
                         if let Some(script) = words.get(j + 1) {
-                            if is_governance_command(script) {
+                            if is_governance_command(script, env) {
                                 return true;
                             }
                         }
@@ -150,20 +152,24 @@ fn argv_is_governance(words: &[String]) -> bool {
 /// body is not read as commands: the write is decided by the target's own rules. Its body still
 /// counts when it spells out a Tamma governance command itself (`tamma dial 100`, `tammad`, the
 /// daemon socket). A heredoc a program reads (`python3 - <<EOF`, `cat <<EOF | sh`) is code and
-/// is read whole, and a command #320's normalizer cannot read is read as written.
-pub fn is_governance_command(command: &str) -> bool {
-    match crate::matrix::shell_without_data_heredocs(command) {
+/// is read whole, and a command #320's normalizer cannot read is read as written. `env` is the
+/// environment the agent's shell inherits.
+pub fn is_governance_command(command: &str, env: &InheritedEnv) -> bool {
+    match crate::matrix::shell_without_data_heredocs(command, env) {
         Some(data) => {
-            governance_scan(&data.text, true)
-                || data.bodies.iter().any(|body| governance_scan(body, false))
+            governance_scan(&data.text, true, env)
+                || data
+                    .bodies
+                    .iter()
+                    .any(|body| governance_scan(body, false, env))
         }
-        None => governance_scan(command, true),
+        None => governance_scan(command, true, env),
     }
 }
 
 /// [`is_governance_command`]'s text check. `loose` adds the guesses that can't tell code from
 /// prose: dynamic `eval`, encoded PowerShell, and an interpreter named next to a governance word.
-fn governance_scan(command: &str, loose: bool) -> bool {
+fn governance_scan(command: &str, loose: bool, env: &InheritedEnv) -> bool {
     // Split on top-level shell separators (outside quotes) as well as newlines.
     let mut segments = Vec::new();
     let mut start = 0usize;
@@ -234,7 +240,7 @@ fn governance_scan(command: &str, loose: bool) -> bool {
             })
             .collect();
 
-        if argv_is_governance(&resolved) {
+        if argv_is_governance(&resolved, env) {
             return true;
         }
         // Fallback for aliases / command substitution like `$(which tamma) dial 100`

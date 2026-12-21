@@ -931,6 +931,13 @@ fn parse_config(name: &str, text: &str) -> Option<Value> {
     yaml(text)
 }
 
+/// The environment a hook's commands are read against: this process's, which the git that runs
+/// them inherits through the agent's shell or Tamma's own commit, as the classifier read it
+/// before it took one.
+fn hook_env() -> tamma_decide::matrix::InheritedEnv {
+    tamma_decide::matrix::InheritedEnv::of_this_process()
+}
+
 impl Resolver<'_> {
     /// A path as the card shows it: relative to the checkout (or the git folder).
     fn label(&self, path: &Path) -> String {
@@ -1319,6 +1326,7 @@ impl Resolver<'_> {
 
     fn classify(&self, text: &str, cwd: Option<&Path>) -> tamma_decide::matrix::Classification {
         let ctx = MatchContext::for_run(&self.top)
+            .with_inherited_env(hook_env())
             .with_cwd(cwd.map_or_else(
                 || PathBuf::from("/__tamma_outside_unknown__"),
                 Path::to_path_buf,
@@ -1349,7 +1357,7 @@ impl Resolver<'_> {
             return;
         };
         let start = cwd.clone();
-        let Some(parts) = shell_parts(&text, cwd.as_deref()) else {
+        let Some(parts) = shell_parts(&text, cwd.as_deref(), &hook_env()) else {
             // Shell the normalizer doesn't read: opaque, and what the command map makes of
             // the whole (`unknown`).
             self.opaque(hook, via, Opaque::Dynamic);
@@ -2462,7 +2470,7 @@ impl Resolver<'_> {
                     "system" => self.script(hook, &hv, &text, Some(top.clone()), Some(top), depth),
                     "script" => {
                         // The entry's first word is a file in the repository, run directly.
-                        let Some(parts) = shell_parts(&text, None) else {
+                        let Some(parts) = shell_parts(&text, None, &hook_env()) else {
                             self.opaque(hook, &hv, Opaque::Dynamic);
                             self.command(hook, &hv, &text, Some(&top));
                             continue;

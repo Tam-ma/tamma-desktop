@@ -415,9 +415,15 @@ fn state_entry(p: &Path, active: &[PathBuf], default: &[PathBuf]) -> StateRootEn
     entry("other", "")
 }
 
+/// The environment the floor reads a command's variables against: this process's, which the
+/// agent's shell inherits, as the floor's other looks (`HOME`, the temporary folder) take it.
+fn floor_env() -> tamma_decide::matrix::InheritedEnv {
+    tamma_decide::matrix::InheritedEnv::of_this_process()
+}
+
 /// The index of the first shell part of `command` that `fires` on alone.
 fn part_where(command: &str, cwd: Option<&Path>, fires: impl Fn(&str) -> bool) -> Option<usize> {
-    tamma_decide::matrix::shell_parts(command, cwd)?
+    tamma_decide::matrix::shell_parts(command, cwd, &floor_env())?
         .iter()
         .position(|p| fires(&p.text))
 }
@@ -425,7 +431,7 @@ fn part_where(command: &str, cwd: Option<&Path>, fires: impl Fn(&str) -> bool) -
 /// The index of the shell part of `command` at which the parts up to it, read together (each
 /// `cd` before it moving the next), first `fire`.
 fn part_reached(command: &str, cwd: Option<&Path>, fires: impl Fn(&str) -> bool) -> Option<usize> {
-    let parts = tamma_decide::matrix::shell_parts(command, cwd)?;
+    let parts = tamma_decide::matrix::shell_parts(command, cwd, &floor_env())?;
     (0..parts.len()).find(|&k| {
         let prefix = tamma_decide::matrix::join_shell_parts(
             parts[..=k].iter().map(|p| (p.sep, p.text.as_str())),
@@ -687,13 +693,14 @@ fn fenced_reach_traced(
         // other heredoc, and a command the normalizer can't read, stays and asks (#353), unless
         // contained by a verified OS sandbox (#316). A shell other than a POSIX one is read as
         // written.
+        let env = floor_env();
         let text = if !cfg!(windows) || bash {
-            crate::approvals::without_data_heredocs(&command)
+            crate::approvals::without_data_heredocs(&command, &env)
         } else {
             std::borrow::Cow::Borrowed(command.as_str())
         };
         let read = |t: &str| {
-            shell_reach::reach_with_hit(t, cwd, &fence, cfg!(windows), bash, sandbox_verified)
+            shell_reach::reach_with_hit(t, cwd, &fence, cfg!(windows), bash, sandbox_verified, &env)
         };
         let (first, mut hit) = read(&text);
         reach = first;
@@ -703,7 +710,7 @@ fn fenced_reach_traced(
         // way. Only a clear or refused reading of them replaces the ask. A heredoc or
         // here-string still in the text (one a program reads as code, #353) keeps the ask.
         if reach == Reach::Ask && (!cfg!(windows) || bash) && !text.contains("<<") {
-            if let Some(flat) = tamma_decide::matrix::shell_flat_text(&text) {
+            if let Some(flat) = tamma_decide::matrix::shell_flat_text(&text, &env) {
                 let (plain, plain_hit) = read(&flat);
                 if plain != Reach::Ask {
                     reach = plain;

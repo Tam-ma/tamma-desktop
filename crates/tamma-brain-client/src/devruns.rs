@@ -74,6 +74,7 @@ pub fn start_request(
         run_context: Some(context),
         capabilities: crate::protocol::capabilities_for(Some(PROTOCOL_VERSION_V2)),
         follow_up_of: None,
+        client_facts: None,
     }
 }
 
