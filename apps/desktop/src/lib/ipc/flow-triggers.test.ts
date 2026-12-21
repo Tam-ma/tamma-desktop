@@ -9,8 +9,15 @@ it("every trigger in the engine's catalog is fired by Desktop or the daemon, and
   const path = resolve(process.cwd(), "../../crates/tamma-workflows/flows/flow-catalog.v1.json");
   const catalog = JSON.parse(readFileSync(path, "utf8")) as { triggers: { id: string }[] };
   const daemon = ["project-added"];
-  // Triggers fired by the engine directly (checkouts, and stopping leftovers when a run ends).
-  const engine = ["run-ended", "thread-checkout", "workflow-checkout"];
+  // Triggers fired by the engine directly (checkouts, run-ended leftovers, and machine load checks).
+  const engine = [
+    "heavy-hold",
+    "load-leftovers",
+    "run-ended",
+    "status-request",
+    "thread-checkout",
+    "workflow-checkout",
+  ];
   expect(catalog.triggers.map((t) => t.id).sort()).toEqual(
     [...daemon, ...engine, ...Object.values(FLOW_TRIGGER)].sort(),
   );
