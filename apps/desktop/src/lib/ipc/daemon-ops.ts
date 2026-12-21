@@ -151,6 +151,7 @@ export type DaemonOp =
       until_ms?: number;
       group_by?: ("run" | "role" | "agent" | "account" | "project" | "model" | "day" | "week")[];
     }
+  | { op: "usage_widget"; refresh?: boolean }
     | { op: "quota_probe"; instance_id: string }
   | { op: "limits_try_again"; instance_id: string }
   | { op: "provider_quota_probe"; instance_id: string }
