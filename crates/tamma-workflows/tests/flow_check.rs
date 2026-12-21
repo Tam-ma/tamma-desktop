@@ -1563,7 +1563,11 @@ fn the_catalog_lists_every_matrix_action_once() {
         assert_eq!(a["group"]["id"], action.traits.group.as_str(), "{key}");
         assert!(a["group"]["title"].is_string(), "{key}");
         let text = a["description"].as_str().unwrap();
-        match tamma_workflows::shared_flows::primitive(a["id"].as_str().unwrap()) {
+        // A step is one of PRIMITIVES; a worktree step's id is also a matrix action's.
+        let step = tamma_workflows::shared_flows::PRIMITIVES
+            .iter()
+            .find(|p| a["callable"] == true && a["id"] == p.id);
+        match step {
             Some(p) => assert_eq!(text, p.description),
             None => {
                 let about = action.about.replace("The orchestrator", "Tamma");

@@ -147,7 +147,8 @@ fn status_inputs() -> Value {
         "type": "object",
         "additionalProperties": false,
         "required": ["child_repos"],
-        "properties": {"child_repos": {"enum": ["parent", "project"]}},
+        "properties": {"child_repos": {"enum": ["parent", "project"],
+                                       "description": "Which repositories a child thread may work in: only its parent's, or any active repository the project recorded."}},
     })
 }
 
@@ -161,9 +162,12 @@ fn create_inputs() -> Value {
         "additionalProperties": false,
         "required": ["base_ref", "start_from_origin", "setup_from"],
         "properties": {
-            "base_ref": {"type": "string"},
-            "start_from_origin": {"enum": ["setting", "always", "never"]},
-            "setup_from": {"enum": ["project_folder", "repository", "source"]},
+            "base_ref": {"type": "string",
+                         "description": "The branch or commit a new checkout starts from when the caller names none."},
+            "start_from_origin": {"enum": ["setting", "always", "never"],
+                                  "description": "Whether a new checkout starts from the fetched remote default branch: as the caller's setting says, always, or never."},
+            "setup_from": {"enum": ["project_folder", "repository", "source"],
+                           "description": "Where the setup command is read from: the project folder, the repository the work is in, or the checkout it starts from."},
         },
     })
 }

@@ -381,6 +381,7 @@ pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
         action_key: "worktree.status",
         mutating: false,
         title: "Find the checkout already made for this work",
+        description: "Looks up the checkout already registered for this run or thread, and says which of the project's repositories a child thread may work in. Changes nothing.",
         // Inline steps give no outcome a trigger could count.
         outcomes: &[],
     },
@@ -390,6 +391,7 @@ pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
         action_key: "effect:worktree.create",
         mutating: true,
         title: "Use the checkout already made for this work?",
+        description: "Adopts the checkout already registered for the same run or thread, made by an earlier step or before a restart. It takes no parameter.",
         // Inline steps give no outcome a trigger could count.
         outcomes: &[],
     },
@@ -399,6 +401,7 @@ pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
         action_key: "effect:worktree.create",
         mutating: true,
         title: "Make a checkout for this work?",
+        description: "Makes a new checkout on a tamma/ branch, from the base the flow names when the caller names none, and runs its setup command from where the flow says.",
         // Inline steps give no outcome a trigger could count.
         outcomes: &[],
     },
