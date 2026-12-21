@@ -383,7 +383,25 @@ pub(crate) async fn dispatch(
                     host.settings_changed.notify_one();
                 }
             }
-            // A new project gets a repository check (`project-added`), in the background.
+            // A new project: the shared flow that finds its repositories and the repository
+            // check (`project-added`) both start in the background, side by side; neither
+            // waits for the other.
+            if let (Ok(added), true, Some(wf)) = (&r, is_add, state.workflows.clone()) {
+                let discover = serde_json::json!({
+                    "flow_id": tamma_workflows::shared_flows::REPOS_DISCOVER,
+                    "project_id": added["project_id"],
+                    "trigger": "project-added",
+                    "wait": true,
+                });
+                let principal = principal_for_check.clone();
+                let wf = wf.clone();
+                tokio::task::spawn_blocking(move || {
+                    let out = wf.shared_flow_run(discover, &principal);
+                    if let Some(reason) = discovery_not_run(&out) {
+                        tracing::warn!(%reason, "repository discovery did not start");
+                    }
+                });
+            }
             if let (Ok(added), true, Some(wf)) = (&r, is_add, state.workflows.clone()) {
                 let start = serde_json::json!({
                     "project_id": added["project_id"],
@@ -424,6 +442,44 @@ pub(crate) async fn dispatch(
             r
         }
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "thread task failed")),
+    }
+}
+
+/// Why a new project's repository discovery ran nothing, for the log: the reason a skipped
+/// start gives (`flow_unavailable` when the host has no definition), or a refusal's stable
+/// code. Never an error's text. `None` when it ran.
+fn discovery_not_run(
+    out: &std::result::Result<Value, tamma_workflows::WorkflowError>,
+) -> Option<String> {
+    match out {
+        Ok(out) if out["skipped"] == true => {
+            Some(out["reason"].as_str().unwrap_or("unknown").to_owned())
+        }
+        Ok(_) => None,
+        Err(e) => Some(e.stable_code().unwrap_or("internal").to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod discovery_log_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn a_new_projects_discovery_that_ran_nothing_says_why() {
+        let skipped = json!({"skipped": true, "reason": "flow_unavailable", "workflow_id": null});
+        assert_eq!(discovery_not_run(&Ok(skipped)).unwrap(), "flow_unavailable");
+        let ran = json!({"skipped": false, "reason": null, "workflow_id": "wf"});
+        assert_eq!(discovery_not_run(&Ok(ran)), None);
+        let off = tamma_workflows::WorkflowError::coded(
+            ErrorCode::InvalidParams,
+            "WORKFLOW.SHARED_FLOW.DISABLED",
+            "text that stays out of the log",
+        );
+        assert_eq!(
+            discovery_not_run(&Err(off)).unwrap(),
+            "WORKFLOW.SHARED_FLOW.DISABLED"
+        );
     }
 }
 

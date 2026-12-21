@@ -1,0 +1,30 @@
+name: Windows Usage Widgets
+
+on:
+  pull_request:
+    paths:
+      - "apps/widgets/windows/**"
+      - ".github/workflows/widgets-windows.yml"
+  push:
+    branches: [main]
+    paths:
+      - "apps/widgets/windows/**"
+      - ".github/workflows/widgets-windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-widgets:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+      - name: Build WPF Desktop Widget + Core + Tests
+        working-directory: apps/widgets/windows
+        run: dotnet build TammaUsageWidget.sln -c Release
+      - name: Run Core & Adaptive Card v1.5 tests
+        working-directory: apps/widgets/windows
+        run: dotnet run --project TammaUsageWidget.Core.Tests/TammaUsageWidget.Core.Tests.csproj -c Release

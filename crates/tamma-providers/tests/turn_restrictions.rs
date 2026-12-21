@@ -146,11 +146,7 @@ fn restricted_turns_fail_closed_when_no_account_enforces_them() {
     let (factory, hub) = hub(dir.path(), &["lax-a", "lax-b"]);
     factory.account("lax-a").set_enforces_restrictions(false);
     factory.account("lax-b").set_enforces_restrictions(false);
-    for (tools, max) in [
-        (Some(&["read"][..]), Some(3)),
-        (None, Some(1)),
-        (Some(&[][..]), None),
-    ] {
+    for (tools, max) in [(Some(&["read"][..]), Some(3)), (Some(&[][..]), None)] {
         let e = hub.run_turn(spec(turn("wf-x", tools, max))).unwrap_err();
         assert_eq!(reason(&e), Some(RESTRICTIONS_UNENFORCED), "{e:?}");
     }
@@ -158,6 +154,12 @@ fn restricted_turns_fail_closed_when_no_account_enforces_them() {
         assert_eq!(factory.account(id).counters().turns, 0);
         assert_eq!(factory.account(id).counters().sessions_started, 0);
     }
+    // `max_turns` alone never excludes an account (drivers without a native turn cap run with no limit).
+    let r = hub
+        .run_turn(spec(turn("wf-max-only", None, Some(1))))
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "lax-a", "{r}");
     // Unrestricted turns are unaffected.
     let r = hub.run_turn(spec(turn("wf-y", None, None))).unwrap();
     assert_eq!(r["status"], "completed", "{r}");

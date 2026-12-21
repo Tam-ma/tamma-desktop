@@ -18,7 +18,16 @@
   import { connectionTitle } from "../../welcome/start-error";
   import AutonomyDial from "../canvas/AutonomyDial.svelte";
   import Icon from "../primitives/Icon.svelte";
+  import UsageWidgetPopover from "../usage/UsageWidgetPopover.svelte";
   import ProviderHealth from "./ProviderHealth.svelte";
+
+  let {
+    usageWidgetPinned = $bindable(false),
+    onUsageWidgetPinChange = undefined,
+  }: {
+    usageWidgetPinned?: boolean;
+    onUsageWidgetPinChange?: ((next: boolean) => void) | undefined;
+  } = $props();
 
   const pending = $derived(daemon.pendingCount);
 
@@ -153,6 +162,7 @@
   </button>
 
   <ProviderHealth />
+  <UsageWidgetPopover bind:pinned={usageWidgetPinned} onPinChange={onUsageWidgetPinChange} />
 
   {#if approvalRecords.pending}
     <span role="status" class="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap px-2 font-medium text-warn" data-testid="status-approval-records" title={recordsDetail}>

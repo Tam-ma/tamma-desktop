@@ -275,6 +275,11 @@ impl StoreExecutor {
                     .quota_snapshot(p["account_id"].as_str())
                     .map_err(|e| failed(e.to_string()))?;
                 quota["cost"] = hub.budget_report(None);
+                if let Ok(widget) = super::usage::widget_snapshot(&state, false) {
+                    if let Ok(val) = serde_json::to_value(widget) {
+                        quota["widget"] = val;
+                    }
+                }
                 Ok(quota)
             }
             "diff.read" => tokio::runtime::Handle::current()

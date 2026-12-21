@@ -517,10 +517,22 @@ fn a_debug_run_that_escalates_ends_the_coding_run_escalated_instead_of_retrying_
 // ---------------------------------------------------------------------------------------
 // P0 (2): green ⇄ debug is capped, and debug's steps and time are the coding run's.
 
-/// A green attempt that changes the red test without a reason, and passes.
+/// A green attempt that changes the red test without a reason, and passes. A wave of these is
+/// never handed to debugging (the edit is decided instead: `devruns.rs`
+/// `passing_green_that_edits_the_red_tests_goes_to_the_orchestrator_not_to_debugging`).
 fn silent_red_edit(f: &Fx) {
     green(f, &[(CODE_FILE, CODE), (RED_FILE, RED_TEST_WEAKENED)], None);
     f.runner.push(0, PASS);
+}
+
+/// A wave of green attempts that edit the red test without a reason, then fail their tests: the
+/// last attempt failed, so debugging takes it; its failure is mostly the edit
+/// (`red_tests_edited`), which tells a second wave of it apart from failing tests.
+fn edits_then_fails(f: &Fx) {
+    for _ in 1..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        silent_red_edit(f);
+    }
+    failing_green(f);
 }
 
 #[test]
@@ -528,15 +540,11 @@ fn the_same_failure_after_a_debug_round_escalates_without_a_second_debug_run() {
     let f = fx();
     let wf = f.open();
     script_design_red(&f);
-    // Wave 1: green edits the red test without a reason, three times.
-    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
-        silent_red_edit(&f);
-    }
+    // Wave 1: green edits the red test without a reason, then its tests fail.
+    edits_then_fails(&f);
     script_debug_hunt(&f, false);
     // Wave 2, after the debug round: the same failure again.
-    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
-        silent_red_edit(&f);
-    }
+    edits_then_fails(&f);
     let id = f.start(&wf);
     let run = get(&wf, &id);
     assert_eq!(run["status"], "escalated", "{run}");
@@ -564,10 +572,8 @@ fn a_third_debug_hand_off_escalates_even_for_a_new_failure() {
         failing_green(&f);
     }
     script_debug_hunt(&f, false);
-    // Round 2: green edits the red test without a reason.
-    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
-        silent_red_edit(&f);
-    }
+    // Round 2: green edits the red test without a reason, then its tests fail.
+    edits_then_fails(&f);
     script_debug_hunt(&f, false);
     // Round 3: the tests fail again (a failure other than round 2's).
     for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
@@ -1078,13 +1084,9 @@ fn work_run_escalates_on_a_repeating_debug_hand_off_and_reject_stops_it() {
     let f = fx();
     let wf = f.open();
     script_design_red(&f);
-    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
-        silent_red_edit(&f);
-    }
+    edits_then_fails(&f);
     script_debug_hunt(&f, false);
-    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
-        silent_red_edit(&f);
-    }
+    edits_then_fails(&f);
     let work = f.start_work(&wf);
     let task = assert_work_escalated(&wf, &work, coding::REPEATING_DEBUG_HANDOFF);
     common::respond(&wf, &task, "reject", json!({"feedback": "Stop here."}));
@@ -1108,9 +1110,7 @@ fn work_run_escalates_when_debug_rounds_are_spent_and_a_revision_runs_once_with_
         failing_green(&f);
     }
     script_debug_hunt(&f, false);
-    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
-        silent_red_edit(&f);
-    }
+    edits_then_fails(&f);
     script_debug_hunt(&f, false);
     for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
         failing_green(&f);
@@ -1180,9 +1180,7 @@ fn a_stopped_coding_runs_card_goes_to_the_orchestrator_which_runs_it_again_with_
         failing_green(&f);
     }
     script_debug_hunt(&f, false);
-    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
-        silent_red_edit(&f);
-    }
+    edits_then_fails(&f);
     script_debug_hunt(&f, false);
     for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
         failing_green(&f);

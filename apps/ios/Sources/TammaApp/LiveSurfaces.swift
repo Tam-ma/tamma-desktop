@@ -1,6 +1,9 @@
 #if canImport(TammaSaqrFFI)
 import Foundation
 import TammaCore
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
 
 private typealias Row = [String: Any]
 
@@ -89,6 +92,24 @@ extension CompanionConnection {
                         return .init(id: id, displayName: projection?["account"] as? String ?? id,
                                      provider: projection?["provider"] as? String ?? "", limits: limits)
                     }
+                    // Persist content-free UsageWidgetSnapshotV1 for Home & Lock Screen WidgetKit.
+                    let widgetSnapshot: UsageWidgetSnapshotV1
+                    if let widgetObj = result["widget"],
+                       let data = try? JSONSerialization.data(withJSONObject: widgetObj),
+                       let decoded = try? JSONDecoder().decode(UsageWidgetSnapshotV1.self, from: data),
+                       decoded.version == 1
+                    {
+                        widgetSnapshot = decoded
+                    } else {
+                        widgetSnapshot = UsageWidgetAppGroupStore.fromAccounts(
+                            store.quotas.accounts,
+                            totalCostUSD: store.quotas.totalCostUSD
+                        )
+                    }
+                    UsageWidgetAppGroupStore.save(widgetSnapshot)
+                    #if canImport(WidgetKit)
+                    WidgetCenter.shared.reloadTimelines(ofKind: "TammaUsageWidget")
+                    #endif
                 default:
                     updateComputerName(result["hostName"] as? String)
                     store.settings.devices = (result["devices"] as? [Row] ?? []).compactMap { row in

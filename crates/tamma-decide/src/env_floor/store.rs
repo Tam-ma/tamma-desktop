@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::EnvLabels;
+use crate::matrix::host_disk;
 
 /// File name of the labels under the state root.
 pub const LABELS_FILE: &str = "environments.json";
@@ -26,8 +27,8 @@ pub fn set_state_root(root: &Path) {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+    host_disk::var_os("HOME")
+        .or_else(|| host_disk::var_os("USERPROFILE"))
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
 }
@@ -35,7 +36,7 @@ fn home() -> Option<PathBuf> {
 /// Tamma's state root for this process, without creating anything.
 pub fn state_root() -> Option<PathBuf> {
     STATE_ROOT.get().cloned().or_else(|| {
-        std::env::var_os(tamma_core::paths::TAMMA_HOME_ENV)
+        host_disk::var_os(tamma_core::paths::TAMMA_HOME_ENV)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| home().map(|h| h.join(".tamma")))
@@ -165,7 +166,7 @@ pub fn discover_ssh_hosts() -> Vec<String> {
 }
 
 fn kube_config_paths() -> Vec<PathBuf> {
-    if let Some(v) = std::env::var_os("KUBECONFIG").filter(|v| !v.is_empty()) {
+    if let Some(v) = host_disk::var_os("KUBECONFIG").filter(|v| !v.is_empty()) {
         return std::env::split_paths(&v).collect();
     }
     home()

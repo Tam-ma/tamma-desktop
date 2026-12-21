@@ -71,11 +71,12 @@ pub use local_hosts::RunListenerTarget;
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
     classify_step_with, classify_step_with_map, git_index_may_hold_secrets, is_harmless_env_var,
-    is_sensitive_path, join_shell_parts, scan_search_dir_for_protection, shape_key,
-    shell_flat_text, shell_git_writes, shell_net_effects, shell_net_parts, shell_part_argvs,
-    shell_parts, shell_plain_list, shell_without_data_heredocs, strip_shell_wrappers,
-    Classification, FactSet, MatchContext, NetEffects, OpaqueCause, PartDecision, ShellCheckResult,
-    ShellPart, StrippedShellWrappers, ToolCall, ACTION_MISSING, REMOTE_NAME, SHELL_OPAQUE,
+    is_sensitive_path, is_sensitive_path_below, join_shell_parts, scan_search_dir_for_protection,
+    shape_key, shell_flat_text, shell_git_writes, shell_net_effects, shell_net_parts,
+    shell_part_argvs, shell_parts, shell_plain_list, shell_without_data_heredocs,
+    strip_shell_wrappers, Classification, FactSet, MatchContext, NetEffects, OpaqueCause,
+    PartDecision, ShellCheckResult, ShellPart, StrippedShellWrappers, ToolCall, ACTION_MISSING,
+    REMOTE_NAME, SHELL_OPAQUE,
 };
 pub use normalize::assignment_is_local as is_safe_local_var_name;
 pub use risky_services::{
@@ -1028,8 +1029,10 @@ mod tests {
         assert_eq!(m.dial.never, 101);
         // 345: 332 + 7 secret request/save actions (#125) + 2 disk-cache cleanup actions
         // (#200) + the added-MCP-server tools (`mcp.servers.read`, `mcp.servers.call`,
-        // `mcp.server.start`) + `orc.resolve.ambiguity`.
-        assert_eq!(m.actions.len(), 345);
+        // `mcp.server.start`) + `orc.resolve.ambiguity`; 347 with the repository discovery
+        // primitives `project.repos.find` and `project.repos.record`; 348 with the worktree
+        // flow's read `worktree.status`.
+        assert_eq!(m.actions.len(), 348);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 
