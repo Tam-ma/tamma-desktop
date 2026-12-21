@@ -20,7 +20,8 @@ pub const TRIAGING_LABEL: &str = "tamma:triaging";
 /// Fixed placeholder title sent on `desktop-triage` run starts (`DesktopTriagePolicy.SafeIssueJson`).
 pub const SAFE_TRIAGE_ISSUE_TITLE: &str = "Desktop triage issue";
 
-/// All non-terminal stage IDs of `desktop-triage` (from PR #608 `DesktopTriagePolicy`).
+/// All non-terminal stage IDs of `desktop-triage` (PR #608 + D15-2 canonical pentester and
+/// 5-role split review panel; `decision.review.security` kept as legacy v1/v2 alias).
 pub const DESKTOP_TRIAGE_STAGES: &[&str] = &[
     "triage.mark",
     "triage.context",
@@ -31,16 +32,23 @@ pub const DESKTOP_TRIAGE_STAGES: &[&str] = &[
     "decision.draft",
     "decision.review.developer",
     "decision.review.tester",
+    "decision.review.pentester",
     "decision.review.security",
     "decision.review.devops",
     "split.decompose",
+    "split.review.product_owner",
+    "split.review.tester",
+    "split.review.pentester",
+    "split.review.devops",
+    "split.decide",
     "split.create",
     "labels.write",
     "triage.unmark",
 ];
 
 /// Top-level `StepReceipt` fields allowed for `desktop-triage`.
-pub const ALLOWED_RECEIPT_FIELDS: &[&str] = &["status", "review_approved", "triage"];
+pub const ALLOWED_RECEIPT_FIELDS: &[&str] =
+    &["status", "review_approved", "triage", "executed_role"];
 
 /// Nested `triage` fields allowed inside a `desktop-triage` receipt.
 pub const ALLOWED_TRIAGE_FIELDS: &[&str] = &[
@@ -106,14 +114,30 @@ pub fn is_desktop_triage_stage(stage_id: &str) -> bool {
     DESKTOP_TRIAGE_STAGES.contains(&stage_id)
 }
 
-/// Whether `stage_id` is one of the four panel-review stages (`decision.review.<role>`).
+/// Whether `stage_id` is a `desktop-triage` vote stage (`decision.review.<role>`,
+/// `split.review.<role>`, or `split.decide`). Includes legacy `decision.review.security`.
 pub fn is_desktop_triage_review_stage(stage_id: &str) -> bool {
     matches!(
         stage_id,
         "decision.review.developer"
             | "decision.review.tester"
+            | "decision.review.pentester"
             | "decision.review.security"
             | "decision.review.devops"
+            | "split.review.product_owner"
+            | "split.review.tester"
+            | "split.review.pentester"
+            | "split.review.devops"
+            | "split.decide"
+    )
+}
+
+/// Whether `stage_id` is a deterministic `desktop-triage` bookkeeping stage (runs no AI turn,
+/// so `executed_role` is always omitted on the wire).
+pub fn is_desktop_triage_bookkeeping_stage(stage_id: &str) -> bool {
+    matches!(
+        stage_id,
+        "triage.mark" | "split.create" | "labels.write" | "triage.unmark"
     )
 }
 
@@ -359,9 +383,10 @@ pub fn sanitize_desktop_triage_issue(issue: &IssueContext) -> IssueContext {
 /// Enforces the `desktop-triage` receipt field allowlist and closed label allowlist on an
 /// existing [`StepReceipt`].
 ///
-/// Only `status`, `review_approved` (on `decision.review.<role>` stages), and the stage's
-/// allowlisted `triage` fields survive. Documents, notes, tests/lint flags, child summaries,
-/// unknown fields and un-allowlisted label values are dropped.
+/// Only `status`, `review_approved` (on vote stages), `executed_role` (on AI turns; omitted on
+/// bookkeeping and unknown stages), and the stage's allowlisted `triage` fields survive.
+/// Documents, notes, tests/lint flags, child summaries, unknown fields and un-allowlisted label
+/// values are dropped.
 pub fn sanitize_desktop_triage_receipt(stage_id: &str, receipt: &StepReceipt) -> StepReceipt {
     let review_approved = if is_desktop_triage_review_stage(stage_id) {
         receipt.review_approved
@@ -372,6 +397,12 @@ pub fn sanitize_desktop_triage_receipt(stage_id: &str, receipt: &StepReceipt) ->
         .triage
         .as_ref()
         .and_then(|t| t.filter_for_stage(stage_id));
+    let executed_role =
+        if is_desktop_triage_stage(stage_id) && !is_desktop_triage_bookkeeping_stage(stage_id) {
+            receipt.executed_role
+        } else {
+            None
+        };
     StepReceipt {
         filed_issue: None,
         status: receipt.status,
@@ -389,8 +420,7 @@ pub fn sanitize_desktop_triage_receipt(stage_id: &str, receipt: &StepReceipt) ->
         debug: None,
         coding: None,
         review_issues: None,
-        // Local only (never serialized): see `StepReceipt::executed_role`.
-        executed_role: receipt.executed_role,
+        executed_role,
     }
 }
 
@@ -409,6 +439,9 @@ pub fn sanitize_desktop_triage_receipt_json(stage_id: &str, raw: &Value) -> Step
     let triage = obj
         .and_then(|m| m.get("triage"))
         .and_then(TriageReceipt::from_allowlisted_json);
+    let executed_role = obj
+        .and_then(|m| m.get("executed_role"))
+        .and_then(|v| serde_json::from_value::<crate::protocol::CanonicalRole>(v.clone()).ok());
     sanitize_desktop_triage_receipt(
         stage_id,
         &StepReceipt {
@@ -428,7 +461,7 @@ pub fn sanitize_desktop_triage_receipt_json(stage_id: &str, raw: &Value) -> Step
             debug: None,
             coding: None,
             review_issues: None,
-            executed_role: None,
+            executed_role,
         },
     )
 }
@@ -787,5 +820,71 @@ mod tests {
         assert!(safe.summary.is_empty());
         assert_eq!(safe.labels, vec!["tamma:feature", "tamma:auto"]);
         assert_eq!(safe.language, None);
+    }
+
+    #[test]
+    fn pentester_and_split_review_stages_accept_votes_and_executed_role_while_bookkeeping_omits_it()
+    {
+        use crate::protocol::CanonicalRole;
+        for (stage, role) in [
+            ("decision.review.developer", CanonicalRole::Developer),
+            ("decision.review.tester", CanonicalRole::Tester),
+            ("decision.review.pentester", CanonicalRole::Pentester),
+            ("decision.review.security", CanonicalRole::Pentester),
+            ("decision.review.devops", CanonicalRole::Devops),
+            ("split.review.product_owner", CanonicalRole::ProductOwner),
+            ("split.review.tester", CanonicalRole::Tester),
+            ("split.review.pentester", CanonicalRole::Pentester),
+            ("split.review.devops", CanonicalRole::Devops),
+            ("split.decide", CanonicalRole::Orchestrator),
+        ] {
+            assert!(is_desktop_triage_stage(stage), "{stage}");
+            assert!(is_desktop_triage_review_stage(stage), "{stage}");
+            let r = build_desktop_triage_receipt(
+                stage,
+                vec![CallOutcome {
+                    status: CallStatus::Succeeded,
+                    review_approved: Some(true),
+                    executed_role: Some(role),
+                    ..Default::default()
+                }],
+            );
+            assert_eq!(
+                serde_json::to_value(&r).unwrap(),
+                json!({
+                    "status": "succeeded",
+                    "review_approved": true,
+                    "executed_role": role.as_str(),
+                }),
+                "{stage}"
+            );
+        }
+
+        // JSON sanitizer preserves canonical `executed_role` on AI stages, drops unknown
+        // strings (like `"triager"` or paths), and omits `executed_role` on bookkeeping stages.
+        let from_json = sanitize_desktop_triage_receipt_json(
+            "decision.review.pentester",
+            &json!({"status": "succeeded", "review_approved": false, "executed_role": "pentester"}),
+        );
+        assert_eq!(
+            serde_json::to_value(&from_json).unwrap(),
+            json!({"status": "succeeded", "review_approved": false, "executed_role": "pentester"})
+        );
+        let bad_role = sanitize_desktop_triage_receipt_json(
+            "decision.review.pentester",
+            &json!({"status": "succeeded", "review_approved": true, "executed_role": "triager"}),
+        );
+        assert_eq!(
+            serde_json::to_value(&bad_role).unwrap(),
+            json!({"status": "succeeded", "review_approved": true})
+        );
+        let bookkeeping = sanitize_desktop_triage_receipt_json(
+            "labels.write",
+            &json!({"status": "succeeded", "executed_role": "orchestrator"}),
+        );
+        assert_eq!(
+            serde_json::to_value(&bookkeeping).unwrap(),
+            json!({"status": "succeeded"})
+        );
     }
 }

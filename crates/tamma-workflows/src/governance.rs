@@ -845,7 +845,8 @@ mod tests {
 
         let mcp = classify_call(
             matrix,
-            &MatchContext::default(),
+            &MatchContext::default()
+                .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known()),
             &ToolCall::Mcp {
                 tool_name: "mcp__tamma__tamma_providers_models".into(),
             },

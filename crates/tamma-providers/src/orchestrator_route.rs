@@ -233,6 +233,7 @@ impl Port<'_> {
                 command,
                 start,
                 self.policy.scratch_dir.as_deref(),
+                &self.policy.shell_env(),
             );
         BackInStart { runs, parts }
     }
@@ -248,6 +249,10 @@ std::thread_local! {
 impl AskPolicy for Port<'_> {
     fn worktree_edits(&self) -> bool {
         self.policy.worktree_edits
+    }
+
+    fn inherited_env(&self) -> tamma_decide::matrix::InheritedEnv {
+        self.policy.shell_env()
     }
 
     fn spend_over_limit(&self) -> bool {

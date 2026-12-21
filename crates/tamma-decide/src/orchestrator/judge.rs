@@ -269,11 +269,12 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
 /// may track more than that; the index reader bounds the listing itself).
 fn listings_named(ask: &Ask<'_>, mut list: ActionList) -> (ActionList, bool) {
     let inner = targets_in(ask.input, ask.shell).inner;
+    let env = ask.policy.inherited_env();
     let unchanged = || {
         ask.input
             .get("command")
             .and_then(|c| c.as_str())
-            .is_some_and(|c| crate::matrix::listing_unchanged_before(c, ask.root))
+            .is_some_and(|c| crate::matrix::listing_unchanged_before(c, ask.root, &env))
     };
     let listing = |path: &str| {
         path.trim()
@@ -282,7 +283,7 @@ fn listings_named(ask: &Ask<'_>, mut list: ActionList) -> (ActionList, bool) {
             .map(str::trim)
             .filter(|body| *body == "git ls-files" && inner.iter().any(|i| i == body))
             .filter(|_| unchanged())
-            .and_then(|_| crate::matrix::tracked_listing(ask.root?))
+            .and_then(|_| crate::matrix::tracked_listing(ask.root?, &env))
     };
     let mut named = false;
     for action in list.parts.iter_mut().flat_map(|p| p.actions.iter_mut()) {

@@ -62,5 +62,17 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/companion_widget_info" />
         </receiver>
+
+        <receiver
+            android:name=".widget.UsageGlanceWidgetReceiver"
+            android:exported="true"
+            android:label="@string/usage_widget_title">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/usage_widget_info" />
+        </receiver>
     </application>
 </manifest>

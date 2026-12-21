@@ -30,7 +30,7 @@ pub mod providers;
 pub mod service;
 pub mod tree;
 
-pub use error::{Result, ThreadsError};
+pub use error::{Result, ThreadsError, NESTED};
 pub use events::{null_sink, store_sink, EventSink, ThreadEvent};
 pub use failure::FailureCode;
 pub use import::TrustedKey;

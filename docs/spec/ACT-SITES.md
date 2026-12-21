@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 511 | 442 |
+| fs_write | 517 | 448 |
 | network | 122 | 122 |
-| durable_state | 701 | 288 |
-| **all** | **1337** | **852** |
+| durable_state | 713 | 288 |
+| **all** | **1355** | **858** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -145,7 +145,7 @@ acts **Tamma itself** performs outside a turn.
 | `restore.rs` | `remove_inside`: 2 fs_write; `restore`: 2 fs_write | none |
 | `secret_hook.rs` | `install_for`: 1 fs_write; `remove`: 1 fs_write; `replace`: 4 fs_write; `save`: 4 fs_write; `write_new`: 1 fs_write | none |
 | `setup.rs` | `append_log`: 2 fs_write; `spawn_deps_install`: 2 fs_write; `spawn_setup`: 2 fs_write | none |
-| `worktrees.rs` | `create_checkout_inside`: 2 fs_write; `remove_inner`: 1 fs_write | none |
+| `worktrees.rs` | `create_checkout_inside`: 2 fs_write; `remove_inner`: 1 fs_write; `restore`: 5 fs_write | none |
 
 ## The event store itself: events, projections, blobs, backups
 
@@ -212,7 +212,7 @@ acts **Tamma itself** performs outside a turn.
 | `design_tools.rs` | `save_design`: 4 fs_write | none |
 | `docs.rs` | `insert_document`: 4 durable_state; `set_state`: 2 durable_state | none [DOCUMENT.REGISTER.RECORDED, DOCUMENT.REVISION.EXISTS, DOCUMENT.VALIDATE.FAILED] |
 | `done_gates.rs` | `ask_person`: 2 durable_state; `hold_advised`: 2 durable_state; `hold_for_orchestrator`: 1 durable_state; `record_override`: 1 durable_state; `release`: 1 durable_state; `resume`: 1 durable_state | (event via helper), WORKFLOW.RUN.NOT_DONE [COMPLETION.OVERRIDE.PERSON_ONLY, WORKFLOW.COMPLETION.OVERRIDDEN] |
-| `engine.rs` | `apply_diff_verdict`: 1 durable_state; `apply_failure_triage`: 1 durable_state; `auto_continue_stopped`: 1 durable_state; `close_reviewer_question`: 1 durable_state; `cloud_deliver_effects`: 1 durable_state; `drive_cloud`: 1 durable_state; `drive_step`: 18 durable_state; `fail_workflow`: 3 durable_state; `finish_occurrence`: 1 durable_state; `implement_via_devrun`: 1 durable_state; `pause_for_retry`: 1 durable_state; `premerge_gate`: 4 durable_state; `release_stage_limits_wait`: 1 durable_state; `resume_cloud_backoff`: 1 durable_state; `resume_failed`: 3 durable_state; `revisit_implementation_tx`: 1 durable_state; `run_effect_for`: 2 durable_state; `save_stage_state`: 1 durable_state; `set_escalation_field`: 1 durable_state; `settle_diff_review`: 1 durable_state; `stage_started`: 1 durable_state; `start_completion_remediation`: 1 durable_state; `start_workflow`: 1 durable_state; `wait_for_limits`: 1 durable_state; `workflow_cancel`: 2 durable_state; `workflow_resume`: 6 durable_state | (event via helper), CHECKPOINT.CAPTURE.SUCCEEDED, EFFECT.DISPATCH.FAILED, LAWH.DECISION.LOCKED, SUBTHREAD.SPAWN.RECORDED, SUBTHREAD.STATUS.CHANGED, TASK.GATE.RESOLVED, WORKFLOW.ACCEPTANCE.REQUESTED, WORKFLOW.DEFINITION.UNKNOWN, WORKFLOW.EFFECT.COMPLETED, WORKFLOW.PREMERGE.CHECKED, WORKFLOW.RUN.CANCELLED, WORKFLOW.RUN.COMPLETED, WORKFLOW.RUN.ESCALATED, WORKFLOW.RUN.FAILED, WORKFLOW.RUN.FIXING, WORKFLOW.RUN.REJECTED, WORKFLOW.RUN.RESUMED, WORKFLOW.RUN.STARTED, WORKFLOW.RUN.WAITING, WORKFLOW.STAGE.COMPLETED, WORKFLOW.STAGE.FAILED, WORKFLOW.STAGE.RETRIED, WORKFLOW.STAGE.STARTED, WORKFLOW.STATE.TERMINAL [DOCUMENT.ACCEPT.RECORDED, IMPLEMENT.AGENT.FAILED, IMPLEMENT.BOUNDARY.VIOLATION, IMPLEMENT.DEPS.DECLINED, IMPLEMENT.DEPS.FAILED, IMPLEMENT.DEPS.PENDING, …] |
+| `engine.rs` | `apply_diff_verdict`: 1 durable_state; `apply_failure_triage`: 1 durable_state; `auto_continue_stopped`: 1 durable_state; `close_reviewer_question`: 1 durable_state; `cloud_deliver_effects`: 1 durable_state; `drive_cloud`: 1 durable_state; `drive_step`: 18 durable_state; `fail_workflow`: 3 durable_state; `finish_occurrence`: 1 durable_state; `implement_via_devrun`: 1 durable_state; `pause_for_retry`: 1 durable_state; `premerge_gate`: 4 durable_state; `release_stage_limits_wait`: 1 durable_state; `resume_cloud_backoff`: 1 durable_state; `resume_failed`: 3 durable_state; `revisit_implementation_tx`: 1 durable_state; `run_effect_for`: 2 durable_state; `save_stage_state`: 1 durable_state; `set_escalation_field`: 1 durable_state; `settle_diff_review`: 1 durable_state; `stage_started`: 1 durable_state; `start_completion_remediation`: 1 durable_state; `start_workflow`: 1 durable_state; `wait_for_limits`: 1 durable_state; `workflow_cancel`: 2 durable_state; `workflow_resume`: 6 durable_state | (event via helper), CHECKPOINT.CAPTURE.SUCCEEDED, EFFECT.DISPATCH.FAILED, LAWH.DECISION.LOCKED, SUBTHREAD.SPAWN.RECORDED, SUBTHREAD.STATUS.CHANGED, TASK.GATE.RESOLVED, WORKFLOW.ACCEPTANCE.REQUESTED, WORKFLOW.DEFINITION.UNKNOWN, WORKFLOW.EFFECT.COMPLETED, WORKFLOW.PREMERGE.CHECKED, WORKFLOW.RUN.CANCELLED, WORKFLOW.RUN.COMPLETED, WORKFLOW.RUN.ESCALATED, WORKFLOW.RUN.FAILED, WORKFLOW.RUN.FIXING, WORKFLOW.RUN.REJECTED, WORKFLOW.RUN.RESUMED, WORKFLOW.RUN.STARTED, WORKFLOW.RUN.WAITING, WORKFLOW.SHARED_FLOW.START, WORKFLOW.STAGE.COMPLETED, WORKFLOW.STAGE.FAILED, WORKFLOW.STAGE.RETRIED, WORKFLOW.STAGE.STARTED, WORKFLOW.STATE.TERMINAL [DOCUMENT.ACCEPT.RECORDED, IMPLEMENT.AGENT.FAILED, IMPLEMENT.BOUNDARY.VIOLATION, IMPLEMENT.DEPS.DECLINED, IMPLEMENT.DEPS.FAILED, IMPLEMENT.DEPS.PENDING, …] |
 | `events.rs` | `emit_keyed`: 1 durable_state; `mark_delivered`: 1 durable_state; `mark_delivered_batch`: 1 durable_state | (event via helper) |
 | `evidence.rs` | `fill`: 1 fs_write; `real_dir`: 1 fs_write; `remove_tree`: 5 fs_write; `seal`: 2 fs_write; `write_folder`: 3 fs_write | none |
 | `exact_proof.rs` | `prove`: 2 fs_write | none |
@@ -237,13 +237,14 @@ acts **Tamma itself** performs outside a turn.
 | `requirements/store.rs` | `forget_token`: 1 durable_state; `insert`: 2 durable_state; `release_trouble`: 1 durable_state; `save`: 1 durable_state; `save_data`: 1 durable_state; `set_trouble`: 1 durable_state | none |
 | `schedule.rs` | `claim`: 1 durable_state; `dispatch`: 6 durable_state; `schedule_create`: 1 durable_state; `schedule_recover`: 2 durable_state; `schedule_tick`: 2 durable_state; `set_enabled`: 1 durable_state | (event via helper), SCHEDULE.DEFINITION.CREATED, SCHEDULE.DEFINITION.PAUSED, SCHEDULE.DEFINITION.RESUMED, SCHEDULE.OCCURRENCE.CLAIMED, SCHEDULE.OCCURRENCE.DENIED, SCHEDULE.OCCURRENCE.DISPATCHED, SCHEDULE.OCCURRENCE.EXPIRED, SCHEDULE.OCCURRENCE.FAILED, SCHEDULE.OCCURRENCE.MISSED, SCHEDULE.OCCURRENCE.QUEUED, SCHEDULE.OCCURRENCE.SKIPPED, SCHEDULE.OCCURRENCE.UNKNOWN, SCHEDULE.VERSION.CONFLICT, WORKFLOW.DEFINITION.UNKNOWN [SCHEDULE.CRON.INVALID, SCHEDULE.TZ.UNSUPPORTED] |
 | `service.rs` | `open`: 1 fs_write; `receipt_store`: 1 durable_state | (event via helper) [TAMMA_AI.RUN.ENGINE] |
+| `shared_flows.rs` | `repos_find`: 2 durable_state | (event via helper) [PROJECT.REPOS.DISCOVERED, PROJECT.REPOS.FOUND, SHARED_FLOW.DEFINITION.DISABLED, WORKFLOW.SHARED_FLOW.DISABLED] |
 | `status_answer.rs` | `orc_chat_status_answer`: 1 durable_state | ORC.MESSAGE.APPENDED [STATUS.ANSWER.COMPLETED, STATUS.STALE.FLAGGED, STATUS.STALE.UPDATED, WORKFLOW.STAGE.COMPLETED] |
 | `status_fix_stale.rs` | `status_fix_stale`: 1 durable_state | (event via helper) |
 | `tasks.rs` | `cancel_task_for_bookmark`: 1 durable_state; `cancel_tasks`: 1 durable_state; `consume_bookmark`: 1 durable_state; `create_task`: 1 durable_state; `open_bookmark`: 1 durable_state; `task_respond_from`: 6 durable_state | LAWH.DECISION.LOCKED, LAWH.DECISION.PUBLISHED, TASK.GATE.CANCELLED, TASK.GATE.ESCALATED, TASK.GATE.OPENED, TASK.GATE.RESOLVED, TASK.REVISION.CONFLICT, WORKFLOW.BOOKMARK.CONSUMED, WORKFLOW.BOOKMARK.OPENED |
 | `test_command.rs` | `clear_unconfirmed`: 1 durable_state; `note_lint_skipped`: 1 durable_state; `resolve`: 1 durable_state; `test_command_gate`: 2 durable_state; `test_command_resume`: 1 durable_state | (event via helper), LAWH.DECISION.LOCKED, TASK.GATE.RESOLVED, TEST_COMMAND.CARD.ANSWERED, TEST_COMMAND.LINT.SKIPPED [TEST_COMMAND.CARD.ASKED, TEST_COMMAND.RUN.NOT_DONE, TEST_COMMAND.START.CONFIRMED] |
 | `triage_markers.rs` | `reconcile_triage_marker`: 1 durable_state; `triage_marker_clear`: 1 durable_state; `triage_marker_set`: 1 durable_state | TRIAGE.MARKER.CLEANED |
 | `tutorial.rs` | `seed_finished`: 2 durable_state, 1 fs_write; `store`: 1 durable_state | none |
-| `visual_verify.rs` | `accept_visual_findings`: 1 durable_state; `capture_and_save`: 1 fs_write; `ensure_safe_artifacts_dir`: 1 fs_write; `probe_loopback_ready`: 1 network; `start_preview_command_with_probe`: 1 network | (event via helper) [VISUAL_VERIFY.ARTIFACTS.INSIDE_REPO, WORKFLOW.VISUAL_VERIFY.COMPLETED] |
+| `visual_verify.rs` | `accept_visual_findings`: 1 durable_state; `capture_and_save`: 1 fs_write; `create`: 1 fs_write; `ensure_safe_artifacts_dir`: 1 fs_write; `probe_loopback_ready`: 1 network; `start_preview_command_with_probe`: 1 network | (event via helper) [VISUAL_VERIFY.ARTIFACTS.INSIDE_REPO, WORKFLOW.VISUAL_VERIFY.COMPLETED] |
 | `watch.rs` | `github_nudge`: 1 durable_state; `wake_project`: 4 durable_state; `watch_cancel_for`: 1 durable_state; `watch_create`: 1 durable_state; `watch_recover`: 1 durable_state | (event via helper), ORC.TRIGGER.INTERRUPTED, ORC.TRIGGER.RECEIVED, ORC.WATCH.CANCELLED, ORC.WATCH.CREATED |
 
 ## Threads: tree, prompts, transfer
@@ -259,6 +260,7 @@ acts **Tamma itself** performs outside a turn.
 | `events.rs` | `emit`: 1 durable_state; `mark_delivered`: 1 durable_state | (event via helper) |
 | `import/mod.rs` | `commit`: 7 durable_state; `import_legacy_v1`: 2 fs_write; `import_reauth_complete`: 1 durable_state | CONFIG.IMPORT.COMMITTED, MIGRATION.EVENT.IMPORTED, MIGRATION.IMPORT.COMPLETED, MIGRATION.IMPORT.FAILED, MIGRATION.IMPORT.VERIFIED, MIGRATION.REAUTH.COMPLETED, MIGRATION.REAUTH.REQUIRED, WORKFLOW.IMPORT.PAUSED |
 | `messaging.rs` | `consume_steer`: 2 durable_state; `mint`: 2 durable_state; `record`: 1 durable_state; `record_hook_baseline`: 1 durable_state | THREAD.AGENT_MESSAGE.SENT, THREAD.MESSAGE.DELIVERED [THREAD.AGENT_WAIT.FINISHED, THREAD.AGENT_WAIT.STARTED] |
+| `project_repos.rs` | `project_repos_add`: 4 durable_state; `project_repos_remove`: 1 durable_state; `record_in`: 5 durable_state | (event via helper) [PROJECT.REPOS.RECORDED] |
 | `projects.rs` | `project_change`: 4 durable_state | PROJECT.REGISTRATION.RECORDED, PROJECT.REGISTRATION.REMOVED [PROJECT.GIT.INITIALIZED, PROJECT.JEV_REASONING.CHANGED] |
 | `prompts.rs` | `config_prompt_reset`: 1 fs_write; `config_prompt_set`: 2 fs_write; `write_atomic`: 4 fs_write | (event via helper) |
 | `service.rs` | `open`: 2 fs_write; `receipt_store`: 1 durable_state; `recover`: 4 durable_state | THREAD.ATTEMPT.INTERRUPTED |

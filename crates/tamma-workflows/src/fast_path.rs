@@ -44,6 +44,7 @@ pub fn stage() -> StageDef {
             subject: None,
             refs: ReferenceSets::default(),
             settle: Some(Settle::Team),
+            skill: None,
         }),
         review_of: None,
     }

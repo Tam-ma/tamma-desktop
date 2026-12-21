@@ -296,6 +296,16 @@ impl MockBrain {
             .insert(id.into(), steps);
     }
 
+    /// Install custom [`StepDirective`]s for a playbook (e.g. D15-2 `review_vote` /
+    /// `output_schema` and D15-2b `labels.write` Brain-supplied `labels`).
+    pub fn set_playbook_directives(&self, id: &str, steps: Vec<StepDirective>) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .playbooks
+            .insert(id.into(), steps.into());
+    }
+
     /// Install where a playbook's verify stages send a failure (`verify` → `repair` in
     /// `issue-to-pr`, `check` → `fix` in `bugfix-fast`) and its `max_loops`. A delivery whose
     /// done checks failed is routed by these, as the cell routes it; a playbook without them
@@ -1012,6 +1022,9 @@ fn directive(
         directive_hash: "0".repeat(64),
         expires_at_ms: now_ms() + 600_000,
         watermark_id: format!("wm-{marker}"),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     }
 }
 
@@ -1173,6 +1186,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
             max_turns: Some(3),
+            skill: None,
         }]
     } else if full {
         vec![
@@ -1181,6 +1195,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
                 tier: ModelTier::Balanced,
                 allowed_tools: vec!["read".into()],
                 max_turns: Some(4),
+                skill: None,
             },
             ExactCall::VerifyGate {
                 gate_id: "g1".into(),
@@ -1201,6 +1216,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             tier: ModelTier::Balanced,
             allowed_tools: vec![],
             max_turns: Some(2),
+            skill: None,
         }]
     } else if workflow == "provider_turn.v1" {
         vec![ExactCall::ProviderTurn {
@@ -1208,6 +1224,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
             max_turns: Some(3),
+            skill: None,
         }]
     } else {
         Vec::new()
@@ -1475,6 +1492,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                                     "run_tests".into(),
                                 ],
                                 max_turns: Some(40),
+                                skill: None,
                             },
                             ExactCall::GitAction {
                                 action_key: "commit".into(),
@@ -1662,6 +1680,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             tier: ModelTier::Fast,
                             allowed_tools: vec![],
                             max_turns: Some(2),
+                            skill: None,
                         }],
                     ),
                 });
@@ -1756,6 +1775,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         tier: ModelTier::Balanced,
                         allowed_tools: vec!["read".into()],
                         max_turns: Some(2),
+                        skill: None,
                     }],
                 ));
                 return (

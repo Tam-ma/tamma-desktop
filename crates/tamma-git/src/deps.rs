@@ -1171,6 +1171,14 @@ pub fn worktree_has_manifest_or_lockfile_diff(
     if paths.is_empty() {
         return false;
     }
+    // `git status` runs the clean filter of every file with a `filter=<x>` attribute, and the
+    // worktree's own settings (which an agent can write) may name that program. Run git with
+    // filter drivers, the file-system monitor and replace objects switched off; a checkout the
+    // guard refuses counts as changed, so nothing is shared into it (#936).
+    let Ok(git) = crate::repo_guard::for_checks(git, worktree_path, false) else {
+        return true;
+    };
+    let git = &git;
     // 1. Any staged, unstaged, or untracked change to manifest or lockfile in the worktree.
     let mut status = git.cmd(worktree_path).args([
         "status",
@@ -5554,6 +5562,84 @@ pub enum DepsRecheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #936: checking the worktree's manifest and lockfile for changes runs `git status`,
+    /// which runs the clean filter of every file with a `filter=<x>` attribute. The checkout's
+    /// own settings (which an agent can write) must never get to start that program, and a
+    /// checkout the guard refuses (grafts) counts as changed, so no dependencies are shared.
+    #[cfg(unix)]
+    #[test]
+    fn manifest_diff_check_never_runs_the_checkouts_filter_drivers() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = Git::system().unwrap();
+        let run = |args: &[&str]| {
+            let out = git.cmd(&repo).args(args).run().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("package.json"), "{\"name\":\"a\"}\n").unwrap();
+        std::fs::write(repo.join("yarn.lock"), "# lock\n").unwrap();
+        std::fs::write(repo.join(".gitattributes"), "*.lock filter=probe\n").unwrap();
+        run(&["add", "."]);
+        run(&[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "c",
+        ]);
+        let head = run(&["rev-parse", "HEAD"]);
+        let marker = tmp.path().join("filter-ran");
+        let script = tmp.path().join("clean.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Set after the commit, so the test's own `git add` does not run it.
+        run(&["config", "filter.probe.clean", &script.to_string_lossy()]);
+        // Make the index stale so `git status` has to read the lockfile again.
+        std::fs::write(repo.join("yarn.lock"), "# lock\n").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(repo.join("yarn.lock"))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+
+        let changed = worktree_has_manifest_or_lockfile_diff(
+            &git,
+            &repo,
+            Some(&head),
+            Some("package.json"),
+            Some("yarn.lock"),
+        );
+        assert!(!marker.exists(), "the checkout's filter driver ran");
+        assert!(!changed, "an unchanged lockfile must not count as changed");
+
+        // A checkout the guard refuses counts as changed (no dependency sharing).
+        std::fs::write(
+            repo.join(".git/info/grafts"),
+            format!("{}\n", "1".repeat(40)),
+        )
+        .unwrap();
+        assert!(worktree_has_manifest_or_lockfile_diff(
+            &git,
+            &repo,
+            Some(&head),
+            Some("package.json"),
+            Some("yarn.lock"),
+        ));
+    }
 
     #[test]
     fn hash_local_pkg_tree_installed_side_rejects_git_file_node_modules_and_nested_case_variants() {

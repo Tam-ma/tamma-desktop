@@ -1129,8 +1129,47 @@ mod tests {
             "unsaved\n"
         );
 
-        // Allowed and clean: the root fast-forwards and the work has landed.
         std::fs::write(repo.join("README.md"), "base\n").unwrap();
+
+        // Only a nested repository has changes. The output is stored with the run, which events, the
+        // Orchestrator's prompt and MCP clients read: it says so and never which one.
+        let nested = repo.join("private-lib");
+        std::fs::create_dir(&nested).unwrap();
+        let in_nested = |args: &[&str]| {
+            let c = git.cmd(&nested).checkpoint_identity();
+            c.args(args).run().unwrap()
+        };
+        in_nested(&["init", "-q"]);
+        std::fs::write(nested.join("f"), "f\n").unwrap();
+        in_nested(&["add", "-A"]);
+        in_nested(&["commit", "-q", "--no-verify", "-m", "n"]);
+        let before = git.head(&repo).unwrap().unwrap();
+        git.cmd(&repo).args(["add", "private-lib"]).run().unwrap();
+        git.cmd(&repo)
+            .args(["commit", "-q", "--no-verify", "-m", "track it"])
+            .run()
+            .unwrap();
+        std::fs::write(nested.join("f"), "edited\n").unwrap();
+        let out = merge(true).unwrap();
+        assert_eq!(
+            out["root_fast_forward"]["blocked_by"],
+            "uncommitted_changes"
+        );
+        assert!(
+            out["message"]
+                .as_str()
+                .unwrap()
+                .contains("a repository nested in the project folder"),
+            "{out}"
+        );
+        assert!(!out.to_string().contains("private-lib"), "{out}");
+        git.cmd(&repo)
+            .args(["reset", "-q", "--hard", &before])
+            .run()
+            .unwrap();
+        std::fs::remove_dir_all(&nested).unwrap();
+
+        // Allowed and clean: the root fast-forwards and the work has landed.
         let out = merge(true).unwrap();
         assert_eq!(out["merged"], true, "{out}");
         assert!(out.get("ready_to_merge").is_none(), "{out}");

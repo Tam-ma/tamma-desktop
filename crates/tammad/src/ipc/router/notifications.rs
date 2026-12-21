@@ -82,10 +82,24 @@ pub(super) async fn dispatch(
         id_of("project_id", "projectId"),
         id_of("workflow_id", "workflowId"),
     );
+    let full_mode = state.brain.as_ref().is_some_and(|b| {
+        matches!(
+            b.active_engine(),
+            Ok(Some(tamma_brain_client::engine::Engine::Full))
+        )
+    }) || ids.1.starts_with("brain-");
     let (action, level) = *cell
         .get_or_init(|| async move {
             tokio::task::spawn_blocking(move || {
-                decide_notice(&wf, engine.as_ref(), event.event_id, class, &ids, &summary)
+                decide_notice_with_mode(
+                    &wf,
+                    engine.as_ref(),
+                    event.event_id,
+                    class,
+                    &ids,
+                    &summary,
+                    full_mode,
+                )
             })
             .await
             .unwrap_or(("baseline", None))
@@ -97,8 +111,10 @@ pub(super) async fn dispatch(
     })
 }
 
-/// The notification fork (#204) first; only when Jev does not settle it do the P7 point and
+/// The notification fork (#204) first (Local/Lite only — D15-2b forbids Desktop Jev
+/// `WorkflowFork` calls in Full mode); only when Jev does not settle it do the P7 point and
 /// Desktop's own rule decide, as before. `ids` is the event's project and run.
+#[cfg_attr(not(test), allow(dead_code))]
 fn decide_notice(
     wf: &tamma_workflows::Workflows,
     engine: &dyn DecisionEngine,
@@ -107,6 +123,21 @@ fn decide_notice(
     ids: &(String, String),
     summary: &str,
 ) -> NoticeAction {
+    decide_notice_with_mode(wf, engine, event_id, class, ids, summary, false)
+}
+
+fn decide_notice_with_mode(
+    wf: &tamma_workflows::Workflows,
+    engine: &dyn DecisionEngine,
+    event_id: uuid::Uuid,
+    class: NotificationClass,
+    ids: &(String, String),
+    summary: &str,
+    full_mode: bool,
+) -> NoticeAction {
+    if full_mode {
+        return ("baseline", None);
+    }
     notification_fork(wf, event_id, class, &ids.0, &ids.1)
         .unwrap_or_else(|| (evaluate(engine, event_id, class, summary), None))
 }
