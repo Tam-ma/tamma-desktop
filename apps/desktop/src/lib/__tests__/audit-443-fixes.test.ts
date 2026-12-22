@@ -131,12 +131,12 @@ it("clears the outcome chip while the newly selected replay step loads", async (
   });
 
   render(ActivityReplay, { props: { projectId: "project", runId: "run", onClose: vi.fn() } });
-  await screen.findByText("Cancelled", { selector: ".chip" });
+  await screen.findByText("Stopped by you", { selector: ".chip" });
   await fireEvent.click(screen.getByRole("button", { name: "Next step" }));
 
   expect(screen.getByTestId("replay-step")).toHaveTextContent("Next step");
   expect(screen.getByText("Loading activity…")).toBeInTheDocument();
-  expect(screen.queryByText("Cancelled")).toBeNull();
+  expect(screen.queryByText("Stopped by you")).toBeNull();
   next.resolve({ run: { id: "run", status: "Completed" } });
   expect(await screen.findByText("Done", { selector: ".chip" })).toBeInTheDocument();
 });
