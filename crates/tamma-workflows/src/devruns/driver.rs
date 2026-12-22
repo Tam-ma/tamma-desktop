@@ -7429,13 +7429,14 @@ impl Workflows {
                         }
                     }
                     // The person approves the filing this computer holds: the question names
-                    // that call, not the server's text.
+                    // that call, not the server's text. Never infer filing from a stale
+                    // `file_issue_asked` key left over from an earlier skipped step.
                     let step_is_file_issue = data
                         .facts
                         .step_meta
                         .as_ref()
                         .is_some_and(|m| m.is_file_issue)
-                        || data.facts.file_issue_asked.is_some();
+                        && row.stage == w.stage_id;
                     if super::file_issue::is_approval_wait_for(&w, step_is_file_issue) {
                         if let Some(call) = lock(&self.dev_file_issues).get(&row.run_id) {
                             w.question = call.approval_question();
@@ -7538,7 +7539,7 @@ impl Workflows {
                                         .step_meta
                                         .as_ref()
                                         .is_some_and(|m| m.is_file_issue)
-                                        || data.facts.file_issue_asked.is_some();
+                                        && row.stage == wait_ref.stage_id;
                                     let approval_key = super::file_issue::is_approval_wait_for(
                                         wait_ref,
                                         step_is_file_issue,
@@ -8007,7 +8008,7 @@ impl Workflows {
                 .step_meta
                 .as_ref()
                 .is_some_and(|m| m.is_file_issue)
-                || run_facts.facts.file_issue_asked.is_some();
+                && row.stage == wait.stage_id;
             if super::file_issue::is_approval_wait_for(&wait, step_is_file_issue)
                 && choice == super::file_issue::CHOICE_APPROVE
             {
@@ -8018,6 +8019,13 @@ impl Workflows {
                 }
                 let mut d = run_facts;
                 d.facts.file_issue_approved = d.facts.file_issue_asked.clone();
+                store::save_facts(tx, &p.run_id, &d.facts)?;
+            } else if super::file_issue::is_approval_wait_for(&wait, step_is_file_issue)
+                && choice == super::file_issue::CHOICE_SKIP
+            {
+                let mut d = run_facts;
+                d.facts.file_issue_asked = None;
+                d.facts.file_issue_approved = None;
                 store::save_facts(tx, &p.run_id, &d.facts)?;
             }
             // Back to coding is a direction for it: without one coding would only try again the
@@ -8320,7 +8328,7 @@ impl Workflows {
             let approval_key = store::data(tx, run_id).ok().and_then(|d| {
                 let step_is_file_issue =
                     d.facts.step_meta.as_ref().is_some_and(|m| m.is_file_issue)
-                        || d.facts.file_issue_asked.is_some();
+                        && row.stage == wait.stage_id;
                 super::file_issue::is_approval_wait_for(wait, step_is_file_issue)
                     .then_some(d.facts.file_issue_asked)
                     .flatten()

@@ -1719,3 +1719,355 @@ fn read_only_ui_check_can_write_evidence_in_scratch_and_route_changes_requested_
         "ui_check returning changes_requested must route back to build and then complete"
     );
 }
+
+#[test]
+fn stale_skipped_filing_cannot_authorize_unrelated_approve_skip_wait() {
+    // Regression: after skipping a filing (`file_debt`), an unrelated subsequent step's
+    // `action_approval` with `approve`/`skip` options MUST NOT bind or authorize the previously
+    // skipped filing (no stale `file_issue_asked` fallback).
+    use tamma_workflows::devruns::{DevAdvance, DevBackend, StepMeta};
+    use tamma_workflows::requirements::{ReqWait, WaitChoice};
+
+    #[derive(Debug)]
+    struct StaleFilingBackend {
+        step: Mutex<u32>,
+    }
+    impl DevBackend for StaleFilingBackend {
+        fn kind(&self) -> Kind {
+            Kind::Coding
+        }
+        fn workflow_id(&self) -> &'static str {
+            "desktop-coding"
+        }
+        fn engine(&self) -> &'static str {
+            "brain"
+        }
+        fn available(&self) -> bool {
+            true
+        }
+        fn start(
+            &self,
+            _run_id: &str,
+            _ctx: &RunContext,
+            _spec: &StartSpec,
+            _now_ms: i64,
+        ) -> tamma_workflows::Result<DevAdvance> {
+            *self.step.lock().unwrap() = 1;
+            Ok(DevAdvance {
+                token: "tok-1".into(),
+                decision: DevDecision::Execute {
+                    stage_id: "file_debt".into(),
+                    step_seq: 1,
+                    brief: "File deferred debt.".into(),
+                    round: 0,
+                    brain_role: Some("developer".into()),
+                    file_issue: Some(tamma_workflows::deferred_issue::DeferredIssue {
+                        kind: "tech-debt".into(),
+                        title: "Deferred cleanup".into(),
+                        body: "Clean up helper.".into(),
+                        labels: vec!["tech-debt".into(), "tamma:p2".into()],
+                        when: "fix_next".into(),
+                        finding_ids: vec!["f1".into()],
+                    }),
+                    step_meta: Some(StepMeta {
+                        role: Some("developer".into()),
+                        prompt_role: None,
+                        prompt_action: None,
+                        reads_stages: Vec::new(),
+                        is_review: false,
+                        read_only: true,
+                        reuse_session: false,
+                        verify_checks: None,
+                        git_action: None,
+                        is_file_issue: true,
+                    }),
+                },
+                remote_run_id: Some("remote-stale-filing".into()),
+                stale: false,
+            })
+        }
+        fn next_step(
+            &self,
+            _token: &str,
+            step_seq: u32,
+            stage_id: &str,
+            receipt: &StepReceipt,
+            _now_ms: i64,
+        ) -> tamma_workflows::Result<DevAdvance> {
+            let mut s = self.step.lock().unwrap();
+            if *s == 1 {
+                assert_eq!(stage_id, "file_debt");
+                assert_eq!(
+                    receipt.action_outcome,
+                    Some(tamma_workflows::devruns::receipt::ActionOutcome::NeedsApproval)
+                );
+                *s = 2;
+                Ok(DevAdvance {
+                    token: "tok-2".into(),
+                    decision: DevDecision::Await(ReqWait {
+                        wait_id: "w-file".into(),
+                        stage_id: "file_debt".into(),
+                        kind: "action_approval".into(),
+                        reason_code: None,
+                        question: "File issue?".into(),
+                        options: tamma_workflows::devruns::file_issue::approval_choices().to_vec(),
+                        questions: Vec::new(),
+                        action_key: Some("file_issue".into()),
+                        assumed: false,
+                        assumption_reason: None,
+                        expires_at_ms: None,
+                    }),
+                    remote_run_id: None,
+                    stale: false,
+                })
+            } else if *s == 3 {
+                // Step 3: unrelated non-filing step returns an `action_approval` wait with
+                // `approve`/`skip` options (NOT `file_issue`).
+                assert_eq!(step_seq, 2);
+                *s = 4;
+                Ok(DevAdvance {
+                    token: "tok-4".into(),
+                    decision: DevDecision::Await(ReqWait {
+                        wait_id: "w-other".into(),
+                        stage_id: "post_step".into(),
+                        kind: "action_approval".into(),
+                        reason_code: None,
+                        question: "Approve unrelated post step?".into(),
+                        options: vec![
+                            WaitChoice::new("approve", "Approve"),
+                            WaitChoice::new("skip", "Skip"),
+                        ],
+                        questions: Vec::new(),
+                        action_key: None,
+                        assumed: false,
+                        assumption_reason: None,
+                        expires_at_ms: None,
+                    }),
+                    remote_run_id: None,
+                    stale: false,
+                })
+            } else {
+                // Step 5: the repeated `file_debt` step after approving unrelated `w-other`
+                // MUST STILL report `NeedsApproval` (never `Done`)!
+                assert_eq!(stage_id, "file_debt");
+                assert_eq!(step_seq, 3);
+                assert_eq!(
+                    receipt.action_outcome,
+                    Some(tamma_workflows::devruns::receipt::ActionOutcome::NeedsApproval),
+                    "approving unrelated w-other must not authorize the previously skipped filing"
+                );
+                *s = 6;
+                Ok(DevAdvance {
+                    token: "tok-done".into(),
+                    decision: DevDecision::Complete {
+                        body: json!({"ok": true}),
+                    },
+                    remote_run_id: None,
+                    stale: false,
+                })
+            }
+        }
+        fn respond(
+            &self,
+            _token: &str,
+            wait_id: &str,
+            choice: &str,
+            _note: Option<&str>,
+            _answered_by: Option<&str>,
+            _now_ms: i64,
+        ) -> tamma_workflows::Result<DevAdvance> {
+            let mut s = self.step.lock().unwrap();
+            if wait_id == "w-file" {
+                assert_eq!(choice, "skip");
+                *s = 3;
+                Ok(DevAdvance {
+                    token: "tok-3".into(),
+                    decision: DevDecision::Execute {
+                        stage_id: "post_step".into(),
+                        step_seq: 2,
+                        brief: "Unrelated step.".into(),
+                        round: 0,
+                        brain_role: Some("developer".into()),
+                        file_issue: None,
+                        step_meta: Some(StepMeta {
+                            role: Some("developer".into()),
+                            prompt_role: None,
+                            prompt_action: None,
+                            reads_stages: Vec::new(),
+                            is_review: false,
+                            read_only: true,
+                            reuse_session: false,
+                            verify_checks: None,
+                            git_action: None,
+                            is_file_issue: false,
+                        }),
+                    },
+                    remote_run_id: None,
+                    stale: false,
+                })
+            } else {
+                assert_eq!(wait_id, "w-other");
+                assert_eq!(choice, "approve");
+                *s = 5;
+                // Re-issue the exact same filing after approving unrelated `w-other`.
+                Ok(DevAdvance {
+                    token: "tok-5".into(),
+                    decision: DevDecision::Execute {
+                        stage_id: "file_debt".into(),
+                        step_seq: 3,
+                        brief: "Retry filing the previously skipped debt item.".into(),
+                        round: 0,
+                        brain_role: None,
+                        file_issue: Some(tamma_workflows::deferred_issue::DeferredIssue {
+                            kind: "tech-debt".into(),
+                            title: "Deferred cleanup".into(),
+                            body: "Clean up helper.".into(),
+                            labels: vec!["tech-debt".into(), "tamma:p2".into()],
+                            when: "fix_next".into(),
+                            finding_ids: vec!["f1".into()],
+                        }),
+                        step_meta: Some(StepMeta {
+                            role: None,
+                            prompt_role: None,
+                            prompt_action: None,
+                            reads_stages: Vec::new(),
+                            is_review: false,
+                            read_only: true,
+                            reuse_session: false,
+                            verify_checks: None,
+                            git_action: None,
+                            is_file_issue: true,
+                        }),
+                    },
+                    remote_run_id: None,
+                    stale: false,
+                })
+            }
+        }
+        fn cancel(&self, _token: &str) -> tamma_workflows::Result<DevAdvance> {
+            unreachable!()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    git.cmd(&repo).args(["init"]).run().unwrap();
+    git.cmd(&repo)
+        .args(["config", "user.email", "t@example.com"])
+        .run()
+        .unwrap();
+    git.cmd(&repo)
+        .args(["config", "user.name", "Test"])
+        .run()
+        .unwrap();
+    std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+    git.cmd(&repo).args(["add", "."]).run().unwrap();
+    git.cmd(&repo).args(["commit", "-m", "init"]).run().unwrap();
+
+    let h = Harness::new();
+    let ws = Arc::new(
+        tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(dir.path().join("ws"))).unwrap(),
+    );
+    let mut cfg = h.config();
+    cfg.devruns.enabled = true;
+    cfg.ports.dev_agent = Some(Arc::new(ScriptedDevAgent {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|_| {
+            Ok(DevReply {
+                raw: r#"{"status":"succeeded","summary":"done"}"#.into(),
+                provider_instance_id: Some("dev-1".into()),
+                models: TurnModels::default(),
+                ..Default::default()
+            })
+        }),
+    }));
+    cfg.ports.runner = ScriptedRunner::new(Vec::new());
+    cfg.ports.workspace = Some(ws);
+    let wf = common::open_after_tutorial(cfg, Arc::new(|_| Ok(()))).unwrap();
+    // Dial 50 < 65 so `file_debt` requires person approval.
+    wf.governance_dial_set(json!({"value": 50}), "local:person")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    wf.set_issue_tracker(issues.clone());
+    wf.set_dev_brain(Arc::new(StaleFilingBackend {
+        step: Mutex::new(0),
+    }));
+
+    let run_id = wf
+        .devrun_start(&DevStart {
+            kind: Kind::Coding,
+            project_id: "proj-1".into(),
+            thread_id: Some("thr-stale-filing".into()),
+            work_workflow_id: String::new(),
+            work_stage: "impl".into(),
+            request: "Stale filing check".into(),
+            labels: Vec::new(),
+            worktree: repo,
+            origin: "chat".into(),
+            test_command: None,
+            lint_command: None,
+            base_oid: None,
+            parent_run_id: None,
+            request_id: None,
+            single_session: false,
+            direct_fix_reason: None,
+        })
+        .unwrap();
+
+    // 1. `file_debt` pauses for person approval (`w-file`), and its question is rewritten with
+    // the local scrubbed filing title (`Deferred cleanup`)!
+    assert_eq!(wf.devrun_drive(&run_id).unwrap(), "active");
+    let row1 = wf.devruns_get(json!({"run_id": run_id})).unwrap();
+    assert_eq!(row1["wait"]["wait_id"], "w-file");
+    assert!(
+        row1["wait"]["question"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Deferred cleanup"),
+        "custom tracker stage wait must bind to local filing question: {row1}"
+    );
+    // Orchestrator MUST be refused from approving `file_debt`.
+    let orc_err = wf
+        .devruns_answer_as_orchestrator_for_tests(
+            json!({"run_id": run_id, "wait_id": "w-file", "choice": "approve"}),
+        )
+        .unwrap_err();
+    assert!(
+        orc_err
+            .to_string()
+            .contains("Only the person can approve filing"),
+        "expected person-only refusal on custom tracker stage: {orc_err}"
+    );
+
+    // 2. Person skips the filing (`w-file` -> `skip`), advancing to unrelated `post_step` (`w-other`).
+    wf.devruns_respond(
+        json!({"run_id": run_id, "wait_id": "w-file", "choice": "skip"}),
+        "local:person",
+    )
+    .unwrap();
+    assert_eq!(wf.devrun_drive(&run_id).unwrap(), "active");
+    let row2 = wf.devruns_get(json!({"run_id": run_id})).unwrap();
+    assert_eq!(row2["wait"]["wait_id"], "w-other");
+    assert_eq!(
+        row2["wait"]["question"], "Approve unrelated post step?",
+        "unrelated approve/skip wait must NOT be treated as a filing wait: {row2}"
+    );
+
+    // 3. Person approves the unrelated `w-other` wait; the backend then re-issues the exact same
+    // `file_debt` step. Approving `w-other` MUST NOT authorize the previously skipped filing:
+    // the second `file_debt` step still reports `NeedsApproval` and creates zero issues.
+    wf.devruns_respond(
+        json!({"run_id": run_id, "wait_id": "w-other", "choice": "approve"}),
+        "local:person",
+    )
+    .unwrap();
+    assert_eq!(wf.devrun_drive(&run_id).unwrap(), "completed");
+    assert!(
+        issues.creates().is_empty(),
+        "approving unrelated w-other must never authorize a previously skipped filing: {:?}",
+        issues.creates()
+    );
+}
