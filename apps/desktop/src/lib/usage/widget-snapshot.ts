@@ -9,6 +9,13 @@ export type WidgetFreshness = "live" | "stale" | "offline";
 export type WidgetAccountState = "active" | "low" | "exhausted" | "unknown";
 export type WidgetSpendBasis = "api_equivalent" | "estimated" | "not_reported";
 
+export interface WidgetModelLimit {
+  model: string;
+  label: string;
+  usedPercent: number;
+  resetsAtMs: number | null;
+}
+
 export interface WidgetAccount {
   id: string;
   provider: string;
@@ -20,6 +27,8 @@ export interface WidgetAccount {
   windowLabel: string | null;
   resetsAtMs: number | null;
   stale: boolean;
+  /** Per-model weekly limits reported by the provider (e.g. Claude Opus/Sonnet weekly). */
+  modelWeeklyLimits: WidgetModelLimit[];
 }
 
 export interface WidgetSpend {
@@ -73,6 +82,24 @@ export function normalizeWidgetSnapshot(raw: unknown): WidgetSnapshotV1 | null {
     const usedRaw = num(a["used_percent"] ?? a["usedPercent"]);
     const rawLabel = a["label"];
     const rawWindow = a["window_label"] ?? a["windowLabel"];
+    const rawModels = Array.isArray(a["model_weekly_limits"] ?? a["modelWeeklyLimits"])
+      ? ((a["model_weekly_limits"] ?? a["modelWeeklyLimits"]) as unknown[])
+      : [];
+    const modelWeeklyLimits: WidgetModelLimit[] = [];
+    for (const m of rawModels) {
+      if (!m || typeof m !== "object") continue;
+      const mo = m as Record<string, unknown>;
+      const model = typeof mo["model"] === "string" ? mo["model"].trim() : "";
+      const mUsed = num(mo["used_percent"] ?? mo["usedPercent"]);
+      if (!model || mUsed === null) continue;
+      const mLabel = typeof mo["label"] === "string" && mo["label"].trim() ? mo["label"].trim() : model;
+      modelWeeklyLimits.push({
+        model,
+        label: mLabel,
+        usedPercent: Math.max(0, Math.min(100, mUsed)),
+        resetsAtMs: num(mo["resets_at_ms"] ?? mo["resetsAtMs"]),
+      });
+    }
     accounts.push({
       id,
       provider: typeof a["provider"] === "string" ? a["provider"] : "unknown",
@@ -83,6 +110,7 @@ export function normalizeWidgetSnapshot(raw: unknown): WidgetSnapshotV1 | null {
       windowLabel: typeof rawWindow === "string" ? rawWindow : null,
       resetsAtMs: num(a["resets_at_ms"] ?? a["resetsAtMs"]),
       stale: Boolean(a["stale"]),
+      modelWeeklyLimits,
     });
   }
 
@@ -137,6 +165,17 @@ export function buildFallbackWidgetSnapshot(accounts: readonly LimitAccount[], n
       remainingPercent = Math.max(0, Math.min(100, Math.round(100 - used)));
       state = remainingPercent === 0 ? "exhausted" : binding?.state === "near" || remainingPercent <= 25 ? "low" : "active";
     }
+    const modelWeeklyLimits: WidgetModelLimit[] = a.windows
+      .filter((w): w is typeof w & { usedPct: number; modelScope: string } =>
+        w.modelScope != null && w.modelScope.trim().length > 0 && w.usedPct !== null,
+      )
+      .sort((x, y) => x.modelScope.localeCompare(y.modelScope))
+      .map((w) => ({
+        model: w.modelScope,
+        label: w.label,
+        usedPercent: w.usedPct,
+        resetsAtMs: w.resetsAt,
+      }));
     return {
       id: a.id,
       provider: a.provider,
@@ -147,6 +186,7 @@ export function buildFallbackWidgetSnapshot(accounts: readonly LimitAccount[], n
       windowLabel,
       resetsAtMs,
       stale: a.stale || Boolean(binding?.stale),
+      modelWeeklyLimits,
     };
   });
 

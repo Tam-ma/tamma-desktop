@@ -452,4 +452,76 @@ describe("the message box model picker", () => {
     await waitFor(() => expect(screen.getByTestId("composer-provider")).toHaveTextContent("Codex"));
     expect(screen.queryByTestId("model-options")).toBeNull();
   });
+
+  it("shows Claude weekly limits only for the selected Claude model, hides them for other providers, and links to Claude usage settings when selected Claude runs out", async () => {
+    daemon.state.activeProjectId = "shop";
+    await daemon.loadChatProvider();
+    const soon = Date.now() + 7_200_000;
+    usage.snapshot = normalizeQuotaSnapshot({
+      accounts: [
+        {
+          instance_id: "claude-1",
+          projection: { provider: "claude", account: "work" },
+          limits: { state: "ok", used_pct: 40, window: "weekly", window_id: "weekly", resets_at_ms: soon, source: "exact" },
+          windows: [
+            { id: "weekly", kind: "weekly", label: "Weekly", used_percent: 40, resets_at_ms: soon },
+            { id: "weekly:sonnet", kind: "weekly", label: "Sonnet weekly", used_percent: 25, resets_at_ms: soon, model_scope: "sonnet" },
+            { id: "weekly:opus", kind: "weekly", label: "Opus weekly", used_percent: 82, resets_at_ms: null, model_scope: "opus" },
+          ],
+        },
+        {
+          instance_id: "codex-1",
+          projection: { provider: "codex", account: "personal" },
+          limits: { state: "ok", used_pct: 10, window: "weekly", window_id: "weekly", resets_at_ms: soon, source: "exact" },
+        },
+      ],
+    });
+    pickers();
+
+    // Default selection is Claude Sonnet: shows ONLY Sonnet weekly (with reset time), not Opus.
+    expect(screen.getByTestId("claude-selected-weekly")).toHaveTextContent("Sonnet weekly · 25% used · resets");
+    expect(screen.getByTestId("claude-selected-weekly")).not.toHaveTextContent("Opus");
+
+    // Pick Opus: shows ONLY Opus weekly (without reset time since CLI gave null).
+    let picker = await openPicker();
+    expect(within(picker).getAllByTestId("model-picker-claude-weekly")).toHaveLength(1);
+    expect(within(picker).getByTestId("model-picker-claude-weekly")).toHaveTextContent("Sonnet weekly · 25% used");
+    fireEvent.click(modelButtons(picker)[1]!); // opus
+    await waitFor(() => expect(screen.queryByTestId("model-picker")).toBeNull());
+    expect(screen.getByTestId("claude-selected-weekly")).toHaveTextContent("Opus weekly · 82% used");
+    expect(screen.getByTestId("claude-selected-weekly")).not.toHaveTextContent("resets");
+
+    // Selected Claude runs out: shows out-of-usage with reset time + link to Claude usage settings.
+    usage.snapshot = normalizeQuotaSnapshot({
+      accounts: [
+        {
+          instance_id: "claude-1",
+          projection: { provider: "claude", account: "work" },
+          limits: { state: "out", used_pct: 100, window: "weekly", window_id: "weekly", resets_at_ms: soon, source: "exact" },
+          windows: [
+            { id: "weekly:opus", kind: "weekly", label: "Opus weekly", used_percent: 100, resets_at_ms: soon, model_scope: "opus" },
+          ],
+        },
+        {
+          instance_id: "codex-1",
+          projection: { provider: "codex", account: "personal" },
+          limits: { state: "ok", used_pct: 10, window: "weekly", window_id: "weekly", resets_at_ms: soon, source: "exact" },
+        },
+      ],
+    });
+    await waitFor(() => expect(screen.getByTestId("claude-selected-out")).toBeInTheDocument());
+    expect(screen.getByTestId("claude-usage-link")).toHaveAttribute("href", "https://claude.ai/settings/usage");
+
+    // Switch to Codex: NOTHING about Claude is shown, even though unused Claude is exhausted!
+    picker = await openPicker();
+    expect(within(picker).getByTestId("model-picker-claude-usage-link")).toHaveAttribute(
+      "href",
+      "https://claude.ai/settings/usage",
+    );
+    fireEvent.click(modelButtons(picker)[4]!); // codex-1 gpt-5
+    await waitFor(() => expect(screen.queryByTestId("model-picker")).toBeNull());
+    expect(screen.queryByTestId("claude-selected-weekly")).toBeNull();
+    expect(screen.queryByTestId("claude-selected-out")).toBeNull();
+    expect(screen.queryByTestId("claude-usage-link")).toBeNull();
+  });
 });

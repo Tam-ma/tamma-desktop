@@ -1853,6 +1853,27 @@ fn stream_json_a_rejected_limit_is_out_of_quota_with_its_reset_time() {
 }
 
 #[test]
+fn stream_json_per_model_weekly_rejection_preserves_model_window_id() {
+    let (peer, _) = mock(|m| {
+        m.recv();
+        m.emit(json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "rateLimitType": "seven_day_opus", "resetsAt": 1_890_000_000}}));
+        m.emit(ok_result(
+            "You've hit your Opus weekly limit \u{b7} resets Dec 5, 4:59am",
+        ));
+        m.wait_eof();
+    });
+    let (_, exec) = collecting();
+    let wire = StreamJsonWire;
+    let e = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(e.window_id.as_deref(), Some("weekly:opus"));
+    assert_eq!(e.window_kind, Some(crate::usage::WindowKind::Weekly));
+    assert_eq!(e.resets_at_ms, Some(1_890_000_000_000));
+    assert_eq!(e.reset_source, Some(crate::limits::ResetSource::Exact));
+}
+
+#[test]
 fn a_reply_without_a_rejected_limit_stays_a_reply() {
     let ok = || {
         Ok(

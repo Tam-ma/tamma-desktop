@@ -56,6 +56,16 @@ pub enum WidgetSpendBasis {
     NotReported,
 }
 
+/// Per-model weekly quota reading for widget surfaces (content-free).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WidgetModelLimit {
+    pub model: String,
+    pub label: String,
+    pub used_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
+}
+
 /// Compact per-account quota reading for widget surfaces.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WidgetAccount {
@@ -73,6 +83,9 @@ pub struct WidgetAccount {
     pub resets_at_ms: Option<i64>,
     /// True when the account's quota reading is stale.
     pub stale: bool,
+    /// Per-model weekly limits reported by the provider (e.g. Claude `Opus weekly`, `Sonnet weekly`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_weekly_limits: Vec<WidgetModelLimit>,
 }
 
 /// Compact API-equivalent spend and token rollup for Today (24h) and 7-day windows.
@@ -225,6 +238,42 @@ fn parse_account_row(row: &Value, now_ms: i64) -> Option<WidgetAccount> {
         (WidgetAccountState::Unknown, None)
     };
 
+    let mut model_weekly_limits: Vec<WidgetModelLimit> = row
+        .get("windows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            let scope = w
+                .get("model_scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let kind = w.get("kind").and_then(Value::as_str).unwrap_or("");
+            if !kind.eq_ignore_ascii_case("weekly") {
+                return None;
+            }
+            let used = w
+                .get("used_percent")
+                .and_then(Value::as_f64)
+                .filter(|u| u.is_finite())
+                .map(|u| u.clamp(0.0, 100.0))?;
+            let raw_label = w
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(scope);
+            let resets = w.get("resets_at_ms").and_then(Value::as_i64);
+            Some(WidgetModelLimit {
+                model: sanitize_label(scope),
+                label: sanitize_label(raw_label),
+                used_percent: used,
+                resets_at_ms: resets,
+            })
+        })
+        .collect();
+    model_weekly_limits.sort_by(|a, b| a.model.cmp(&b.model));
+
     Some(WidgetAccount {
         id: id.to_owned(),
         provider,
@@ -235,6 +284,7 @@ fn parse_account_row(row: &Value, now_ms: i64) -> Option<WidgetAccount> {
         window_label,
         resets_at_ms,
         stale,
+        model_weekly_limits,
     })
 }
 
@@ -533,5 +583,47 @@ mod tests {
         assert_eq!(live.freshness, WidgetFreshness::Live);
         let offline = read_widget_snapshot(dir.path(), true).unwrap();
         assert_eq!(offline.freshness, WidgetFreshness::Offline);
+    }
+
+    #[test]
+    fn extracts_per_model_weekly_limits_and_omits_missing_numbers() {
+        let now = 1_000_000;
+        let row = json!({
+            "instance_id": "claude-max",
+            "projection": { "provider": "claude", "account": "Claude Max" },
+            "limits": {
+                "state": "ok",
+                "used_pct": 40.0,
+                "window": "weekly",
+                "resets_at_ms": now + 10_000,
+                "stale": false
+            },
+            "windows": [
+                { "id": "weekly", "kind": "weekly", "label": "Weekly", "used_percent": 40.0, "resets_at_ms": now + 10_000 },
+                { "id": "weekly:sonnet", "kind": "weekly", "label": "Sonnet weekly", "model_scope": "sonnet", "used_percent": 22.5, "resets_at_ms": null },
+                { "id": "weekly:opus", "kind": "weekly", "label": "Opus weekly", "model_scope": "opus", "used_percent": 88.0, "resets_at_ms": now + 20_000 },
+                { "id": "weekly:haiku", "kind": "weekly", "label": "Haiku weekly", "model_scope": "haiku", "used_percent": null, "resets_at_ms": now + 30_000 },
+                { "id": "session:opus", "kind": "session", "label": "Opus 5h", "model_scope": "opus", "used_percent": 10.0, "resets_at_ms": now + 5_000 }
+            ]
+        });
+        let snap = build_widget_snapshot(&[row], &Totals::default(), &Totals::default(), now);
+        assert_eq!(snap.accounts.len(), 1);
+        assert_eq!(
+            snap.accounts[0].model_weekly_limits,
+            vec![
+                WidgetModelLimit {
+                    model: "opus".into(),
+                    label: "Opus weekly".into(),
+                    used_percent: 88.0,
+                    resets_at_ms: Some(now + 20_000),
+                },
+                WidgetModelLimit {
+                    model: "sonnet".into(),
+                    label: "Sonnet weekly".into(),
+                    used_percent: 22.5,
+                    resets_at_ms: None,
+                },
+            ]
+        );
     }
 }

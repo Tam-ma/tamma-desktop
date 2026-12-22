@@ -121,10 +121,33 @@ impl UsageWindow {
         }
         match (&self.model_scope, model) {
             (None, _) => true,
-            (Some(scope), Some(m)) => scope == m,
+            (Some(scope), Some(m)) => model_scope_matches(scope, m),
             (Some(_), None) => false,
         }
     }
+}
+
+/// Matches a window's `model_scope` (exact model ID or single-token Claude family name such as
+/// `"opus"` / `"sonnet"` / `"haiku"`) against a requested model identifier.
+fn model_scope_matches(scope: &str, model: &str) -> bool {
+    let scope = scope.trim();
+    let model = model.trim();
+    if scope.is_empty() || model.is_empty() {
+        return false;
+    }
+    if scope.eq_ignore_ascii_case(model) {
+        return true;
+    }
+    let bare = model.rsplit('/').next().unwrap_or(model);
+    if scope.eq_ignore_ascii_case(bare) {
+        return true;
+    }
+    if !scope.contains(['-', '_', '/', ' ']) {
+        return bare
+            .split(['-', '_', ' '])
+            .any(|tok| tok.eq_ignore_ascii_case(scope));
+    }
+    false
 }
 
 /// One redeemable reset credit as displayed to the user.

@@ -760,6 +760,14 @@ fn window_kind_of(window_id: &str) -> crate::usage::WindowKind {
 fn rate_limit_window(kind: &str) -> String {
     match kind {
         "five_hour" => "session".into(),
+        "seven_day" => "weekly".into(),
+        k if k.starts_with("seven_day_") => {
+            if let Some(scope) = crate::probers::claude_model_weekly_scope(k) {
+                format!("weekly:{scope}")
+            } else {
+                "weekly".into()
+            }
+        }
         k if k.starts_with("seven_day") => "weekly".into(),
         k => k.to_owned(),
     }

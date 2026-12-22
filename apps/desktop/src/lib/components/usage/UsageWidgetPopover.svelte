@@ -198,6 +198,19 @@
                   ></div>
                 {/if}
               </div>
+              {#if acc.modelWeeklyLimits.length > 0}
+                <div class="flex flex-col gap-0.5 ps-3 pt-0.5">
+                  {#each acc.modelWeeklyLimits as ml (ml.model)}
+                    {@const mReset = formatResetCountdown(ml.resetsAtMs, nowMs)}
+                    <div class="flex items-center justify-between gap-2 text-[10px] text-muted" data-testid="usage-widget-model-limit">
+                      <span class="truncate">{ml.label}</span>
+                      <span class="shrink-0 font-mono tabular-nums">
+                        {i18n.t("limits.used", { percent: Math.round(ml.usedPercent) })}{#if mReset} · {mReset}{/if}
+                      </span>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
             </li>
           {/each}
         </ul>

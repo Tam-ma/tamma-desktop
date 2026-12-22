@@ -1,6 +1,7 @@
 <script lang="ts">
   import { i18n } from "../../i18n/i18n.svelte";
   import { usage } from "../../stores/usage.svelte";
+  import { CLAUDE_USAGE_SETTINGS_URL, isClaudeProvider } from "../../usage/claude-limits";
   import { cannotRunReason } from "../settings/providers/providerStatus";
   import GroupLimits from "./GroupLimits.svelte";
   import LimitBar from "./LimitBar.svelte";
@@ -22,6 +23,14 @@
   // An out account that only Try again can check (no quiet read): "Check now" would only say
   // "unsupported", so Try again takes its place.
   const tryInstead = $derived(account?.limit?.state === "out" && (account.probeSupported === false || account.limit.canAutoCheck === false));
+  const claudeExhausted = $derived(
+    Boolean(
+      account &&
+        isClaudeProvider(account.provider) &&
+        (account.limit?.state === "out" ||
+          account.windows.some((w) => w.modelScope != null && w.usedPct !== null && w.usedPct >= 100)),
+    ),
+  );
 
 </script>
 
@@ -29,9 +38,32 @@
   {#if account}<LimitBar limit={account.limit} />{/if}
   {#if grouped.length}<GroupLimits windows={grouped} />{/if}
   {#each windows as w (w.id)}
-    <p>{i18n.t("limits.left", {window: w.label, percent: Math.round(100 - w.usedPct)})}
-      · {w.resetsAt ? i18n.t("limits.reset", {time: new Date(w.resetsAt).toLocaleString()}) : i18n.t("limits.noReset")}</p>
+    {#if w.modelScope}
+      <p data-testid="account-model-limit">
+        {w.resetsAt
+          ? i18n.t("limits.modelUsedResets", {
+              window: w.label,
+              percent: Math.round(w.usedPct),
+              time: new Date(w.resetsAt).toLocaleString(),
+            })
+          : i18n.t("limits.modelUsed", { window: w.label, percent: Math.round(w.usedPct) })}
+      </p>
+    {:else}
+      <p>{i18n.t("limits.left", {window: w.label, percent: Math.round(100 - w.usedPct)})}
+        · {w.resetsAt ? i18n.t("limits.reset", {time: new Date(w.resetsAt).toLocaleString()}) : i18n.t("limits.noReset")}</p>
+    {/if}
   {/each}
+  {#if claudeExhausted}
+    <p>
+      <a
+        href={CLAUDE_USAGE_SETTINGS_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="underline hover:text-fg"
+        data-testid="account-claude-usage-link"
+      >{i18n.t("limits.claudeUsageLink")}</a>
+    </p>
+  {/if}
   {#if renewal}
     {@const renewalDate = new Date(renewal.at).toLocaleDateString()}
     <p data-testid="plan-renewal">{renewal.kind === "active_until"

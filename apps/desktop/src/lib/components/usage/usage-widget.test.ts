@@ -114,4 +114,65 @@ describe("widget-snapshot normalization and formatting", () => {
     expect(formatCompactTokens(412_000)).toBe("412k");
     expect(formatCompactTokens(3_100_000)).toBe("3.1M");
   });
+
+  it("preserves per-model Claude weekly limits in both RPC normalization and fallback projection", () => {
+    const snap = normalizeWidgetSnapshot({
+      version: 1,
+      generated_at_ms: 1_797_856_000_000,
+      freshness: "live",
+      pooled_remaining_percent: 60,
+      next_reset_at_ms: 1_797_900_000_000,
+      accounts: [
+        {
+          id: "claude-max",
+          provider: "claude",
+          label: "Claude Max",
+          state: "active",
+          remaining_percent: 60,
+          used_percent: 40,
+          window_label: "weekly",
+          resets_at_ms: 1_797_900_000_000,
+          stale: false,
+          model_weekly_limits: [
+            { model: "opus", label: "Opus weekly", used_percent: 82.4, resets_at_ms: 1_798_000_000_000 },
+            { model: "sonnet", label: "Sonnet weekly", used_percent: 15, resets_at_ms: null },
+            { model: "haiku", label: "Haiku weekly", used_percent: null, resets_at_ms: null },
+          ],
+        },
+      ],
+      spend: { today_usd: 0, week_usd: 0, today_tokens: 0, week_tokens: 0, basis: "not_reported", today_share_of_week: 0 },
+    });
+    expect(snap!.accounts[0]?.modelWeeklyLimits).toEqual([
+      { model: "opus", label: "Opus weekly", usedPercent: 82.4, resetsAtMs: 1_798_000_000_000 },
+      { model: "sonnet", label: "Sonnet weekly", usedPercent: 15, resetsAtMs: null },
+    ]);
+
+    const fallback = buildFallbackWidgetSnapshot(
+      [
+        {
+          id: "claude-max",
+          provider: "claude",
+          label: "Claude Max",
+          plan: "Max",
+          authProfile: "default",
+          environment: "local",
+          status: "active",
+          limit: null,
+          windows: [
+            { id: "weekly:sonnet", kind: "model", label: "Sonnet weekly", usedPct: 30, resetsAt: 1_798_000_000_000, modelScope: "sonnet", badge: "Live" },
+            { id: "weekly:opus", kind: "model", label: "Opus weekly", usedPct: 91, resetsAt: null, modelScope: "opus", badge: "Live" },
+          ],
+          credits: [],
+          stale: false,
+          unavailable: false,
+          checkedAt: 1_797_856_000_000,
+        },
+      ],
+      1_797_856_000_000,
+    );
+    expect(fallback.accounts[0]?.modelWeeklyLimits).toEqual([
+      { model: "opus", label: "Opus weekly", usedPercent: 91, resetsAtMs: null },
+      { model: "sonnet", label: "Sonnet weekly", usedPercent: 30, resetsAtMs: 1_798_000_000_000 },
+    ]);
+  });
 });
