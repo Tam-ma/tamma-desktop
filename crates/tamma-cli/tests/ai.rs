@@ -418,13 +418,32 @@ async fn tamma_ai_free_and_paid_flows() {
         shown.contains("wait-1") && shown.contains("approve"),
         "{shown}"
     );
+    // Omitting `--answered-by` is a usage error and never contacts the daemon or Brain.
+    let missing_by = tamma_async(
+        p,
+        &[
+            "ai", "run", "respond", &paused_id, "wait-1", "approve", "--json",
+        ],
+    )
+    .await;
+    assert_eq!(code(&missing_by), 2);
+    assert_eq!(mock.count("/v1/workflows/respond"), 0);
+
     // Only Tamma Desktop answers: the CLI is refused (and an agent session even before the
     // daemon is asked), and the run keeps waiting.
     const ANSWER: &str = "CLI-ANSWER-CANARY smaller plan please";
     let refused = tamma_async(
         p,
         &[
-            "ai", "run", "respond", &paused_id, "wait-1", "approve", "--json",
+            "ai",
+            "run",
+            "respond",
+            &paused_id,
+            "wait-1",
+            "approve",
+            "--answered-by",
+            "user",
+            "--json",
         ],
     )
     .await;
@@ -438,7 +457,17 @@ async fn tamma_ai_free_and_paid_flows() {
     let agent = tokio::task::spawn_blocking(move || {
         tamma_cmd(
             &home_path,
-            &["ai", "run", "respond", &id, "wait-1", "approve", "--json"],
+            &[
+                "ai",
+                "run",
+                "respond",
+                &id,
+                "wait-1",
+                "approve",
+                "--answered-by",
+                "user",
+                "--json",
+            ],
         )
         .env(tamma_core::AGENT_SESSION_ENV, "1")
         .output()

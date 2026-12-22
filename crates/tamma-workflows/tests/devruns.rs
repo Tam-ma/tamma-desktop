@@ -1720,12 +1720,12 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
         wait_id: &str,
         choice: &str,
         answer: Option<&str>,
+        answered_by: Option<&str>,
         now_ms: i64,
     ) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
-        self.sent
-            .lock()
-            .unwrap()
-            .push(json!({"choice": choice, "answer": answer}).to_string());
+        self.sent.lock().unwrap().push(
+            json!({"choice": choice, "answer": answer, "answered_by": answered_by}).to_string(),
+        );
         let scripted = {
             let mut q = self.respond_with.lock().unwrap();
             (!q.is_empty()).then(|| q.remove(0))
@@ -1739,7 +1739,7 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             });
         }
         self.local
-            .respond(token, wait_id, choice, answer, now_ms)
+            .respond(token, wait_id, choice, answer, answered_by, now_ms)
             .map(Self::mark)
     }
     fn cancel(&self, token: &str) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {

@@ -1760,7 +1760,14 @@ impl Workflows {
                         .unwrap_or_default();
                     let choice = row.pending_choice.clone().unwrap_or_default();
                     let at = row.choice_at_ms.unwrap_or(now_ms);
-                    backend.respond(&token, &wait_id, &choice, row.pending_answer.as_deref(), at)
+                    backend.respond(
+                        &token,
+                        &wait_id,
+                        &choice,
+                        row.pending_answer.as_deref(),
+                        row.answered_by.as_deref(),
+                        at,
+                    )
                 }
                 phase::HUMAN => {
                     if self.devrun_handoff(&row)? {

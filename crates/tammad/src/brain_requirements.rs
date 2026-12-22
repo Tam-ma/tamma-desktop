@@ -299,11 +299,11 @@ pub(crate) fn decision(d: Decision) -> ReqDecision {
 }
 
 /// Maps the runtime's local `answered_by` marker onto Brain's wire enum so only an explicit
-/// person answer (`"person"` / `"user"`) is sent as `user`; missing or non-person markers fail
-/// safe to `auto` instead of defaulting to `user`.
+/// person answer (`"person"`) is sent as `user`; missing or non-person markers (including
+/// `"orchestrator"`, `"automation"`, `"late_answer"`, `"debug_handoff"`) fail safe to `auto`.
 pub(crate) fn wire_answered_by(by: Option<&str>) -> AnsweredBy {
     match by {
-        Some("person" | "user") => AnsweredBy::User,
+        Some("person") => AnsweredBy::User,
         _ => AnsweredBy::Auto,
     }
 }
@@ -561,10 +561,10 @@ mod tests {
         assert_eq!(w.assumption_reason.as_deref(), Some("round_cap"));
         assert_eq!(wire_answered_by(Some("orchestrator")), AnsweredBy::Auto);
         assert_eq!(wire_answered_by(Some("late_answer")), AnsweredBy::Auto);
+        assert_eq!(wire_answered_by(Some("debug_handoff")), AnsweredBy::Auto);
         assert_eq!(wire_answered_by(Some("agent")), AnsweredBy::Auto);
         assert_eq!(wire_answered_by(None), AnsweredBy::Auto);
         assert_eq!(wire_answered_by(Some("person")), AnsweredBy::User);
-        assert_eq!(wire_answered_by(Some("user")), AnsweredBy::User);
         let d: Decision = serde_json::from_value(json!({"kind": "complete", "body": {
             "run_id": "run-1", "steps_executed": 5, "receipt_chain_hash": "c",
             "document": {"kind": "other", "sha256": "b", "byte_len": 2}, "assumed": true,
