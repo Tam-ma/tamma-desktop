@@ -231,7 +231,7 @@ pub fn run_diagram_render(
 
     if renderer == "dot" {
         let mut cmd = Cmd::new(&bin_path);
-        cmd.act_as("shell.run.local")
+        cmd.act_as("diagram.render")
             .arg(format!("-T{output_format}"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -333,7 +333,7 @@ pub fn run_diagram_render(
         .emit(tx)
     });
     let output = match Cmd::new(&bin_path)
-        .act_as("shell.run.local")
+        .act_as("diagram.render")
         .arg("-i")
         .arg(&in_file)
         .arg("-o")
