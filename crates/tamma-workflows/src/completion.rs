@@ -1144,6 +1144,116 @@ pub(crate) fn pre_filter_cannot_check_here(
     true
 }
 
+/// Words indicating local software implementation/verification work that cannot be delegated
+/// exclusively to a manual external `personChecks` entry.
+const LOCAL_WORK_INTENT_TERMS: &[&str] = &[
+    "implement",
+    "implemented",
+    "build",
+    "create",
+    "add",
+    "fix",
+    "fixes",
+    "refactor",
+    "migrate",
+    "migration",
+    "endpoint",
+    "route",
+    "handler",
+    "controller",
+    "component",
+    "button",
+    "dialog",
+    "form",
+    "modal",
+    "database",
+    "schema",
+    "unit test",
+    "integration test",
+    "regression test",
+    "write test",
+    "write tests",
+    "add test",
+    "add tests",
+    "lint",
+    "compile",
+    "readme",
+    "documentation",
+    "preserve",
+    "advance",
+    "emit",
+    "serialize",
+    "persist",
+    "parse",
+    "validate",
+    "reject",
+    "calculate",
+    "compute",
+];
+
+fn has_local_work_intent(lower: &str) -> bool {
+    LOCAL_WORK_INTENT_TERMS
+        .iter()
+        .any(|term| contains_term(lower, term))
+}
+
+/// Validates whether a recorded requirements `personChecks` entry is genuinely an outside-only
+/// check that cannot be verified in this repo (reusing [`pre_filter_cannot_check_here`] plus
+/// refusing local implementation intent).
+pub(crate) fn is_eligible_person_check(
+    statement: &str,
+    dependency: &str,
+    limitation: &str,
+    reason: &str,
+) -> Option<CannotCheckLimitation> {
+    let lim = parse_limitation(Some(&Value::String(limitation.to_owned())))?;
+    let empty_scope = LocalScope::default();
+    if !pre_filter_cannot_check_here(
+        statement,
+        Some(dependency),
+        Some(lim),
+        Some(reason),
+        &empty_scope,
+    ) {
+        return None;
+    }
+    let stmt_lower = normalize_whitespace(statement.trim()).to_lowercase();
+    if has_local_work_intent(&stmt_lower) {
+        return None;
+    }
+    Some(lim)
+}
+
+/// True when a cited `ASK-n` quote is purely an external verification check for `dependency`
+/// (eligible to be covered exclusively by `## Checks a person must run` without a coding
+/// criterion). Mixed repo+external asks and repo-implementable asks return `false` so they
+/// remain covered by `criteria`, plan tasks, and completion verification.
+pub(crate) fn is_pure_external_ask_quote(quote: &str, dependency: &str) -> bool {
+    let q = quote.trim();
+    let d = dependency.trim();
+    if q.is_empty()
+        || d.is_empty()
+        || q.len() > MAX_CANNOT_CHECK_ITEM_BYTES
+        || d.len() > MAX_CANNOT_CHECK_DEPENDENCY_BYTES
+        || contains_non_latin_script(q)
+        || contains_multiple_sentences(q)
+    {
+        return false;
+    }
+    let q_lower = normalize_whitespace(q).to_lowercase();
+    let d_lower = normalize_whitespace(d).to_lowercase();
+    if q_lower.contains('`')
+        || EXPLICIT_PATH_MARKERS
+            .iter()
+            .any(|m| contains_term(&q_lower, m))
+        || has_local_work_intent(&q_lower)
+        || !dependency_appears_in_item(&d_lower, &q_lower)
+    {
+        return false;
+    }
+    true
+}
+
 /// Independent judge prompt evaluated in a separate session (never the session that produced
 /// the asked item) for each candidate `cannot_check_here` item that survives pre-filtering.
 pub(crate) const OUTSIDE_ONLY_JUDGE_PROMPT: &str = concat!(
@@ -7562,29 +7672,38 @@ pub(crate) fn commit_decision(
             ask_overridden,
         },
     );
-    // Carry any uncheckable external checks recorded in the approved requirements document
-    // (`## Checks a person must run`) once into the final result, without requiring coding or
-    // retries.
+    // Carry any validated uncheckable external checks recorded in the approved requirements
+    // document (`## Checks a person must run`) once into the final result, without requiring
+    // coding or retries.
     if let Ok(Some(req_doc)) = crate::requirements::driver::approved_document(tx, wf) {
-        let recorded = crate::requirements::stages::person_checks(&req_doc);
+        let recorded = crate::requirements::stages::parsed_person_checks(&req_doc);
         if !recorded.is_empty() {
             let mut entries = payload["cannot_check_here"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
             let mut added_texts = Vec::new();
-            for text in recorded {
-                let norm = text.trim().to_ascii_lowercase();
+            for check in recorded {
+                let norm = check.statement.trim().to_ascii_lowercase();
                 let already = entries.iter().any(|e| {
                     e["text"]
                         .as_str()
                         .is_some_and(|t| t.trim().to_ascii_lowercase() == norm)
                 });
                 if !already {
-                    let clean = tamma_core::redact::sanitize(&text, MAX_CANNOT_CHECK_ITEM_BYTES);
+                    let clean =
+                        tamma_core::redact::sanitize(&check.statement, MAX_CANNOT_CHECK_ITEM_BYTES);
+                    let dep = tamma_core::redact::sanitize(
+                        &check.dependency,
+                        MAX_CANNOT_CHECK_DEPENDENCY_BYTES,
+                    );
+                    let reason =
+                        tamma_core::redact::sanitize(&check.reason, MAX_CANNOT_CHECK_REASON_BYTES);
                     entries.push(json!({
                         "text": clean,
-                        "reason": "Recorded in requirements: a person must check this.",
+                        "dependency": dep,
+                        "limitation": check.limitation,
+                        "reason": reason,
                     }));
                     added_texts.push(clean);
                 }
@@ -7735,7 +7854,7 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
             let manual_only: HashSet<String> = approved_doc
                 .as_deref()
                 .map(|doc| {
-                    let manual = crate::asked::person_check_asks(doc);
+                    let manual = crate::asked::eligible_person_check_asks(&ledger, doc);
                     let in_criteria: HashSet<String> = crate::asked::criteria_asks(doc)
                         .into_values()
                         .flatten()

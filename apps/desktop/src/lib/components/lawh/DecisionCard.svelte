@@ -157,10 +157,12 @@
   const clarifyFieldPrefix = `${overrideWarningId}-clarify`;
   function optionRequiresAck(o: DecisionOption): boolean {
     if (!requiresAck) return false;
-    // Reject, Escalate, and replying in your own words on a clarification card are safe
-    // non-approvals and must never be blocked behind an "auto-approve" acknowledgement box.
-    if (isDestructiveOption(o) || o.id === "escalate") return false;
-    if (isClarification && o.id === "request_revision") return false;
+    // Only explicit safe non-approving choices (Reject, Escalate, and clarification "Reply in
+    // your own words") bypass the acknowledgement box; destructive choices (delete, discard,
+    // abort, etc.) and approvals still require explicit acknowledgement.
+    const id = o.id.toLowerCase();
+    if (id === "reject" || id === "escalate") return false;
+    if (isClarification && id === "request_revision") return false;
     return true;
   }
   const blockedByCliDaemon = $derived(decision.taskKind === "governance_change" && daemon.needsDesktopRestart);

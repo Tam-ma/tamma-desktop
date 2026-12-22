@@ -1413,30 +1413,19 @@ pub fn criteria_asks(document: &str) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
-/// Asked item ids (`ASK-n`) cited under `## Checks a person must run` in a requirements
-/// document. Checks that a person must run outside the repo are recorded once at requirements
-/// time and never force a coding step or a drop-item card.
-pub fn person_check_asks(document: &str) -> BTreeSet<String> {
-    let heading = crate::requirements::stages::PERSON_CHECKS_HEADING;
-    let Some((_, rest)) = document.split_once(&format!("\n{heading}\n")) else {
-        return BTreeSet::new();
-    };
+/// Asked item ids (`ASK-n`) cited under `## Checks a person must run` in `document` whose
+/// recorded check passes [`crate::completion::is_eligible_person_check`] AND whose actual ask
+/// quote in `ledger` passes [`crate::completion::is_pure_external_ask_quote`]. Fails closed on
+/// misclassified repo-implementable asks and mixed repo+external asks.
+pub fn eligible_person_check_asks(ledger: &Ledger, document: &str) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
-    for line in rest.split("\n## ").next().unwrap_or_default().lines() {
-        let Some(raw) = line.trim().strip_prefix("- ") else {
-            continue;
-        };
-        if let Some((_, asks_tail)) = raw.rsplit_once("[asks ") {
-            for a in asks_tail
-                .trim_end_matches(|ch: char| ch == ']' || ch == '.' || ch.is_whitespace())
-                .split(',')
-                .map(|a| a.trim().to_uppercase())
-            {
-                if a.strip_prefix("ASK-")
-                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-                {
-                    ids.insert(a);
-                }
+    for check in crate::requirements::stages::parsed_person_checks(document) {
+        for ask_id in check.asks {
+            let Some(item) = ledger.items.iter().find(|i| i.id == ask_id && i.live()) else {
+                continue;
+            };
+            if crate::completion::is_pure_external_ask_quote(&item.quote, &check.dependency) {
+                ids.insert(ask_id);
             }
         }
     }
@@ -1564,7 +1553,9 @@ pub fn document_violations(
     }
     if covers {
         let criteria = requirements.map(criteria_asks).unwrap_or_default();
-        let manual = requirements.map(person_check_asks).unwrap_or_default();
+        let manual = requirements
+            .map(|doc| eligible_person_check_asks(ledger, doc))
+            .unwrap_or_default();
         let delivered_by_criteria: BTreeSet<&str> =
             criteria.values().flatten().map(String::as_str).collect();
         out.extend(
@@ -1594,8 +1585,8 @@ pub fn document_violations(
 }
 
 /// What a requirements document does wrong with the asked items: each live item with no
-/// criterion (or person check) that lists it, and each one its out of scope list or any sentence
-/// says is not delivered. `(item, what the document says instead)`.
+/// criterion (or eligible person check) that lists it, and each one its out of scope list or
+/// any sentence says is not delivered. `(item, what the document says instead)`.
 pub fn requirements_problems<'a>(
     ledger: &'a Ledger,
     document: &str,
@@ -1603,7 +1594,7 @@ pub fn requirements_problems<'a>(
 ) -> Vec<(&'a Item, String)> {
     let mut problems = contradictions(ledger, document, out_of_scope);
     let criteria = criteria_asks(document);
-    let manual = person_check_asks(document);
+    let manual = eligible_person_check_asks(ledger, document);
     let delivered: BTreeSet<&str> = criteria
         .values()
         .flatten()

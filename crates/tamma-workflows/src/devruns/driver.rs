@@ -3930,9 +3930,11 @@ impl Workflows {
             }
         }
         // Within one coding round, keep the active provider session for subsequent same-role,
-        // same-model non-review stages; clear it on failed/stopped turns so retries start fresh.
+        // same-model non-review stages ONLY when this turn produced a valid non-failed reply with
+        // provider metadata; clear it on failed/malformed/stopped turns or missing metadata so
+        // retries never carry a stale or broken session.
         if stage_continues_round_session {
-            if !stopped && !reply.raw.trim().is_empty() {
+            if !stopped && receipt.status != Status::Failed && !reply.raw.trim().is_empty() {
                 if let (Some(account_id), Some(native_thread_id)) = (
                     reply.provider_instance_id.clone(),
                     reply
@@ -3954,6 +3956,8 @@ impl Workflows {
                         model,
                         native_thread_id,
                     });
+                } else {
+                    facts.round_session = None;
                 }
             } else {
                 facts.round_session = None;
@@ -4236,6 +4240,7 @@ impl Workflows {
                 return Ok(false);
             }
             facts.interrupted_turns += 1;
+            facts.round_session = None;
             store::save_facts(tx, &row.run_id, &facts)?;
             // The same step runs again because its turn was stopped before it finished.
             let mut extra = json!({

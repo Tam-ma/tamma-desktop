@@ -15106,3 +15106,72 @@ fn frozen_tracked_fixture_edit_rerun_prompt_names_exact_file_and_changed_lines()
         "rerun prompt must show changed lines and recovery instructions:\n{retry_prompt}"
     );
 }
+
+#[test]
+fn interrupted_and_malformed_coding_turns_clear_round_session_before_retry() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    // 1. First GREEN turn is interrupted (`TURN_CANCELLED`) below the retry cap: must clear the
+    //    saved `red` round_session so the retry starts fresh instead of resuming an interrupted
+    //    session.
+    f.agent.fail(
+        Kind::Coding,
+        coding::GREEN,
+        tamma_workflows::ports::PortError {
+            reason: Some(tamma_workflows::ports::TURN_CANCELLED.into()),
+            ..tamma_workflows::ports::PortError::fatal("turn interrupted")
+        },
+    );
+    // 2. Second GREEN turn returns a malformed non-JSON reply: must ALSO clear `round_session`
+    //    so the third GREEN attempt starts fresh.
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!("not-a-json-object-reply"),
+    );
+    // 3. Third GREEN turn succeeds cleanly and completes the run.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on(Kind::Coding, coding::VERIFY, verify_reply());
+    f.agent
+        .on(Kind::Coding, coding::SELF_REVIEW, self_review_reply());
+
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let greens: Vec<_> = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .collect();
+    assert_eq!(greens.len(), 3, "expected 3 green turns: {greens:#?}");
+    assert!(
+        greens[0].continue_session.is_some(),
+        "initial green turn continues red's session"
+    );
+    assert!(
+        greens[1].continue_session.is_none(),
+        "retry after TURN_CANCELLED interruption must start a fresh session"
+    );
+    assert!(
+        greens[2].continue_session.is_none(),
+        "retry after malformed non-JSON reply must start a fresh session"
+    );
+}

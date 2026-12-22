@@ -1376,18 +1376,45 @@ fn is_pure_additive_import_expansion(
     if !is_pure_import_line(base_line) || !is_pure_import_line(now_line) {
         return false;
     }
-    let strip_semi = |s: &str| -> String {
-        s.trim()
-            .split("//")
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches(';')
-            .trim()
-            .to_owned()
+    let strip_semi = |s: &str, strip_hash_comment: bool| -> String {
+        let mut cut = s.len();
+        let bytes = s.as_bytes();
+        let mut quote: Option<u8> = None;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(b, b'\'' | b'"' | b'`') {
+                quote = Some(b);
+                i += 1;
+                continue;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                cut = i;
+                break;
+            }
+            if strip_hash_comment && b == b'#' {
+                cut = i;
+                break;
+            }
+            i += 1;
+        }
+        s[..cut].trim().trim_end_matches(';').trim().to_owned()
     };
-    let b = strip_semi(base_line);
-    let n = strip_semi(now_line);
+    let is_py_from =
+        base_line.trim_start().starts_with("from ") && now_line.trim_start().starts_with("from ");
+    let b = strip_semi(base_line, is_py_from);
+    let n = strip_semi(now_line, is_py_from);
 
     let unquote_module = |s: &str| -> Option<String> {
         let s = s.trim();
@@ -1402,27 +1429,48 @@ fn is_pure_additive_import_expansion(
         }
     };
 
-    let parse_specifier_list = |inner: &str| -> Option<Vec<(String, String)>> {
+    let is_valid_ident = |w: &str| -> bool {
+        !w.is_empty()
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+            && w.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+    };
+
+    let parse_specifier_list = |inner: &str,
+                                allow_colon_alias: bool|
+     -> Option<Vec<(String, String)>> {
         let mut out = Vec::new();
         for item in inner.split(',') {
             let item = item.trim();
             if item.is_empty() {
                 continue;
             }
-            if item.contains('*') || item.contains('{') || item.contains('}') {
+            if item.contains('*') || item.contains('{') || item.contains('}') || item.contains('#')
+            {
                 return None;
             }
-            let normalized = item.split_whitespace().collect::<Vec<_>>().join(" ");
-            let local = normalized
-                .split_whitespace()
-                .last()
-                .filter(|w| {
-                    !w.is_empty()
-                        && w.chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-                })?
-                .to_owned();
-            out.push((normalized, local));
+            if allow_colon_alias && item.contains(':') {
+                let (orig, alias) = item.split_once(':')?;
+                let orig = orig.trim();
+                let alias = alias.trim();
+                if !is_valid_ident(orig) || !is_valid_ident(alias) {
+                    return None;
+                }
+                out.push((format!("{orig}: {alias}"), alias.to_owned()));
+                continue;
+            }
+            let parts: Vec<&str> = item.split_whitespace().collect();
+            match parts.as_slice() {
+                [ident] if is_valid_ident(ident) => {
+                    out.push(((*ident).to_owned(), (*ident).to_owned()));
+                }
+                [orig, "as", alias] if is_valid_ident(orig) && is_valid_ident(alias) => {
+                    out.push((format!("{orig} as {alias}"), (*alias).to_owned()));
+                }
+                _ => return None,
+            }
         }
         (!out.is_empty()).then_some(out)
     };
@@ -1464,7 +1512,7 @@ fn is_pure_additive_import_expansion(
                     return None;
                 }
                 let prefix = head[..open].trim().trim_end_matches(',').trim().to_owned();
-                let specs = parse_specifier_list(&head[open + 1..close])?;
+                let specs = parse_specifier_list(&head[open + 1..close], false)?;
                 Some((prefix, specs))
             };
             if let (Some((b_def, b_specs)), Some((n_def, n_specs))) =
@@ -1503,9 +1551,10 @@ fn is_pure_additive_import_expansion(
                     .strip_prefix('{')
                     .and_then(|s| s.strip_suffix('}'));
                 if let (Some(bi), Some(ni)) = (b_inner, n_inner) {
-                    if let (Some(bs), Some(ns)) =
-                        (parse_specifier_list(bi), parse_specifier_list(ni))
-                    {
+                    if let (Some(bs), Some(ns)) = (
+                        parse_specifier_list(bi, true),
+                        parse_specifier_list(ni, true),
+                    ) {
                         return check_specifier_superset(bs, ns);
                     }
                 }
@@ -1529,8 +1578,8 @@ fn is_pure_additive_import_expansion(
                     .to_owned()
             };
             if let (Some(bs), Some(ns)) = (
-                parse_specifier_list(&strip_parens(b_names)),
-                parse_specifier_list(&strip_parens(n_names)),
+                parse_specifier_list(&strip_parens(b_names), false),
+                parse_specifier_list(&strip_parens(n_names), false),
             ) {
                 return check_specifier_superset(bs, ns);
             }
@@ -1549,11 +1598,11 @@ fn is_pure_additive_import_expansion(
                     return None;
                 }
                 let prefix = rest[..open].trim().trim_end_matches("::").to_owned();
-                let specs = parse_specifier_list(&rest[open + 1..close])?;
+                let specs = parse_specifier_list(&rest[open + 1..close], false)?;
                 Some((prefix, specs))
             } else {
                 let (prefix, leaf) = rest.rsplit_once("::")?;
-                let specs = parse_specifier_list(leaf)?;
+                let specs = parse_specifier_list(leaf, false)?;
                 Some((prefix.trim().to_owned(), specs))
             }
         };
@@ -3770,6 +3819,27 @@ mod tests {
         assert!(
             diff_shadow.is_existing_modified(),
             "shadowing an identifier used in an existing test must count as edited"
+        );
+
+        // Trailing Python comment MUST NOT hide a shadowing binding (`len` used in existing test).
+        let py_base = concat!(
+            "from helpers import a\n",
+            "def test_items():\n",
+            "    assert len(a()) == 1\n",
+        );
+        let py_shadow_comment = concat!(
+            "from helpers import a, len # harmless\n",
+            "def test_items():\n",
+            "    assert len(a()) == 1\n",
+        );
+        let diff_py = diff_tracked_file_against_base(
+            "tests/test_items.py",
+            py_base.as_bytes(),
+            Some(py_shadow_comment.as_bytes()),
+        );
+        assert!(
+            diff_py.is_existing_modified(),
+            "Python trailing comment must not mask shadowing of `len` used in existing tests"
         );
     }
 

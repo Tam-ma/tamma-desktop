@@ -21290,6 +21290,84 @@ mod probes_r6 {
             "must emit no blocking findings: {:?}",
             res2.findings
         );
+
+        // 3. An inconclusive flow planner alongside an independent blocking finding (console error)
+        //    MUST preserve `blocks_completion: true` — inconclusive never masks real defects.
+        let fake_err = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake_err.set_console(vec![tamma_computer_use::browser::backend::ConsoleEntry {
+            level: "error".into(),
+            text: "TypeError: Cannot read properties of undefined".into(),
+            url: Some("http://127.0.0.1/app.js:42".into()),
+            request_id: None,
+        }]);
+        fake_err.set_network(vec![]);
+        fake_err.set_snapshot(vec![tamma_computer_use::browser::backend::DomNode {
+            node_id: "move".into(),
+            role: "button".into(),
+            name: "Move".into(),
+            value: None,
+            input_type: None,
+            autocomplete: None,
+            field_name: "move".into(),
+        }]);
+        let mut rt_cfg3 = RuntimeConfig::new(tmp.path().join("combo").join("native"));
+        let mut backends3 = Backends::platform_default();
+        backends3.browser = vec![Arc::new(fake_err)];
+        rt_cfg3.backends = backends3;
+        rt_cfg3.clock = Arc::new(ManualClock::new(0));
+        let rt3 = Arc::new(NativeRuntime::open(rt_cfg3, memory_sink().0).unwrap());
+        let chat_fail3 = Arc::new(FlakyFlowChat {
+            calls: std::sync::Mutex::new(0),
+            outcomes: std::sync::Mutex::new(std::collections::VecDeque::from([
+                Err("The provider did not complete the reply.".into()),
+                Err("The provider did not complete the reply.".into()),
+            ])),
+        });
+        let mut wf_cfg3 = crate::WorkflowsConfig::new(
+            tmp.path().join("combo").join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        wf_cfg3.ports.native = Some(rt3);
+        wf_cfg3.ports.chat = chat_fail3;
+        let s3 = Workflows::open(wf_cfg3, Arc::new(|_| Ok(()))).unwrap();
+        let ticks3: Vec<Value> = crate::tutorial::STATEMENTS
+            .iter()
+            .map(|(a, b)| json!({"screen": a, "statement": b, "at": "2026-12-01T10:00:00Z"}))
+            .collect();
+        s3.governance_tutorial_complete(
+            json!({"version": crate::tutorial::TUTORIAL_VERSION, "level": 100, "ticks": ticks3}),
+            "local",
+        )
+        .unwrap();
+        let row3 = insert(
+            &s3,
+            "wf-incomplete-with-blocking-console",
+            json!({"brief": "Move a booking with the Move button", "repo_path": repo}),
+            json!({}),
+        );
+        let res3 = done(
+            s3.run_visual_verify(&row3, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert!(!res3.passed, "blocking console error must fail");
+        assert!(
+            res3.blocks_completion,
+            "inconclusive flow planner must never mask an independent blocking finding: {res3:?}"
+        );
+        assert!(
+            res3.findings
+                .iter()
+                .any(|f| f.check == "console_errors" && f.severity == "blocking"),
+            "blocking console finding must remain blocking: {:?}",
+            res3.findings
+        );
+        assert!(
+            res3.findings
+                .iter()
+                .any(|f| f.check == "interactions" && f.severity == "warning"),
+            "inconclusive flow planner finding must remain non-blocking warning: {:?}",
+            res3.findings
+        );
     }
 
     /// #936 end to end: creating the isolated preview worktree (dependency sharing included)

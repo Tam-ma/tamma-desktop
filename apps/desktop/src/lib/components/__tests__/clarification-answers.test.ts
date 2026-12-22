@@ -207,4 +207,50 @@ describe("A clarity check's questions", () => {
       { questionId: "op-2", answer: "Use current scheduled start time." },
     ]);
   });
+
+  it("still requires acknowledgement for destructive options like delete, discard, or abort", async () => {
+    const ev: StoredEvent = {
+      seq: "3",
+      event_id: "ev-destructive-ack",
+      type: "LAWH.DECISION.PUBLISHED",
+      schema_version: 1,
+      recorded_at: "2026-12-22T17:12:00Z",
+      correlation_id: "corr-destructive-ack",
+      payload: {
+        decisionId: "task-destructive-ack-1",
+        projectId: "proj",
+        title: "Confirm destructive action",
+        summary: "Requires explicit acknowledgement.",
+        url: "",
+        severity: "always_escalate",
+        options: [
+          { id: "delete_branch", label: "Delete branch", votes: 0, recommended: false },
+          { id: "discard_changes", label: "Discard changes", votes: 0, recommended: false },
+          { id: "abort_run", label: "Abort run", votes: 0, recommended: false },
+          { id: "reject", label: "Reject", votes: 0, recommended: false },
+          { id: "escalate", label: "Escalate", votes: 0, recommended: false },
+        ],
+        source: "task",
+        taskKind: "action",
+        revision: 1,
+        workflowId: "wf-1",
+      },
+      tags: [],
+    };
+    applyStoredEvents(daemon.state, [ev], false, []);
+    const decision = daemon.state.decisions.find((d) => d.id === "task-destructive-ack-1")!;
+    render(DecisionCard, { props: { decision } });
+
+    // Reject and Escalate stay enabled; destructive options stay disabled until ack is checked.
+    expect(screen.getByTestId("decision-option-reject")).toBeEnabled();
+    expect(screen.getByTestId("decision-option-escalate")).toBeEnabled();
+    expect(screen.getByTestId("decision-option-delete_branch")).toBeDisabled();
+    expect(screen.getByTestId("decision-option-discard_changes")).toBeDisabled();
+    expect(screen.getByTestId("decision-option-abort_run")).toBeDisabled();
+
+    await fireEvent.click(screen.getByRole("checkbox"));
+    expect(screen.getByTestId("decision-option-delete_branch")).toBeEnabled();
+    expect(screen.getByTestId("decision-option-discard_changes")).toBeEnabled();
+    expect(screen.getByTestId("decision-option-abort_run")).toBeEnabled();
+  });
 });
