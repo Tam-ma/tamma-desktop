@@ -209,3 +209,223 @@ async fn real_git_for_each_children_merge_in_order_abort_conflicts_cleanly_and_k
         assert_eq!(saved.text, expected);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn for_each_child_preparation_and_merge_fail_closed_and_enforce_secret_and_isolation_guards()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
+    let mut cfg = crate::DaemonConfig::new(root);
+    let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+    cfg.workflows.requirements.gate_work = false;
+    tamma_workflows::tutorial::testing::seed_finished(&cfg.workflows.dir).unwrap();
+
+    // 1. Non-git directory fails closed on `prepare_for_each_child` and unknown child fails closed
+    //    on `merge_for_each_child` (never falling back to parent or claiming `Merged`).
+    let non_git = dir.path().join("plain-dir");
+    std::fs::create_dir_all(&non_git).unwrap();
+    let exec_non_git = DaemonExecutor::new(None, Some(non_git), Weak::new(), None, pids.clone());
+    assert!(exec_non_git
+        .prepare_for_each_child("p", "each", "c-missing", "target-0", "x")
+        .is_err());
+    assert_eq!(
+        exec_non_git.merge_for_each_child("p", "each", "c-missing", "target-0"),
+        MergeChildResult::Failed("failed")
+    );
+
+    // 2. Real git repo: verify child isolation (delivery mutex, blocked parent git_actions,
+    //    secret-file guard blocking `.env`, and failed `git status` failing closed).
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "initial"]);
+
+    let wf =
+        Arc::new(Workflows::open(cfg.workflows, super::shell_approvals::gate_events()).unwrap());
+    wf.set_kicker(Arc::new(|_| {}));
+    wf.governance_dial_set(json!({"value": 100}), "desktop")
+        .unwrap();
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "project_id": "proj-e11-guards",
+                "brief": "Engine 11 guards test",
+                "dry_run": true,
+                "wait": false
+            }),
+            "desktop",
+        )
+        .unwrap();
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+    let row = WorkflowRow {
+        workflow_id: wf_id.clone(),
+        definition_id: "adl.issue-to-pr".into(),
+        definition_version: 1,
+        project_id: "proj-e11-guards".into(),
+        issue_id: String::new(),
+        correlation_id: wf_id,
+        status: "running".into(),
+        generation: started["generation"].as_i64().unwrap(),
+        dry_run: true,
+        graph: Vec::new(),
+        stage_index: 0,
+        params: json!({"brief": "Engine 11 guards test", "repo_path": repo.to_string_lossy()}),
+        accepted: Default::default(),
+        outputs: Default::default(),
+        escalation: None,
+        occurrence_id: None,
+        created_at: tamma_core::now_rfc3339(),
+        updated_at: tamma_core::now_rfc3339(),
+    };
+    let exec = DaemonExecutor::new(
+        None,
+        Some(repo.clone()),
+        Arc::downgrade(&wf),
+        Some(row),
+        pids,
+    );
+
+    exec.prepare_for_each_child("parent-g", "each", "c-secret", "target-0", "secret target")
+        .unwrap();
+    exec.prepare_for_each_child(
+        "parent-g",
+        "each",
+        "c-corrupt",
+        "target-1",
+        "corrupt target",
+    )
+    .unwrap();
+    exec.prepare_for_each_child("parent-g", "each", "c-iso", "target-2", "isolated target")
+        .unwrap();
+
+    // Per-child Delivery instances are distinct from each other and from the parent's Delivery.
+    assert!(!Arc::ptr_eq(
+        &exec.delivery_for("c-secret"),
+        &exec.delivery_for("parent-g")
+    ));
+    assert!(!Arc::ptr_eq(
+        &exec.delivery_for("c-secret"),
+        &exec.delivery_for("c-iso")
+    ));
+
+    // A child cannot execute parent delivery actions (`push`/`merge`/`sync`/`open_pull_request`).
+    let dir_stub = tamma_brain_client::protocol::StepDirective {
+        step_id: "step-deliver-1".into(),
+        pack_version: "p@1".into(),
+        workflow_version: "1".into(),
+        stage_id: "deliver".into(),
+        step_seq: 1,
+        role: tamma_brain_client::protocol::Role::Developer,
+        recommended_tier: tamma_brain_client::protocol::ModelTier::Fast,
+        compiled_brief: "deliver".into(),
+        acceptance_checks: Vec::new(),
+        exact_calls: Vec::new(),
+        max_retries: 0,
+        directive_hash: "a".repeat(64),
+        expires_at_ms: u64::MAX,
+        watermark_id: "wm-e11".into(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
+        reads_stages: Vec::new(),
+        output: None,
+        hash: None,
+        for_each: None,
+        brief_fill: None,
+        after_calls: None,
+        seats: Vec::new(),
+        pass: None,
+        count_targets: None,
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let child_ctx = tamma_brain_client::driver::StepContext {
+        run_id: "c-iso",
+        depth: 1,
+        directive: &dir_stub,
+        cancel: &cancel,
+    };
+    for forbidden in ["push", "merge", "sync", "open_pull_request"] {
+        let out = exec.execute(
+            &child_ctx,
+            &tamma_brain_client::protocol::ExactCall::GitAction {
+                action_key: forbidden.into(),
+                base_ref: None,
+                allow_detached: None,
+            },
+        );
+        assert_eq!(out.note.as_deref(), Some("for_each.unsupported_call"));
+    }
+
+    // Child commit writes to child worktree only; parent repo stays at base commit.
+    let wt_iso = exec.root_for("c-iso").unwrap();
+    std::fs::write(wt_iso.join("iso.txt"), "isolated commit\n").unwrap();
+    let commit_out = exec.execute(
+        &child_ctx,
+        &tamma_brain_client::protocol::ExactCall::GitAction {
+            action_key: "commit".into(),
+            base_ref: None,
+            allow_detached: None,
+        },
+    );
+    assert_eq!(
+        commit_out.status,
+        tamma_brain_client::driver::CallStatus::Succeeded
+    );
+    assert!(!repo.join("iso.txt").exists(), "parent checkout untouched");
+    // Child's isolated delivery recorded `change`, parent's did not.
+    assert!(exec.delivery_for("c-iso").lock().unwrap().change.is_some());
+    assert!(exec
+        .delivery_for("parent-g")
+        .lock()
+        .unwrap()
+        .change
+        .is_none());
+    // `review_diff` reads from child worktree, not parent!
+    let diff = exec
+        .review_diff(&child_ctx, &exec.delivery_for("c-iso").lock().unwrap())
+        .expect("child review diff");
+    assert!(String::from_utf8_lossy(&diff).contains("isolated commit"));
+    assert_eq!(
+        exec.merge_for_each_child("parent-g", "each", "c-iso", "target-2"),
+        MergeChildResult::Merged
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("iso.txt")).unwrap(),
+        "isolated commit\n"
+    );
+
+    // Secret guard: writing `.env` in a child worktree MUST be rejected and NEVER merged.
+    let wt_secret = exec.root_for("c-secret").unwrap();
+    std::fs::write(wt_secret.join(".env"), "SECRET_TOKEN=dummy\n").unwrap();
+    assert_eq!(
+        exec.merge_for_each_child("parent-g", "each", "c-secret", "target-0"),
+        MergeChildResult::Failed("failed")
+    );
+    assert!(
+        !repo.join(".env").exists(),
+        ".env secret must never reach parent repo"
+    );
+
+    // Failed `git status --porcelain` (corrupted child `.git` pointer) MUST fail closed, never `Merged`.
+    let wt_corrupt = exec.root_for("c-corrupt").unwrap();
+    std::fs::write(wt_corrupt.join("work.txt"), "uncommitted\n").unwrap();
+    std::fs::write(
+        wt_corrupt.join(".git"),
+        "gitdir: /nonexistent/broken/gitdir\n",
+    )
+    .unwrap();
+    assert_eq!(
+        exec.merge_for_each_child("parent-g", "each", "c-corrupt", "target-1"),
+        MergeChildResult::Failed("failed")
+    );
+    assert!(!repo.join("work.txt").exists());
+}

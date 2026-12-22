@@ -196,8 +196,9 @@ struct PendingSeatPanel {
     seats: Vec<SeatOutputRecord>,
 }
 
-/// Isolated local context (and optional Git worktree/branch) for one Engine 11 `for_each_flows`
-/// child run while it executes and until it is merged in ascending target order or cleaned up.
+/// Isolated local context, Git worktree/branch, and delivery state for one Engine 11
+/// `for_each_flows` child run while it executes and until it is merged in ascending target order
+/// or cleaned up.
 struct ChildForEachState {
     #[allow(dead_code)]
     parent_run_id: String,
@@ -205,9 +206,11 @@ struct ChildForEachState {
     stage_id: String,
     target_id: String,
     target_text: Zeroizing<String>,
-    worktree_path: Option<PathBuf>,
-    branch_name: Option<String>,
-    base_oid: Option<String>,
+    parent_root: PathBuf,
+    worktree_path: PathBuf,
+    branch_name: String,
+    base_oid: String,
+    delivery: Arc<Mutex<Delivery>>,
 }
 
 pub(crate) struct DaemonExecutor {
@@ -218,7 +221,7 @@ pub(crate) struct DaemonExecutor {
     workflows: Weak<Workflows>,
     workflow: Option<WorkflowRow>,
     worktree: OnceLock<PathBuf>,
-    delivery: Mutex<Delivery>,
+    delivery: Arc<Mutex<Delivery>>,
     /// The issue a `desktop-triage` run triages, and what its earlier steps decided.
     triage: Option<triage::TriageTarget>,
     triage_state: Mutex<triage::TriageLocal>,
@@ -260,7 +263,7 @@ impl DaemonExecutor {
             workflows,
             workflow,
             worktree: OnceLock::new(),
-            delivery: Mutex::default(),
+            delivery: Arc::default(),
             triage,
             triage_state: Mutex::default(),
             approved_actions: Mutex::default(),
@@ -387,17 +390,67 @@ impl DaemonExecutor {
             .filter(|p| p.is_dir())
     }
 
+    fn is_for_each_child(&self, run_id: &str) -> bool {
+        self.child_targets
+            .lock()
+            .ok()
+            .is_some_and(|map| map.contains_key(run_id))
+    }
+
+    /// Returns the isolated worktree path for an active `for_each_flows` child, failing closed
+    /// (`None`) if it is not registered or no longer exists on disk (never falling back to the
+    /// parent checkout).
+    fn for_each_child_root(&self, run_id: &str) -> Option<PathBuf> {
+        let map = self.child_targets.lock().ok()?;
+        let state = map.get(run_id)?;
+        tamma_core::paths::canonicalize(&state.worktree_path)
+            .ok()
+            .filter(|p| p.is_dir())
+    }
+
+    fn for_each_child_base_oid(&self, run_id: &str) -> Option<String> {
+        let map = self.child_targets.lock().ok()?;
+        map.get(run_id).map(|s| s.base_oid.clone())
+    }
+
+    fn for_each_child_target(&self, run_id: &str) -> Option<(String, Zeroizing<String>)> {
+        let map = self.child_targets.lock().ok()?;
+        map.get(run_id)
+            .map(|s| (s.target_id.clone(), s.target_text.clone()))
+    }
+
+    /// Returns the isolated `Delivery` mutex for an active `for_each_flows` child, or the
+    /// parent's `Delivery` mutex for top-level/non-for-each runs.
+    fn delivery_for(&self, run_id: &str) -> Arc<Mutex<Delivery>> {
+        if let Ok(map) = self.child_targets.lock() {
+            if let Some(state) = map.get(run_id) {
+                return state.delivery.clone();
+            }
+        }
+        self.delivery.clone()
+    }
+
     /// Returns the isolated Engine 11 child worktree when `run_id` belongs to an active
-    /// `for_each_flows` child, else the parent run's workspace/worktree root.
+    /// `for_each_flows` child (failing closed to `None` if the child worktree disappeared, NEVER
+    /// falling back to the parent checkout), else the parent run's workspace/worktree root.
     fn root_for(&self, run_id: &str) -> Option<PathBuf> {
         if let Ok(map) = self.child_targets.lock() {
-            if let Some(wt) = map.get(run_id).and_then(|s| s.worktree_path.as_ref()) {
-                return tamma_core::paths::canonicalize(wt)
+            if let Some(state) = map.get(run_id) {
+                return tamma_core::paths::canonicalize(&state.worktree_path)
                     .ok()
                     .filter(|p| p.is_dir());
             }
         }
         self.root()
+    }
+
+    /// Returns the managed worktree for `run_id`: for a `for_each_flows` child, its isolated
+    /// child worktree (never the parent); otherwise the parent run's `self.worktree`.
+    fn worktree_for(&self, run_id: &str) -> Option<PathBuf> {
+        if self.is_for_each_child(run_id) {
+            return self.for_each_child_root(run_id);
+        }
+        self.worktree.get().cloned()
     }
 
     fn commands(&self) -> Vec<Vec<String>> {
@@ -444,11 +497,12 @@ impl DaemonExecutor {
         if permissions.harness_shell && commands.is_empty() {
             return CallOutcome::blocked("verify_gate.unknown_check");
         }
+        let is_child = self.is_for_each_child(ctx.run_id);
         if permissions
             .actions
             .iter()
             .any(|(action, title)| !self.allowed(ctx, action, title))
-            || (permissions.needs_worktree() && !self.ensure_worktree(ctx))
+            || (!is_child && permissions.needs_worktree() && !self.ensure_worktree(ctx))
             || ctx.cancel.is_cancelled()
         {
             return CallOutcome::blocked("governance.denied");
@@ -465,11 +519,12 @@ impl DaemonExecutor {
         let is_review_vote = d.is_review_vote()
             || tamma_brain_client::triage::is_desktop_triage_review_stage(&d.stage_id);
         let is_review = d.is_review_operation(role);
-        // A triage or review turn never records a plan for the run.
+        // A triage, review, or for_each child turn never records a plan for the parent run.
         let plans = role.canonical() == CanonicalRole::Architect
             && d.stage_id != "clarify"
             && !is_triage
-            && !is_review;
+            && !is_review
+            && !is_child;
         // A planning step: the run's tasks are verified against the plan it saves. Recorded
         // before it runs, so a plan that is then missing is never taken for a playbook
         // without one.
@@ -574,8 +629,10 @@ impl DaemonExecutor {
         {
             delivery.change = None;
             delivery.invalidate_verification();
-            if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
-                let _ = w.record_cloud_review(wf, false, &[]);
+            if !is_child {
+                if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+                    let _ = w.record_cloud_review(wf, false, &[]);
+                }
             }
         }
         // Without a local work run the change and the checks still reach their roles.
@@ -603,7 +660,7 @@ Return a JSON object with:
         // The run's own records, private temp folder, commits, and (when running in a managed
         // worktree) the project's original checkout, from the run as stored now (not the row this
         // executor started with): what the step may read besides the worktree.
-        let in_worktree = self.worktree.get().is_some();
+        let in_worktree = is_child || self.worktree.get().is_some();
         let (evidence, original_checkout, revisions, scratch_dir) =
             match (self.workflows.upgrade(), self.workflow.as_ref()) {
                 (Some(w), Some(wf)) => (
@@ -850,12 +907,12 @@ Return a JSON object with:
                         }
                         if output_unsaved {
                             delivery.approved = false;
-                            if is_review && !is_triage {
+                            if !is_child && is_review && !is_triage {
                                 let _ = w.record_cloud_review(wf, false, &open_issues);
                             }
-                        } else if is_review && !is_triage {
+                        } else if !is_child && is_review && !is_triage {
                             let _ = w.record_cloud_review(wf, delivery.approved, &open_issues);
-                        } else if role == Role::Repairer {
+                        } else if !is_child && role == Role::Repairer {
                             // Items the repairer found already met, with why: the next pre-merge
                             // ask check reads them with the change.
                             if let Err(e) = w.record_ask_replies(wf, &text) {
@@ -1053,27 +1110,33 @@ Return a JSON object with:
         // What an earlier check or a failed delivery said is stale from here, even when these
         // checks do not run: a later reviewer or repairer never reads it as this round's.
         delivery.check_output.clear();
+        let is_child = self.is_for_each_child(ctx.run_id);
         let confirmed = self.commands();
         if checks.is_empty()
             || checks.len() > 16
             || confirmed.is_empty()
             // Each confirmed check is also gated below as what it runs.
             || !self.allowed(ctx, "tool:test_run", "Run the project checks?")
-            || !self.ensure_worktree(ctx)
+            || (!is_child && !self.ensure_worktree(ctx))
         {
             return CallOutcome::blocked("governance.denied");
         }
-        let Some(root) = self.worktree.get() else {
+        let Some(root_buf) = self.worktree_for(ctx.run_id) else {
             return CallOutcome::blocked("verify_gate.no_workspace");
         };
+        let root = root_buf.as_path();
         // With a recorded change, the checks run on that commit. Without one (a checks-only
         // playbook, or one like Lite `issue-to-pr` whose implement stage never commits), they
         // run on the worktree as it is, and its tree is recorded below for a later delivery.
         let checkout_tree = || {
-            self.workflows
-                .upgrade()
-                .zip(self.workflow.as_ref())
-                .and_then(|(w, wf)| w.cloud_checkout_tree(wf))
+            if is_child {
+                for_each_git_head_oid(root)
+            } else {
+                self.workflows
+                    .upgrade()
+                    .zip(self.workflow.as_ref())
+                    .and_then(|(w, wf)| w.cloud_checkout_tree(wf))
+            }
         };
         let tree_before = delivery.change.is_none().then(checkout_tree).flatten();
         // What a check may run, read-only, as the step's own shell calls are read. It reads
@@ -1088,10 +1151,23 @@ Return a JSON object with:
             workflow_step: true,
             ..Default::default()
         };
-        let matches_commit = || match (&delivery.change, self.workflows.upgrade(), &self.workflow) {
-            (Some(change), Some(w), Some(wf)) => w.cloud_checkout_matches(wf, change),
-            (None, _, _) => true,
-            _ => false,
+        let matches_commit = || {
+            if is_child {
+                match &delivery.change {
+                    Some(change) => {
+                        let expected_head = change["head"].as_str();
+                        expected_head.is_some()
+                            && for_each_git_head_oid(root).as_deref() == expected_head
+                    }
+                    None => true,
+                }
+            } else {
+                match (&delivery.change, self.workflows.upgrade(), &self.workflow) {
+                    (Some(change), Some(w), Some(wf)) => w.cloud_checkout_matches(wf, change),
+                    (None, _, _) => true,
+                    _ => false,
+                }
+            }
         };
         if !matches_commit() {
             return CallOutcome::failed("verify_gate.changed_checkout");
@@ -1264,8 +1340,10 @@ Return a JSON object with:
             return CallOutcome::failed("verify_gate.changed_checkout");
         }
         // Later steps (the repairer, the reviewer) read what Tamma measured here.
-        if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
-            let _ = w.keep_live_evidence(&wf.workflow_id, "checks", &delivery.check_output);
+        if !is_child {
+            if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+                let _ = w.keep_live_evidence(&wf.workflow_id, "checks", &delivery.check_output);
+            }
         }
         let ok = build_ok && tests.unwrap_or(true) && lint.unwrap_or(true);
         delivery.last_verify_passed = Some(ok);
@@ -1304,7 +1382,7 @@ Return a JSON object with:
 
     fn review_diff(&self, ctx: &StepContext<'_>, delivery: &Delivery) -> Result<Vec<u8>, ()> {
         let change = delivery.change.as_ref().ok_or(())?;
-        let root = self.worktree.get().ok_or(())?;
+        let root = self.worktree_for(ctx.run_id).ok_or(())?;
         if !self.allowed(
             ctx,
             "tool:git_operations.read",
@@ -1314,7 +1392,7 @@ Return a JSON object with:
         }
         let git = tamma_git::Git::system().map_err(|_| ())?;
         let result = git
-            .cmd(root)
+            .cmd(&root)
             .args([
                 "diff",
                 "--no-ext-diff",
@@ -1526,6 +1604,54 @@ Return a JSON object with:
     }
 
     fn git_action(&self, ctx: &StepContext<'_>, key: &str, delivery: &mut Delivery) -> CallOutcome {
+        let is_child = self.is_for_each_child(ctx.run_id);
+        if is_child && matches!(key, "sync" | "push" | "merge" | "open_pull_request") {
+            return CallOutcome::blocked("for_each.unsupported_call");
+        }
+        if is_child && matches!(key, "commit" | "commit_work_in_progress") {
+            let (Some(child_root), Some(base_oid)) = (
+                self.for_each_child_root(ctx.run_id),
+                self.for_each_child_base_oid(ctx.run_id),
+            ) else {
+                return CallOutcome::blocked("git_action.no_workspace");
+            };
+            if !self.allowed(
+                ctx,
+                "agent-action:implement-task",
+                "Commit the changes in this worktree?",
+            ) {
+                return CallOutcome::failed("git_action.failed");
+            }
+            delivery.invalidate_verification();
+            let msg = format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq);
+            return match for_each_commit_child_worktree(&child_root, &base_oid, &msg) {
+                ForEachCommitResult::Committed { head } => {
+                    delivery.change = Some(serde_json::json!({
+                        "base_oid": base_oid,
+                        "head": head,
+                    }));
+                    CallOutcome::default()
+                }
+                ForEachCommitResult::Clean => {
+                    let Some(head) = for_each_git_head_oid(&child_root) else {
+                        return CallOutcome::failed("git_action.failed");
+                    };
+                    delivery.change = Some(serde_json::json!({
+                        "base_oid": base_oid,
+                        "head": head,
+                    }));
+                    CallOutcome::default()
+                }
+                ForEachCommitResult::BlockedSecret => {
+                    delivery.change = None;
+                    CallOutcome::blocked(BLOCKED_SECRET)
+                }
+                ForEachCommitResult::Failed => {
+                    delivery.change = None;
+                    CallOutcome::failed("git_action.failed")
+                }
+            };
+        }
         if key == "sync" {
             return self.sync_branch(ctx, delivery);
         }
@@ -1616,7 +1742,7 @@ Return a JSON object with:
             return CallOutcome::blocked("governance.denied");
         }
         // The run's changes live in its own worktree; the project folder is the person's.
-        if self.workflow.is_some() && !self.ensure_worktree(ctx) {
+        if !is_child && self.workflow.is_some() && !self.ensure_worktree(ctx) {
             return CallOutcome::blocked("git_action.no_workspace");
         }
         let Some(root) = self.root_for(ctx.run_id) else {
@@ -1802,24 +1928,45 @@ impl DaemonExecutor {
         if !self.allowed_until(cancel, "tool:test_run", "Run the project checks?") {
             return Err(BrainClientError::NoWorkspace);
         }
-        let Some(root) = self.ensure_worktree_until(cancel) else {
+        let is_for_each = self.is_for_each_child(&child.child_run_id);
+        let Some(root) = (if is_for_each {
+            self.for_each_child_root(&child.child_run_id)
+        } else {
+            self.ensure_worktree_until(cancel)
+        }) else {
             return Err(BrainClientError::NoWorkspace);
         };
         // What was asked; the requirements, the answers, the plan, the test specification and
         // the review reach every turn of the child from the work run, read fresh each turn.
-        let request = tamma_workflows::engine::work_request_text(&work.params);
+        let mut request = tamma_workflows::engine::work_request_text(&work.params);
+        if let Some((target_id, target_text)) = self.for_each_child_target(&child.child_run_id) {
+            request.push_str(&format!(
+                "\n\nTarget ({target_id}):\n{}",
+                target_text.as_str()
+            ));
+        }
+        let work_stage = if is_for_each {
+            format!("for-each-{}", child.child_run_id)
+        } else {
+            String::new()
+        };
+        let request_id = if is_for_each {
+            Some(format!("{}:{}", work.workflow_id, child.child_run_id))
+        } else {
+            Some(work.workflow_id.clone())
+        };
         let start = tamma_workflows::devruns::DevStart {
             kind: tamma_workflows::devruns::Kind::Coding,
             project_id: work.project_id.clone(),
             thread_id: None,
             work_workflow_id: work.workflow_id.clone(),
-            work_stage: String::new(),
+            work_stage,
             parent_run_id: None,
             request,
             labels: tamma_workflows::devruns::labels_of(&work.params),
             worktree: root.clone(),
             origin: "issue".into(),
-            request_id: Some(work.workflow_id.clone()),
+            request_id,
             test_command: self.confirmed_command(&root, "tests", "test_command"),
             lint_command: self.confirmed_command(&root, "lint", "lint_command"),
             // The child's own change is what it reviews: its base is where it starts.
@@ -1998,12 +2145,97 @@ fn for_each_git_head_oid(repo: &Path) -> Option<String> {
     (!oid.is_empty()).then_some(oid)
 }
 
+enum ForEachCommitResult {
+    Clean,
+    Committed { head: String },
+    BlockedSecret,
+    Failed,
+}
+
+/// Checks existing child commits and pending working-tree changes against the staged-secret
+/// hygiene guard, then stages and commits uncommitted work in the child's isolated worktree.
+/// Fails closed if `git status`, hygiene checks, staging, or committing fail.
+fn for_each_commit_child_worktree(
+    wt_path: &Path,
+    base_oid: &str,
+    commit_msg: &str,
+) -> ForEachCommitResult {
+    let Ok(git) = tamma_git::Git::system() else {
+        return ForEachCommitResult::Failed;
+    };
+    let Some(cur_head) = for_each_git_head_oid(wt_path) else {
+        return ForEachCommitResult::Failed;
+    };
+    if cur_head != base_oid {
+        match tamma_git::hygiene::range_changes(&git, wt_path, Some(base_oid), &cur_head)
+            .and_then(|set| tamma_git::hygiene::guard(&set, tamma_git::hygiene::Guarded::Commit))
+        {
+            Ok(_) => {}
+            Err(tamma_git::GitError::SecretBlocked(_)) => {
+                return ForEachCommitResult::BlockedSecret;
+            }
+            Err(_) => return ForEachCommitResult::Failed,
+        }
+    }
+    let status_out = match for_each_git(wt_path)
+        .args(["status", "--porcelain"])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return ForEachCommitResult::Failed,
+    };
+    if status_out.stdout.is_empty() {
+        return ForEachCommitResult::Clean;
+    }
+    match tamma_git::hygiene::pending(&git, wt_path)
+        .and_then(|set| tamma_git::hygiene::guard(&set, tamma_git::hygiene::Guarded::Commit))
+    {
+        Ok(_) => {}
+        Err(tamma_git::GitError::SecretBlocked(_)) => {
+            return ForEachCommitResult::BlockedSecret;
+        }
+        Err(_) => return ForEachCommitResult::Failed,
+    }
+    let added = for_each_git(wt_path)
+        .args(["-c", FOR_EACH_HOOKS_OFF, "add", "-A"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !added {
+        return ForEachCommitResult::Failed;
+    }
+    let committed = for_each_git(wt_path)
+        .args([
+            "-c",
+            FOR_EACH_HOOKS_OFF,
+            "-c",
+            "user.name=Tamma",
+            "-c",
+            "user.email=tamma@local",
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            commit_msg,
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !committed {
+        return ForEachCommitResult::Failed;
+    }
+    match for_each_git_head_oid(wt_path) {
+        Some(head) => ForEachCommitResult::Committed { head },
+        None => ForEachCommitResult::Failed,
+    }
+}
+
 fn remove_child_worktree(parent_root: &Path, wt_path: &Path, branch: &str) {
     let _ = for_each_git(parent_root)
         .args(["-c", FOR_EACH_HOOKS_OFF, "worktree", "remove", "--force"])
         .arg(wt_path)
         .status();
     let _ = std::fs::remove_dir_all(wt_path);
+    let _ = for_each_git(parent_root)
+        .args(["-c", FOR_EACH_HOOKS_OFF, "worktree", "prune"])
+        .status();
     let _ = for_each_git(parent_root)
         .args(["-c", FOR_EACH_HOOKS_OFF, "branch", "-D", branch])
         .status();
@@ -2286,53 +2518,46 @@ impl ExactCallExecutor for DaemonExecutor {
         target_id: &str,
         target_text: &str,
     ) -> Result<(), &'static str> {
-        let mut worktree_path = None;
-        let mut branch_name = None;
-        let mut base_oid = None;
-        if let Some(parent_root) = self.root() {
-            if let Some(head) = for_each_git_head_oid(&parent_root) {
-                let unique = uuid::Uuid::now_v7().simple().to_string();
-                let safe_target: String = target_id
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-                    .take(24)
-                    .collect();
-                let branch = format!("tamma/fe-{safe_target}-{}", &unique[..12]);
-                let wt_base = self
-                    .workflows
-                    .upgrade()
-                    .and_then(|w| {
-                        self.workflow
-                            .as_ref()
-                            .and_then(|wf| w.run_scratch_dir(&wf.workflow_id))
-                    })
-                    .unwrap_or_else(std::env::temp_dir)
-                    .join("for-each-worktrees");
-                let _ = std::fs::create_dir_all(&wt_base);
-                let wt_path = wt_base.join(format!("{safe_target}-{}", &unique[..12]));
-                let status = for_each_git(&parent_root)
-                    .args(["-c", FOR_EACH_HOOKS_OFF, "worktree", "add", "-b", &branch])
-                    .arg(&wt_path)
-                    .arg(&head)
-                    .status();
-                match status {
-                    Ok(s) if s.success() => {
-                        worktree_path = Some(wt_path);
-                        branch_name = Some(branch);
-                        base_oid = Some(head);
-                    }
-                    _ => return Err("failed"),
-                }
-            }
+        // Fail closed: every `for_each_flows` child MUST run in an isolated Git worktree and
+        // branch created off a valid parent HEAD, never falling back to the parent checkout.
+        let Some(parent_root) = self.root() else {
+            return Err("failed");
+        };
+        let Some(head) = for_each_git_head_oid(&parent_root) else {
+            return Err("failed");
+        };
+        let unique = uuid::Uuid::now_v7().simple().to_string();
+        let safe_target: String = target_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(24)
+            .collect();
+        let branch = format!("tamma/fe-{safe_target}-{}", &unique[..12]);
+        let wt_base = self
+            .workflows
+            .upgrade()
+            .and_then(|w| {
+                self.workflow
+                    .as_ref()
+                    .and_then(|wf| w.run_scratch_dir(&wf.workflow_id))
+            })
+            .unwrap_or_else(std::env::temp_dir)
+            .join("for-each-worktrees");
+        if std::fs::create_dir_all(&wt_base).is_err() {
+            return Err("failed");
+        }
+        let wt_path = wt_base.join(format!("{safe_target}-{}", &unique[..12]));
+        let status = for_each_git(&parent_root)
+            .args(["-c", FOR_EACH_HOOKS_OFF, "worktree", "add", "-b", &branch])
+            .arg(&wt_path)
+            .arg(&head)
+            .status();
+        match status {
+            Ok(s) if s.success() => {}
+            _ => return Err("failed"),
         }
         let Ok(mut map) = self.child_targets.lock() else {
-            if let (Some(parent_root), Some(wt_path), Some(branch)) = (
-                self.root(),
-                worktree_path.as_deref(),
-                branch_name.as_deref(),
-            ) {
-                remove_child_worktree(&parent_root, wt_path, branch);
-            }
+            remove_child_worktree(&parent_root, &wt_path, &branch);
             return Err("failed");
         };
         map.insert(
@@ -2342,9 +2567,11 @@ impl ExactCallExecutor for DaemonExecutor {
                 stage_id: stage_id.to_owned(),
                 target_id: target_id.to_owned(),
                 target_text: Zeroizing::new(target_text.to_owned()),
-                worktree_path,
-                branch_name,
-                base_oid,
+                parent_root,
+                worktree_path: wt_path,
+                branch_name: branch,
+                base_oid: head,
+                delivery: Arc::default(),
             },
         );
         Ok(())
@@ -2359,11 +2586,14 @@ impl ExactCallExecutor for DaemonExecutor {
     ) -> tamma_brain_client::MergeChildResult {
         use tamma_brain_client::MergeChildResult;
 
-        let state = self
+        let Some(state) = self
             .child_targets
             .lock()
             .ok()
-            .and_then(|mut map| map.remove(child_run_id));
+            .and_then(|mut map| map.remove(child_run_id))
+        else {
+            return MergeChildResult::Failed("failed");
+        };
 
         // Persist per-part local output under `<stage_id>.<target_id>` so later parent stages
         // can inspect each part's local work without anything crossing Brain.
@@ -2384,60 +2614,33 @@ impl ExactCallExecutor for DaemonExecutor {
             }
         }
 
-        let Some(state) = state else {
-            return MergeChildResult::Merged;
-        };
-        let (Some(parent_root), Some(wt_path), Some(branch), Some(base_oid)) = (
-            self.root(),
-            state.worktree_path.as_deref(),
-            state.branch_name.as_deref(),
-            state.base_oid.as_deref(),
-        ) else {
-            return MergeChildResult::Merged;
-        };
+        let parent_root = state.parent_root.as_path();
+        let wt_path = state.worktree_path.as_path();
+        let branch = state.branch_name.as_str();
+        let base_oid = state.base_oid.as_str();
 
-        // Commit any uncommitted changes left in the child worktree onto its isolated branch.
-        let dirty = for_each_git(wt_path)
-            .args(["status", "--porcelain"])
-            .output()
-            .ok()
-            .is_some_and(|o| o.status.success() && !o.stdout.is_empty());
-        if dirty {
-            let added = for_each_git(wt_path)
-                .args(["-c", FOR_EACH_HOOKS_OFF, "add", "-A"])
-                .status()
-                .is_ok_and(|s| s.success());
-            let committed = added
-                && for_each_git(wt_path)
-                    .args([
-                        "-c",
-                        FOR_EACH_HOOKS_OFF,
-                        "-c",
-                        "user.name=Tamma",
-                        "-c",
-                        "user.email=tamma@local",
-                        "commit",
-                        "--no-gpg-sign",
-                        "-m",
-                        &format!("for-each: {target_id}"),
-                    ])
-                    .status()
-                    .is_ok_and(|s| s.success());
-            if !committed {
-                remove_child_worktree(&parent_root, wt_path, branch);
+        // Check staged-secret hygiene on both prior child commits and pending changes, then
+        // commit any uncommitted changes left in the child worktree onto its isolated branch.
+        match for_each_commit_child_worktree(wt_path, base_oid, &format!("for-each: {target_id}")) {
+            ForEachCommitResult::Clean | ForEachCommitResult::Committed { .. } => {}
+            ForEachCommitResult::BlockedSecret | ForEachCommitResult::Failed => {
+                remove_child_worktree(parent_root, wt_path, branch);
                 return MergeChildResult::Failed("failed");
             }
         }
 
         // If the child produced no commits relative to base, nothing to merge.
-        let child_head = for_each_git_head_oid(wt_path);
-        if child_head.as_deref() == Some(base_oid) {
-            remove_child_worktree(&parent_root, wt_path, branch);
+        let Some(child_head) = for_each_git_head_oid(wt_path) else {
+            remove_child_worktree(parent_root, wt_path, branch);
+            return MergeChildResult::Failed("failed");
+        };
+        if child_head == base_oid {
+            remove_child_worktree(parent_root, wt_path, branch);
             return MergeChildResult::Merged;
         }
 
         // Merge child branch into parent in ascending target order.
-        let merge_ok = for_each_git(&parent_root)
+        let merge_ok = for_each_git(parent_root)
             .args([
                 "-c",
                 FOR_EACH_HOOKS_OFF,
@@ -2454,31 +2657,46 @@ impl ExactCallExecutor for DaemonExecutor {
             .status()
             .is_ok_and(|s| s.success());
         if merge_ok {
-            remove_child_worktree(&parent_root, wt_path, branch);
+            remove_child_worktree(parent_root, wt_path, branch);
             if let Ok(mut d) = self.delivery.lock() {
                 d.invalidate_verification();
             }
             return MergeChildResult::Merged;
         }
 
-        // Distinguish real merge conflict from other git errors, then abort cleanly so the
-        // parent worktree stays clean for remaining targets or partial retry.
-        let has_unmerged = for_each_git(&parent_root)
+        // Distinguish real merge conflict from other git errors, abort, and verify the parent
+        // worktree actually returned to a clean non-merging state before reporting `Conflict`.
+        let has_unmerged = for_each_git(parent_root)
             .args(["diff", "--name-only", "--diff-filter=U"])
             .output()
             .ok()
             .is_some_and(|o| o.status.success() && !o.stdout.is_empty());
-        let has_merge_head = for_each_git(&parent_root)
+        let has_merge_head = for_each_git(parent_root)
             .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
             .status()
             .is_ok_and(|s| s.success());
-        let _ = for_each_git(&parent_root)
+        let abort_ok = for_each_git(parent_root)
             .args(["-c", FOR_EACH_HOOKS_OFF, "merge", "--abort"])
-            .status();
-        remove_child_worktree(&parent_root, wt_path, branch);
-        if has_unmerged || has_merge_head {
+            .status()
+            .is_ok_and(|s| s.success());
+        let still_unmerged = match for_each_git(parent_root)
+            .args(["diff", "--name-only", "--diff-filter=U"])
+            .output()
+        {
+            Ok(o) if o.status.success() => !o.stdout.is_empty(),
+            _ => true,
+        };
+        let still_merge_head = for_each_git(parent_root)
+            .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .status()
+            .is_ok_and(|s| s.success());
+        remove_child_worktree(parent_root, wt_path, branch);
+        if (has_unmerged || has_merge_head) && abort_ok && !still_unmerged && !still_merge_head {
             MergeChildResult::Conflict
         } else {
+            if let Ok(mut d) = self.delivery.lock() {
+                d.invalidate_verification();
+            }
             MergeChildResult::Failed("failed")
         }
     }
@@ -2490,13 +2708,7 @@ impl ExactCallExecutor for DaemonExecutor {
             .ok()
             .and_then(|mut map| map.remove(child_run_id));
         if let Some(state) = state {
-            if let (Some(parent_root), Some(wt_path), Some(branch)) = (
-                self.root(),
-                state.worktree_path.as_deref(),
-                state.branch_name.as_deref(),
-            ) {
-                remove_child_worktree(&parent_root, wt_path, branch);
-            }
+            remove_child_worktree(&state.parent_root, &state.worktree_path, &state.branch_name);
         }
     }
 
@@ -2672,6 +2884,7 @@ impl DaemonExecutor {
                 });
             }
         }
+        let delivery_arc = self.delivery_for(ctx.run_id);
         let (
             review_authors,
             recorded_author_vendors,
@@ -2681,7 +2894,7 @@ impl DaemonExecutor {
             check_output,
             change_snapshot,
         ) = {
-            let Ok(mut delivery) = self.delivery.lock() else {
+            let Ok(mut delivery) = delivery_arc.lock() else {
                 return SeatReviewOutcome::Aborted(CallOutcome::failed("step.failed"));
             };
             delivery.approved = false;
@@ -2801,7 +3014,7 @@ Return a JSON object with:
 - "issues": array of every unaddressed issue or comment (empty array [] only when there are none), each with {"id": string, "severity": "blocking" | "major" | "minor", "description": string}."#,
         );
 
-        let in_worktree = self.worktree.get().is_some();
+        let in_worktree = self.is_for_each_child(ctx.run_id) || self.worktree.get().is_some();
         let (evidence, original_checkout, revisions, scratch_dir) =
             match (self.workflows.upgrade(), self.workflow.as_ref()) {
                 (Some(w), Some(wf)) => (
@@ -3100,6 +3313,8 @@ Return a JSON object with:
                 all_open_issues.extend(seat.open_issues);
             }
         }
+        let is_child = self.is_for_each_child(ctx.run_id);
+        let delivery_arc = self.delivery_for(ctx.run_id);
         let mut persistence_failed = false;
         match (self.workflows.upgrade(), self.workflow.as_ref()) {
             (Some(w), Some(wf)) => {
@@ -3119,13 +3334,15 @@ Return a JSON object with:
                     persistence_failed = true;
                 }
                 let recorded_pass = passed && !persistence_failed;
-                if let Err(e) = w.record_cloud_review(wf, recorded_pass, &all_open_issues) {
-                    tracing::warn!(
-                        error = %e,
-                        stage = %d.stage_id,
-                        "could not record multi-seat review verdict"
-                    );
-                    persistence_failed = true;
+                if !is_child {
+                    if let Err(e) = w.record_cloud_review(wf, recorded_pass, &all_open_issues) {
+                        tracing::warn!(
+                            error = %e,
+                            stage = %d.stage_id,
+                            "could not record multi-seat review verdict"
+                        );
+                        persistence_failed = true;
+                    }
                 }
             }
             _ => {
@@ -3136,7 +3353,7 @@ Return a JSON object with:
                 }
             }
         }
-        if let Ok(mut delivery) = self.delivery.lock() {
+        if let Ok(mut delivery) = delivery_arc.lock() {
             delivery.approved = passed && !persistence_failed;
             if delivery.approved {
                 delivery.refused = false;
@@ -3167,7 +3384,8 @@ Return a JSON object with:
         {
             return CallOutcome::failed("for_each.unsupported_call");
         }
-        let mut delivery = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
+        let delivery_arc = self.delivery_for(ctx.run_id);
+        let mut delivery = delivery_arc.lock().unwrap_or_else(|e| e.into_inner());
         let mut outcome = match call {
             ExactCall::TrackerAction { action, params } => {
                 self.tracker_action(ctx, action, params.as_ref())

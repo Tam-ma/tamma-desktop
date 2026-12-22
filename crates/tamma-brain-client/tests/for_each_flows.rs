@@ -534,6 +534,7 @@ async fn sequential_stop_partial_retry_and_ended_child_states_work() {
             &RunUpdate {
                 status: Some(status::COMPLETED),
                 run_token: Some("tok-ended-proof"),
+                merge_outcome: Some("merged"),
                 ..Default::default()
             },
         )
@@ -684,4 +685,454 @@ async fn outbound_validators_enforce_targets_and_merge_conflict_child_summary_in
         err,
         tamma_brain_client::BrainClientError::Invalid(_)
     ));
+}
+
+#[tokio::test]
+async fn target_mutation_after_count_targets_fails_closed_with_plan_changed() {
+    let part_step = plain_directive("work", 1, None);
+    let brain = ScriptedBrain::start(vec![
+        // Start with count_targets listing step
+        json!({
+            "protocol_version": "v2",
+            "run_id": "run-mut-e11",
+            "pack_version": "sample@1.0.0",
+            "workflow_version": "1.0.0",
+            "run_token": "tok-mut-0",
+            "directive": plain_directive("find", 1, Some(true))
+        }),
+        // Spawn 2 children after targets get reordered locally
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-mut-1",
+            "decision": {
+                "kind": "spawn_sub_workflows",
+                "body": {
+                    "stage_id": "each_part",
+                    "step_seq": 2,
+                    "await_all": true,
+                    "children": [
+                        {
+                            "child_run_id": "c-mut-0",
+                            "child_run_token": "tok-cm0",
+                            "workflow_id": "sample-part",
+                            "role": "developer",
+                            "depth": 1,
+                            "directive": part_step,
+                            "target": "target-0"
+                        },
+                        {
+                            "child_run_id": "c-mut-1",
+                            "child_run_token": "tok-cm1",
+                            "workflow_id": "sample-part",
+                            "role": "developer",
+                            "depth": 1,
+                            "directive": part_step,
+                            "target": "target-1"
+                        }
+                    ],
+                    "for_each": {
+                        "from_stage": "find",
+                        "max": 4,
+                        "mode": "parallel",
+                        "on_error": "continue"
+                    }
+                }
+            }
+        }),
+        // cancel_run for c-mut-0 and c-mut-1
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-cm0-cancel",
+            "decision": {"kind": "halt", "body": {"code": "cancelled", "message": "changed"}}
+        }),
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-cm1-cancel",
+            "decision": {"kind": "halt", "body": {"code": "cancelled", "message": "changed"}}
+        }),
+        // Parent finishes
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-mut-end",
+            "decision": {
+                "kind": "complete",
+                "body": {"run_id": "run-mut-e11", "steps_executed": 2, "receipt_chain_hash": "e".repeat(64)}
+            }
+        }),
+    ])
+    .await;
+
+    struct MutatingTargetsExec {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+    impl ExactCallExecutor for MutatingTargetsExec {
+        fn execute(&self, ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            self.calls.lock().unwrap().push(ctx.run_id.to_owned());
+            CallOutcome::default()
+        }
+        fn count_local_targets(
+            &self,
+            _run_id: &str,
+            _stage_id: &str,
+            _child_run_ids: &[String],
+        ) -> ForEachTargetSource {
+            ForEachTargetSource::Targets(vec!["alpha".into(), "beta".into()])
+        }
+        fn for_each_targets(&self, _run_id: &str, _stage_id: &str) -> ForEachTargetSource {
+            // Reordered same-length list: must fail closed with `plan_changed`!
+            ForEachTargetSource::Targets(vec!["beta".into(), "alpha".into()])
+        }
+    }
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let store = Arc::new(BrainStore::open_in_memory().unwrap());
+    let (_dir, client) = new_client(&brain.url, store.clone());
+    let driver = RemoteRunDriver::new(
+        client,
+        store,
+        Arc::new(MutatingTargetsExec {
+            calls: calls.clone(),
+        }),
+        CancellationToken::new(),
+    )
+    .with_retry(RetryPolicy {
+        attempts: 1,
+        base: std::time::Duration::from_millis(1),
+        max: std::time::Duration::from_millis(1),
+    });
+    let (started, _) = driver.start(&start_request("req-mut")).await.unwrap();
+    let outcome = driver
+        .drive(started.run_id, started.run_token, started.directive, 0)
+        .await;
+    assert!(matches!(outcome, RunOutcome::Completed { .. }));
+    // Only the parent `find` stage ran; NO child executed!
+    assert_eq!(*calls.lock().unwrap(), vec!["run-mut-e11"]);
+
+    let reqs = brain.take_requests();
+    let fan_in = reqs
+        .iter()
+        .find(|(p, b)| p == "/v1/workflows/next-step" && b["stage_id"] == "each_part")
+        .unwrap();
+    assert_eq!(fan_in.1["receipt"]["status"], "failed");
+    assert_eq!(fan_in.1["receipt"]["reason_code"], "plan_changed");
+    assert_eq!(
+        fan_in.1["receipt"]["items"],
+        json!([
+            {"id": "target-0", "status": "failed", "reason_code": "plan_changed"},
+            {"id": "target-1", "status": "failed", "reason_code": "plan_changed"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn cancelled_child_emits_valid_unknown_cancelled_receipt_and_restart_requires_merge_outcome()
+{
+    let part_step = plain_directive("work", 1, None);
+    let brain = ScriptedBrain::start(vec![
+        json!({
+            "protocol_version": "v2",
+            "run_id": "run-cancel-restart",
+            "pack_version": "sample@1.0.0",
+            "workflow_version": "1.0.0",
+            "run_token": "tok-cr-0",
+            "directive": plain_directive("prep", 1, None)
+        }),
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-cr-1",
+            "decision": {
+                "kind": "spawn_sub_workflows",
+                "body": {
+                    "stage_id": "each_part",
+                    "step_seq": 2,
+                    "await_all": true,
+                    "children": [
+                        {
+                            "child_run_id": "c-ended-unmerged",
+                            "child_run_token": "tok-cu0",
+                            "workflow_id": "sample-part",
+                            "role": "developer",
+                            "depth": 1,
+                            "directive": part_step,
+                            "target": "target-0"
+                        },
+                        {
+                            "child_run_id": "c-ended-conflict",
+                            "child_run_token": "tok-cc1",
+                            "workflow_id": "sample-part",
+                            "role": "developer",
+                            "depth": 1,
+                            "directive": part_step,
+                            "target": "target-1"
+                        },
+                        {
+                            "child_run_id": "c-cancelled-2",
+                            "child_run_token": "tok-cx2",
+                            "workflow_id": "sample-part",
+                            "role": "developer",
+                            "depth": 1,
+                            "directive": part_step,
+                            "target": "target-2"
+                        }
+                    ],
+                    "child_states": [
+                        {"child_run_id": "c-ended-unmerged", "state": "ended", "target": "target-0"},
+                        {"child_run_id": "c-ended-conflict", "state": "ended", "target": "target-1"},
+                        {"child_run_id": "c-cancelled-2", "state": "running", "target": "target-2"}
+                    ],
+                    "for_each": {
+                        "from_stage": "find",
+                        "max": 4,
+                        "mode": "sequential",
+                        "on_error": "continue"
+                    }
+                }
+            }
+        }),
+        // c-cancelled-2 halts with code `cancelled`
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-cx2-halted",
+            "decision": {
+                "kind": "halt",
+                "body": {"code": "cancelled", "message": "Stopped by you."}
+            }
+        }),
+        // Parent completes after fan-in (proves outbound validator accepted the receipt!)
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-cr-end",
+            "decision": {
+                "kind": "complete",
+                "body": {"run_id": "run-cancel-restart", "steps_executed": 2, "receipt_chain_hash": "f".repeat(64)}
+            }
+        }),
+    ])
+    .await;
+
+    let store = Arc::new(BrainStore::open_in_memory().unwrap());
+    // Seed ended child 0 as completed WITHOUT `merge_outcome` (crash between child completion and merge).
+    store
+        .insert_run(&NewRun {
+            run_id: "c-ended-unmerged",
+            parent_run_id: Some("run-cancel-restart"),
+            depth: 1,
+            workflow_id: "sample-part",
+            pack_version: "sample@1.0.0",
+            workflow_version: "1.0.0",
+            stage_id: "work",
+            step_seq: 1,
+            run_token: "tok-cu0",
+            delivers_changes: None,
+        })
+        .unwrap();
+    store
+        .update_run(
+            "c-ended-unmerged",
+            &RunUpdate {
+                status: Some(status::COMPLETED),
+                run_token: Some("tok-cu0-proof"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Seed ended child 1 as completed WITH `merge_outcome = "merge_conflict"`.
+    store
+        .insert_run(&NewRun {
+            run_id: "c-ended-conflict",
+            parent_run_id: Some("run-cancel-restart"),
+            depth: 1,
+            workflow_id: "sample-part",
+            pack_version: "sample@1.0.0",
+            workflow_version: "1.0.0",
+            stage_id: "work",
+            step_seq: 1,
+            run_token: "tok-cc1",
+            delivers_changes: None,
+        })
+        .unwrap();
+    store
+        .update_run(
+            "c-ended-conflict",
+            &RunUpdate {
+                status: Some(status::COMPLETED),
+                run_token: Some("tok-cc1-proof"),
+                merge_outcome: Some("merge_conflict"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let (_dir, client) = new_client(&brain.url, store.clone());
+    let exec = Arc::new(ForEachFlowsMockExec {
+        targets: vec!["a".into(), "b".into(), "c".into()],
+        conflict_targets: Vec::new(),
+        merge_order: Arc::new(Mutex::new(Vec::new())),
+        cleaned_up: Arc::new(Mutex::new(Vec::new())),
+        executed_runs: Arc::new(Mutex::new(Vec::new())),
+    });
+    let driver = RemoteRunDriver::new(client, store, exec, CancellationToken::new()).with_retry(
+        RetryPolicy {
+            attempts: 1,
+            base: std::time::Duration::from_millis(1),
+            max: std::time::Duration::from_millis(1),
+        },
+    );
+    let (started, _) = driver.start(&start_request("req-cr")).await.unwrap();
+    let outcome = driver
+        .drive(started.run_id, started.run_token, started.directive, 0)
+        .await;
+    assert!(matches!(outcome, RunOutcome::Completed { .. }));
+
+    let reqs = brain.take_requests();
+    let fan_in = reqs
+        .iter()
+        .find(|(p, b)| p == "/v1/workflows/next-step" && b["stage_id"] == "each_part")
+        .unwrap();
+    assert_eq!(
+        fan_in.1["receipt"]["items"],
+        json!([
+            // Crash between child completion and merge MUST NOT report succeeded:
+            {"id": "target-0", "status": "unknown", "reason_code": "unknown_state"},
+            // Persisted merge_conflict is faithfully replayed:
+            {"id": "target-1", "status": "failed", "reason_code": "merge_conflict"},
+            // Cancelled child emits valid `unknown` + `cancelled`:
+            {"id": "target-2", "status": "unknown", "reason_code": "cancelled"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn dropping_for_each_flows_future_mid_flight_cleans_up_all_prepared_children() {
+    let part_step = plain_directive("work", 1, None);
+    let brain = ScriptedBrain::start(vec![
+        json!({
+            "protocol_version": "v2",
+            "run_id": "run-drop-e11",
+            "pack_version": "sample@1.0.0",
+            "workflow_version": "1.0.0",
+            "run_token": "tok-drop-0",
+            "directive": plain_directive("prep", 1, None)
+        }),
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-drop-1",
+            "decision": {
+                "kind": "spawn_sub_workflows",
+                "body": {
+                    "stage_id": "each_part",
+                    "step_seq": 2,
+                    "await_all": true,
+                    "children": [
+                        {
+                            "child_run_id": "c-drop-0",
+                            "child_run_token": "tok-cd0",
+                            "workflow_id": "sample-part",
+                            "role": "developer",
+                            "depth": 1,
+                            "directive": part_step,
+                            "target": "target-0"
+                        },
+                        {
+                            "child_run_id": "c-drop-1",
+                            "child_run_token": "tok-cd1",
+                            "workflow_id": "sample-part",
+                            "role": "developer",
+                            "depth": 1,
+                            "directive": part_step,
+                            "target": "target-1"
+                        }
+                    ],
+                    "for_each": {
+                        "from_stage": "find",
+                        "max": 4,
+                        "mode": "parallel",
+                        "on_error": "continue"
+                    }
+                }
+            }
+        }),
+    ])
+    .await;
+
+    struct BlockingExec {
+        prepared: Arc<Mutex<Vec<String>>>,
+        cleaned_up: Arc<Mutex<Vec<String>>>,
+        notify_prepared: Arc<tokio::sync::Notify>,
+    }
+    impl ExactCallExecutor for BlockingExec {
+        fn execute(&self, ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            if ctx.run_id.starts_with("c-drop-") {
+                // Block until cancelled or test drops the future.
+                while !ctx.cancel.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            CallOutcome::default()
+        }
+        fn for_each_targets(&self, _run_id: &str, _stage_id: &str) -> ForEachTargetSource {
+            ForEachTargetSource::Targets(vec!["a".into(), "b".into()])
+        }
+        fn prepare_for_each_child(
+            &self,
+            _parent_run_id: &str,
+            _stage_id: &str,
+            child_run_id: &str,
+            _target_id: &str,
+            _target_text: &str,
+        ) -> Result<(), &'static str> {
+            let mut p = self.prepared.lock().unwrap();
+            p.push(child_run_id.to_owned());
+            if p.len() == 2 {
+                self.notify_prepared.notify_one();
+            }
+            Ok(())
+        }
+        fn cleanup_for_each_child(&self, _parent_run_id: &str, child_run_id: &str) {
+            self.cleaned_up
+                .lock()
+                .unwrap()
+                .push(child_run_id.to_owned());
+        }
+    }
+
+    let prepared = Arc::new(Mutex::new(Vec::new()));
+    let cleaned_up = Arc::new(Mutex::new(Vec::new()));
+    let notify_prepared = Arc::new(tokio::sync::Notify::new());
+    let store = Arc::new(BrainStore::open_in_memory().unwrap());
+    let (_dir, client) = new_client(&brain.url, store.clone());
+    let cancel = CancellationToken::new();
+    let driver = RemoteRunDriver::new(
+        client,
+        store,
+        Arc::new(BlockingExec {
+            prepared: prepared.clone(),
+            cleaned_up: cleaned_up.clone(),
+            notify_prepared: notify_prepared.clone(),
+        }),
+        cancel.clone(),
+    );
+    let (started, _) = driver.start(&start_request("req-drop")).await.unwrap();
+    let drive_handle = tokio::spawn(async move {
+        let _ = driver
+            .drive(started.run_id, started.run_token, started.directive, 0)
+            .await;
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        notify_prepared.notified(),
+    )
+    .await
+    .expect("both children prepared");
+    // Drop/abort the parent drive future mid-flight WITHOUT normal completion!
+    drive_handle.abort();
+    let _ = drive_handle.await;
+    // Let blocking threads finish exiting cleanly.
+    cancel.cancel();
+
+    let mut cleaned = cleaned_up.lock().unwrap().clone();
+    cleaned.sort();
+    cleaned.dedup();
+    assert_eq!(cleaned, vec!["c-drop-0", "c-drop-1"]);
 }

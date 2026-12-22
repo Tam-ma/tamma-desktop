@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS brain_runs (
     delivers_changes   INTEGER,
     next_flow_id       TEXT,
     next_flow_version  TEXT,
+    merge_outcome      TEXT,
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL
 );
@@ -175,6 +176,8 @@ pub struct RunRecord {
     pub delivers_changes: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_flow: Option<crate::protocol::NextFlowOffer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_outcome: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -213,6 +216,7 @@ pub struct RunUpdate<'a> {
     pub escalation: Option<(&'a str, &'a str)>,
     pub last_error_code: Option<&'a str>,
     pub next_flow: Option<&'a crate::protocol::NextFlowOffer>,
+    pub merge_outcome: Option<&'a str>,
 }
 
 /// Called after the GitHub App state was reset (see [`BrainStore::gh_reset`]).
@@ -420,7 +424,8 @@ impl BrainStore {
                 last_error_code = COALESCE(?9, last_error_code),
                 next_flow_id = COALESCE(?10, next_flow_id),
                 next_flow_version = COALESCE(?11, next_flow_version),
-                updated_at = ?12
+                merge_outcome = COALESCE(?12, merge_outcome),
+                updated_at = ?13
              WHERE run_id = ?1",
             params![
                 run_id,
@@ -434,6 +439,7 @@ impl BrainStore {
                 u.last_error_code,
                 next_flow_id,
                 next_flow_version,
+                u.merge_outcome,
                 now(),
             ],
         )?;
@@ -551,7 +557,7 @@ impl BrainStore {
 const SELECT_RUN: &str = "SELECT run_id, parent_run_id, depth, workflow_id, pack_version,
     workflow_version, status, stage_id, step_seq, run_token, receipt_chain_hash,
     escalation_code, escalation_message, last_error_code, delivers_changes,
-    next_flow_id, next_flow_version, created_at, updated_at FROM brain_runs";
+    next_flow_id, next_flow_version, merge_outcome, created_at, updated_at FROM brain_runs";
 
 fn row_to_run(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
     let next_flow = match (
@@ -584,8 +590,9 @@ fn row_to_run(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
         last_error_code: r.get(13)?,
         delivers_changes: r.get::<_, Option<i64>>(14)?.map(|v| v != 0),
         next_flow,
-        created_at: r.get(17)?,
-        updated_at: r.get(18)?,
+        merge_outcome: r.get(17)?,
+        created_at: r.get(18)?,
+        updated_at: r.get(19)?,
     })
 }
 
@@ -625,6 +632,10 @@ fn migrate(conn: &Connection) -> BrainResult<()> {
         (
             "next_flow_version",
             "ALTER TABLE brain_runs ADD COLUMN next_flow_version TEXT",
+        ),
+        (
+            "merge_outcome",
+            "ALTER TABLE brain_runs ADD COLUMN merge_outcome TEXT",
         ),
     ] {
         if !run_cols.iter().any(|c| c == name) {
