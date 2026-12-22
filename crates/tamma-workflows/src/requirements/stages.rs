@@ -510,7 +510,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 }
                 open_points(&mut findings);
             } else if !inp.assumed {
-                findings.push_str("Assessment found no blocking open points remaining: leave \"openPoints\" empty ([]) unless a genuine contradiction prevents writing criteria, and state any minor edge-case defaults concretely under \"assumptions\" (never invent new low-impact questions in \"openPoints\").\n");
+                findings.push_str("Assessment found no blocking open points remaining: leave \"openPoints\" empty ([]) unless a genuine contradiction or a person-only choice (money, risk, product choice, or an irreversible action) prevents writing criteria. Settle low-impact details and anything implied by the request, project conventions, or earlier answers concretely under \"assumptions\" (never put them in \"openPoints\").\n");
             }
             if change.is_some() {
                 findings.push_str("Rewrite the document with the change applied; keep everything the change does not touch.\n");

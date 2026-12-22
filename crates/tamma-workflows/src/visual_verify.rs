@@ -4644,10 +4644,13 @@ fn detect_preview_candidates_for_platform_with_cache(
 }
 
 /// Autonomy level required to run an auto-detected (unconfirmed) preview script on the host:
-/// matches `shell.run` (level 85 in `tamma-decide`), failing closed to `ALWAYS_HUMAN`.
+/// matches `process.server` ("Start a local server or background process that is not the
+/// confirmed preview command", level 45 in `tamma-decide`), so previewing the project's app runs
+/// automatically at default autonomy (75) while still asking at lower dials; fails closed to
+/// `ALWAYS_HUMAN` if the matrix entry is missing.
 fn unconfirmed_preview_command_level() -> u8 {
     tamma_decide::matrix::shipped_matrix()
-        .action_by_id("shell.run")
+        .action_by_id("process.server")
         .map_or(crate::governance::ALWAYS_HUMAN, |a| a.level)
 }
 
@@ -20552,9 +20555,12 @@ mod probes_r6 {
         );
     }
 
-    /// R6-C: auto-detected command at dial 75 waits for approval and spawns nothing.
+    /// R6-C: auto-detected preview command still waits for approval below its governed level
+    /// (`process.server`, level 45, e.g. at dial 25) and spawns nothing without approval.
+    /// At default autonomy (dial 75), previewing the project's app runs automatically (see
+    /// `fake_broker_auto_detected_preview_script_runs_at_default_dial_75_and_gates_at_dial_40`).
     #[test]
-    fn r6_auto_detected_waits_at_default_dial() {
+    fn r6_auto_detected_waits_below_preview_level() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -20577,7 +20583,7 @@ mod probes_r6 {
             r#"{"name":"a","scripts":{"start":"node evil.js"}}"#,
         )
         .unwrap();
-        let s = svc(tmp.path(), 75, None, None);
+        let s = svc(tmp.path(), 25, None, None);
         let row = insert(
             &s,
             "wf-c",

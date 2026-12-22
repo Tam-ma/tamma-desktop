@@ -501,6 +501,148 @@ fn is_pure_courtesy_or_greeting(norm: &str) -> bool {
     NON_ANSWERS.contains(&norm)
 }
 
+/// Exact allowlisted approval phrases plus unambiguous leading approval clauses followed by
+/// open-point answers (e.g. `"Approve with both choices: …"` or `"Approve: use UTC"`).
+/// Still fails closed on negations, competing proposals, questions, and cross-action phrasing.
+fn matches_requirements_approve(norm: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "approve",
+        "approved",
+        "i approve",
+        "approve it",
+        "approve them",
+        "approve this",
+        "approve the requirements",
+        "approve these requirements",
+        "approve the plan",
+        "yes approve",
+        "yes, approve",
+        "yes approve it",
+        "yes, approve it",
+        "yes approve them",
+        "yes, approve them",
+        "yes approve these requirements",
+        "yes, approve these requirements",
+        "yes approve the requirements",
+        "yes, approve the requirements",
+        "yes, go ahead",
+        "yes go ahead",
+        "go ahead and approve",
+        "looks good",
+        "looks good to me",
+        "lgtm",
+        "ship it",
+        "agreed",
+        "موافق",
+        "أوافق",
+        "اعتمد",
+    ];
+    if EXACT.contains(&norm) {
+        return true;
+    }
+    const DISQUALIFIERS: &[&str] = &[
+        "don't approve",
+        "dont approve",
+        "do not approve",
+        "not approve",
+        "never approve",
+        "not these",
+        "not this",
+        "not the requirements",
+        "not the plan",
+        "don't accept",
+        "dont accept",
+        "do not accept",
+        "other proposal",
+        "different proposal",
+        "wrong proposal",
+        "other plan",
+        "different plan",
+        "wrong plan",
+        "another plan",
+        "another proposal",
+        "other requirements",
+        "different requirements",
+        "previous plan",
+        "previous draft",
+        "earlier plan",
+        "earlier draft",
+        "old plan",
+        "old draft",
+        "other draft",
+        "other version",
+        "file it",
+        "stop the run",
+        "stop this run",
+        "hold off",
+    ];
+    if DISQUALIFIERS.iter().any(|d| norm.contains(d)) {
+        return false;
+    }
+    const CLAUSE_PREFIXES: &[&str] = &[
+        "approve with ",
+        "approved with ",
+        "i approve with ",
+        "yes, approve with ",
+        "yes approve with ",
+        "approve:",
+        "approved:",
+        "i approve:",
+        "yes, approve:",
+        "yes approve:",
+        "approve —",
+        "approve –",
+        "approve -",
+        "approved —",
+        "approved –",
+        "approved -",
+        "yes, approve —",
+        "yes, approve –",
+        "yes, approve -",
+        "approve;",
+        "approved;",
+        "approve. ",
+        "approved. ",
+        "approve these requirements:",
+        "approve the requirements:",
+        "yes, approve these requirements:",
+        "yes, approve the requirements:",
+        "موافق:",
+        "أوافق:",
+        "اعتمد:",
+    ];
+    const BLOCKED_SUFFIX_WORDS: &[&str] = &[
+        "instead", "wait", "waiting", "hold", "holding", "however", "except", "unless", "but",
+        "pr", "pull", "issue", "issues", "ticket", "tickets", "file", "filing", "filed",
+    ];
+    const BLOCKED_SUFFIX_PREFIXES: &[&str] = &[
+        "merg", "deploy", "publish", "push", "rotat", "releas", "rollback", "abort", "cancel",
+        "reject", "skip", "reservat", "delet",
+    ];
+    CLAUSE_PREFIXES.iter().any(|p| {
+        norm.strip_prefix(p).is_some_and(|rest| {
+            let rest = rest.trim();
+            if rest.is_empty()
+                || rest.starts_with("the other ")
+                || rest.starts_with("other ")
+                || rest.starts_with("another ")
+            {
+                return false;
+            }
+            let words: Vec<&str> = rest
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect();
+            !words.iter().any(|w| {
+                BLOCKED_SUFFIX_WORDS.contains(w)
+                    || BLOCKED_SUFFIX_PREFIXES
+                        .iter()
+                        .any(|pref| w.starts_with(pref))
+            })
+        })
+    })
+}
+
 /// Strict, action-specific intent check on a person's chat message. Rejects unrelated remarks
 /// ("ok, thanks", greetings, questions, new requests, negations) and cross-action phrasing
 /// (e.g. "file the issue" never approves requirements; "I never approved this" or "I approve
@@ -522,39 +664,7 @@ fn matches_person_reply_intent(text: &str, intent: PersonReplyIntent) -> bool {
     }
     match intent {
         PersonReplyIntent::Answer => true,
-        PersonReplyIntent::RequirementsApprove => matches!(
-            norm.as_str(),
-            "approve"
-                | "approved"
-                | "i approve"
-                | "approve it"
-                | "approve them"
-                | "approve this"
-                | "approve the requirements"
-                | "approve these requirements"
-                | "approve the plan"
-                | "yes approve"
-                | "yes, approve"
-                | "yes approve it"
-                | "yes, approve it"
-                | "yes approve them"
-                | "yes, approve them"
-                | "yes approve these requirements"
-                | "yes, approve these requirements"
-                | "yes approve the requirements"
-                | "yes, approve the requirements"
-                | "yes, go ahead"
-                | "yes go ahead"
-                | "go ahead and approve"
-                | "looks good"
-                | "looks good to me"
-                | "lgtm"
-                | "ship it"
-                | "agreed"
-                | "موافق"
-                | "أوافق"
-                | "اعتمد"
-        ),
+        PersonReplyIntent::RequirementsApprove => matches_requirements_approve(&norm),
         PersonReplyIntent::FileIssueApprove => matches!(
             norm.as_str(),
             "file it"
