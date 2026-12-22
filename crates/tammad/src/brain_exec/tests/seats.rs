@@ -71,10 +71,11 @@ async fn seat_review_excludes_author_provider_and_routes_only_to_independent_pro
     let pids = tamma_core::agent_pids::AgentPidRegistry::new();
     let factory = ScriptedFactory::new();
     cfg.providers.factory = factory.clone();
-    cfg.providers.ambient = tamma_providers::AmbientEnv::Fixed(vec![(
-        "HOME".into(),
-        dir.path().to_string_lossy().into_owned(),
-    )]);
+    let home_str = dir.path().to_string_lossy().into_owned();
+    cfg.providers.ambient = tamma_providers::AmbientEnv::Fixed(vec![
+        ("HOME".into(), home_str.clone()),
+        ("USERPROFILE".into(), home_str),
+    ]);
     cfg.providers.env_secrets = Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
     cfg.providers.sign_in_keychain = Arc::new(tamma_providers::sign_ins::NoKeychainItems);
     cfg.workflows.requirements.gate_work = false;
@@ -375,10 +376,11 @@ async fn reused_author_account_id_cannot_bypass_vendor_exclusion_and_missing_sto
     let pids = tamma_core::agent_pids::AgentPidRegistry::new();
     let factory = ScriptedFactory::new();
     cfg.providers.factory = factory.clone();
-    cfg.providers.ambient = tamma_providers::AmbientEnv::Fixed(vec![(
-        "HOME".into(),
-        dir.path().to_string_lossy().into_owned(),
-    )]);
+    let home_str = dir.path().to_string_lossy().into_owned();
+    cfg.providers.ambient = tamma_providers::AmbientEnv::Fixed(vec![
+        ("HOME".into(), home_str.clone()),
+        ("USERPROFILE".into(), home_str),
+    ]);
     cfg.providers.env_secrets = Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
     cfg.providers.sign_in_keychain = Arc::new(tamma_providers::sign_ins::NoKeychainItems);
     cfg.workflows.requirements.gate_work = false;
