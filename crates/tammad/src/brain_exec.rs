@@ -2077,19 +2077,53 @@ impl ExactCallExecutor for DaemonExecutor {
         run_id: &str,
         from_stage: &str,
     ) -> tamma_brain_client::ForEachTargetSource {
+        match self.local_stage_output(run_id, from_stage) {
+            tamma_brain_client::LocalStageOutput::Present(text) => {
+                tamma_brain_client::ForEachTargetSource::Targets(
+                    tamma_brain_client::parse_for_each_targets(&text),
+                )
+            }
+            tamma_brain_client::LocalStageOutput::Missing => {
+                tamma_brain_client::ForEachTargetSource::Missing
+            }
+            tamma_brain_client::LocalStageOutput::Truncated => {
+                tamma_brain_client::ForEachTargetSource::Truncated
+            }
+        }
+    }
+
+    fn local_stage_output(
+        &self,
+        run_id: &str,
+        stage_id: &str,
+    ) -> tamma_brain_client::LocalStageOutput {
         let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
-            return tamma_brain_client::ForEachTargetSource::Missing;
+            return tamma_brain_client::LocalStageOutput::Missing;
         };
-        let Ok(Some(step)) = w.cloud_step_output_by_stage(&wf.workflow_id, run_id, from_stage)
-        else {
-            return tamma_brain_client::ForEachTargetSource::Missing;
+        let Ok(Some(step)) = w.cloud_step_output_by_stage(&wf.workflow_id, run_id, stage_id) else {
+            return tamma_brain_client::LocalStageOutput::Missing;
         };
         if step.is_truncated() || step.verified_untruncated_sha256().is_none() {
-            return tamma_brain_client::ForEachTargetSource::Truncated;
+            return tamma_brain_client::LocalStageOutput::Truncated;
         }
-        tamma_brain_client::ForEachTargetSource::Targets(
-            tamma_brain_client::parse_for_each_targets(&step.text),
-        )
+        tamma_brain_client::LocalStageOutput::Present(step.text)
+    }
+
+    fn on_local_wait_answer(
+        &self,
+        run_id: &str,
+        stage_id: &str,
+        _wait_id: &str,
+        _choice: &str,
+        answer: &str,
+    ) -> tamma_brain_client::BrainResult<()> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Err(tamma_brain_client::BrainClientError::Local(
+                "cannot persist answer_stays_local without an attached workflow store".into(),
+            ));
+        };
+        w.keep_cloud_output(wf, run_id, "user", stage_id, 0, answer)
+            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
     }
 
     fn preflight_for_each_calls(

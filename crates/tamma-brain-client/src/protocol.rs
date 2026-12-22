@@ -536,14 +536,20 @@ pub const CAPABILITY_READS_STAGES: &str = "reads_stages";
 /// for an empty list). Declared in the start request's JSON `capabilities` array so the cell
 /// admits `for_each` flows instead of refusing with `422 client_update_required`.
 pub const CAPABILITY_FOR_EACH: &str = "for_each";
+/// Engine 9: the client fills `brief_fill`, `question_fill`, `questions_from`, and
+/// `tracker_action.params` locally on device, keeps `answer_stays_local` text on device, sends
+/// `answer_not_shown` when a wait cannot be filled, and reports `after_calls` in
+/// `StepReceipt.calls`.
+pub const CAPABILITY_CALLS_AND_FILL: &str = "calls_and_fill";
 /// Comma-separated client capabilities advertised in [`CLIENT_CAPABILITIES_HEADER`] on every
 /// start and catalog request.
-pub const HEADER_CLIENT_CAPABILITIES: &str = "optional_max_turns,reads_stages,for_each";
+pub const HEADER_CLIENT_CAPABILITIES: &str =
+    "optional_max_turns,reads_stages,for_each,calls_and_fill";
 
 /// The capabilities a v2 start body declares: `file_issue`, `optional_max_turns`,
-/// `reads_stages`, and `for_each` on v2 runs only (a v1 start body never sends the v2
-/// `capabilities` field so strict v1-only servers still accept it; every start also advertises
-/// [`HEADER_CLIENT_CAPABILITIES`] via [`CLIENT_CAPABILITIES_HEADER`]).
+/// `reads_stages`, `for_each`, and `calls_and_fill` on v2 runs only (a v1 start body never sends
+/// the v2 `capabilities` field so strict v1-only servers still accept it; every start also
+/// advertises [`HEADER_CLIENT_CAPABILITIES`] via [`CLIENT_CAPABILITIES_HEADER`]).
 pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
     (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| {
         vec![
@@ -551,6 +557,7 @@ pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
             CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
             CAPABILITY_READS_STAGES.to_owned(),
             CAPABILITY_FOR_EACH.to_owned(),
+            CAPABILITY_CALLS_AND_FILL.to_owned(),
         ]
     })
 }
@@ -1717,6 +1724,40 @@ pub enum AfterCallStatus {
 pub struct CallResult {
     pub id: String,
     pub status: AfterCallStatus,
+}
+
+/// Parses a canonical `call-<index>` wire identifier (no leading zeros except `call-0`).
+pub fn parse_call_id(id: &str) -> Option<usize> {
+    let suffix = id.strip_prefix("call-")?;
+    if suffix.is_empty() || (suffix.len() > 1 && suffix.starts_with('0')) {
+        return None;
+    }
+    if !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<usize>().ok()
+}
+
+/// Validates outbound `StepReceipt.calls` invariants (`call-0..N`, no gaps or duplicates).
+pub fn validate_outbound_calls(calls: &[CallResult]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for call in calls {
+        let Some(idx) = parse_call_id(&call.id) else {
+            return Err(format!("invalid after_calls id `{}`", call.id));
+        };
+        if !seen.insert(idx) {
+            return Err(format!("duplicate after_calls id `{}`", call.id));
+        }
+    }
+    for expected in 0..calls.len() {
+        if !seen.contains(&expected) {
+            return Err(format!(
+                "after_calls must cover call-0..{} without gaps (missing call-{expected})",
+                calls.len()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Multi-seat review vote tally in [`StepReceipt::votes`] (Engine 10).
@@ -3225,6 +3266,7 @@ mod tests {
                 CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
                 CAPABILITY_READS_STAGES.to_owned(),
                 CAPABILITY_FOR_EACH.to_owned(),
+                CAPABILITY_CALLS_AND_FILL.to_owned(),
             ])
         );
         assert_eq!(capabilities_for(Some("v1")), None);
