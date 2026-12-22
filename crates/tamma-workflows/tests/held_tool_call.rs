@@ -1642,6 +1642,8 @@ fn captured_logs() -> Arc<std::sync::Mutex<Vec<u8>>> {
 fn held_tool_call_blocked_outbox_sink_returns_committed_decision_before_event_delivery() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Mutex};
+    /// How long the sink blocks unless the test releases it first.
+    const SINK_BLOCK: std::time::Duration = std::time::Duration::from_secs(10);
 
     let h = Harness::new();
     let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -1659,10 +1661,7 @@ fn held_tool_call_blocked_outbox_sink_returns_committed_decision_before_event_de
             sink_entered_c.store(true, Ordering::SeqCst);
             // Block the sink until the test explicitly releases it AFTER verifying the caller
             // already returned `AllowOnce`!
-            let _ = release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(std::time::Duration::from_secs(5));
+            let _ = release_rx.lock().unwrap().recv_timeout(SINK_BLOCK);
         }
         delivered_c.lock().unwrap().push(ev.payload.clone());
         Ok(())
@@ -1730,9 +1729,12 @@ fn held_tool_call_blocked_outbox_sink_returns_committed_decision_before_event_de
         decision.is_allow(),
         "caller must receive committed AllowOnce while outbox sink is still blocked: {decision:?}"
     );
+    // The sink stays blocked for SINK_BLOCK (until released below), so a caller that waited
+    // on it would take at least that long. The bound sits well under it: it does not measure
+    // the approval round trip itself, whose time depends on the machine (#1079).
     assert!(
-        wall < std::time::Duration::from_millis(300),
-        "caller must return promptly without waiting on blocked sink (took {wall:?})"
+        wall < SINK_BLOCK / 2,
+        "caller must return without waiting on the blocked sink (took {wall:?})"
     );
     // Wait briefly to confirm the background flush thread actually hit the blocked sink, while
     // the caller ALREADY has its `AllowOnce`!
