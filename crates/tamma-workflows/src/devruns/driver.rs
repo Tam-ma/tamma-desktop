@@ -7114,7 +7114,10 @@ impl Workflows {
                     || choice == debug::CHOICE_BACK_TO_CODING
                     || review_decision
                     || red_edit_decision;
-                if row.engine == "local" && forwards && reason != Some(coding::NEEDS_DEBUG) {
+                if forwards
+                    && reason != Some(coding::NEEDS_DEBUG)
+                    && !(person_message_id.is_some() && row.engine != "local")
+                {
                     row.pending_answer = forwarded_answer;
                 }
             }

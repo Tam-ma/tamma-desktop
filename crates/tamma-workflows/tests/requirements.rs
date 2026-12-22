@@ -6952,7 +6952,7 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
         h.chat
             .calls()
             .iter()
-            .any(|c| c.prompt.contains(&format!("[message_id={reply_msg_id}]"))),
+            .any(|c| c.prompt.contains(&format!("message_id={reply_msg_id}"))),
         "Orchestrator prompt must surface the person's message_id"
     );
     assert!(

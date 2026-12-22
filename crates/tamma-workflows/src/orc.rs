@@ -2547,13 +2547,10 @@ impl Workflows {
             out.push_str(&reading.text);
             if speaker == "User" {
                 if let Some(mid) = message_id.filter(|s| !s.is_empty()) {
-                    out.push_str(&format!("{speaker} [message_id={mid}]: {text}\n"));
-                } else {
-                    out.push_str(&format!("{speaker}: {text}\n"));
+                    out.push_str(&format!("[person message_id={mid}]\n"));
                 }
-            } else {
-                out.push_str(&format!("{speaker}: {text}\n"));
             }
+            out.push_str(&format!("{speaker}: {text}\n"));
             let commands = serde_json::from_value(configured["confirmed_commands"].clone()).unwrap_or_default();
             Ok(OrcPrompt { text: out, policy: tamma_providers::approvals::ReadPolicy { dial, commands, worktree_edits: false, own_scope, net, memory, ..Default::default() }, reading, context_chars })
         })
