@@ -212,13 +212,19 @@ impl ScriptedDevAgent {
             if until(self) {
                 return true;
             }
-            let guard = lock(&self.activity);
-            if *guard == seen {
-                drop(
-                    self.activity_changed
-                        .wait_timeout(guard, left)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
+            // A wake with nothing changed (a condition variable may wake spuriously, as
+            // Windows does) waits again: `until` is looked at again only after a change.
+            let mut guard = lock(&self.activity);
+            while *guard == seen {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                guard = self
+                    .activity_changed
+                    .wait_timeout(guard, left)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
             }
         }
     }
