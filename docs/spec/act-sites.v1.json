@@ -625,7 +625,7 @@
       "site": "self.execute(ctx, call)"
     },
     {
-      "count": 1,
+      "count": 2,
       "events": [],
       "file": "crates/tamma-brain-client/src/driver.rs",
       "function": "execute_step",

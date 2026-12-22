@@ -427,6 +427,16 @@ impl RemoteWorkflowBrain {
             crate::protocol::validate_outbound_items(items, require_contiguous)
                 .map_err(BrainClientError::Invalid)?;
         }
+        if let Some(calls) = req.receipt.calls.as_deref() {
+            crate::protocol::validate_outbound_calls(calls).map_err(BrainClientError::Invalid)?;
+        }
+        if let Some(reason) = req.receipt.reason_code.as_deref() {
+            if !crate::protocol::is_valid_receipt_result(reason) {
+                return Err(BrainClientError::Invalid(format!(
+                    "invalid receipt reason_code `{reason}`"
+                )));
+            }
+        }
         self.post(paths::NEXT_STEP, req, None).await
     }
 
@@ -935,6 +945,24 @@ pub fn validate_respond(req: &RespondRequest) -> BrainResult<()> {
             "the answer must be at most {} characters",
             limits::MAX_ANSWER_CHARS
         )));
+    }
+    if let Some(reason) = req.reason_code.as_deref() {
+        if !crate::protocol::is_valid_receipt_result(reason) {
+            return Err(BrainClientError::Invalid(format!(
+                "invalid respond reason_code `{reason}`"
+            )));
+        }
+        if req.choice.is_some() || req.answer.is_some() || req.resume_state.is_some() {
+            return Err(BrainClientError::Invalid(
+                "answer_not_shown respond cannot carry choice, answer, or resume_state".into(),
+            ));
+        }
+        if req.wait_id.is_none() || req.answered_by != Some(crate::protocol::AnsweredBy::Auto) {
+            return Err(BrainClientError::Invalid(
+                "answer_not_shown respond needs wait_id and answered_by: auto".into(),
+            ));
+        }
+        return Ok(());
     }
     if req.resume_state.is_none() && (req.wait_id.is_none() || req.choice.is_none()) {
         return Err(BrainClientError::Invalid(

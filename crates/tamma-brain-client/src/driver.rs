@@ -16,7 +16,7 @@
 //! opaque metadata (`run_id`, stage, step sequence, the AEAD `run_token`, status codes) is
 //! written to [`BrainStore`]. Nothing here logs directive content.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -31,13 +31,17 @@ use zeroize::Zeroizing;
 use crate::client::RemoteWorkflowBrain;
 use crate::device::sha256_hex;
 use crate::error::{BrainClientError, BrainResult};
+use crate::fill::{
+    extract_fill_string, extract_questions_from, fill_json_params, render_fill_template,
+    LocalStageOutput, MAX_FILLED_BRIEF_CHARS, MAX_FILLED_PARAM_CHARS, MAX_FILLED_QUESTION_CHARS,
+};
 use crate::protocol::{
-    event_kind, is_delivery_action, limits, ActionOutcome, AnsweredBy, AwaitHumanDirective,
-    ChildOutcome, ChildRunSummary, Decision, DocumentKind, DocumentSummary, ErrorCode, ExactCall,
-    ForEachOnError, ForEachSpec, HaltCode, HaltReason, HumanWaitKind, ItemOutcome, ItemStatus,
-    NextStepRequest, NextStepResponse, ReceiptStatus, RespondRequest, RunEventsRequest,
-    SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective, StepReceipt,
-    SubWorkflowSpawn, TriageReceipt, WaitOption,
+    event_kind, is_delivery_action, limits, ActionOutcome, AfterCallStatus, AnsweredBy,
+    AwaitHumanDirective, CallResult, ChildOutcome, ChildRunSummary, Decision, DocumentKind,
+    DocumentSummary, ErrorCode, ExactCall, ForEachOnError, ForEachSpec, HaltCode, HaltReason,
+    HumanWaitKind, ItemOutcome, ItemStatus, NextStepRequest, NextStepResponse, ReceiptStatus,
+    ReportValue, RespondRequest, RunEventsRequest, SpawnSubWorkflows, StartRunRequest,
+    StartRunResponse, StepDirective, StepReceipt, SubWorkflowSpawn, TriageReceipt, WaitOption,
 };
 use crate::store::{status, BrainStore, NewRun, RunUpdate};
 use crate::triage::{
@@ -326,6 +330,30 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         None
     }
 
+    /// Loads an earlier completed stage's local untruncated output for Engine 9 `calls_and_fill`
+    /// (`brief_fill`, `question_fill`, `questions_from`, `reads_stages` on waits, and
+    /// `tracker_action.params`). Defaults to [`LocalStageOutput::Missing`] (fail closed).
+    fn local_stage_output(&self, _run_id: &str, _stage_id: &str) -> LocalStageOutput {
+        LocalStageOutput::Missing
+    }
+
+    /// Persists the person's free-text answer locally when a wait declares
+    /// `answer_stays_local: true`, so later stages can read it on-device without the text ever
+    /// crossing `/v1/workflows/respond`. Fails closed by default unless overridden by an
+    /// executor backed by local persistence (such as `DaemonExecutor`).
+    fn on_local_wait_answer(
+        &self,
+        _run_id: &str,
+        _stage_id: &str,
+        _wait_id: &str,
+        _choice: &str,
+        _answer: &str,
+    ) -> BrainResult<()> {
+        Err(BrainClientError::Local(
+            "answer_stays_local requires a local workflow store to persist the answer".into(),
+        ))
+    }
+
     /// Whether this executor drives a whole child run of `workflow_id` itself
     /// (`desktop-coding` under an issue cycle: Desktop measures what the flow trusts).
     fn takes_child(&self, _workflow_id: &str) -> bool {
@@ -605,6 +633,110 @@ fn is_plan_rejection_choice(choice: &str) -> bool {
             | "ask-later"
             | "ask_later"
     )
+}
+
+/// Fills `directive.brief_fill` and every `ExactCall::TrackerAction { params: Some(_) }` in
+/// `calls` locally on-device before any call executes. Shared by `execute_step` and
+/// `execute_for_each_step`.
+fn fill_step_brief_and_params(
+    exec: &dyn ExactCallExecutor,
+    run_id: &str,
+    run_inputs: &BTreeMap<String, ReportValue>,
+    directive: &mut StepDirective,
+    calls: &mut [ExactCall],
+) -> Result<(), &'static str> {
+    let mut stage_cache: HashMap<String, LocalStageOutput> = HashMap::new();
+    let mut lookup_stage = |stage: &str| -> LocalStageOutput {
+        stage_cache
+            .entry(stage.to_owned())
+            .or_insert_with(|| exec.local_stage_output(run_id, stage))
+            .clone()
+    };
+    if let Some(bf) = directive.brief_fill.as_ref() {
+        let Some(tmpl) = extract_fill_string(bf) else {
+            return Err("missing_stage_output");
+        };
+        let filled =
+            render_fill_template(tmpl, run_inputs, &mut lookup_stage, MAX_FILLED_BRIEF_CHARS)
+                .map_err(crate::fill::FillError::reason_code)?;
+        directive.compiled_brief = filled;
+    }
+    for call in calls {
+        if let ExactCall::TrackerAction {
+            params: Some(p), ..
+        } = call
+        {
+            let filled = fill_json_params(p, run_inputs, &mut lookup_stage, MAX_FILLED_PARAM_CHARS)
+                .map_err(crate::fill::FillError::reason_code)?;
+            *p = filled;
+        }
+    }
+    Ok(())
+}
+
+fn classify_after_call(o: &CallOutcome) -> AfterCallStatus {
+    let note = o.note.as_deref().unwrap_or("");
+    if note == "cancelled"
+        || note == "interrupted"
+        || note == STOPPING
+        || note == "timed_out"
+        || note.contains("timeout")
+        || note == "unreachable"
+        || note == "unknown_state"
+    {
+        return AfterCallStatus::Unknown;
+    }
+    if o.action_outcome == Some(ActionOutcome::NeedsApproval)
+        || note.ends_with(".requires_approval")
+    {
+        return AfterCallStatus::NeedsApproval;
+    }
+    if o.action_outcome == Some(ActionOutcome::Denied)
+        || note == "governance.denied"
+        || note == "approval_denied"
+        || note.ends_with(".denied")
+    {
+        return AfterCallStatus::Denied;
+    }
+    match o.status {
+        CallStatus::Succeeded => AfterCallStatus::Done,
+        CallStatus::Blocked => AfterCallStatus::Denied,
+        CallStatus::Failed | CallStatus::NeedsRevision => AfterCallStatus::Failed,
+    }
+}
+
+fn empty_failed_receipt(
+    reason_code: Option<String>,
+    calls: Option<Vec<CallResult>>,
+) -> StepReceipt {
+    StepReceipt {
+        status: ReceiptStatus::Failed,
+        documents: Vec::new(),
+        tests_passed: None,
+        lint_passed: None,
+        review_approved: None,
+        changed: None,
+        notes: None,
+        child_summaries: Vec::new(),
+        triage: None,
+        action_outcome: None,
+        action_key: None,
+        requirements: None,
+        debug: None,
+        coding: None,
+        review_issues: None,
+        filed_issue: None,
+        executed_role: None,
+        acceptance: None,
+        result: None,
+        report: BTreeMap::new(),
+        hashes: BTreeMap::new(),
+        items: None,
+        calls,
+        reason_code,
+        votes: None,
+        targets: None,
+    }
 }
 
 fn classify_for_each_failure(outcomes: &[CallOutcome]) -> (ItemStatus, &'static str) {
@@ -1080,6 +1212,8 @@ pub struct RemoteRunDriver {
     retry: RetryPolicy,
     waits: HumanWaits,
     event_poll: Duration,
+    /// Per-run start inputs kept in RAM for Engine 9 local `{input.<name>}` template filling.
+    run_inputs: Arc<Mutex<HashMap<String, BTreeMap<String, ReportValue>>>>,
 }
 
 impl std::fmt::Debug for RemoteRunDriver {
@@ -1105,7 +1239,28 @@ impl RemoteRunDriver {
             retry: RetryPolicy::default(),
             waits: HumanWaits::default(),
             event_poll: DEFAULT_EVENT_POLL,
+            run_inputs: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Supplies closed start inputs for `run_id` when driving a run directly without calling
+    /// [`Self::start`] first.
+    pub fn set_run_inputs(&self, run_id: &str, inputs: BTreeMap<String, ReportValue>) {
+        if let Ok(mut g) = self.run_inputs.lock() {
+            if inputs.is_empty() {
+                g.remove(run_id);
+            } else {
+                g.insert(run_id.to_owned(), inputs);
+            }
+        }
+    }
+
+    fn inputs_for(&self, run_id: &str) -> BTreeMap<String, ReportValue> {
+        self.run_inputs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(run_id).cloned())
+            .unwrap_or_default()
     }
 
     /// Shares the registry the daemon reads pending questions from and answers them through.
@@ -1167,6 +1322,9 @@ impl RemoteRunDriver {
             run_token: &resp.run_token,
             delivers_changes: resp.delivers_changes,
         })?;
+        if !req.inputs.is_empty() {
+            self.set_run_inputs(&resp.run_id, req.inputs.clone());
+        }
         Ok((resp, inserted))
     }
 
@@ -1180,6 +1338,9 @@ impl RemoteRunDriver {
     ) -> BoxFut<'_, RunOutcome> {
         Box::pin(async move {
             let result = self.drive_inner(&run_id, run_token, directive, depth).await;
+            if let Ok(mut g) = self.run_inputs.lock() {
+                g.remove(&run_id);
+            }
             match result {
                 Ok(outcome) => outcome,
                 Err(e) => {
@@ -1463,6 +1624,19 @@ impl RemoteRunDriver {
                 });
                 continue;
             }
+            if let Some(child_inputs) = child.inputs.as_ref() {
+                let mut parsed = BTreeMap::new();
+                for (k, v) in child_inputs {
+                    if let Ok(rv) = serde_json::from_value::<ReportValue>(v.clone()) {
+                        if rv.is_valid() {
+                            parsed.insert(k.clone(), rv);
+                        }
+                    }
+                }
+                if !parsed.is_empty() {
+                    self.set_run_inputs(&child_id, parsed);
+                }
+            }
             let outcome = self
                 .drive(
                     child_id.clone(),
@@ -1558,10 +1732,29 @@ impl RemoteRunDriver {
         let cancel = self.cancel.clone();
         let run_id = run_id.to_owned();
         let workflow_id = workflow_id.to_owned();
+        let run_inputs = self.inputs_for(&run_id);
         let task = tokio::task::spawn_blocking(move || {
-            let directive = directive;
+            let mut directive = directive;
             let stage_id = directive.stage_id.clone();
-            let calls: Vec<ExactCall> = if directive.exact_calls.is_empty() {
+            let raw_after_calls = directive.after_calls.unwrap_or(0) as usize;
+            // Reject `after_calls` on triage stages (whose sanitizer strips `calls`), oversized
+            // call lists (where truncating at `MAX_EXACT_CALLS` would shift the trailing boundary),
+            // or `after_calls > exact_calls.len()` before running any call.
+            if raw_after_calls > 0
+                && (is_triage
+                    || is_desktop_triage_stage(&stage_id)
+                    || directive.exact_calls.len() > limits::MAX_EXACT_CALLS
+                    || raw_after_calls > directive.exact_calls.len())
+            {
+                return (
+                    empty_failed_receipt(Some("calls_incomplete".into()), None),
+                    false,
+                    false,
+                    cancel.is_cancelled(),
+                    false,
+                );
+            }
+            let mut calls: Vec<ExactCall> = if directive.exact_calls.is_empty() {
                 vec![default_turn(&directive)]
             } else {
                 directive
@@ -1571,6 +1764,27 @@ impl RemoteRunDriver {
                     .cloned()
                     .collect()
             };
+
+            // Engine 9: fill `brief_fill` and any `tracker_action.params` `{"fill": ...}`
+            // templates locally BEFORE executing any call. Filled text stays in RAM and never
+            // crosses back to Brain.
+            if let Err(reason) = fill_step_brief_and_params(
+                exec.as_ref(),
+                &run_id,
+                &run_inputs,
+                &mut directive,
+                &mut calls,
+            ) {
+                return (
+                    empty_failed_receipt(Some(reason.into()), None),
+                    false,
+                    false,
+                    cancel.is_cancelled(),
+                    false,
+                );
+            }
+
+            let main_end = calls.len() - raw_after_calls;
             let ctx = StepContext {
                 run_id: &run_id,
                 depth,
@@ -1580,7 +1794,8 @@ impl RemoteRunDriver {
             let mut outcomes = Vec::with_capacity(calls.len());
             let mut action: Option<(String, ActionOutcome)> = None;
             let mut tracker_outcome: Option<ActionOutcome> = None;
-            for call in &calls {
+            let mut main_failed = false;
+            for call in &calls[..main_end] {
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -1627,8 +1842,51 @@ impl RemoteRunDriver {
                 let stop = o.status != CallStatus::Succeeded || o.review_approved == Some(false);
                 outcomes.push(o);
                 if stop {
+                    main_failed = true;
                     break;
                 }
+            }
+
+            // Engine 9: execute trailing `after_calls` sequentially and report each one in
+            // `StepReceipt.calls` (`call-0..N`), skipping remaining calls after any failure or
+            // refusal. Non-`after_calls` steps keep `calls: None` (omitted on wire).
+            let mut after_call_results: Option<Vec<CallResult>> = None;
+            let mut after_calls_failed = false;
+            if raw_after_calls > 0 && !cancel.is_cancelled() {
+                let mut results = Vec::with_capacity(raw_after_calls);
+                if main_failed {
+                    for j in 0..raw_after_calls {
+                        results.push(CallResult {
+                            id: format!("call-{j}"),
+                            status: AfterCallStatus::Skipped,
+                        });
+                    }
+                    after_calls_failed = true;
+                } else {
+                    for (j, call) in calls[main_end..].iter().enumerate() {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let o = exec.execute(&ctx, call);
+                        let call_status = classify_after_call(&o);
+                        results.push(CallResult {
+                            id: format!("call-{j}"),
+                            status: call_status,
+                        });
+                        outcomes.push(o);
+                        if call_status != AfterCallStatus::Done {
+                            after_calls_failed = true;
+                            for rem in (j + 1)..raw_after_calls {
+                                results.push(CallResult {
+                                    id: format!("call-{rem}"),
+                                    status: AfterCallStatus::Skipped,
+                                });
+                            }
+                            break;
+                        }
+                    }
+                }
+                after_call_results = Some(results);
             }
             let is_sync = directive.stage_id == "sync";
             drop(calls);
@@ -1659,6 +1917,12 @@ impl RemoteRunDriver {
                 } else if let Some((key, out)) = action {
                     r.action_key = Some(key);
                     r.action_outcome = Some(out);
+                }
+                if let Some(call_results) = after_call_results {
+                    r.calls = Some(call_results);
+                    if after_calls_failed {
+                        r.status = ReceiptStatus::Failed;
+                    }
                 }
                 r
             };
@@ -1713,13 +1977,28 @@ impl RemoteRunDriver {
         let exec = self.exec.clone();
         let cancel = self.cancel.clone();
         let run_id = run_id.to_owned();
+        let run_inputs = self.inputs_for(&run_id);
         let from_stage_key = spec.from_stage.clone();
         let stage_id_key = directive.stage_id.clone();
         let prior_history = for_each_history.get(&from_stage_key).cloned();
         let task = tokio::task::spawn_blocking(move || {
-            let directive = directive;
+            let mut directive = directive;
             let stage_id = directive.stage_id.clone();
-            let calls: Vec<ExactCall> = if directive.exact_calls.is_empty() {
+            // Reject unsupported `for_each` + `after_calls` or oversized call lists before
+            // running any target so trailing calls are never repeated without a `calls` receipt.
+            if directive.after_calls.unwrap_or(0) > 0
+                || directive.exact_calls.len() > limits::MAX_EXACT_CALLS
+            {
+                return (
+                    empty_failed_receipt(Some("calls_incomplete".into()), None),
+                    false,
+                    false,
+                    cancel.is_cancelled(),
+                    false,
+                    None,
+                );
+            }
+            let mut calls: Vec<ExactCall> = if directive.exact_calls.is_empty() {
                 vec![default_turn(&directive)]
             } else {
                 directive
@@ -1729,6 +2008,22 @@ impl RemoteRunDriver {
                     .cloned()
                     .collect()
             };
+            if let Err(reason) = fill_step_brief_and_params(
+                exec.as_ref(),
+                &run_id,
+                &run_inputs,
+                &mut directive,
+                &mut calls,
+            ) {
+                return (
+                    empty_failed_receipt(Some(reason.into()), None),
+                    false,
+                    false,
+                    cancel.is_cancelled(),
+                    false,
+                    None,
+                );
+            }
             let source = if !is_wire_id(&spec.from_stage) {
                 ForEachTargetSource::Missing
             } else if let Some(prev) = prior_history.as_ref().filter(|h| h.is_for_each_stage_alias)
@@ -2066,7 +2361,7 @@ impl RemoteRunDriver {
         &self,
         run_id: &str,
         run_token: &str,
-        wait: AwaitHumanDirective,
+        mut wait: AwaitHumanDirective,
     ) -> BrainResult<Option<NextStepResponse>> {
         if !is_wire_id(&wait.wait_id) {
             return Err(BrainClientError::Protocol(
@@ -2074,6 +2369,8 @@ impl RemoteRunDriver {
             ));
         }
         let no_timeout = wait.has_no_timeout();
+        let answer_stays_local = wait.answer_stays_local == Some(true);
+        let wait_stage_id = wait.stage_id.clone();
         if wait.binds.as_ref().is_some_and(|b| !b.is_valid()) {
             return Err(BrainClientError::Protocol(
                 "await_human carries an invalid binds key".into(),
@@ -2088,7 +2385,157 @@ impl RemoteRunDriver {
                 "await_human carries an invalid evidence_stage_id".into(),
             ));
         }
-        let note = self.exec.wait_note(&wait);
+
+        // Engine 9: verify `reads_stages`, fill `question_fill`, and extract `questions_from`
+        // strictly on-device before showing the wait. If any required stage output is missing,
+        // truncated, or too long, send `answer_not_shown` (`reason_code` + `answered_by: auto`)
+        // instead of displaying an unfilled wait.
+        let mut local_questions_note: Option<String> = None;
+        if !wait.reads_stages.is_empty()
+            || wait.question_fill.is_some()
+            || wait.questions_from.is_some()
+        {
+            let run_inputs = self.inputs_for(run_id);
+            let mut stage_cache: HashMap<String, LocalStageOutput> = HashMap::new();
+            let mut lookup_stage = |stage: &str| -> LocalStageOutput {
+                stage_cache
+                    .entry(stage.to_owned())
+                    .or_insert_with(|| self.exec.local_stage_output(run_id, stage))
+                    .clone()
+            };
+            for req_stage in &wait.reads_stages {
+                if !is_wire_id(req_stage) {
+                    return self
+                        .send_answer_not_shown(
+                            run_id,
+                            run_token,
+                            &wait.wait_id,
+                            "missing_stage_output",
+                        )
+                        .await
+                        .map(Some);
+                }
+                match lookup_stage(req_stage) {
+                    LocalStageOutput::Present(_) => {}
+                    LocalStageOutput::Missing => {
+                        return self
+                            .send_answer_not_shown(
+                                run_id,
+                                run_token,
+                                &wait.wait_id,
+                                "missing_stage_output",
+                            )
+                            .await
+                            .map(Some);
+                    }
+                    LocalStageOutput::Truncated => {
+                        return self
+                            .send_answer_not_shown(
+                                run_id,
+                                run_token,
+                                &wait.wait_id,
+                                "truncated_stage_output",
+                            )
+                            .await
+                            .map(Some);
+                    }
+                }
+            }
+            if let Some(qf) = wait.question_fill.as_ref() {
+                let Some(tmpl) = extract_fill_string(qf) else {
+                    return self
+                        .send_answer_not_shown(
+                            run_id,
+                            run_token,
+                            &wait.wait_id,
+                            "missing_stage_output",
+                        )
+                        .await
+                        .map(Some);
+                };
+                match render_fill_template(
+                    tmpl,
+                    &run_inputs,
+                    &mut lookup_stage,
+                    MAX_FILLED_QUESTION_CHARS,
+                ) {
+                    Ok(filled) => {
+                        let redacted = tamma_core::redact::redact_known_tokens(&filled);
+                        if redacted.chars().count() > limits::MAX_QUESTION_CHARS {
+                            return self
+                                .send_answer_not_shown(
+                                    run_id,
+                                    run_token,
+                                    &wait.wait_id,
+                                    "fill_too_long",
+                                )
+                                .await
+                                .map(Some);
+                        }
+                        wait.question = redacted;
+                    }
+                    Err(e) => {
+                        return self
+                            .send_answer_not_shown(
+                                run_id,
+                                run_token,
+                                &wait.wait_id,
+                                e.reason_code(),
+                            )
+                            .await
+                            .map(Some);
+                    }
+                }
+            }
+            if let Some(qspec) = wait.questions_from.as_ref() {
+                match extract_questions_from(qspec, &mut lookup_stage) {
+                    Ok(qs) if !qs.is_empty() => {
+                        let rendered = qs
+                            .into_iter()
+                            .map(|q| format!("- {}", tamma_core::redact::redact_known_tokens(&q)))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        local_questions_note = Some(rendered);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return self
+                            .send_answer_not_shown(
+                                run_id,
+                                run_token,
+                                &wait.wait_id,
+                                e.reason_code(),
+                            )
+                            .await
+                            .map(Some);
+                    }
+                }
+            }
+        }
+
+        let note = match (self.exec.wait_note(&wait), local_questions_note) {
+            (Some(a), Some(b)) => {
+                let merged = format!("{a}\n\n{b}");
+                if merged.chars().count() > MAX_LOCAL_NOTE_CHARS {
+                    return self
+                        .send_answer_not_shown(run_id, run_token, &wait.wait_id, "fill_too_long")
+                        .await
+                        .map(Some);
+                }
+                Some(merged)
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => {
+                if b.chars().count() > MAX_LOCAL_NOTE_CHARS {
+                    return self
+                        .send_answer_not_shown(run_id, run_token, &wait.wait_id, "fill_too_long")
+                        .await
+                        .map(Some);
+                }
+                Some(b)
+            }
+            (None, None) => None,
+        };
         let evidence = self.exec.wait_plan_evidence(run_id, &wait);
         let explicit_evidence_stage_id = wait.evidence_stage_id.clone();
         let pending = PendingHuman::from_directive(run_id, wait)
@@ -2121,7 +2568,7 @@ impl RemoteRunDriver {
             tokio::select! {
                 _ = self.cancel.cancelled() => return Err(BrainClientError::Cancelled),
                 got = &mut rx => {
-                    let Ok((answer, delivered)) = got else {
+                    let Ok((mut answer, delivered)) = got else {
                         return Err(BrainClientError::Local("the wait was closed".into()));
                     };
                     if bind_unapprovable && !is_plan_rejection_choice(&answer.choice) {
@@ -2131,6 +2578,22 @@ impl RemoteRunDriver {
                         );
                         let _ = delivered.send(Err(err.clone()));
                         return Err(err);
+                    }
+                    if answer_stays_local {
+                        if let Some(local_text) = answer.answer.take() {
+                            if !local_text.trim().is_empty() {
+                                if let Err(err) = self.exec.on_local_wait_answer(
+                                    run_id,
+                                    &wait_stage_id,
+                                    &wait_id,
+                                    &answer.choice,
+                                    local_text.as_str(),
+                                ) {
+                                    let _ = delivered.send(Err(err.clone()));
+                                    return Err(err);
+                                }
+                            }
+                        }
                     }
                     let record_approval = matches!(
                         wait_kind,
@@ -2151,6 +2614,29 @@ impl RemoteRunDriver {
                 }
             }
         }
+    }
+
+    /// Sends an Engine 9 `answer_not_shown` response (`reason_code` + `answered_by: "auto"`, no
+    /// `choice` or free text) when a wait could not be filled from local stage outputs.
+    async fn send_answer_not_shown(
+        &self,
+        run_id: &str,
+        run_token: &str,
+        wait_id: &str,
+        reason_code: &str,
+    ) -> BrainResult<NextStepResponse> {
+        let cid = sha256_hex(format!("respond-not-shown\0{run_id}\0{wait_id}").as_bytes());
+        let req = RespondRequest {
+            run_token: run_token.to_owned(),
+            wait_id: Some(wait_id.to_owned()),
+            choice: None,
+            answer: None,
+            answered_by: Some(AnsweredBy::Auto),
+            reason_code: Some(reason_code.to_owned()),
+            resume_state: None,
+            client_request_id: Some(format!("respond-{}", &cid[..32])),
+        };
+        self.with_retries(|| self.brain.respond(&req)).await
     }
 
     /// `POST /v1/workflows/respond` with the answer; its text is wiped from memory afterwards.
