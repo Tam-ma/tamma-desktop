@@ -112,11 +112,11 @@ describe("activity navigation", () => {
       return new Promise(() => {});
     });
     render(ActivityReplay, { props });
-    await screen.findByText("Cancelled", { selector: ".chip" });
+    await screen.findByText("Stopped by you", { selector: ".chip" });
     await fireEvent.click(screen.getByRole("button", { name: "Next step" }));
     expect(screen.getByTestId("replay-step")).toHaveTextContent("Next step starts");
     expect(screen.getByText("Loading activity…")).toBeInTheDocument();
-    expect(screen.queryByText("Cancelled")).toBeNull();
+    expect(screen.queryByText("Stopped by you")).toBeNull();
   });
 });
 

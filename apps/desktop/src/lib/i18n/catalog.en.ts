@@ -1356,7 +1356,7 @@ export const en = {
   "tammaAi.run.status.halted": "Paused",
   "tammaAi.run.status.retired": "Needs the current workflow version",
   "tammaAi.run.status.failed": "Needs attention",
-  "tammaAi.run.status.cancelled": "Cancelled",
+  "tammaAi.run.status.cancelled": "Stopped by you",
   "tammaAi.run.status.unknown": "Unknown",
   "tammaAi.run.status.awaiting_human": "Waiting for your answer",
   "tammaAi.run.status.waiting": "Waiting",
