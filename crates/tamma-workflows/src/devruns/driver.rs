@@ -1790,6 +1790,21 @@ impl Workflows {
                     return Ok(row.status);
                 }
                 Ok(advance) => self.devrun_apply(run_id, advance)?,
+                Err(e) if e.stable_code() == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE) => {
+                    self.devrun_apply(
+                        run_id,
+                        DevAdvance {
+                            token,
+                            decision: DevDecision::Halt {
+                                code: "workflow_not_available".into(),
+                                message: crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE.into(),
+                            },
+                            remote_run_id: None,
+                            stale: false,
+                        },
+                    )?;
+                    return Ok(status::HALTED.into());
+                }
                 Err(e) => {
                     self.devrun_error(&row, &e)?;
                     return Ok(row.status);
@@ -6525,10 +6540,21 @@ impl Workflows {
                         row.waiting_for = "none".into();
                         row.wait = None;
                         row.outcome_code = Some(code.clone());
+                        if code == "workflow_not_available" {
+                            row.last_error =
+                                Some(crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE.into());
+                            data.facts.last_error_code =
+                                Some(crate::inputs::WORKFLOW_NOT_AVAILABLE.into());
+                        }
                         let ty = if cancelled { "DEVRUN.RUN.CANCELLED" } else { "DEVRUN.RUN.HALTED" };
                         devrun_event(tx, ty, &row, json!({"code": code}))?;
                         if !cancelled {
-                            thread_note(tx, &row, "The run stopped before it finished.", &now)?;
+                            let note = if code == "workflow_not_available" {
+                                crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE
+                            } else {
+                                "The run stopped before it finished."
+                            };
+                            thread_note(tx, &row, note, &now)?;
                         }
                         after = wake;
                     }

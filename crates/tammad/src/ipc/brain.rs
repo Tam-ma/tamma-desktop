@@ -495,4 +495,19 @@ mod tests {
         assert_eq!(unfinished_run["status"], "not_done", "{unfinished_run}");
         assert_eq!(unfinished_run["server_status"], "completed");
     }
+
+    #[test]
+    fn rpc_error_maps_workflow_not_available_409_to_conflict_with_plain_copy() {
+        let err = rpc_error(BrainClientError::Api {
+            status: 409,
+            code: Some(tamma_brain_client::protocol::ErrorCode::WorkflowNotAvailable),
+            message: "internal server hold details must not leak".into(),
+            retry_after_ms: None,
+        });
+        assert_eq!(err.kind(), Some(ErrorCode::Conflict));
+        assert_eq!(err.message, "This flow is not available yet.");
+        let data = err.data.expect("structured error data");
+        assert_eq!(data["code"], "WORKFLOW.NOT_AVAILABLE");
+        assert_eq!(data["status"], 409);
+    }
 }

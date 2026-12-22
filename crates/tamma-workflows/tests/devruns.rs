@@ -14056,3 +14056,102 @@ fn an_edit_the_review_rejected_goes_to_the_person_when_made_again() {
         "the person may still decide it"
     );
 }
+
+#[test]
+fn workflow_not_available_halts_devrun_without_retrying_on_resume() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tamma_workflows::devruns::{DevAdvance, DevBackend, StartSpec, StepReceipt};
+    use tamma_workflows::requirements::RunContext;
+    use tamma_workflows::{Result, WorkflowError};
+
+    #[derive(Debug)]
+    struct HeldDevBrain {
+        kind: Kind,
+        starts: AtomicUsize,
+    }
+
+    impl DevBackend for HeldDevBrain {
+        fn kind(&self) -> Kind {
+            self.kind
+        }
+        fn workflow_id(&self) -> &'static str {
+            match self.kind {
+                Kind::Debug => "desktop-debug",
+                Kind::Coding => "desktop-coding",
+            }
+        }
+        fn engine(&self) -> &'static str {
+            "brain"
+        }
+        fn start(
+            &self,
+            _run_id: &str,
+            _ctx: &RunContext,
+            _spec: &StartSpec,
+            _now_ms: i64,
+        ) -> Result<DevAdvance> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidRequest,
+                tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE,
+                tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE,
+            ))
+        }
+        fn next_step(
+            &self,
+            _token: &str,
+            _step_seq: u32,
+            _stage_id: &str,
+            _receipt: &StepReceipt,
+            _now_ms: i64,
+        ) -> Result<DevAdvance> {
+            unreachable!("held devrun never reaches next_step")
+        }
+        fn respond(
+            &self,
+            _token: &str,
+            _wait_id: &str,
+            _choice: &str,
+            _answer: Option<&str>,
+            _now_ms: i64,
+        ) -> Result<DevAdvance> {
+            unreachable!("held devrun never reaches respond")
+        }
+        fn cancel(&self, _token: &str) -> Result<DevAdvance> {
+            unreachable!("held devrun never cancels")
+        }
+    }
+
+    for kind in [Kind::Coding, Kind::Debug] {
+        let f = fx();
+        let held = Arc::new(HeldDevBrain {
+            kind,
+            starts: AtomicUsize::new(0),
+        });
+        let wf = f.open();
+        wf.set_dev_brain(held.clone());
+        let id = wf
+            .devrun_start(&start_spec(
+                &f,
+                kind,
+                Some(vec!["cargo".into(), "test".into()]),
+            ))
+            .unwrap();
+        wf.devrun_drive(&id).unwrap();
+        let after = get(&wf, &id);
+        assert_eq!(after["status"], "halted", "{kind:?}: {after}");
+        assert_eq!(after["engine"], "brain", "{kind:?}: {after}");
+        assert_eq!(
+            after["last_error"], "This flow is not available yet.",
+            "{kind:?}: {after}"
+        );
+        assert_eq!(held.starts.load(Ordering::SeqCst), 1, "{kind:?}");
+
+        wf.devruns_resume(json!({})).unwrap();
+        assert_eq!(
+            held.starts.load(Ordering::SeqCst),
+            1,
+            "devruns_resume must not retry a WORKFLOW.NOT_AVAILABLE {kind:?} run"
+        );
+    }
+}

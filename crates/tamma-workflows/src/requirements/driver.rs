@@ -1237,6 +1237,21 @@ impl Workflows {
                         }
                     }
                 }
+                Err(e) if e.stable_code() == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE) => {
+                    self.requirements_apply(
+                        run_id,
+                        Advance {
+                            token,
+                            decision: ReqDecision::Halt {
+                                code: "workflow_not_available".into(),
+                                message: crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE.into(),
+                            },
+                            remote_run_id: None,
+                        },
+                    )?;
+                    self.stop_work_run(&row, &e)?;
+                    return Ok(status::HALTED.into());
+                }
                 Err(e) => {
                     self.requirements_error(&row, &e)?;
                     return Ok(row.status);
@@ -2075,7 +2090,7 @@ impl Workflows {
                             after = WorkAfter::Cancel(work, "The requirements run was cancelled.");
                         }
                         event(tx, "REQUIREMENTS.RUN.CANCELLED", &row, json!({"code": code}))?;
-                    } else if row.engine != "local" {
+                    } else if row.engine != "local" && code != "workflow_not_available" {
                         // A remote step/wait halt never cancels parent work: continue locally.
                         row.engine = "local".into();
                         row.remote_run_id = None;
@@ -2092,6 +2107,9 @@ impl Workflows {
                         row.waiting_for = "none".into();
                         row.wait = None;
                         row.outcome_code = Some(code.clone());
+                        if code == "workflow_not_available" {
+                            row.last_error = Some(crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE.into());
+                        }
                         event(tx, "REQUIREMENTS.RUN.HALTED", &row, json!({"code": code}))?;
                     }
                 }

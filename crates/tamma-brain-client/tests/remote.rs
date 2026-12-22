@@ -325,12 +325,13 @@ async fn structured_brain_errors_map_to_run_states() {
         .iter()
         .filter(|(p, _)| p == "/v1/workflows/start")
         .count();
-    mock.inject("/v1/workflows/start", 503, ErrorCode::WorkflowNotAvailable);
+    mock.inject("/v1/workflows/start", 409, ErrorCode::WorkflowNotAvailable);
     let e = svc
         .run_start(start_params("simple.v1", true))
         .await
         .unwrap_err();
     assert_eq!(e.stable_code(), "WORKFLOW.NOT_AVAILABLE");
+    assert_eq!(e.http_status(), Some(409));
     assert_eq!(e.code(), Some(ErrorCode::WorkflowNotAvailable));
     assert!(!e.is_transient());
     // MockBrain returns the injected error before recording in `requests()`, so a fallback

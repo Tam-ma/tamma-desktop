@@ -6683,3 +6683,88 @@ fn recovery_keeps_stricter_of_cached_and_refreshed_action_key_and_warns() {
     assert_eq!(reconcile_warns[0].payload["cachedActionKey"], "deploy.dev");
     assert_eq!(reconcile_warns[0].payload["chosenActionKey"], "deploy.dev");
 }
+
+#[test]
+fn workflow_not_available_halts_requirements_without_local_fallback_or_retry() {
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug, Default)]
+    struct HeldBrain(AtomicUsize);
+
+    impl RequirementsBackend for HeldBrain {
+        fn workflow_id(&self) -> &'static str {
+            "desktop-requirements"
+        }
+        fn engine(&self) -> &'static str {
+            "brain"
+        }
+        fn start(
+            &self,
+            _run_id: &str,
+            _ctx: &RunContext,
+            _max_rounds: u32,
+            _now: i64,
+        ) -> Result<Advance> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidRequest,
+                tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE,
+                tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE,
+            ))
+        }
+        fn next_step(
+            &self,
+            _token: &str,
+            _step_seq: u32,
+            _stage_id: &str,
+            _receipt: &ReqReceipt,
+            _now: i64,
+        ) -> Result<Advance> {
+            unreachable!("held start never advances to next_step")
+        }
+        fn respond(
+            &self,
+            _run_id: &str,
+            _token: &str,
+            _wait_id: &str,
+            _choice: &str,
+            _answered_by: Option<&str>,
+            _now: i64,
+        ) -> Result<Advance> {
+            unreachable!("held start never advances to respond")
+        }
+        fn cancel(&self, _token: &str) -> Result<Advance> {
+            unreachable!("held start never cancels")
+        }
+        fn active(&self, _thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
+            Ok(Some(vec![]))
+        }
+    }
+
+    let h = Harness::new();
+    let model = Model::new();
+    let held = Arc::new(HeldBrain::default());
+    let wf = open(&h, &model, None, 3);
+    wf.set_requirements_brain(held.clone());
+
+    let (_, run_id) = start(&wf, "Add an export flow");
+    let after = get(&wf, &run_id);
+    assert_eq!(after["status"], "halted", "{after}");
+    assert_eq!(
+        after["engine"], "brain",
+        "must not silently fall back to local: {after}"
+    );
+    assert_eq!(
+        after["last_error"], "This flow is not available yet.",
+        "{after}"
+    );
+    assert_eq!(held.0.load(Ordering::SeqCst), 1);
+
+    // Resuming must never retry a held requirements run.
+    wf.requirements_resume(json!({})).unwrap();
+    assert_eq!(
+        held.0.load(Ordering::SeqCst),
+        1,
+        "requirements_resume must not retry a WORKFLOW.NOT_AVAILABLE run"
+    );
+}

@@ -36,6 +36,10 @@ pub(crate) fn remote_error(e: BrainClientError) -> WorkflowError {
         BrainClientError::KeychainUnavailable => {
             "Unlock the keychain: Tamma AI keeps its sign-in and device key there."
         }
+        BrainClientError::Api {
+            code: Some(ErrorCode::WorkflowNotAvailable),
+            ..
+        } => tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE,
         _ => "Tamma AI could not take this step. Tamma tries again.",
     };
     WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, message)
