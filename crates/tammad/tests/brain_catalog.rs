@@ -1681,3 +1681,124 @@ async fn confirmation_retry_avoids_cancelled_replay_structured_digest_and_reserv
     .expect("cancelling reserved playbook `completion_check` must cancel the remote Brain run");
     d.shutdown().await;
 }
+
+/// An empty Full catalog (`200 { workflows: [] }`) must never overwrite or hide the Lite
+/// catalog or drop baseline Tamma AI Settings roles; once Full publishes workflows, `brain.catalog`
+/// serves them with `tier: "full"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_full_catalog_never_hides_lite_catalog_or_baseline_roles_and_full_catalog_loads() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let seat = format!("h.{claims}.s");
+    let mock = MockBrain::start(&seat, MARKER).await.unwrap();
+    mock.set_catalog(vec![
+        entry(
+            "issue-to-pr",
+            "Issue to PR",
+            WorkflowCatalogTier::Lite,
+            true,
+            vec![Role::Developer, Role::Reviewer],
+            true,
+            None,
+        ),
+        entry(
+            "lite-triage",
+            "Lite triage",
+            WorkflowCatalogTier::Lite,
+            false,
+            vec![Role::Researcher],
+            true,
+            None,
+        ),
+    ]);
+    mock.set_full_catalog(Vec::new());
+
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let d = start_daemon(&home, &mock, &factory, None).await;
+    let mut c = client(&d).await;
+    setup_seat_and_accounts(&mut c, &seat, "lite").await;
+
+    // 1. Fetch Lite catalog first.
+    let lite_first = c
+        .call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+    assert_eq!(lite_first["available"], true, "{lite_first}");
+    assert_eq!(lite_first["workflows"].as_array().unwrap().len(), 2);
+
+    // 2. Switch to Full while Full returns an empty list (`200 { workflows: [] }`, no pack_version).
+    c.call("brain.configure", json!({"engine": "full"}))
+        .await
+        .unwrap();
+    let full_empty = c
+        .call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+    assert_eq!(full_empty["available"], true, "{full_empty}");
+    assert_eq!(full_empty["workflows"], json!([]));
+    assert!(full_empty["pack_version"].is_null(), "{full_empty}");
+
+    // Baseline Tamma AI routing roles stay visible in Settings despite the empty Full catalog.
+    let roles_view = c.call("provider.roles.get", json!({})).await.unwrap();
+    let role_ids: Vec<&str> = roles_view["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert!(
+        role_ids.contains(&"architect") && role_ids.contains(&"reviewer"),
+        "empty Full catalog must keep baseline Tamma AI roles in Settings: {role_ids:?}"
+    );
+
+    // 3. Switching back to Lite still serves the cached Lite workflows (never hidden by empty Full).
+    c.call("brain.configure", json!({"engine": "lite"}))
+        .await
+        .unwrap();
+    let lite_cached = c
+        .call("brain.catalog", json!({"refresh": false}))
+        .await
+        .unwrap();
+    assert_eq!(lite_cached["available"], true, "{lite_cached}");
+    assert_eq!(lite_cached["workflows"], lite_first["workflows"]);
+
+    // 4. Once Full serves entries (matching `full.workflow_catalog`), Full catalog loads them.
+    mock.set_full_catalog(vec![
+        entry(
+            "sample-review",
+            "Review the change",
+            WorkflowCatalogTier::Full,
+            false,
+            vec![Role::Reviewer],
+            false,
+            Some("This workflow is not available right now."),
+        ),
+        entry(
+            "sample-tidy",
+            "Tidy up",
+            WorkflowCatalogTier::Full,
+            true,
+            vec![Role::Architect, Role::Developer],
+            true,
+            None,
+        ),
+    ]);
+    c.call("brain.configure", json!({"engine": "full"}))
+        .await
+        .unwrap();
+    let full_loaded = c
+        .call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+    assert_eq!(full_loaded["available"], true, "{full_loaded}");
+    assert_eq!(full_loaded["pack_version"], "tamma-elsa@1.0.0");
+    assert_eq!(full_loaded["workflows"].as_array().unwrap().len(), 2);
+    assert_eq!(full_loaded["workflows"][0]["id"], "sample-review");
+    assert_eq!(full_loaded["workflows"][0]["tier"], "full");
+    assert_eq!(full_loaded["workflows"][0]["available"], false);
+    assert_eq!(full_loaded["workflows"][1]["id"], "sample-tidy");
+    assert_eq!(full_loaded["workflows"][1]["tier"], "full");
+    assert_eq!(full_loaded["workflows"][1]["available"], true);
+
+    d.shutdown().await;
+}

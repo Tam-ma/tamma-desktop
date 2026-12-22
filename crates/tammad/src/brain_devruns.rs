@@ -752,6 +752,7 @@ mod tests {
             Ok(tamma_brain_client::ChildRun {
                 outcome,
                 completion_proof: first.token,
+                cancelled: matches!(first.decision, DevDecision::Halt { ref code, .. } if code == "cancelled"),
             })
         }
     }
