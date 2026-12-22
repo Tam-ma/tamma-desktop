@@ -952,9 +952,9 @@ pub fn validate_respond(req: &RespondRequest) -> BrainResult<()> {
                 "invalid respond reason_code `{reason}`"
             )));
         }
-        if req.choice.is_some() {
+        if req.choice.is_some() || req.answer.is_some() || req.resume_state.is_some() {
             return Err(BrainClientError::Invalid(
-                "respond cannot carry both choice and reason_code".into(),
+                "answer_not_shown respond cannot carry choice, answer, or resume_state".into(),
             ));
         }
         if req.wait_id.is_none() || req.answered_by != Some(crate::protocol::AnsweredBy::Auto) {

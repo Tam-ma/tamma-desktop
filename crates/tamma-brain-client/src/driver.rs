@@ -339,7 +339,8 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
 
     /// Persists the person's free-text answer locally when a wait declares
     /// `answer_stays_local: true`, so later stages can read it on-device without the text ever
-    /// crossing `/v1/workflows/respond`.
+    /// crossing `/v1/workflows/respond`. Fails closed by default unless overridden by an
+    /// executor backed by local persistence (such as `DaemonExecutor`).
     fn on_local_wait_answer(
         &self,
         _run_id: &str,
@@ -348,7 +349,9 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         _choice: &str,
         _answer: &str,
     ) -> BrainResult<()> {
-        Ok(())
+        Err(BrainClientError::Local(
+            "answer_stays_local requires a local workflow store to persist the answer".into(),
+        ))
     }
 
     /// Whether this executor drives a whole child run of `workflow_id` itself
@@ -630,6 +633,45 @@ fn is_plan_rejection_choice(choice: &str) -> bool {
             | "ask-later"
             | "ask_later"
     )
+}
+
+/// Fills `directive.brief_fill` and every `ExactCall::TrackerAction { params: Some(_) }` in
+/// `calls` locally on-device before any call executes. Shared by `execute_step` and
+/// `execute_for_each_step`.
+fn fill_step_brief_and_params(
+    exec: &dyn ExactCallExecutor,
+    run_id: &str,
+    run_inputs: &BTreeMap<String, ReportValue>,
+    directive: &mut StepDirective,
+    calls: &mut [ExactCall],
+) -> Result<(), &'static str> {
+    let mut stage_cache: HashMap<String, LocalStageOutput> = HashMap::new();
+    let mut lookup_stage = |stage: &str| -> LocalStageOutput {
+        stage_cache
+            .entry(stage.to_owned())
+            .or_insert_with(|| exec.local_stage_output(run_id, stage))
+            .clone()
+    };
+    if let Some(bf) = directive.brief_fill.as_ref() {
+        let Some(tmpl) = extract_fill_string(bf) else {
+            return Err("missing_stage_output");
+        };
+        let filled =
+            render_fill_template(tmpl, run_inputs, &mut lookup_stage, MAX_FILLED_BRIEF_CHARS)
+                .map_err(crate::fill::FillError::reason_code)?;
+        directive.compiled_brief = filled;
+    }
+    for call in calls {
+        if let ExactCall::TrackerAction {
+            params: Some(p), ..
+        } = call
+        {
+            let filled = fill_json_params(p, run_inputs, &mut lookup_stage, MAX_FILLED_PARAM_CHARS)
+                .map_err(crate::fill::FillError::reason_code)?;
+            *p = filled;
+        }
+    }
+    Ok(())
 }
 
 fn classify_after_call(o: &CallOutcome) -> AfterCallStatus {
@@ -1695,7 +1737,15 @@ impl RemoteRunDriver {
             let mut directive = directive;
             let stage_id = directive.stage_id.clone();
             let raw_after_calls = directive.after_calls.unwrap_or(0) as usize;
-            if raw_after_calls > directive.exact_calls.len() {
+            // Reject `after_calls` on triage stages (whose sanitizer strips `calls`), oversized
+            // call lists (where truncating at `MAX_EXACT_CALLS` would shift the trailing boundary),
+            // or `after_calls > exact_calls.len()` before running any call.
+            if raw_after_calls > 0
+                && (is_triage
+                    || is_desktop_triage_stage(&stage_id)
+                    || directive.exact_calls.len() > limits::MAX_EXACT_CALLS
+                    || raw_after_calls > directive.exact_calls.len())
+            {
                 return (
                     empty_failed_receipt(Some("calls_incomplete".into()), None),
                     false,
@@ -1714,77 +1764,24 @@ impl RemoteRunDriver {
                     .cloned()
                     .collect()
             };
-            if raw_after_calls > calls.len() {
+
+            // Engine 9: fill `brief_fill` and any `tracker_action.params` `{"fill": ...}`
+            // templates locally BEFORE executing any call. Filled text stays in RAM and never
+            // crosses back to Brain.
+            if let Err(reason) = fill_step_brief_and_params(
+                exec.as_ref(),
+                &run_id,
+                &run_inputs,
+                &mut directive,
+                &mut calls,
+            ) {
                 return (
-                    empty_failed_receipt(Some("calls_incomplete".into()), None),
+                    empty_failed_receipt(Some(reason.into()), None),
                     false,
                     false,
                     cancel.is_cancelled(),
                     false,
                 );
-            }
-
-            // Engine 9: fill `brief_fill` and any `tracker_action.params` `{"fill": ...}`
-            // templates locally BEFORE executing any call. Filled text stays in RAM and never
-            // crosses back to Brain.
-            let mut stage_cache: HashMap<String, LocalStageOutput> = HashMap::new();
-            let mut lookup_stage = |stage: &str| -> LocalStageOutput {
-                stage_cache
-                    .entry(stage.to_owned())
-                    .or_insert_with(|| exec.local_stage_output(&run_id, stage))
-                    .clone()
-            };
-            if let Some(bf) = directive.brief_fill.as_ref() {
-                let Some(tmpl) = extract_fill_string(bf) else {
-                    return (
-                        empty_failed_receipt(Some("missing_stage_output".into()), None),
-                        false,
-                        false,
-                        cancel.is_cancelled(),
-                        false,
-                    );
-                };
-                match render_fill_template(
-                    tmpl,
-                    &run_inputs,
-                    &mut lookup_stage,
-                    MAX_FILLED_BRIEF_CHARS,
-                ) {
-                    Ok(filled) => directive.compiled_brief = filled,
-                    Err(e) => {
-                        return (
-                            empty_failed_receipt(Some(e.reason_code().into()), None),
-                            false,
-                            false,
-                            cancel.is_cancelled(),
-                            false,
-                        );
-                    }
-                }
-            }
-            for call in &mut calls {
-                if let ExactCall::TrackerAction {
-                    params: Some(p), ..
-                } = call
-                {
-                    match fill_json_params(
-                        p,
-                        &run_inputs,
-                        &mut lookup_stage,
-                        MAX_FILLED_PARAM_CHARS,
-                    ) {
-                        Ok(filled) => *p = filled,
-                        Err(e) => {
-                            return (
-                                empty_failed_receipt(Some(e.reason_code().into()), None),
-                                false,
-                                false,
-                                cancel.is_cancelled(),
-                                false,
-                            );
-                        }
-                    }
-                }
             }
 
             let main_end = calls.len() - raw_after_calls;
@@ -1987,44 +1984,21 @@ impl RemoteRunDriver {
         let task = tokio::task::spawn_blocking(move || {
             let mut directive = directive;
             let stage_id = directive.stage_id.clone();
-            if let Some(bf) = directive.brief_fill.as_ref() {
-                let mut stage_cache: HashMap<String, LocalStageOutput> = HashMap::new();
-                let mut lookup_stage = |stage: &str| -> LocalStageOutput {
-                    stage_cache
-                        .entry(stage.to_owned())
-                        .or_insert_with(|| exec.local_stage_output(&run_id, stage))
-                        .clone()
-                };
-                let Some(tmpl) = extract_fill_string(bf) else {
-                    return (
-                        empty_failed_receipt(Some("missing_stage_output".into()), None),
-                        false,
-                        false,
-                        cancel.is_cancelled(),
-                        false,
-                        None,
-                    );
-                };
-                match render_fill_template(
-                    tmpl,
-                    &run_inputs,
-                    &mut lookup_stage,
-                    MAX_FILLED_BRIEF_CHARS,
-                ) {
-                    Ok(filled) => directive.compiled_brief = filled,
-                    Err(e) => {
-                        return (
-                            empty_failed_receipt(Some(e.reason_code().into()), None),
-                            false,
-                            false,
-                            cancel.is_cancelled(),
-                            false,
-                            None,
-                        );
-                    }
-                }
+            // Reject unsupported `for_each` + `after_calls` or oversized call lists before
+            // running any target so trailing calls are never repeated without a `calls` receipt.
+            if directive.after_calls.unwrap_or(0) > 0
+                || directive.exact_calls.len() > limits::MAX_EXACT_CALLS
+            {
+                return (
+                    empty_failed_receipt(Some("calls_incomplete".into()), None),
+                    false,
+                    false,
+                    cancel.is_cancelled(),
+                    false,
+                    None,
+                );
             }
-            let calls: Vec<ExactCall> = if directive.exact_calls.is_empty() {
+            let mut calls: Vec<ExactCall> = if directive.exact_calls.is_empty() {
                 vec![default_turn(&directive)]
             } else {
                 directive
@@ -2034,6 +2008,22 @@ impl RemoteRunDriver {
                     .cloned()
                     .collect()
             };
+            if let Err(reason) = fill_step_brief_and_params(
+                exec.as_ref(),
+                &run_id,
+                &run_inputs,
+                &mut directive,
+                &mut calls,
+            ) {
+                return (
+                    empty_failed_receipt(Some(reason.into()), None),
+                    false,
+                    false,
+                    cancel.is_cancelled(),
+                    false,
+                    None,
+                );
+            }
             let source = if !is_wire_id(&spec.from_stage) {
                 ForEachTargetSource::Missing
             } else if let Some(prev) = prior_history.as_ref().filter(|h| h.is_for_each_stage_alias)
@@ -2470,7 +2460,19 @@ impl RemoteRunDriver {
                     MAX_FILLED_QUESTION_CHARS,
                 ) {
                     Ok(filled) => {
-                        wait.question = tamma_core::redact::redact_known_tokens(&filled);
+                        let redacted = tamma_core::redact::redact_known_tokens(&filled);
+                        if redacted.chars().count() > limits::MAX_QUESTION_CHARS {
+                            return self
+                                .send_answer_not_shown(
+                                    run_id,
+                                    run_token,
+                                    &wait.wait_id,
+                                    "fill_too_long",
+                                )
+                                .await
+                                .map(Some);
+                        }
+                        wait.question = redacted;
                     }
                     Err(e) => {
                         return self
@@ -2512,9 +2514,26 @@ impl RemoteRunDriver {
         }
 
         let note = match (self.exec.wait_note(&wait), local_questions_note) {
-            (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+            (Some(a), Some(b)) => {
+                let merged = format!("{a}\n\n{b}");
+                if merged.chars().count() > MAX_LOCAL_NOTE_CHARS {
+                    return self
+                        .send_answer_not_shown(run_id, run_token, &wait.wait_id, "fill_too_long")
+                        .await
+                        .map(Some);
+                }
+                Some(merged)
+            }
             (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
+            (None, Some(b)) => {
+                if b.chars().count() > MAX_LOCAL_NOTE_CHARS {
+                    return self
+                        .send_answer_not_shown(run_id, run_token, &wait.wait_id, "fill_too_long")
+                        .await
+                        .map(Some);
+                }
+                Some(b)
+            }
             (None, None) => None,
         };
         let evidence = self.exec.wait_plan_evidence(run_id, &wait);

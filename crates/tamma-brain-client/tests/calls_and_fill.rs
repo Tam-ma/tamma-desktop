@@ -581,4 +581,241 @@ async fn outbound_validators_reject_malformed_calls_and_respond_reason_code() {
         matches!(err_both, BrainClientError::Invalid(_)),
         "{err_both:?}"
     );
+
+    // Respond carrying reason_code alongside answer or resume_state is also rejected.
+    let err_with_answer = brain
+        .respond(&RespondRequest {
+            run_token: "tok".into(),
+            wait_id: Some("w1".into()),
+            choice: None,
+            answer: Some("private text".into()),
+            answered_by: Some(AnsweredBy::Auto),
+            reason_code: Some("missing_stage_output".into()),
+            resume_state: None,
+            client_request_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err_with_answer, BrainClientError::Invalid(_)));
+
+    let err_with_resume = brain
+        .respond(&RespondRequest {
+            run_token: "tok".into(),
+            wait_id: Some("w1".into()),
+            choice: None,
+            answer: None,
+            answered_by: Some(AnsweredBy::Auto),
+            reason_code: Some("missing_stage_output".into()),
+            resume_state: Some(tamma_brain_client::protocol::ResumeState::Interrupted),
+            client_request_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err_with_resume, BrainClientError::Invalid(_)));
+}
+
+#[tokio::test]
+async fn edge_cases_reject_triage_after_calls_oversized_calls_for_each_after_calls_and_overlong_questions(
+) {
+    use tamma_brain_client::driver::ForEachTargetSource;
+    use tamma_brain_client::protocol::{ForEachMode, ForEachOnError, ForEachSpec};
+
+    struct DefaultPersistExec {
+        ran: Mutex<usize>,
+        wait_note_text: Option<String>,
+        plan_output: LocalStageOutput,
+    }
+    impl ExactCallExecutor for DefaultPersistExec {
+        fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            *self.ran.lock().unwrap() += 1;
+            CallOutcome::default()
+        }
+        fn for_each_targets(&self, _run_id: &str, _from_stage: &str) -> ForEachTargetSource {
+            ForEachTargetSource::Targets(vec!["svc-a".into(), "svc-b".into()])
+        }
+        fn local_stage_output(&self, _run_id: &str, _stage_id: &str) -> LocalStageOutput {
+            self.plan_output.clone()
+        }
+        fn wait_note(&self, _wait: &AwaitHumanDirective) -> Option<String> {
+            self.wait_note_text.clone()
+        }
+    }
+
+    // 1. Default `on_local_wait_answer` fails closed (never silently discards).
+    let default_exec = DefaultPersistExec {
+        ran: Mutex::new(0),
+        wait_note_text: None,
+        plan_output: LocalStageOutput::Missing,
+    };
+    assert!(matches!(
+        default_exec.on_local_wait_answer("r", "s", "w", "yes", "secret"),
+        Err(BrainClientError::Local(_))
+    ));
+
+    // 2. Triage stage + `after_calls` fails closed before executing any call.
+    let triage_dir = step_directive(
+        "triage.mark",
+        1,
+        vec![ExactCall::GitAction {
+            action_key: "commit".into(),
+            base_ref: None,
+            allow_detached: None,
+        }],
+        None,
+        Some(1),
+    );
+    let b_triage = ScriptedBrain::start(vec![json!({
+        "protocol_version": "v2",
+        "run_id": "run-triage-ac",
+        "pack_version": "sample@1.0.0",
+        "workflow_version": "1.0.0",
+        "run_token": "tok-1",
+        "directive": triage_dir
+    })])
+    .await;
+    let e_triage = Arc::new(DefaultPersistExec {
+        ran: Mutex::new(0),
+        wait_note_text: None,
+        plan_output: LocalStageOutput::Missing,
+    });
+    let (_t1, d_triage) = new_driver(&b_triage.url, e_triage.clone());
+    let (s, _) = d_triage.start(&start_req(BTreeMap::new())).await.unwrap();
+    d_triage.drive(s.run_id, s.run_token, s.directive, 0).await;
+    assert_eq!(*e_triage.ran.lock().unwrap(), 0);
+    assert_eq!(b_triage.take_requests()[1].1["receipt"]["status"], "failed");
+
+    // 3. Oversized call list (17 calls > MAX_EXACT_CALLS=16) with `after_calls: 1` fails closed.
+    let mut seventeen_calls = Vec::new();
+    for _ in 0..17 {
+        seventeen_calls.push(ExactCall::GitAction {
+            action_key: "commit".into(),
+            base_ref: None,
+            allow_detached: None,
+        });
+    }
+    let over_dir = step_directive("ship", 1, seventeen_calls, None, Some(1));
+    let b_over = ScriptedBrain::start(vec![json!({
+        "protocol_version": "v2",
+        "run_id": "run-over-ac",
+        "pack_version": "sample@1.0.0",
+        "workflow_version": "1.0.0",
+        "run_token": "tok-1",
+        "directive": over_dir
+    })])
+    .await;
+    let e_over = Arc::new(DefaultPersistExec {
+        ran: Mutex::new(0),
+        wait_note_text: None,
+        plan_output: LocalStageOutput::Missing,
+    });
+    let (_t2, d_over) = new_driver(&b_over.url, e_over.clone());
+    let (s2, _) = d_over.start(&start_req(BTreeMap::new())).await.unwrap();
+    d_over.drive(s2.run_id, s2.run_token, s2.directive, 0).await;
+    assert_eq!(*e_over.ran.lock().unwrap(), 0);
+    assert_eq!(
+        b_over.take_requests()[1].1["receipt"]["reason_code"],
+        "calls_incomplete"
+    );
+
+    // 4. `for_each` + `after_calls` fails closed before executing target-0.
+    let mut fe_ac = step_directive(
+        "apply",
+        1,
+        vec![ExactCall::TrackerAction {
+            action: "labels.write".into(),
+            params: Some(json!({"label": {"fill": "{input.label}"}})),
+        }],
+        None,
+        Some(1),
+    );
+    fe_ac.for_each = Some(ForEachSpec {
+        from_stage: "find".into(),
+        max: 4,
+        mode: ForEachMode::Sequential,
+        on_error: ForEachOnError::Stop,
+    });
+    let b_fe = ScriptedBrain::start(vec![json!({
+        "protocol_version": "v2",
+        "run_id": "run-fe-ac",
+        "pack_version": "sample@1.0.0",
+        "workflow_version": "1.0.0",
+        "run_token": "tok-1",
+        "directive": fe_ac
+    })])
+    .await;
+    let e_fe = Arc::new(DefaultPersistExec {
+        ran: Mutex::new(0),
+        wait_note_text: None,
+        plan_output: LocalStageOutput::Missing,
+    });
+    let (_t3, d_fe) = new_driver(&b_fe.url, e_fe.clone());
+    let (s3, _) = d_fe.start(&start_req(BTreeMap::new())).await.unwrap();
+    d_fe.drive(s3.run_id, s3.run_token, s3.directive, 0).await;
+    assert_eq!(*e_fe.ran.lock().unwrap(), 0);
+    assert_eq!(
+        b_fe.take_requests()[1].1["receipt"]["reason_code"],
+        "calls_incomplete"
+    );
+
+    // 5. Filled question exceeding `MAX_QUESTION_CHARS` (1000) sends `answer_not_shown` with
+    //    `fill_too_long` instead of silently truncating the displayed wait.
+    let long_val = "q".repeat(1_200);
+    let wait_long = AwaitHumanDirective {
+        wait_id: "w-long".into(),
+        step_seq: 2,
+        stage_id: "ask".into(),
+        kind: HumanWaitKind::PlanDecision,
+        reason_code: None,
+        question: "Fallback?".into(),
+        options: vec![WaitOption {
+            id: "yes".into(),
+            label: "Yes".into(),
+        }],
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: 0,
+        questions: Vec::new(),
+        timeout: None,
+        binds: None,
+        evidence_stage_id: None,
+        question_fill: Some(json!({"fill": "Approve {plan.detail}?"})),
+        questions_from: None,
+        reads_stages: vec!["plan".into()],
+        answer_stays_local: None,
+    };
+    let b_long = ScriptedBrain::start(vec![
+        json!({
+            "protocol_version": "v2",
+            "run_id": "run-q-long",
+            "pack_version": "sample@1.0.0",
+            "workflow_version": "1.0.0",
+            "run_token": "tok-1",
+            "directive": step_directive("plan", 1, vec![], None, None)
+        }),
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-2",
+            "decision": { "kind": "await_human", "body": wait_long }
+        }),
+    ])
+    .await;
+    let e_long = Arc::new(DefaultPersistExec {
+        ran: Mutex::new(0),
+        wait_note_text: None,
+        plan_output: LocalStageOutput::Present(json!({"detail": long_val}).to_string()),
+    });
+    let waits_long = HumanWaits::default();
+    let (_t4, d_long) = new_driver(&b_long.url, e_long);
+    let d_long = d_long.with_human_waits(waits_long.clone());
+    let (s4, _) = d_long.start(&start_req(BTreeMap::new())).await.unwrap();
+    d_long.drive(s4.run_id, s4.run_token, s4.directive, 0).await;
+    assert!(waits_long.all().is_empty());
+    let resp = b_long
+        .take_requests()
+        .into_iter()
+        .find(|(p, _)| p == "/v1/workflows/respond")
+        .expect("fill_too_long sent");
+    assert_eq!(resp.1["reason_code"], "fill_too_long");
+    assert_eq!(resp.1["answered_by"], "auto");
 }
