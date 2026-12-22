@@ -2495,6 +2495,7 @@ async fn pending_human_attaches_untruncated_local_plan_and_never_sends_it_to_bra
                     body: self.plan_body.clone(),
                     sha256: self.plan_sha.clone(),
                     truncated: false,
+                    invalid: false,
                 }
             })
         }

@@ -155,6 +155,10 @@ pub struct WaitPlanEvidence {
     pub sha256: String,
     /// True if the stored local step output was truncated when persisted.
     pub truncated: bool,
+    /// True when local step output existed but failed integrity verification (e.g., stored
+    /// digest disagreed with the untruncated text). Distinct from genuinely absent evidence so
+    /// approvals fail closed instead of downgrading to an unbound grant.
+    pub invalid: bool,
 }
 
 impl std::fmt::Debug for WaitPlanEvidence {
@@ -164,6 +168,7 @@ impl std::fmt::Debug for WaitPlanEvidence {
             .field("body_len", &self.body.len())
             .field("sha256", &self.sha256)
             .field("truncated", &self.truncated)
+            .field("invalid", &self.invalid)
             .finish()
     }
 }
@@ -178,6 +183,7 @@ pub struct ApprovedWaitBinding {
     pub plan_stage_id: Option<String>,
     pub plan_sha256: Option<String>,
     pub plan_truncated: bool,
+    pub plan_invalid: bool,
 }
 
 /// Executes governed `ExactCall`s locally. Implementations are synchronous and run on a
@@ -537,6 +543,9 @@ pub struct PendingHuman {
     /// True when the stored local step output was truncated before display.
     #[serde(skip_serializing_if = "is_false")]
     pub plan_truncated: bool,
+    /// True when local step output existed but failed integrity verification.
+    #[serde(skip_serializing_if = "is_false")]
+    pub plan_invalid: bool,
 }
 
 impl std::fmt::Debug for PendingHuman {
@@ -552,6 +561,7 @@ impl std::fmt::Debug for PendingHuman {
             .field("has_plan_body", &self.plan_body.is_some())
             .field("plan_sha256", &self.plan_sha256)
             .field("plan_truncated", &self.plan_truncated)
+            .field("plan_invalid", &self.plan_invalid)
             .finish_non_exhaustive()
     }
 }
@@ -588,12 +598,17 @@ impl PendingHuman {
             plan_body: None,
             plan_sha256: None,
             plan_truncated: false,
+            plan_invalid: false,
         }
     }
 
     /// Attaches local-only plan/proposal evidence to this wait without truncating the plan body.
     pub fn with_plan_evidence(mut self, evidence: Option<WaitPlanEvidence>) -> Self {
         if let Some(ev) = evidence {
+            if ev.invalid {
+                self.plan_invalid = true;
+                return self;
+            }
             let body = sanitize_plan_body(&ev.body);
             if !body.trim().is_empty()
                 && is_wire_id(&ev.stage_id)
@@ -603,6 +618,8 @@ impl PendingHuman {
                 self.plan_body = Some(body);
                 self.plan_sha256 = Some(ev.sha256);
                 self.plan_truncated = ev.truncated;
+            } else {
+                self.plan_invalid = true;
             }
         }
         self
@@ -1380,6 +1397,7 @@ impl RemoteRunDriver {
             plan_stage_id: pending.plan_stage_id.clone(),
             plan_sha256: pending.plan_sha256.clone(),
             plan_truncated: pending.plan_truncated,
+            plan_invalid: pending.plan_invalid,
         };
         // `expires_at_ms == 0` means no deadline; human waits never expire locally.
         let _has_deadline = pending.expires_at_ms > 0;
@@ -1974,6 +1992,7 @@ mod tests {
             body: full_plan.clone(),
             sha256: expected_sha.clone(),
             truncated: false,
+            invalid: false,
         }));
 
         assert_eq!(pending.binds.as_deref(), Some("plan"));
@@ -2030,9 +2049,11 @@ mod tests {
             body: "plan text".into(),
             sha256: "not-a-sha".into(),
             truncated: false,
+            invalid: false,
         }));
         assert_eq!(rejected.binds, None);
         assert_eq!(rejected.plan_body, None);
         assert_eq!(rejected.plan_sha256, None);
+        assert!(rejected.plan_invalid);
     }
 }

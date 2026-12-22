@@ -1527,20 +1527,22 @@ impl DaemonExecutor {
         // parameterless action key — and only when any bound plan hash still matches the
         // current untruncated local step output. If `params` are present or the plan changed,
         // fall through to the local governance gate so the person is asked again.
-        let grant = if params.is_none() {
-            self.approved_actions
-                .lock()
-                .ok()
-                .and_then(|mut map| map.remove(&(ctx.run_id.to_owned(), matrix_id.to_owned())))
-        } else {
-            None
-        };
+        let grant = self.approved_actions.lock().ok().and_then(|mut map| {
+            let key = (ctx.run_id.to_owned(), matrix_id.to_owned());
+            if params.is_some() && matches!(map.get(&key), Some(ApprovedActionGrant::Unbound)) {
+                None
+            } else {
+                map.remove(&key)
+            }
+        });
         let mut must_ask_human = false;
         let pre_approved = match grant {
             None => false,
             Some(ApprovedActionGrant::Unbound) => true,
             Some(ApprovedActionGrant::BoundPlan { stage_id, sha256 }) => {
-                if self.plan_hash_matches_current(ctx.run_id, &stage_id, &sha256) {
+                if params.is_none()
+                    && self.plan_hash_matches_current(ctx.run_id, &stage_id, &sha256)
+                {
                     true
                 } else {
                     must_ask_human = true;
@@ -1839,17 +1841,33 @@ impl ExactCallExecutor for DaemonExecutor {
             return None;
         }
         let truncated = step.is_truncated();
-        let sha256 = if truncated {
-            step.effective_sha256()
-        } else {
-            step.verified_untruncated_sha256()?
-        };
-        Some(tamma_brain_client::WaitPlanEvidence {
-            stage_id: step.stage_id.clone(),
-            body: step.text.clone(),
-            sha256,
-            truncated,
-        })
+        if truncated {
+            return Some(tamma_brain_client::WaitPlanEvidence {
+                stage_id: step.stage_id.clone(),
+                body: step.text.clone(),
+                sha256: step.effective_sha256(),
+                truncated: true,
+                invalid: false,
+            });
+        }
+        match step.verified_untruncated_sha256() {
+            Some(sha256) => Some(tamma_brain_client::WaitPlanEvidence {
+                stage_id: step.stage_id.clone(),
+                body: step.text.clone(),
+                sha256,
+                truncated: false,
+                invalid: false,
+            }),
+            // Stored digest disagreed with live untruncated text: mark invalid so approval
+            // fails closed rather than treating the evidence as genuinely absent.
+            None => Some(tamma_brain_client::WaitPlanEvidence {
+                stage_id: step.stage_id.clone(),
+                body: String::new(),
+                sha256: String::new(),
+                truncated: false,
+                invalid: true,
+            }),
+        }
     }
 
     fn on_action_approved(&self, run_id: &str, action_key: &str) {
@@ -1871,11 +1889,11 @@ impl ExactCallExecutor for DaemonExecutor {
                 .plan_sha256
                 .as_deref()
                 .is_some_and(tamma_brain_client::protocol::is_valid_sha256_hex);
-        // Fail closed when the plan shown was truncated or when explicit evidence (`binds` or
-        // `evidence_stage_id`) could not be satisfied: never record a bound plan hash, and if
-        // this wait targeted an action, force explicit human approval at execution time even at
-        // high governance dials.
-        if binding.plan_truncated || (requires_evidence && !has_plan_hash) {
+        // Fail closed when the plan shown was truncated, failed integrity verification, or
+        // explicit evidence (`binds` or `evidence_stage_id`) could not be satisfied: never
+        // record a bound plan hash, and if this wait targeted an action, force explicit human
+        // approval at execution time even at high governance dials.
+        if binding.plan_truncated || binding.plan_invalid || (requires_evidence && !has_plan_hash) {
             if let Some(canonical) = binding
                 .action_key
                 .as_deref()

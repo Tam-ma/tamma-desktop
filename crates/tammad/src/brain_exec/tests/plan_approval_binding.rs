@@ -120,7 +120,7 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
         .unwrap();
     let wf_row = exec.workflow.as_ref().expect("workflow row").clone();
     let directive = lone_step("bookkeep");
-    let run_tracker = |run_id: &str| {
+    let run_tracker_with = |run_id: &str, params: Option<serde_json::Value>| {
         let cancel = CancellationToken::new();
         let ctx = StepContext {
             run_id,
@@ -134,12 +134,13 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
                     &ctx,
                     &ExactCall::TrackerAction {
                         action: "tracker.issue.label".into(),
-                        params: None,
+                        params,
                     },
                 )
             })
         })
     };
+    let run_tracker = |run_id: &str| run_tracker_with(run_id, None);
 
     let plan_v1 = "## Plan v1\nLabel issue with tamma:p2.";
     wf.keep_cloud_output(&wf_row, "run-bind-1", "planner", "plan", 1, plan_v1)
@@ -161,6 +162,7 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
         plan_stage_id: Some(ev.stage_id.clone()),
         plan_sha256: Some(ev.sha256.clone()),
         plan_truncated: ev.truncated,
+        plan_invalid: ev.invalid,
     };
 
     // 1. Approve v1 and execute while plan is unchanged -> single-use grant succeeds without
@@ -212,6 +214,7 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
             plan_stage_id: Some(ev_huge.stage_id),
             plan_sha256: Some(ev_huge.sha256),
             plan_truncated: true,
+            plan_invalid: false,
         },
     );
     assert!(!exec.verify_approved_plan_hash("run-bind-2", "plan"));
@@ -230,6 +233,7 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
             plan_stage_id: None,
             plan_sha256: None,
             plan_truncated: false,
+            plan_invalid: false,
         },
     );
     let (denied_missing, missing_gated) = run_tracker("run-bind-2");
@@ -244,28 +248,28 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
     assert_eq!(denied_missing.action_outcome, Some(ActionOutcome::Denied));
 
     // 4. Even at governance dial 100 (fully automated), a changed bound plan, a truncated plan,
-    //    or a missing explicit `evidence_stage_id` (even without `binds`) MUST force a real
-    //    human approval card instead of silently automating.
+    //    a missing explicit `evidence_stage_id`, tampered implicit evidence, or parameterized
+    //    tracker calls following any of those MUST force a real human approval card instead of
+    //    silently automating.
     wf.governance_dial_set(serde_json::json!({"value": 100}), "test")
         .unwrap();
 
-    // 4a. Changed bound plan at dial 100 forces human re-approval.
+    // 4a. Changed bound plan at dial 100 forces human re-approval (both with and without params).
     wf.keep_cloud_output(&wf_row, "run-dial100", "planner", "plan", 1, "## Plan A")
         .unwrap();
     let ev_a = exec
         .wait_plan_evidence("run-dial100", &wait)
         .expect("plan A evidence");
-    exec.on_wait_approved(
-        "run-dial100",
-        &ApprovedWaitBinding {
-            action_key: Some("effect:git.issue.labels.set".into()),
-            binds: Some("plan".into()),
-            evidence_stage_id: None,
-            plan_stage_id: Some(ev_a.stage_id),
-            plan_sha256: Some(ev_a.sha256),
-            plan_truncated: false,
-        },
-    );
+    let bind_a = ApprovedWaitBinding {
+        action_key: Some("effect:git.issue.labels.set".into()),
+        binds: Some("plan".into()),
+        evidence_stage_id: None,
+        plan_stage_id: Some(ev_a.stage_id),
+        plan_sha256: Some(ev_a.sha256),
+        plan_truncated: false,
+        plan_invalid: false,
+    };
+    exec.on_wait_approved("run-dial100", &bind_a);
     wf.keep_cloud_output(&wf_row, "run-dial100", "planner", "plan", 2, "## Plan B")
         .unwrap();
     let (changed_100, changed_100_gated) = run_tracker("run-dial100");
@@ -276,19 +280,35 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
     assert_eq!(changed_100.note.as_deref(), Some("tracker_action.denied"));
     assert_eq!(changed_100.action_outcome, Some(ActionOutcome::Denied));
 
-    // 4b. Explicit `evidence_stage_id` with `binds: None` and missing evidence must NOT record
-    //     an unbound grant and must force human approval even at dial 100.
-    exec.on_wait_approved(
-        "run-dial100",
-        &ApprovedWaitBinding {
-            action_key: Some("effect:git.issue.labels.set".into()),
-            binds: None,
-            evidence_stage_id: Some("missing_stage".into()),
-            plan_stage_id: None,
-            plan_sha256: None,
-            plan_truncated: false,
-        },
+    // Parameterized call after changed bound plan ALSO forces human approval at dial 100.
+    exec.on_wait_approved("run-dial100", &bind_a);
+    let (changed_params_100, changed_params_gated) =
+        run_tracker_with("run-dial100", Some(serde_json::json!({"label": "p1"})));
+    assert!(
+        changed_params_gated,
+        "parameterized tracker_action must not bypass forced human approval on changed plan"
     );
+    assert_eq!(
+        changed_params_100.note.as_deref(),
+        Some("tracker_action.denied")
+    );
+    assert_eq!(
+        changed_params_100.action_outcome,
+        Some(ActionOutcome::Denied)
+    );
+
+    // 4b. Explicit `evidence_stage_id` with `binds: None` and missing evidence must NOT record
+    //     an unbound grant and must force human approval even at dial 100 (including with params).
+    let missing_ev_binding = ApprovedWaitBinding {
+        action_key: Some("effect:git.issue.labels.set".into()),
+        binds: None,
+        evidence_stage_id: Some("missing_stage".into()),
+        plan_stage_id: None,
+        plan_sha256: None,
+        plan_truncated: false,
+        plan_invalid: false,
+    };
+    exec.on_wait_approved("run-dial100", &missing_ev_binding);
     let (missing_ev_100, missing_ev_100_gated) = run_tracker("run-dial100");
     assert!(
         missing_ev_100_gated,
@@ -299,4 +319,84 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
         Some("tracker_action.denied")
     );
     assert_eq!(missing_ev_100.action_outcome, Some(ActionOutcome::Denied));
+
+    exec.on_wait_approved("run-dial100", &missing_ev_binding);
+    let (missing_ev_params, missing_ev_params_gated) =
+        run_tracker_with("run-dial100", Some(serde_json::json!({"label": "p1"})));
+    assert!(
+        missing_ev_params_gated,
+        "parameterized tracker_action must not bypass RequireHuman at dial 100"
+    );
+    assert_eq!(
+        missing_ev_params.note.as_deref(),
+        Some("tracker_action.denied")
+    );
+    assert_eq!(
+        missing_ev_params.action_outcome,
+        Some(ActionOutcome::Denied)
+    );
+
+    // 4c. Implicit fallback wait (`binds: None, evidence_stage_id: None`) where the persisted
+    //     step output has a mismatched sha256 marks `invalid: true` -> `PendingHuman.plan_invalid`
+    //     -> `RequireHuman` (never downgrading to `Unbound`), forcing human approval at dial 100.
+    let corrupted_wait = make_wait(
+        HumanWaitKind::ActionApproval,
+        "bookkeep",
+        Some("effect:git.issue.labels.set"),
+        None,
+        None,
+    );
+    wf.keep_cloud_output(
+        &wf_row,
+        "run-tampered",
+        "planner",
+        "plan",
+        1,
+        "## Original plan text",
+    )
+    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT response FROM receipts WHERE scope = 'inputs.kept.cloud.steps' AND command_id = ?1",
+                rusqlite::params![&wf_row.workflow_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let tampered = raw.replace("## Original plan text", "## Tampered plan text");
+        assert_ne!(tampered, raw);
+        conn.execute(
+            "UPDATE receipts SET response = ?1 WHERE scope = 'inputs.kept.cloud.steps' AND command_id = ?2",
+            rusqlite::params![tampered, &wf_row.workflow_id],
+        )
+        .unwrap();
+    }
+    let bad_ev = exec
+        .wait_plan_evidence("run-tampered", &corrupted_wait)
+        .expect("corrupted step must return invalid evidence, not None");
+    assert!(bad_ev.invalid);
+    let pending_bad = PendingHuman::from_directive("run-tampered", corrupted_wait.clone())
+        .with_plan_evidence(Some(bad_ev));
+    assert!(pending_bad.plan_body.is_none());
+    assert!(pending_bad.plan_invalid);
+    exec.on_wait_approved(
+        "run-tampered",
+        &ApprovedWaitBinding {
+            action_key: pending_bad.action_key.clone(),
+            binds: pending_bad.binds.clone(),
+            evidence_stage_id: None,
+            plan_stage_id: pending_bad.plan_stage_id.clone(),
+            plan_sha256: pending_bad.plan_sha256.clone(),
+            plan_truncated: pending_bad.plan_truncated,
+            plan_invalid: pending_bad.plan_invalid,
+        },
+    );
+    let (tampered_100, tampered_100_gated) = run_tracker("run-tampered");
+    assert!(
+        tampered_100_gated,
+        "implicit evidence digest mismatch must never downgrade to an unbound grant"
+    );
+    assert_eq!(tampered_100.note.as_deref(), Some("tracker_action.denied"));
+    assert_eq!(tampered_100.action_outcome, Some(ActionOutcome::Denied));
 }
