@@ -121,6 +121,9 @@ struct Delivery {
     /// Who wrote the delivery's steps: each account and its turn's models by kind.
     authors: Vec<tamma_providers::model_kinds::TurnAuthor>,
     verified: bool,
+    /// Outcome of the most recent `verify_gate` on the current unmutated revision (`None` before
+    /// any verify gate runs or after a mutating turn invalidates verification).
+    last_verify_passed: Option<bool>,
     approved: bool,
     /// Set when the person (or governance) explicitly refused a delivery gate in this review
     /// cycle; prevents any later fallback `merge` stage from landing the refused change.
@@ -458,6 +461,8 @@ impl DaemonExecutor {
             delivery.change = None;
             delivery.approved = false;
             delivery.verified = false;
+            delivery.checked_tree = None;
+            delivery.last_verify_passed = None;
             if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
                 let _ = w.record_cloud_review(wf, false, &[]);
             }
@@ -795,7 +800,9 @@ Return a JSON object with:
                     let mut report = std::collections::BTreeMap::new();
                     let mut result = None;
                     if is_review && !is_triage && !output_unsaved && !plan_unsaved {
-                        if let Some(Some(approved)) = verdict {
+                        if let (Some(Some(approved)), Some(field)) =
+                            (verdict, d.expects_review_progress())
+                        {
                             if let (Some(w), Some(wf)) =
                                 (self.workflows.upgrade(), self.workflow.as_ref())
                             {
@@ -807,26 +814,30 @@ Return a JSON object with:
                                     .change
                                     .as_ref()
                                     .and_then(|c| c["head"].as_str())
-                                    .or(delivery.checked_tree.as_deref());
+                                    .or_else(|| {
+                                        delivery
+                                            .verified
+                                            .then_some(delivery.checked_tree.as_deref())
+                                            .flatten()
+                                    });
+                                let tests_green = delivery.last_verify_passed.unwrap_or(true);
                                 match w.judge_catalog_review_round(
                                     wf,
                                     ctx.run_id,
                                     &d.stage_id,
                                     approved,
                                     blocking_ids.as_deref(),
-                                    delivery.done_checks.is_none(),
+                                    tests_green,
                                     None,
                                     change_sha,
                                 ) {
                                     Ok(progress) => {
-                                        if let Some(field) = d.expects_review_progress() {
-                                            let code = progress.as_str().to_owned();
-                                            report.insert(
-                                                field,
-                                                tamma_brain_client::ReportValue::Text(code.clone()),
-                                            );
-                                            result = Some(code);
-                                        }
+                                        let code = progress.as_str().to_owned();
+                                        report.insert(
+                                            field,
+                                            tamma_brain_client::ReportValue::Text(code.clone()),
+                                        );
+                                        result = Some(code);
                                     }
                                     Err(e) => {
                                         tracing::warn!(
@@ -1128,6 +1139,7 @@ Return a JSON object with:
             let _ = w.keep_live_evidence(&wf.workflow_id, "checks", &delivery.check_output);
         }
         let ok = build_ok && tests.unwrap_or(true) && lint.unwrap_or(true);
+        delivery.last_verify_passed = Some(ok);
         delivery.verified = ok
             && tests == Some(true)
             && (self
@@ -1141,6 +1153,8 @@ Return a JSON object with:
         // delivery refuses (`cloud_commit_tree`) instead of committing an unchecked tree.
         if delivery.verified && delivery.change.is_none() {
             delivery.checked_tree = tree_before;
+        } else if !delivery.verified {
+            delivery.checked_tree = None;
         }
         CallOutcome {
             status: if ok {

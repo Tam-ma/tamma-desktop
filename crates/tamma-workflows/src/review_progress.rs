@@ -85,6 +85,21 @@ fn stage_key(run_id: &str, stage_id: &str) -> String {
     format!("{run_id}\0{stage_id}")
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct TrackedReviewLoop {
+    #[serde(default)]
+    seq: u64,
+    state: ReviewLoop,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct ReviewProgressStore {
+    #[serde(default)]
+    next_seq: u64,
+    #[serde(default)]
+    entries: BTreeMap<String, TrackedReviewLoop>,
+}
+
 impl Workflows {
     /// Compares one review round of `(run_id, stage_id)` on `wf` against earlier rounds stored
     /// locally on this computer and returns `approved`, `progress`, or `stuck`.
@@ -112,16 +127,16 @@ impl Workflows {
         }
         let key = stage_key(run_id, stage_id);
         self.tx(|tx| {
-            let mut map: BTreeMap<String, ReviewLoop> = inputs::kept(tx, SCOPE, &wf.workflow_id)?
+            let mut store: ReviewProgressStore = inputs::kept(tx, SCOPE, &wf.workflow_id)?
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
             if approved {
-                if map.remove(&key).is_some() {
-                    inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::to_value(&map)?)?;
+                if store.entries.remove(&key).is_some() {
+                    inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::to_value(&store)?)?;
                 }
                 return Ok(CatalogReviewProgress::Approved);
             }
-            let prev = map.get(&key);
+            let prev = store.entries.get(&key).map(|t| &t.state);
             let (verdict, next_loop) = judge(
                 prev,
                 blocking_ids,
@@ -130,13 +145,28 @@ impl Workflows {
                 change_sha256,
                 DEFAULT_MAX_ROUNDS,
             );
-            map.insert(key, next_loop);
-            while map.len() > MAX_TRACKED_STAGES {
-                if let Some(first) = map.keys().next().cloned() {
-                    map.remove(&first);
-                }
+            store.next_seq = store.next_seq.saturating_add(1);
+            let seq = store.next_seq;
+            store.entries.insert(
+                key.clone(),
+                TrackedReviewLoop {
+                    seq,
+                    state: next_loop,
+                },
+            );
+            while store.entries.len() > MAX_TRACKED_STAGES {
+                let oldest = store
+                    .entries
+                    .iter()
+                    .filter(|(k, _)| *k != &key)
+                    .min_by_key(|(_, v)| v.seq)
+                    .map(|(k, _)| k.clone());
+                let Some(evict_key) = oldest else {
+                    break;
+                };
+                store.entries.remove(&evict_key);
             }
-            inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::to_value(&map)?)?;
+            inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::to_value(&store)?)?;
             Ok(match verdict {
                 Verdict::Progress | Verdict::TryDifferent => CatalogReviewProgress::Progress,
                 Verdict::Stuck | Verdict::CapReached => CatalogReviewProgress::Stuck,
@@ -303,5 +333,55 @@ mod tests {
         let minor_only = br#"{"verdict":"request_changes","review_issues":[{"id":"typo","severity":"minor","category":"docs"}]}"#;
         assert_eq!(extract_blocking_finding_ids(minor_only), None);
         assert_eq!(extract_blocking_finding_ids(b"plain prose only"), None);
+    }
+
+    #[test]
+    fn capacity_eviction_removes_oldest_entry_and_never_self_evicts_lexicographically_first_key() {
+        let (_dir, w, wf) = test_world();
+        // Fill the store to `MAX_TRACKED_STAGES` with keys sorting AFTER `"000-lex-first"`.
+        for idx in 0..MAX_TRACKED_STAGES {
+            let run_id = format!("zzz-run-{idx:03}");
+            let r = w
+                .judge_catalog_review_round(
+                    &wf,
+                    &run_id,
+                    "review",
+                    false,
+                    Some(&["f1".into()]),
+                    true,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(r, CatalogReviewProgress::Progress);
+        }
+        // Now judge consecutive no-ID rounds on `"000-lex-first"`: it must preserve its own
+        // history (evicting oldest `zzz-run-000`, never itself) and hit `Stuck` on round 2.
+        let r1 = w
+            .judge_catalog_review_round(
+                &wf,
+                "000-lex-first",
+                "review",
+                false,
+                None,
+                true,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(r1, CatalogReviewProgress::Progress);
+        let r2 = w
+            .judge_catalog_review_round(
+                &wf,
+                "000-lex-first",
+                "review",
+                false,
+                None,
+                true,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(r2, CatalogReviewProgress::Stuck);
     }
 }

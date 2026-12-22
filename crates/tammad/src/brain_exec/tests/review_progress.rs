@@ -142,9 +142,38 @@ async fn catalog_review_reports_progress_stuck_and_approved_across_rounds() {
         Some(&ReportValue::Text("approved".into()))
     );
 
-    // Legacy directive without `output` leaves `report` and `result` empty for backward compat.
+    // Legacy directive without `output` leaves `report`, `result`, and persisted review history untouched.
     let legacy = run_round(6, json!({"verdict": "approve", "review_issues": []}), false);
     assert_eq!(legacy.status, CallStatus::Succeeded);
     assert!(legacy.result.is_none());
     assert!(legacy.report.is_empty());
+
+    // Stale `done_checks` from an earlier delivery attempt and stale unverified `checked_tree`
+    // must NEVER trigger false `TESTS_REGRESSED` or `NO_CHANGE` strikes once the current
+    // revision is unverified/repaired.
+    {
+        let mut del = exec.delivery.lock().unwrap();
+        del.done_checks = Some(zeroize::Zeroizing::new("old delivery check failure".into()));
+        del.checked_tree = Some("stale-tree-oid".into());
+        del.verified = false;
+        del.last_verify_passed = Some(true);
+    }
+    let run_fresh = |seq: u32, finding: &str| {
+        let body = json!({
+            "verdict": "request_changes",
+            "review_issues": [{"id": finding, "severity": "major", "category": "bug"}]
+        });
+        w.account.next_turn_from(move |_| reply(body.to_string()));
+        let d = review_directive(seq, true);
+        let ctx = StepContext {
+            run_id: "run-qd3-stale-guard",
+            depth: 0,
+            directive: &d,
+            cancel: &cancel,
+        };
+        exec.execute(&ctx, &d.exact_calls[0])
+    };
+    assert_eq!(run_fresh(1, "issue_a").result.as_deref(), Some("progress"));
+    assert_eq!(run_fresh(2, "issue_b").result.as_deref(), Some("progress"));
+    assert_eq!(run_fresh(3, "issue_c").result.as_deref(), Some("progress"));
 }
