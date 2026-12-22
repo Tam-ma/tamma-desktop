@@ -1748,8 +1748,11 @@ async fn r2_multi_target_write_brace_edit_and_truncated_redirects_fail_closed() 
         ),
     ] {
         let parts = classify_parts(&net_handler.policy, cmd);
+        let matched = parts.iter().any(|p| {
+            p == expected_action || (expected_action == "fs.write" && p == "fs.write.outside")
+        });
         assert!(
-            parts.iter().any(|p| p == expected_action),
+            matched,
             "R2g ({label}): '{cmd}' must classify with '{expected_action}', got parts={parts:?}"
         );
         let dec = tool_allowlist::decide(

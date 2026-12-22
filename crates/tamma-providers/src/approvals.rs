@@ -3166,11 +3166,11 @@ impl ReadPolicy {
                 id: "fs.read".into(),
             },
         );
-        // If the matcher already classified the command at or below `fs.read` (e.g. `git.read`,
-        // `fs.read`, `fs.read.toolchain`), keep its exact action ID instead of overwriting it
-        // with `fs.read`.
+        // On matrix-scoped Brain steps, if the matcher already classified the command at or below
+        // `fs.read` (e.g. `git.read`, `fs.read`, `fs.read.toolchain`), keep its exact action ID
+        // instead of overwriting it with `fs.read` so `git_read`-only allowlists stay exact.
         if cls.action_missing()
-            || cls.level <= read.level
+            || (!self.allowed_matrix_actions.is_empty() && cls.level <= read.level)
             || !self.legacy_reads(root, cwd, command, posix, &roots, &self.revisions)
         {
             return (cls, None);
