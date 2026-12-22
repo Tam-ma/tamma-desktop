@@ -2703,7 +2703,9 @@ async fn pending_human_attaches_untruncated_local_plan_and_never_sends_it_to_bra
     );
     assert!(!recorded[0].1.plan_truncated);
 
-    // An `auto` answer never triggers `on_wait_approved`.
+    // An `auto` answer never triggers `on_wait_approved`. Engine 15: `auto` may only pick an
+    // option the flow flagged, so the run's `approve` carries the flag; `reject` does not.
+    mock.set_orchestrator_options(&["approve"]);
     let started_auto = svc
         .run_start(start_params("await-human.v1", false))
         .await
@@ -2714,6 +2716,20 @@ async fn pending_human_attaches_untruncated_local_plan_and_never_sends_it_to_bra
         .as_str()
         .unwrap()
         .to_owned();
+    assert_eq!(
+        pending_auto["pending"][0]["options"],
+        json!([{"id": "approve", "label": "Approve", "orchestrator": true},
+               {"id": "reject", "label": "Reject"}])
+    );
+    let unflagged: RunRespondParams = serde_json::from_value(json!({
+        "run_id": run_auto,
+        "wait_id": wait_auto,
+        "choice": "reject",
+        "answered_by": "auto",
+    }))
+    .unwrap();
+    let refused = svc.run_respond(unflagged).await.unwrap_err();
+    assert!(refused.to_string().contains("only the person"), "{refused}");
     let auto_resp: RunRespondParams = serde_json::from_value(json!({
         "run_id": run_auto,
         "wait_id": wait_auto,

@@ -246,7 +246,7 @@ pub(crate) fn wait(a: &AwaitHumanDirective) -> ReqWait {
         options: a
             .options
             .iter()
-            .map(|o| WaitChoice::new(&o.id, &o.label))
+            .map(|o| WaitChoice::flagged(&o.id, &o.label, o.orchestrator))
             .collect(),
         questions: questions(&a.questions),
         action_key: a.action_key.clone(),
@@ -268,7 +268,7 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
         options: a
             .options
             .iter()
-            .map(|o| WaitChoice::new(&o.id, &o.label))
+            .map(|o| WaitChoice::flagged(&o.id, &o.label, o.orchestrator))
             .collect(),
         questions: questions(&a.questions),
         action_key: a.action_key.clone(),

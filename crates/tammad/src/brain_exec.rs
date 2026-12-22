@@ -3974,6 +3974,68 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
         Ok(status.to_owned())
     }
 
+    fn orchestrator_wait(
+        &self,
+        run_id: &str,
+    ) -> tamma_workflows::Result<Option<tamma_workflows::service::CloudWait>> {
+        Ok(self
+            .service
+            .orchestrator_wait(run_id)
+            .map(|w| tamma_workflows::service::CloudWait {
+                run_id: w.run_id,
+                wait_id: w.wait_id,
+                stage_id: w.stage_id,
+                question: w.question,
+                options: w
+                    .options
+                    .iter()
+                    .map(|o| {
+                        tamma_workflows::requirements::WaitChoice::flagged(
+                            &o.id,
+                            &o.label,
+                            o.orchestrator,
+                        )
+                    })
+                    .collect(),
+            }))
+    }
+
+    fn hold_wait(&self, run_id: &str, wait_id: &str, held: bool) -> bool {
+        self.service.hold_wait(run_id, wait_id, held)
+    }
+
+    /// Sent through `brain.run.respond`'s own path as `answered_by: auto`: the Brain client
+    /// refuses an option the flow did not flag before anything is sent.
+    fn answer_wait(
+        &self,
+        run_id: &str,
+        wait_id: &str,
+        choice: &str,
+        note: Option<&str>,
+    ) -> tamma_workflows::Result<()> {
+        let params = tamma_brain_client::RunRespondParams {
+            run_id: run_id.to_owned(),
+            wait_id: wait_id.to_owned(),
+            choice: choice.to_owned(),
+            answer: note.map(str::to_owned),
+            answered_by: tamma_brain_client::protocol::AnsweredBy::Auto,
+        };
+        let respond = self.service.run_respond(params);
+        // Called from the runtime's synchronous threads; inside a runtime context it runs on a
+        // scoped thread of its own so it never re-enters that runtime.
+        let sent = if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|s| {
+                let runtime = self.runtime.clone();
+                s.spawn(move || runtime.block_on(respond))
+                    .join()
+                    .unwrap_or_else(|p| std::panic::resume_unwind(p))
+            })
+        } else {
+            self.runtime.block_on(respond)
+        };
+        sent.map_err(workflow_error)
+    }
+
     fn cancel(&self, run_id: &str) -> tamma_workflows::Result<()> {
         if let Some(w) = self.workflows.upgrade() {
             if w.devrun_status(run_id)?.is_some() {
@@ -8173,6 +8235,7 @@ mod tests {
     mod held_inherited_env;
     mod held_secret_write;
     mod matrix_tool_resolution;
+    mod orchestrator_options;
     mod out_of_time;
     mod plan_approval_binding;
     mod probe816;

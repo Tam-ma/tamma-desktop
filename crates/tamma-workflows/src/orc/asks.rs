@@ -15,6 +15,13 @@
 //! held (the turn did neither, failed, or was cut off by a restart) gives the person the card:
 //! an ask is never left with nobody to answer it.
 //!
+//! Engine 15 widens this per option: an option the flow flags `orchestrator` is the
+//! Orchestrator's to pick on any run, not only on runs it started, and so is a Tamma AI
+//! (Brain) run's wait with such an option (`brain`, the issue cycle's asks). Such an ask shows
+//! the Orchestrator only the flagged options, plus [`ASK_PERSON`], which gives the person the
+//! card with every option; `workflow.answer` refuses any other choice. A wait with no flagged
+//! option is held and answered as before.
+//!
 //! Only these asks are held or answered here. Human-only floors (governance changes, peer
 //! messages, `always_escalate` gates, a not-done run's confirmations, the test command
 //! question) never go through this module: `workflow.answer` finds nothing else to answer.
@@ -35,6 +42,12 @@ pub(crate) const DEVRUN: &str = "devrun";
 pub(crate) const REQUIREMENTS: &str = "requirements";
 /// The card of a coding or debugging run that stopped (keyed by its bookmark).
 pub(crate) const ESCALATION: &str = "escalation";
+/// A Tamma AI (Brain) run's wait with an option the flow flagged (keyed by the run that waits).
+pub(crate) const BRAIN: &str = "brain";
+/// The choice that gives the person the card, with every option, instead of picking one.
+pub(crate) const ASK_PERSON: &str = "ask_person";
+/// Brain waits already given to the person (keyed like [`SCOPE`]): never held again.
+const BRAIN_RELEASED_SCOPE: &str = "orc.brain_wait_released";
 /// Who answered, as events and receipts record it.
 pub(crate) const BY: &str = "orchestrator";
 /// Who answered when the Orchestrator forwards a verified person chat reply.
@@ -71,6 +84,8 @@ pub(crate) struct Ask<'a> {
     /// `[{id, text, options}]`.
     pub questions: Value,
     pub options: Vec<String>,
+    /// `options` are the ones the flow flagged `orchestrator`: the only ones it may pick.
+    pub flagged: bool,
     /// What the person is told when the ask reaches them.
     pub note: &'a str,
     /// An escalation's card, created once the ask reaches the person.
@@ -90,6 +105,18 @@ pub(crate) fn mediating_run(
     waker: bool,
     work_id: Option<&str>,
 ) -> Result<Option<WorkflowRow>> {
+    mediating_run_for(tx, waker, work_id, false)
+}
+
+/// [`mediating_run`] for an ask with an option the flow flagged (`flagged`): that ask goes
+/// to the Orchestrator first on any run, a person's or a schedule's included. The floors stay:
+/// a host that wakes it, and unprompted work allowed.
+pub(crate) fn mediating_run_for(
+    tx: &Connection,
+    waker: bool,
+    work_id: Option<&str>,
+    flagged: bool,
+) -> Result<Option<WorkflowRow>> {
     let Some(work_id) = work_id.filter(|w| !w.is_empty()) else {
         return Ok(None);
     };
@@ -108,7 +135,7 @@ pub(crate) fn mediating_run(
         return Ok(None);
     }
     let wf = crate::engine::load_workflow(tx, work_id)?;
-    Ok((crate::orc::orc_run(&wf) && wf.occurrence_id.is_none()).then_some(wf))
+    Ok((flagged || (crate::orc::orc_run(&wf) && wf.occurrence_id.is_none())).then_some(wf))
 }
 
 fn clip(text: &str) -> String {
@@ -124,6 +151,10 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
         }
         (REQUIREMENTS, _) => "its requirements questions wait for answers".to_owned(),
         (ESCALATION, flow) => format!("its {flow} run stopped and waits for a decision"),
+        (BRAIN, _) => format!(
+            "its Tamma AI run waits for an answer at its {} step",
+            ask.stage
+        ),
         (_, flow) => format!(
             "its {flow} run waits for an answer at its {} step",
             ask.stage
@@ -156,10 +187,18 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
             "\nThe drafted requirements are attached below (and also readable via workflow.status under requirements.document). Review them against the person's request and answers before choosing approve or change.",
         );
     }
+    let mut options = ask.options.clone();
+    if ask.flagged {
+        options.push(ASK_PERSON.to_owned());
+        text.push_str(&format!(
+            "\nThe flow lets you pick only these options: {}. Any other option is the person's: choose {ASK_PERSON} to give them the card with every option.",
+            ask.options.join(", ")
+        ));
+    }
     text.push_str(&format!(
         "\nAnswer it yourself with workflow.answer (workflow_id {wf_id}, choice one of [{options}], and answers [{{question_id, answer}}] or note with your guidance) whenever the request, the run's documents or your own knowledge settle it; the run goes on at once. When answering any detail the person did not specify, never invent extra blocking or rejection rules that narrow an explicit rule or rejection list in the original request. Only when a decision is genuinely the person's (a product choice only they can make), ask them in chat with chat.ask (passing structured questions and suggested options) and pass their answer on with workflow.answer, or give them the card with workflow.ask_person (workflow_id {wf_id}). Never tell the person to answer a card for you.",
         wf_id = wf.workflow_id,
-        options = ask.options.join(", ")
+        options = options.join(", ")
     ));
     let draft_document = ask
         .draft_document
@@ -186,7 +225,8 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
         "reason_code": ask.reason,
         "question": clip(ask.question),
         "questions": ask.questions,
-        "options": ask.options,
+        "options": options,
+        "flagged": ask.flagged,
     });
     if let Some(doc) = draft_document {
         context["draft_document"] = json!(doc);
@@ -205,9 +245,30 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
             "message_id": message_id,
             "note": ask.note,
             "task": ask.task,
+            "flagged": ask.flagged,
         }),
     )?;
     Ok(message_id)
+}
+
+/// Refuses an Orchestrator's `choice` on a wait whose flow flagged some options (`flagged`)
+/// when it is not one of them. A wait with none flagged is answered as before.
+pub(crate) fn flagged_only(flagged: &[String], choice: &str) -> Result<()> {
+    if flagged.is_empty() || flagged.iter().any(|f| f == choice) {
+        return Ok(());
+    }
+    Err(WorkflowError::invalid(format!(
+        "Only the person can choose `{choice}` here: the flow lets you pick only {}. Choose {ASK_PERSON} to give them the card.",
+        flagged.join(", ")
+    )))
+}
+
+/// Whether some ask of `workflow_id` with flagged options is held for the Orchestrator: it
+/// may answer that run's ask even when the run is not its own.
+fn flagged_held(conn: &Connection, workflow_id: &str) -> Result<bool> {
+    Ok(held_where(conn, "workflow_id", workflow_id)?
+        .iter()
+        .any(|(_, e)| e["flagged"] == true))
 }
 
 /// Whether the wait `wait_id` of `(kind, id)` is held for the Orchestrator.
@@ -1046,6 +1107,8 @@ enum Target {
     Devrun(String, String),
     Requirements(String, String),
     Escalation(String),
+    /// A Brain run's wait (the run that waits, the wait, the root run the work drives).
+    Brain(String, String, String),
 }
 
 impl Target {
@@ -1055,6 +1118,7 @@ impl Target {
             Target::Devrun(id, wait) => (DEVRUN, id, wait),
             Target::Requirements(id, wait) => (REQUIREMENTS, id, wait),
             Target::Escalation(bookmark) => (ESCALATION, bookmark, bookmark),
+            Target::Brain(id, wait, _) => (BRAIN, id, wait),
         }
     }
 }
@@ -1152,6 +1216,19 @@ fn target(
             Some(_) => {}
         }
     }
+    for (_, e) in held_where(conn, "workflow_id", workflow_id)? {
+        let (Some(BRAIN), Some(id), Some(wait), Some(root)) = (
+            e["kind"].as_str(),
+            e["id"].as_str(),
+            e["wait_id"].as_str(),
+            e["task"]["root_run_id"].as_str(),
+        ) else {
+            continue;
+        };
+        if picks(id) || picks(root) {
+            return Ok(Some(Target::Brain(id.into(), wait.into(), root.into())));
+        }
+    }
     Ok(None)
 }
 
@@ -1199,6 +1276,7 @@ impl Workflows {
                 Some(REQUIREMENTS) => {
                     crate::requirements::driver::release_held(tx, id, wait_id, note, now)?
                 }
+                Some(BRAIN) => self.brain_release_held(tx, &e, now)?,
                 Some(ESCALATION) => {
                     let shown = release_escalation(tx, id, &e["task"], now)?;
                     if shown {
@@ -1316,12 +1394,18 @@ impl Workflows {
                 }
                 wf.project_id
             } else {
-                let Some(wf) = mediating_run(c, true, Some(workflow_id))? else {
-                    return Err(WorkflowError::invalid(
-                        "This run is not yours: its questions are the person's to answer.",
-                    ));
-                };
-                wf.project_id
+                match mediating_run(c, true, Some(workflow_id))? {
+                    Some(wf) => wf.project_id,
+                    // An ask with options the flow lets it pick is its own on any run.
+                    None if flagged_held(c, workflow_id)? => {
+                        crate::engine::load_workflow(c, workflow_id)?.project_id
+                    }
+                    None => {
+                        return Err(WorkflowError::invalid(
+                            "This run is not yours: its questions are the person's to answer.",
+                        ))
+                    }
+                }
             };
             let found = target(
                 c,
@@ -1339,7 +1423,21 @@ impl Workflows {
                 "Nothing in this run waits for an answer you can give. Approvals that only the person may give (governance, pushes and merges above the autonomy dial, peer messages, a not-done run's confirmation) stay theirs.",
             ));
         };
+        if choice.as_deref() == Some(ASK_PERSON) && person_message_id.is_none() {
+            let now = self.now();
+            let given = self.tx(|tx| self.release_asks_of_workflow(tx, workflow_id, &now))?;
+            return Ok(json!({"workflow_id": workflow_id, "questions_given_to_person": given}));
+        }
         match found {
+            Target::Brain(run_id, wait_id, root) => {
+                if person_message_id.is_some() {
+                    return Err(WorkflowError::invalid(
+                        "A Tamma AI run's question is answered on its card by the person.",
+                    ));
+                }
+                let choice = choice.ok_or_else(|| WorkflowError::invalid("choice is required"))?;
+                self.brain_answer(&run_id, &wait_id, &root, &choice, note.as_deref())
+            }
             Target::Devrun(run_id, wait_id) => {
                 let choice = choice.ok_or_else(|| WorkflowError::invalid("choice is required"))?;
                 let raw = json!({
@@ -1386,6 +1484,12 @@ impl Workflows {
                     // Orchestrator when the policy keeps it for the person.
                     self.read(|c| {
                         let row = crate::requirements::store::load(c, &run_id)?;
+                        let flagged = row
+                            .wait
+                            .as_ref()
+                            .map(crate::requirements::ReqWait::orchestrator_options)
+                            .unwrap_or_default();
+                        flagged_only(&flagged, &choice)?;
                         if row.stage == crate::requirements::policy::ASK
                             && (choice == crate::requirements::policy::CHOICE_ANSWER
                                 || choice == crate::requirements::policy::CHOICE_PROCEED)
@@ -1411,6 +1515,159 @@ impl Workflows {
                 self.answer_escalation(workflow_id, &bookmark, &choice, note, principal)
             }
         }
+    }
+
+    /// A Brain run's wait with flagged options, at `awaiting_human` (`root`: the run the
+    /// work drives): holds it for the Orchestrator of `wf`'s project, unless it was given to
+    /// the person already or nobody can wake the Orchestrator. Returns whether it is held (the
+    /// caller then says nothing to the person). Called on every poll: holding again after a
+    /// restart only hides the wait again.
+    pub(crate) fn brain_wait_to_orchestrator(
+        &self,
+        cloud: &dyn crate::service::CloudPlanner,
+        wf: &WorkflowRow,
+        root: &str,
+    ) -> Result<bool> {
+        let Some(w) = cloud.orchestrator_wait(root)? else {
+            return Ok(false);
+        };
+        let flagged = w.orchestrator_options();
+        if flagged.is_empty() {
+            return Ok(false);
+        }
+        let k = key(BRAIN, &w.run_id);
+        // `Some(held)` once settled for this wait; read first, so a poll writes nothing.
+        let settled_as = |c: &Connection| -> Result<Option<bool>> {
+            if crate::inputs::kept(c, BRAIN_RELEASED_SCOPE, &k)?
+                .is_some_and(|e| e["wait_id"].as_str() == Some(w.wait_id.as_str()))
+            {
+                return Ok(Some(false));
+            }
+            Ok(held(c, BRAIN, &w.run_id, &w.wait_id)?.then_some(true))
+        };
+        let held_now = match self.read(settled_as)? {
+            Some(held_now) => held_now,
+            None => self.hold_brain_wait(&w, &flagged, &wf.workflow_id, root, &settled_as)?,
+        };
+        if held_now {
+            // Hidden before the Orchestrator is woken; a wait answered meanwhile is not open.
+            cloud.hold_wait(&w.run_id, &w.wait_id, true);
+            self.flush_ask_wakes();
+        }
+        Ok(held_now)
+    }
+
+    fn hold_brain_wait(
+        &self,
+        w: &crate::service::CloudWait,
+        flagged: &[String],
+        workflow_id: &str,
+        root: &str,
+        settled_as: &dyn Fn(&Connection) -> Result<Option<bool>>,
+    ) -> Result<bool> {
+        let now = self.now();
+        self.tx(|tx| {
+            // Checked again under the write lock.
+            if let Some(held_now) = settled_as(tx)? {
+                return Ok(held_now);
+            }
+            let Some(owner) = mediating_run_for(tx, self.has_waker(), Some(workflow_id), true)?
+            else {
+                return Ok(false);
+            };
+            let labels: Vec<String> = w
+                .options
+                .iter()
+                .filter(|o| o.orchestrator)
+                .map(|o| format!("{} ({})", o.id, o.label))
+                .collect();
+            let question = format!(
+                "{} Options you may pick: {}.",
+                w.question,
+                labels.join(", ")
+            );
+            let message_id = hold(
+                tx,
+                &owner,
+                &Ask {
+                    kind: BRAIN,
+                    id: &w.run_id,
+                    wait_id: &w.wait_id,
+                    run_id: &w.run_id,
+                    flow: "Tamma AI",
+                    stage: &w.stage_id,
+                    reason: None,
+                    question: &question,
+                    questions: Value::Array(Vec::new()),
+                    options: flagged.to_vec(),
+                    flagged: true,
+                    note: "",
+                    task: json!({"root_run_id": root}),
+                    draft_document: None,
+                },
+                &now,
+            )?;
+            self.queue_ask_wake(&owner.project_id, &message_id);
+            Ok(true)
+        })
+    }
+
+    /// A held Brain wait reaches the person: its card shows again and the thread says the run
+    /// waits for them. Returns `false` when the wait is no longer open.
+    fn brain_release_held(&self, tx: &Connection, e: &Value, now: &str) -> Result<bool> {
+        let (id, wait_id) = (
+            e["id"].as_str().unwrap_or_default(),
+            e["wait_id"].as_str().unwrap_or_default(),
+        );
+        crate::inputs::keep(
+            tx,
+            BRAIN_RELEASED_SCOPE,
+            &key(BRAIN, id),
+            &json!({"wait_id": wait_id}),
+        )?;
+        let open = self
+            .cloud
+            .get()
+            .is_some_and(|c| c.hold_wait(id, wait_id, false));
+        if open {
+            let wf =
+                crate::engine::load_workflow(tx, e["workflow_id"].as_str().unwrap_or_default())?;
+            let root = e["task"]["root_run_id"].as_str().unwrap_or(id);
+            crate::engine::post_cloud_waiting(tx, &wf, root, now)?;
+        }
+        Ok(open)
+    }
+
+    /// `workflow.answer` on a held Brain wait: the Orchestrator picks one of the options the
+    /// flow flagged, sent as `answered_by: auto`. Any other choice is refused here (and again
+    /// by the Brain client before anything is sent).
+    fn brain_answer(
+        &self,
+        run_id: &str,
+        wait_id: &str,
+        root: &str,
+        choice: &str,
+        note: Option<&str>,
+    ) -> Result<Value> {
+        let cloud = self
+            .cloud
+            .get()
+            .ok_or_else(|| WorkflowError::invalid("Tamma AI is unavailable."))?;
+        let wait = cloud
+            .orchestrator_wait(root)?
+            .filter(|w| w.run_id == run_id && w.wait_id == wait_id)
+            .ok_or_else(|| WorkflowError::conflict("This question was already answered."))?;
+        // Re-read live: the hold may be older than what the wait offers now.
+        flagged_only(&wait.orchestrator_options(), choice)?;
+        cloud.answer_wait(run_id, wait_id, choice, note)?;
+        self.tx(|tx| settled(tx, BRAIN, run_id))?;
+        Ok(json!({
+            "answered": BRAIN,
+            "run_id": run_id,
+            "wait_id": wait_id,
+            "choice": choice,
+            "answered_by": BY,
+        }))
     }
 
     /// The Orchestrator's decision on a stopped coding or debugging run's card: run it again
@@ -1586,5 +1843,53 @@ mod resume_tests {
             "decides": crate::done_gates::ORCHESTRATOR})
         ));
         assert!(!refused(json!({"code": not_done})));
+    }
+}
+
+#[cfg(test)]
+mod flagged_tests {
+    use super::*;
+
+    #[test]
+    fn with_flagged_options_the_orchestrator_picks_only_those() {
+        let flagged = vec!["repair".to_owned()];
+        assert!(flagged_only(&flagged, "repair").is_ok());
+        let refused = flagged_only(&flagged, "abort").unwrap_err();
+        assert!(
+            refused
+                .message
+                .contains("Only the person can choose `abort`")
+                && refused.message.contains(ASK_PERSON),
+            "{refused:?}"
+        );
+        // None flagged: answered as before the flag existed.
+        assert!(flagged_only(&[], "abort").is_ok());
+    }
+
+    /// A planner without Brain waits holds nothing and answers nothing.
+    #[test]
+    fn a_planner_without_brain_waits_has_none_to_hold_or_answer() {
+        struct Plain;
+        impl crate::service::CloudPlanner for Plain {
+            fn enabled(&self) -> Result<bool> {
+                Ok(true)
+            }
+            fn validate_request(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            fn start(&self, _: &WorkflowRow, _: &str) -> Result<String> {
+                Ok("r".into())
+            }
+            fn status(&self, _: &str) -> Result<String> {
+                Ok("running".into())
+            }
+            fn cancel(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+        use crate::service::CloudPlanner;
+        assert_eq!(Plain.orchestrator_wait("r").unwrap(), None);
+        assert!(!Plain.hold_wait("r", "w", true));
+        assert!(Plain.answer_wait("r", "w", "repair", None).is_err());
     }
 }

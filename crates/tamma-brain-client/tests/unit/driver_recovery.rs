@@ -15,7 +15,7 @@ async fn discontinued_waits_never_acknowledge_an_answer() {
         options: vec![],
         action_key: None,
         expires_at_ms: 0,
-        requires_user_answer: false,
+        held_for_orchestrator: false,
         binds: None,
         plan_stage_id: None,
         plan_body: None,

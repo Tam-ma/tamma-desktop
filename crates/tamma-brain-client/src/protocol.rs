@@ -2243,6 +2243,11 @@ pub enum HumanWaitKind {
 pub struct WaitOption {
     pub id: String,
     pub label: String,
+    /// Engine 15: the flow lets the Orchestrator pick this option (`answered_by: "auto"`).
+    /// Absent means person-only; options that end the run never carry it (the server enforces
+    /// that too). Desktop only ever answers `auto` with an option carrying it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orchestrator: bool,
 }
 
 /// The question or approval a paused run waits on.
@@ -2267,8 +2272,8 @@ pub struct AwaitHumanDirective {
     /// Questions to answer in one go (`desktop-requirements`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<WaitQuestion>,
-    /// Engine 8: `"none"` waits indefinitely until the person answers or cancels; only
-    /// `AnsweredBy::User` may end a `timeout: "none"` wait.
+    /// Engine 8: `"none"` waits indefinitely until it is answered or cancelled. Who may answer
+    /// is per option ([`WaitOption::orchestrator`]), not per timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<String>,
     /// Optional local binding (`{"name", "sha256"}` or legacy `"plan"`) whose SHA-256 this
@@ -2294,13 +2299,14 @@ pub struct AwaitHumanDirective {
 }
 
 impl AwaitHumanDirective {
-    /// True when the cell declared `timeout: "none"` (no deadline; only `AnsweredBy::User` ends it).
+    /// True when the cell declared `timeout: "none"` (no deadline).
     pub fn has_no_timeout(&self) -> bool {
         self.timeout.as_deref() == Some("none")
     }
 }
 
-/// Who answered a paused run (audit only; the workflow treats both the same).
+/// Who answered a paused run. `Auto` (the Orchestrator, or Tamma's own hand-off) may only pick
+/// an option the flow flagged [`WaitOption::orchestrator`]; everything else is the person's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnsweredBy {

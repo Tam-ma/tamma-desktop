@@ -6927,8 +6927,8 @@ fn green_that_passes(agent: &ScriptedDevAgent) {
 /// Skipped in coding, the program stays skipped in the debug hand-off: the person is not asked
 /// again (the debug run, blocked by it under another name, escalates), and every later turn of
 /// the chain is told to report its checks as n/a. The debug run ended without a root cause, so
-/// the coding run escalates with it instead of trying green again the same way (#roombook
-/// v0.1.51: green ⇄ debug went round for 2h18m after a debug run escalated).
+/// the coding run does not try green again the same way (#roombook v0.1.51: green ⇄ debug
+/// went round for 2h18m after a debug run escalated): it waits, and the person stops it.
 #[test]
 fn a_skipped_program_stays_skipped_across_the_debug_hand_off() {
     let f = fx();
@@ -6967,10 +6967,17 @@ fn a_skipped_program_stays_skipped_across_the_debug_hand_off() {
         child["outcome_code"],
         tamma_workflows::devruns::missing_tool::STILL_MISSING
     );
+    let waiting = get(&wf, &coding_id);
+    assert_eq!(waiting["status"], "active", "{waiting}");
+    assert_eq!(
+        waiting["wait"]["reason_code"],
+        coding::NEEDS_DEBUG,
+        "{waiting}"
+    );
+    respond(&wf, &coding_id, coding::CHOICE_ABORT);
     let coding_run = get(&wf, &coding_id);
     assert_eq!(coding_run["status"], "escalated", "{coding_run}");
     assert_eq!(coding_run["outcome_code"], coding::DEBUG_ESCALATED);
-    assert_eq!(coding_run["answered_by"], "debug_handoff");
     // The card says why the change was handed to debugging: here, the tests kept failing.
     assert_eq!(
         coding_run["summary"]["handoff_failure"], "tests_not_passing",

@@ -716,6 +716,10 @@ pub struct Facts {
     /// The debug hand-off's confirmed root cause (for green's next attempt).
     #[serde(default)]
     pub root_cause: Option<String>,
+    /// What the debug hand-off found when it ended without a confirmed root cause: a stop
+    /// at its wait carries it as the summary (`debug_escalated`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug_handoff_result: Option<String>,
     /// The debug hand-off's fix and how it verified it (green's next attempt reads it).
     #[serde(default)]
     pub debug_fix: Option<String>,

@@ -379,10 +379,12 @@ async fn wait_fill_questions_from_answer_stays_local_and_answer_not_shown() {
             WaitOption {
                 id: "yes".into(),
                 label: "Yes".into(),
+                orchestrator: false,
             },
             WaitOption {
                 id: "no".into(),
                 label: "No".into(),
+                orchestrator: false,
             },
         ],
         action_key: None,
@@ -770,6 +772,7 @@ async fn edge_cases_reject_triage_after_calls_oversized_calls_for_each_after_cal
         options: vec![WaitOption {
             id: "yes".into(),
             label: "Yes".into(),
+            orchestrator: false,
         }],
         action_key: None,
         assumed: None,

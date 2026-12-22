@@ -60,14 +60,39 @@ pub struct ReqQuestion {
 pub struct WaitChoice {
     pub id: String,
     pub label: String,
+    /// Engine 15: the flow lets the Orchestrator pick this choice. Absent: the person's only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orchestrator: bool,
 }
 
 impl WaitChoice {
+    /// A choice only the person may pick.
     pub fn new(id: &str, label: &str) -> Self {
         WaitChoice {
             id: id.into(),
             label: label.into(),
+            orchestrator: false,
         }
+    }
+
+    /// [`Self::new`], with the flow's `orchestrator` flag.
+    pub fn flagged(id: &str, label: &str, orchestrator: bool) -> Self {
+        WaitChoice {
+            orchestrator,
+            ..Self::new(id, label)
+        }
+    }
+}
+
+impl ReqWait {
+    /// The choices the flow lets the Orchestrator pick, in order. Empty: the wait is answered
+    /// as before this flag existed.
+    pub fn orchestrator_options(&self) -> Vec<String> {
+        self.options
+            .iter()
+            .filter(|o| o.orchestrator)
+            .map(|o| o.id.clone())
+            .collect()
     }
 }
 

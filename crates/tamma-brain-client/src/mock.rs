@@ -191,6 +191,9 @@ struct State {
     idempotent_start_replay: bool,
     /// Cached `StartRunResponse` per `client_request_id` when `idempotent_start_replay` is enabled.
     start_responses_by_client_request_id: HashMap<String, Value>,
+    /// Engine 15 (see [`MockBrain::set_orchestrator_options`]): option ids every served wait
+    /// flags `orchestrator`. Empty: no flags, and no refusal of `auto`.
+    orchestrator_options: HashSet<String>,
 }
 
 /// How the cell's compiled workflow leaves the playbook's straight path, as far as the mock
@@ -279,6 +282,16 @@ impl MockBrain {
             stop,
             ledger,
         })
+    }
+
+    /// Engine 15: every wait served from now on flags the options named `ids` as the
+    /// Orchestrator's to pick (`"orchestrator": true`), and `respond` refuses an
+    /// `answered_by: "auto"` answer naming any other option (400 `approval_requires_user`),
+    /// as the server does.
+    pub fn set_orchestrator_options(&self, ids: &[&str]) {
+        if let Ok(mut st) = self.state.lock() {
+            st.orchestrator_options = ids.iter().map(|id| (*id).to_owned()).collect();
+        }
     }
 
     /// `http://127.0.0.1:<port>`.
@@ -908,6 +921,55 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         Ok(c) => c,
         Err(e) => return e,
     };
+    let flagged = st.orchestrator_options.clone();
+    if !flagged.is_empty()
+        && req.path == "/v1/workflows/respond"
+        && body["answered_by"] == "auto"
+        && body["choice"]
+            .as_str()
+            .is_some_and(|c| !flagged.contains(c))
+    {
+        return err(400, ErrorCode::BadRequest, "approval_requires_user");
+    }
+    let (status, mut out) = route(ctx, &mut st, req, &body, &claims, register_key);
+    if !flagged.is_empty() {
+        flag_options(&mut out, &flagged);
+    }
+    (status, out)
+}
+
+/// Sets `"orchestrator": true` on every wait option in `v` whose id is in `flagged`.
+fn flag_options(v: &mut Value, flagged: &HashSet<String>) {
+    match v {
+        Value::Object(map) => {
+            let is_wait = map.contains_key("wait_id");
+            for (k, child) in map.iter_mut() {
+                if is_wait && k == "options" {
+                    for o in child.as_array_mut().into_iter().flatten() {
+                        if o["id"].as_str().is_some_and(|id| flagged.contains(id)) {
+                            o["orchestrator"] = json!(true);
+                        }
+                    }
+                } else {
+                    flag_options(child, flagged);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|i| flag_options(i, flagged)),
+        _ => {}
+    }
+}
+
+fn route(
+    ctx: &Ctx,
+    st: &mut State,
+    req: &Request,
+    body: &Value,
+    claims: &DpopClaims,
+    register_key: Option<VerifyingKey>,
+) -> (u16, Value) {
+    let mut st = st;
+    let body = body.clone();
     match req.path.as_str() {
         "/v1/devices/register" | "/v1/lite/devices/register" => {
             let Some(k) = register_key else {
@@ -1562,10 +1624,12 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             WaitOption {
                                 id: "repair".into(),
                                 label: "Allow one more repair round".into(),
+                                orchestrator: false,
                             },
                             WaitOption {
                                 id: "abort".into(),
                                 label: "Cancel request".into(),
+                                orchestrator: false,
                             },
                         ],
                         action_key: None,
@@ -1619,10 +1683,12 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             WaitOption {
                                 id: "approve".into(),
                                 label: "Approve and run it".into(),
+                                orchestrator: false,
                             },
                             WaitOption {
                                 id: "reject".into(),
                                 label: "Deny (use the fallback)".into(),
+                                orchestrator: false,
                             },
                         ],
                         action_key: req.receipt.action_key.clone(),
@@ -1675,10 +1741,12 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                     WaitOption {
                         id: "approve".into(),
                         label: "Approve".into(),
+                        orchestrator: false,
                     },
                     WaitOption {
                         id: "reject".into(),
                         label: "Reject".into(),
+                        orchestrator: false,
                     },
                 ],
                 action_key: None,

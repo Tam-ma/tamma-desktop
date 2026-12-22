@@ -966,10 +966,10 @@ pub struct PendingHuman {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_key: Option<String>,
     pub expires_at_ms: u64,
-    /// Engine 8: true when `timeout: "none"` was declared — waits until the person answers or
-    /// cancels, and rejects `AnsweredBy::Auto`.
+    /// Held for the Orchestrator ([`HumanWaits::set_held`]): not shown to the person until it
+    /// is released. Local only.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub requires_user_answer: bool,
+    pub held_for_orchestrator: bool,
     /// Optional local binding key from `AwaitHumanDirective.binds` (e.g. `"plan"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binds: Option<String>,
@@ -1037,13 +1037,14 @@ impl PendingHuman {
                 .map(|o| WaitOption {
                     label: clip(&o.label, limits::MAX_WAIT_OPTION_LABEL_CHARS),
                     id: o.id,
+                    orchestrator: o.orchestrator,
                 })
                 .collect(),
             action_key: d
                 .action_key
                 .filter(|k| is_delivery_action(k) || is_wire_id(k)),
             expires_at_ms: if no_timeout { 0 } else { d.expires_at_ms },
-            requires_user_answer: no_timeout,
+            held_for_orchestrator: false,
             binds: d
                 .binds
                 .as_ref()
@@ -1056,6 +1057,15 @@ impl PendingHuman {
             plan_invalid: false,
             has_structured_bind,
         }
+    }
+
+    /// The options the flow lets the Orchestrator pick (`answered_by: auto`), in order.
+    pub fn orchestrator_options(&self) -> Vec<String> {
+        self.options
+            .iter()
+            .filter(|o| o.orchestrator)
+            .map(|o| o.id.clone())
+            .collect()
     }
 
     /// True when this wait carries a structured `{name, sha256}` cell binding whose local plan
@@ -1176,6 +1186,33 @@ impl HumanWaits {
         v
     }
 
+    /// Every open wait the person is shown: [`Self::all`] without the ones held for the
+    /// Orchestrator.
+    pub fn for_person(&self) -> Vec<PendingHuman> {
+        let mut v = self.all();
+        v.retain(|w| !w.held_for_orchestrator);
+        v
+    }
+
+    /// Holds the open wait `wait_id` of `run_id` for the Orchestrator (`held`), or gives it
+    /// back to the person. Only a wait with an option the flow flagged can be held. Returns
+    /// whether that wait is open (and, to hold it, holdable).
+    pub fn set_held(&self, run_id: &str, wait_id: &str, held: bool) -> bool {
+        let Ok(mut g) = self.0.lock() else {
+            return false;
+        };
+        match g.get_mut(run_id) {
+            Some(slot)
+                if slot.pending.wait_id == wait_id
+                    && (!held || slot.pending.options.iter().any(|o| o.orchestrator)) =>
+            {
+                slot.pending.held_for_orchestrator = held;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Hands the answer to the paused run and waits until `respond` was sent (or failed).
     pub async fn answer(&self, run_id: &str, answer: HumanAnswer) -> BrainResult<()> {
         if answer
@@ -1212,10 +1249,20 @@ impl HumanWaits {
                     answer.choice
                 )));
             }
-            if slot.pending.requires_user_answer && answer.answered_by != AnsweredBy::User {
-                return Err(BrainClientError::Invalid(
-                    "this wait has no timeout and requires a person to answer".into(),
-                ));
+            // Engine 15: `auto` (the Orchestrator, or Tamma's own hand-off) may only pick an
+            // option the flow flagged; everything else stays the person's, whatever the
+            // timeout. Refused here, before anything is sent.
+            if answer.answered_by != AnsweredBy::User
+                && !slot
+                    .pending
+                    .options
+                    .iter()
+                    .any(|o| o.id == answer.choice && o.orchestrator)
+            {
+                return Err(BrainClientError::Invalid(format!(
+                    "only the person can choose `{}` here: the flow does not let the Orchestrator pick it",
+                    answer.choice
+                )));
             }
             if slot.pending.is_structured_bind_unapprovable()
                 && !is_plan_rejection_choice(&answer.choice)
@@ -3207,10 +3254,12 @@ mod tests {
                     WaitOption {
                         id: "approve".into(),
                         label: "Approve".into(),
+                        orchestrator: false,
                     },
                     WaitOption {
                         id: "not an id".into(),
                         label: "x".into(),
+                        orchestrator: false,
                     },
                 ],
                 action_key: Some("merge".into()),
@@ -3319,10 +3368,12 @@ mod tests {
                     WaitOption {
                         id: "retry".into(),
                         label: "Continue with my answer".into(),
+                        orchestrator: false,
                     },
                     WaitOption {
                         id: "abort".into(),
                         label: "Stop this work".into(),
+                        orchestrator: false,
                     },
                 ],
                 action_key: None,
@@ -3351,6 +3402,7 @@ mod tests {
                 options: vec![WaitOption {
                     id: "approve".into(),
                     label: "Approve".into(),
+                    orchestrator: false,
                 }],
                 action_key: Some("merge".into()),
                 assumed: None,
@@ -3418,6 +3470,7 @@ mod tests {
                 options: vec![WaitOption {
                     id: "approve".into(),
                     label: "Approve".into(),
+                    orchestrator: false,
                 }],
                 action_key: Some("tracker.issue.label".into()),
                 assumed: None,
@@ -3463,7 +3516,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_none_wait_has_no_deadline_rejects_auto_and_accepts_user() {
+    async fn timeout_none_wait_has_no_deadline_rejects_unflagged_auto_and_accepts_user() {
         let waits = HumanWaits::default();
         let pending = PendingHuman::from_directive(
             "run-no-timeout",
@@ -3477,6 +3530,7 @@ mod tests {
                 options: vec![WaitOption {
                     id: "approve".into(),
                     label: "Approve".into(),
+                    orchestrator: false,
                 }],
                 action_key: None,
                 assumed: None,
@@ -3493,10 +3547,9 @@ mod tests {
             },
         );
         assert_eq!(pending.expires_at_ms, 0);
-        assert!(pending.requires_user_answer);
         let rx = waits.register(pending);
 
-        // `AnsweredBy::Auto` is refused atomically without closing the wait.
+        // `AnsweredBy::Auto` on an unflagged option is refused atomically without closing the wait.
         let auto_err = waits
             .answer(
                 "run-no-timeout",
@@ -3544,6 +3597,134 @@ mod tests {
         assert!(waits.all().is_empty());
     }
 
+    fn flagged_wait(run_id: &str, timeout: Option<&str>) -> PendingHuman {
+        let opt = |id: &str, orchestrator: bool| WaitOption {
+            id: id.into(),
+            label: id.into(),
+            orchestrator,
+        };
+        PendingHuman::from_directive(
+            run_id,
+            AwaitHumanDirective {
+                wait_id: "w-orc".into(),
+                step_seq: 4,
+                stage_id: "verify".into(),
+                kind: HumanWaitKind::Escalation,
+                reason_code: Some("stage_exhausted".into()),
+                question: "What now?".into(),
+                options: vec![opt("repair", true), opt("abort", false)],
+                action_key: None,
+                assumed: None,
+                assumption_reason: None,
+                expires_at_ms: 9_999_999,
+                questions: Vec::new(),
+                timeout: timeout.map(str::to_owned),
+                binds: None,
+                evidence_stage_id: None,
+                question_fill: None,
+                questions_from: None,
+                reads_stages: Vec::new(),
+                answer_stays_local: None,
+            },
+        )
+    }
+
+    fn by(choice: &str, answered_by: AnsweredBy) -> HumanAnswer {
+        HumanAnswer {
+            wait_id: "w-orc".into(),
+            choice: choice.into(),
+            answer: None,
+            answered_by,
+        }
+    }
+
+    /// Engine 15: `auto` may pick an option the flow flagged, on a timed wait and on a
+    /// `timeout: "none"` one alike; an unflagged option stays the person's and is refused
+    /// before anything is sent, leaving the wait open.
+    #[tokio::test]
+    async fn auto_answers_only_an_option_the_flow_flagged() {
+        for timeout in [None, Some("none")] {
+            let waits = HumanWaits::default();
+            let pending = flagged_wait("run-orc", timeout);
+            assert_eq!(
+                pending.orchestrator_options(),
+                vec!["repair".to_owned()],
+                "{timeout:?}"
+            );
+            let rx = waits.register(pending);
+            let refused = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                waits.answer("run-orc", by("abort", AnsweredBy::Auto)),
+            )
+            .await
+            .expect("refused at once, never handed to the run")
+            .unwrap_err();
+            assert!(
+                matches!(&refused, BrainClientError::Invalid(m) if m.contains("only the person")),
+                "{refused:?}"
+            );
+            assert_eq!(waits.all().len(), 1, "refusal leaves the wait open");
+            let task = tokio::spawn({
+                let waits = waits.clone();
+                async move {
+                    waits
+                        .answer("run-orc", by("repair", AnsweredBy::Auto))
+                        .await
+                }
+            });
+            let (got, delivered) = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+                .await
+                .expect("flagged auto answer delivered at once")
+                .expect("flagged auto answer delivered");
+            assert_eq!(
+                (got.choice.as_str(), got.answered_by),
+                ("repair", AnsweredBy::Auto)
+            );
+            delivered.send(Ok(())).unwrap();
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    /// The person may still pick any option, flagged or not.
+    #[tokio::test]
+    async fn the_person_answers_any_option() {
+        let waits = HumanWaits::default();
+        let rx = waits.register(flagged_wait("run-p", None));
+        let task = tokio::spawn({
+            let waits = waits.clone();
+            async move { waits.answer("run-p", by("abort", AnsweredBy::User)).await }
+        });
+        let (got, delivered) = rx.await.unwrap();
+        assert_eq!(got.choice, "abort");
+        delivered.send(Ok(())).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    /// A wait held for the Orchestrator is not listed for the person until it is released;
+    /// only a wait with a flagged option can be held.
+    #[test]
+    fn a_held_wait_is_hidden_from_the_person_until_released() {
+        let waits = HumanWaits::default();
+        let _rx = waits.register(flagged_wait("run-h", None));
+        assert!(!waits.set_held("run-h", "w-other", true), "wrong wait");
+        assert!(waits.set_held("run-h", "w-orc", true));
+        assert!(waits.for_person().is_empty());
+        let held = waits.all();
+        assert_eq!(held.len(), 1);
+        assert!(held[0].held_for_orchestrator);
+        assert!(waits.set_held("run-h", "w-orc", false));
+        assert_eq!(waits.for_person().len(), 1);
+
+        let mut unflagged = flagged_wait("run-u", None);
+        unflagged
+            .options
+            .iter_mut()
+            .for_each(|o| o.orchestrator = false);
+        let _rx2 = waits.register(unflagged);
+        assert!(!waits.set_held("run-u", "w-orc", true), "nothing to hold");
+        assert_eq!(waits.for_person().len(), 2);
+    }
+
     #[test]
     fn pending_human_shows_full_untruncated_redacted_plan_and_hides_body_from_debug() {
         // Construct a synthetic credential token at runtime (never a literal secret).
@@ -3570,6 +3751,7 @@ mod tests {
                 options: vec![WaitOption {
                     id: "approve".into(),
                     label: "Approve".into(),
+                    orchestrator: false,
                 }],
                 action_key: None,
                 assumed: None,

@@ -440,51 +440,68 @@ fn script_debug_that_escalates(f: &Fx) {
     }
 }
 
-#[test]
-fn a_debug_run_that_escalates_ends_the_coding_run_escalated_instead_of_retrying_green() {
-    let f = fx();
-    let wf = f.open();
-    script_design_red(&f);
+/// The hand-off's debug run escalated (`dbg-01a250a9`) and is driven to its end, the person
+/// telling it what to change first. Returns (coding run, debug run).
+fn hand_off_that_escalates(f: &Fx, wf: &Workflows, start: impl Fn() -> String) -> (String, String) {
+    script_design_red(f);
     for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
-        failing_green(&f);
+        failing_green(f);
     }
-    script_debug_that_escalates(&f);
+    script_debug_that_escalates(f);
     // Were green to run again (the old retry), it would get this turn.
-    green(&f, &[(CODE_FILE, CODE)], None);
-    let id = f.start(&wf);
-    let child = debug_runs(&wf)
+    green(f, &[(CODE_FILE, CODE)], None);
+    let id = start();
+    let child = debug_runs(wf)
         .pop()
         .expect("the hand-off started a debug run");
     let child_id = child["run_id"].as_str().unwrap().to_owned();
     assert_eq!(
-        get(&wf, &child_id)["wait"]["reason_code"],
+        get(wf, &child_id)["wait"]["reason_code"],
         debug::REPEATING,
         "{child}"
     );
-    // The person tells it what to change; it gets the same result again and escalates.
+    (id, child_id)
+}
+
+/// The person tells the debug run what to change; it gets the same result again and escalates.
+fn escalate(wf: &Workflows, child_id: &str) {
     respond(
-        &wf,
-        &child_id,
+        wf,
+        child_id,
         "more_info",
         Some("Read the server log first."),
     );
-    let child = get(&wf, &child_id);
+    let child = get(wf, child_id);
     assert_eq!(child["status"], "escalated", "{child}");
     assert_eq!(child["outcome_code"], "same_result_after_answer");
+}
 
-    let run = get(&wf, &id);
-    assert_eq!(run["status"], "escalated", "{run}");
-    assert_eq!(run["outcome_code"], coding::DEBUG_ESCALATED, "{run}");
-    assert_eq!(run["answered_by"], "debug_handoff");
-    // The hand-off answered `abort`, never `retry` with a made-up root cause.
-    let answered: Vec<Value> =
+/// Without a confirmed root cause the hand-off answers nothing: no `retry` (green would only
+/// try again the same way) and no `abort` (stopping the work is not Tamma's call). The coding
+/// run keeps its wait, which now says what the debug run found.
+fn assert_waits_with_the_debug_result(f: &Fx, wf: &Workflows, id: &str, child_id: &str) {
+    let run = get(wf, id);
+    assert_eq!(run["status"], "active", "{run}");
+    assert_eq!(run["wait"]["reason_code"], coding::NEEDS_DEBUG, "{run}");
+    let question = run["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains(&format!(
+            "Debug run {child_id} ended escalated (same_result_after_answer) without a confirmed root cause."
+        )),
+        "{question}"
+    );
+    assert!(
         f.h.events_of("DEVRUN.RUN.ANSWERED")
+            .iter()
+            .all(|e| e["runId"] != id),
+        "the hand-off answered the coding run"
+    );
+    let waiting: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.WAITING")
             .into_iter()
-            .filter(|e| e["runId"] == id.as_str())
+            .filter(|e| e["runId"] == id && e["debugRunId"] == child_id)
             .collect();
-    assert_eq!(answered.len(), 1, "{answered:?}");
-    assert_eq!(answered[0]["choice"], coding::CHOICE_ABORT);
-    assert_eq!(answered[0]["debugRunId"], child_id.as_str());
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
     // Green never ran again, and nothing re-entered it as `root_cause_given`.
     assert_eq!(
         f.calls(Kind::Coding, coding::GREEN).len(),
@@ -495,7 +512,26 @@ fn a_debug_run_that_escalates_ends_the_coding_run_escalated_instead_of_retrying_
         .events_of("DEVRUN.RUN.STEPPED")
         .iter()
         .all(|e| e["rerunReason"] != "root_cause_given"));
-    // The escalation names the debug run and how it ended; it went back to the work run.
+    // The hand-off is over: another drive starts no second debug run.
+    wf.devrun_drive(id).unwrap();
+    assert_eq!(debug_runs(wf).len(), 1);
+}
+
+#[test]
+fn a_debug_run_that_escalates_leaves_the_coding_run_waiting_instead_of_retrying_or_stopping() {
+    let f = fx();
+    let wf = f.open();
+    let (id, child_id) = hand_off_that_escalates(&f, &wf, || f.start(&wf));
+    escalate(&wf, &child_id);
+    assert_waits_with_the_debug_result(&f, &wf, &id, &child_id);
+    // A person's run: its card is theirs.
+    assert_eq!(get(&wf, &id)["waiting_for_you"], true);
+
+    // The person stops it: the stop names the debug run and how it ended.
+    respond(&wf, &id, coding::CHOICE_ABORT, None);
+    let run = get(&wf, &id);
+    assert_eq!(run["status"], "escalated", "{run}");
+    assert_eq!(run["outcome_code"], coding::DEBUG_ESCALATED, "{run}");
     let escalated = f.h.events_of("DEVRUN.RUN.ESCALATED");
     let mine = escalated
         .iter()
@@ -511,6 +547,81 @@ fn a_debug_run_that_escalates_ends_the_coding_run_escalated_instead_of_retrying_
     assert!(
         said.contains(&child_id) && said.contains("same_result_after_answer"),
         "{said}"
+    );
+}
+
+#[test]
+fn a_debug_run_that_escalates_wakes_the_orchestrator_with_its_result() {
+    let f = fx();
+    let wf = f.open();
+    // The Orchestrator's own work run (it failed at once: only its ownership matters).
+    let work = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "project_id": "proj",
+                "repo_path": f.repo.to_string_lossy(),
+                "base_ref": "refs/heads/does-not-exist",
+            }),
+            "orc:proj:orc-test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let start = || {
+        let id = wf
+            .devrun_start(&DevStart {
+                kind: Kind::Coding,
+                project_id: "proj".into(),
+                thread_id: None,
+                work_workflow_id: work.clone(),
+                work_stage: "implement/devrun".into(),
+                parent_run_id: None,
+                request: "Move a booking instead of cancelling and re-booking.".into(),
+                labels: vec!["tamma:feature".into()],
+                worktree: f.repo.clone(),
+                origin: "chat".into(),
+                request_id: None,
+                test_command: Some(vec!["npm".into(), "test".into()]),
+                lint_command: None,
+                base_oid: None,
+                single_session: false,
+                direct_fix_reason: None,
+            })
+            .unwrap();
+        wf.devrun_drive(&id).unwrap();
+        id
+    };
+    let (id, child_id) = hand_off_that_escalates(&f, &wf, start);
+    // Woken from here on (the debug run's own question went to the person).
+    let woken: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |project: String, message: String| {
+        sink.lock().unwrap().push((project, message));
+    }));
+    escalate(&wf, &child_id);
+    assert_waits_with_the_debug_result(&f, &wf, &id, &child_id);
+    // Held for the Orchestrator, woken with the debug run's result; no card for the person.
+    let run = get(&wf, &id);
+    assert_eq!(run["waiting_for_you"], false, "{run}");
+    let woken = woken.lock().unwrap().clone();
+    assert_eq!(woken.len(), 1, "{woken:?}");
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    let body: String = db
+        .query_row(
+            "SELECT body FROM orc_messages WHERE message_id = ?1",
+            [&woken[0].1],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["ask"]["kind"], "devrun", "{body}");
+    assert_eq!(body["ask"]["run_id"], id.as_str(), "{body}");
+    let question = body["ask"]["question"].as_str().unwrap();
+    assert!(
+        question.contains(&child_id) && question.contains("without a confirmed root cause"),
+        "{question}"
     );
 }
 
@@ -1069,6 +1180,12 @@ fn work_run_escalates_when_its_debug_run_escalated() {
         "more_info",
         Some("Read the server log first."),
     );
+    // No root cause: the coding run waits for the person, who stops it.
+    let coding_id = get(&wf, &child_id)["parent_run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    respond(&wf, &coding_id, coding::CHOICE_ABORT, None);
     let _ = wf.drive(&work);
     assert_work_escalated(&wf, &work, coding::DEBUG_ESCALATED);
     assert!(

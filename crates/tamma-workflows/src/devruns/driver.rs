@@ -1877,20 +1877,23 @@ impl Workflows {
     }
 
     /// A coding run waiting with `needs_debug`: Desktop starts one debug run for the wait, and
-    /// answers the wait once it ends: `retry` with a reference to its confirmed root cause, or
-    /// `abort` with a summary naming the debug run and how it ended when it confirmed none
-    /// (escalated, halted, failed, cancelled). Retrying green without a root cause is what kept
-    /// a run going round green and debugging for hours; an `abort` ends the coding run
-    /// escalated, and its work run takes it from there. Either way the debug run's steps and
-    /// time count against the coding run's budget. `true`: the run moved on (the caller looks
+    /// once it ends answers `retry` (as `auto`) with a reference to its confirmed root cause, or
+    /// `back_to_coding` with the direction it sent. When it confirmed none (escalated, halted,
+    /// failed, cancelled) nothing is answered: retrying green without a root cause is what kept
+    /// a run going round green and debugging for hours, and stopping the work is not Tamma's
+    /// call ([`Self::handoff_without_root_cause`]). Either way the debug run's steps and time
+    /// count against the coding run's budget. `true`: the run moved on (the caller looks
     /// again).
     fn devrun_handoff(&self, row: &DevRunRow) -> Result<bool> {
         let Some(wait) = row.wait.clone() else {
             return Ok(false);
         };
+        // `waiting_for` leaves `debug` once a debug run ended without a root cause: the wait
+        // then waits for the Orchestrator or the person.
         if kind_of(row) != Kind::Coding
             || wait.reason_code.as_deref() != Some(coding::NEEDS_DEBUG)
             || row.pending_choice.is_some()
+            || row.waiting_for != "debug"
         {
             return Ok(false);
         }
@@ -2065,10 +2068,11 @@ impl Workflows {
             .dev_backend(Kind::Debug, &child.engine)?
             .answered_tools(child.bookmark_token.as_deref().unwrap_or_default());
         let parent_backend = self.dev_backend(Kind::Coding, &row.engine)?;
+        let now = self.now();
         self.tx(|tx| {
             let mut r = store::load(tx, &row.run_id)?;
             if r.phase != phase::HUMAN || r.wait.as_ref().map(|w| w.wait_id.as_str()) != Some(wait.wait_id.as_str()) {
-                return Ok(());
+                return Ok(true);
             }
             let token = r.bookmark_token.clone().unwrap_or_default();
             let token = parent_backend.add_answered_tools(&token, &answered)?;
@@ -2084,12 +2088,13 @@ impl Workflows {
             } else {
                 None
             };
+            if root_cause.is_none() && direction.is_none() {
+                return self.handoff_without_root_cause(tx, r, &child, &now);
+            }
             let choice = if root_cause.is_some() {
                 coding::CHOICE_RETRY
-            } else if direction.is_some() {
-                coding::CHOICE_BACK_TO_CODING
             } else {
-                coding::CHOICE_ABORT
+                coding::CHOICE_BACK_TO_CODING
             };
             if let Some(doc) = &root_cause {
                 let mut d = store::data(tx, &r.run_id)?;
@@ -2102,15 +2107,6 @@ impl Workflows {
                 r.pending_answer = Some(format!("root cause document sha256:{}", doc.sha256));
             } else if let Some(d) = direction {
                 r.pending_answer = Some(d);
-            } else {
-                // No confirmed root cause: green would only try again the same way. The coding
-                // run stops escalated, and the summary says which debug run and how it ended.
-                r.pending_answer = Some(format!(
-                    "Debug run {} ended {} ({}) without a confirmed root cause. Tamma stopped the coding run instead of trying the change again the same way.",
-                    child.run_id,
-                    child.status,
-                    child.outcome_code.as_deref().unwrap_or(child.status.as_str())
-                ));
             }
             r.phase = phase::RESPOND.into();
             r.pending_choice = Some(choice.into());
@@ -2120,9 +2116,74 @@ impl Workflows {
             r.answered_on_device_id = None;
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
-            devrun_event(tx, "DEVRUN.RUN.ANSWERED", &r, json!({"waitId": wait.wait_id, "choice": choice, "answeredBy": HANDOFF, "debugRunId": child.run_id}))
-        })?;
-        Ok(true)
+            devrun_event(tx, "DEVRUN.RUN.ANSWERED", &r, json!({"waitId": wait.wait_id, "choice": choice, "answeredBy": HANDOFF, "debugRunId": child.run_id}))?;
+            Ok(true)
+        })
+    }
+
+    /// The hand-off's debug run `child` ended without a confirmed root cause: green would only
+    /// try again the same way, and stopping the work is not Tamma's call either. The wait stays
+    /// open with what the debug run found, and goes to the Orchestrator first (it picks an
+    /// option the flow lets it pick, or gives the person the card), else to the person.
+    /// `r` is the coding run, its work charged. `false`: the run waits.
+    fn handoff_without_root_cause(
+        &self,
+        tx: &Connection,
+        mut r: DevRunRow,
+        child: &DevRunRow,
+        now: &str,
+    ) -> Result<bool> {
+        let notes = store::data(tx, &child.run_id)?
+            .facts
+            .notes
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| format!(" Its notes: {}", clip(&n, MAX_ANSWER_CHARS)))
+            .unwrap_or_default();
+        let result = format!(
+            "Debug run {} ended {} ({}) without a confirmed root cause.{notes}",
+            child.run_id,
+            child.status,
+            child
+                .outcome_code
+                .as_deref()
+                .unwrap_or(child.status.as_str())
+        );
+        let Some(wait) = r.wait.as_mut() else {
+            return Ok(true);
+        };
+        wait.question = format!("{} {result}", wait.question);
+        let mut d = store::data(tx, &r.run_id)?;
+        d.facts.debug_handoff_result = Some(result);
+        store::save_facts(tx, &r.run_id, &d.facts)?;
+        let (wait_id, questions) = (wait.wait_id.clone(), wait.questions.len());
+        r.waiting_for = "human".into();
+        r.updated_at_ms = self.now_ms();
+        store::save(tx, &r)?;
+        let note = "Debugging ended without a confirmed root cause. The card says what it found: try again with a direction, or stop.";
+        let held = self.hold_devrun_wait(tx, &r, note, now)?;
+        let mut payload = json!({"waitId": wait_id, "reasonCode": coding::NEEDS_DEBUG, "questions": questions, "debugRunId": child.run_id});
+        if held {
+            payload["heldFor"] = json!(crate::orc::asks::BY);
+        }
+        devrun_event(tx, "DEVRUN.RUN.WAITING", &r, payload)?;
+        if !held {
+            if let Some(w) = r.wait.as_ref() {
+                let chat_note = crate::orc::asks::format_wait_chat_note(note, w, true);
+                if let Some(mid) = thread_note(tx, &r, &chat_note, now)? {
+                    crate::orc::asks::record_wait_shown(
+                        tx,
+                        crate::orc::asks::DEVRUN,
+                        &r.run_id,
+                        &wait_id,
+                        &r.project_id,
+                        &mid,
+                        None,
+                    )?;
+                }
+            }
+        }
+        self.sync_work_sub_thread(tx, &r)?;
+        Ok(false)
     }
 
     /// Puts the guarded test files back to the red tests the run is held to, when they differ
@@ -7140,6 +7201,13 @@ impl Workflows {
             }
             let review_decision = coding::is_review_decision(wait.reason_code.as_deref());
             let by_orchestrator = by == crate::orc::asks::BY;
+            // Options the flow lets the Orchestrator pick: then it picks only those.
+            if by_orchestrator {
+                crate::orc::asks::flagged_only(&wait.orchestrator_options(), &choice)?;
+            }
+            // A hand-off to debugging still running answers itself; once it ended without a
+            // root cause the wait is answered like any other.
+            let handoff_running = row.waiting_for == "debug";
             // A re-design is the Orchestrator's choice only; it is not on the person's card.
             let orc_replan = review_decision && by_orchestrator && choice == coding::CHOICE_REPLAN;
             if !orc_replan && !wait.options.iter().any(|o| o.id == choice) {
@@ -7193,7 +7261,10 @@ impl Workflows {
             {
                 return Err(WorkflowError::invalid("Back to coding needs a direction: give it as the note."));
             }
-            if wait.reason_code.as_deref() == Some(coding::NEEDS_DEBUG) && choice != coding::CHOICE_ABORT {
+            if wait.reason_code.as_deref() == Some(coding::NEEDS_DEBUG)
+                && handoff_running
+                && choice != coding::CHOICE_ABORT
+            {
                 return Err(WorkflowError::invalid("Tamma retries with the root cause once debugging finds it. You can stop the run."));
             }
             let answers: Vec<String> = p
@@ -7328,10 +7399,15 @@ impl Workflows {
                     || review_decision
                     || red_edit_decision;
                 if forwards
-                    && reason != Some(coding::NEEDS_DEBUG)
+                    && (reason != Some(coding::NEEDS_DEBUG) || !handoff_running)
                     && !(person_message_id.is_some() && row.engine != "local")
                 {
                     row.pending_answer = forwarded_answer;
+                }
+                // Stopping after a hand-off that found no root cause: the stop says which debug
+                // run and how it ended.
+                if reason == Some(coding::NEEDS_DEBUG) && choice == coding::CHOICE_ABORT {
+                    row.pending_answer = store::data(tx, &p.run_id)?.facts.debug_handoff_result;
                 }
             }
             store::save(tx, &row)?;
@@ -7410,8 +7486,15 @@ impl Workflows {
         {
             return Ok(false);
         }
-        let Some(wf) =
-            crate::orc::asks::mediating_run(tx, self.has_waker(), row.work_workflow_id.as_deref())?
+        // Options the flow lets the Orchestrator pick: then it is asked first on any run, and
+        // sees only those (plus giving the person the card).
+        let flagged = wait.orchestrator_options();
+        let Some(wf) = crate::orc::asks::mediating_run_for(
+            tx,
+            self.has_waker(),
+            row.work_workflow_id.as_deref(),
+            !flagged.is_empty(),
+        )?
         else {
             return Ok(false);
         };
@@ -7438,7 +7521,12 @@ impl Workflows {
                 reason: wait.reason_code.as_deref(),
                 question: &wait.question,
                 questions: Value::Array(questions),
-                options: wait.options.iter().map(|o| o.id.clone()).collect(),
+                options: if flagged.is_empty() {
+                    wait.options.iter().map(|o| o.id.clone()).collect()
+                } else {
+                    flagged.clone()
+                },
+                flagged: !flagged.is_empty(),
                 note,
                 task: Value::Null,
                 draft_document: None,
