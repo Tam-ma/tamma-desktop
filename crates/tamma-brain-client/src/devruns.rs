@@ -72,11 +72,12 @@ pub fn start_request(
         client_request_id: Some(client_request_id.to_owned()),
         protocol_version: Some(PROTOCOL_VERSION_V2.to_owned()),
         run_context: Some(context),
-        // Debug and coding runs drive their own fixed stages and do not implement
-        // `reads_stages`, so they omit `CAPABILITY_READS_STAGES`.
+        // A step sent back reads the newest saved result of each stage it names
+        // (`reads_stages`), read on this computer.
         capabilities: Some(vec![
             crate::protocol::CAPABILITY_FILE_ISSUE.to_owned(),
             crate::protocol::CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
+            crate::protocol::CAPABILITY_READS_STAGES.to_owned(),
         ]),
         follow_up_of: None,
         client_facts: None,

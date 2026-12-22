@@ -66,6 +66,12 @@ pub const STAGE_IDS: [&str; 11] = [
 ];
 const COMPLETE: &str = "complete";
 const ESCALATE: &str = "escalate";
+
+/// Whether moving `from` → `to` goes back in the flow: a later stage sent the work back.
+fn sent_back(from: &str, to: &str) -> bool {
+    let at = |s: &str| STAGE_IDS.iter().position(|x| *x == s);
+    matches!((at(from), at(to)), (Some(f), Some(t)) if t < f)
+}
 const HALT: &str = "halt";
 
 pub const DEFAULT_MAX_REPRO_ATTEMPTS: u32 = 2;
@@ -354,6 +360,10 @@ pub struct State {
     pub wait_seq: u32,
     #[serde(default)]
     pub last_stage: Option<String>,
+    /// The later stage that sent the work back to the current one (a review that asked for
+    /// changes, a failed verification): the step reads its newest saved result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_back_by: Option<String>,
     #[serde(default)]
     pub reason_code: Option<String>,
     #[serde(default)]
@@ -427,6 +437,7 @@ impl State {
             pending: None,
             wait_seq: 0,
             last_stage: None,
+            sent_back_by: None,
             reason_code: None,
             message: None,
             last_result: None,
@@ -489,6 +500,7 @@ impl State {
                 round: self.rounds,
                 brain_role: None,
                 file_issue: None,
+                reads_stages: self.sent_back_by.iter().cloned().collect(),
             },
         }
     }
@@ -496,6 +508,9 @@ impl State {
     /// The receipt of the current stage.
     pub fn advance(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
         let mut next = self.advance_inner(receipt, now_ms);
+        if next.stage != self.stage {
+            next.sent_back_by = sent_back(&self.stage, &next.stage).then(|| self.stage.clone());
+        }
         // The backstop: a run that keeps going without finishing asks the person, whatever
         // mix of results kept it going. A run that finishes on its last allowed step is done:
         // the limit only stops a run that would need another step.

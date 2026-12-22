@@ -608,22 +608,29 @@ async fn specialized_drivers_and_coding_child_reject_reads_stages_and_omit_capab
     ] {
         let dev_start = tamma_brain_client::devruns::start_request(wf_id, ctx.clone(), &[], "r2");
         assert!(
-            !dev_start
+            dev_start
                 .capabilities
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
                 .any(|c| c == CAPABILITY_READS_STAGES),
-            "{wf_id} must not advertise reads_stages"
+            "{wf_id} advertises reads_stages"
         );
     }
 
-    // B3: Debug/coding and requirements decision mappers halt on non-empty `reads_stages`.
+    // B3: Debug/coding pass valid `reads_stages` to the step and halt on invalid ones; the
+    // requirements mapper halts on any.
     let d_with_reads = directive_for(1, "step", Role::Developer, &["read"], &["prior"]);
     assert!(matches!(
         crate::brain_devruns::decision(Decision::Execute(d_with_reads.clone())),
+        tamma_workflows::devruns::DevDecision::Execute { reads_stages, .. }
+            if reads_stages == ["prior"]
+    ));
+    let d_reads_itself = directive_for(1, "step", Role::Developer, &["read"], &["step"]);
+    assert!(matches!(
+        crate::brain_devruns::decision(Decision::Execute(d_reads_itself)),
         tamma_workflows::devruns::DevDecision::Halt { code, .. }
-            if code == "unsupported_reads_stages"
+            if code == "inputs.invalid_reads_stages"
     ));
     assert!(matches!(
         crate::brain_requirements::decision(Decision::Execute(d_with_reads.clone())),
@@ -727,4 +734,93 @@ async fn failed_local_output_save_fails_the_step_instead_of_leaving_stale_output
     });
     assert_eq!(out2.status, CallStatus::Failed);
     assert_eq!(out2.note.as_deref(), Some("step.failed"));
+}
+
+/// Issue cycle: a review that asks for changes, then a check gate that fails, each send the
+/// work back; the next step that names their stage reads why (the review's issues, the
+/// failed check's output), and nothing of it goes into the receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_or_a_failed_check_that_sends_the_issue_cycle_back_reaches_the_next_prompt() {
+    let w = world().await;
+    let base = w.executor("#46");
+    let mut row = base.workflow.clone().unwrap();
+    row.params["test_command"] = json!(["false"]);
+    row.params["confirmed_commands"] = json!([["false"]]);
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = std::fs::canonicalize(tmp.path()).unwrap();
+    std::fs::write(
+        wt.join("package.json"),
+        r#"{"scripts":{"test":"node t.js"}}"#,
+    )
+    .unwrap();
+    let exec = DaemonExecutor::new(
+        Some(w.hub.clone()),
+        Some(wt.clone()),
+        Arc::downgrade(&w.wf),
+        Some(row),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    exec.worktree.set(wt).unwrap();
+    let cancel = CancellationToken::new();
+    let run = |d: &StepDirective| {
+        tokio::task::block_in_place(|| {
+            exec.execute(
+                &StepContext {
+                    run_id: "run-sent-back",
+                    depth: 0,
+                    directive: d,
+                    cancel: &cancel,
+                },
+                &d.exact_calls[0],
+            )
+        })
+    };
+    let fix_prompt = |seq: u32, reads: &str| {
+        let seen = Arc::new(Mutex::new(String::new()));
+        let seen_c = Arc::clone(&seen);
+        w.account.next_turn_from(move |req| {
+            *seen_c.lock().unwrap() = req.input.clone();
+            reply("fixed".into())
+        });
+        let fix = directive_for(seq, "fix", Role::Developer, &["read", "edit"], &[reads]);
+        let out = run(&fix);
+        assert_eq!(out.status, CallStatus::Succeeded, "{:?}", out.note);
+        let prompt = seen.lock().unwrap().clone();
+        prompt
+    };
+
+    // The review asks for changes.
+    w.account.next_turn_from(|_| {
+        reply(
+            json!({"issues": [{"severity": "blocking", "file": "src/total.rs", "line": "3",
+                "issue": "REVIEW-SAYS validate the total before saving", "fix": "check it"}],
+                "summary": {"decision": "REQUEST_CHANGES", "text": "One blocking issue."}})
+            .to_string(),
+        )
+    });
+    let review = directive_for(1, "review", Role::Reviewer, &["read"], &[]);
+    let out = run(&review);
+    assert_eq!(out.status, CallStatus::NeedsRevision, "{:?}", out.note);
+    let prompt = fix_prompt(2, "review");
+    assert!(
+        prompt.contains("REVIEW-SAYS validate the total before saving"),
+        "{prompt}"
+    );
+
+    // The check gate fails: its result is saved and the next fix reads it.
+    let mut gate = directive_for(3, "verify", Role::Tester, &[], &[]);
+    gate.exact_calls = vec![ExactCall::VerifyGate {
+        gate_id: "verify".into(),
+        required_checks: vec!["test".into()],
+        checks: vec![],
+    }];
+    let out = run(&gate);
+    assert_eq!(out.status, CallStatus::NeedsRevision, "{:?}", out.note);
+    assert!(out.note.as_deref().is_none_or(|n| !n.contains("test:")));
+    let prompt = fix_prompt(4, "verify");
+    assert!(
+        prompt.contains("\"status\": \"needs_revision\"")
+            && prompt.contains("\"tests_passed\": false"),
+        "{prompt}"
+    );
 }

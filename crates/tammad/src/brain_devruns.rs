@@ -109,10 +109,20 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
 /// which keeps it in memory only.
 pub(crate) fn decision(d: Decision) -> DevDecision {
     match d {
-        Decision::Execute(step) if !step.reads_stages.is_empty() => DevDecision::Halt {
-            code: "unsupported_reads_stages".into(),
-            message: "Tamma AI asked for reads_stages in a debug or coding run.".into(),
-        },
+        // The stages the step reads are checked here; their results are read on this computer
+        // when the step runs (an editing step stops without them).
+        Decision::Execute(step)
+            if tamma_workflows::cloud_inputs::validate_reads_stages(
+                &step.stage_id,
+                &step.reads_stages,
+            )
+            .is_err() =>
+        {
+            DevDecision::Halt {
+                code: "inputs.invalid_reads_stages".into(),
+                message: "Tamma AI named stages this step cannot read.".into(),
+            }
+        }
         Decision::Execute(step) => DevDecision::Execute {
             stage_id: step.stage_id.clone(),
             step_seq: step.step_seq,
@@ -124,6 +134,7 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
                 ExactCall::FileIssue(f) => Some(crate::brain_exec::deferred_issue(f)),
                 _ => None,
             }),
+            reads_stages: step.reads_stages.clone(),
         },
         Decision::AwaitHuman(a) => DevDecision::Await(wait(&a)),
         Decision::Complete(s) => DevDecision::Complete {

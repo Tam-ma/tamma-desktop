@@ -814,6 +814,87 @@ fn held(conn: &Connection, row: &DevRunRow) -> Result<bool> {
 }
 const STOPPED_TURN_NOTE: &str = "The previous turn was stopped before it finished.";
 
+/// Keeps what a stage that wrote no document ended with (its receipt, notes, Tamma's own check
+/// output and the reply), so a step sent back by it reads why (`reads_stages`).
+fn keep_step_result(
+    facts: &mut Facts,
+    stage: &str,
+    step_seq: u32,
+    receipt: &StepReceipt,
+    reply: Option<&str>,
+) {
+    let body = json!({
+        "receipt": receipt,
+        "notes": facts.notes,
+        "checks": facts.last_test_output,
+        "lint": facts.last_lint_output,
+        "reply": reply.filter(|r| !r.trim().is_empty()),
+    });
+    let body = serde_json::to_string_pretty(&body).unwrap_or_default();
+    facts.step_results.insert(
+        stage.to_owned(),
+        store::StepResult {
+            step_seq,
+            body: cut_to(&body, store::MAX_STEP_RESULT),
+        },
+    );
+}
+
+/// The start of `text`, at most `max` bytes.
+fn cut_to(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n…[cut]", &text[..end])
+}
+
+/// An editing step that reads a stage with no saved result in this run.
+fn stage_results_missing(stage: &str, missing: &[String]) -> WorkflowError {
+    let missing: Vec<String> = missing
+        .iter()
+        .map(|s| crate::inputs::safe_stage_id(s))
+        .collect();
+    WorkflowError::coded(
+        tamma_core::ErrorCode::Conflict,
+        crate::inputs::STAGE_OUTPUT_MISSING,
+        format!(
+            "The {} step changes files and reads earlier stage(s) ({}) that have no saved result in this run.",
+            crate::inputs::safe_stage_id(stage),
+            missing.join(", ")
+        ),
+    )
+    .with_data(json!({
+        "code": crate::inputs::STAGE_OUTPUT_MISSING,
+        "stage": crate::inputs::safe_stage_id(stage),
+        "missing_stages": missing,
+    }))
+}
+
+/// The newest saved result of `stage` in a run: its newest document (a patch only when it has
+/// nothing else), or what it kept when it wrote none, whichever step is newer.
+fn newest_stage_result(all: &[LocalDoc], facts: &Facts, stage: &str) -> Option<(u32, String)> {
+    let doc = all
+        .iter()
+        .rev()
+        .find(|d| d.stage == stage && d.kind != DocKind::Patch.as_str())
+        .or_else(|| all.iter().rev().find(|d| d.stage == stage))
+        .map(|d| (d.step_seq, d.body.clone()));
+    let kept = facts
+        .step_results
+        .get(stage)
+        .map(|r| (r.step_seq, r.body.clone()));
+    match (doc, kept) {
+        (Some(d), Some(k)) if k.0 > d.0 => Some(k),
+        (Some(d), _) => Some(d),
+        (None, k) => k,
+    }
+    .filter(|(_, body)| !body.trim().is_empty())
+}
+
 /// The start of `text`, at most `max` bytes (a diff is read from its start).
 fn head(text: &str, max: usize) -> String {
     if text.len() <= max {
@@ -3278,6 +3359,9 @@ impl Workflows {
                 )?;
                 receipt.documents.push(summary);
             }
+            if docs.is_empty() {
+                keep_step_result(&mut facts, &stage, row.step_seq, &receipt, None);
+            }
             r.pending_receipt = Some(serde_json::to_string(&receipt)?);
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
@@ -3292,11 +3376,33 @@ impl Workflows {
     fn devrun_run_stage(&self, row: &DevRunRow) -> Result<Option<StepReceipt>> {
         // No model turn and no worktree change: the deferred findings are filed.
         if row.stage == super::file_issue::STAGE {
-            return self.devrun_file_issue(row).map(Some);
+            let receipt = self.devrun_file_issue(row)?;
+            // The filing's result is kept like a turn's, for a later step that reads it.
+            self.tx(|tx| {
+                let mut facts = store::data(tx, &row.run_id)?.facts;
+                keep_step_result(&mut facts, &row.stage, row.step_seq, &receipt, None);
+                store::save_facts(tx, &row.run_id, &facts)
+            })?;
+            return Ok(Some(receipt));
         }
         let kind = kind_of(row);
         let stage = row.stage.clone();
         let data = self.read(|c| store::data(c, &row.run_id))?;
+        // An editing step sent back must see why: it does not run without a saved result of
+        // every stage it reads (`reads_stages`), before anything here changes.
+        if stages::edits(kind, &stage) && !data.facts.reads_stages.is_empty() {
+            let all = self.read(|c| store::docs(c, &row.run_id))?;
+            let missing: Vec<String> = data
+                .facts
+                .reads_stages
+                .iter()
+                .filter(|st| newest_stage_result(&all, &data.facts, st).is_none())
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                return Err(stage_results_missing(&stage, &missing));
+            }
+        }
         let root = data
             .worktree
             .clone()
@@ -3523,6 +3629,7 @@ impl Workflows {
         let (documents, patch) = self.read(|c| {
             let all = store::docs(c, &row.run_id)?;
             let mut out = Vec::new();
+            let mut read = std::collections::BTreeSet::new();
             for (st, label, input) in wanted {
                 let doc = all
                     .iter()
@@ -3552,6 +3659,27 @@ impl Workflows {
                         &format!("{st}:{}", &d.sha256[..d.sha256.len().min(16)]),
                     );
                     out.push((effective_label, d.body));
+                    read.insert(*st);
+                }
+            }
+            // The stages the step names (`reads_stages`): the newest saved result of each one
+            // the list above did not already give. An editing step never gets here without
+            // them; a read-only step is told which are missing.
+            for st in &facts.reads_stages {
+                if read.contains(st.as_str()) {
+                    continue;
+                }
+                let label = format!("Result of the earlier stage `{st}`");
+                match newest_stage_result(&all, &facts, st) {
+                    Some((seq, body)) => {
+                        available.insert(InputKind::StageResult);
+                        set.add(InputKind::StageResult, &format!("{st}:{seq}"));
+                        out.push((label, body));
+                    }
+                    None => out.push((
+                        label,
+                        "NOT AVAILABLE (this stage has no saved result in this run).".into(),
+                    )),
                 }
             }
             let patch = all
@@ -4000,6 +4128,9 @@ impl Workflows {
                             .collect();
                     }
                 }
+            }
+            if parsed.documents.is_empty() {
+                keep_step_result(&mut facts, &stage, row.step_seq, &receipt, Some(&reply.raw));
             }
             r.pending_receipt = Some(serde_json::to_string(&receipt)?);
             r.updated_at_ms = now_ms;
@@ -6260,7 +6391,9 @@ impl Workflows {
                     round,
                     brain_role,
                     file_issue,
+                    reads_stages,
                 } => {
+                    data.facts.reads_stages = reads_stages;
                     // A `file_issue` step's call stays in memory, like a server brief,
                     // scrubbed for posting: the card's question and the post use the same text.
                     match file_issue {
@@ -10279,6 +10412,7 @@ mod tests {
                 round: 0,
                 brain_role: None,
                 file_issue: None,
+                reads_stages: Vec::new(),
             },
         ] {
             assert!(

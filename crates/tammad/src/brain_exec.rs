@@ -1888,6 +1888,34 @@ impl DaemonExecutor {
     }
 }
 
+/// The local result of a step the app runs itself, kept for later steps' `reads_stages`: a
+/// check gate's outcome with Tamma's own check output, or the issue filed. `None` for a call
+/// whose result is kept elsewhere (a provider turn keeps its reply) or has none to read.
+fn app_step_result(call: &ExactCall, outcome: &CallOutcome, check_output: &str) -> Option<String> {
+    let status = match outcome.status {
+        CallStatus::Succeeded => "succeeded",
+        CallStatus::NeedsRevision => "needs_revision",
+        CallStatus::Failed => "failed",
+        CallStatus::Blocked => "blocked",
+    };
+    let value = match call {
+        ExactCall::VerifyGate { .. } => serde_json::json!({
+            "status": status,
+            "note": outcome.note,
+            "tests_passed": outcome.tests_passed,
+            "lint_passed": outcome.lint_passed,
+            "checks": check_output,
+        }),
+        ExactCall::FileIssue(_) => serde_json::json!({
+            "status": status,
+            "note": outcome.note,
+            "filed_issue": outcome.filed_issue,
+        }),
+        _ => return None,
+    };
+    serde_json::to_string_pretty(&value).ok()
+}
+
 fn reads_stages_error_reason(e: &tamma_workflows::WorkflowError) -> &'static str {
     match e.stable_code() {
         Some(tamma_workflows::inputs::STAGE_OUTPUT_MISSING) => "inputs.stage_missing",
@@ -3187,6 +3215,28 @@ Return a JSON object with:
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
             ExactCall::FileIssue(f) => self.file_issue(ctx, f),
         };
+        if let (Some(w), Some(wf), Some(text)) = (
+            self.workflows.upgrade(),
+            self.workflow.as_ref(),
+            app_step_result(call, &outcome, &delivery.check_output),
+        ) {
+            // An app-run step's result is kept like a turn's, so a later step that names its
+            // stage in `reads_stages` (a fix sent back by failed checks) reads why.
+            if let Err(e) = w.keep_cloud_output(
+                wf,
+                ctx.run_id,
+                ctx.directive.role.as_str(),
+                &ctx.directive.stage_id,
+                ctx.directive.step_seq,
+                &text,
+            ) {
+                tracing::warn!(
+                    error = %e,
+                    stage = %ctx.directive.stage_id,
+                    "could not save the app-run step's local result"
+                );
+            }
+        }
         if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
             let status_str = match outcome.status {
                 CallStatus::Succeeded => "succeeded",

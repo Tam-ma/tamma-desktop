@@ -190,6 +190,11 @@ pub enum DevDecision {
         /// `file_issue` steps: what to file (the cell's exact call, or the local deferral).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_issue: Option<crate::deferred_issue::DeferredIssue>,
+        /// The earlier stages whose newest saved result this step reads (`StepDirective.reads_stages`
+        /// on Tamma AI; the stage that sent the work back on the local engine). An editing step
+        /// stops when one of them has no saved result.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reads_stages: Vec<String>,
     },
     Await(ReqWait),
     /// `body` is the server's `complete` body (document hashes, the coding result).

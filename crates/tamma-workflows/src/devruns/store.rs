@@ -469,6 +469,17 @@ pub struct ApprovedRedChange {
     pub reason: String,
 }
 
+/// What a stage that wrote no document of its own keeps, so a later step that names the stage
+/// in `reads_stages` still reads why it ended as it did (its receipt, notes and checks).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepResult {
+    pub step_seq: u32,
+    pub body: String,
+}
+
+/// The most of one [`StepResult`] kept.
+pub const MAX_STEP_RESULT: usize = 16 * 1024;
+
 /// What a run keeps on this computer besides its documents: the closed values the UI shows
 /// and the local text the next stages need. Never sent, never in events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -502,6 +513,13 @@ pub struct Facts {
     /// The current step's brief (from the policy that runs the run).
     #[serde(default)]
     pub brief: String,
+    /// The earlier stages the current step reads (see `DevDecision::Execute::reads_stages`).
+    /// Stage ids only; the results stay in `dev_run_docs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads_stages: Vec<String>,
+    /// The newest [`StepResult`] of each stage that wrote no document, by stage id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub step_results: std::collections::BTreeMap<String, StepResult>,
     /// The tail of Desktop's last test run (local; the next prompt and a debug hand-off read it).
     #[serde(default)]
     pub last_test_output: Option<String>,

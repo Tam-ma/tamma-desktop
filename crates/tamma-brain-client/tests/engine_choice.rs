@@ -854,7 +854,7 @@ async fn plain_full_and_lite_starts_including_chat_advertise_optional_max_turns_
 }
 
 #[tokio::test]
-async fn requirements_debug_and_coding_starts_omit_reads_stages_in_header_and_body() {
+async fn requirements_omits_and_debug_and_coding_declare_reads_stages_in_header_and_body() {
     use tamma_brain_client::protocol::{
         RunContext, RunOrigin, CAPABILITY_READS_STAGES, CLIENT_CAPABILITIES_HEADER,
     };
@@ -908,24 +908,28 @@ async fn requirements_debug_and_coding_starts_omit_reads_stages_in_header_and_bo
     for (idx, ((_, body), (_, headers))) in
         start_bodies.iter().zip(start_headers.iter()).enumerate()
     {
+        // Requirements reads no earlier stage; debug and coding steps sent back do.
+        let declared = idx > 0;
         let body_caps = body["capabilities"]
             .as_array()
             .expect("specialized start declares capabilities");
-        assert!(
-            !body_caps
+        assert_eq!(
+            body_caps
                 .iter()
                 .any(|c| c.as_str() == Some(CAPABILITY_READS_STAGES)),
-            "specialized start #{idx} must omit reads_stages from body: {body}"
+            declared,
+            "specialized start #{idx} reads_stages in body: {body}"
         );
         let caps_hdr = headers
             .get(CLIENT_CAPABILITIES_HEADER)
             .map(String::as_str)
             .unwrap_or_default();
-        assert!(
-            !caps_hdr
+        assert_eq!(
+            caps_hdr
                 .split(',')
                 .any(|c| c.trim() == CAPABILITY_READS_STAGES),
-            "specialized start #{idx} must omit reads_stages from header: {caps_hdr}"
+            declared,
+            "specialized start #{idx} reads_stages in header: {caps_hdr}"
         );
     }
 }
