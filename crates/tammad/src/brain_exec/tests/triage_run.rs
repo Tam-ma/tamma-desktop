@@ -284,6 +284,36 @@ impl World {
         self.executor_for(row, reference)
     }
 
+    /// [`Self::executor`] without pre-populating `exec.worktree`, backed by a real Git repository
+    /// so `ensure_worktree` can actually create a managed worktree when a step requires one.
+    pub(super) fn executor_without_worktree(&self) -> (Arc<DaemonExecutor>, PathBuf) {
+        if !self.checkout.join(".git").exists() {
+            let run = |args: &[&str]| {
+                let st = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&self.checkout)
+                    .status()
+                    .expect("git");
+                assert!(st.success(), "git {args:?} failed");
+            };
+            run(&["init", "-q", "-b", "main"]);
+            run(&["config", "user.email", "test@example.com"]);
+            run(&["config", "user.name", "Test"]);
+            run(&["add", "-A"]);
+            run(&["commit", "-qm", "init"]);
+        }
+        let mut row = self.work();
+        row.params["repo_path"] = json!(self.checkout.to_string_lossy());
+        let exec = DaemonExecutor::new(
+            Some(self.hub.clone()),
+            Some(self.checkout.clone()),
+            Arc::downgrade(&self.wf),
+            Some(row),
+            self.pids.clone(),
+        );
+        (Arc::new(exec), self.checkout.clone())
+    }
+
     fn executor_for(&self, row: WorkflowRow, reference: &str) -> Arc<DaemonExecutor> {
         let exec = DaemonExecutor::new(
             Some(self.hub.clone()),

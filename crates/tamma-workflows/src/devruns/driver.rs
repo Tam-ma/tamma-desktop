@@ -1381,7 +1381,7 @@ impl Workflows {
             lock(&self.dev_file_issues).remove(&id);
         } else {
             // A spawn retried after this child stopped short goes on from where it is.
-            self.devrun_drive(&id)?;
+            self.recorded_drive(&id, || self.devrun_drive(&id))?;
         }
         let row = self.read(|c| store::load(c, &id))?;
         if row.status == status::ACTIVE {
@@ -1392,7 +1392,12 @@ impl Workflows {
         if row.status == status::HALTED
             && matches!(
                 row.outcome_code.as_deref(),
-                Some("step_lost" | "run_token_rejected" | "protocol_error")
+                Some(
+                    "step_lost"
+                        | "run_token_rejected"
+                        | "protocol_error"
+                        | "workflow_not_available"
+                )
             )
         {
             return Err(WorkflowError::coded(
@@ -1584,7 +1589,7 @@ impl Workflows {
     pub(crate) fn kick_devrun(&self, run_id: &str) {
         if self.has_kicker() {
             self.kick(run_id);
-        } else if let Err(e) = self.devrun_drive(run_id) {
+        } else if let Err(e) = self.recorded_drive(run_id, || self.devrun_drive(run_id)) {
             tracing::warn!(run_id, error = %e, "devrun drive failed");
         }
     }
@@ -1790,6 +1795,21 @@ impl Workflows {
                     return Ok(row.status);
                 }
                 Ok(advance) => self.devrun_apply(run_id, advance)?,
+                Err(e) if e.stable_code() == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE) => {
+                    self.devrun_apply(
+                        run_id,
+                        DevAdvance {
+                            token,
+                            decision: DevDecision::Halt {
+                                code: "workflow_not_available".into(),
+                                message: crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE.into(),
+                            },
+                            remote_run_id: None,
+                            stale: false,
+                        },
+                    )?;
+                    return Ok(status::HALTED.into());
+                }
                 Err(e) => {
                     self.devrun_error(&row, &e)?;
                     return Ok(row.status);
@@ -6525,10 +6545,33 @@ impl Workflows {
                         row.waiting_for = "none".into();
                         row.wait = None;
                         row.outcome_code = Some(code.clone());
+                        if code == "workflow_not_available" {
+                            row.last_error =
+                                Some(crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE.into());
+                            data.facts.last_error_code =
+                                Some(crate::inputs::WORKFLOW_NOT_AVAILABLE.into());
+                        }
                         let ty = if cancelled { "DEVRUN.RUN.CANCELLED" } else { "DEVRUN.RUN.HALTED" };
                         devrun_event(tx, ty, &row, json!({"code": code}))?;
                         if !cancelled {
-                            thread_note(tx, &row, "The run stopped before it finished.", &now)?;
+                            let parent_will_stop = code == "workflow_not_available"
+                                && row.parent_run_id.is_none()
+                                && !row
+                                    .work_stage
+                                    .as_deref()
+                                    .is_some_and(|s| s.starts_with("child/"))
+                                && row.work_workflow_id.as_deref().is_some_and(|id| {
+                                    crate::engine::load_workflow(tx, id)
+                                        .is_ok_and(|w| crate::orc::orc_run(&w))
+                                });
+                            if !parent_will_stop {
+                                let note = if code == "workflow_not_available" {
+                                    crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE
+                                } else {
+                                    "The run stopped before it finished."
+                                };
+                                thread_note(tx, &row, note, &now)?;
+                            }
                         }
                         after = wake;
                     }

@@ -1075,6 +1075,7 @@ async fn a_pending_handshake_denial_on_a_held_call_is_written_before_it_is_answe
             cancel: CancellationToken::new(),
             confined_turn,
             inherited_env: Default::default(),
+            step_scope: StepToolScope::legacy_unscoped_for_tests(),
         }
     };
     let request = ApprovalRequest {
@@ -1157,6 +1158,7 @@ async fn a_held_call_with_the_store_closed_is_denied_and_warns_that_no_row_was_w
         cancel: CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
         inherited_env: Default::default(),
+        step_scope: StepToolScope::legacy_unscoped_for_tests(),
     };
     let request = ApprovalRequest {
         request_id: "r-bash".into(),
@@ -1207,6 +1209,7 @@ async fn a_held_call_whose_decision_cannot_be_saved_is_denied_and_says_its_denia
         cancel: CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
         inherited_env: Default::default(),
+        step_scope: StepToolScope::legacy_unscoped_for_tests(),
     };
     // Above the dial unconfined: the person would be asked, and the ask is a commit.
     let request = ApprovalRequest {

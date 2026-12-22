@@ -151,12 +151,19 @@ fn the_full_brains_tool_names_map_to_the_same_permissions_as_the_lite_ones() {
         ]
     );
     // Anything else still fails closed.
-    for name in ["GREP", "rm", "webfetch", "Task", "git.push"] {
+    for name in ["GREP", "rm", "webfetch", "Task", "not_a_real_tool"] {
         assert!(
-            TurnPermissions::for_call(Role::Planner, &tools(&[name])).is_none(),
+            matches!(
+                TurnPermissions::for_call(Role::Planner, &tools(&[name])),
+                Err(tamma_workflows::brain_tools::ToolAllowlistError::UnknownTool { .. })
+            ),
             "{name}"
         );
     }
+    assert!(matches!(
+        TurnPermissions::for_call(Role::Planner, &tools(&["secret_rotate"])),
+        Err(tamma_workflows::brain_tools::ToolAllowlistError::NoToolYet { .. })
+    ));
 }
 
 /// R4-P1: End-to-end Lite `plan` directive (`allowed_tools: ["read_file", "search"]`) through
@@ -440,6 +447,7 @@ async fn held_write_without_worktree_never_allows_original_checkout_and_enforces
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
         inherited_env: Default::default(),
+        step_scope: StepToolScope::legacy_unscoped_for_tests(),
     };
     let gate = ApprovalGate::new();
     let (dec, may_change) = planner_handler.decide_outside_allowlist(&req, &violation, &gate);
@@ -467,6 +475,7 @@ async fn held_write_without_worktree_never_allows_original_checkout_and_enforces
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
         inherited_env: Default::default(),
+        step_scope: StepToolScope::legacy_unscoped_for_tests(),
     };
     let gate2 = ApprovalGate::new();
     let (dec2, may_change2) = impl_handler.decide_outside_allowlist(&req, &violation, &gate2);
@@ -542,6 +551,7 @@ async fn non_writing_steps_verify_and_self_review_deny_edits_even_in_worktree_at
             cancel: tokio_util::sync::CancellationToken::new(),
             confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
             inherited_env: Default::default(),
+            step_scope: StepToolScope::legacy_unscoped_for_tests(),
         });
         let exec = TurnExecutionContext::default().with_approvals(handler);
 
@@ -627,6 +637,7 @@ async fn held_edit_preserves_matrix_action_and_strictest_level_across_targets() 
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
         inherited_env: Default::default(),
+        step_scope: StepToolScope::legacy_unscoped_for_tests(),
     };
     let violation = AllowlistViolation {
         tool_name: "Edit".into(),
@@ -788,6 +799,7 @@ async fn held_tool_call_end_to_end_on_realistic_repo_reports_against_100ms_targe
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
         inherited_env: Default::default(),
+        step_scope: StepToolScope::legacy_unscoped_for_tests(),
     });
     let exec = tamma_providers::driver::TurnExecutionContext::default().with_approvals(handler);
 
@@ -1000,6 +1012,7 @@ async fn driver_to_decision_on_15k_file_repo_reports_against_100ms_target() {
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
         inherited_env: Default::default(),
+        step_scope: StepToolScope::legacy_unscoped_for_tests(),
     });
     let exec = tamma_providers::driver::TurnExecutionContext::default().with_approvals(handler);
 
@@ -1140,6 +1153,7 @@ async fn held_tool_call_sqlite_contention_never_delays_an_allow_and_refusals_sti
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
         inherited_env: Default::default(),
+        step_scope: StepToolScope::legacy_unscoped_for_tests(),
     });
     let exec = TurnExecutionContext::default().with_approvals(handler);
     let empty_allowlist: Vec<String> = Vec::new();
@@ -1258,6 +1272,7 @@ async fn held_tool_call_slow_audit_insert_never_delays_an_automatic_allow() {
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
         inherited_env: Default::default(),
+        step_scope: StepToolScope::legacy_unscoped_for_tests(),
     });
     let exec = TurnExecutionContext::default().with_approvals(handler);
     let empty_allowlist: Vec<String> = vec![];
@@ -1506,6 +1521,7 @@ async fn driver_to_decision_on_tracked_15k_repo_with_pinned_cargo_check_is_recor
             cancel: tokio_util::sync::CancellationToken::new(),
             confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
             inherited_env: Default::default(),
+            step_scope: StepToolScope::legacy_unscoped_for_tests(),
         });
         let exec = TurnExecutionContext::default().with_approvals(handler);
 
@@ -1641,6 +1657,7 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
             cancel: tokio_util::sync::CancellationToken::new(),
             confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
             inherited_env: Default::default(),
+            step_scope: StepToolScope::legacy_unscoped_for_tests(),
         });
         let exec = TurnExecutionContext::default()
             .with_approval_timeout(Duration::from_millis(75))
@@ -1757,6 +1774,7 @@ async fn held_early_denials_are_written_before_they_are_answered() {
         cancel,
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
         inherited_env: Default::default(),
+        step_scope: StepToolScope::legacy_unscoped_for_tests(),
     };
     let call = |tool: &str| {
         (

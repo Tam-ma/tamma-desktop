@@ -19,6 +19,7 @@
 
 pub mod approval_memory;
 pub mod asked;
+pub mod brain_tools;
 pub mod canonical;
 mod check_pin;
 pub mod cloud_inputs;
@@ -63,6 +64,7 @@ pub mod orc;
 pub mod orch_tools;
 pub mod policy;
 pub mod ports;
+pub mod processes;
 pub mod proofs;
 pub mod provider_health;
 pub mod read_only_watch;

@@ -110,6 +110,91 @@ pub fn parse_proc_stat(text: &str) -> Option<(u32, ProcStartTime)> {
     Some((ppid, ProcStartTime(starttime)))
 }
 
+/// Whether a `/proc/<pid>/stat` line says the process is a zombie (state `Z`): it has ended and
+/// waits for its parent to collect it. `None` when the line does not parse.
+pub fn parse_proc_stat_zombie(text: &str) -> Option<bool> {
+    let rparen = text.rfind(')')?;
+    let state = text.get(rparen + 1..)?.split_whitespace().next()?;
+    Some(state == "Z")
+}
+
+/// Whether `pid` is a zombie, from `/proc/<pid>/stat`; `None` when it cannot be read.
+#[cfg(target_os = "linux")]
+pub(super) fn is_zombie(pid: u32) -> Option<bool> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_zombie(&text)
+}
+
+/// The process id (field 1), process group (field 5) and whether the process is a zombie, from
+/// a `/proc/<pid>/stat` line. `None` when the line does not parse.
+pub fn parse_proc_stat_member(text: &str) -> Option<(u32, u32, bool)> {
+    let pid = text.split_whitespace().next()?.parse::<u32>().ok()?;
+    let rparen = text.rfind(')')?;
+    let mut fields = text.get(rparen + 1..)?.split_whitespace();
+    let state = fields.next()?;
+    let group = fields.nth(1)?.parse::<u32>().ok()?;
+    Some((pid, group, state == "Z"))
+}
+
+/// The processes of group `group` that are not zombies (a zombie runs no code), from the
+/// `/proc/<pid>/stat` text of every process. `None` when the listing or a read failed, or a
+/// line does not parse: the OS did not say. A process that ended before its line was read
+/// (`NotFound`, or `ESRCH` from one that was exiting) is not a member. The listing is not one
+/// snapshot: a process can start or end while it is read.
+pub fn live_group_members<I>(stats: I, group: u32) -> Option<Vec<u32>>
+where
+    I: IntoIterator<Item = std::io::Result<String>>,
+{
+    let mut members = Vec::new();
+    for stat in stats {
+        let text = match stat {
+            Ok(text) => text,
+            Err(e) if ended_while_read(&e) => continue,
+            Err(_) => return None,
+        };
+        let (pid, in_group, zombie) = parse_proc_stat_member(&text)?;
+        if in_group == group && !zombie {
+            members.push(pid);
+        }
+    }
+    Some(members)
+}
+
+/// Whether a read of `/proc/<pid>/stat` failed because the process ended: `NotFound`, or
+/// `ESRCH` (no such process), which Rust does not map to `NotFound`.
+fn ended_while_read(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32) {
+        return true;
+    }
+    e.kind() == std::io::ErrorKind::NotFound
+}
+
+/// [`live_group_members`] over `/proc`.
+#[cfg(target_os = "linux")]
+pub(super) fn group_members(group: u32) -> Option<Vec<u32>> {
+    let dir = std::fs::read_dir("/proc").ok()?;
+    let stats = dir.filter_map(|entry| match entry {
+        Err(e) => Some(Err(e)),
+        Ok(entry) => {
+            let name = entry.file_name();
+            let pid = name.to_str()?;
+            pid.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| std::fs::read_to_string(format!("/proc/{pid}/stat")))
+        }
+    });
+    live_group_members(stats, group)
+}
+
+/// This boot's id (`/proc/sys/kernel/random/boot_id`); `None` when it cannot be read.
+#[cfg(target_os = "linux")]
+pub(super) fn boot_id() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
 /// Parses effective UID (second column of `Uid:`) from `/proc/<pid>/status`.
 pub fn parse_proc_status_uid(text: &str) -> Option<u32> {
     for line in text.lines() {

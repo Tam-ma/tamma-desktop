@@ -82,6 +82,8 @@ fn nothing_runs_by_itself_until_the_tutorial_is_finished() {
     // `project.repos.record` is Tamma's own bookkeeping (owner ruling on #947). It writes only
     // Tamma's own rows for one project, never a file or a repository, and every path it keeps
     // is re-checked against the project root, so it never asks, before the tutorial or after.
+    // A second: `process.stop.recorded` stops only a process Tamma started and recorded, matched
+    // by its id and start time (owner dial on #958: stopping Tamma's own never asks).
     assert_eq!(
         reads,
         [
@@ -90,6 +92,8 @@ fn nothing_runs_by_itself_until_the_tutorial_is_finished() {
             "mcp.server.start",
             "mcp.servers.call",
             "mcp.servers.read",
+            "process.stop.recorded",
+            "project.processes.list",
             "project.repos.find",
             "project.repos.record",
             "worktree.status"

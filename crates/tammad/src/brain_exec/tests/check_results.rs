@@ -153,6 +153,18 @@ fn an_unattached_executor_cannot_supply_a_coding_child_completion_proof() {
     ));
     let shown = workflow_error(err);
     assert_eq!(shown.stable_code(), Some("TAMMA_AI.NO_WORKSPACE"));
+
+    let held = workflow_error(tamma_brain_client::BrainClientError::Api {
+        status: 409,
+        code: Some(tamma_brain_client::protocol::ErrorCode::WorkflowNotAvailable),
+        message: "server internal reason must not replace plain copy".into(),
+        retry_after_ms: None,
+    });
+    assert_eq!(held.stable_code(), Some("WORKFLOW.NOT_AVAILABLE"));
+    assert_eq!(held.to_string(), "This flow is not available yet.");
+    let held_code = workflow_error_code("WORKFLOW.NOT_AVAILABLE");
+    assert_eq!(held_code.stable_code(), Some("WORKFLOW.NOT_AVAILABLE"));
+    assert_eq!(held_code.to_string(), "This flow is not available yet.");
 }
 
 #[test]

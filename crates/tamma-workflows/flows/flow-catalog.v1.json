@@ -157,6 +157,167 @@
     },
     {
       "callable": true,
+      "description": "Lists the long-lived processes Tamma recorded for this project whose runs have ended. Reads Tamma's own registry and changes nothing.",
+      "floors": [
+        {
+          "max": 200,
+          "param": "max_processes"
+        }
+      ],
+      "group": {
+        "id": "platform-automation",
+        "title": "Tamma's own work and settings"
+      },
+      "id": "processes.list",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "kinds": {
+            "description": "The kinds of recorded long-lived processes to include.",
+            "items": {
+              "enum": [
+                "preview",
+                "browser",
+                "test_runner"
+              ]
+            },
+            "type": "array"
+          },
+          "max_processes": {
+            "description": "The most recorded processes to list in one pass.",
+            "maximum": 200,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kinds",
+          "max_processes"
+        ],
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "project.processes.list",
+      "mutating": false,
+      "outcomes": [
+        "listed"
+      ],
+      "roles": [],
+      "title": "List the processes Tamma recorded for the project"
+    },
+    {
+      "callable": true,
+      "description": "Asks each recorded leftover process to end, waits through the grace period, and ends any that remain after verifying process identity and boot.",
+      "floors": [
+        {
+          "max": 30000,
+          "param": "grace_ms"
+        },
+        {
+          "max": 5000,
+          "param": "kill_confirm_ms"
+        },
+        {
+          "max": 604800000,
+          "param": "unverifiable_max_age_ms"
+        },
+        {
+          "max": 3,
+          "param": "max_passes"
+        },
+        {
+          "max": 40000,
+          "param": "total_wait_ms"
+        }
+      ],
+      "group": {
+        "id": "platform-automation",
+        "title": "Tamma's own work and settings"
+      },
+      "id": "processes.stop",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "grace_ms": {
+            "description": "How long to wait after asking a process to end before ending it, in milliseconds.",
+            "maximum": 30000,
+            "minimum": 100,
+            "type": "integer"
+          },
+          "kill_after_grace": {
+            "description": "Whether to end a process that is still running after the grace period.",
+            "type": "boolean"
+          },
+          "kill_confirm_ms": {
+            "description": "How long to wait for a forced stop to take effect, in milliseconds.",
+            "maximum": 5000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_passes": {
+            "description": "How many list-and-stop passes one step may run.",
+            "maximum": 3,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "total_wait_ms": {
+            "description": "The longest all waits in one stop step may take together, in milliseconds.",
+            "maximum": 40000,
+            "minimum": 100,
+            "type": "integer"
+          },
+          "unverifiable_max_age_ms": {
+            "description": "How long an unverifiable record may stay open before closing unsignalled, in milliseconds.",
+            "maximum": 604800000,
+            "minimum": 3600000,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "grace_ms",
+          "kill_after_grace",
+          "kill_confirm_ms",
+          "unverifiable_max_age_ms",
+          "max_passes",
+          "total_wait_ms"
+        ],
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "process.stop.recorded",
+      "mutating": true,
+      "outcomes": [
+        "done"
+      ],
+      "roles": [],
+      "title": "Stop the processes Tamma's runs left behind"
+    },
+    {
+      "callable": true,
+      "description": "Reports counts of the leftover processes stopped, still running, or already gone. Changes nothing.",
+      "floors": [],
+      "group": {
+        "id": "platform-automation",
+        "title": "Tamma's own work and settings"
+      },
+      "id": "processes.report",
+      "inputs": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "project.processes.list",
+      "mutating": false,
+      "outcomes": [
+        "stopped",
+        "partial",
+        "nothing"
+      ],
+      "roles": [],
+      "title": "Report the processes Tamma stopped"
+    },
+    {
+      "callable": true,
       "description": "Reads the question text and decides which live sources and sections apply. Changes nothing.",
       "floors": [],
       "group": {
@@ -4851,6 +5012,9 @@
     "baseline": 1,
     "current": 2,
     "features": {
+      "action:processes.list": 2,
+      "action:processes.report": 2,
+      "action:processes.stop": 2,
       "action:repos.find": 1,
       "action:repos.record": 1,
       "action:repos.report": 1,
@@ -4870,6 +5034,7 @@
       "trigger:person-request": 1,
       "trigger:project-added": 1,
       "trigger:project-opened": 1,
+      "trigger:run-ended": 2,
       "trigger:thread-checkout": 1,
       "trigger:workflow-checkout": 1,
       "trigger_option:each_start_runs": 2
@@ -4919,6 +5084,10 @@
     {
       "id": "thread-checkout",
       "title": "A thread's checkout is made"
+    },
+    {
+      "id": "run-ended",
+      "title": "A run ended"
     },
     {
       "id": "chat-request",

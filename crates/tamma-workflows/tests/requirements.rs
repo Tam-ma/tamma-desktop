@@ -6683,3 +6683,132 @@ fn recovery_keeps_stricter_of_cached_and_refreshed_action_key_and_warns() {
     assert_eq!(reconcile_warns[0].payload["cachedActionKey"], "deploy.dev");
     assert_eq!(reconcile_warns[0].payload["chosenActionKey"], "deploy.dev");
 }
+
+#[test]
+fn workflow_not_available_halts_requirements_without_local_fallback_or_retry() {
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct ToggleHeldBrain {
+        held: AtomicBool,
+        starts: AtomicUsize,
+        fake: Arc<FakeBrain>,
+    }
+
+    impl RequirementsBackend for ToggleHeldBrain {
+        fn workflow_id(&self) -> &'static str {
+            "desktop-requirements"
+        }
+        fn engine(&self) -> &'static str {
+            "brain"
+        }
+        fn start(
+            &self,
+            run_id: &str,
+            ctx: &RunContext,
+            max_rounds: u32,
+            now: i64,
+        ) -> Result<Advance> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            if self.held.load(Ordering::SeqCst) {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE,
+                    tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE,
+                ));
+            }
+            self.fake.start(run_id, ctx, max_rounds, now)
+        }
+        fn next_step(
+            &self,
+            token: &str,
+            step_seq: u32,
+            stage_id: &str,
+            receipt: &ReqReceipt,
+            now: i64,
+        ) -> Result<Advance> {
+            self.fake.next_step(token, step_seq, stage_id, receipt, now)
+        }
+        fn respond(
+            &self,
+            run_id: &str,
+            token: &str,
+            wait_id: &str,
+            choice: &str,
+            answered_by: Option<&str>,
+            now: i64,
+        ) -> Result<Advance> {
+            self.fake
+                .respond(run_id, token, wait_id, choice, answered_by, now)
+        }
+        fn cancel(&self, token: &str) -> Result<Advance> {
+            self.fake.cancel(token)
+        }
+        fn active(&self, thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
+            self.fake.active(thread_id)
+        }
+    }
+
+    let h = Harness::new();
+    let model = Model::new();
+    let held = Arc::new(ToggleHeldBrain {
+        held: AtomicBool::new(true),
+        starts: AtomicUsize::new(0),
+        fake: FakeBrain::new(),
+    });
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 40);
+    wf.set_requirements_brain(held.clone());
+
+    let (work_id, run_id) = start(&wf, "Add an export flow");
+    let after = get(&wf, &run_id);
+    assert_eq!(after["status"], "halted", "{after}");
+    assert_eq!(
+        after["engine"], "brain",
+        "must not silently fall back to local: {after}"
+    );
+    assert_eq!(
+        after["last_error"], "This flow is not available yet.",
+        "{after}"
+    );
+    assert_eq!(held.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        wf.workflow_status(json!({"workflow_id": work_id})).unwrap()["status"],
+        "failed"
+    );
+
+    // Background resume must never retry a held requirements run.
+    wf.requirements_resume(json!({})).unwrap();
+    assert_eq!(
+        held.starts.load(Ordering::SeqCst),
+        1,
+        "requirements_resume must not retry a WORKFLOW.NOT_AVAILABLE run"
+    );
+
+    // Explicit Continue while the flow is STILL held tries once, halts again, and fails parent.
+    let still_held = wf
+        .workflow_resume(
+            json!({"workflow_id": work_id, "wait": true}),
+            "local:person",
+        )
+        .unwrap();
+    assert_eq!(held.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(get(&wf, &run_id)["status"], "halted");
+    assert_eq!(still_held["status"], "failed", "{still_held}");
+
+    // Once the flow is released, explicit Continue resets the halted run and advances cleanly.
+    held.held.store(false, Ordering::SeqCst);
+    let released = wf
+        .workflow_resume(
+            json!({"workflow_id": work_id, "wait": true}),
+            "local:person",
+        )
+        .unwrap();
+    assert_eq!(held.starts.load(Ordering::SeqCst), 3);
+    let after_release = get(&wf, &run_id);
+    assert_eq!(
+        after_release["status"], "active",
+        "Continue after release must advance the requirements run: {after_release} / {released}"
+    );
+    assert_eq!(after_release["engine"], "brain", "{after_release}");
+}

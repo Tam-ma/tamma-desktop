@@ -858,7 +858,7 @@ mod tests {
     #[test]
     fn shipped_catalog_is_exhaustive_and_clean() {
         let cat = shipped_catalog();
-        assert_eq!(cat.catalog_version, 5);
+        assert_eq!(cat.catalog_version, 6);
         // One descriptor per matrix action; the matrix's own test pins how many there are.
         assert_eq!(cat.descriptors.len(), shipped_matrix().actions.len());
         assert_eq!(validate_catalog(cat), Vec::<Violation>::new());
@@ -1074,7 +1074,9 @@ mod tests {
         // is decided on its own, as `mcp__<server>__<tool>`. The repository search of the shared
         // flow `project.repos.discover` is a read, and its record is Tamma's own bookkeeping
         // (owner ruling on #947): both level 0. Finding the checkout already made for a run or a
-        // thread (`worktree.status`, the worktree flow's first step) is a read too.
+        // thread (`worktree.status`, the worktree flow's first step) is a read too. So are the
+        // list and the stop of what Tamma itself recorded (owner's dial: stopping Tamma's own
+        // recorded things never asks).
         let mut reads = Vec::new();
         for desc in &cat.descriptors {
             let r = resolve_threshold(cat, &policy, &desc.key, 0);
@@ -1095,6 +1097,8 @@ mod tests {
                 "mcp.server.start",
                 "mcp.servers.call",
                 "mcp.servers.read",
+                "process.stop.recorded",
+                "project.processes.list",
                 "project.repos.find",
                 "project.repos.record",
                 "worktree.status"

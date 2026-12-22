@@ -31,6 +31,10 @@ pub const STAGE_OUTPUT_MISSING: &str = "WORKFLOW.STAGE_OUTPUT.MISSING";
 pub const STAGE_OUTPUT_TRUNCATED: &str = "WORKFLOW.STAGE_OUTPUT.TRUNCATED";
 /// Stable code when `reads_stages` is malformed (too many entries, duplicate, or self-reference).
 pub const INVALID_READS_STAGES: &str = "WORKFLOW.INPUT.INVALID_READS_STAGES";
+/// Stable code when the Brain gateway holds back a workflow (`WORKFLOW.NOT_AVAILABLE`).
+pub const WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
+/// Plain message shown when a requested workflow is held back (`WORKFLOW.NOT_AVAILABLE`).
+pub const WORKFLOW_NOT_AVAILABLE_MESSAGE: &str = "This flow is not available yet.";
 /// The event that describes one turn's input set.
 pub const EVENT: &str = "WORKFLOW.INPUTS.RECORDED";
 

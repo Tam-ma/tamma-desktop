@@ -51,6 +51,9 @@ fn init(repo: &Path) {
     git(repo, &["config", "user.email", "test@example.invalid"]);
     git(repo, &["config", "commit.gpgsign", "false"]);
     git(repo, &["config", "core.excludesFile", "/dev/null"]);
+    // No background gc or maintenance may rewrite `.git` while tests copy or inspect it.
+    git(repo, &["config", "gc.auto", "0"]);
+    git(repo, &["config", "maintenance.auto", "false"]);
 }
 
 struct Fx {
@@ -1143,6 +1146,7 @@ fn a_commit_never_starts_automatic_maintenance_or_its_hook() {
         let marker = fx.base.join("maintenance-ran");
         for (k, v) in [
             ("gc.auto", "1".to_owned()),
+            ("maintenance.auto", "true".to_owned()),
             ("gc.autoDetach", "false".to_owned()),
             ("maintenance.autoDetach", "false".to_owned()),
             (

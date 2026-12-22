@@ -19,6 +19,98 @@ use tamma_workflows::ports::{
     ToolCall,
 };
 
+/// A scripted OS for the recorded-process events: what each process id is now, and whether
+/// the boot can be read.
+#[derive(Debug, Default)]
+struct Processes {
+    seen: std::sync::Mutex<std::collections::HashMap<u32, tamma_workflows::processes::Seen>>,
+    no_boot: std::sync::atomic::AtomicBool,
+}
+
+impl tamma_workflows::processes::ProcessControl for Processes {
+    fn seen(&self, pid: u32) -> tamma_workflows::processes::Seen {
+        self.seen
+            .lock()
+            .unwrap()
+            .get(&pid)
+            .copied()
+            .unwrap_or(tamma_workflows::processes::Seen::Gone)
+    }
+    fn group_of(&self, pid: u32) -> Option<u32> {
+        Some(pid)
+    }
+    fn signal(
+        &self,
+        target: tamma_workflows::processes::Target,
+        _start: u64,
+        _signal: tamma_workflows::processes::Signal,
+    ) -> std::io::Result<()> {
+        self.seen
+            .lock()
+            .unwrap()
+            .insert(target.pid, tamma_workflows::processes::Seen::Gone);
+        Ok(())
+    }
+    fn wait_gone(&self, pid: u32, start: u64, _within: std::time::Duration) -> bool {
+        self.seen(pid).gone_for(start)
+    }
+    fn boot_id(&self) -> Option<String> {
+        (!self.no_boot.load(std::sync::atomic::Ordering::SeqCst)).then(|| "boot-1".into())
+    }
+    /// Every scripted process leads a group of its own, with no other member.
+    fn group_alive(&self, group: u32) -> Option<bool> {
+        Some(matches!(
+            self.seen(group),
+            tamma_workflows::processes::Seen::Alive(_)
+        ))
+    }
+    fn signal_group(
+        &self,
+        group: u32,
+        _signal: tamma_workflows::processes::Signal,
+    ) -> std::io::Result<()> {
+        self.seen
+            .lock()
+            .unwrap()
+            .insert(group, tamma_workflows::processes::Seen::Gone);
+        Ok(())
+    }
+    fn wait_group_gone(&self, group: u32, _within: std::time::Duration) -> bool {
+        self.group_alive(group) == Some(false)
+    }
+    fn group_started_since(&self, _group: u32, _start: u64) -> Option<bool> {
+        Some(true)
+    }
+    fn session_of(&self, _pid: u32) -> Option<u32> {
+        Some(1)
+    }
+    fn group_in_session(&self, _group: u32, session: u32) -> Option<bool> {
+        Some(session == 1)
+    }
+}
+
+/// Records what a run of project `proj` starts, as the engine's recorder does.
+struct ForRun(tamma_workflows::Workflows);
+
+impl tamma_core::long_lived::RecordSink for ForRun {
+    fn record(
+        &self,
+        spawned: &tamma_core::long_lived::Spawned,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        self.0
+            .record_process(
+                tamma_workflows::processes::ProcessOwner {
+                    project_id: "proj",
+                    workflow_id: "run-gone",
+                    thread_id: None,
+                },
+                spawned,
+            )
+            .unwrap()
+            .map(|held| Box::new(held) as Box<dyn std::any::Any + Send>)
+    }
+}
+
 /// The host's repository list: keeps every repository found.
 #[derive(Debug)]
 struct KeepsAll;
@@ -803,9 +895,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
     wf.set_repo_registry(Arc::new(KeepsAll));
     // A made-up flow, provided by the test (the app ships no definition).
-    wf.set_shared_flows(tamma_workflows::shared_flows::load_dir(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample-flows"),
-    ));
+    wf.set_shared_flows(common::sample_flows(&[]));
     wf.shared_flow_run(
         json!({"flow_id": "sample.repos.scan", "project_id": "proj", "trigger": "project-added", "wait": true}),
         "local:test",
@@ -820,6 +910,42 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         )
         .unwrap_err();
     assert_eq!(off.stable_code(), Some("WORKFLOW.SHARED_FLOW.DISABLED"));
+
+    // Recorded processes (#958): a record and its close; a program whose boot cannot be read
+    // is not recorded; a run's leftover is stopped (STOPPING, STOPPED, then the run's
+    // PROJECT.PROCESSES.STOPPED); one the OS cannot verify ages out a day later.
+    use tamma_core::long_lived::{recording, started};
+    use tamma_workflows::processes::{ProcessKind, Seen};
+    let os = Arc::new(Processes::default());
+    for pid in [4_191_901, 4_191_902, 4_191_903, 4_191_904] {
+        os.seen.lock().unwrap().insert(pid, Seen::Alive(111));
+    }
+    wf.set_process_control(os.clone());
+    let sink = Arc::new(ForRun(wf.clone()));
+    let record = |pid| recording(sink.clone(), || started(ProcessKind::Preview, pid, true));
+    drop(record(4_191_901));
+    os.no_boot.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(!record(4_191_902).is_recorded());
+    os.no_boot.store(false, std::sync::atomic::Ordering::SeqCst);
+    std::mem::forget(record(4_191_903));
+    std::mem::forget(record(4_191_904));
+    os.seen.lock().unwrap().insert(4_191_904, Seen::Unknown);
+    // The run ends with no stop flow provided (SHARED_FLOW.DEFINITION.UNAVAILABLE), then one is.
+    wf.drive("run-gone").unwrap_err();
+    wf.set_shared_flows(common::sample_flows(&[(
+        tamma_workflows::processes::STOP_FLOW,
+        &common::sample_stop(),
+    )]));
+    let stop = || {
+        wf.shared_flow_run(
+            json!({"flow_id": tamma_workflows::processes::STOP_FLOW, "project_id": "proj", "trigger": "person-request", "wait": true}),
+            "local:test",
+        )
+        .unwrap()
+    };
+    stop();
+    h.clock.advance(86_400_000);
+    stop();
 }
 
 #[test]
@@ -1123,8 +1249,22 @@ fn every_emitted_event_appends_to_a_real_store() {
         assert_eq!(p["project_id"], "proj", "{ty}: {p}");
     }
     assert_eq!(first("PROJECT.REPOS.DISCOVERED")["outcome"], "changed");
+    for ty in [
+        "PROJECT.PROCESS.RECORDED",
+        "PROJECT.PROCESS.CLOSED",
+        "PROJECT.PROCESS.NOT_RECORDED",
+        "PROJECT.PROCESS.STOPPING",
+        "PROJECT.PROCESS.STOPPED",
+        "PROJECT.PROCESS.AGED_OUT",
+        "PROJECT.PROCESSES.STOPPED",
+    ] {
+        let p = first(ty);
+        assert_eq!(p["project_id"], "proj", "{ty}: {p}");
+    }
     let off = first("SHARED_FLOW.DEFINITION.DISABLED");
     assert_eq!(off["flowId"], "broken.flow", "{off}");
+    let absent = first("SHARED_FLOW.DEFINITION.UNAVAILABLE");
+    assert_eq!(absent["trigger"], "run-ended", "{absent}");
 
     // Coverage: every event literal in the runtime source was produced by the scenario.
     let re = regex::Regex::new(r#""([A-Z][A-Z0-9_]*\.[A-Z][A-Z0-9_]*\.[A-Z][A-Z0-9_]*)""#).unwrap();
