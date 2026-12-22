@@ -89,17 +89,24 @@ pub(crate) struct Written {
     pub seen_seq: i64,
     /// The questions that were the person's to answer then ([`super::asks::with_person`]).
     pub waits: Vec<String>,
+    /// True when more than one wait was visible when the person began writing/editing, even if
+    /// intersecting with currently-open waits later reduces `waits` to one entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ambiguous_when_written: bool,
 }
 
 impl Written {
     fn now(conn: &Connection, project: &str) -> Result<Self> {
+        let waits = super::asks::with_person(conn, project)?;
+        let ambiguous_when_written = waits.len() > 1;
         Ok(Self {
             seen_seq: conn.query_row(
                 "SELECT COALESCE(MAX(seq), 0) FROM orc_messages WHERE project_id = ?1",
                 [project],
                 |r| r.get(0),
             )?,
-            waits: super::asks::with_person(conn, project)?,
+            waits,
+            ambiguous_when_written,
         })
     }
 
@@ -110,9 +117,35 @@ impl Written {
             return Ok(None);
         };
         let mut now = Self::now(conn, project)?;
+        let ambiguous = then.ambiguous_when_written || then.waits.len() > 1 || now.waits.len() > 1;
         now.seen_seq = now.seen_seq.min(then.seen_seq);
         now.waits.retain(|w| then.waits.contains(w));
+        now.ambiguous_when_written = ambiguous;
         Ok(Some(now))
+    }
+
+    fn encode_waits(&self) -> Result<String> {
+        if self.ambiguous_when_written {
+            Ok(serde_json::to_string(&json!({
+                "waits": self.waits,
+                "ambiguous": true,
+            }))?)
+        } else {
+            Ok(serde_json::to_string(&self.waits)?)
+        }
+    }
+
+    fn decode_waits(raw: &str) -> (Vec<String>, bool) {
+        if let Ok(waits) = serde_json::from_str::<Vec<String>>(raw) {
+            let ambiguous = waits.len() > 1;
+            return (waits, ambiguous);
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(raw) {
+            let waits: Vec<String> = serde_json::from_value(v["waits"].clone()).unwrap_or_default();
+            let ambiguous = v["ambiguous"] == true || waits.len() > 1;
+            return (waits, ambiguous);
+        }
+        (Vec::new(), false)
     }
 }
 
@@ -544,7 +577,7 @@ impl Workflows {
                 params![
                     queue_id, project, p.command_id, digest.as_str(), text, attachments, model,
                     options, principal, person, root_path, written.seen_seq,
-                    serde_json::to_string(&written.waits)?, now
+                    written.encode_waits()?, now
                 ],
             )?;
             queue_changed(tx, &project, &queue_id, "waiting")?;
@@ -583,7 +616,7 @@ impl Workflows {
                 bounded_chat_input(text, &[])?
             };
             let seen = Written::then(tx, &p.project_id, p.seen.as_deref())?;
-            let waits = seen.as_ref().map(|w| serde_json::to_string(&w.waits)).transpose()?;
+            let waits = seen.as_ref().map(Written::encode_waits).transpose()?;
             let n = tx.execute(
                 "UPDATE chat_queue SET text = ?3, seen_seq = COALESCE(?4, seen_seq),
                     seen_waits = COALESCE(?5, seen_waits), updated_at = ?6
@@ -816,11 +849,14 @@ impl Workflows {
                             author: r.get(7)?,
                             person: r.get(8)?,
                             root_path: r.get(9)?,
-                            written: Written {
-                                seen_seq: r.get(10)?,
-                                // Unreadable is nothing seen.
-                                waits: serde_json::from_str(&r.get::<_, String>(11)?)
-                                    .unwrap_or_default(),
+                            written: {
+                                let (waits, ambiguous_when_written) =
+                                    Written::decode_waits(&r.get::<_, String>(11)?);
+                                Written {
+                                    seen_seq: r.get(10)?,
+                                    waits,
+                                    ambiguous_when_written,
+                                }
                             },
                             started_run: r.get(12)?,
                             proposed: r.get(13)?,

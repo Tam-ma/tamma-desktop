@@ -469,13 +469,27 @@ class DevRunsStore {
     return daemon.request("daemon_call", { op });
   }
 
+  /**
+   * Whether `r` belongs to `projectId`'s main thread: legacy `orc:<project>` runs, or flow
+   * sub-thread runs (`wf-...`, its `workWorkflowId`, or its own `runId`), mirroring Rust's
+   * `narrates_to_project`.
+   */
+  private belongsToProjectThread(r: DevRun, projectId: string): boolean {
+    return (
+      r.threadId === `orc:${projectId}` ||
+      r.threadId === r.runId ||
+      (r.workWorkflowId !== null && r.threadId === r.workWorkflowId) ||
+      r.threadId.startsWith("wf-")
+    );
+  }
+
   /** The runs a project's thread shows: open ones, and ones that ended a short while ago. */
   inProject(projectId: string | null, now = Date.now()): DevRun[] {
     if (!projectId) return [];
     return this.runs.filter(
       (r) =>
         r.projectId === projectId &&
-        r.threadId === `orc:${projectId}` &&
+        this.belongsToProjectThread(r, projectId) &&
         !this.dismissed.includes(r.runId) &&
         (r.status === "active" || this.revealed.includes(r.runId) || now - r.updatedAtMs < ENDED_SHOWN_MS),
     );
@@ -539,7 +553,7 @@ class DevRunsStore {
     this.resumed.add(key);
     try {
       const op: DaemonOp = projectId
-        ? { op: "devruns_resume", project_id: projectId, thread_id: `orc:${projectId}` }
+        ? { op: "devruns_resume", project_id: projectId }
         : { op: "devruns_resume" };
       await this.call(op);
     } catch {

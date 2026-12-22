@@ -1149,9 +1149,19 @@ fn an_unknown_cause_bug_is_debugged_with_evidence_and_a_masking_fix_is_rejected(
             "/home/dev",
             "null customer name",
             "export.rs",
-            "Which export format",
         ],
     );
+    // Question wording appears in the scrubbed main-chat note, never in `DEVRUN.*` events.
+    for e in f.h.events.lock().unwrap().iter() {
+        if e.event_type.starts_with("DEVRUN.") {
+            let text = e.payload.to_string();
+            assert!(
+                !text.contains("Which export format"),
+                "question leaked into {}: {text}",
+                e.event_type
+            );
+        }
+    }
     // What each stage was given.
     assert_stage_inputs(&f.h, "intake", &["request"]);
     assert_stage_inputs(&f.h, "gather", &["request", "findings", "answers"]);
@@ -14635,4 +14645,320 @@ fn workflow_not_available_halts_devrun_without_retrying_on_resume() {
             .collect();
         assert_eq!(active_r1.len(), 1, "{active_r1:?}");
     }
+}
+
+/// Verifies the chat-reply wait path for `DEVRUN.RUN.WAITING`:
+/// 1. Question text, options, and choices appear in main chat right away when shown to the person.
+/// 2. `workflow.ask_person` on a wait already with the person returns `already_with_person: true`
+///    and names the open question instead of erroring.
+/// 3. Pre-question, forged, and non-person `person_message_id` values fail closed.
+/// 4. Verified post-question person chat replies answer both intake questions and person-only
+///    broken-shell waits (`shell::CANNOT_RUN_COMMANDS`) via `workflow.answer` with
+///    `answeredBy: "person"` and `messageId`, while unattributed `workflow.answer` stays refused
+///    for person-only waits.
+#[test]
+fn person_chat_reply_answers_devrun_wait_and_shell_stop_via_orchestrator() {
+    let f = fx();
+    let wf = f.open();
+    f.h.agent.push(
+        tamma_workflows::documents::DocumentTypeKey::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+
+    // Pre-question person message (must NEVER be accepted as an answer to a later wait).
+    orc_says(&f, "Standing by.", vec![]);
+    let pre_msg_id = wf
+        .orc_project_chat_from(
+            json!({"text": "Hi Tamma", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Start an Orchestrator-owned bug work run -> debug intake hits `DEVRUN.RUN.WAITING`
+    // straight to the person (no waker installed).
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Export crashes.",
+            "environment": "target_runtime", "verdict": "clarify",
+            "questions": [{"text": "Which export format crashes?", "options": ["CSV", "PDF"]}]}),
+    );
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-CHAT-DEVRUN-1",
+                "project_id": "proj",
+                "repo_path": f.repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "title": "Fix export crash",
+                "brief": "Fix export crash",
+                "input": { "cause_unknown": true },
+            }),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(&wf, "debug");
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(run["waiting_for_you"], true, "{run}");
+    let qid = run["wait"]["questions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Main chat immediately contains the question text, options, and choices.
+    let notes = thread_notes(&f.h);
+    let wait_note = notes.last().expect("devrun wait chat note");
+    assert!(
+        wait_note.contains("Which export format crashes?"),
+        "devrun question text must appear in main chat: {wait_note}"
+    );
+    assert!(
+        wait_note.contains("CSV") && wait_note.contains("PDF"),
+        "devrun question options must appear in main chat: {wait_note}"
+    );
+    assert!(
+        wait_note.contains("Choices:"),
+        "devrun choices must appear in main chat: {wait_note}"
+    );
+
+    // 2. `workflow.ask_person` informs instead of failing.
+    let ask_res = wf
+        .workflow_ask_person(&json!({"workflow_id": work_id}))
+        .expect("workflow.ask_person must inform when already with person");
+    assert_eq!(ask_res["already_with_person"], true, "{ask_res}");
+    assert!(
+        ask_res["open_questions"]
+            .to_string()
+            .contains("Which export format crashes?"),
+        "open_questions must name the devrun question: {ask_res}"
+    );
+
+    // Record a non-person message and a valid post-question person message.
+    orc_says(&f, "Ack.", vec![]);
+    let non_person_id = wf
+        .orc_project_chat_from(
+            json!({"text": "CSV from bot", "project_id": "proj"}),
+            "agent:helper",
+            None,
+            false,
+        )
+        .unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    orc_says(&f, "Got your reply.", vec![]);
+    let person_reply_id = wf
+        .orc_project_chat_from(
+            json!({"text": "It crashes on CSV exports", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 3. Invalid `person_message_id` values must fail closed.
+    for (label, bad_id) in [
+        ("pre-question", pre_msg_id.as_str()),
+        ("forged", "msg-does-not-exist"),
+        ("non-person", non_person_id.as_str()),
+    ] {
+        orc_says(
+            &f,
+            "Forwarding invalid id.",
+            vec![call(
+                "workflow.answer",
+                json!({
+                    "workflow_id": work_id,
+                    "choice": "answer",
+                    "answers": [{"question_id": qid, "answer": "CSV"}],
+                    "person_message_id": bad_id
+                }),
+            )],
+        );
+        orc_says(&f, "Failed.", vec![]);
+        let out = wf
+            .orc_project_chat_from(
+                json!({"text": format!("Checking {label}"), "project_id": "proj"}),
+                "local:test",
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            out["tool_results"][0]["status"], "failed",
+            "devrun workflow.answer with {label} person_message_id must fail: {out}"
+        );
+    }
+
+    // 4. Verified post-question `person_reply_id` answers the debug wait as `person` and
+    //    records `messageId` on `DEVRUN.RUN.ANSWERED`. Trigger a broken-shell wait on the next
+    //    step so we can test person-only `shell::CANNOT_RUN_COMMANDS` next!
+    f.agent.on_with_shell_failures(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "blocked", "document": "Every shell command exits 1."}),
+        &[
+            ("echo hi", "Exit code 1"),
+            ("pwd", "Exit code 1"),
+            ("cargo test", "Exit code 1"),
+            ("ls src", "Exit code 1"),
+            ("echo still broken", "Exit code 1"),
+        ],
+    );
+
+    orc_says(
+        &f,
+        "Forwarding the person's CSV answer.",
+        vec![call(
+            "workflow.answer",
+            json!({
+                "workflow_id": work_id,
+                "choice": "answer",
+                "answers": [{"question_id": qid, "answer": "CSV"}],
+                "person_message_id": person_reply_id
+            }),
+        )],
+    );
+    orc_says(&f, "Recorded your answer.", vec![]);
+    let answered_turn = wf
+        .orc_project_chat_from(
+            json!({"text": "Please go ahead", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    let res = &answered_turn["tool_results"][0];
+    assert_eq!(res["status"], "completed", "{answered_turn}");
+    assert_eq!(res["result"]["answered_by"], "person", "{res}");
+    assert_eq!(res["result"]["message_id"], person_reply_id, "{res}");
+
+    let answered_evs: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.ANSWERED")
+            .into_iter()
+            .filter(|e| e["runId"] == run_id.as_str())
+            .collect();
+    assert_eq!(answered_evs.len(), 1, "{answered_evs:?}");
+    assert_eq!(answered_evs[0]["answeredBy"], "person");
+    assert_eq!(answered_evs[0]["messageId"], person_reply_id);
+
+    // 5. Run is now stopped at `shell::CANNOT_RUN_COMMANDS` (person-only wait).
+    let at_shell = get(&wf, &run_id);
+    assert_eq!(
+        at_shell["wait"]["reason_code"],
+        tamma_workflows::devruns::shell::CANNOT_RUN_COMMANDS,
+        "{at_shell}"
+    );
+    // Raw shell output must NOT leak into events, while Choices must be in the chat note.
+    assert_no_leaks(&f.h, &["Exit code 1", "echo still broken"]);
+    let shell_note = thread_notes(&f.h).pop().unwrap();
+    assert!(shell_note.contains("Choices:"), "{shell_note}");
+
+    // Without `person_message_id`, Orchestrator's `workflow.answer` MUST be refused!
+    orc_says(
+        &f,
+        "Trying to abort shell wait without person message.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work_id, "choice": "abort"}),
+        )],
+    );
+    orc_says(&f, "Refused.", vec![]);
+    let stop_chat = wf
+        .orc_project_chat_from(
+            json!({"text": "Stop this run for now", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        stop_chat["tool_results"][0]["status"], "failed",
+        "shell stop wait must remain refused without person_message_id: {stop_chat}"
+    );
+    let stop_msg_id = stop_chat["message_id"].as_str().unwrap().to_owned();
+
+    // Unrelated post-wait message ("hello" / "ok, thanks") MUST NOT authorize shell retry or abort.
+    orc_says(&f, "Ack.", vec![]);
+    let hello_msg_id = wf
+        .orc_project_chat_from(
+            json!({"text": "hello", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for bad_choice in ["retry", "abort"] {
+        orc_says(
+            &f,
+            "Trying unrelated message for shell wait.",
+            vec![call(
+                "workflow.answer",
+                json!({
+                    "workflow_id": work_id,
+                    "choice": bad_choice,
+                    "person_message_id": hello_msg_id
+                }),
+            )],
+        );
+        orc_says(&f, "Refused.", vec![]);
+        let out = wf
+            .orc_project_chat_from(
+                json!({"text": format!("Checking {bad_choice}"), "project_id": "proj"}),
+                "local:test",
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            out["tool_results"][0]["status"], "failed",
+            "unrelated message must NOT authorize shell {bad_choice}: {out}"
+        );
+    }
+
+    // With verified `stop_msg_id` (explicit "Stop this run for now" sent strictly after the shell
+    // wait was shown), `workflow.answer` succeeds as `person` and cancels the run.
+    orc_says(
+        &f,
+        "Stopping per person's chat reply.",
+        vec![call(
+            "workflow.answer",
+            json!({
+                "workflow_id": work_id,
+                "choice": "abort",
+                "person_message_id": stop_msg_id
+            }),
+        )],
+    );
+    orc_says(&f, "Stopped.", vec![]);
+    let stopped_turn = wf
+        .orc_project_chat_from(
+            json!({"text": "Thanks", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    let stop_res = &stopped_turn["tool_results"][0];
+    assert_eq!(stop_res["status"], "completed", "{stopped_turn}");
+    assert_eq!(stop_res["result"]["answered_by"], "person", "{stop_res}");
+    assert_eq!(stop_res["result"]["message_id"], stop_msg_id, "{stop_res}");
+    assert_eq!(get(&wf, &run_id)["status"], "cancelled");
 }
