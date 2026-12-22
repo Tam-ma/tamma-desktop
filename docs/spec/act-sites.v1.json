@@ -422,7 +422,7 @@
       "file": "crates/tamma-brain-client/src/client.rs",
       "function": "<module>",
       "kind": "network",
-      "site": "use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};"
+      "site": "use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, ETAG, IF_NONE_MATCH};"
     },
     {
       "count": 1,
@@ -463,6 +463,22 @@
       "function": "build_http_with",
       "kind": "network",
       "site": "builder: reqwest::ClientBuilder,"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/client.rs",
+      "function": "get_catalog_once",
+      "kind": "network",
+      "site": "if status == reqwest::StatusCode::NOT_FOUND {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/client.rs",
+      "function": "get_catalog_once",
+      "kind": "network",
+      "site": "if status == reqwest::StatusCode::NOT_MODIFIED {"
     },
     {
       "count": 1,
@@ -812,6 +828,22 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-brain-client/src/store.rs",
+      "function": "clear_catalog",
+      "kind": "durable_state",
+      "site": "self.lock()?.execute(\"DELETE FROM workflow_catalog\", [])?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/store.rs",
+      "function": "delete_catalog",
+      "kind": "durable_state",
+      "site": "self.lock()?.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/store.rs",
       "function": "init",
       "kind": "durable_state",
       "site": "conn.execute("
@@ -846,6 +878,14 @@
       "file": "crates/tamma-brain-client/src/store.rs",
       "function": "migrate",
       "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/store.rs",
+      "function": "migrate",
+      "kind": "durable_state",
       "site": "conn.execute(ddl, [])?;"
     },
     {
@@ -871,6 +911,14 @@
       "function": "open_in_memory",
       "kind": "durable_state",
       "site": "Self::init(Connection::open_in_memory()?)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/store.rs",
+      "function": "save_catalog",
+      "kind": "durable_state",
+      "site": "self.lock()?.execute("
     },
     {
       "count": 1,
@@ -7479,6 +7527,22 @@
     },
     {
       "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "bind_cloud_workflow_run",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "bump_cloud_gate_attempt",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
       "events": [
         "LAWH.DECISION.LOCKED",
         "TASK.GATE.RESOLVED"
@@ -7495,6 +7559,18 @@
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "cloud_deliver_effects",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [
+        "SUBTHREAD.SPAWN.RECORDED",
+        "WORKFLOW.DEFINITION.UNKNOWN",
+        "WORKFLOW.RUN.STARTED"
+      ],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "create_cloud_workflow_for_brain_run",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7624,6 +7700,14 @@
     },
     {
       "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "fail_unbound_cloud_workflow",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
       "events": [
         "CHECKPOINT.CAPTURE.SUCCEEDED",
         "SUBTHREAD.STATUS.CHANGED",
@@ -7649,6 +7733,34 @@
       "site": "tx.execute("
     },
     {
+      "count": 3,
+      "events": [
+        "SUBTHREAD.STATUS.CHANGED",
+        "WORKFLOW.RUN.CANCELLED",
+        "WORKFLOW.RUN.ESCALATED",
+        "WORKFLOW.RUN.FAILED",
+        "WORKFLOW.STAGE.COMPLETED"
+      ],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "finish_cloud_workflow_run",
+      "kind": "durable_state",
+      "site": "let changed = tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "SUBTHREAD.STATUS.CHANGED",
+        "WORKFLOW.RUN.CANCELLED",
+        "WORKFLOW.RUN.ESCALATED",
+        "WORKFLOW.RUN.FAILED",
+        "WORKFLOW.STAGE.COMPLETED"
+      ],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "finish_cloud_workflow_run",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/engine.rs",
@@ -7665,6 +7777,16 @@
       "function": "implement_via_devrun",
       "kind": "durable_state",
       "site": "let changed = tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "ORC.MESSAGE.APPENDED"
+      ],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "note_cloud_result",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 1,
@@ -7705,6 +7827,32 @@
     },
     {
       "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "record_cloud_result",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "record_cloud_step_outcome",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "record_cloud_verification_error",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
       "events": [
         "(event via helper)"
       ],
@@ -7724,7 +7872,7 @@
       "site": "let changed = tx.execute("
     },
     {
-      "count": 3,
+      "count": 5,
       "events": [
         "WORKFLOW.RUN.RESUMED"
       ],
@@ -7752,6 +7900,14 @@
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "run_effect_for",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "save_cloud_binding_state",
       "kind": "durable_state",
       "site": "tx.execute("
     },
