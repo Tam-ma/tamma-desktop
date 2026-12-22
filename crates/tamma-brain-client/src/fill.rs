@@ -12,8 +12,11 @@ use crate::protocol::ReportValue;
 
 /// Maximum length (in Unicode scalar values) of a locally filled step brief.
 pub const MAX_FILLED_BRIEF_CHARS: usize = 64 * 1024;
-/// Maximum length (in Unicode scalar values) of a locally filled wait question.
-pub const MAX_FILLED_QUESTION_CHARS: usize = 4_000;
+/// Maximum length (in Unicode scalar values) of a locally filled wait question (matches
+/// `limits::MAX_QUESTION_CHARS` so filled questions are never silently clipped on display).
+pub const MAX_FILLED_QUESTION_CHARS: usize = crate::protocol::limits::MAX_QUESTION_CHARS;
+/// Maximum total length (in Unicode scalar values) of extracted `questions_from` entries.
+pub const MAX_EXTRACTED_QUESTIONS_CHARS: usize = 4_000;
 /// Maximum length (in Unicode scalar values) of a single filled `tracker_action.params` value.
 pub const MAX_FILLED_PARAM_CHARS: usize = 1_024;
 /// Maximum number of questions extracted via `questions_from`.
@@ -204,7 +207,7 @@ pub fn extract_questions_from(
             return Err(FillError::TooLong);
         }
         total_chars = total_chars.saturating_add(q.chars().count());
-        if total_chars > MAX_FILLED_QUESTION_CHARS {
+        if total_chars > MAX_EXTRACTED_QUESTIONS_CHARS {
             return Err(FillError::TooLong);
         }
         out.push(q.to_owned());
