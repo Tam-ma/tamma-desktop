@@ -174,10 +174,40 @@ describe("widget-snapshot normalization and formatting", () => {
       { model: "opus", label: "Opus weekly", usedPercent: 91, resetsAtMs: null },
       { model: "sonnet", label: "Sonnet weekly", usedPercent: 30, resetsAtMs: 1_798_000_000_000 },
     ]);
-    // Model-scoped windows never leak into account-wide utilization when no account-wide window exists.
+    // Model-scoped windows never leak into account-wide utilization, resets, or window labels.
     expect(fallback.accounts[0]?.state).toBe("unknown");
     expect(fallback.accounts[0]?.remainingPercent).toBeNull();
+    expect(fallback.accounts[0]?.resetsAtMs).toBeNull();
+    expect(fallback.accounts[0]?.windowLabel).toBeNull();
+    expect(fallback.nextResetAtMs).toBeNull();
     expect(fallback.pooledRemainingPercent).toBeNull();
+
+    // Non-Claude accounts never populate modelWeeklyLimits in the fallback projection.
+    const nonClaudeFallback = buildFallbackWidgetSnapshot(
+      [
+        {
+          id: "acp-other",
+          provider: "acp",
+          label: "ACP",
+          plan: "Pro",
+          authProfile: "default",
+          environment: "local",
+          status: "active",
+          limit: null,
+          windows: [
+            { id: "weekly:opus", kind: "model", label: "Private label", usedPct: 50, resetsAt: 1_798_000_000_000, modelScope: "opus", badge: "Live" },
+          ],
+          credits: [],
+          stale: false,
+          unavailable: false,
+          checkedAt: 1_797_856_000_000,
+        },
+      ],
+      1_797_856_000_000,
+    );
+    expect(nonClaudeFallback.accounts[0]?.modelWeeklyLimits).toEqual([]);
+    expect(nonClaudeFallback.accounts[0]?.resetsAtMs).toBeNull();
+    expect(nonClaudeFallback.accounts[0]?.windowLabel).toBeNull();
 
     // Exhausted account with unknown utilization preserves null remainingPercent (never fabricates 0%).
     const outNoPct = buildFallbackWidgetSnapshot(
