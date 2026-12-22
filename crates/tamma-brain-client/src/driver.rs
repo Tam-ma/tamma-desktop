@@ -1970,6 +1970,15 @@ impl RemoteRunDriver {
                             break;
                         }
                         let o = exec.execute(&ctx, call);
+                        if matches!(call, ExactCall::TrackerAction { .. })
+                            && matches!(
+                                o.action_outcome,
+                                Some(ActionOutcome::Done | ActionOutcome::Denied)
+                            )
+                        {
+                            tracker_outcome = o.action_outcome;
+                            action = None;
+                        }
                         let call_status = classify_after_call(&o);
                         results.push(CallResult {
                             id: format!("call-{j}"),
