@@ -620,6 +620,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-brain-client/src/driver.rs",
+      "function": "execute_for_target",
+      "kind": "durable_state",
+      "site": "self.execute(ctx, call)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/driver.rs",
       "function": "execute_step",
       "kind": "durable_state",
       "site": "let o = exec.execute(&ctx, call);"

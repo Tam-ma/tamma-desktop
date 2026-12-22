@@ -34,9 +34,10 @@ use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
     event_kind, is_delivery_action, limits, ActionOutcome, AnsweredBy, AwaitHumanDirective,
     ChildOutcome, ChildRunSummary, Decision, DocumentKind, DocumentSummary, ErrorCode, ExactCall,
-    HaltCode, HaltReason, HumanWaitKind, NextStepRequest, NextStepResponse, ReceiptStatus,
-    RespondRequest, RunEventsRequest, SpawnSubWorkflows, StartRunRequest, StartRunResponse,
-    StepDirective, StepReceipt, SubWorkflowSpawn, TriageReceipt, WaitOption,
+    ForEachOnError, ForEachSpec, HaltCode, HaltReason, HumanWaitKind, ItemOutcome, ItemStatus,
+    NextStepRequest, NextStepResponse, ReceiptStatus, RespondRequest, RunEventsRequest,
+    SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective, StepReceipt,
+    SubWorkflowSpawn, TriageReceipt, WaitOption,
 };
 use crate::store::{status, BrainStore, NewRun, RunUpdate};
 use crate::triage::{
@@ -190,11 +191,140 @@ pub struct ApprovedWaitBinding {
     pub plan_invalid: bool,
 }
 
+/// One local target supplied to [`ExactCallExecutor::execute_for_target`] during an Engine 7
+/// `for_each` step. Local only: target text and prior outcomes never leave the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForEachTarget<'a> {
+    /// Wire target identifier (`target-0..N`).
+    pub id: &'a str,
+    /// Zero-based index in the original target list.
+    pub index: usize,
+    /// Total number of targets in the original list.
+    pub total: usize,
+    /// Local target text extracted from `from_stage`'s local output.
+    pub value: &'a str,
+    /// Recorded outcomes for this target from earlier `for_each` stages in the same run
+    /// (`(stage_id, item_outcome)`), so a later stage (including an undo stage) knows what
+    /// happened to each target without inferring undo from stage names.
+    pub prior_outcomes: &'a [(String, ItemOutcome)],
+}
+
+/// Result of looking up the local target list for a `for_each` step (`from_stage`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForEachTargetSource {
+    /// Untruncated, verified target list (may be empty, in which case `"items": []` is reported).
+    Targets(Vec<String>),
+    /// Earlier stage output was not found for this run.
+    Missing,
+    /// Earlier stage output was truncated or failed local integrity verification.
+    Truncated,
+}
+
+/// Extracts an ordered list of local target items from a completed earlier stage's output text.
+///
+/// Supports:
+/// - JSON object with `"targets"` or `"items"` array (raw or inside a fenced ```` ```json ```` block)
+/// - Top-level JSON array (raw or inside a fenced ```` ```json ```` block)
+/// - Markdown bullet (`- `, `* `) or numbered (`1. `) list lines
+///
+/// Returns an empty `Vec` when no targets are present (which Engine 7 reports as `"items": []`).
+pub fn parse_for_each_targets(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let json_candidate = extract_fenced_json(trimmed).unwrap_or(trimmed);
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_candidate) {
+        let arr = val
+            .as_array()
+            .or_else(|| val.get("targets").and_then(serde_json::Value::as_array))
+            .or_else(|| val.get("items").and_then(serde_json::Value::as_array));
+        if let Some(arr) = arr {
+            return arr
+                .iter()
+                .filter_map(|item| match item {
+                    serde_json::Value::String(s) => {
+                        let s = s.trim();
+                        (!s.is_empty()).then(|| s.to_owned())
+                    }
+                    serde_json::Value::Null => None,
+                    other => Some(other.to_string()),
+                })
+                .collect();
+        }
+    }
+    let mut out = Vec::new();
+    for line in trimmed.lines() {
+        let l = line.trim();
+        let body = l
+            .strip_prefix("- ")
+            .or_else(|| l.strip_prefix("* "))
+            .or_else(|| {
+                let digits = l.bytes().take_while(|b| b.is_ascii_digit()).count();
+                (digits > 0)
+                    .then(|| {
+                        l[digits..]
+                            .strip_prefix(". ")
+                            .or_else(|| l[digits..].strip_prefix(") "))
+                    })
+                    .flatten()
+            });
+        if let Some(item) = body.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(item.to_owned());
+        }
+    }
+    out
+}
+
+fn extract_fenced_json(text: &str) -> Option<&str> {
+    for marker in ["```json", "```JSON", "```"] {
+        if let Some(start) = text.find(marker) {
+            let rest = &text[start + marker.len()..];
+            let rest = rest.strip_prefix('\r').unwrap_or(rest);
+            let rest = rest.strip_prefix('\n').unwrap_or(rest);
+            if let Some(end) = rest.find("```") {
+                let body = rest[..end].trim();
+                if body.starts_with('[') || body.starts_with('{') {
+                    return Some(body);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Executes governed `ExactCall`s locally. Implementations are synchronous and run on a
 /// blocking thread; they must honour `ctx.cancel` cooperatively and must never persist or
 /// log `ctx.directive` content.
 pub trait ExactCallExecutor: Send + Sync + 'static {
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome;
+
+    /// Executes one call for a specific target during an Engine 7 `for_each` step.
+    /// Defaults to [`ExactCallExecutor::execute`] for simple/mock executors.
+    fn execute_for_target(
+        &self,
+        ctx: &StepContext<'_>,
+        call: &ExactCall,
+        _target: &ForEachTarget<'_>,
+    ) -> CallOutcome {
+        self.execute(ctx, call)
+    }
+
+    /// Loads the local target list for a `for_each` step from `from_stage`'s completed output.
+    /// Defaults to [`ForEachTargetSource::Missing`] (fail closed).
+    fn for_each_targets(&self, _run_id: &str, _from_stage: &str) -> ForEachTargetSource {
+        ForEachTargetSource::Missing
+    }
+
+    /// Validates that every call in a `for_each` step supports per-target execution BEFORE
+    /// running `target-0`. Return `Some(closed_reason_code)` to fail closed with zero side effects.
+    fn preflight_for_each_calls(
+        &self,
+        _ctx: &StepContext<'_>,
+        _calls: &[ExactCall],
+    ) -> Option<&'static str> {
+        None
+    }
 
     /// Whether this executor drives a whole child run of `workflow_id` itself
     /// (`desktop-coding` under an issue cycle: Desktop measures what the flow trusts).
@@ -421,7 +551,94 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         result,
         report,
         hashes: std::collections::BTreeMap::new(),
+        items: None,
+        calls: None,
+        reason_code: None,
+        votes: None,
+        targets: None,
     }
+}
+
+/// Per-stage execution history kept in memory for the duration of a single driven run so
+/// later `for_each` stages (whether another forward stage or an undo stage whose `from_stage`
+/// is the listing stage or an earlier `for_each` stage itself) preserve original target order,
+/// detect `plan_changed` target-list mutations, and pass each target's prior recorded outcomes
+/// locally to the agent without inferring undo from stage names.
+#[derive(Debug, Default, Clone)]
+struct ForEachStageHistory {
+    original_count: usize,
+    /// Length-prefixed SHA-256 of the exact ordered original target list.
+    targets_digest: String,
+    /// Listing stage that originally produced `original_targets`.
+    source_listing_stage: String,
+    /// True when this history entry is keyed by an earlier `for_each` stage's own `stage_id`
+    /// (rather than the listing stage). `DaemonExecutor` persists each provider turn's output
+    /// under the `for_each` stage id, so referencing that stage as `from_stage` reads and
+    /// validates `source_listing_stage` directly rather than parsing the earlier `for_each`
+    /// stage's provider response as a target list.
+    is_for_each_stage_alias: bool,
+    /// Per-target prior outcomes recorded by earlier `for_each` stages (`index -> [(stage_id, ItemOutcome)]`).
+    prior_outcomes_by_index: Vec<Vec<(String, ItemOutcome)>>,
+}
+
+fn hash_target_list(targets: &[String]) -> String {
+    let mut buf = format!("targets:{}:", targets.len());
+    for t in targets {
+        buf.push_str(&format!("{}:{t};", t.len()));
+    }
+    sha256_hex(buf.as_bytes())
+}
+
+/// Choices that reject, cancel, defer, or request edits to a bound plan (always permitted even
+/// when local bound-plan evidence is missing, truncated, or mismatched).
+fn is_plan_rejection_choice(choice: &str) -> bool {
+    matches!(
+        choice.to_ascii_lowercase().as_str(),
+        "reject"
+            | "no"
+            | "cancel"
+            | "abort"
+            | "stop"
+            | "edit"
+            | "change"
+            | "deny"
+            | "ask-later"
+            | "ask_later"
+    )
+}
+
+fn classify_for_each_failure(outcomes: &[CallOutcome]) -> (ItemStatus, &'static str) {
+    for o in outcomes.iter().rev() {
+        let note = o.note.as_deref().unwrap_or("");
+        if note == "cancelled" || note.ends_with(".cancelled") {
+            return (ItemStatus::Unknown, "cancelled");
+        }
+        if note == "interrupted" || note == STOPPING || note.ends_with(".interrupted") {
+            return (ItemStatus::Unknown, "interrupted");
+        }
+        if note == "timed_out" || note.contains("timeout") || note.ends_with(".timed_out") {
+            return (ItemStatus::Unknown, "timed_out");
+        }
+        if note == "unreachable" || note.ends_with(".unreachable") {
+            return (ItemStatus::Unknown, "unreachable");
+        }
+        if note == "unknown_state" {
+            return (ItemStatus::Unknown, "unknown_state");
+        }
+        if note == "plan_changed" {
+            return (ItemStatus::Failed, "plan_changed");
+        }
+        if note == "approval_denied" || o.action_outcome == Some(ActionOutcome::Denied) {
+            return (ItemStatus::Failed, "approval_denied");
+        }
+        if note == "governance.denied"
+            || note.ends_with(".requires_approval")
+            || o.status == CallStatus::Blocked
+        {
+            return (ItemStatus::Failed, "governance_denied");
+        }
+    }
+    (ItemStatus::Failed, "failed")
 }
 
 /// Terminal result of one driven run.
@@ -568,6 +785,11 @@ pub struct PendingHuman {
     /// True when local step output existed but failed integrity verification.
     #[serde(skip_serializing_if = "is_false")]
     pub plan_invalid: bool,
+    /// True when `AwaitHumanDirective.binds` carried a structured `{name, sha256}` binding from
+    /// the cell; approval choices are refused locally before `/respond` if local evidence is
+    /// missing, truncated, or mismatched. Local only.
+    #[serde(skip)]
+    pub has_structured_bind: bool,
 }
 
 impl std::fmt::Debug for PendingHuman {
@@ -593,6 +815,8 @@ impl PendingHuman {
     /// or valid wire ids are kept.
     pub fn from_directive(run_id: &str, d: AwaitHumanDirective) -> Self {
         let no_timeout = d.has_no_timeout();
+        let has_structured_bind =
+            matches!(d.binds, Some(crate::protocol::WaitBinds::Structured { .. }));
         PendingHuman {
             run_id: run_id.to_owned(),
             root_run_id: None,
@@ -617,13 +841,29 @@ impl PendingHuman {
                 .filter(|k| is_delivery_action(k) || is_wire_id(k)),
             expires_at_ms: if no_timeout { 0 } else { d.expires_at_ms },
             requires_user_answer: no_timeout,
-            binds: d.binds.filter(|b| is_wire_id(b)),
+            binds: d
+                .binds
+                .as_ref()
+                .filter(|b| b.is_valid())
+                .map(|b| b.name().to_owned()),
             plan_stage_id: None,
             plan_body: None,
             plan_sha256: None,
             plan_truncated: false,
             plan_invalid: false,
+            has_structured_bind,
         }
+    }
+
+    /// True when this wait carries a structured `{name, sha256}` cell binding whose local plan
+    /// evidence cannot be verified (missing, truncated, or SHA-256 mismatch), so approval choices
+    /// must be rejected before `/respond` reaches the Brain.
+    pub fn is_structured_bind_unapprovable(&self) -> bool {
+        self.has_structured_bind
+            && (self.plan_invalid
+                || self.plan_truncated
+                || self.plan_body.is_none()
+                || self.plan_sha256.is_none())
     }
 
     /// Attaches local-only plan/proposal evidence to this wait without truncating the plan body.
@@ -772,6 +1012,14 @@ impl HumanWaits {
             if slot.pending.requires_user_answer && answer.answered_by != AnsweredBy::User {
                 return Err(BrainClientError::Invalid(
                     "this wait has no timeout and requires a person to answer".into(),
+                ));
+            }
+            if slot.pending.is_structured_bind_unapprovable()
+                && !is_plan_rejection_choice(&answer.choice)
+            {
+                return Err(BrainClientError::Invalid(
+                    "cannot approve a bound plan while local evidence is missing, truncated, or mismatched"
+                        .into(),
                 ));
             }
             g.remove(run_id)
@@ -969,6 +1217,7 @@ impl RemoteRunDriver {
             .map(|r| r.workflow_id)
             .unwrap_or_default();
         let is_triage = workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID;
+        let mut for_each_history: HashMap<String, ForEachStageHistory> = HashMap::new();
         let mut decision = Decision::Execute(first);
         loop {
             if self.cancel.is_cancelled() {
@@ -989,7 +1238,14 @@ impl RemoteRunDriver {
                     )?;
                     // `directive` is moved in and dropped inside; only the receipt returns.
                     let (receipt, unsupported, no_workspace) = self
-                        .execute_step(run_id, &workflow_id, depth, is_triage, directive)
+                        .execute_step(
+                            run_id,
+                            &workflow_id,
+                            depth,
+                            is_triage,
+                            directive,
+                            &mut for_each_history,
+                        )
                         .await?;
                     let resp = self
                         .next(NextStepRequest {
@@ -1080,6 +1336,28 @@ impl RemoteRunDriver {
                     return Ok(RunOutcome::Completed {
                         run_token,
                         receipt_chain_hash: summary.receipt_chain_hash,
+                    });
+                }
+                Decision::NotDelivered(body) => {
+                    let reason_code = body
+                        .as_ref()
+                        .and_then(|b| b.reason_code.as_deref())
+                        .filter(|code| is_wire_id(code));
+                    let message = reason_code.map(|code| format_escalation_message(code, ""));
+                    let escalation = reason_code.zip(message.as_deref());
+                    self.store.update_run(
+                        run_id,
+                        &RunUpdate {
+                            status: Some(status::COMPLETED),
+                            run_token: Some(&run_token),
+                            escalation,
+                            last_error_code: reason_code,
+                            ..Default::default()
+                        },
+                    )?;
+                    return Ok(RunOutcome::Completed {
+                        run_token,
+                        receipt_chain_hash: String::new(),
                     });
                 }
                 Decision::Escalate(e) => {
@@ -1251,6 +1529,11 @@ impl RemoteRunDriver {
             result: None,
             report: std::collections::BTreeMap::new(),
             hashes: std::collections::BTreeMap::new(),
+            items: None,
+            calls: None,
+            reason_code: None,
+            votes: None,
+            targets: None,
         })
     }
 
@@ -1264,7 +1547,13 @@ impl RemoteRunDriver {
         depth: u8,
         is_triage: bool,
         directive: StepDirective,
+        for_each_history: &mut HashMap<String, ForEachStageHistory>,
     ) -> BrainResult<(StepReceipt, bool, bool)> {
+        if let Some(spec) = directive.for_each.clone() {
+            return self
+                .execute_for_each_step(run_id, depth, is_triage, directive, spec, for_each_history)
+                .await;
+        }
         let exec = self.exec.clone();
         let cancel = self.cancel.clone();
         let run_id = run_id.to_owned();
@@ -1408,6 +1697,365 @@ impl RemoteRunDriver {
         Ok((receipt, unsupported, no_workspace))
     }
 
+    /// Executes an Engine 7 `for_each` step sequentially across targets read locally from
+    /// `spec.from_stage`, preserving original `target-0..N` indices (including in undo stages),
+    /// reporting an empty list explicitly as `"items": []`, and treating any refusal after a
+    /// target changed as `ReceiptStatus::Failed` so the cell runs undo.
+    async fn execute_for_each_step(
+        &self,
+        run_id: &str,
+        depth: u8,
+        is_triage: bool,
+        directive: StepDirective,
+        spec: ForEachSpec,
+        for_each_history: &mut HashMap<String, ForEachStageHistory>,
+    ) -> BrainResult<(StepReceipt, bool, bool)> {
+        let exec = self.exec.clone();
+        let cancel = self.cancel.clone();
+        let run_id = run_id.to_owned();
+        let from_stage_key = spec.from_stage.clone();
+        let stage_id_key = directive.stage_id.clone();
+        let prior_history = for_each_history.get(&from_stage_key).cloned();
+        let task = tokio::task::spawn_blocking(move || {
+            let directive = directive;
+            let stage_id = directive.stage_id.clone();
+            let calls: Vec<ExactCall> = if directive.exact_calls.is_empty() {
+                vec![default_turn(&directive)]
+            } else {
+                directive
+                    .exact_calls
+                    .iter()
+                    .take(limits::MAX_EXACT_CALLS)
+                    .cloned()
+                    .collect()
+            };
+            let source = if !is_wire_id(&spec.from_stage) {
+                ForEachTargetSource::Missing
+            } else if let Some(prev) = prior_history.as_ref().filter(|h| h.is_for_each_stage_alias)
+            {
+                // Referencing an earlier `for_each` stage itself: read and verify the originating
+                // listing stage directly (ignoring any provider-turn text persisted under the
+                // `for_each` stage's own id).
+                exec.for_each_targets(&run_id, &prev.source_listing_stage)
+            } else {
+                exec.for_each_targets(&run_id, &spec.from_stage)
+            };
+
+            let empty_receipt = |status: ReceiptStatus, items: Vec<ItemOutcome>| StepReceipt {
+                status,
+                documents: Vec::new(),
+                tests_passed: None,
+                lint_passed: None,
+                review_approved: None,
+                changed: None,
+                notes: None,
+                child_summaries: Vec::new(),
+                triage: None,
+                action_outcome: None,
+                action_key: None,
+                requirements: None,
+                debug: None,
+                coding: None,
+                review_issues: None,
+                filed_issue: None,
+                executed_role: None,
+                acceptance: None,
+                result: None,
+                report: std::collections::BTreeMap::new(),
+                hashes: std::collections::BTreeMap::new(),
+                items: Some(items),
+                calls: None,
+                reason_code: None,
+                votes: None,
+                targets: None,
+            };
+
+            let targets = match source {
+                ForEachTargetSource::Missing => {
+                    let items = match &prior_history {
+                        Some(h) if h.original_count > 0 => (0..h.original_count)
+                            .map(|i| {
+                                ItemOutcome::with_reason(
+                                    i,
+                                    ItemStatus::Skipped,
+                                    "missing_stage_output",
+                                )
+                            })
+                            .collect(),
+                        _ => vec![ItemOutcome::with_reason(
+                            0,
+                            ItemStatus::Failed,
+                            "missing_stage_output",
+                        )],
+                    };
+                    return (
+                        empty_receipt(ReceiptStatus::Failed, items),
+                        false,
+                        false,
+                        cancel.is_cancelled(),
+                        false,
+                        None,
+                    );
+                }
+                ForEachTargetSource::Truncated => {
+                    let items = match &prior_history {
+                        Some(h) if h.original_count > 0 => (0..h.original_count)
+                            .map(|i| {
+                                ItemOutcome::with_reason(
+                                    i,
+                                    ItemStatus::Unknown,
+                                    "truncated_stage_output",
+                                )
+                            })
+                            .collect(),
+                        _ => vec![ItemOutcome::with_reason(
+                            0,
+                            ItemStatus::Unknown,
+                            "truncated_stage_output",
+                        )],
+                    };
+                    return (
+                        empty_receipt(ReceiptStatus::Failed, items),
+                        false,
+                        false,
+                        cancel.is_cancelled(),
+                        false,
+                        None,
+                    );
+                }
+                ForEachTargetSource::Targets(targets) => targets,
+            };
+
+            let current_digest = hash_target_list(&targets);
+            if let Some(prev) = &prior_history {
+                // Check ordered target identity BEFORE empty-list or `max` checks so a target
+                // list that changed to empty, oversized, reordered, or replaced items ALWAYS
+                // fails closed with `plan_changed` instead of operating on the wrong targets.
+                if targets.len() != prev.original_count || current_digest != prev.targets_digest {
+                    let items = (0..prev.original_count)
+                        .map(|i| ItemOutcome::with_reason(i, ItemStatus::Failed, "plan_changed"))
+                        .collect();
+                    return (
+                        empty_receipt(ReceiptStatus::Failed, items),
+                        false,
+                        false,
+                        cancel.is_cancelled(),
+                        false,
+                        None,
+                    );
+                }
+            }
+
+            if targets.is_empty() {
+                // Empty target list MUST be sent as `"items": []` (never omitted) and is not a success.
+                return (
+                    empty_receipt(ReceiptStatus::Failed, Vec::new()),
+                    false,
+                    false,
+                    cancel.is_cancelled(),
+                    false,
+                    None,
+                );
+            }
+
+            if targets.len() > spec.max as usize {
+                return (
+                    empty_receipt(
+                        ReceiptStatus::Failed,
+                        vec![ItemOutcome::with_reason(
+                            0,
+                            ItemStatus::Failed,
+                            "too_many_items",
+                        )],
+                    ),
+                    false,
+                    false,
+                    cancel.is_cancelled(),
+                    false,
+                    None,
+                );
+            }
+
+            let total = targets.len();
+            let ctx = StepContext {
+                run_id: &run_id,
+                depth,
+                directive: &directive,
+                cancel: &cancel,
+            };
+
+            if let Some(reason) = exec.preflight_for_each_calls(&ctx, &calls) {
+                let mut items = Vec::with_capacity(total);
+                items.push(ItemOutcome::with_reason(0, ItemStatus::Failed, reason));
+                for rem in 1..total {
+                    items.push(ItemOutcome::with_reason(
+                        rem,
+                        ItemStatus::Skipped,
+                        "skipped_after_failure",
+                    ));
+                }
+                return (
+                    empty_receipt(ReceiptStatus::Failed, items),
+                    false,
+                    false,
+                    cancel.is_cancelled(),
+                    false,
+                    None,
+                );
+            }
+
+            let mut next_history = prior_history.unwrap_or_else(|| ForEachStageHistory {
+                original_count: total,
+                targets_digest: current_digest,
+                source_listing_stage: spec.from_stage.clone(),
+                is_for_each_stage_alias: false,
+                prior_outcomes_by_index: vec![Vec::new(); total],
+            });
+            if next_history.prior_outcomes_by_index.len() < total {
+                next_history
+                    .prior_outcomes_by_index
+                    .resize_with(total, Vec::new);
+            }
+
+            let mut items = Vec::with_capacity(total);
+            let mut all_outcomes = Vec::new();
+            let mut any_failed = false;
+
+            for (idx, target_value) in targets.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    break;
+                }
+
+                let target_id = format!("target-{idx}");
+                let target_view = ForEachTarget {
+                    id: &target_id,
+                    index: idx,
+                    total,
+                    value: target_value,
+                    prior_outcomes: &next_history.prior_outcomes_by_index[idx],
+                };
+                let mut target_outcomes = Vec::with_capacity(calls.len());
+                for call in &calls {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let o = exec.execute_for_target(&ctx, call, &target_view);
+                    let stop =
+                        o.status != CallStatus::Succeeded || o.review_approved == Some(false);
+                    target_outcomes.push(o);
+                    if stop {
+                        break;
+                    }
+                }
+                if cancel.is_cancelled() {
+                    all_outcomes.extend(target_outcomes);
+                    break;
+                }
+                let target_ok = !target_outcomes.is_empty()
+                    && target_outcomes.iter().all(|o| {
+                        o.status == CallStatus::Succeeded && o.review_approved != Some(false)
+                    });
+                if target_ok {
+                    items.push(ItemOutcome::succeeded(idx));
+                    all_outcomes.extend(target_outcomes);
+                } else {
+                    any_failed = true;
+                    let (item_status, reason) = classify_for_each_failure(&target_outcomes);
+                    items.push(ItemOutcome::with_reason(idx, item_status, reason));
+                    all_outcomes.extend(target_outcomes);
+                    if spec.on_error == ForEachOnError::Stop {
+                        for rem in (idx + 1)..total {
+                            items.push(ItemOutcome::with_reason(
+                                rem,
+                                ItemStatus::Skipped,
+                                "skipped_after_failure",
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // Record every target's outcome from this stage into the run's local history so
+            // subsequent `for_each` stages (including undos referencing either the listing stage
+            // or this stage itself) see what happened to each target.
+            for (idx, item) in items.iter().enumerate() {
+                if let Some(slot) = next_history.prior_outcomes_by_index.get_mut(idx) {
+                    slot.push((stage_id.clone(), item.clone()));
+                }
+            }
+
+            drop(calls);
+            drop(directive);
+
+            let has_outcome_note = |code: &str| {
+                all_outcomes.iter().any(|o| {
+                    o.note.as_deref().and_then(crate::protocol::receipt_reason) == Some(code)
+                })
+            };
+            let unsupported = has_outcome_note("provider_turn.restrictions_unenforced");
+            let stopping = all_outcomes
+                .iter()
+                .any(|o| o.note.as_deref() == Some(STOPPING));
+            let no_workspace = has_outcome_note("provider_turn.no_workspace")
+                || has_outcome_note("verify_gate.no_workspace")
+                || has_outcome_note("git_action.no_workspace");
+
+            let mut receipt = if is_triage || is_desktop_triage_stage(&stage_id) {
+                build_desktop_triage_receipt(&stage_id, all_outcomes)
+            } else {
+                build_receipt(all_outcomes)
+            };
+            // Always attach `items` on a `for_each` step. Any refusal or failure — especially a
+            // missing approval after some targets already changed — reports `Failed` so undo runs.
+            receipt.items = Some(items);
+            receipt.status = if !any_failed {
+                ReceiptStatus::Succeeded
+            } else {
+                ReceiptStatus::Failed
+            };
+            (
+                receipt,
+                unsupported,
+                no_workspace,
+                cancel.is_cancelled(),
+                stopping,
+                Some(next_history),
+            )
+        });
+        let (receipt, unsupported, no_workspace, cancelled, stopping, updated_history) = task
+            .await
+            .map_err(|_| BrainClientError::Local("for_each step executor task failed".into()))?;
+        if let Some(h) = updated_history {
+            let listing_key = h.source_listing_stage.clone();
+            let mut listing_entry = h.clone();
+            listing_entry.is_for_each_stage_alias = false;
+            for_each_history.insert(listing_key.clone(), listing_entry);
+            // Also index under this `for_each` stage's own id (marked as an alias) so a later
+            // stage whose `from_stage` names this `for_each` stage validates the original listing
+            // stage rather than parsing this stage's persisted provider-turn output.
+            if stage_id_key != listing_key {
+                let mut alias_entry = h;
+                alias_entry.is_for_each_stage_alias = true;
+                for_each_history.insert(stage_id_key, alias_entry);
+            }
+            if from_stage_key != listing_key {
+                if let Some(existing) = for_each_history.get(&listing_key).cloned() {
+                    let mut prev_alias = existing;
+                    prev_alias.is_for_each_stage_alias = true;
+                    for_each_history.insert(from_stage_key, prev_alias);
+                }
+            }
+        }
+        if cancelled {
+            return Err(BrainClientError::Cancelled);
+        }
+        if stopping {
+            return Err(BrainClientError::Stopping);
+        }
+        Ok((receipt, unsupported, no_workspace))
+    }
+
     async fn next(&self, req: NextStepRequest) -> BrainResult<NextStepResponse> {
         self.with_retries(|| self.brain.next_step(&req)).await
     }
@@ -1426,7 +2074,7 @@ impl RemoteRunDriver {
             ));
         }
         let no_timeout = wait.has_no_timeout();
-        if wait.binds.as_deref().is_some_and(|b| !is_wire_id(b)) {
+        if wait.binds.as_ref().is_some_and(|b| !b.is_valid()) {
             return Err(BrainClientError::Protocol(
                 "await_human carries an invalid binds key".into(),
             ));
@@ -1448,6 +2096,7 @@ impl RemoteRunDriver {
             .with_plan_evidence(evidence);
         let wait_id = pending.wait_id.clone();
         let wait_kind = pending.kind;
+        let bind_unapprovable = pending.is_structured_bind_unapprovable();
         let wait_binding = ApprovedWaitBinding {
             action_key: pending.action_key.clone(),
             binds: pending.binds.clone(),
@@ -1475,6 +2124,14 @@ impl RemoteRunDriver {
                     let Ok((answer, delivered)) = got else {
                         return Err(BrainClientError::Local("the wait was closed".into()));
                     };
+                    if bind_unapprovable && !is_plan_rejection_choice(&answer.choice) {
+                        let err = BrainClientError::Invalid(
+                            "cannot approve a bound plan while local evidence is missing, truncated, or mismatched"
+                                .into(),
+                        );
+                        let _ = delivered.send(Err(err.clone()));
+                        return Err(err);
+                    }
                     let record_approval = matches!(
                         wait_kind,
                         HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
@@ -1511,6 +2168,7 @@ impl RemoteRunDriver {
             choice: Some(answer.choice.clone()),
             answer: answer.answer.as_ref().map(|a| a.as_str().to_owned()),
             answered_by: Some(answer.answered_by),
+            reason_code: None,
             resume_state: None,
             client_request_id: Some(format!("respond-{}", &cid[..32])),
         };
@@ -1739,6 +2397,10 @@ mod tests {
             timeout: None,
             binds: None,
             evidence_stage_id: None,
+            question_fill: None,
+            questions_from: None,
+            reads_stages: Vec::new(),
+            answer_stays_local: None,
         };
         let pending = PendingHuman::from_directive("run-1", wait())
             .with_local_note(Some("Failed checks:\n- acceptance\u{7}"));
@@ -1795,6 +2457,10 @@ mod tests {
                 timeout: None,
                 binds: None,
                 evidence_stage_id: None,
+                question_fill: None,
+                questions_from: None,
+                reads_stages: Vec::new(),
+                answer_stays_local: None,
             },
         );
         assert_eq!(pending.question, "Merge?");
@@ -1903,6 +2569,10 @@ mod tests {
                 timeout: None,
                 binds: None,
                 evidence_stage_id: None,
+                question_fill: None,
+                questions_from: None,
+                reads_stages: Vec::new(),
+                answer_stays_local: None,
             },
         );
         let timed = PendingHuman::from_directive(
@@ -1926,6 +2596,10 @@ mod tests {
                 timeout: None,
                 binds: None,
                 evidence_stage_id: None,
+                question_fill: None,
+                questions_from: None,
+                reads_stages: Vec::new(),
+                answer_stays_local: None,
             },
         );
         assert_eq!(no_deadline.expires_at_ms, 0);
@@ -1989,6 +2663,10 @@ mod tests {
                 timeout: None,
                 binds: None,
                 evidence_stage_id: None,
+                question_fill: None,
+                questions_from: None,
+                reads_stages: Vec::new(),
+                answer_stays_local: None,
             },
         );
         assert_eq!(valid.action_key.as_deref(), Some("tracker.issue.label"));
@@ -2011,6 +2689,10 @@ mod tests {
                 timeout: None,
                 binds: None,
                 evidence_stage_id: None,
+                question_fill: None,
+                questions_from: None,
+                reads_stages: Vec::new(),
+                answer_stays_local: None,
             },
         );
         assert_eq!(unsafe_key.action_key, None);
@@ -2040,6 +2722,10 @@ mod tests {
                 timeout: Some("none".into()),
                 binds: None,
                 evidence_stage_id: None,
+                question_fill: None,
+                questions_from: None,
+                reads_stages: Vec::new(),
+                answer_stays_local: None,
             },
         );
         assert_eq!(pending.expires_at_ms, 0);
@@ -2127,8 +2813,12 @@ mod tests {
                 expires_at_ms: 0,
                 questions: Vec::new(),
                 timeout: None,
-                binds: Some("plan".into()),
+                binds: Some(crate::protocol::WaitBinds::Legacy("plan".into())),
                 evidence_stage_id: Some("plan".into()),
+                question_fill: None,
+                questions_from: None,
+                reads_stages: Vec::new(),
+                answer_stays_local: None,
             },
         )
         .with_plan_evidence(Some(WaitPlanEvidence {
@@ -2185,8 +2875,12 @@ mod tests {
                 expires_at_ms: 0,
                 questions: Vec::new(),
                 timeout: None,
-                binds: Some("bad\nbinds".into()),
+                binds: Some(crate::protocol::WaitBinds::Legacy("bad\nbinds".into())),
                 evidence_stage_id: None,
+                question_fill: None,
+                questions_from: None,
+                reads_stages: Vec::new(),
+                answer_stays_local: None,
             },
         )
         .with_plan_evidence(Some(WaitPlanEvidence {

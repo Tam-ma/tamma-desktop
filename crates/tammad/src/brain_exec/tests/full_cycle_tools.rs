@@ -48,6 +48,12 @@ fn plan_directive() -> StepDirective {
         reads_stages: Vec::new(),
         output: None,
         hash: None,
+        for_each: None,
+        brief_fill: None,
+        after_calls: None,
+        seats: Vec::new(),
+        pass: None,
+        count_targets: None,
     }
 }
 

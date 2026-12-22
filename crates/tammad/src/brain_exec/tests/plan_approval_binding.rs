@@ -47,8 +47,12 @@ fn make_wait(
         expires_at_ms: 0,
         questions: Vec::new(),
         timeout: None,
-        binds: binds.map(str::to_owned),
+        binds: binds.map(|s| tamma_brain_client::protocol::WaitBinds::Legacy(s.to_owned())),
         evidence_stage_id: evidence_stage_id.map(str::to_owned),
+        question_fill: None,
+        questions_from: None,
+        reads_stages: Vec::new(),
+        answer_stays_local: None,
     }
 }
 
@@ -158,7 +162,7 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
         .expect("plan v1 evidence");
     let binding = ApprovedWaitBinding {
         action_key: wait.action_key.clone(),
-        binds: wait.binds.clone(),
+        binds: wait.binds.as_ref().map(|b| b.name().to_owned()),
         evidence_stage_id: wait.evidence_stage_id.clone(),
         plan_stage_id: Some(ev.stage_id.clone()),
         plan_sha256: Some(ev.sha256.clone()),
@@ -462,5 +466,125 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
     assert_eq!(
         blank_tampered_100.action_outcome,
         Some(ActionOutcome::Denied)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn structured_binds_verifies_cell_sha256_and_for_each_targets_reads_untruncated_stage() {
+    let w = world().await;
+    let exec = w.executor("#49");
+    let wf = exec.workflows.upgrade().expect("workflows");
+    let wf_row = exec.workflow.as_ref().expect("workflow row").clone();
+
+    let draft_text = r#"{"targets": ["svc-alpha", "svc-beta"]}"#;
+    let draft_sha = tamma_workflows::requirements::stages::sha256_hex(draft_text.as_bytes());
+    wf.keep_cloud_output(
+        &wf_row,
+        "run-struct-bind",
+        "planner",
+        "draft",
+        1,
+        draft_text,
+    )
+    .unwrap();
+
+    // 1. Structured `binds: {name, sha256}` matching live untruncated SHA-256 succeeds.
+    let mut matching_wait = make_wait(HumanWaitKind::PlanDecision, "confirm", None, None, None);
+    matching_wait.binds = Some(tamma_brain_client::protocol::WaitBinds::Structured {
+        name: "draft".into(),
+        sha256: draft_sha.clone(),
+    });
+    let ev_ok = exec
+        .wait_plan_evidence("run-struct-bind", &matching_wait)
+        .expect("matching structured binds must return evidence");
+    assert!(!ev_ok.invalid);
+    assert_eq!(ev_ok.sha256, draft_sha);
+
+    // 2. Structured `binds: {name, sha256}` with mismatched SHA-256 fails closed (`invalid: true`).
+    let mut mismatched_wait = matching_wait.clone();
+    mismatched_wait.binds = Some(tamma_brain_client::protocol::WaitBinds::Structured {
+        name: "draft".into(),
+        sha256: "f".repeat(64),
+    });
+    let ev_bad = exec
+        .wait_plan_evidence("run-struct-bind", &mismatched_wait)
+        .expect("mismatched structured binds must return invalid evidence");
+    assert!(ev_bad.invalid, "mismatched binds.sha256 must fail closed");
+
+    // 3. `for_each_targets` reads untruncated local stage output, and fails closed on missing/truncated.
+    assert_eq!(
+        exec.for_each_targets("run-struct-bind", "draft"),
+        tamma_brain_client::ForEachTargetSource::Targets(vec![
+            "svc-alpha".into(),
+            "svc-beta".into()
+        ])
+    );
+    assert_eq!(
+        exec.for_each_targets("run-struct-bind", "missing_stage"),
+        tamma_brain_client::ForEachTargetSource::Missing
+    );
+    let oversized = format!(r#"{{"targets": ["{}"]}}"#, "x".repeat(70_000));
+    wf.keep_cloud_output(&wf_row, "run-struct-bind", "planner", "huge", 2, &oversized)
+        .unwrap();
+    assert_eq!(
+        exec.for_each_targets("run-struct-bind", "huge"),
+        tamma_brain_client::ForEachTargetSource::Truncated
+    );
+
+    // 4. `preflight_for_each_calls` rejects target-unaware mutating calls (git_action,
+    //    tracker_action, verify_gate) before running target-0, while allowing provider_turn.
+    let dir = lone_step("apply");
+    let cancel = CancellationToken::new();
+    let ctx = StepContext {
+        run_id: "run-struct-bind",
+        depth: 0,
+        directive: &dir,
+        cancel: &cancel,
+    };
+    assert_eq!(
+        exec.preflight_for_each_calls(
+            &ctx,
+            &[ExactCall::ProviderTurn {
+                role: tamma_brain_client::protocol::Role::Implementer,
+                tier: tamma_brain_client::protocol::ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns: Some(2),
+                timeout_ms: None,
+                skill: None,
+            }]
+        ),
+        None
+    );
+    assert_eq!(
+        exec.preflight_for_each_calls(
+            &ctx,
+            &[
+                ExactCall::ProviderTurn {
+                    role: tamma_brain_client::protocol::Role::Implementer,
+                    tier: tamma_brain_client::protocol::ModelTier::Balanced,
+                    allowed_tools: vec!["read".into()],
+                    max_turns: Some(2),
+                    timeout_ms: None,
+                    skill: None,
+                },
+                ExactCall::GitAction {
+                    action_key: "commit".into(),
+                    base_ref: None,
+                    allow_detached: None,
+                },
+            ]
+        ),
+        Some("failed"),
+        "target-unaware git_action must fail preflight before target-0 executes"
+    );
+    assert_eq!(
+        exec.preflight_for_each_calls(
+            &ctx,
+            &[ExactCall::TrackerAction {
+                action: "close_issue".into(),
+                params: None,
+            }]
+        ),
+        Some("failed")
     );
 }

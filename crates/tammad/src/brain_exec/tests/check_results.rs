@@ -38,6 +38,12 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         reads_stages: Vec::new(),
         output: None,
         hash: None,
+        for_each: None,
+        brief_fill: None,
+        after_calls: None,
+        seats: Vec::new(),
+        pass: None,
+        count_targets: None,
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -278,6 +284,12 @@ fn coding_child(stage: &str) -> tamma_brain_client::protocol::SubWorkflowSpawn {
         reads_stages: Vec::new(),
         output: None,
         hash: None,
+        for_each: None,
+        brief_fill: None,
+        after_calls: None,
+        seats: Vec::new(),
+        pass: None,
+        count_targets: None,
     };
     tamma_brain_client::protocol::SubWorkflowSpawn {
         child_run_id: "coding".into(),
@@ -288,6 +300,7 @@ fn coding_child(stage: &str) -> tamma_brain_client::protocol::SubWorkflowSpawn {
         directive,
         inputs: None,
         reads_stages: vec![],
+        target: None,
     }
 }
 

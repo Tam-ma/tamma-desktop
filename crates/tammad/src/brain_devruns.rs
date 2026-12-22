@@ -129,6 +129,18 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
         Decision::Complete(s) => DevDecision::Complete {
             body: serde_json::to_value(&s).unwrap_or_default(),
         },
+        Decision::NotDelivered(body) => {
+            let reason = body.as_ref().and_then(|b| b.reason_code.as_deref());
+            match reason {
+                Some(code) => DevDecision::Halt {
+                    code: code.to_owned(),
+                    message: tamma_brain_client::driver::format_escalation_message(code, ""),
+                },
+                None => DevDecision::Complete {
+                    body: serde_json::json!({"outcome": "not_delivered"}),
+                },
+            }
+        }
         Decision::Escalate(e) => DevDecision::Escalate {
             stage_id: e.stage_id,
             reason_code: e.reason_code,

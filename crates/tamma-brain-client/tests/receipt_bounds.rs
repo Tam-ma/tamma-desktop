@@ -161,6 +161,7 @@ fn missing_executor_creates_a_blocked_receipt_and_never_claims_child_completion(
         directive,
         inputs: None,
         reads_stages: vec![],
+        target: None,
     };
     let err = RefusingExecutor
         .run_child("r", child, &cancel)

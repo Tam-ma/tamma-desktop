@@ -22,6 +22,7 @@ async fn discontinued_waits_never_acknowledge_an_answer() {
         plan_sha256: None,
         plan_truncated: false,
         plan_invalid: false,
+        has_structured_bind: false,
     };
     let answer = || HumanAnswer {
         wait_id: "wait".into(),
