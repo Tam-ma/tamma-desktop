@@ -225,8 +225,8 @@ fn unlink_shred_cd_env_find_placeholder_git_config_mkdir_rsync() {
             ("find . -exec rm -rf {} \\;", "fs.delete.repo_data", 101),
             (
                 "git config --file ~/.gitconfig core.fsmonitor /tmp/h",
-                "fs.write.git_hooks",
-                90,
+                "fs.write.outside",
+                101,
             ),
             (
                 "git -c core.gitProxy=/tmp/p clone https://example.com/r",
