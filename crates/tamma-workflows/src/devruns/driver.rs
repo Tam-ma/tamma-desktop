@@ -4367,6 +4367,8 @@ impl Workflows {
                 ) {
                     Ok(v) => v,
                     Err(why) => {
+                        facts.cached_test_run = None;
+                        facts.cached_lint_run = None;
                         facts.base_verify_escalation = Some(format!(
                             "Could not read baseline test data from git during `red` ({why})."
                         ));
@@ -4403,6 +4405,8 @@ impl Workflows {
                     ) {
                         Ok(edits) => edits,
                         Err(why) => {
+                            facts.cached_test_run = None;
+                            facts.cached_lint_run = None;
                             facts.base_verify_escalation = Some(format!(
                                 "Could not verify pre-existing tracked tests against baseline in `red` ({why})."
                             ));
@@ -4436,6 +4440,8 @@ impl Workflows {
                     c.red_tests_sha256 = None;
                     c.tests_written = None;
                     c.tests_failed = None;
+                    facts.cached_test_run = None;
+                    facts.cached_lint_run = None;
                     facts.proposed_red_tests_sha256 = None;
                     facts.proposed_red_change_reason = None;
                     facts.red_refused = Some(trusted::RedRefusal::TestError);
@@ -4648,6 +4654,8 @@ impl Workflows {
                     !(revision && coding::revision_accepts(r, c.red_tests_sha256.is_some()))
                 });
                 if let Some(refused) = &facts.red_refused {
+                    facts.cached_test_run = None;
+                    facts.cached_lint_run = None;
                     // The note the next attempt gets: the state machine's, on this receipt,
                     // and Tamma's note on the run (shown to it as the last attempt's notes).
                     let reported = docs
@@ -5427,6 +5435,8 @@ impl Workflows {
                 &guarded,
                 facts,
             ) {
+                facts.cached_test_run = None;
+                facts.cached_lint_run = None;
                 facts.base_verify_escalation = Some(format!(
                     "Could not read baseline test data from git ({why})."
                 ));
@@ -5605,6 +5615,8 @@ impl Workflows {
             // Shutting down: nothing is recorded; the step runs after the restart.
             Err((SHUTTING_DOWN, _)) => return Err(crate::machine::shutting_down()),
             Err((reason, detail)) => {
+                facts.cached_test_run = None;
+                facts.cached_lint_run = None;
                 facts.red_refused = None;
                 facts.notes = Some(clip(
                     &format!("Tamma could not measure the red tests ({reason}): {detail}"),
@@ -5866,6 +5878,8 @@ impl Workflows {
         // When red is refused, return right away so advance_inner falls back to RED with the
         // red refusal note and red test output intact.
         if facts.red_refused.is_some() {
+            facts.cached_test_run = None;
+            facts.cached_lint_run = None;
             return Ok(());
         }
 
