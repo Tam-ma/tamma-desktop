@@ -3596,48 +3596,44 @@ impl Workflows {
         {
             if let Some(stage) = wf.graph.get(wf.stage_index) {
                 let stage_id = stage.id();
-                if let Some(obj) = wf.outputs.get(stage_id).and_then(|v| v.as_object()) {
-                    let mut outputs = wf.outputs.clone();
-                    let mut changed = false;
-                    let held_keys: Vec<String> = obj
-                        .iter()
-                        .filter(|(k, _)| {
-                            *k == "devrun"
-                                || k.strip_prefix("devrun_r")
-                                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                        })
-                        .filter_map(|(k, v)| {
-                            let rid = v.as_str()?;
-                            let is_held_halt =
-                                crate::devruns::store::load(tx, rid).is_ok_and(|r| {
-                                    r.status == crate::devruns::store::status::HALTED
-                                        && r.outcome_code.as_deref()
-                                            == Some("workflow_not_available")
-                                });
-                            is_held_halt.then(|| k.clone())
-                        })
-                        .collect();
-                    if !held_keys.is_empty() {
-                        if let Some(s) = outputs.get_mut(stage_id).and_then(|v| v.as_object_mut()) {
-                            for key in held_keys {
-                                s.remove(&key);
-                                let attempts_key = format!("{key}_attempts");
-                                let next = s
-                                    .get(&attempts_key)
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0)
-                                    .saturating_add(1);
-                                s.insert(attempts_key, json!(next));
-                                changed = true;
-                            }
+                let mut outputs = load_workflow(tx, &wf.workflow_id)?.outputs;
+                let held_keys: Vec<String> = outputs
+                    .get(stage_id)
+                    .and_then(|v| v.as_object())
+                    .into_iter()
+                    .flat_map(|obj| obj.iter())
+                    .filter(|(k, _)| {
+                        *k == "devrun"
+                            || k.strip_prefix("devrun_r").is_some_and(|n| {
+                                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                            })
+                    })
+                    .filter_map(|(k, v)| {
+                        let rid = v.as_str()?;
+                        let is_held_halt = crate::devruns::store::load(tx, rid).is_ok_and(|r| {
+                            r.status == crate::devruns::store::status::HALTED
+                                && r.outcome_code.as_deref() == Some("workflow_not_available")
+                        });
+                        is_held_halt.then(|| k.clone())
+                    })
+                    .collect();
+                if !held_keys.is_empty() {
+                    if let Some(s) = outputs.get_mut(stage_id).and_then(|v| v.as_object_mut()) {
+                        for key in held_keys {
+                            s.remove(&key);
+                            let attempts_key = format!("{key}_attempts");
+                            let next = s
+                                .get(&attempts_key)
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0)
+                                .saturating_add(1);
+                            s.insert(attempts_key, json!(next));
                         }
                     }
-                    if changed {
-                        tx.execute(
-                            "UPDATE workflows SET outputs = ?2 WHERE workflow_id = ?1",
-                            params![wf.workflow_id, serde_json::to_string(&outputs)?],
-                        )?;
-                    }
+                    tx.execute(
+                        "UPDATE workflows SET outputs = ?2 WHERE workflow_id = ?1",
+                        params![wf.workflow_id, serde_json::to_string(&outputs)?],
+                    )?;
                 }
             }
         }

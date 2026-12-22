@@ -14279,16 +14279,102 @@ fn workflow_not_available_halts_devrun_without_retrying_on_resume() {
         );
 
         // Explicit Continue while the flow is still held: tries once more (2 starts total) and
-        // fails again without auto-continuations.
-        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person").unwrap();
+        // fails again without auto-continuations, while preserving `failure_baseline` from the
+        // archived checkout and keeping `completion_check` removed.
+        let archived_cp: String = {
+            let raw_esc: String = db
+                .query_row(
+                    "SELECT escalation FROM workflows WHERE workflow_id = ?1",
+                    [&work_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let esc: Value = serde_json::from_str(&raw_esc).unwrap();
+            esc["checkpoint_id"]
+                .as_str()
+                .expect("failed work run archived its checkout with a checkpoint_id")
+                .to_owned()
+        };
+        let raw_before: String = db
+            .query_row(
+                "SELECT outputs FROM workflows WHERE workflow_id = ?1",
+                [&work_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut before_outputs: Value = serde_json::from_str(&raw_before).unwrap();
+        before_outputs["completion_check"] = json!({"stale": true});
+        db.execute(
+            "UPDATE workflows SET outputs = ?2 WHERE workflow_id = ?1",
+            rusqlite::params![work_id, serde_json::to_string(&before_outputs).unwrap()],
+        )
+        .unwrap();
+
+        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
+            .unwrap();
         assert_eq!(status(&wf, &work_id)["status"], "failed");
         assert_eq!(held.starts.load(Ordering::SeqCst), 2);
+        let after_held_outputs: Value = {
+            let raw: String = db
+                .query_row(
+                    "SELECT outputs FROM workflows WHERE workflow_id = ?1",
+                    [&work_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        assert_eq!(
+            after_held_outputs["implement"]["failure_baseline"],
+            json!(archived_cp),
+            "Continue must not overwrite failure_baseline with stale wf.outputs: {after_held_outputs}"
+        );
+        assert!(
+            after_held_outputs["completion_check"]
+                .get("stale")
+                .is_none(),
+            "Continue must not restore the stale completion_check: {after_held_outputs}"
+        );
 
         // Once the hold lifts, explicit Continue starts a fresh coding devrun and advances.
+        let second_cp: String = {
+            let raw_esc: String = db
+                .query_row(
+                    "SELECT escalation FROM workflows WHERE workflow_id = ?1",
+                    [&work_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let esc: Value = serde_json::from_str(&raw_esc).unwrap();
+            esc["checkpoint_id"]
+                .as_str()
+                .expect("second failed work run archived its checkout with a checkpoint_id")
+                .to_owned()
+        };
         held.held.store(false, Ordering::SeqCst);
-        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person").unwrap();
+        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
+            .unwrap();
         assert_eq!(held.starts.load(Ordering::SeqCst), 3);
         assert_eq!(status(&wf, &work_id)["status"], "waiting");
+        let after_release_outputs: Value = {
+            let raw: String = db
+                .query_row(
+                    "SELECT outputs FROM workflows WHERE workflow_id = ?1",
+                    [&work_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        assert_eq!(
+            after_release_outputs["implement"]["failure_baseline"],
+            json!(second_cp),
+            "Continue after release must preserve failure_baseline: {after_release_outputs}"
+        );
+        assert!(
+            after_release_outputs.get("completion_check").is_none(),
+            "Continue after release must not restore removed completion_check: {after_release_outputs}"
+        );
         let active_coding: Vec<Value> = devruns(&wf)
             .into_iter()
             .filter(|r| r["kind"] == "coding" && r["status"] == "active")
@@ -14334,12 +14420,14 @@ fn workflow_not_available_halts_devrun_without_retrying_on_resume() {
         assert_eq!(status(&wf, &work_id)["status"], "failed");
         assert_eq!(held.starts.load(Ordering::SeqCst), 1);
 
-        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person").unwrap();
+        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
+            .unwrap();
         assert_eq!(status(&wf, &work_id)["status"], "failed");
         assert_eq!(held.starts.load(Ordering::SeqCst), 2);
 
         held.held.store(false, Ordering::SeqCst);
-        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person").unwrap();
+        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
+            .unwrap();
         assert_eq!(held.starts.load(Ordering::SeqCst), 3);
         assert_eq!(status(&wf, &work_id)["status"], "waiting");
         let active_debug: Vec<Value> = devruns(&wf)
@@ -14404,7 +14492,8 @@ fn workflow_not_available_halts_devrun_without_retrying_on_resume() {
         .unwrap();
         drop(db);
 
-        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person").unwrap();
+        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
+            .unwrap();
         assert_eq!(status(&wf, &work_id)["status"], "failed");
         assert_eq!(held.starts.load(Ordering::SeqCst), 2);
         let r1_runs: Vec<Value> = devruns(&wf)
@@ -14415,13 +14504,15 @@ fn workflow_not_available_halts_devrun_without_retrying_on_resume() {
         assert_eq!(r1_runs[0]["status"], "halted");
 
         // Continue while still held: bumps `devrun_r1_attempts` to 1 -> `implement/devrun_r1/c1`.
-        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person").unwrap();
+        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
+            .unwrap();
         assert_eq!(status(&wf, &work_id)["status"], "failed");
         assert_eq!(held.starts.load(Ordering::SeqCst), 3);
 
         // Release and Continue: creates `implement/devrun_r1/c2` and advances.
         held.held.store(false, Ordering::SeqCst);
-        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person").unwrap();
+        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
+            .unwrap();
         assert_eq!(held.starts.load(Ordering::SeqCst), 4);
         assert_eq!(status(&wf, &work_id)["status"], "waiting");
         let active_r1: Vec<Value> = devruns(&wf)
