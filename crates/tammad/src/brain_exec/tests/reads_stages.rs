@@ -56,6 +56,12 @@ fn directive_for(
         approval_policy: None,
         output: None,
         hash: None,
+        for_each: None,
+        brief_fill: None,
+        after_calls: None,
+        seats: Vec::new(),
+        pass: None,
+        count_targets: None,
     }
 }
 
@@ -637,6 +643,7 @@ async fn specialized_drivers_and_coding_child_reject_reads_stages_and_omit_capab
         directive: d_with_reads,
         inputs: None,
         reads_stages: vec![],
+        target: None,
     };
     let err =
         tokio::task::block_in_place(|| exec.run_child("parent-1", spawn, &cancel)).unwrap_err();
@@ -656,6 +663,7 @@ async fn specialized_drivers_and_coding_child_reject_reads_stages_and_omit_capab
         directive: d_without_reads,
         inputs: None,
         reads_stages: vec!["understand".into()],
+        target: None,
     };
     let err_outer =
         tokio::task::block_in_place(|| exec.run_child("parent-1", spawn_outer, &cancel))

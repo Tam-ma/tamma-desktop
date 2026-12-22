@@ -434,6 +434,11 @@ pub fn sanitize_desktop_triage_receipt(stage_id: &str, receipt: &StepReceipt) ->
         result: None,
         report: std::collections::BTreeMap::new(),
         hashes: std::collections::BTreeMap::new(),
+        items: None,
+        calls: None,
+        reason_code: None,
+        votes: None,
+        targets: None,
     }
 }
 
@@ -482,6 +487,11 @@ pub fn sanitize_desktop_triage_receipt_json(stage_id: &str, raw: &Value) -> Step
             result: None,
             report: std::collections::BTreeMap::new(),
             hashes: std::collections::BTreeMap::new(),
+            items: None,
+            calls: None,
+            reason_code: None,
+            votes: None,
+            targets: None,
         },
     )
 }
@@ -544,6 +554,11 @@ pub fn build_desktop_triage_receipt(stage_id: &str, outcomes: Vec<CallOutcome>) 
         result: None,
         report: std::collections::BTreeMap::new(),
         hashes: std::collections::BTreeMap::new(),
+        items: None,
+        calls: None,
+        reason_code: None,
+        votes: None,
+        targets: None,
     };
     sanitize_desktop_triage_receipt(stage_id, &candidate)
 }
@@ -721,6 +736,11 @@ mod tests {
             result: None,
             report: std::collections::BTreeMap::new(),
             hashes: std::collections::BTreeMap::new(),
+            items: None,
+            calls: None,
+            reason_code: None,
+            votes: None,
+            targets: None,
         };
         let wire = serde_json::to_value(&receipt).unwrap();
         assert_eq!(wire, json!({"status": "succeeded"}));

@@ -125,6 +125,7 @@ impl BrainService {
             choice: Some(choice.to_owned()),
             answer: None,
             answered_by,
+            reason_code: None,
             resume_state: None,
             client_request_id: Some(respond_client_request_id(run_id, wait_id, choice)),
         };

@@ -56,9 +56,10 @@ pub use auth_flow::{
 pub use client::{validate_brain_url, CatalogFetch, HttpSettings, RemoteWorkflowBrain};
 pub use device::{DeviceIdentity, SeatSession, SessionStore};
 pub use driver::{
-    build_receipt, derive_action_outcome, ApprovedWaitBinding, Artifact, CallOutcome, CallStatus,
-    ChildRun, ExactCallExecutor, HumanAnswer, HumanWaits, PendingHuman, RemoteRunDriver,
-    RetryPolicy, RunOutcome, StepContext, WaitPlanEvidence, STOPPING,
+    build_receipt, derive_action_outcome, parse_for_each_targets, ApprovedWaitBinding, Artifact,
+    CallOutcome, CallStatus, ChildRun, ExactCallExecutor, ForEachTarget, ForEachTargetSource,
+    HumanAnswer, HumanWaits, PendingHuman, RemoteRunDriver, RetryPolicy, RunOutcome, StepContext,
+    WaitPlanEvidence, STOPPING,
 };
 pub use engine::{token_engine, Engine, Route};
 pub use error::{

@@ -242,6 +242,12 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
         reads_stages: Vec::new(),
         output: None,
         hash: None,
+        for_each: None,
+        brief_fill: None,
+        after_calls: None,
+        seats: Vec::new(),
+        pass: None,
+        count_targets: None,
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -961,6 +967,12 @@ print(json.dumps({
             reads_stages: Vec::new(),
             output: None,
             hash: None,
+            for_each: None,
+            brief_fill: None,
+            after_calls: None,
+            seats: Vec::new(),
+            pass: None,
+            count_targets: None,
         };
         let mut delivery = Delivery::default();
         let (outcome, gated) = tokio::task::block_in_place(|| {

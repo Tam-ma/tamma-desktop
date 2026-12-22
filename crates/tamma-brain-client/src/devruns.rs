@@ -452,6 +452,7 @@ impl BrainService {
             choice: Some(choice.to_owned()),
             answer: answer.map(str::to_owned),
             answered_by: Some(answered_by),
+            reason_code: None,
             resume_state: None,
             client_request_id: Some(format!("{wait_id}:{choice}")),
         };

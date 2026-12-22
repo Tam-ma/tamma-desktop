@@ -50,7 +50,10 @@ pub(crate) fn remote_error(e: BrainClientError) -> WorkflowError {
 /// error, so the runtime keeps the token and sends the cancel again on resume.
 pub(crate) fn cancel_answer(d: Decision) -> Result<Decision> {
     match d {
-        Decision::Complete(_) | Decision::Escalate(_) | Decision::Halt(_) => Ok(d),
+        Decision::Complete(_)
+        | Decision::NotDelivered(_)
+        | Decision::Escalate(_)
+        | Decision::Halt(_) => Ok(d),
         Decision::Execute(_) | Decision::AwaitHuman(_) | Decision::SpawnSubWorkflows(_) => {
             Err(WorkflowError::coded(
                 tamma_core::ErrorCode::Conflict,
@@ -194,6 +197,11 @@ pub(crate) fn wire_receipt(r: &ReqReceipt) -> StepReceipt {
         result: None,
         report: std::collections::BTreeMap::new(),
         hashes: std::collections::BTreeMap::new(),
+        items: None,
+        calls: None,
+        reason_code: None,
+        votes: None,
+        targets: None,
     }
 }
 
@@ -294,6 +302,16 @@ pub(crate) fn decision(d: Decision) -> ReqDecision {
             assumed: s.assumed.unwrap_or(false),
             next_workflow_id: s.next_workflow_id,
         },
+        Decision::NotDelivered(body) => {
+            let code = body
+                .as_ref()
+                .and_then(|b| b.reason_code.as_deref())
+                .unwrap_or("not_delivered");
+            ReqDecision::Halt {
+                code: code.to_owned(),
+                message: tamma_brain_client::driver::format_escalation_message(code, ""),
+            }
+        }
         Decision::Escalate(e) => ReqDecision::Escalate {
             stage_id: e.stage_id,
             reason_code: e.reason_code,
