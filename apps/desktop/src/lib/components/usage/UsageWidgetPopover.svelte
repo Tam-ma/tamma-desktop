@@ -18,6 +18,7 @@
     type WidgetAccountState,
     type WidgetSnapshotV1,
   } from "../../usage/widget-snapshot";
+  import { isClaudeProvider } from "../../usage/claude-limits";
   import Icon from "../primitives/Icon.svelte";
 
   let {
@@ -35,7 +36,16 @@
   let nowMs = $state(Date.now());
 
   const activeSnap = $derived(snapshot ?? buildFallbackWidgetSnapshot(usage.accounts, nowMs));
-  const topAccounts = $derived(activeSnap.accounts.slice(0, 4));
+  // Show the top 4 accounts plus any Claude accounts that report per-model weekly limits so
+  // Settings/widget always displays every Claude model with its own weekly limit.
+  const topAccounts = $derived.by(() => {
+    const first = activeSnap.accounts.slice(0, 4);
+    const seen = new Set(first.map((a) => a.id));
+    const extraClaude = activeSnap.accounts.filter(
+      (a) => !seen.has(a.id) && isClaudeProvider(a.provider) && a.modelWeeklyLimits.length > 0,
+    );
+    return [...first, ...extraClaude];
+  });
 
   const staleMinutes = $derived(Math.max(1, Math.round((nowMs - activeSnap.generatedAtMs) / 60_000)));
 
@@ -198,6 +208,19 @@
                   ></div>
                 {/if}
               </div>
+              {#if acc.modelWeeklyLimits.length > 0}
+                <div class="flex flex-col gap-0.5 ps-3 pt-0.5">
+                  {#each acc.modelWeeklyLimits as ml (ml.model)}
+                    {@const mReset = formatResetCountdown(ml.resetsAtMs, nowMs)}
+                    <div class="flex items-center justify-between gap-2 text-[10px] text-muted" data-testid="usage-widget-model-limit">
+                      <span class="truncate">{ml.label}</span>
+                      <span class="shrink-0 font-mono tabular-nums">
+                        {i18n.t("limits.used", { percent: Math.round(ml.usedPercent) })}{#if mReset} · {mReset}{/if}
+                      </span>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
             </li>
           {/each}
         </ul>

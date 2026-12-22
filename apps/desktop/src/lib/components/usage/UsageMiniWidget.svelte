@@ -11,10 +11,12 @@
   import { usage } from "../../stores/usage.svelte";
   import {
     buildFallbackWidgetSnapshot,
+    formatResetCountdown,
     formatUsd,
     normalizeWidgetSnapshot,
     type WidgetSnapshotV1,
   } from "../../usage/widget-snapshot";
+  import { isClaudeProvider } from "../../usage/claude-limits";
   import Icon from "../primitives/Icon.svelte";
 
   let { onClose }: { onClose: () => void } = $props();
@@ -25,6 +27,11 @@
 
   const activeSnap = $derived(snapshot ?? buildFallbackWidgetSnapshot(usage.accounts, nowMs));
   const pct = $derived(activeSnap.pooledRemainingPercent);
+  const claudeModelLimits = $derived(
+    activeSnap.accounts
+      .filter((a) => isClaudeProvider(a.provider))
+      .flatMap((a) => a.modelWeeklyLimits.map((m) => ({ key: `${a.id}:${m.model}`, ...m }))),
+  );
 
   // 66px ring (r=26, circumference ≈ 163.36)
   const RADIUS = 26;
@@ -134,6 +141,19 @@
       </div>
     </div>
   </button>
+  {#if claudeModelLimits.length > 0}
+    <div class="mt-2 flex flex-col gap-0.5 border-t border-line pt-1.5">
+      {#each claudeModelLimits as ml (ml.key)}
+        {@const mReset = formatResetCountdown(ml.resetsAtMs, nowMs)}
+        <div class="flex items-center justify-between gap-2 text-[10px] text-muted" data-testid="usage-mini-model-limit">
+          <span class="truncate">{ml.label}</span>
+          <span class="shrink-0 font-mono tabular-nums">
+            {i18n.t("limits.used", { percent: Math.round(ml.usedPercent) })}{#if mReset} · {mReset}{/if}
+          </span>
+        </div>
+      {/each}
+    </div>
+  {/if}
 </aside>
 
 <style>

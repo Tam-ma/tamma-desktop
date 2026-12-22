@@ -738,6 +738,11 @@ pub(crate) fn with_rejection(
     if let Some(w) = r.window_id.as_deref().filter(|w| !w.is_empty()) {
         e.window_id = Some(w.to_owned());
         e.window_kind = Some(window_kind_of(w));
+        if e.model.is_none() {
+            if let Some(scope) = crate::probers::claude_weekly_scope_from_window_id(w) {
+                e.model = Some(scope.to_owned());
+            }
+        }
     }
     if let Some(at) = r.resets_at_ms {
         e.resets_at_ms = Some(at);
@@ -760,6 +765,14 @@ fn window_kind_of(window_id: &str) -> crate::usage::WindowKind {
 fn rate_limit_window(kind: &str) -> String {
     match kind {
         "five_hour" => "session".into(),
+        "seven_day" => "weekly".into(),
+        k if k.starts_with("seven_day_") => {
+            if let Some(scope) = crate::probers::claude_model_weekly_scope(k) {
+                format!("weekly:{scope}")
+            } else {
+                "weekly".into()
+            }
+        }
         k if k.starts_with("seven_day") => "weekly".into(),
         k => k.to_owned(),
     }
