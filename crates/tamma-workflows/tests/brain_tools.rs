@@ -111,6 +111,11 @@ fn every_shipped_matrix_action_resolves_or_is_listed_as_no_tool_yet() {
                     "no_tool_yet action '{}' must have no tools",
                     entry.action_id
                 );
+                assert!(
+                    entry.no_tool_reason.is_some(),
+                    "no_tool_yet action '{}' must state a no_tool_reason",
+                    entry.action_id
+                );
                 assert_eq!(
                     res,
                     Err(ToolAllowlistError::NoToolYet {
@@ -135,10 +140,12 @@ fn matrix_aliases_including_pr1054_resolve_to_their_canonical_actions() {
     assert_eq!(iac.action_id, "infra.apply.production");
     assert_eq!(iac.support, ActionToolSupport::NoToolYet);
 
-    // Nonprod `infra.apply` has Bash + MCP rules and resolves as supported.
+    // Nonprod `infra.apply` requires an `env = nonprod` fact not populated on shell calls (so
+    // `terraform apply` classifies as `deploy.production` 101) and is honestly `no_tool_yet`.
     let infra = lookup_matrix_action("infra_apply").expect("infra_apply resolves");
     assert_eq!(infra.action_id, "infra.apply");
-    assert_eq!(infra.support, ActionToolSupport::Supported);
+    assert_eq!(infra.support, ActionToolSupport::NoToolYet);
+    assert_eq!(infra.no_tool_reason, Some("unclassified_in_shell"));
 
     // `tracker.read` alias `tool:issue_read`.
     let issue_read = lookup_matrix_action("tool:issue_read").expect("tool:issue_read resolves");
@@ -156,14 +163,14 @@ fn matrix_aliases_including_pr1054_resolve_to_their_canonical_actions() {
 }
 
 #[test]
-fn tracker_read_grants_scoped_shell_and_mcp_without_writes_or_test_gate() {
+fn tracker_read_grants_scoped_shell_without_writes_proxy_or_test_gate() {
     let resolved = resolve_step_tools(&["tracker_read".to_owned()]).expect("tracker_read resolves");
     assert!(resolved.allowed_matrix_actions.contains("tracker.read"));
-    assert!(resolved.tools.iter().any(|t| t == "Bash"));
-    assert!(resolved
-        .tools
-        .iter()
-        .any(|t| t == "mcp__tamma__tamma_issue_read"));
+    assert_eq!(
+        resolved.tools,
+        vec!["Bash".to_owned()],
+        "tracker_read must only grant concrete runnable tools (no mcp__* wildcard or token-gated tools)"
+    );
     assert!(!resolved.write, "tracker_read must not grant writes");
     assert!(
         !resolved.harness_shell,
@@ -173,11 +180,66 @@ fn tracker_read_grants_scoped_shell_and_mcp_without_writes_or_test_gate() {
         !resolved.mutating_matrix_shell,
         "tracker_read is read-only shell"
     );
+    assert!(
+        !resolved.has_non_readonly_matrix_action,
+        "tracker_read is read-only for triage"
+    );
     assert!(!resolved.tests && !resolved.lint, "no test gate");
     assert!(
         !resolved.needs_worktree(),
         "read-only tracker_read must not require a worktree"
     );
+}
+
+#[test]
+fn catalog_marks_unrunnable_categories_honestly_and_lists_all_forms_in_no_tool_yet_names() {
+    let parsed = allowed_tools_catalog();
+    let no_tool_names: BTreeSet<&str> = parsed["no_tool_yet_names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    // Always-human (101) actions must be no_tool_yet with dot, underscore, and alias forms listed.
+    let secrets = lookup_matrix_action("fs_read_secrets").unwrap();
+    assert_eq!(secrets.support, ActionToolSupport::NoToolYet);
+    assert_eq!(secrets.no_tool_reason, Some("always_human"));
+    assert!(no_tool_names.contains("fs.read.secrets"));
+    assert!(no_tool_names.contains("fs_read_secrets"));
+
+    // Workflow-step sleep refusal (`schedule.create`).
+    let sched = lookup_matrix_action("schedule_create").unwrap();
+    assert_eq!(sched.support, ActionToolSupport::NoToolYet);
+    assert_eq!(sched.no_tool_reason, Some("workflow_step_sleep_refused"));
+
+    // TurnRegistry proxy actions (`mcp.servers.read`, `mcp.servers.call`).
+    let mcp_read = lookup_matrix_action("mcp_servers_read").unwrap();
+    assert_eq!(mcp_read.support, ActionToolSupport::NoToolYet);
+    assert_eq!(mcp_read.no_tool_reason, Some("turn_registry_required"));
+
+    // Agent-token-gated `tamma-mcp` actions (e.g. `thread.message`).
+    let thread_msg = lookup_matrix_action("thread_message").unwrap();
+    assert_eq!(thread_msg.support, ActionToolSupport::NoToolYet);
+    assert_eq!(thread_msg.no_tool_reason, Some("agent_token_required"));
+
+    // External-MCP-only actions without command_map forms (e.g. `forge.pr.create`).
+    let pr_create = lookup_matrix_action("forge_pr_create").unwrap();
+    assert_eq!(pr_create.support, ActionToolSupport::NoToolYet);
+    assert_eq!(pr_create.no_tool_reason, Some("external_mcp_unclassified"));
+
+    // Alias forms of no_tool_yet actions are included in `no_tool_yet_names` too.
+    assert!(no_tool_names.contains("iac.state.apply"));
+    assert!(no_tool_names.contains("iac_state_apply"));
+
+    // No supported entry ever emits the wide `mcp__*` wildcard.
+    for entry in all_matrix_action_tools() {
+        assert!(
+            !entry.tools.iter().any(|t| t == "mcp__*" || t.contains('*')),
+            "entry '{}' must not emit wildcard tool names: {:?}",
+            entry.action_id,
+            entry.tools
+        );
+    }
 }
 
 #[test]

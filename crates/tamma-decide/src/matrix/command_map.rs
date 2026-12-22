@@ -208,6 +208,12 @@ pub enum ArgKind {
     /// A `test` operand that is never one of its operators: anything not starting with `-`
     /// (`test -n -ot f` would compare files).
     TestOperand,
+    /// Strictly `<owner>/<repo>` for GitHub CLI (`gh -R`): exactly one `/`, no host prefix
+    /// (`host/owner/repo`), no URL scheme, no `:` or `@`.
+    GithubOwnerRepo,
+    /// Strictly a positive issue/PR number or a plain branch name (no URL scheme, no `:` or
+    /// `//`) for `gh pr view/checks/diff`.
+    GithubPrRef,
 }
 
 /// Structural precondition guard evaluated when a form matches.
@@ -1020,6 +1026,8 @@ impl FormValidationHost for LexicalHost {
             }
             ArgKind::InertEnvAssignment => inert_env_assignment(value),
             ArgKind::TestOperand => !value.starts_with('-'),
+            ArgKind::GithubOwnerRepo => github_owner_repo_ok(value),
+            ArgKind::GithubPrRef => github_pr_ref_ok(value),
             ArgKind::RunCommit => {
                 value == "HEAD"
                     || (matches!(value.len(), 40 | 64)
@@ -1079,6 +1087,50 @@ fn check_form_contract(
         }
     }
     Ok(())
+}
+
+/// Strictly `<owner>/<repo>` for `gh -R`: exactly one `/`, never a host prefix
+/// (`host/owner/repo`), never a URL, never `:` or `@`.
+pub(crate) fn github_owner_repo_ok(value: &str) -> bool {
+    let Some((owner, repo)) = value.split_once('/') else {
+        return false;
+    };
+    if repo.contains('/') || value.contains([':', '@', '\\']) || value.contains("..") {
+        return false;
+    }
+    let owner_ok = !owner.is_empty()
+        && owner.len() <= 39
+        && owner.as_bytes()[0].is_ascii_alphanumeric()
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let repo_ok = !repo.is_empty()
+        && repo.len() <= 100
+        && repo != "."
+        && repo != ".."
+        && repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    owner_ok && repo_ok
+}
+
+/// Strictly a positive PR number or a plain branch name (never a URL, never `:` or `//`)
+/// for `gh pr view/checks/diff`.
+pub(crate) fn github_pr_ref_ok(value: &str) -> bool {
+    if value.is_empty() || value.starts_with('-') || value.contains([':', '@', '\\']) {
+        return false;
+    }
+    if value.contains("//") || value.contains("..") {
+        return false;
+    }
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse::<u64>().is_ok_and(|n| n > 0);
+    }
+    value != "."
+        && value != "HEAD"
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
 }
 
 /// A plain name: no `/`, not `.`/`..`, not an option.

@@ -15164,6 +15164,8 @@ impl FormValidationHost for MatcherFormHost<'_> {
             }
             ArgKind::InertEnvAssignment => super::command_map::inert_env_assignment(value),
             ArgKind::TestOperand => !value.starts_with('-'),
+            ArgKind::GithubOwnerRepo => super::command_map::github_owner_repo_ok(value),
+            ArgKind::GithubPrRef => super::command_map::github_pr_ref_ok(value),
         }
     }
 

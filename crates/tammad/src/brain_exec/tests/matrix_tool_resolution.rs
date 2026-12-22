@@ -12,7 +12,9 @@ use super::triage_run::{reply, world};
 use super::*;
 use serde_json::json;
 use tamma_brain_client::protocol::{ModelTier, StepDirective};
-use tamma_providers::driver::{ApprovalDecision, ApprovalRequest, TurnExecutionContext};
+use tamma_providers::driver::{
+    ApprovalDecision, ApprovalHandler, ApprovalRequest, TurnExecutionContext,
+};
 use tamma_providers::tool_actions::ToolSet;
 use tamma_providers::tool_allowlist;
 
@@ -63,6 +65,37 @@ fn bash_req(id: &str, cmd: &str) -> ApprovalRequest {
         tool_use_id: None,
         suggestions: None,
         tool_set: Some(ToolSet::Claude),
+    }
+}
+
+fn codex_shell_req(id: &str, cmd: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: id.into(),
+        tool_name: "shell".into(),
+        input: json!({ "command": cmd }),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(ToolSet::Codex),
+    }
+}
+
+fn apply_patch_req(id: &str, paths: &[&std::path::Path]) -> ApprovalRequest {
+    let changes: Vec<Value> = paths
+        .iter()
+        .map(|p| {
+            json!({
+                "path": p.to_string_lossy(),
+                "kind": { "type": "update" }
+            })
+        })
+        .collect();
+    ApprovalRequest {
+        request_id: id.into(),
+        tool_name: "apply_patch".into(),
+        input: json!({ "changes": changes }),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(ToolSet::Codex),
     }
 }
 
@@ -137,7 +170,6 @@ async fn tracker_read_step_lists_issues_but_cannot_close_mutate_or_run_arbitrary
             worktree_edits: false,
             commands: vec![vec!["cargo".into(), "test".into()]],
             allowed_matrix_actions: perms.allowed_matrix_actions.clone(),
-            allows_mcp_proxy: perms.allows_mcp_proxy,
             inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
             ..Default::default()
         },
@@ -152,7 +184,7 @@ async fn tracker_read_step_lists_issues_but_cannot_close_mutate_or_run_arbitrary
     let exec = TurnExecutionContext::default().with_approvals(handler);
     let allowed = Some(perms.tools.as_slice());
 
-    // Allowed: listing/viewing issues via `gh` and reading via Tamma's issue MCP tool.
+    // Allowed: listing/viewing issues via `gh` with safe owner/repo or issue number.
     assert_eq!(
         tool_allowlist::decide(
             &exec,
@@ -173,23 +205,21 @@ async fn tracker_read_step_lists_issues_but_cannot_close_mutate_or_run_arbitrary
         ApprovalDecision::AllowOnce,
         "gh issue view must be allowed on a tracker_read step"
     );
-    assert_eq!(
-        tool_allowlist::decide(
-            &exec,
-            allowed,
-            Some(&repo_root),
-            &mcp_req(
-                "mcp-read",
-                "mcp__tamma__tamma_issue_read",
-                json!({"issue": "#42"})
+
+    // Denied: arbitrary host via `-R host/owner/repo` or URL positional (B5), closing an issue,
+    // mutating an issue, arbitrary shell, tests, or file edits.
+    let denied_cases = [
+        (
+            "gh-evil-repo-host",
+            bash_req("evil-r", "gh issue list -R evil.invalid/owner/leak"),
+        ),
+        (
+            "gh-evil-url",
+            bash_req(
+                "evil-url",
+                "gh issue view https://evil.invalid/owner/repo/issues/1",
             ),
         ),
-        ApprovalDecision::AllowOnce,
-        "tamma_issue_read must be allowed on a tracker_read step"
-    );
-
-    // Denied: closing an issue, mutating an issue, arbitrary shell, tests, or file edits.
-    let denied_cases = [
         ("close", bash_req("close", "gh issue close 42")),
         (
             "mcp-update",
@@ -242,7 +272,6 @@ async fn mixed_harness_and_matrix_names_scope_each_channel_independently() {
             dial: 75,
             worktree_edits: false,
             allowed_matrix_actions: perms.allowed_matrix_actions.clone(),
-            allows_mcp_proxy: perms.allows_mcp_proxy,
             inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
             ..Default::default()
         },
@@ -277,10 +306,10 @@ async fn mixed_harness_and_matrix_names_scope_each_channel_independently() {
         ApprovalDecision::AllowOnce
     );
 
-    // Unlisted shell action (`ls`, `git status`, `gh issue close`) and edits are refused.
+    // Unlisted mutating/remote shell actions and edits are refused even with `read` + `tracker_read`.
     for (label, req) in [
-        ("ls", bash_req("ls", "ls -la")),
-        ("git-status", bash_req("gs", "git status")),
+        ("mkdir", bash_req("mkdir", "mkdir tmp_dir")),
+        ("git-switch", bash_req("gsw", "git switch main")),
         ("close", bash_req("close", "gh issue close 7")),
         ("edit", edit_req("edit", &sample_file)),
     ] {
@@ -464,9 +493,6 @@ async fn full_style_made_up_flow_runs_through_real_executor_with_stub_model() {
     assert!(step1_tools.iter().any(|t| t == "Read"));
     assert!(step1_tools.iter().any(|t| t == "Grep"));
     assert!(step1_tools.iter().any(|t| t == "Bash"));
-    assert!(step1_tools
-        .iter()
-        .any(|t| t == "mcp__tamma__tamma_issue_read"));
 
     let step2_tools = reqs[1].allowed_tools.as_deref().unwrap();
     assert!(step2_tools.iter().any(|t| t == "Read"));
@@ -485,8 +511,8 @@ async fn full_style_made_up_flow_runs_through_real_executor_with_stub_model() {
     );
 
     // Verify matrix-scoped write enforcement for `fs_write_ci`: editing a CI workflow is in
-    // scope (`fs.write.ci`), whereas editing an ordinary source file (`fs.write.worktree`) is
-    // outside step scope and denied.
+    // scope (`fs.write.ci`), whereas editing an ordinary source file (`fs.write`) is outside
+    // step scope and denied.
     let ci_perms = TurnPermissions::for_call(Role::Developer, &tools(&["read", "fs_write_ci"]))
         .expect("fs_write_ci resolves");
     let repo = tempfile::tempdir().unwrap();
@@ -508,7 +534,6 @@ async fn full_style_made_up_flow_runs_through_real_executor_with_stub_model() {
             dial: 90,
             worktree_edits: true,
             allowed_matrix_actions: ci_perms.allowed_matrix_actions.clone(),
-            allows_mcp_proxy: ci_perms.allows_mcp_proxy,
             inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
             ..Default::default()
         },
@@ -544,5 +569,647 @@ async fn full_style_made_up_flow_runs_through_real_executor_with_stub_model() {
             ApprovalDecision::Deny { .. }
         ),
         "fs_write_ci step must refuse editing ordinary source files outside fs.write.ci"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b1_b2_b3_mixed_patch_shell_write_and_ci_level_are_all_enforced() {
+    let w = world().await;
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
+    let wf_dir = repo_root.join(".github").join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    let ci_file = wf_dir.join("ci.yml");
+    let src_file = repo_root.join("src_sample.rs");
+    std::fs::write(&ci_file, "name: ci\n").unwrap();
+    std::fs::write(&src_file, "fn main() {}\n").unwrap();
+
+    // B1 (multi-file apply_patch) + B2 (shell write through outside-allowlist path):
+    // Step permits `["read", "search", "fs_write_ci"]` at dial 90.
+    let ci_perms =
+        TurnPermissions::for_call(Role::Developer, &tools(&["read", "search", "fs_write_ci"]))
+            .expect("fs_write_ci resolves");
+    let ci_handler_90 = Arc::new(BrainStepApprovals {
+        step: "ci-only".into(),
+        role: Role::Developer,
+        in_worktree: true,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 90,
+            worktree_edits: ci_perms.write,
+            allowed_matrix_actions: ci_perms.allowed_matrix_actions.clone(),
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        },
+        scope: Some(repo_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
+        step_scope: StepToolScope::from_permissions(&ci_perms),
+    });
+    let exec_90 = TurnExecutionContext::default().with_approvals(ci_handler_90);
+    let allowed = Some(ci_perms.tools.as_slice());
+
+    // Pure CI apply_patch is allowed at dial 90.
+    assert_eq!(
+        tool_allowlist::decide(
+            &exec_90,
+            allowed,
+            Some(&repo_root),
+            &apply_patch_req("ci-only-patch", &[&ci_file]),
+        ),
+        ApprovalDecision::AllowOnce,
+        "pure CI apply_patch must succeed at dial 90"
+    );
+    // B1: Mixed CI + src apply_patch must be DENIED (fs.write.ci must not smuggle fs.write).
+    assert!(
+        matches!(
+            tool_allowlist::decide(
+                &exec_90,
+                allowed,
+                Some(&repo_root),
+                &apply_patch_req("mixed-patch", &[&ci_file, &src_file]),
+            ),
+            ApprovalDecision::Deny { .. }
+        ),
+        "B1: mixed CI + src apply_patch must be denied on fs_write_ci step"
+    );
+    // B2: Shell write (`touch src_sample.rs`) routed via outside-allowlist path must be DENIED.
+    assert!(
+        matches!(
+            tool_allowlist::decide(
+                &exec_90,
+                allowed,
+                Some(&repo_root),
+                &codex_shell_req("touch-src", "touch src_sample.rs"),
+            ),
+            ApprovalDecision::Deny { .. }
+        ),
+        "B2: shell write through outside-allowlist path must be denied on fs_write_ci step"
+    );
+
+    // B1 (compound shell): `fs_write` step must deny `mkdir a && git switch main`
+    // because `git.switch.ref` (20) is unlisted even though `fs.write` (25) wins.
+    let fsw_perms = TurnPermissions::for_call(Role::Developer, &tools(&["fs_write"]))
+        .expect("fs_write resolves");
+    let fsw_handler = Arc::new(BrainStepApprovals {
+        step: "fsw-only".into(),
+        role: Role::Developer,
+        in_worktree: true,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 90,
+            worktree_edits: fsw_perms.write,
+            allowed_matrix_actions: fsw_perms.allowed_matrix_actions.clone(),
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        },
+        scope: Some(repo_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
+        step_scope: StepToolScope::from_permissions(&fsw_perms),
+    });
+    let fsw_exec = TurnExecutionContext::default().with_approvals(fsw_handler);
+    assert!(
+        matches!(
+            tool_allowlist::decide(
+                &fsw_exec,
+                Some(fsw_perms.tools.as_slice()),
+                Some(&repo_root),
+                &bash_req("mixed-shell", "mkdir a && git switch main"),
+            ),
+            ApprovalDecision::Deny { .. }
+        ),
+        "B1: compound shell with unlisted git.switch.ref must be denied on fs_write step"
+    );
+
+    // B3: CI edit (`fs.write.ci` = level 70) on `fs_write_ci` step at dial 65 (between 25 and 69)
+    // must NOT be allowed at level 25 (`tool:file_write`); it must ask / deny!
+    let w_low = world().await;
+    w_low
+        .wf
+        .governance_dial_set(json!({"value": 65}), "desktop")
+        .unwrap();
+    let ci_handler_65 = Arc::new(BrainStepApprovals {
+        step: "ci-low-dial".into(),
+        role: Role::Developer,
+        in_worktree: true,
+        workflows: Arc::downgrade(&w_low.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 65,
+            worktree_edits: ci_perms.write,
+            allowed_matrix_actions: ci_perms.allowed_matrix_actions.clone(),
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        },
+        scope: Some(repo_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
+        step_scope: StepToolScope::from_permissions(&ci_perms),
+    });
+    let exec_65 = TurnExecutionContext::default().with_approvals(ci_handler_65);
+    assert!(
+        matches!(
+            tool_allowlist::decide(
+                &exec_65,
+                allowed,
+                Some(&repo_root),
+                &edit_req("ci-edit-65", &ci_file),
+            ),
+            ApprovalDecision::Deny { .. }
+        ),
+        "B3: Edit on .github/workflows/ci.yml must be gated at 70 (not 25) and denied at dial 65"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b4_codex_read_only_shell_reads_still_work_and_default_scope_fails_closed() {
+    let w = world().await;
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
+    let sample = repo_root.join("sample.txt");
+    std::fs::write(&sample, "hello\n").unwrap();
+
+    // B4a: Harness read-only step (`["read", "grep", "glob"]`) allows Codex `shell("cat sample.txt")`
+    // on the in-allowlist path, while denying `shell("rm sample.txt")`.
+    let read_perms = TurnPermissions::for_call(Role::Reviewer, &tools(&["read", "grep", "glob"]))
+        .expect("read perms resolve");
+    let read_handler = Arc::new(BrainStepApprovals {
+        step: "codex-read".into(),
+        role: Role::Reviewer,
+        in_worktree: false,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 75,
+            worktree_edits: false,
+            allowed_matrix_actions: read_perms.allowed_matrix_actions.clone(),
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        },
+        scope: Some(repo_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
+        step_scope: StepToolScope::from_permissions(&read_perms),
+    });
+    let exec = TurnExecutionContext::default().with_approvals(read_handler.clone());
+    assert_eq!(
+        read_handler.decide(&codex_shell_req("cat", "cat sample.txt")),
+        ApprovalDecision::AllowOnce,
+        "B4: Codex pure-read shell `cat` must remain allowed on a harness read-only step"
+    );
+    assert!(
+        matches!(
+            tool_allowlist::decide(
+                &exec,
+                Some(read_perms.tools.as_slice()),
+                Some(&repo_root),
+                &codex_shell_req("rm", "rm sample.txt"),
+            ),
+            ApprovalDecision::Deny { .. }
+        ),
+        "B4: mutating shell command must be denied on a harness read-only step"
+    );
+
+    // B4b: `StepToolScope::default()` must fail closed on every channel.
+    let closed = StepToolScope::default();
+    assert!(!closed.is_channel_unscoped("Read"));
+    assert!(!closed.is_channel_unscoped("Edit"));
+    assert!(!closed.is_channel_unscoped("Bash"));
+    assert!(!closed.is_channel_unscoped("shell"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b6_mutating_bash_only_matrix_action_runs_in_worktree_and_triage_read_only_check() {
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 100}), "desktop")
+        .unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
+    // Initialize a real git repo so `requires_same_repo` passes for `git.branch.create`.
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo_root)
+        .status()
+        .expect("git init");
+    assert!(status.success());
+
+    // B6: `git_branch_create` is a mutating Bash-only matrix action (no `edit`/`bash` harness key).
+    let perms = TurnPermissions::for_call(Role::Developer, &tools(&["git_branch_create"]))
+        .expect("git_branch_create resolves");
+    assert!(!perms.write);
+    assert!(perms.mutating_matrix_shell);
+    assert!(perms.needs_worktree());
+
+    let handler = Arc::new(BrainStepApprovals {
+        step: "branch-step".into(),
+        role: Role::Developer,
+        in_worktree: true,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 100,
+            worktree_edits: perms.write,
+            allowed_matrix_actions: perms.allowed_matrix_actions.clone(),
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        },
+        scope: Some(repo_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
+        step_scope: StepToolScope::from_permissions(&perms),
+    });
+    let exec = TurnExecutionContext::default().with_approvals(handler);
+    let allowed = Some(perms.tools.as_slice());
+
+    assert_eq!(
+        tool_allowlist::decide(
+            &exec,
+            allowed,
+            Some(&repo_root),
+            &bash_req("branch", "git switch -c feat/sample"),
+        ),
+        ApprovalDecision::AllowOnce,
+        "B6: mutating Bash-only matrix action `git_branch_create` must run in worktree"
+    );
+    assert!(
+        matches!(
+            tool_allowlist::decide(
+                &exec,
+                allowed,
+                Some(&repo_root),
+                &bash_req("rm", "rm -rf src"),
+            ),
+            ApprovalDecision::Deny { .. }
+        ),
+        "B6: unlisted mutating command must still be denied on `git_branch_create` step"
+    );
+
+    // N4: Triage read-only check accepts `tracker_read` (read-only matrix shell) and refuses
+    // mutating matrix actions like `git_branch_create` or `fs_write_ci`.
+    let triage_ok = TurnPermissions::for_call(Role::Planner, &tools(&["read", "tracker_read"]))
+        .expect("read + tracker_read resolves");
+    assert!(triage_ok.is_triage_read_only());
+    assert!(!perms.is_triage_read_only());
+    let ci_perms = TurnPermissions::for_call(Role::Planner, &tools(&["read", "fs_write_ci"]))
+        .expect("fs_write_ci resolves");
+    assert!(!ci_perms.is_triage_read_only());
+}
+
+/// Test #6: For EVERY action marked `Supported` in `tamma_workflows::brain_tools`, construct a
+/// real `ApprovalRequest` and verify that a Brain step listing ONLY that action actually gets
+/// `ApprovalDecision::AllowOnce` through `tool_allowlist::decide` + `BrainStepApprovals` (with
+/// `StepToolScope::from_permissions`) at dial 100 inside a sandboxed worktree.
+///
+/// This guarantees the published catalog never claims an action is `supported` if runtime
+/// guards/classifiers would unconditionally refuse it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b6_every_supported_matrix_action_is_actually_allowed_at_high_dial() {
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tamma_providers::run_ports::{
+        IdentBackend, IdentResult, ListenerProbe, ListenerRecord, ProbeSnapshot, ProcStartTime,
+        ProcessAnchor, ProcessInfo,
+    };
+    use tamma_workflows::brain_tools::{all_matrix_action_tools, ActionToolSupport};
+
+    #[derive(Debug)]
+    struct FixedProbe {
+        listeners: Vec<ListenerRecord>,
+        processes: HashMap<u32, ProcessInfo>,
+    }
+    impl ListenerProbe for FixedProbe {
+        fn snapshot(&self, _budget: std::time::Duration) -> ProbeSnapshot {
+            ProbeSnapshot {
+                backend: IdentBackend::Libproc,
+                result: IdentResult::Ok,
+                listeners: self.listeners.clone(),
+                processes: self.processes.clone(),
+            }
+        }
+        fn process_info(&self, pid: u32, _budget: std::time::Duration) -> Option<ProcessInfo> {
+            self.processes.get(&pid).cloned()
+        }
+        fn port_unbound_now(&self, port: u16) -> bool {
+            !self.listeners.iter().any(|l| l.port == port)
+        }
+    }
+
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 100}), "desktop")
+        .unwrap();
+
+    // Real git repo + linked worktree so `requires_linked_worktree` passes (matching real Brain
+    // worktree runs), with NO `.git/hooks/` files so `runs_git_hooks` does not fire.
+    let main_repo = tempfile::tempdir().unwrap();
+    let main_root = tamma_core::paths::canonicalize(main_repo.path()).unwrap();
+    let run_git_in = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git_in(&main_root, &["init", "-q", "-b", "main"]);
+    run_git_in(&main_root, &["config", "user.email", "test@example.com"]);
+    run_git_in(&main_root, &["config", "user.name", "Test"]);
+    run_git_in(
+        &main_root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/demo.git",
+        ],
+    );
+
+    std::fs::create_dir_all(main_root.join(".github").join("workflows")).unwrap();
+    std::fs::create_dir_all(main_root.join("infra")).unwrap();
+    std::fs::create_dir_all(main_root.join("src")).unwrap();
+    std::fs::create_dir_all(main_root.join("App.xcodeproj")).unwrap();
+
+    std::fs::write(main_root.join("src").join("lib.rs"), "pub fn ok() {}\n").unwrap();
+    std::fs::write(
+        main_root.join(".github").join("workflows").join("ci.yml"),
+        "name: ci\n",
+    )
+    .unwrap();
+    std::fs::write(main_root.join("AGENTS.md"), "# instructions\n").unwrap();
+    std::fs::write(main_root.join(".env.example"), "PORT=3000\n").unwrap();
+    std::fs::write(main_root.join("infra").join("main.tf"), "terraform {}\n").unwrap();
+    std::fs::write(main_root.join("Cargo.lock"), "# lock\n").unwrap();
+    std::fs::write(
+        main_root.join("App.xcodeproj").join("project.pbxproj"),
+        "// pbx\n",
+    )
+    .unwrap();
+
+    run_git_in(&main_root, &["add", "-A"]);
+    run_git_in(&main_root, &["commit", "-qm", "init"]);
+    run_git_in(&main_root, &["branch", "merged-branch"]);
+
+    let wt_parent = tempfile::tempdir().unwrap();
+    let run_wt_raw = wt_parent.path().join("run-wt");
+    run_git_in(
+        &main_root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "run-branch",
+            run_wt_raw.to_str().unwrap(),
+        ],
+    );
+    let repo_root = tamma_core::paths::canonicalize(&run_wt_raw).unwrap();
+    // Separate directory with `.husky/pre-commit` so `fs.write.git_hooks` does not trigger
+    // `runs_git_hooks` in the main git worktree.
+    let hooks_repo = tempfile::tempdir().unwrap();
+    let hooks_root = tamma_core::paths::canonicalize(hooks_repo.path()).unwrap();
+    std::fs::create_dir_all(hooks_root.join(".husky")).unwrap();
+    let hook_file = hooks_root.join(".husky").join("pre-commit");
+    std::fs::write(&hook_file, "#!/bin/sh\n").unwrap();
+
+    // Add an untracked file and a nested worktree inside `repo_root` for `rm.untracked` and
+    // `git worktree remove` tests.
+    std::fs::write(repo_root.join("tmp_untracked.txt"), "scratch\n").unwrap();
+    run_git_in(
+        &repo_root,
+        &["worktree", "add", "-q", "-b", "sub-wt", "subwt"],
+    );
+
+    let src_file = repo_root.join("src").join("lib.rs");
+    let ci_file = repo_root.join(".github").join("workflows").join("ci.yml");
+    let instr_file = repo_root.join("AGENTS.md");
+    let env_example = repo_root.join(".env.example");
+    let infra_file = repo_root.join("infra").join("main.tf");
+    let lock_file = repo_root.join("Cargo.lock");
+    let pbx_file = repo_root.join("App.xcodeproj").join("project.pbxproj");
+
+    let mk_proc = |pid: u32, ppid: u32, start: u64, cwd: Option<PathBuf>, exe: &str| ProcessInfo {
+        pid,
+        ppid,
+        uid: Some(501),
+        start_time: Some(ProcStartTime(start)),
+        exe: Some(PathBuf::from(exe)),
+        cwd,
+    };
+    let agent_proc = mk_proc(4242, 1, 100, Some(repo_root.clone()), "/usr/bin/agent");
+    let run_srv = mk_proc(4243, 4242, 110, Some(repo_root.clone()), "/usr/bin/node");
+    let proj_srv = mk_proc(4343, 1, 50, Some(main_root.clone()), "/usr/bin/node");
+    let other_srv = mk_proc(4444, 1, 50, None, "/usr/bin/other-app");
+    let pg_srv = mk_proc(4545, 1, 50, None, "/usr/bin/postgres");
+    let mut processes = HashMap::new();
+    for p in [&agent_proc, &run_srv, &proj_srv, &other_srv, &pg_srv] {
+        processes.insert(p.pid, p.clone());
+    }
+    let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let probe = tamma_providers::approvals::ListenerProbeRef::new(FixedProbe {
+        listeners: vec![
+            ListenerRecord {
+                local_addr: lo,
+                port: 3000,
+                pid: run_srv.pid,
+                process: Some(run_srv.clone()),
+            },
+            ListenerRecord {
+                local_addr: lo,
+                port: 3001,
+                pid: proj_srv.pid,
+                process: Some(proj_srv.clone()),
+            },
+            ListenerRecord {
+                local_addr: lo,
+                port: 3002,
+                pid: other_srv.pid,
+                process: Some(other_srv.clone()),
+            },
+            ListenerRecord {
+                local_addr: lo,
+                port: 5432,
+                pid: pg_srv.pid,
+                process: Some(pg_srv.clone()),
+            },
+        ],
+        processes,
+    });
+
+    let sample_for = |action_id: &str| -> ApprovalRequest {
+        match action_id {
+            // File reads & edits
+            "fs.read" => read_req("s", &src_file),
+            "fs.read.toolchain" => bash_req("s", "node --version"),
+            "fs.write" => edit_req("s", &src_file),
+            "fs.write.agent_instructions" => edit_req("s", &instr_file),
+            "fs.write.ci" => edit_req("s", &ci_file),
+            "fs.write.env" => edit_req("s", &env_example),
+            "fs.write.git_hooks" => edit_req("s", &hook_file),
+            "fs.write.infra" => edit_req("s", &infra_file),
+            "fs.write.lockfile" => edit_req("s", &lock_file),
+            "xcode.signing.change" => edit_req("s", &pbx_file),
+            // Web & tokenless Tamma MCP
+            "web.fetch" => ApprovalRequest {
+                request_id: "s".into(),
+                tool_name: "WebFetch".into(),
+                input: json!({ "url": "https://example.com/docs" }),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: Some(ToolSet::Claude),
+            },
+            "web.search" => ApprovalRequest {
+                request_id: "s".into(),
+                tool_name: "WebSearch".into(),
+                input: json!({ "query": "rust std btreeset" }),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: Some(ToolSet::Claude),
+            },
+            "data.read" => mcp_req("s", "mcp__tamma__tamma_workflow_status", json!({})),
+            "project.read" => mcp_req(
+                "s",
+                "mcp__tamma__tamma_thread_read",
+                json!({"thread_id": "t1"}),
+            ),
+            // CommandMap + special shell actions
+            "deps.add" => bash_req("s", "npm install lodash"),
+            "deps.install" => bash_req("s", "npm ci"),
+            "forge.read" => bash_req("s", "gh pr list"),
+            "fs.delete" => bash_req("s", "git rm src/lib.rs"),
+            "fs.delete.untracked" => bash_req("s", "rm -f tmp_untracked.txt"),
+            "git.branch.create" => bash_req("s", "git switch -c feat/test-branch"),
+            "git.branch.delete.local" => bash_req("s", "git branch -d merged-branch"),
+            "git.branch.delete.local.unmerged" => bash_req("s", "git branch -D merged-branch"),
+            "git.commit" => bash_req("s", "git add src/lib.rs"),
+            "git.fetch" => bash_req("s", "git fetch origin"),
+            "git.merge.local" => bash_req("s", "git merge merged-branch"),
+            "git.pull" => bash_req("s", "git pull origin main"),
+            "git.read" => bash_req("s", "git status"),
+            "git.restore.file" => bash_req("s", "git restore src/lib.rs"),
+            "git.stash" => bash_req("s", "git stash pop"),
+            "git.switch.ref" => bash_req("s", "git switch merged-branch"),
+            "net.request.local" => bash_req("s", "curl -s http://127.0.0.1:3000/health"),
+            "net.request.local.project" => bash_req("s", "curl -s http://127.0.0.1:3001/health"),
+            "net.request.local.other" => bash_req("s", "curl -s http://127.0.0.1:3002/health"),
+            "net.request.local.service" => bash_req("s", "curl -s http://127.0.0.1:5432/health"),
+            "net.request.local.write" => bash_req("s", "curl -s -X POST http://127.0.0.1:3000/api"),
+            "process.server" => bash_req("s", "npm start"),
+            "process.stop.own" => bash_req("s", "kill 4242"),
+            "shell.run.local" => bash_req("s", "make build"),
+            "test.run" => bash_req("s", "cargo test"),
+            "tracker.read" => bash_req("s", "gh issue list"),
+            "worktree.create" => bash_req("s", "git worktree add -q old HEAD"),
+            "worktree.remove.dirty" => bash_req("s", "git worktree remove --force subwt"),
+            // Phase B (`level >= 85`) shell actions
+            "container.run.host" => bash_req("s", "docker run -v /etc:/etc alpine"),
+            "forge.pr.approve.others" => bash_req("s", "gh pr review 1 --approve"),
+            "forge.pr.close.others" => bash_req("s", "gh pr close 1"),
+            "forge.pr.merge.others" => bash_req("s", "gh pr merge 1"),
+            "forge.repo.create" => bash_req("s", "gh repo create acme/tool --private"),
+            "git.config.local" => bash_req("s", "git config user.name demo"),
+            "git.release.publish" => bash_req("s", "gh release create v1.0.0"),
+            "net.expose" => bash_req("s", "ngrok http 3000"),
+            "net.request.send" => bash_req("s", "curl -X POST https://example.com/hook"),
+            "system.package.install" => bash_req("s", "npm install -g typescript"),
+            "system.service.control" => bash_req("s", "systemctl restart demo"),
+            other => panic!("no sample ApprovalRequest registered for supported action '{other}'"),
+        }
+    };
+
+    let mut failures = Vec::new();
+    for entry in all_matrix_action_tools() {
+        if entry.support != ActionToolSupport::Supported {
+            continue;
+        }
+        let perms = TurnPermissions::for_call(
+            Role::Developer,
+            std::slice::from_ref(&entry.underscore_name),
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "supported action '{}' failed to resolve: {e}",
+                entry.action_id
+            )
+        });
+        let step_root = if entry.action_id == "fs.write.git_hooks" {
+            &hooks_root
+        } else {
+            &repo_root
+        };
+        let handler = Arc::new(BrainStepApprovals {
+            step: format!("verify-{}", entry.underscore_name),
+            role: Role::Developer,
+            in_worktree: true,
+            workflows: Arc::downgrade(&w.wf),
+            workflow: None,
+            policy: tamma_providers::approvals::ReadPolicy {
+                dial: 100,
+                worktree_edits: perms.write,
+                commands: vec![vec!["cargo".into(), "test".into()]],
+                allowed_matrix_actions: perms.allowed_matrix_actions.clone(),
+                sandbox_verified: true,
+                agent_anchor: Some(ProcessAnchor {
+                    pid: 4242,
+                    start_time: Some(ProcStartTime(100)),
+                }),
+                run_started_at: Some(ProcStartTime(80)),
+                project_root: Some(main_root.clone()),
+                listener_probe: probe.clone(),
+                inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+                ..Default::default()
+            },
+            scope: Some(step_root.clone()),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            confined_turn: {
+                let c = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
+                c.arm_for_tests();
+                c
+            },
+            inherited_env: Arc::new(std::sync::Mutex::new(Some(
+                tamma_decide::matrix::InheritedEnv::empty_known(),
+            ))),
+            step_scope: StepToolScope::from_permissions(&perms),
+        });
+        let handler_ref = handler.clone();
+        let exec = TurnExecutionContext::default().with_approvals(handler);
+        let req = sample_for(&entry.action_id);
+        let dec =
+            tool_allowlist::decide(&exec, Some(perms.tools.as_slice()), Some(step_root), &req);
+        if dec != ApprovalDecision::AllowOnce {
+            let cls = handler_ref.policy.classify("", "", Some(step_root), &req);
+            failures.push(format!(
+                "{}: {dec:?} (parts={:?}, reason={:?}, in_scope={})",
+                entry.action_id, cls.request.action.parts, cls.reason, cls.in_scope
+            ));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "supported catalog actions that were NOT allowed at dial 100 ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
     );
 }

@@ -54,7 +54,7 @@ fn handler(w: &World, root: &Path, launched: InheritedEnv) -> BrainStepApprovals
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
         inherited_env: Arc::new(std::sync::Mutex::new(Some(launched))),
-        step_scope: StepToolScope::default(),
+        step_scope: StepToolScope::legacy_unscoped_for_tests(),
     }
 }
 

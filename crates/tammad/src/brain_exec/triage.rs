@@ -418,9 +418,10 @@ impl DaemonExecutor {
         let (Some(target), Some(w)) = (&self.triage, self.workflows.upgrade()) else {
             return CallOutcome::blocked("triage.no_issue");
         };
-        // Triage reads the project; it never edits it or runs commands.
+        // Triage reads the project and read-only matrix sources (e.g. `tracker_read`); it never
+        // edits the worktree or runs non-read-only commands/actions.
         match TurnPermissions::for_call(role, allowed_tools) {
-            Ok(p) if !p.write && !p.shell => {}
+            Ok(p) if p.is_triage_read_only() => {}
             Err(err) => {
                 return CallOutcome::blocked_with_detail(err.receipt_reason(), err.to_string())
             }

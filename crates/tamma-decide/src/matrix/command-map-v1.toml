@@ -3735,6 +3735,8 @@ examples = { match = ["bun test", "bun test test/api.test.ts"], not_match = ["bu
 
 # ── GitHub CLI (`gh`) read-only tracker and forge queries ────────────────────────────────────────
 # Strictly read-only subcommands and flags (no `--web`, no write/close/merge/create/edit).
+# `-R/--repo` accepts only `OWNER/REPO` (`github_owner_repo`, never `HOST/OWNER/REPO` or a URL),
+# and issue/PR positionals accept only a number or branch name (never a URL).
 
 [[form]]
 id = "gh.issue.list"
@@ -3747,9 +3749,10 @@ double_dash = "forbidden"
 options = [
   { names = ["-s", "--state"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["open", "closed", "all"] } },
   { names = ["-L", "--limit"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
-  { names = ["-l", "--label", "-a", "--assignee", "-A", "--author", "-m", "--milestone", "-S", "--search", "--json", "-R", "--repo", "--mention", "--app"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-R", "--repo"], arity = "separate_or_attached", value_kind = { kind = "github_owner_repo" } },
+  { names = ["-l", "--label", "-a", "--assignee", "-A", "--author", "-m", "--milestone", "-S", "--search", "--json", "--mention", "--app"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
 ]
-examples = { match = ["gh issue list", "gh issue list --state open --limit 20", "gh issue list --json number,title"], not_match = ["gh issue close 42", "gh issue create --title x", "gh issue list --web"] }
+examples = { match = ["gh issue list", "gh issue list -R Tam-ma/tamma-desktop --state open --limit 20", "gh issue list --json number,title"], not_match = ["gh issue close 42", "gh issue create --title x", "gh issue list --web", "gh issue list -R evil.invalid/owner/repo", "gh issue list -R https://evil.invalid/o/r"] }
 
 [[form]]
 id = "gh.issue.view"
@@ -3761,10 +3764,11 @@ where = ["remote"]
 double_dash = "forbidden"
 options = [
   { names = ["-c", "--comments"], arity = "flag" },
-  { names = ["--json", "-R", "--repo"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-R", "--repo"], arity = "separate_or_attached", value_kind = { kind = "github_owner_repo" } },
+  { names = ["--json"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
 ]
-positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }] }
-examples = { match = ["gh issue view 42", "gh issue view 42 --comments --json title,body"], not_match = ["gh issue view 42 --web", "gh issue close 42"] }
+positionals = { any = [{ kind = { kind = "positive_int" }, repeat = { type = "exact", count = 1 } }] }
+examples = { match = ["gh issue view 42", "gh issue view 42 -R Tam-ma/tamma-desktop --comments --json title,body"], not_match = ["gh issue view 42 --web", "gh issue close 42", "gh issue view https://evil.invalid/owner/repo/issues/1", "gh issue view 42 -R evil.invalid/owner/repo"] }
 
 [[form]]
 id = "gh.issue.status"
@@ -3775,9 +3779,10 @@ verb = ["read"]
 where = ["remote"]
 double_dash = "forbidden"
 options = [
-  { names = ["--json", "-R", "--repo"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-R", "--repo"], arity = "separate_or_attached", value_kind = { kind = "github_owner_repo" } },
+  { names = ["--json"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
 ]
-examples = { match = ["gh issue status", "gh issue status --json assigned"] }
+examples = { match = ["gh issue status", "gh issue status -R Tam-ma/tamma-desktop --json assigned"], not_match = ["gh issue status -R evil.invalid/owner/repo"] }
 
 [[form]]
 id = "gh.pr.list"
@@ -3791,9 +3796,10 @@ options = [
   { names = ["-d", "--draft"], arity = "flag" },
   { names = ["-s", "--state"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["open", "closed", "merged", "all"] } },
   { names = ["-L", "--limit"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
-  { names = ["-B", "--base", "-H", "--head", "-l", "--label", "-a", "--assignee", "-A", "--author", "-S", "--search", "--json", "-R", "--repo", "--app"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-R", "--repo"], arity = "separate_or_attached", value_kind = { kind = "github_owner_repo" } },
+  { names = ["-B", "--base", "-H", "--head", "-l", "--label", "-a", "--assignee", "-A", "--author", "-S", "--search", "--json", "--app"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
 ]
-examples = { match = ["gh pr list", "gh pr list --state open --limit 10"], not_match = ["gh pr merge 42", "gh pr close 42", "gh pr list --web"] }
+examples = { match = ["gh pr list", "gh pr list -R Tam-ma/tamma-desktop --state open --limit 10"], not_match = ["gh pr merge 42", "gh pr close 42", "gh pr list --web", "gh pr list -R evil.invalid/owner/repo"] }
 
 [[form]]
 id = "gh.pr.view"
@@ -3805,10 +3811,11 @@ where = ["remote"]
 double_dash = "forbidden"
 options = [
   { names = ["-c", "--comments"], arity = "flag" },
-  { names = ["--json", "-R", "--repo"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-R", "--repo"], arity = "separate_or_attached", value_kind = { kind = "github_owner_repo" } },
+  { names = ["--json"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
 ]
-positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "optional" } }] }
-examples = { match = ["gh pr view 42", "gh pr view --json number,title"], not_match = ["gh pr view 42 --web", "gh pr merge 42"] }
+positionals = { any = [{ kind = { kind = "github_pr_ref" }, repeat = { type = "optional" } }] }
+examples = { match = ["gh pr view 42", "gh pr view feat/my-branch --json number,title"], not_match = ["gh pr view 42 --web", "gh pr merge 42", "gh pr view https://evil.invalid/owner/repo/pull/1"] }
 
 [[form]]
 id = "gh.pr.status"
@@ -3820,9 +3827,10 @@ where = ["remote"]
 double_dash = "forbidden"
 options = [
   { names = ["-c", "--conflict-status"], arity = "flag" },
-  { names = ["--json", "-R", "--repo"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-R", "--repo"], arity = "separate_or_attached", value_kind = { kind = "github_owner_repo" } },
+  { names = ["--json"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
 ]
-examples = { match = ["gh pr status", "gh pr status --json currentBranch"] }
+examples = { match = ["gh pr status", "gh pr status --json currentBranch"], not_match = ["gh pr status -R evil.invalid/owner/repo"] }
 
 [[form]]
 id = "gh.pr.checks"
@@ -3834,10 +3842,11 @@ where = ["remote"]
 double_dash = "forbidden"
 options = [
   { names = ["--required", "--fail-fast"], arity = "flag" },
-  { names = ["--json", "-R", "--repo"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-R", "--repo"], arity = "separate_or_attached", value_kind = { kind = "github_owner_repo" } },
+  { names = ["--json"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
 ]
-positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "optional" } }] }
-examples = { match = ["gh pr checks 42", "gh pr checks --required"], not_match = ["gh pr checks 42 --watch", "gh pr checks 42 --web"] }
+positionals = { any = [{ kind = { kind = "github_pr_ref" }, repeat = { type = "optional" } }] }
+examples = { match = ["gh pr checks 42", "gh pr checks --required"], not_match = ["gh pr checks 42 --watch", "gh pr checks 42 --web", "gh pr checks https://evil.invalid/o/r/pull/1"] }
 
 [[form]]
 id = "gh.pr.diff"
@@ -3850,8 +3859,8 @@ double_dash = "forbidden"
 options = [
   { names = ["--name-only", "--patch"], arity = "flag" },
   { names = ["--color"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["always", "never", "auto"] } },
-  { names = ["-R", "--repo"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-R", "--repo"], arity = "separate_or_attached", value_kind = { kind = "github_owner_repo" } },
 ]
-positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "optional" } }] }
-examples = { match = ["gh pr diff 42", "gh pr diff --name-only"], not_match = ["gh pr diff 42 --web"] }
+positionals = { any = [{ kind = { kind = "github_pr_ref" }, repeat = { type = "optional" } }] }
+examples = { match = ["gh pr diff 42", "gh pr diff --name-only"], not_match = ["gh pr diff 42 --web", "gh pr diff https://evil.invalid/o/r/pull/1", "gh pr diff 42 -R evil.invalid/o/r"] }
 

@@ -45,7 +45,7 @@ fn writing_step(w: &World, repo: &Path, row: WorkflowRow, in_worktree: bool) -> 
         inherited_env: Arc::new(std::sync::Mutex::new(Some(
             tamma_decide::matrix::InheritedEnv::empty_known(),
         ))),
-        step_scope: StepToolScope::default(),
+        step_scope: StepToolScope::legacy_unscoped_for_tests(),
     }
 }
 
