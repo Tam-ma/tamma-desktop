@@ -342,9 +342,10 @@ fn red_is_measured_on_the_tests_only_commit_a() {
     assert!(run["summary"]["red_tests_sha256"].is_string(), "{run}");
 
     // Runner order: 1) baseline (no test, no impl), 2) red at commit A (test, no impl, scratch),
-    // 3) green at HEAD (test + impl, worktree), 4) deterministic verify at HEAD.
+    // 3) green at HEAD (test + impl, worktree). Deterministic verify reuses the recorded pass
+    // for the unchanged HEAD worktree without running the test command a second time.
     let runs = runner.runs();
-    assert!(runs.len() >= 4, "{runs:?}");
+    assert_eq!(runs.len(), 3, "{runs:?}");
     assert_eq!(runs[0].argv, ["cargo", "test"]);
     assert!(
         !runs[0].has_test && !runs[0].has_impl,
@@ -404,7 +405,7 @@ fn red_falls_back_to_overlay_when_there_is_no_tests_only_commit() {
     assert_eq!(run["summary"]["tests_passed"], true, "{run}");
 
     let runs = runner.runs();
-    assert!(runs.len() >= 4, "{runs:?}");
+    assert_eq!(runs.len(), 3, "{runs:?}");
     assert!(
         runs[1].has_test && !runs[1].has_impl && runs[1].cwd != repo,
         "overlay red run must have test file only (no impl): {:?}",
@@ -1262,7 +1263,9 @@ fn deterministic_verify_not_started_and_timeout_route_back_to_session() {
                 exit_code: Some(0),
                 timed_out: false,
                 output_tail: PASS6.into(),
-                full_output: None,
+                // Non-report truncated output is not cached, so deterministic VERIFY re-runs the
+                // command and exercises the `!ran(o)` routing path below.
+                full_output: Some(PASS6.into()),
                 report: None,
             });
             runner_for_turn.push_test_override(CommandOutcome {
@@ -1337,7 +1340,9 @@ fn deterministic_verify_not_started_and_timeout_route_back_to_session() {
                 exit_code: Some(0),
                 timed_out: false,
                 output_tail: PASS6.into(),
-                full_output: None,
+                // Non-report truncated output is not cached, so deterministic VERIFY re-runs the
+                // command and exercises the timeout routing path below.
+                full_output: Some(PASS6.into()),
                 report: None,
             });
             runner_for_turn.push_test_override(CommandOutcome {
@@ -1598,19 +1603,13 @@ fn fast_path_run_fixing_and_completion_remediation_stay_full_test_first() {
         .unwrap();
         git_commit(root, "feat: implement greet");
 
-        // Next 3 test runs: red (fail), green (pass), deterministic verify (pass),
-        // then 4th test run is pre-merge done check #1 (fail -> triggers RUN.FIXING!).
+        // Next 2 test runs: red (fail), green (pass) — deterministic verify reuses green's pass
+        // on the unchanged HEAD — then the 3rd test run is pre-merge done check #1 (fail ->
+        // triggers RUN.FIXING!).
         runner_r0.push_test_override(CommandOutcome {
             exit_code: Some(1),
             timed_out: false,
             output_tail: RED2.into(),
-            full_output: None,
-            report: None,
-        });
-        runner_r0.push_test_override(CommandOutcome {
-            exit_code: Some(0),
-            timed_out: false,
-            output_tail: PASS6.into(),
             full_output: None,
             report: None,
         });
@@ -1680,15 +1679,8 @@ fn fast_path_run_fixing_and_completion_remediation_stay_full_test_first() {
             agent.push(move |turn| {
             assert_eq!(turn.stage, coding::SELF_REVIEW);
             if let Some(r) = &fail_premerge_after {
-                // Self-review runs tests once (pass), then pre-merge done check #2 runs tests (fail
-                // -> escalates as "Not done"!).
-                r.push_test_override(CommandOutcome {
-                    exit_code: Some(0),
-                    timed_out: false,
-                    output_tail: PASS6.into(),
-                    full_output: None,
-                    report: None,
-                });
+                // Self-review reuses verify's recorded pass on the unchanged worktree, so the next
+                // test run is pre-merge done check #2 (fail -> escalates as "Not done"!).
                 r.push_test_override(CommandOutcome {
                     exit_code: Some(101),
                     timed_out: false,
@@ -1810,9 +1802,9 @@ fn a_fix_round_the_orchestrator_sizes_small_fixes_directly() {
         )
         .unwrap();
         git_commit(root, "feat: implement greet");
+        // Round 0: red (fail), green (pass; verify reuses it on unchanged HEAD), pre-merge (fail).
         for (code, tail) in [
             (1, RED2),
-            (0, PASS6),
             (0, PASS6),
             (
                 101,
@@ -1911,9 +1903,9 @@ fn a_fix_round_sizes_directly_without_requiring_driver_tool_allowlists() {
         )
         .unwrap();
         git_commit(root, "feat: implement greet");
+        // Round 0: red (fail), green (pass; verify reuses it on unchanged HEAD), pre-merge (fail).
         for (code, tail) in [
             (1, RED2),
-            (0, PASS6),
             (0, PASS6),
             (
                 101,

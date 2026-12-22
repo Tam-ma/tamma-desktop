@@ -76,6 +76,10 @@ export interface LimitAccount {
   staleReason?: string | null;
   /** When the account runs out and comes back (`limits` from the hub). */
   limit?: AccountLimit | null;
+  /** Active hard block (whole-account or model-scoped) from `provider.quota.snapshot`. */
+  hardBlock?: AccountHardBlock | null;
+  /** Rejected rate-limit windows reported without a utilization percentage. */
+  rejectedWindows?: RejectedWindow[];
   /**
    * Why the account's own harness plugin or config hides Tamma's tools from the model
    * (`not_loaded`, `disabled`, `tools_stripped`, `never_listed`), else null. Tamma keeps using
@@ -86,6 +90,19 @@ export interface LimitAccount {
 
 export type LimitState = "ok" | "near" | "out" | "unknown";
 export type ResetSource = "exact" | "estimated" | "unknown";
+
+export interface AccountHardBlock {
+  windowId: string | null;
+  model: string | null;
+  resetsAt: number | null;
+  source: ResetSource;
+}
+
+export interface RejectedWindow {
+  windowId: string;
+  modelScope: string | null;
+  resetsAt: number | null;
+}
 
 /** One account's limits: state, binding window, reset time and how sure that time is. */
 export interface AccountLimit {
@@ -127,6 +144,35 @@ export function normalizeLimit(raw: unknown): AccountLimit | null {
 
 function oneOfState(v: unknown): LimitState | null {
   return v === "ok" || v === "near" || v === "out" || v === "unknown" ? v : null;
+}
+
+function normalizeHardBlock(raw: unknown): AccountHardBlock | null {
+  const o = obj(raw);
+  if (Object.keys(o).length === 0) return null;
+  const rawSource = o["reset_source"];
+  const source: ResetSource =
+    rawSource === "exact" || rawSource === "estimated" ? rawSource : "unknown";
+  return {
+    windowId: sOrNull(o["window_id"]),
+    model: sOrNull(o["model"]),
+    resetsAt: nOrNull(o["resets_at_ms"]),
+    source,
+  };
+}
+
+function normalizeRejectedWindows(raw: unknown): RejectedWindow[] {
+  return arr(raw)
+    .map((item): RejectedWindow | null => {
+      const o = obj(item);
+      const windowId = sOrNull(o["window_id"]);
+      if (!windowId) return null;
+      return {
+        windowId,
+        modelScope: sOrNull(o["model_scope"]),
+        resetsAt: nOrNull(o["resets_at_ms"]),
+      };
+    })
+    .filter((w): w is RejectedWindow => w !== null);
 }
 
 /**
@@ -251,6 +297,8 @@ export function normalizeQuotaSnapshot(raw: unknown): QuotaReading[] {
         renewal: renewalOf(o["renewal"]),
         staleReason: sOrNull(o["stale_reason"]),
         limit: normalizeLimit(o["limits"]),
+        hardBlock: normalizeHardBlock(o["hard_block"]),
+        rejectedWindows: normalizeRejectedWindows(o["rejected_windows"]),
         toolsHidden: sOrNull(obj(o["tools_hidden"])["reason"]),
       };
     })

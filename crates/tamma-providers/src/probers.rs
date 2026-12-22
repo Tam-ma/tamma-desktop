@@ -220,7 +220,56 @@ pub fn local_runtime_snapshot(runtime: Value, now_ms: i64) -> UsageSnapshot {
 // Codex app-server.
 // ---------------------------------------------------------------------------------------------
 
-/// Claude Code stream-json `get_usage` → subscription windows. Utilization is a percentage.
+/// Non-model `seven_day_*` buckets reported by Claude Code that are not individual models.
+const CLAUDE_NON_MODEL_WEEKLY_KEYS: &[&str] = &["seven_day_oauth_apps", "seven_day_cowork"];
+
+/// Returns `true` when `scope` is a valid Claude per-model weekly scope token (e.g. `"opus"`,
+/// `"sonnet"`, `"haiku"`), rejecting empty strings, non-model buckets, and arbitrary text.
+pub(crate) fn is_valid_claude_model_scope(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope.len() <= 48
+        && !matches!(scope, "oauth_apps" | "cowork")
+        && scope
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+}
+
+/// Extracts the model suffix from a Claude Code per-model weekly limit key (e.g.
+/// `"seven_day_sonnet"` → `Some("sonnet")`, `"seven_day_opus"` → `Some("opus")`), skipping
+/// non-model keys and invalid names.
+pub(crate) fn claude_model_weekly_scope(key: &str) -> Option<&str> {
+    if CLAUDE_NON_MODEL_WEEKLY_KEYS.contains(&key) {
+        return None;
+    }
+    let suffix = key.strip_prefix("seven_day_")?;
+    is_valid_claude_model_scope(suffix).then_some(suffix)
+}
+
+/// Extracts a validated Claude per-model weekly scope from a window id (`"weekly:opus"` or
+/// `"seven_day_opus"`).
+pub(crate) fn claude_weekly_scope_from_window_id(id: &str) -> Option<&str> {
+    if let Some(scope) = id.strip_prefix("weekly:") {
+        return is_valid_claude_model_scope(scope).then_some(scope);
+    }
+    claude_model_weekly_scope(id)
+}
+
+/// Formats a validated Claude model weekly scope into a fixed display label (`"Opus weekly"`).
+pub(crate) fn claude_weekly_label(scope: &str) -> String {
+    format!("{} weekly", title_case_model_scope(scope))
+}
+
+fn title_case_model_scope(scope: &str) -> String {
+    let mut chars = scope.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+    }
+}
+
+/// Claude Code stream-json `get_usage` → subscription windows (account-wide 5-hour & 7-day
+/// windows plus any per-model 7-day weekly limits the CLI reports). Utilization is a percentage.
+/// Omitted numbers are left out; no estimates are invented.
 pub fn claude_usage_snapshot(body: &Value, now_ms: i64) -> Result<UsageSnapshot, ProviderError> {
     if body["rate_limits_available"].as_bool() != Some(true) {
         return Err(ProviderError::unsupported(
@@ -231,7 +280,7 @@ pub fn claude_usage_snapshot(body: &Value, now_ms: i64) -> Result<UsageSnapshot,
         .as_object()
         .ok_or_else(|| invalid("Claude Code"))?;
     let mut snapshot = UsageSnapshot::new(now_ms);
-    // Only the two account-wide windows are read. Omitted or model-scoped limits cannot clear a block.
+    // Keep sparse merge semantics so omitted windows cannot clear an active hard block.
     snapshot.full = false;
     for (key, id, kind, mins) in [
         ("five_hour", "session", WindowKind::Session, SESSION_MINS),
@@ -245,6 +294,30 @@ pub fn claude_usage_snapshot(body: &Value, now_ms: i64) -> Result<UsageSnapshot,
                 snapshot.windows.push(w);
             }
         }
+    }
+    // Per-model weekly limits reported by Claude Code (e.g. `seven_day_opus`, `seven_day_sonnet`).
+    let mut model_keys: Vec<(&str, &str)> = limits
+        .keys()
+        .filter_map(|k| claude_model_weekly_scope(k).map(|scope| (k.as_str(), scope)))
+        .collect();
+    model_keys.sort_unstable_by_key(|(k, _)| *k);
+    for (key, scope) in model_keys {
+        let Some(value) = limits.get(key).filter(|v| v.is_object()) else {
+            continue;
+        };
+        let Some(used) = value["utilization"].as_f64().and_then(clamp_pct) else {
+            continue;
+        };
+        let mut w = window(
+            format!("weekly:{scope}"),
+            WindowKind::Weekly,
+            format!("{} weekly", title_case_model_scope(scope)),
+            used,
+        );
+        w.resets_at_ms = instant_ms(&value["resets_at"]);
+        w.window_duration_mins = Some(WEEK_MINS as u32);
+        w.model_scope = Some(scope.to_owned());
+        snapshot.windows.push(w);
     }
     // A subscription may report no rolling windows (for example a spend-only plan).
     Ok(snapshot)

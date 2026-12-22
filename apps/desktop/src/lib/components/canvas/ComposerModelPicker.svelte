@@ -19,6 +19,12 @@
   import { ui } from "../../stores/ui.svelte";
   import { usage } from "../../stores/usage.svelte";
   import { formatResetTime, onlyTryAgain, workResumesAt } from "../../usage/limits";
+  import {
+    CLAUDE_USAGE_SETTINGS_URL,
+    isClaudeProvider,
+    selectedClaudeExhausted,
+    selectedClaudeWeeklyLimit,
+  } from "../../usage/claude-limits";
   import Icon from "../primitives/Icon.svelte";
   import LimitBar from "../usage/LimitBar.svelte";
   import TryAgainButton from "../usage/TryAgainButton.svelte";
@@ -64,6 +70,23 @@
       : fallbackLabel,
   );
   const current = $derived(pick ? findModel(catalog, pick.instance_id, pick.model) : defaultSelection);
+  const selectedAccount = $derived(
+    current ? usage.accounts.find((a) => a.id === current.account.instance_id) : undefined,
+  );
+  const selectedClaudeWeekly = $derived(
+    selectedClaudeWeeklyLimit(selectedAccount, current?.model.id),
+  );
+  const selectedClaudeOut = $derived(
+    selectedClaudeExhausted(selectedAccount, current?.model.id, selectedClaudeWeekly),
+  );
+  // Show Claude account limits in the picker ONLY for the currently selected Claude account
+  // (nothing about Claude while another provider or another Claude account is selected).
+  const showGroupLimit = (account: { instance_id: string; provider: string }): boolean => {
+    if (isClaudeProvider(account.provider)) {
+      return current?.account.instance_id === account.instance_id;
+    }
+    return true;
+  };
   const options = $derived<ModelOption[]>(current?.model.options ?? []);
   const currentLabel = $derived(current?.model.label || i18n.t("chat.model.accountDefault"));
   const triggerLabel = $derived(pick && current ? `${current.account.label} · ${currentLabel}` : defaultLabel);
@@ -174,6 +197,14 @@
       {#if shown.length <= 1 && query.trim()}
         <p class="px-2.5 py-3 text-muted" data-testid="model-picker-empty">{i18n.t("chat.model.noMatch")}</p>
       {/if}
+      {#if selectedClaudeOut.exhausted}
+        <p class="mb-1 rounded-control bg-danger/10 px-2.5 py-1.5 text-2xs text-danger" role="status" data-testid="model-picker-claude-out">
+          {selectedClaudeOut.resetsAt !== null
+            ? i18n.t("limits.outUntil", { time: formatResetTime(selectedClaudeOut.resetsAt) })
+            : i18n.t("limits.outUnknown")}
+          · <a href={CLAUDE_USAGE_SETTINGS_URL} target="_blank" rel="noopener noreferrer" class="underline hover:text-fg" data-testid="model-picker-claude-usage-link">{i18n.t("limits.claudeUsageLink")}</a>
+        </p>
+      {/if}
       {#if resumes !== undefined}
         <p class="mb-1 rounded-control bg-danger/10 px-2.5 py-1.5 text-2xs text-danger" role="status" data-testid="work-resumes">
           {resumes !== null
@@ -212,7 +243,9 @@
           {:else}
             <div role="group" aria-label={group.account.label} data-testid="model-picker-group">
               <div class="px-2.5 pt-1.5 pb-1 text-2xs font-semibold text-faint">{group.account.label}</div>
-              <div class="px-2.5 pb-1" data-testid="model-picker-limits"><LimitBar limit={limitOf(group.account.instance_id)} compact /></div>
+              {#if showGroupLimit(group.account)}
+                <div class="px-2.5 pb-1" data-testid="model-picker-limits"><LimitBar limit={limitOf(group.account.instance_id)} compact /></div>
+              {/if}
               {#each group.rows as row, j (row.key)}
                 {@const i = group.offset + j}
                 {@const selected = pick?.instance_id === group.account?.instance_id && pick.model === row.model?.id}
@@ -232,6 +265,20 @@
                   <span class="flex min-w-0 flex-1 flex-col">
                     <span class="truncate">{row.model?.label || i18n.t("chat.model.accountDefault")}</span>
                     <span class="truncate text-2xs text-faint">{group.account.label}</span>
+                    {#if current?.account.instance_id === group.account?.instance_id && current?.model.id === row.model?.id && selectedClaudeWeekly}
+                      <span class="truncate text-2xs text-muted" data-testid="model-picker-claude-weekly">
+                        {selectedClaudeWeekly.resetsAt !== null
+                          ? i18n.t("limits.modelUsedResets", {
+                              window: selectedClaudeWeekly.label,
+                              percent: Math.round(selectedClaudeWeekly.usedPct),
+                              time: formatResetTime(selectedClaudeWeekly.resetsAt),
+                            })
+                          : i18n.t("limits.modelUsed", {
+                              window: selectedClaudeWeekly.label,
+                              percent: Math.round(selectedClaudeWeekly.usedPct),
+                            })}
+                      </span>
+                    {/if}
                   </span>
                   {#if row.disabled}<span class="text-2xs text-faint">{i18n.t("chat.model.unavailable")}</span>{/if}
                   {#if selected}<Icon name="check" size={12} class="shrink-0" />{/if}
@@ -244,6 +291,36 @@
     </Popover.Content>
   </Popover.Portal>
 </Popover.Root>
+
+{#if selectedClaudeOut.exhausted}
+  <span class="ms-1 flex min-w-0 items-center gap-1 truncate text-2xs text-danger" role="status" data-testid="claude-selected-out">
+    <span class="truncate">
+      {selectedClaudeOut.resetsAt !== null
+        ? i18n.t("limits.outUntil", { time: formatResetTime(selectedClaudeOut.resetsAt) })
+        : i18n.t("limits.outUnknown")}
+    </span>
+    <a
+      href={CLAUDE_USAGE_SETTINGS_URL}
+      target="_blank"
+      rel="noopener noreferrer"
+      class="shrink-0 underline hover:text-fg"
+      data-testid="claude-usage-link"
+    >{i18n.t("limits.claudeUsageLink")}</a>
+  </span>
+{:else if selectedClaudeWeekly}
+  <span class="ms-1 min-w-0 truncate text-2xs text-faint" data-testid="claude-selected-weekly">
+    {selectedClaudeWeekly.resetsAt !== null
+      ? i18n.t("limits.modelUsedResets", {
+          window: selectedClaudeWeekly.label,
+          percent: Math.round(selectedClaudeWeekly.usedPct),
+          time: formatResetTime(selectedClaudeWeekly.resetsAt),
+        })
+      : i18n.t("limits.modelUsed", {
+          window: selectedClaudeWeekly.label,
+          percent: Math.round(selectedClaudeWeekly.usedPct),
+        })}
+  </span>
+{/if}
 
 {#if options.length}
   <DropdownMenu.Root>

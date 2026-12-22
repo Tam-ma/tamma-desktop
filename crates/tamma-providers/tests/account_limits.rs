@@ -624,7 +624,8 @@ fn project_limits_include_ranked_and_unranked_acp_accounts() {
     let observed = account("observed");
     assert_eq!(observed["driver"], "antigravity");
     assert_eq!(observed["state"], "out");
-    assert_eq!(observed["usedPct"], 100.0);
+    // A rejection without a CLI-reported percentage must not invent 100%.
+    assert_eq!(observed["usedPct"], Value::Null);
     assert_eq!(observed["window"], "5h");
     assert_eq!(observed["resetsAt"], Value::Null);
     assert_eq!(observed["resetSource"], "unknown");
