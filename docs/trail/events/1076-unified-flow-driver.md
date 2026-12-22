@@ -23,3 +23,7 @@ Added Engine 3 `model` stages (`work`, `review_vote`) and `verify_gate` action s
 ## Stop doing
 - Never fall back to `file_issue_asked` alone to identify an approval wait; bind strictly to the active step's `is_file_issue` metadata, `action_key`, or legacy stage name.
 - Never return `git_action.requires_approval` for an unknown action key that no approval can satisfy.
+
+## Follow-up: the read-only floor in the lite delivery tests
+- The read-only floor fails a review turn that edits the worktree (`read_only.mutated_worktree`) before delivery, so the late-edit test now finds that failure instead of a failed merge.
+- The mock Brain's fallback repair (a repair stage its playbook does not list) had no calls, so it ran with no write tools and the floor failed it; it now carries the same edit-capable turn and commit as its other repair.
