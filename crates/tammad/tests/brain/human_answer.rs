@@ -24,9 +24,28 @@ async fn paused_run_consumes_the_desktop_answer_and_records_its_choice() {
     .expect("the mock opened its question");
     assert_eq!(wait["run_id"], *run);
     let answer = "Please use the reviewed invoice format";
+    // Omitting `answered_by` must be refused even from a Desktop session and never hit Brain.
+    let err = c
+        .call(
+            "brain.run.respond",
+            json!({"run_id":run, "wait_id":wait["wait_id"], "choice":"approve", "answer":answer}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("answered_by"),
+        "expected missing answered_by rejection, got: {err}"
+    );
+    assert!(
+        mock.requests()
+            .iter()
+            .all(|(path, _)| path != "/v1/workflows/respond"),
+        "missing answered_by must never forward to /v1/workflows/respond"
+    );
+
     c.call(
         "brain.run.respond",
-        json!({"run_id":run, "wait_id":wait["wait_id"], "choice":"approve", "answer":answer}),
+        json!({"run_id":run, "wait_id":wait["wait_id"], "choice":"approve", "answered_by":"user", "answer":answer}),
     )
     .await
     .unwrap();
@@ -64,5 +83,58 @@ async fn paused_run_consumes_the_desktop_answer_and_records_its_choice() {
         .collect();
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0].1["answer"], answer);
+    assert_eq!(answers[0].1["answered_by"], "user");
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_process_cannot_send_answered_by_user_even_with_desktop_session() {
+    let home = Home::new();
+    let (mock, daemon, mut c, ws) = paid_without_test_command(&home).await;
+    confirm_test_command(&mut c, &ws).await;
+    let mut p = start_params(false);
+    p["workflow_id"] = json!("await-human.v1");
+    let started = c.call("brain.run.start", p).await.unwrap();
+    let run = &started["run_id"];
+    let wait = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let result = c
+                .call("brain.run.pending", json!({"run_id": run}))
+                .await
+                .unwrap();
+            if let Some(wait) = result["pending"].as_array().unwrap().first() {
+                break wait.clone();
+            }
+        }
+    })
+    .await
+    .expect("the mock opened its question");
+
+    let _agent = daemon.agent_pids().register(std::process::id());
+    let err = c
+        .call(
+            "brain.run.respond",
+            json!({
+                "run_id": run,
+                "wait_id": wait["wait_id"],
+                "choice": "approve",
+                "answered_by": "user",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.rpc()
+            .and_then(|r| r.data.as_ref())
+            .and_then(|d| d["code"].as_str()),
+        Some(tammad::CODE_AGENT_FORBIDDEN),
+        "agent must be refused when trying to send answered_by=user: {err}"
+    );
+    assert!(
+        mock.requests()
+            .iter()
+            .all(|(path, _)| path != "/v1/workflows/respond"),
+        "refused agent answer must never reach /v1/workflows/respond"
+    );
     daemon.shutdown().await;
 }

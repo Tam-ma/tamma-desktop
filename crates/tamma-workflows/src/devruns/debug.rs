@@ -1597,6 +1597,7 @@ mod tests {
                 &wait_id,
                 CHOICE_MORE_INFO,
                 Some("Run node src/worker.mjs instead of wrangler."),
+                Some("person"),
                 0,
             )
             .unwrap();

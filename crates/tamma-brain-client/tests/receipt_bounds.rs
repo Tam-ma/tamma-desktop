@@ -173,9 +173,14 @@ fn sign_in_and_answer_diagnostics_hide_the_input_while_reporting_public_state() 
     const PRIVATE: &str = "private-fixture-value";
     let session: SetSessionParams =
         serde_json::from_value(json!({"seat_jwt":PRIVATE,"seat_tier":"free"})).unwrap();
-    let answer: RunRespondParams =
-        serde_json::from_value(json!({"run_id":"r","wait_id":"w","choice":"yes","answer":PRIVATE}))
-            .unwrap();
+    let answer: RunRespondParams = serde_json::from_value(json!({
+        "run_id": "r",
+        "wait_id": "w",
+        "choice": "yes",
+        "answered_by": "user",
+        "answer": PRIVATE
+    }))
+    .unwrap();
     let seat: RefreshedSeat = serde_json::from_value(json!({
         "seat_jwt":PRIVATE,"refresh_token":PRIVATE,"email":PRIVATE,
         "expires_at_ms":77,"seat_tier":"team","tamma_ai_enabled":true
