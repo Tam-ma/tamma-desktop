@@ -765,6 +765,8 @@ pub fn catalog() -> Value {
         "actions": actions,
         // No definition can take one of these ids: the `built_in` finding.
         "built_in": crate::engine::definition_ids(),
+        // No definition can take an id starting with one of these prefixes.
+        "built_in_prefixes": [crate::engine::CLOUD_PREFIX],
         "levels": LEVELS.iter()
             .map(|(level, title, description)| {
                 json!({"level": level, "title": title, "description": description})

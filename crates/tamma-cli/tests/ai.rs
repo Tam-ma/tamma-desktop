@@ -62,7 +62,18 @@ async fn tamma_ai_free_and_paid_flows() {
         .await
         .unwrap();
     let home = Home::new();
+    let factory = tamma_providers::drivers::ScriptedFactory::new();
     let mut cfg = tammad::DaemonConfig::new(home.root.clone());
+    cfg.providers = tamma_providers::HubConfig {
+        providers_dir: home.path().join("providers"),
+        factory,
+        clock: std::sync::Arc::new(tamma_providers::clock::SystemClock),
+        ambient: tamma_providers::AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+        default_mcp_servers: Vec::new(),
+        secrets: Some(cfg.secrets.clone()),
+        env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
+        sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+    };
     cfg.brain.url_override = None;
     cfg.brain.auth_url_override = Some(auth.url());
     cfg.brain.login_poll_unit = Duration::from_millis(10);
@@ -351,6 +362,32 @@ async fn tamma_ai_free_and_paid_flows() {
     )
     .await
     .unwrap();
+
+    // `feature.v1` and `await-human.v1` in `MockBrain` are synthetic non-delivering fixtures
+    // (plan + sub-workflow fan-out / human wait, with no review or merge stages). Under
+    // workflow-backed `brain.run.start`, a run that delivers changes requires a verified review
+    // and landing, and any blocked step (such as the default `feature.v1`'s unapproved MCP call)
+    // fails completion honestly; pin `delivers_changes: false` and give `feature.v1` a read-only
+    // plan turn so these fixtures exercise real CLI fan-out and wait completion after verifying
+    // the delivering test-command gate above.
+    mock.set_playbook(
+        "feature.v1",
+        vec![(
+            "plan",
+            tamma_brain_client::protocol::Role::Planner,
+            vec![tamma_brain_client::protocol::ExactCall::ProviderTurn {
+                role: tamma_brain_client::protocol::Role::Planner,
+                tier: tamma_brain_client::protocol::ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns: Some(4),
+                skill: None,
+                timeout_ms: None,
+            }],
+        )],
+        MARKER,
+    );
+    mock.set_start_delivers_changes("feature.v1", Some(false));
+    mock.set_start_delivers_changes("await-human.v1", Some(false));
 
     let v = ok(&tamma_async(
         p,

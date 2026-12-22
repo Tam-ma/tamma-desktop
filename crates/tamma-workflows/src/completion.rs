@@ -7810,6 +7810,83 @@ fn is_docs_only_definition(wf: &WorkflowRow) -> bool {
     })
 }
 
+/// Returns the active remote `run_id` bound to a `tamma-ai.*` workflow, preferring the
+/// collision-free `outputs.cloud_binding.run_id` and falling back to legacy `outputs[playbook]`.
+pub(crate) fn current_cloud_run_id(wf: &WorkflowRow) -> Option<&str> {
+    wf.outputs
+        .get("cloud_binding")
+        .and_then(|v| v["run_id"].as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let playbook = wf.definition_id.strip_prefix(crate::engine::CLOUD_PREFIX)?;
+            if crate::engine::is_reserved_cloud_output_key(playbook) {
+                return None;
+            }
+            wf.outputs
+                .get(playbook)
+                .and_then(|v| v["run_id"].as_str())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Returns the per-run metadata object `outputs.cloud_runs[current_run_id]`.
+fn current_cloud_run(wf: &WorkflowRow) -> Option<&Value> {
+    let run_id = current_cloud_run_id(wf)?;
+    wf.outputs.get("cloud_runs").and_then(|m| m.get(run_id))
+}
+
+/// Whether the current remote run of a `tamma-ai.*` workflow delivers repository changes
+/// (pinned `StartRunResponse` > cached catalog > fail-safe `true`, scoped to the current run).
+pub(crate) fn cloud_delivers_changes(wf: &WorkflowRow) -> bool {
+    current_cloud_run(wf)
+        .and_then(|r| r["delivers_changes"].as_bool())
+        .unwrap_or(true)
+}
+
+/// Whether the current remote run of a non-delivering `tamma-ai.*` workflow has any refused
+/// step, unresolved failed step, or missing step-execution evidence (fails closed).
+pub(crate) fn cloud_step_failed(wf: &WorkflowRow) -> bool {
+    let Some(run) = current_cloud_run(wf) else {
+        return true;
+    };
+    let Some(steps) = run.get("steps").and_then(Value::as_object) else {
+        return true;
+    };
+    if steps.is_empty() {
+        return true;
+    }
+    for (seq_str, entry) in steps {
+        let Ok(seq) = seq_str.parse::<u32>() else {
+            return true;
+        };
+        match entry["status"].as_str() {
+            Some("succeeded") => {}
+            Some("failed") => {
+                let stage = entry["stage_id"].as_str().unwrap_or_default();
+                let retried_ok = steps.iter().any(|(other_seq_str, other)| {
+                    other_seq_str.parse::<u32>().is_ok_and(|o| o > seq)
+                        && other["stage_id"].as_str() == Some(stage)
+                        && other["status"].as_str() == Some("succeeded")
+                });
+                if !retried_ok {
+                    return true;
+                }
+            }
+            // `"blocked"`, missing, or any unknown status fails completion closed: a later step
+            // can never erase an earlier refusal or unrecognised outcome.
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Whether the current remote run's redacted result was posted to the person.
+pub(crate) fn cloud_result_shown(wf: &WorkflowRow) -> bool {
+    current_cloud_run(wf)
+        .and_then(|r| r.get("result_shown"))
+        .is_some_and(|v| v == true || v["message_id"].is_string())
+}
+
 fn is_read_only_definition(wf: &WorkflowRow) -> bool {
     !wf.graph.iter().any(|s| {
         matches!(
@@ -9083,7 +9160,8 @@ impl Workflows {
                 .query_row(
                     "SELECT json_extract(w.outputs,'$.completion_check') FROM workflows w
                      WHERE w.definition_id LIKE 'tamma-ai.%'
-                       AND json_extract(w.outputs,'$.' || substr(w.definition_id,10) || '.run_id')=?1
+                       AND (json_extract(w.outputs,'$.cloud_binding.run_id')=?1
+                            OR json_extract(w.outputs,'$.\"' || substr(w.definition_id,10) || '\".run_id')=?1)
                      UNION ALL SELECT payload FROM outbox WHERE event_type=?2
                        AND json_extract(payload,'$.workflow_id')=?3 LIMIT 1",
                     params![run_id, EVENT, format!("brain-{run_id}")],
@@ -9796,7 +9874,7 @@ impl Workflows {
     /// overrides on cheap checks (e.g. `review` / `visual_verify` on `StageDef::Cloud` workflows)
     /// can be matched before deciding `cheap_checks_ok`, without running tests or fetching remotes.
     fn candidate_landed_revision(&self, wf: &WorkflowRow, read_only: bool) -> Option<String> {
-        if read_only {
+        if read_only || (wf.definition_id.starts_with("tamma-ai.") && !cloud_delivers_changes(wf)) {
             return None;
         }
         let receipt = wf.outputs.get("merge").unwrap_or(&Value::Null);
@@ -10110,6 +10188,8 @@ impl Workflows {
     /// any remote fast-decision evaluation outside SQLite.
     pub(crate) fn completion(&self, wf: &WorkflowRow) -> Result<CompletionAssessment> {
         let read_only = is_read_only_definition(wf);
+        let cloud_non_delivering =
+            wf.definition_id.starts_with("tamma-ai.") && !cloud_delivers_changes(wf);
         let final_deliverable_stage = deliverable_stage_for(wf);
         let (sources, plan, deliverable, history, waiting, active, requirements, answers, ledger) =
             self.read(|conn| {
@@ -10220,6 +10300,8 @@ impl Workflows {
             } else {
                 Err("The latest review has not approved the deliverable.".into())
             }
+        } else if cloud_non_delivering {
+            Ok(())
         } else if !cloud_review_ok
             && !reviews
                 .last()
@@ -10236,9 +10318,11 @@ impl Workflows {
         let is_local_merge_receipt = wf.outputs.get("merge").is_some_and(|m| {
             m["mode"] == "local" && (m["merged"] == true || m["ready_to_merge"] == true)
         });
+        let cloud_failed_step = cloud_non_delivering && cloud_step_failed(wf);
         let end = !working
             && wf.stage_index == wf.graph.len()
             && !active
+            && !cloud_failed_step
             && !wf.outputs.iter().any(|(stage, v)| {
                 stage != "visual_verify"
                     && v.get("skipped").is_some()
@@ -10311,7 +10395,36 @@ impl Workflows {
             .cloned()
             .collect();
 
-        if read_only {
+        if cloud_non_delivering {
+            // Non-delivering cloud playbooks (read-only/report flows with `delivers_changes: false`)
+            // finish when Brain completes with no failed/refused/blocked steps and the result has
+            // been shown to the person — never waiting for landed repository changes.
+            tests = Ok(());
+            if cheap_checks_ok {
+                tasks = Ok(());
+            }
+            if cloud_failed_step {
+                landed = false;
+                landed_reason = "A step failed or was refused during the run.".to_owned();
+                summary = String::new();
+                if cheap_checks_ok {
+                    ask = Err("A step failed or was refused during the run.".to_owned());
+                }
+            } else if cloud_result_shown(wf) {
+                landed = true;
+                summary = "Result shown".to_owned();
+                if cheap_checks_ok {
+                    ask = Ok(());
+                }
+            } else {
+                landed = false;
+                landed_reason = "The playbook result has not been shown to the person.".to_owned();
+                summary = String::new();
+                if cheap_checks_ok {
+                    ask = Err("The playbook result has not been shown to the person.".to_owned());
+                }
+            }
+        } else if read_only {
             // Read-only flows (`adl.plan`, `adl.triage`) deliver an accepted document, not a
             // code merge; skip base-branch tests and evaluate the ask against the deliverable.
             tests = Ok(());
@@ -10865,11 +10978,13 @@ impl Workflows {
             .get("visual_verify")
             .is_some_and(|v| v["skipped"] != true);
         let include_visual_verify = visual_verify.is_err() || visual_verify_ran;
+        let end_reason = if cloud_failed_step {
+            "A step failed or was refused during the run."
+        } else {
+            "A stage was skipped or still has active work."
+        };
         let mut checks = vec![
-            Check::new(
-                DoneGate::EndState,
-                check(end, "A stage was skipped or still has active work."),
-            ),
+            Check::new(DoneGate::EndState, check(end, end_reason)),
             Check::new(DoneGate::Tasks, tasks).with_open(tasks_open),
             Check::new(DoneGate::Review, review).with_open(review_open),
             Check::new(DoneGate::TestsOnBase, tests),
@@ -18299,5 +18414,79 @@ mod rr889_probes {
             ),
             "src/app.c reached via build/libapp.a <- build/app.o must still carry forward"
         );
+    }
+
+    #[test]
+    fn cloud_completion_is_run_scoped_and_never_forgives_blocked_steps() {
+        let mut wf = WorkflowRow {
+            workflow_id: "wf-cloud-scope".into(),
+            definition_id: "tamma-ai.repo-audit".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-1".into(),
+            project_id: "p1".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({}),
+            graph: vec![],
+            accepted: Default::default(),
+            outputs: Default::default(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-22T00:00:00.000Z".into(),
+            updated_at: "2026-12-22T00:00:00.000Z".into(),
+        };
+        // Missing binding/steps fails closed and defaults delivers_changes to true.
+        assert!(cloud_delivers_changes(&wf));
+        assert!(cloud_step_failed(&wf));
+        assert!(!cloud_result_shown(&wf));
+
+        // Run 1: non-delivering, empty steps still fails closed.
+        wf.outputs.insert(
+            "cloud_binding".into(),
+            json!({"run_id": "run-1", "playbook": "repo-audit"}),
+        );
+        wf.outputs.insert(
+            "cloud_runs".into(),
+            json!({
+                "run-1": {
+                    "delivers_changes": false,
+                    "steps": {},
+                    "result_shown": true,
+                }
+            }),
+        );
+        assert!(!cloud_delivers_changes(&wf));
+        assert!(cloud_step_failed(&wf));
+        assert!(cloud_result_shown(&wf));
+
+        // Blocked step 1 followed by succeeded step 2 on the SAME stage still fails closed.
+        wf.outputs["cloud_runs"]["run-1"]["steps"] = json!({
+            "1": {"stage_id": "audit", "status": "blocked"},
+            "2": {"stage_id": "audit", "status": "succeeded"},
+        });
+        assert!(cloud_step_failed(&wf));
+
+        // Genuine retry: failed step 1 followed by succeeded step 2 on the SAME stage passes.
+        wf.outputs["cloud_runs"]["run-1"]["steps"] = json!({
+            "1": {"stage_id": "audit", "status": "failed"},
+            "2": {"stage_id": "audit", "status": "succeeded"},
+        });
+        assert!(!cloud_step_failed(&wf));
+
+        // Failed step 1 followed by succeeded step 2 on a DIFFERENT stage still fails closed.
+        wf.outputs["cloud_runs"]["run-1"]["steps"] = json!({
+            "1": {"stage_id": "audit", "status": "failed"},
+            "2": {"stage_id": "summarize", "status": "succeeded"},
+        });
+        assert!(cloud_step_failed(&wf));
+
+        // Continuation switches current run_id to run-2: must NOT inherit run-1's state.
+        wf.outputs["cloud_binding"] = json!({"run_id": "run-2", "playbook": "repo-audit"});
+        assert!(cloud_delivers_changes(&wf));
+        assert!(cloud_step_failed(&wf));
+        assert!(!cloud_result_shown(&wf));
     }
 }

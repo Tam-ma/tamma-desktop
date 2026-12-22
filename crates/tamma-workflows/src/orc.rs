@@ -1319,23 +1319,84 @@ struct SteerParams {
     command_id: Option<String>,
 }
 
-fn cloud_playbook(request: &str) -> &'static str {
-    let words: Vec<_> = request
+/// Selects a matching available playbook from the loaded catalog when the model did not
+/// pass an explicit `playbook` argument. Never falls back to hardcoded ids outside `available`.
+fn pick_available_playbook<'a>(
+    available: &[&'a crate::service::CloudCatalogEntry],
+    request: &str,
+) -> Option<&'a crate::service::CloudCatalogEntry> {
+    if available.is_empty() {
+        return None;
+    }
+    if available.len() == 1 {
+        return Some(available[0]);
+    }
+    let words: Vec<String> = request
         .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
         .map(str::to_lowercase)
         .collect();
     if words.iter().any(|s| s == "parallel") {
-        "parallel-feature"
-    } else if words.iter().any(|s| {
+        if let Some(entry) = available
+            .iter()
+            .copied()
+            .find(|e| e.id.to_ascii_lowercase().contains("parallel"))
+        {
+            return Some(entry);
+        }
+    }
+    if words.iter().any(|s| {
         matches!(
             s.as_str(),
             "bug" | "fix" | "bugfix" | "regression" | "crash"
         )
     }) {
-        "bugfix-fast"
-    } else {
-        "issue-to-pr"
+        if let Some(entry) = available.iter().copied().find(|e| {
+            let id = e.id.to_ascii_lowercase();
+            id.contains("bug") || id.contains("fix")
+        }) {
+            return Some(entry);
+        }
     }
+    available
+        .iter()
+        .copied()
+        .find(|e| e.id == "issue-to-pr")
+        .or_else(|| available.first().copied())
+}
+
+fn cloud_catalog_prompt(catalog: Option<&[crate::service::CloudCatalogEntry]>) -> String {
+    let Some(entries) = catalog else {
+        return "\nPlanning uses Tamma AI, but the Tamma AI playbook list could not be loaded right now. Do not call workflow.start for a Tamma AI playbook and do not guess playbook ids; tell the person the playbook list could not be loaded.".to_owned();
+    };
+    let available: Vec<&crate::service::CloudCatalogEntry> =
+        entries.iter().filter(|e| e.available).collect();
+    if available.is_empty() {
+        return "\nPlanning uses Tamma AI, but no playbooks are currently available to start. Do not call workflow.start for a Tamma AI playbook; tell the person no playbooks are available right now.".to_owned();
+    }
+    let mut out = String::from(
+        "\nPlanning uses Tamma AI. When calling workflow.start include a `playbook` argument set to one of these available playbooks:",
+    );
+    for entry in available {
+        let title = tamma_core::redact::sanitize(&entry.title, 120);
+        let mode = if entry.delivers_changes {
+            "changes code"
+        } else {
+            "read-only"
+        };
+        out.push_str(&format!("\n- `{}`: {} ({mode})", entry.id, title));
+        if let Some(desc) = entry
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str(" — ");
+            out.push_str(&tamma_core::redact::sanitize(desc, 200));
+        }
+    }
+    out.push_str("\nKeep the normal approval rules.");
+    out
 }
 
 fn bounded_text(text: &str) -> Result<String> {
@@ -2841,6 +2902,7 @@ impl Workflows {
     ) -> Value {
         let StartFrom {
             cloud_enabled,
+            cloud_catalog,
             original_request,
             asked_from,
             queued,
@@ -2948,16 +3010,71 @@ impl Workflows {
                         {
                             return json!({"tool":name,"status":"failed","reason":e.message});
                         }
+                        let Some(entries) = cloud_catalog else {
+                            return json!({
+                                "tool": name,
+                                "status": "failed",
+                                "reason": "The Tamma AI playbook list could not be loaded. Try again once Tamma AI is reachable.",
+                            });
+                        };
+                        let available: Vec<&crate::service::CloudCatalogEntry> =
+                            entries.iter().filter(|e| e.available).collect();
+                        let selected = match playbook
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(requested) => match entries.iter().find(|e| e.id == requested) {
+                                Some(entry) if entry.available => entry,
+                                Some(entry) => {
+                                    let reason = entry
+                                        .unavailable_reason
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(|r| tamma_core::redact::sanitize(r, 200))
+                                        .unwrap_or_else(|| {
+                                            "This flow is not available yet.".to_owned()
+                                        });
+                                    return json!({
+                                        "tool": name,
+                                        "status": "failed",
+                                        "reason": reason,
+                                    });
+                                }
+                                None => {
+                                    return json!({
+                                        "tool": name,
+                                        "status": "failed",
+                                        "reason": format!(
+                                            "Playbook `{}` is not in the Tamma AI catalog.",
+                                            tamma_core::redact::sanitize(requested, 80)
+                                        ),
+                                    });
+                                }
+                            },
+                            None => match pick_available_playbook(&available, &chat.text) {
+                                Some(entry) => entry,
+                                None => {
+                                    return json!({
+                                        "tool": name,
+                                        "status": "failed",
+                                        "reason": "No Tamma AI playbooks are currently available.",
+                                    });
+                                }
+                            },
+                        };
                         let dry_run = args.get("dry_run").cloned();
                         let local_context = args.get("context").cloned();
-                        let playbook = match playbook.as_ref().and_then(Value::as_str) {
-                            Some(id @ ("issue-to-pr" | "bugfix-fast" | "parallel-feature")) => id,
-                            _ => cloud_playbook(&chat.text),
-                        };
                         // Rebuild from trusted chat text. Model-generated briefs, commands,
                         // history and paths must never become the remote issue.
-                        args = json!({"definition_id":format!("tamma-ai.{playbook}"), "project_id":project,
-                                "brief":chat.text, "wait":false});
+                        args = json!({
+                            "definition_id": format!("tamma-ai.{}", selected.id),
+                            "project_id": project,
+                            "brief": chat.text,
+                            "wait": false,
+                        });
                         if let Some(value) = local_context {
                             args["context"] = value;
                         }
@@ -4129,8 +4246,23 @@ impl Workflows {
             run_id: run_id.as_deref(),
             budget: subthreads::reading_budget(context_tokens),
         })?;
+        let cloud_catalog: Option<Vec<crate::service::CloudCatalogEntry>> = if cloud_enabled {
+            match self.cloud.get().map(|c| c.catalog()) {
+                Some(Ok(crate::service::CloudCatalogResult::Loaded(entries))) => Some(entries),
+                Some(Ok(crate::service::CloudCatalogResult::Unavailable)) | None => None,
+                Some(Err(e)) => {
+                    tracing::warn!(
+                        error = %e,
+                        "could not load Tamma AI playbook catalog for chat"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if cloud_enabled {
-            prompt.push_str("\nPlanning uses Tamma AI. When calling workflow.start include a playbook argument: issue-to-pr for ordinary work, bugfix-fast for a focused repair, or parallel-feature for independent feature tasks. Keep the normal approval rules.");
+            prompt.push_str(&cloud_catalog_prompt(cloud_catalog.as_deref()));
         }
         // The turn runs in the project's own orch worktree, never in the person's checkout.
         // The hold lasts the whole turn, so the checkout is not refreshed under it.
@@ -4395,6 +4527,7 @@ impl Workflows {
                         &req,
                         StartFrom {
                             cloud_enabled,
+                            cloud_catalog: cloud_catalog.as_deref(),
                             original_request: t_wake.original_request.as_deref(),
                             asked_from: t_wake.asked_from.as_deref(),
                             queued: t.queued,
@@ -4811,6 +4944,8 @@ struct OrcPrompt {
 struct StartFrom<'a> {
     /// Tamma AI planning may receive the chat text as the request.
     cloud_enabled: bool,
+    /// Loaded Tamma AI playbook catalog for this turn (`None` when unavailable or failed).
+    cloud_catalog: Option<&'a [crate::service::CloudCatalogEntry]>,
     /// The person's request behind a failed run this wake-up starts again; otherwise the
     /// chat text is the request.
     original_request: Option<&'a str>,

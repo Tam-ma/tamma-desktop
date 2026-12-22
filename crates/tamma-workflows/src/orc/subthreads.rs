@@ -916,6 +916,7 @@ impl Workflows {
             };
             let start = super::StartFrom {
                 cloud_enabled: false,
+                cloud_catalog: None,
                 original_request: None,
                 asked_from: None,
                 queued: None,

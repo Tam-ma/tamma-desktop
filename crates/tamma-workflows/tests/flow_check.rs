@@ -610,14 +610,41 @@ fn every_id_the_catalog_lists_as_built_in_is_refused_by_both() {
         .map(|id| id.as_str().unwrap())
         .collect();
     assert!(ids.windows(2).all(|w| w[0] < w[1]), "sorted: {ids:?}");
-    // One of each kind: a workflow, the status answer's two names, a cloud playbook.
+    // One of each kind: a workflow, and the status answer's two names.
     for id in [
         "adl.plan",
         tamma_workflows::status_answer::DEFINITION_ID,
         tamma_workflows::status_answer::DEFINITION_ALIAS,
-        "tamma-ai.issue-to-pr",
     ] {
         assert!(ids.contains(&id), "{id}: {ids:?}");
+    }
+    let prefixes: Vec<&str> = catalog["built_in_prefixes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert!(
+        prefixes.contains(&tamma_workflows::engine::CLOUD_PREFIX),
+        "{prefixes:?}"
+    );
+    // Any cloud playbook id under `tamma-ai.` is reserved as built in too.
+    for cloud_id in ["tamma-ai.issue-to-pr", "tamma-ai.custom-audit"] {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = sample(cloud_id, "1.0.0");
+        write(dir.path(), cloud_id, "1.0.0", &taken);
+        assert_eq!(
+            only(&run(&[dir.path()], &[])).code,
+            "built_in",
+            "{cloud_id}"
+        );
+        assert_eq!(
+            load(&[(cloud_id, &taken.to_string())])
+                .broken(cloud_id)
+                .unwrap()
+                .reason,
+            format!("{cloud_id} is the id of a workflow built into Tamma")
+        );
     }
     for d in tamma_workflows::engine::catalog() {
         assert!(ids.contains(&d.id.as_str()), "{}", d.id);

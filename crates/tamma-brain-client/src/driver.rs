@@ -759,6 +759,7 @@ impl RemoteRunDriver {
             stage_id: &resp.directive.stage_id,
             step_seq: resp.directive.step_seq,
             run_token: &resp.run_token,
+            delivers_changes: resp.delivers_changes,
         })?;
         Ok((resp, inserted))
     }
@@ -980,6 +981,7 @@ impl RemoteRunDriver {
                 stage_id: &child.directive.stage_id,
                 step_seq: child.directive.step_seq,
                 run_token: &child.child_run_token,
+                delivers_changes: None,
             })?;
             let child_id = child.child_run_id.clone();
             if self.exec.takes_child(&child.workflow_id) {

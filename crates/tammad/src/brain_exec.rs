@@ -693,6 +693,7 @@ Return a JSON object with:
                     let mut plan_unsaved = false;
                     if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref())
                     {
+                        let text = String::from_utf8_lossy(&output);
                         if verdict != Some(None) {
                             // Kept on this computer for later steps (the server gets a hash).
                             if let Err(e) = w.keep_cloud_output(
@@ -701,7 +702,7 @@ Return a JSON object with:
                                 role.as_str(),
                                 &d.stage_id,
                                 d.step_seq,
-                                &String::from_utf8_lossy(&output),
+                                &text,
                             ) {
                                 tracing::warn!(
                                     error = %e,
@@ -721,9 +722,7 @@ Return a JSON object with:
                         } else if role == Role::Repairer {
                             // Items the repairer found already met, with why: the next pre-merge
                             // ask check reads them with the change.
-                            if let Err(e) =
-                                w.record_ask_replies(wf, &String::from_utf8_lossy(&output))
-                            {
+                            if let Err(e) = w.record_ask_replies(wf, &text) {
                                 tracing::warn!(error = %e, "could not keep the repair's replies to the ask check");
                             }
                         } else if plans {
@@ -778,6 +777,21 @@ Return a JSON object with:
                             (verdict == Some(None)).then(|| "review.missing_verdict".into()),
                         )
                     };
+                    if status == CallStatus::Succeeded && !is_triage {
+                        if let (Some(w), Some(wf)) =
+                            (self.workflows.upgrade(), self.workflow.as_ref())
+                        {
+                            if let Err(e) = w.record_cloud_result(
+                                wf,
+                                ctx.run_id,
+                                &d.stage_id,
+                                d.step_seq,
+                                &String::from_utf8_lossy(&output),
+                            ) {
+                                tracing::warn!(error = %e, "could not persist cloud step result");
+                            }
+                        }
+                    }
                     CallOutcome {
                         review_approved,
                         status,
@@ -1740,7 +1754,7 @@ impl ExactCallExecutor for DaemonExecutor {
             return blocked;
         }
         let mut delivery = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
-        let outcome = match call {
+        let mut outcome = match call {
             ExactCall::TrackerAction { action, params } => {
                 self.tracker_action(ctx, action, params.as_ref())
             }
@@ -1802,21 +1816,45 @@ impl ExactCallExecutor for DaemonExecutor {
                     "effect:mcp.tool.invoke",
                     "Allow the requested pull request diff read?",
                 ) {
-                    delivery.approved = false;
-                    return CallOutcome::blocked("mcp_tool.not_approved");
-                }
-                match self.review_diff(ctx, &delivery) {
-                    Ok(_) => CallOutcome::default(),
-                    Err(_) => CallOutcome::blocked("mcp_tool.not_approved"),
+                    CallOutcome::blocked("mcp_tool.not_approved")
+                } else {
+                    match self.review_diff(ctx, &delivery) {
+                        Ok(_) => CallOutcome::default(),
+                        Err(_) => CallOutcome::blocked("mcp_tool.not_approved"),
+                    }
                 }
             }
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
-            ExactCall::FileIssue(f) => return self.file_issue(ctx, f),
+            ExactCall::FileIssue(f) => self.file_issue(ctx, f),
         };
+        if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+            let status_str = match outcome.status {
+                CallStatus::Succeeded => "succeeded",
+                CallStatus::NeedsRevision => "needs_revision",
+                CallStatus::Failed => "failed",
+                CallStatus::Blocked => "blocked",
+            };
+            if let Err(e) = w.record_cloud_step_outcome(
+                wf,
+                ctx.run_id,
+                &ctx.directive.stage_id,
+                ctx.directive.step_seq,
+                status_str,
+                outcome.note.as_deref(),
+            ) {
+                // Fail closed if a succeeding step's execution evidence cannot be persisted,
+                // while preserving an already-blocked or already-failed outcome (never
+                // downgrading a governance refusal into a retryable failure).
+                tracing::warn!(error = %e, "could not persist cloud step outcome");
+                if outcome.status == CallStatus::Succeeded {
+                    outcome = CallOutcome::failed("step.failed");
+                }
+            }
+        }
         // Any unsuccessful step — including a person's `denied` refusal on push, PR, merge,
         // commit, or review — invalidates delivery authorization so a later fallback `merge`
         // stage can never land a change the person refused.
-        if outcome.status != CallStatus::Succeeded {
+        if !matches!(call, ExactCall::FileIssue(_)) && outcome.status != CallStatus::Succeeded {
             delivery.approved = false;
             if outcome.action_outcome == Some(tamma_brain_client::protocol::ActionOutcome::Denied) {
                 delivery.refused = true;
@@ -2462,13 +2500,27 @@ fn cloud_request_id(
     playbook: &str,
 ) -> String {
     let continuations = outputs
-        .get(playbook)
+        .get("cloud_binding")
         .and_then(|v| v["continuations"].as_u64())
+        .or_else(|| {
+            outputs
+                .get(playbook)
+                .and_then(|v| v["continuations"].as_u64())
+        })
         .unwrap_or(0);
-    if continuations == 0 {
+    let gate_attempts = outputs
+        .get("cloud_binding")
+        .and_then(|v| v["gate_attempts"].as_u64())
+        .unwrap_or(0);
+    let base = if continuations == 0 {
         workflow_id.to_owned()
     } else {
         format!("{workflow_id}:c{continuations}")
+    };
+    if gate_attempts == 0 {
+        base
+    } else {
+        format!("{base}:g{gate_attempts}")
     }
 }
 
@@ -2589,6 +2641,26 @@ fn workflow_error_with_message(code: &str, message: &str) -> tamma_workflows::Wo
     tamma_workflows::WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, message)
 }
 
+fn to_cloud_catalog_entries(
+    catalog: tamma_brain_client::WorkflowCatalogResponse,
+) -> Vec<tamma_workflows::service::CloudCatalogEntry> {
+    catalog
+        .workflows
+        .into_iter()
+        .map(|e| tamma_workflows::service::CloudCatalogEntry {
+            id: e.id,
+            title: e.title,
+            description: e.description,
+            workflow_version: e.workflow_version,
+            tier: e.tier.as_str().to_owned(),
+            delivers_changes: e.delivers_changes,
+            roles: e.roles.into_iter().map(|r| r.as_str().to_owned()).collect(),
+            available: e.available,
+            unavailable_reason: e.unavailable_reason,
+        })
+        .collect()
+}
+
 impl tamma_workflows::service::CloudPlanner for ChatPlanner {
     fn enabled(&self) -> tamma_workflows::Result<bool> {
         self.service.planning_enabled().map_err(workflow_error)
@@ -2614,6 +2686,14 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
         workflow: &tamma_workflows::engine::WorkflowRow,
         playbook: &str,
     ) -> tamma_workflows::Result<String> {
+        Ok(self.start_run(workflow, playbook)?.run_id)
+    }
+
+    fn start_run(
+        &self,
+        workflow: &tamma_workflows::engine::WorkflowRow,
+        playbook: &str,
+    ) -> tamma_workflows::Result<tamma_workflows::service::CloudStart> {
         let request = workflow.params["brief"].as_str().unwrap_or_default();
         let workflows = self.workflows.upgrade();
         // Work whose requirements were settled keeps the request and the document here: each
@@ -2632,7 +2712,10 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
         // trusted values on this computer, its decisions on Tamma AI), not as a generic cycle.
         if let (Some(w), Some(h)) = (&workflows, &handoff) {
             if h.next_workflow_id == tamma_brain_client::devruns::DESKTOP_DEBUG_WORKFLOW_ID {
-                return self.start_debug(w, workflow);
+                return Ok(tamma_workflows::service::CloudStart {
+                    run_id: self.start_debug(w, workflow)?,
+                    delivers_changes: Some(true),
+                });
             }
         }
         let (title, summary) = if settled {
@@ -2674,22 +2757,87 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
         let context = handoff
             .as_ref()
             .and_then(|h| crate::brain_requirements::handoff_context(&self.service, &h.context));
+        let cached_dc = self
+            .service
+            .cached_workflow_catalog()
+            .ok()
+            .flatten()
+            .and_then(|c| c.workflows.into_iter().find(|e| e.id == playbook))
+            .map(|e| e.delivers_changes);
+        let on_started: Option<tamma_brain_client::service::RunStartedObserver> =
+            workflows.clone().map(|w| {
+                let wf_clone = workflow.clone();
+                let playbook_owned = playbook.to_owned();
+                Arc::new(move |run_id: &str, started_dc: Option<bool>| {
+                    let effective_dc = started_dc.or(cached_dc).unwrap_or(true);
+                    if effective_dc {
+                        let ready = w
+                            .cloud_test_command_ready(&wf_clone)
+                            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.message))?;
+                        if !ready {
+                            return Err(tamma_brain_client::BrainClientError::Local(
+                                "TEST_COMMAND.REQUIRED".into(),
+                            ));
+                        }
+                    }
+                    w.bind_cloud_workflow_run(
+                        &wf_clone.workflow_id,
+                        &playbook_owned,
+                        run_id,
+                        effective_dc,
+                    )
+                    .map_err(|e| tamma_brain_client::BrainClientError::Local(e.message))
+                }) as tamma_brain_client::service::RunStartedObserver
+            });
         let run = match context {
-            Some(ctx) => self
-                .runtime
-                .block_on(self.service.run_in_context(params, ctx, exec)),
+            Some(ctx) => self.runtime.block_on(
+                self.service
+                    .run_in_context_gated(params, ctx, exec, on_started),
+            ),
             None => self
                 .runtime
-                .block_on(self.service.run_from_chat(params, exec)),
+                .block_on(self.service.run_from_chat_gated(params, exec, on_started)),
         }
-        .map_err(workflow_error)?;
+        .map_err(|e| match &e {
+            tamma_brain_client::BrainClientError::Local(msg) if msg == "TEST_COMMAND.REQUIRED" => {
+                tamma_workflows::WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    "TAMMA_AI.TEST_COMMAND_REQUIRED",
+                    "Confirm a test command for this project before running a delivering playbook.",
+                )
+            }
+            _ => workflow_error(e),
+        })?;
         // `run_with_executor` builds this answer in this process: either its own `json!` with
         // the started run's `String` id, or, on a replay, `run_status` over the stored
         // `RunRecord`, whose `run_id` is a `String` too.
-        Ok(run["run_id"]
-            .as_str()
-            .expect("a started Brain run always carries its run_id")
-            .to_owned())
+        Ok(tamma_workflows::service::CloudStart {
+            run_id: run["run_id"]
+                .as_str()
+                .expect("a started Brain run always carries its run_id")
+                .to_owned(),
+            delivers_changes: run["delivers_changes"].as_bool(),
+        })
+    }
+
+    fn catalog(&self) -> tamma_workflows::Result<tamma_workflows::service::CloudCatalogResult> {
+        match self.runtime.block_on(self.service.workflow_catalog()) {
+            Ok(Some(c)) => Ok(tamma_workflows::service::CloudCatalogResult::Loaded(
+                to_cloud_catalog_entries(c),
+            )),
+            Ok(None) => Ok(tamma_workflows::service::CloudCatalogResult::Unavailable),
+            Err(e) => Err(workflow_error(e)),
+        }
+    }
+
+    fn cached_catalog(
+        &self,
+    ) -> tamma_workflows::Result<Option<Vec<tamma_workflows::service::CloudCatalogEntry>>> {
+        Ok(self
+            .service
+            .cached_workflow_catalog()
+            .map_err(workflow_error)?
+            .map(to_cloud_catalog_entries))
     }
 
     fn status(&self, run_id: &str) -> tamma_workflows::Result<String> {

@@ -764,9 +764,10 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
     .await
     .unwrap();
     c.call("brain.workflow_consent", json!({})).await.unwrap();
+    const LOCAL_OUTPUT: &str = "Local plan output for backoff reset";
     factory.account("strict").next_interactive_turn(
         tamma_providers::drivers::scripted::InteractiveTurn {
-            text_after: MARKER.to_owned(),
+            text_after: LOCAL_OUTPUT.to_owned(),
             ..Default::default()
         },
     );
@@ -822,15 +823,17 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
         "{receipt}"
     );
     assert!(!receipt.to_string().contains(MARKER));
+    assert!(!receipt.to_string().contains(LOCAL_OUTPUT));
     assert_eq!(
         receipt["documents"][0]["sha256"],
-        tamma_brain_client::device::sha256_hex(MARKER.as_bytes())
+        tamma_brain_client::device::sha256_hex(LOCAL_OUTPUT.as_bytes())
     );
     // The step names a role and routes through that role's ranking here; the service is
     // never offered accounts to choose from.
     assert_eq!(mock.orc_calls(), 0);
     for body in mock.request_bodies() {
         assert!(!body.to_string().contains(MARKER));
+        assert!(!body.to_string().contains(LOCAL_OUTPUT));
     }
 
     let events = all_events(&mut c).await;

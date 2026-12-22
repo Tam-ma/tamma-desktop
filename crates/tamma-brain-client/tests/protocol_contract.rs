@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 use tamma_brain_client::driver::{format_escalation_message, PendingHuman};
 use tamma_brain_client::protocol::{
     is_valid_receipt_result, AwaitHumanDirective, ErrorCode, EscalationDirective, ExactCall,
-    RespondRequest, RunContext, StepDirective, StepReceipt,
+    RespondRequest, RunContext, StartRunResponse, StepDirective, StepReceipt,
+    WorkflowCatalogResponse,
 };
 
 const CONTRACT_JSON: &str = include_str!("fixtures/brain-protocol-contract.v1.json");
@@ -33,6 +34,13 @@ struct ContractFixture {
     malformed_receipt_results: Vec<String>,
     waits: WaitsSection,
     run_contexts: Vec<Value>,
+    lite: LiteSection,
+}
+
+#[derive(Debug, Deserialize)]
+struct LiteSection {
+    workflow_catalog: Value,
+    start_run_response: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -271,4 +279,28 @@ fn run_contexts_round_trip_verbatim() {
         assert!(parsed.is_bounded());
         assert_eq!(serde_json::to_value(&parsed).unwrap(), *raw);
     }
+}
+
+#[test]
+fn lite_catalog_and_start_run_response_round_trip_verbatim() {
+    let f = load_fixture();
+    let catalog: WorkflowCatalogResponse = serde_json::from_value(f.lite.workflow_catalog.clone())
+        .expect("parse lite.workflow_catalog");
+    assert_eq!(
+        serde_json::to_value(&catalog).unwrap(),
+        f.lite.workflow_catalog
+    );
+    assert_eq!(catalog.workflows.len(), 2);
+    assert!(!catalog.workflows[0].delivers_changes);
+    assert!(catalog.workflows[0].available);
+    assert!(catalog.workflows[1].delivers_changes);
+    assert!(!catalog.workflows[1].available);
+
+    let started: StartRunResponse = serde_json::from_value(f.lite.start_run_response.clone())
+        .expect("parse lite.start_run_response");
+    assert_eq!(started.delivers_changes, Some(true));
+    assert_eq!(
+        serde_json::to_value(&started).unwrap(),
+        f.lite.start_run_response
+    );
 }

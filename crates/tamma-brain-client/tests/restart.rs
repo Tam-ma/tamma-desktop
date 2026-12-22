@@ -33,7 +33,8 @@ fn recovery_interrupts_each_live_state_and_preserves_its_resume_token() {
                 workflow_version: "1",
                 stage_id: "stage",
                 step_seq: 7,
-                run_token: "initial"
+                run_token: "initial",
+                delivers_changes: None,
             })
             .unwrap());
         store
