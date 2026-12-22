@@ -1803,21 +1803,37 @@ impl ReviewVotes {
 }
 
 /// Validates outbound `StepReceipt.votes` invariants before crossing the Brain wire.
+///
+/// Enforces:
+/// - Total votes in `1..=MAX_SEATS` (never empty or above the 6-seat cap).
+/// - `result == Some("approved")` must satisfy at least one supported pass rule
+///   (`approved * 2 > total`, since `Majority` is strictly weaker than `All`).
+/// - `result == Some("rejected")` must fail at least one supported pass rule
+///   (`approved < total`, since unanimous approval passes both `Majority` and `All`).
 pub fn validate_outbound_votes(votes: ReviewVotes, result: Option<&str>) -> Result<(), String> {
     let total = votes.total();
-    if total > MAX_SEATS as u64 {
-        return Err(format!(
-            "votes total ({total}) exceeds MAX_SEATS ({MAX_SEATS})"
-        ));
+    if total == 0 || total > MAX_SEATS as u64 {
+        return Err(format!("votes total ({total}) must be in 1..={MAX_SEATS}"));
     }
     match result {
         Some("approved") => {
-            if votes.approved == 0 {
-                return Err("votes result `approved` requires at least one approving vote".into());
+            if u64::from(votes.approved) * 2 <= total {
+                return Err(format!(
+                    "votes result `approved` requires a majority ({}/{} approved)",
+                    votes.approved, total
+                ));
             }
             Ok(())
         }
-        Some("rejected") => Ok(()),
+        Some("rejected") => {
+            if u64::from(votes.approved) >= total {
+                return Err(format!(
+                    "votes result `rejected` is inconsistent with unanimous approval ({}/{})",
+                    votes.approved, total
+                ));
+            }
+            Ok(())
+        }
         other => Err(format!(
             "votes require result `approved` or `rejected` (got `{}`)",
             other.unwrap_or("<none>")

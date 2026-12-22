@@ -8074,6 +8074,32 @@ impl ProviderHub {
         })
     }
 
+    /// Returns the canonical lowercase provider vendor for `account_id` if present in the
+    /// registry, or `None` if unknown.
+    pub fn account_vendor(&self, account_id: &str) -> Option<String> {
+        self.lock()
+            .state
+            .registry
+            .get(account_id)
+            .map(|inst| inst.driver.vendor().to_ascii_lowercase())
+    }
+
+    /// Returns every registered account id whose provider vendor is in `vendors` (case-insensitive).
+    pub fn accounts_for_vendors(&self, vendors: &BTreeSet<String>) -> Vec<String> {
+        if vendors.is_empty() {
+            return Vec::new();
+        }
+        let guard = self.lock();
+        guard
+            .state
+            .registry
+            .list(true)
+            .into_iter()
+            .filter(|inst| vendors.contains(&inst.driver.vendor().to_ascii_lowercase()))
+            .map(|inst| inst.instance_id.as_str().to_owned())
+            .collect()
+    }
+
     /// Returns every registered account id whose provider vendor matches any author in
     /// `author_accounts`, for strict cross-provider seat exclusion (Engine 10).
     ///
@@ -10215,6 +10241,7 @@ impl ProviderHub {
             // The role the dispatch that ran was admitted as (D15-1 `executed_role`).
             "executed_role": d.executed_role,
             "provider": inst.driver.display_provider(),
+            "vendor": inst.driver.vendor(),
             "output": outcome.output,
             "native_thread_id": outcome.native_thread_id,
             "ordinal": ordinal,
