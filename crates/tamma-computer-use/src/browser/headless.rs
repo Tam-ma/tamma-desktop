@@ -185,11 +185,17 @@ type ChromeChild = tamma_sandbox::windows::PipedChild;
 /// The browser's standard error, read for its startup diagnostics.
 type ChromeStderr = Box<dyn std::io::Read + Send>;
 
+/// What starting the browser gives: the child, its debugging pipe, its standard error and its
+/// record for the run ([`tamma_core::long_lived`]).
+type Started = (
+    ChromeChild,
+    CdpClient,
+    ChromeStderr,
+    tamma_core::long_lived::Recorded,
+);
+
 #[cfg(unix)]
-fn spawn_browser(
-    bin: &Path,
-    args: &[String],
-) -> std::io::Result<(ChromeChild, CdpClient, ChromeStderr)> {
+fn spawn_browser(bin: &Path, args: &[String]) -> std::io::Result<Started> {
     use std::os::unix::fs::PermissionsExt as _;
     // `sh` starts whether or not the browser is there; its `exec` would fail only later.
     let meta = std::fs::metadata(bin)?;
@@ -212,31 +218,38 @@ fn spawn_browser(
         .stdout(browser_writes)
         .stderr(browser_stderr)
         .process_group(0);
-    let child = cmd.spawn()?;
+    // Recorded for the run right after it starts, leading its own process group.
+    let (child, recorded) = cmd.spawn_long_lived(tamma_core::long_lived::LongLived::Browser)?;
     // The browser's ends, so its exit closes the pipes here.
     drop(cmd);
     Ok((
         child,
         CdpClient::over_pipe(from_browser, to_browser),
         Box::new(stderr),
+        recorded,
     ))
 }
 
 /// Windows names the pipe ends by handle value: `--remote-debugging-io-pipes=<read>,<write>`.
 #[cfg(windows)]
-fn spawn_browser(
-    bin: &Path,
-    args: &[String],
-) -> std::io::Result<(ChromeChild, CdpClient, ChromeStderr)> {
+fn spawn_browser(bin: &Path, args: &[String]) -> std::io::Result<Started> {
     let (child, ends) = Cmd::new(bin).args(args).spawn_std(|_| {
         tamma_sandbox::windows::spawn_with_pipes(bin, args, |read, write| {
             format!("--remote-debugging-io-pipes={read},{write}")
         })
     })?;
+    // Recorded for the run right after it starts (Windows gives no start time yet, so the run
+    // records nothing and the guard alone ends it).
+    let recorded = tamma_core::long_lived::started(
+        tamma_core::long_lived::LongLived::Browser,
+        child.id(),
+        false,
+    );
     Ok((
         child,
         CdpClient::over_pipe(ends.from_child, ends.to_child),
         Box::new(ends.stderr),
+        recorded,
     ))
 }
 
@@ -252,12 +265,14 @@ struct ChromeProcessGuard {
     // Housed on the per-tab process guard so `HeadlessTab` keeps its exact struct fields
     // compatible with concurrent test fixtures while tying tracker lifetime 1:1 to the tab.
     request_methods: RequestMethodTracker,
+    /// Its record for the run: dropped after the browser is ended, which closes it.
+    _recorded: tamma_core::long_lived::Recorded,
 }
 
 impl ChromeProcessGuard {
     /// Starts the browser and returns it with the CDP client on its debugging pipe.
     fn spawn(bin: &Path, args: &[String]) -> Result<(Self, CdpClient)> {
-        let (child, cdp, mut stderr) = spawn_browser(bin, args).map_err(|e| {
+        let (child, cdp, mut stderr, recorded) = spawn_browser(bin, args).map_err(|e| {
             CuError::unavailable(format!("failed to launch headless browser: {e}"))
                 .with_data(json!({"browser_launch_failed": true, "sandbox_failed": false}))
         })?;
@@ -286,6 +301,7 @@ impl ChromeProcessGuard {
             pid,
             stderr_buf,
             request_methods: RequestMethodTracker::default(),
+            _recorded: recorded,
         };
         Ok((guard, cdp))
     }

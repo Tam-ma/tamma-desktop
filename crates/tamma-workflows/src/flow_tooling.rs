@@ -49,6 +49,9 @@ const FEATURES: &[(&str, u32)] = &[
     ("action:repos.find", 1),
     ("action:repos.record", 1),
     ("action:repos.report", 1),
+    ("action:processes.list", 2),
+    ("action:processes.stop", 2),
+    ("action:processes.report", 2),
     ("action:worktree.status", 1),
     ("action:worktree.reuse", 1),
     ("action:worktree.create", 1),
@@ -81,6 +84,34 @@ const FIND_FLOORS: &[Floor] = &[
     Floor {
         param: "deadline_ms",
         max: tamma_git::repos::FLOORS.deadline_ms,
+    },
+];
+
+const PROCESSES_LIST_FLOORS: &[Floor] = &[Floor {
+    param: "max_processes",
+    max: crate::processes::CEILINGS.max_processes as u64,
+}];
+
+const PROCESSES_STOP_FLOORS: &[Floor] = &[
+    Floor {
+        param: "grace_ms",
+        max: crate::processes::CEILINGS.grace_ms,
+    },
+    Floor {
+        param: "kill_confirm_ms",
+        max: crate::processes::CEILINGS.kill_confirm_ms,
+    },
+    Floor {
+        param: "unverifiable_max_age_ms",
+        max: crate::processes::CEILINGS.unverifiable_max_age_ms,
+    },
+    Floor {
+        param: "max_passes",
+        max: crate::processes::CEILINGS.passes as u64,
+    },
+    Floor {
+        param: "total_wait_ms",
+        max: crate::processes::CEILINGS.total_stop_ms,
     },
 ];
 
@@ -126,6 +157,8 @@ const ANSWER_FLOORS: &[Floor] = &[
 pub fn floors(action: &str) -> &'static [Floor] {
     match action {
         "repos.find" => FIND_FLOORS,
+        "processes.list" => PROCESSES_LIST_FLOORS,
+        "processes.stop" => PROCESSES_STOP_FLOORS,
         "status.gather" => GATHER_FLOORS,
         "status.answer" => ANSWER_FLOORS,
         _ => &[],
@@ -140,6 +173,9 @@ const INPUTS: &[(&str, Inputs)] = &[
     ("repos.find", find_inputs),
     ("repos.record", record_inputs),
     ("repos.report", report_inputs),
+    ("processes.list", processes_list_inputs),
+    ("processes.stop", processes_stop_inputs),
+    ("processes.report", processes_report_inputs),
     ("status.classify", empty_inputs),
     ("status.gather", gather_inputs),
     ("status.reconcile", empty_inputs),
@@ -232,6 +268,84 @@ fn record_inputs() -> Value {
 }
 
 fn report_inputs() -> Value {
+    json!({"type": "object", "additionalProperties": false})
+}
+
+fn processes_list_inputs() -> Value {
+    let caps = crate::processes::CEILINGS;
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kinds", "max_processes"],
+        "properties": {
+            "kinds": {
+                "type": "array",
+                "description": "The kinds of recorded long-lived processes to include.",
+                "items": {"enum": ["preview", "browser", "test_runner"]},
+            },
+            "max_processes": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": caps.max_processes,
+                "description": "The most recorded processes to list in one pass.",
+            },
+        },
+    })
+}
+
+fn processes_stop_inputs() -> Value {
+    let caps = crate::processes::CEILINGS;
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "grace_ms",
+            "kill_after_grace",
+            "kill_confirm_ms",
+            "unverifiable_max_age_ms",
+            "max_passes",
+            "total_wait_ms"
+        ],
+        "properties": {
+            "grace_ms": {
+                "type": "integer",
+                "minimum": crate::processes::MIN_GRACE_MS,
+                "maximum": caps.grace_ms,
+                "description": "How long to wait after asking a process to end before ending it, in milliseconds.",
+            },
+            "kill_after_grace": {
+                "type": "boolean",
+                "description": "Whether to end a process that is still running after the grace period.",
+            },
+            "kill_confirm_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": caps.kill_confirm_ms,
+                "description": "How long to wait for a forced stop to take effect, in milliseconds.",
+            },
+            "unverifiable_max_age_ms": {
+                "type": "integer",
+                "minimum": crate::processes::MIN_UNVERIFIABLE_AGE_MS,
+                "maximum": caps.unverifiable_max_age_ms,
+                "description": "How long an unverifiable record may stay open before closing unsignalled, in milliseconds.",
+            },
+            "max_passes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": caps.passes,
+                "description": "How many list-and-stop passes one step may run.",
+            },
+            "total_wait_ms": {
+                "type": "integer",
+                "minimum": crate::processes::MIN_GRACE_MS,
+                "maximum": caps.total_stop_ms,
+                "description": "The longest all waits in one stop step may take together, in milliseconds.",
+            },
+        },
+    })
+}
+
+fn processes_report_inputs() -> Value {
     json!({"type": "object", "additionalProperties": false})
 }
 

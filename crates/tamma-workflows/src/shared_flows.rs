@@ -50,6 +50,21 @@ pub const FOUND_EVENT: &str = "PROJECT.REPOS.FOUND";
 /// About a definition, not a run or a project: a family the store keeps no read model of.
 pub const DISABLED_EVENT: &str = "SHARED_FLOW.DEFINITION.DISABLED";
 
+/// Recorded when the engine itself would start a flow the host provided no definition for: no
+/// person sees that start's answer.
+pub const UNAVAILABLE_EVENT: &str = "SHARED_FLOW.DEFINITION.UNAVAILABLE";
+/// Why a start of a flow with no definition ran nothing.
+pub const UNAVAILABLE: &str = "flow_unavailable";
+/// Why a start ran nothing when no flow index has been fetched yet.
+pub const NOT_FETCHED: &str = "flows_not_fetched";
+/// Why a start ran nothing while the flow's chosen version is still downloading.
+pub const DOWNLOADING: &str = "flow_downloading";
+
+/// Whether `reason` is one of [`Loaded::absent`]'s "no definition available yet" reasons.
+pub(crate) fn is_absent_reason(reason: &str) -> bool {
+    matches!(reason, UNAVAILABLE | NOT_FETCHED | DOWNLOADING)
+}
+
 /// Where a run's input keeps the flow version it started with.
 pub const PINNED_VERSION: &str = "flow_version";
 /// Where a run's input keeps the sha256 of that version's file.
@@ -326,6 +341,8 @@ triggers! {
     /// tamma-threads, when it makes a thread's checkout with an inline flow
     /// ([`crate::worktree_flow`]).
     THREAD_CHECKOUT = "thread-checkout", "A thread's checkout is made", since 1;
+    /// A run ended, or had ended when Tamma started, leaving recorded processes open.
+    RUN_ENDED = "run-ended", "A run ended", since 2;
     /// A status question in chat. The switch to `status.report` (#967b) fires it: listed
     /// before that because the definition is published first (engine 2).
     CHAT_REQUEST = "chat-request", "A status question was asked in chat", since 2;
@@ -373,6 +390,9 @@ pub const PRIMITIVES: &[Primitive] = &[
     FIND,
     RECORD,
     REPORT,
+    crate::processes::LIST,
+    crate::processes::STOP,
+    crate::processes::REPORT,
     crate::status_answer::CLASSIFY,
     crate::status_answer::GATHER,
     crate::status_answer::RECONCILE,
@@ -400,7 +420,7 @@ const RECORD: Primitive = Primitive {
     title: "Record the project's repositories?",
     description: "Updates Tamma's own list of the project's repositories with what the search found. It is skipped unless a repos.find step before it succeeded. No file or repository changes.",
     outcomes: &[outcome::RECORDED, outcome::SKIPPED, outcome::FAILED],
-    after: &[],
+    after: &["repos.find"],
     needs_own_run: false,
 };
 
@@ -417,7 +437,7 @@ const REPORT: Primitive = Primitive {
         outcome::LIMITED,
         outcome::FAILED,
     ],
-    after: &[],
+    after: &["repos.find", "repos.record"],
     needs_own_run: false,
 };
 
@@ -548,11 +568,11 @@ impl Loaded {
     /// Why there is no flow `id`, as a start answers it.
     fn absent(&self, id: &str) -> &'static str {
         if self.downloading.contains(id) {
-            "flow_downloading"
+            DOWNLOADING
         } else if self.no_index {
-            "flows_not_fetched"
+            NOT_FETCHED
         } else {
-            "flow_unavailable"
+            UNAVAILABLE
         }
     }
 
@@ -697,13 +717,11 @@ fn check_for_engine(
         .map_err(|e| format!("the definition does not parse: {e}"))?;
     let reading =
         flow_tooling::read_definition_for_engine(&doc, &flow_tooling::features(), this_engine);
-    // Once every step's action and parameters were read, the step rules come first: a step out
-    // of place is the cause, and a trigger counting what the wrong last step never gives follows.
-    let steps_read = !reading
-        .problems
-        .iter()
-        .any(|p| matches!(p.code, "action" | "inputs" | "floor" | "unreadable"));
-    if let Some(flow) = reading.flow.as_ref().filter(|_| steps_read) {
+    // Once every other read check passed (or only trigger-outcome errors remain), the step rules
+    // come first: a step out of place is the cause, and a trigger counting what the wrong last
+    // step never gives follows.
+    let only_outcomes = reading.problems.iter().all(|p| p.code == "outcome");
+    if let Some(flow) = reading.flow.as_ref().filter(|_| only_outcomes) {
         steps_fit(flow, &doc)?;
     }
     match (reading.flow, reading.problems.as_slice()) {
@@ -801,7 +819,7 @@ fn steps_fit(flow: &SharedFlow, doc: &Value) -> std::result::Result<(), String> 
 /// Whether `params` are what the primitive `action` takes, in a flow that runs as `runs`. A
 /// worktree primitive runs only inside a checkout (an inline flow); the others only in a run.
 /// Gives the primitive and the step's place in its flow: a flow's steps run in this order
-/// (find, record, report; classify, gather, reconcile, answer, fix_stale; status, reuse, create).
+/// (find, record, report; list, stop, report; classify, gather, reconcile, answer, fix_stale; status, reuse, create).
 fn check_params(runs: Runs, action: &str, params: &Value) -> Result<(usize, &'static Primitive)> {
     use crate::status_answer as st;
     use crate::worktree_flow as wt;
@@ -814,6 +832,18 @@ fn check_params(runs: Runs, action: &str, params: &Value) -> Result<(usize, &'st
         }
         (Runs::Workflow, "repos.report") => {
             params_of::<ReportParams>(action, params).map(|_| (2, &REPORT))
+        }
+        (Runs::Workflow, "processes.list") => {
+            params_of::<crate::processes::ListParams>(action, params)
+                .map(|_| (0, &crate::processes::LIST))
+        }
+        (Runs::Workflow, "processes.stop") => {
+            params_of::<crate::processes::StopParams>(action, params)
+                .map(|_| (1, &crate::processes::STOP))
+        }
+        (Runs::Workflow, "processes.report") => {
+            params_of::<crate::processes::ReportParams>(action, params)
+                .map(|_| (2, &crate::processes::REPORT))
         }
         (Runs::Workflow, "status.classify") => {
             params_of::<st::NoParams>(action, params).map(|_| (0, &st::CLASSIFY))
@@ -1022,6 +1052,21 @@ impl Workflows {
         match action {
             "repos.find" => self.repos_find(wf, params_of(action, params)?),
             "repos.record" => self.repos_record(wf, &params_of::<RecordParams>(action, params)?),
+            "processes.list" => self.processes_list(wf, &params_of(action, params)?),
+            "processes.stop" => self.processes_stop(
+                wf,
+                stage_id,
+                &stamp(wf),
+                &output_of(wf, "processes.list"),
+                &params_of(action, params)?,
+            ),
+            "processes.report" => self.processes_report(
+                wf,
+                stage_id,
+                &stamp(wf),
+                &output_of(wf, "processes.list"),
+                &output_of(wf, "processes.stop"),
+            ),
             "repos.report" => self.repos_report(wf, stage_id),
             "status.classify" => self.status_classify(wf, stage_id),
             "status.gather" => self.status_gather(wf, params_of(action, params)?),
@@ -1207,8 +1252,35 @@ impl Workflows {
 
     /// Makes `flows` the shared flow definitions starts use, in place of any before: the app
     /// ships none, so until the host provides them every start says the flow is unavailable.
+    /// Flows that come after [`Self::recover`] also start what it could not: the stop of what
+    /// ended runs left, once.
     pub fn set_shared_flows(&self, flows: Loaded) {
         *crate::service::lock(&self.shared_flows) = Arc::new(flows);
+        self.stop_left_processes_when_provided();
+    }
+
+    /// Records that the engine would have started `flow_id` and no definition of it is
+    /// provided (`reason` is one of [`Loaded::absent`]'s values).
+    pub(crate) fn say_flow_unavailable(
+        &self,
+        flow_id: &str,
+        project_id: &str,
+        trigger: &str,
+        reason: &str,
+    ) -> Result<()> {
+        self.tx(|tx| {
+            ev(
+                UNAVAILABLE_EVENT,
+                json!({
+                    "flowId": flow_id,
+                    "projectId": project_id,
+                    "trigger": trigger,
+                    "reason": reason,
+                }),
+            )
+            .tag("projectId", project_id)
+            .emit(tx)
+        })
     }
 
     /// The flow versions unfinished runs started with, as `(id, version)`.
@@ -1304,7 +1376,7 @@ impl Workflows {
                     )),
             }))
         };
-        let workflow_id = {
+        let (workflow_id, joined) = {
             let _one_start = crate::service::lock(&self.shared_flow_starts);
             // A run already going comes first: it finishes on the version it started with, also
             // when its flow is off now. A built-in workflow's runs are not this call's to show,
@@ -1316,7 +1388,7 @@ impl Workflows {
                 latest(true)?
             };
             if let Some((id, ..)) = going {
-                id
+                (id, true)
             } else {
                 let Some((flow, rule)) = startable else {
                     return self.shared_flow_not_startable(flows, flow_id);
@@ -1369,14 +1441,21 @@ impl Workflows {
                     start["issue_id"] = json!(issue);
                 }
                 let started = self.start_shared_flow(start, principal, flow.definition())?;
-                serde_json::from_value::<String>(started["workflow_id"].clone())?
+                (
+                    serde_json::from_value::<String>(started["workflow_id"].clone())?,
+                    false,
+                )
             }
         };
         // One driver per run: a caller that waits on a run already going waits for its driver.
         if raw["wait"].as_bool().unwrap_or(false) {
             self.drive(&workflow_id)?;
         }
-        reply(&workflow_id, None)
+        // `joined`: a run already going answered this start; its steps may have read what
+        // this trigger is about before it came.
+        let mut answer = reply(&workflow_id, None)?;
+        answer["joined"] = json!(joined);
+        Ok(answer)
     }
 
     /// The answer to a start of a flow that cannot start: off, with its reason, or not
@@ -1935,9 +2014,12 @@ mod tests {
             (
                 SAMPLE_ID,
                 report_first,
+                // `repos.report` declares `after: ["repos.find", "repos.record"]`, so putting it
+                // first fails its `after` dependency before reaching the position check (which
+                // `create_first` below still exercises).
                 format!(
-                    "step {}: repos.record runs before repos.report",
-                    step(&discover, 1)
+                    "step {} (repos.report) reads a repos.find step, which must come before it",
+                    step(&discover, 2)
                 ),
             ),
             (
@@ -1981,7 +2063,7 @@ mod tests {
                 "title": "Sample",
                 "description": "A sample flow for a test.",
                 "triggers": {"person-request": {}, "project-opened": rule},
-                "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}],
+                "stages": steps_up_to("repos.report", json!({})),
             })
             .to_string()
         };
@@ -2032,7 +2114,58 @@ mod tests {
         assert!(refused.message.contains("no primitive action"));
     }
 
-    /// A small sample flow, written for these tests: one step, `last` taking `params`, and a
+    /// A `last` step taking `params`, after the steps it reads.
+    fn steps_up_to(last: &str, params: Value) -> Value {
+        let find = json!({"roots": ["."], "max_depth": 1, "skip": [], "skip_case": "platform",
+                          "descend_into_repos": false, "max_entries": 10, "deadline_ms": 100});
+        let mut steps: Vec<Value> = primitive(last)
+            .unwrap()
+            .after
+            .iter()
+            .map(|action| {
+                let params = match *action {
+                    "repos.find" => find.clone(),
+                    _ => json!({"on_gone": "mark_missing"}),
+                };
+                json!({"kind": "action", "stage_id": action.replace('.', "-"),
+                       "action": action, "params": params})
+            })
+            .collect();
+        steps.push(json!({"kind": "action", "stage_id": "last", "action": last,
+                          "params": params}));
+        json!(steps)
+    }
+
+    #[test]
+    fn a_repository_step_before_the_one_it_reads_or_without_it_is_refused() {
+        let swapped = |a: usize, b: usize| {
+            reason(&discover_with(|f| {
+                f["stages"].as_array_mut().unwrap().swap(a, b);
+            }))
+        };
+        let without = |i: usize| {
+            reason(&discover_with(|f| {
+                f["stages"].as_array_mut().unwrap().remove(i);
+            }))
+        };
+        let record =
+            "step record (repos.record) reads a repos.find step, which must come before it";
+        let report =
+            "step report (repos.report) reads a repos.record step, which must come before it";
+        assert_eq!(swapped(0, 1), record);
+        assert_eq!(swapped(1, 2), report);
+        assert_eq!(without(0), record);
+        assert_eq!(without(1), report);
+        // A report alone, with neither.
+        assert_eq!(
+            reason(&discover_with(|f| {
+                f["stages"].as_array_mut().unwrap().drain(..2);
+            })),
+            "step report (repos.report) reads a repos.find step, which must come before it"
+        );
+    }
+
+    /// A small sample flow, written for these tests: it ends in `last` taking `params`, with a
     /// `project-opened` trigger with `rule`. Returns why it did not load, if it did not.
     fn sample_refused(last: &str, params: Value, rule: Value) -> Option<String> {
         let text = json!({
@@ -2042,7 +2175,7 @@ mod tests {
             "title": "Sample",
             "description": "A sample flow for a test.",
             "triggers": {"project-opened": rule},
-            "stages": [{"kind": "action", "stage_id": "last", "action": last, "params": params}],
+            "stages": steps_up_to(last, params),
         })
         .to_string();
         let loaded = load(&[("sample.throttle", &text)]);

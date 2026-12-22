@@ -587,7 +587,7 @@ fn the_sample_flows_match_the_format_schema_and_their_files() {
             "title": "Sample",
             "description": "A sample flow for a test.",
             "triggers": {"project-opened": rule},
-            "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}],
+            "stages": read(&samples().join("sample.repos.scan/1.0.0.json"))["stages"],
         })
     };
     let good = sample(json!({"skip_if_completed_within_secs": 600, "outcomes": ["unchanged"]}));
@@ -909,11 +909,16 @@ fn only_triggers_the_flow_declares_start_it_with_their_rules() {
         &json!({
             "id": "sample.one",
             "version": "1.0.0",
-            "requires": {"engine": ">=1"},
+            "requires": {"engine": ">=2"},
             "title": "Sample",
             "description": "A made-up flow for a test.",
             "triggers": {"person-request": {}},
-            "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}],
+            "stages": [{
+                "kind": "action",
+                "stage_id": "list",
+                "action": "processes.list",
+                "params": {"kinds": ["preview"], "max_processes": 1},
+            }],
         })
         .to_string(),
     )]);

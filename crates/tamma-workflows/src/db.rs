@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -790,6 +790,37 @@ fn migrate_22(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 23: the processes Tamma started for a project's runs (`processes.rs`), each with
+/// its process id and the start time the OS gave it, so a later stop matches both and never
+/// a reused id, and the instance that recorded it (a start stops what an earlier instance
+/// left). Local only: no process id leaves this table.
+fn migrate_23(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS recorded_processes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL,
+            workflow_id TEXT NOT NULL,
+            thread_id TEXT,
+            kind TEXT NOT NULL,
+            pid INTEGER NOT NULL,
+            start_time INTEGER NOT NULL,
+            boot_id TEXT,
+            process_group INTEGER NOT NULL DEFAULT 0,
+            recorded_at TEXT NOT NULL,
+            ended_at TEXT,
+            end_reason TEXT,
+            unverifiable_since TEXT,
+            instance_id TEXT,
+            session_id INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS recorded_processes_open
+            ON recorded_processes (project_id) WHERE ended_at IS NULL;
+        CREATE INDEX IF NOT EXISTS recorded_processes_run
+            ON recorded_processes (workflow_id) WHERE ended_at IS NULL;",
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -813,6 +844,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (20, migrate_20),
     (21, migrate_21),
     (22, migrate_22),
+    (23, migrate_23),
 ];
 
 /// Opens (creating if needed) and migrates the database.
@@ -977,6 +1009,53 @@ mod tests {
                 "{table}"
             );
         }
+        drop(conn);
+        // Opening again changes nothing.
+        let conn = open(&path, "2026-12-03T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+    }
+
+    /// A schema-21 file, made by the earlier steps themselves, gains the registry at 23.
+    #[test]
+    fn schema_21_gains_the_recorded_process_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let mut conn = Connection::open(&path).unwrap();
+        for (target, migrate) in MIGRATIONS.iter().filter(|(v, _)| *v <= 21) {
+            let tx = conn.transaction().unwrap();
+            migrate(&tx, "2026-12-01T00:00:00Z").unwrap();
+            set_version(&tx, *target).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(stored_version(&conn).unwrap(), 21);
+        assert!(!has(&conn, "recorded_processes"));
+        drop(conn);
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert!(backup_path(&path, 21).exists());
+        for column in [
+            "workflow_id",
+            "start_time",
+            "boot_id",
+            "process_group",
+            "unverifiable_since",
+            "instance_id",
+            "session_id",
+        ] {
+            assert!(
+                has_column(&conn, "recorded_processes", column).unwrap(),
+                "{column}"
+            );
+        }
+        // Every row names the run it was recorded for.
+        assert!(conn
+            .execute(
+                "INSERT INTO recorded_processes
+                   (project_id, kind, pid, start_time, recorded_at)
+                 VALUES ('p', 'preview', 4242, 1, 'now')",
+                [],
+            )
+            .is_err());
         drop(conn);
         // Opening again changes nothing.
         let conn = open(&path, "2026-12-03T00:00:00Z").unwrap();

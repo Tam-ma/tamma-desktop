@@ -134,6 +134,125 @@ pub(super) fn process_info(pid: u32) -> Option<ProcessInfo> {
     })
 }
 
+/// `SZOMB` in `<sys/proc.h>`: a process that has ended and waits for its parent to collect it.
+const SZOMB: u32 = 5;
+
+/// The `arg` with which `proc_pidinfo(PROC_PIDTBSDINFO)` answers for a zombie too. With 0 it
+/// says there is no such process (`ESRCH`), although a signal still finds one.
+const FIND_ZOMBIES: u64 = 1;
+
+/// Whether `pid` is a zombie (`pbi_status` is `SZOMB`). `None` when the OS does not answer.
+pub(super) fn is_zombie(pid: u32) -> Option<bool> {
+    let pid_i = i32::try_from(pid).ok().filter(|p| *p > 0)?;
+    let mut bsd = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let bsd_sz = size_of::<libc::proc_bsdinfo>() as c_int;
+    // SAFETY: `bsd` is valid writable memory of size `bsd_sz` for `PROC_PIDTBSDINFO`.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid_i,
+            libc::PROC_PIDTBSDINFO,
+            FIND_ZOMBIES,
+            bsd.as_mut_ptr().cast::<c_void>(),
+            bsd_sz,
+        )
+    };
+    if ret < bsd_sz {
+        return None;
+    }
+    // SAFETY: `proc_pidinfo` initialized the full `proc_bsdinfo` struct.
+    let bsd = unsafe { bsd.assume_init() };
+    Some(bsd.pbi_status == SZOMB)
+}
+
+/// `PROC_PGRP_ONLY` in `<libproc.h>`: `proc_listpids` lists the members of one process group.
+const PROC_PGRP_ONLY: u32 = 2;
+
+/// What one `proc_listpids(PROC_PGRP_ONLY)` read gives: `ret` bytes of `pids`. A read of
+/// nothing is an empty group only when there is no such group (`no_such_group`: `killpg` with
+/// no signal says `ESRCH`); otherwise the OS did not answer. `None` for an error too.
+fn group_listing(
+    ret: c_int,
+    pids: &[i32],
+    no_such_group: impl FnOnce() -> bool,
+) -> Option<Vec<u32>> {
+    let n = usize::try_from(ret).ok()? / size_of::<i32>();
+    if n == 0 {
+        return no_such_group().then(Vec::new);
+    }
+    Some(
+        pids.get(..n)?
+            .iter()
+            .filter_map(|p| u32::try_from(*p).ok().filter(|p| *p > 0))
+            .collect(),
+    )
+}
+
+/// Whether there is no process group `group` (`killpg` with no signal says `ESRCH`).
+fn no_such_group(group: u32) -> bool {
+    let Ok(group) = i32::try_from(group) else {
+        return false;
+    };
+    // SAFETY: signal 0 sends nothing; it only checks that the group exists.
+    let ret = unsafe { libc::killpg(group, 0) };
+    ret == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// The processes of group `group` that are not zombies. The listing counts bytes, and a read
+/// that fills the buffer is read again with one twice as big. A member whose state cannot be
+/// read is kept: whoever reads the list looks at each one again. `None` when the OS does not
+/// answer.
+pub(super) fn group_members(group: u32) -> Option<Vec<u32>> {
+    let mut capacity = 64usize;
+    for _ in 0..LIST_ATTEMPTS {
+        let mut pids = vec![0i32; capacity];
+        // SAFETY: `pids` is valid writable memory of `byte_len(&pids)` bytes.
+        let ret = unsafe {
+            libc::proc_listpids(
+                PROC_PGRP_ONLY,
+                group,
+                pids.as_mut_ptr().cast::<c_void>(),
+                byte_len(&pids),
+            )
+        };
+        if usize::try_from(ret).is_ok_and(|n| n / size_of::<i32>() >= capacity) {
+            capacity *= 2;
+            continue;
+        }
+        let members = group_listing(ret, &pids, || no_such_group(group))?;
+        return Some(
+            members
+                .into_iter()
+                .filter(|p| is_zombie(*p) != Some(true))
+                .collect(),
+        );
+    }
+    None
+}
+
+/// This boot's id: the kernel's boot time (`kern.boottime`), as `seconds.microseconds`.
+/// `None` when it cannot be read.
+pub(super) fn boot_id() -> Option<String> {
+    let mut boot = MaybeUninit::<libc::timeval>::zeroed();
+    let mut size = size_of::<libc::timeval>();
+    // SAFETY: the name is a NUL-terminated C string; `boot` is writable memory of `size` bytes
+    // and `size` is updated with the bytes written.
+    let ret = unsafe {
+        libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            boot.as_mut_ptr().cast::<c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ret != 0 || size != size_of::<libc::timeval>() {
+        return None;
+    }
+    // SAFETY: `sysctlbyname` wrote the full `timeval`.
+    let boot = unsafe { boot.assume_init() };
+    (boot.tv_sec > 0).then(|| format!("{}.{:06}", boot.tv_sec, boot.tv_usec))
+}
+
 /// How many times a listing is read before giving up while every read fills its buffer.
 const LIST_ATTEMPTS: usize = 8;
 /// Extra PIDs on top of the size query, for processes that start before the read.
@@ -390,6 +509,43 @@ pub(super) fn snapshot(deadline: Instant) -> ProbeSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #965 review: a read of nothing is an empty group only when the group is not there.
+    #[test]
+    fn an_empty_group_listing_is_gone_only_when_no_such_group_exists() {
+        assert_eq!(group_listing(0, &[0; 4], || true), Some(Vec::new()));
+        assert_eq!(group_listing(0, &[0; 4], || false), None);
+        assert_eq!(group_listing(-1, &[0; 4], || true), None);
+        assert_eq!(group_listing(8, &[5, 6, 0, 0], || false), Some(vec![5, 6]));
+        // A byte count past the buffer is not read past it.
+        assert_eq!(group_listing(64, &[5, 6], || false), None);
+    }
+
+    #[test]
+    fn a_child_that_ended_is_a_zombie_until_it_is_collected() {
+        let mut child = tamma_core::process::Cmd::new("/bin/sleep")
+            .arg("600")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        assert_eq!(is_zombie(pid), Some(false));
+        child.kill().expect("kill sleep");
+        // Returns once the child has ended, and leaves it uncollected.
+        let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: `info` is valid writable memory for one `siginfo_t`.
+        let ret = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(ret, 0);
+        assert_eq!(is_zombie(pid), Some(true));
+        child.wait().expect("collect sleep");
+        assert_eq!(is_zombie(pid), None);
+    }
 
     /// `proc_listallpids` lists the newest processes first, so a list cut short drops the oldest
     /// ones: launchd (PID 1) is always the oldest, and a long-running dev server goes with it.

@@ -40,7 +40,20 @@ fn flow(id: &str, version: &str) -> Value {
         "title": "Sample",
         "description": "A made-up flow for a test.",
         "triggers": {"person-request": {}},
-        "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}],
+        "stages": [{
+            "kind": "action",
+            "stage_id": "find",
+            "action": "repos.find",
+            "params": {
+                "roots": ["."],
+                "max_depth": 1,
+                "skip": [],
+                "skip_case": "platform",
+                "descend_into_repos": false,
+                "max_entries": 10,
+                "deadline_ms": 100
+            }
+        }],
     })
 }
 

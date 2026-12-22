@@ -25,6 +25,7 @@ pub mod error;
 pub mod event;
 pub mod first_start;
 pub mod homes;
+pub mod long_lived;
 pub mod lookup_log;
 pub mod loopback_requests;
 pub mod origin;

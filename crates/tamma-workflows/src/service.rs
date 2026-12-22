@@ -383,15 +383,30 @@ pub struct WorkflowState {
     /// in a shipped build.
     #[cfg(feature = "test-fixtures")]
     asked_actions_for_tests: Mutex<std::collections::HashSet<String>>,
+    /// Test harnesses only: what starts a stop run's driver ([`crate::processes::StopSpawner`]).
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) stop_spawner_for_tests: Mutex<Option<crate::processes::StopSpawner>>,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
     pub(crate) project_repos: Mutex<Option<ProjectRepos>>,
     /// The project repository list the `repos.record` step writes to (installed by the host).
     pub(crate) repo_registry: Mutex<Option<Arc<dyn crate::shared_flows::RepoRegistry>>>,
+    /// The OS calls the process stop primitives make (the OS itself unless a test sets one).
+    pub(crate) process_control: Mutex<Option<Arc<dyn crate::processes::ProcessControl>>>,
     /// Held while a shared flow's start checks for a run and starts one: two triggers at once
     /// start one run.
     pub(crate) shared_flow_starts: Mutex<()>,
+    /// `run-ended` triggers a stop run already going answered: its end starts one follow-up.
+    pub(crate) stop_reruns: Mutex<crate::processes::StopReruns>,
+    /// Tamma started and what ended runs left has not been stopped yet: the stop flow was not
+    /// there. It goes when the host provides that flow ([`Self::set_shared_flows`]).
+    pub(crate) left_processes_due: std::sync::atomic::AtomicBool,
+    /// This open's id, on every process it records: at start, a record another instance made is
+    /// a leftover whatever its run's row says.
+    pub(crate) instance_id: String,
+    /// Projects whose start sweep goes on ([`Self::stop_left_processes_at_start`]).
+    pub(crate) start_sweeps: Mutex<std::collections::BTreeSet<String>>,
     /// The shared flow definitions the host provided ([`Self::set_shared_flows`]): none until
     /// it does, and the app ships none of its own.
     pub(crate) shared_flows: Mutex<Arc<crate::shared_flows::Loaded>>,
@@ -527,6 +542,8 @@ impl Workflows {
             blocked_actions_for_tests: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "test-fixtures")]
             asked_actions_for_tests: Mutex::default(),
+            #[cfg(feature = "test-fixtures")]
+            stop_spawner_for_tests: Mutex::default(),
             project_config: Mutex::new(None),
             test_command_store: Mutex::new(None),
             role_prompts: Mutex::new(None),
@@ -534,7 +551,12 @@ impl Workflows {
             registered_project: Mutex::new(None),
             project_repos: Mutex::new(None),
             repo_registry: Mutex::new(None),
+            process_control: Mutex::new(None),
             shared_flow_starts: Mutex::new(()),
+            stop_reruns: Mutex::default(),
+            left_processes_due: std::sync::atomic::AtomicBool::default(),
+            instance_id: uuid::Uuid::new_v4().to_string(),
+            start_sweeps: Mutex::default(),
             shared_flows: Mutex::default(),
             shared_flows_reported_off: Mutex::default(),
             project_host: Mutex::new(None),
@@ -1475,6 +1497,10 @@ impl Workflows {
         let wakes = self.watch_recover()?;
         let chat_queues = self.chat_queue_tick()?;
         let mut resumed = Vec::new();
+        if self.cfg.resume_on_recover {
+            // Before runs resume: what an ended run left can hold a port or file they need.
+            self.stop_left_processes_at_start();
+        }
         let requirements = if self.cfg.resume_on_recover {
             match self.requirements_resume(serde_json::json!({})) {
                 Ok(v) => v["runs"].as_array().map_or(0, Vec::len),

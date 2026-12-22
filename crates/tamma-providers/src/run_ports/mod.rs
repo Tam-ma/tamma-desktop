@@ -220,6 +220,61 @@ pub trait ListenerProbe: std::fmt::Debug + Send + Sync {
     }
 }
 
+/// Whether `pid` is a zombie: it has ended and waits for its parent to collect it, so it runs
+/// no code and holds its id only until then. `None` when the OS cannot say (Windows).
+pub fn process_is_zombie(pid: u32) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_libproc::is_zombie(pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_procfs::is_zombie(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// The processes of group `group` that are not zombies (a zombie runs no code and only waits to
+/// be collected). `None` when the OS cannot say (Windows, or the process list could not be
+/// read): never an empty group on a guess.
+pub fn process_group_members(group: u32) -> Option<Vec<u32>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_libproc::group_members(group)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_procfs::group_members(group)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = group;
+        None
+    }
+}
+
+/// An id of this boot of the machine: a process id and start time recorded under another boot
+/// never name a process now. Linux: `/proc/sys/kernel/random/boot_id`; macOS: the kernel's
+/// boot time. `None` when it cannot be read (Windows).
+pub fn boot_id() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_libproc::boot_id()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_procfs::boot_id()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
 /// Production OS probe:
 /// - macOS: Darwin `libproc` (300 ms), falling back to `/usr/sbin/lsof` (2 s) on error/EPERM;
 /// - Linux: `/proc` (300 ms), falling back to `/usr/sbin/lsof` (2 s) on error/EPERM;
@@ -1054,6 +1109,21 @@ mod tests {
             linux_procfs::parse_proc_stat(stat),
             Some((1010, ProcStartTime(987654)))
         );
+        // The state after the last `)`: a `Z` in the name is not a zombie; a `Z` state is.
+        assert_eq!(linux_procfs::parse_proc_stat_zombie(stat), Some(false));
+        let zombie = "4243 (Z (Z) Z) Z 1010 4243 1010 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 987655";
+        assert_eq!(linux_procfs::parse_proc_stat_zombie(zombie), Some(true));
+        assert_eq!(linux_procfs::parse_proc_stat_zombie("no paren"), None);
+        // The process id, its group (field 5) and whether it is a zombie.
+        assert_eq!(
+            linux_procfs::parse_proc_stat_member(stat),
+            Some((4242, 4242, false))
+        );
+        assert_eq!(
+            linux_procfs::parse_proc_stat_member(zombie),
+            Some((4243, 4243, true))
+        );
+        assert_eq!(linux_procfs::parse_proc_stat_member("no paren"), None);
 
         let status = "Name:\tnode\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n";
         assert_eq!(linux_procfs::parse_proc_status_uid(status), Some(1000));
@@ -1272,5 +1342,61 @@ n*:4001
             "curl --unix-socket /var/run/docker.sock http://x"
         ));
         assert!(!mentions_loopback("curl https://example.com"));
+    }
+
+    /// #965 review: the group listing over `/proc` texts, on every platform.
+    #[test]
+    fn a_group_listing_says_its_running_members_and_never_guesses() {
+        use std::io::{Error, ErrorKind};
+        let line = |pid: u32, state: &str, group: u32| {
+            format!("{pid} (my (tricky) srv) {state} 1 {group} {group} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987654")
+        };
+        let ok = |t: String| -> std::io::Result<String> { Ok(t) };
+        // A running member.
+        assert_eq!(
+            linux_procfs::live_group_members([ok(line(10, "S", 7)), ok(line(11, "S", 8))], 7),
+            Some(vec![10])
+        );
+        // Only a zombie left: no running member.
+        assert_eq!(
+            linux_procfs::live_group_members([ok(line(10, "Z", 7))], 7),
+            Some(Vec::new())
+        );
+        // A process that ended before its line was read is not a member.
+        assert_eq!(
+            linux_procfs::live_group_members(
+                [Err(Error::from(ErrorKind::NotFound)), ok(line(12, "R", 7))],
+                7
+            ),
+            Some(vec![12])
+        );
+        // #965 review 3: nor is one whose read says `ESRCH` (it was exiting), which Rust does
+        // not map to `NotFound`.
+        #[cfg(unix)]
+        assert_eq!(
+            linux_procfs::live_group_members(
+                [
+                    Err(Error::from_raw_os_error(nix::errno::Errno::ESRCH as i32)),
+                    ok(line(12, "R", 7))
+                ],
+                7
+            ),
+            Some(vec![12])
+        );
+        // A listing or read error, or a line that does not parse: the OS did not say.
+        assert_eq!(
+            linux_procfs::live_group_members(
+                [
+                    ok(line(10, "S", 7)),
+                    Err(Error::from(ErrorKind::PermissionDenied))
+                ],
+                7
+            ),
+            None
+        );
+        assert_eq!(
+            linux_procfs::live_group_members([ok("garbage".to_owned())], 7),
+            None
+        );
     }
 }

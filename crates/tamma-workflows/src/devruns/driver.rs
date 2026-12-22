@@ -1381,7 +1381,7 @@ impl Workflows {
             lock(&self.dev_file_issues).remove(&id);
         } else {
             // A spawn retried after this child stopped short goes on from where it is.
-            self.devrun_drive(&id)?;
+            self.recorded_drive(&id, || self.devrun_drive(&id))?;
         }
         let row = self.read(|c| store::load(c, &id))?;
         if row.status == status::ACTIVE {
@@ -1589,7 +1589,7 @@ impl Workflows {
     pub(crate) fn kick_devrun(&self, run_id: &str) {
         if self.has_kicker() {
             self.kick(run_id);
-        } else if let Err(e) = self.devrun_drive(run_id) {
+        } else if let Err(e) = self.recorded_drive(run_id, || self.devrun_drive(run_id)) {
             tracing::warn!(run_id, error = %e, "devrun drive failed");
         }
     }
