@@ -1666,13 +1666,21 @@ mod tests {
         let came = std::sync::atomic::AtomicBool::new(false);
         let (first_look, looked) = std::sync::mpsc::channel::<()>();
         let done = std::sync::atomic::AtomicBool::new(false);
+        let woken = std::sync::atomic::AtomicUsize::new(0);
         let waited = std::thread::scope(|s| {
-            let (agent_ref, done_ref) = (&agent, &done);
+            let (agent_ref, done_ref, woken_ref) = (&agent, &done, &woken);
             s.spawn(move || {
-                // Wake the waiter again and again without any activity, until it returns.
-                looked.recv().unwrap();
+                // Wake the waiter again and again without any activity, until it returns. A
+                // wait that ended before its first look (or never looked) leaves nothing to wake.
+                if looked
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_err()
+                {
+                    return;
+                }
                 while !done_ref.load(std::sync::atomic::Ordering::SeqCst) {
                     agent_ref.activity_changed.notify_all();
+                    woken_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             });
@@ -1683,6 +1691,11 @@ mod tests {
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             waited
         });
+        // The test only shows something if the waiter was woken while it waited.
+        assert!(
+            woken.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the waiter was never woken without activity"
+        );
         assert!(
             !waited,
             "a wake with no activity checked the condition again"
