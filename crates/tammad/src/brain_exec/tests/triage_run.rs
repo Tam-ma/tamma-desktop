@@ -1305,3 +1305,80 @@ async fn a_turn_reports_the_role_it_was_admitted_as_and_bookkeeping_reports_none
     assert_eq!(wrote.executed_role, None);
     assert_eq!(turns(), 2, "a bookkeeping step called a provider");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tracker_action_on_triage_bookkeeping_stages_never_executes_triage_writes() {
+    use tamma_brain_client::protocol::{ModelTier, StepDirective};
+    let w = world().await;
+    w.issues
+        .add(issue("acme/ledger#32", &["bug", "tamma:triaging"]));
+    let exec = w.executor("acme/ledger#32");
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    for stage in [
+        "triage.mark",
+        "labels.write",
+        "triage.unmark",
+        "split.create",
+    ] {
+        let directive = StepDirective {
+            step_id: format!("{stage}-1"),
+            step_seq: 1,
+            stage_id: stage.into(),
+            pack_version: "core@2026.11".into(),
+            workflow_version: "3".into(),
+            role: Role::Orchestrator,
+            recommended_tier: ModelTier::Balanced,
+            compiled_brief: String::new(),
+            acceptance_checks: vec![],
+            exact_calls: vec![],
+            max_retries: 1,
+            directive_hash: "0".repeat(64),
+            expires_at_ms: 0,
+            watermark_id: String::new(),
+            review_vote: None,
+            output_schema: None,
+            labels: vec!["tamma:p1".into()],
+            step_kind: None,
+            narration: None,
+            timeout_ms: None,
+            poll_interval_ms: None,
+            retry_policy: None,
+            approval_policy: None,
+        };
+        let ctx = StepContext {
+            run_id: "triage-run-32",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        let out = tokio::task::block_in_place(|| {
+            exec.execute(
+                &ctx,
+                &ExactCall::TrackerAction {
+                    action: "tracker.issue.label".into(),
+                    params: None,
+                },
+            )
+        });
+        assert_eq!(out.status, CallStatus::Blocked, "{stage}: {out:?}");
+        assert_eq!(
+            out.note.as_deref(),
+            Some("tracker_action.unsupported"),
+            "{stage}"
+        );
+    }
+    assert!(
+        w.issues.updates().is_empty(),
+        "TrackerAction on triage stages must never mutate labels: {:?}",
+        w.issues.updates()
+    );
+    assert!(
+        w.issues.creates().is_empty(),
+        "TrackerAction on split.create must never file sub-issues"
+    );
+    assert!(
+        w.wf.triage_markers_for_project(PROJECT).unwrap().is_empty(),
+        "TrackerAction on triage.mark must never record a triage marker"
+    );
+}

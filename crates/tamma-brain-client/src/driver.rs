@@ -1111,37 +1111,43 @@ impl RemoteRunDriver {
                     break;
                 }
                 let o = exec.execute(&ctx, call);
-                // One delivery action per stage: a `git_action` naming it, or an executor that
-                // reported an outcome on a stage named after it.
+                // One delivery action per stage: a `git_action` naming it, `file_issue`, or an
+                // executor that reported an outcome on a stage named after a delivery action.
+                // `tracker_action` is matched BEFORE the delivery-stage fallback so a tracker
+                // denial on a stage named `push`/`merge`/`open_pull_request` is never attributed
+                // to a delivery `action_key`, and takes precedence over an earlier delivery call
+                // in a mixed-call step.
                 let key = match call {
+                    // `tracker_action` never returns `needs_approval` (the cell ends the run on
+                    // that); carry `denied` / `done` when reported while keeping `action_key`
+                    // restricted to delivery keys.
+                    ExactCall::TrackerAction { .. } => {
+                        if matches!(
+                            o.action_outcome,
+                            Some(ActionOutcome::Done | ActionOutcome::Denied)
+                        ) {
+                            tracker_outcome = o.action_outcome;
+                            action = None;
+                        }
+                        None
+                    }
                     ExactCall::GitAction { action_key, .. } if is_delivery_action(action_key) => {
                         Some(action_key.as_str())
-                    }
-                    _ if o.action_outcome.is_some() && is_delivery_action(&stage_id) => {
-                        Some(stage_id.as_str())
                     }
                     // `file_issue` reports its own outcome (done, needs_approval, denied); a
                     // client that cannot file says `blocked` with the note `unsupported`.
                     ExactCall::FileIssue(_) if o.action_outcome.is_some() => {
                         Some(crate::protocol::file_issue::ACTION_KEY)
                     }
-                    // `tracker_action` never returns `needs_approval` (the cell ends the run on
-                    // that); carry `denied` / `done` when reported while keeping `action_key`
-                    // restricted to delivery keys.
-                    ExactCall::TrackerAction { .. }
-                        if matches!(
-                            o.action_outcome,
-                            Some(ActionOutcome::Done | ActionOutcome::Denied)
-                        ) =>
-                    {
-                        tracker_outcome = o.action_outcome;
-                        None
+                    _ if o.action_outcome.is_some() && is_delivery_action(&stage_id) => {
+                        Some(stage_id.as_str())
                     }
                     _ => None,
                 };
                 if let Some(key) = key {
                     if let Some(out) = derive_action_outcome(&o) {
                         action = Some((key.to_owned(), out));
+                        tracker_outcome = None;
                     }
                 }
                 let stop = o.status != CallStatus::Succeeded || o.review_approved == Some(false);
@@ -1163,13 +1169,19 @@ impl RemoteRunDriver {
                 || has_outcome_note("verify_gate.no_workspace")
                 || has_outcome_note("git_action.no_workspace");
             let mut receipt = if is_triage || is_desktop_triage_stage(&stage_id) {
-                build_desktop_triage_receipt(&stage_id, outcomes)
+                let mut r = build_desktop_triage_receipt(&stage_id, outcomes);
+                if let Some(out) = tracker_outcome {
+                    r.action_key = None;
+                    r.action_outcome = Some(out);
+                }
+                r
             } else {
                 let mut r = build_receipt(outcomes);
-                if let Some((key, out)) = action {
-                    r.action_key = Some(key);
+                if let Some(out) = tracker_outcome {
+                    r.action_key = None;
                     r.action_outcome = Some(out);
-                } else if let Some(out) = tracker_outcome {
+                } else if let Some((key, out)) = action {
+                    r.action_key = Some(key);
                     r.action_outcome = Some(out);
                 }
                 r

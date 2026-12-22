@@ -215,7 +215,22 @@ fn receipts_and_malformed_results_match_contract() {
             !is_valid_receipt_result(bad),
             "malformed receipt result {bad:?} must be rejected"
         );
+        let mut receipt: StepReceipt =
+            serde_json::from_value(json!({"status": "succeeded"})).unwrap();
+        receipt.result = Some(bad.clone());
+        let wire = serde_json::to_value(&receipt).unwrap();
+        assert!(
+            wire.get("result").is_none(),
+            "malformed receipt result {bad:?} must be omitted on outbound serialization: {wire}"
+        );
     }
+    let mut valid_receipt: StepReceipt =
+        serde_json::from_value(json!({"status": "succeeded"})).unwrap();
+    valid_receipt.result = Some("approved".into());
+    assert_eq!(
+        serde_json::to_value(&valid_receipt).unwrap()["result"],
+        json!("approved")
+    );
 }
 
 #[test]

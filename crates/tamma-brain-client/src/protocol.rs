@@ -1317,8 +1317,13 @@ pub struct StepReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<AcceptanceCounts>,
     /// Closed-vocabulary step outcome key for declarative `routes` (`^[a-z][a-z0-9_-]{0,31}$`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Malformed or free-text values are omitted at serialization time so they never cross the wire.
+    #[serde(default, skip_serializing_if = "omit_receipt_result")]
     pub result: Option<String>,
+}
+
+fn omit_receipt_result(r: &Option<String>) -> bool {
+    r.as_deref().is_none_or(|s| !is_valid_receipt_result(s))
 }
 
 /// Validates a closed-vocabulary [`StepReceipt::result`] key (`^[a-z][a-z0-9_-]{0,31}$`).

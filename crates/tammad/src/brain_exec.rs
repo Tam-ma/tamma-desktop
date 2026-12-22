@@ -1545,6 +1545,12 @@ impl ExactCallExecutor for DaemonExecutor {
         }
         let mut delivery = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         let outcome = match call {
+            ExactCall::TrackerAction { action, params } => {
+                self.tracker_action(ctx, action, params.as_ref())
+            }
+            ExactCall::ProjectProbe { .. } => CallOutcome::blocked("project_probe.unsupported"),
+            ExactCall::HygieneAction { .. } => CallOutcome::blocked("hygiene_action.unsupported"),
+            ExactCall::DoneFacts { .. } => CallOutcome::blocked("done_facts.unsupported"),
             _ if tamma_brain_client::is_desktop_triage_stage(&ctx.directive.stage_id) => {
                 self.triage_call(ctx, call, &mut delivery)
             }
@@ -1610,12 +1616,6 @@ impl ExactCallExecutor for DaemonExecutor {
             }
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
             ExactCall::FileIssue(f) => return self.file_issue(ctx, f),
-            ExactCall::TrackerAction { action, params } => {
-                self.tracker_action(ctx, action, params.as_ref())
-            }
-            ExactCall::ProjectProbe { .. } => CallOutcome::blocked("project_probe.unsupported"),
-            ExactCall::HygieneAction { .. } => CallOutcome::blocked("hygiene_action.unsupported"),
-            ExactCall::DoneFacts { .. } => CallOutcome::blocked("done_facts.unsupported"),
         };
         // A delivery action reported `denied` leaves the review standing: the run's fallback
         // (the local merge) delivers that same reviewed change.
@@ -6553,6 +6553,50 @@ mod tests {
             let o = exec.execute(&ctx, &call);
             assert_eq!(o.status, CallStatus::Blocked, "{expected}");
             assert_eq!(o.note.as_deref(), Some(expected));
+        }
+
+        // 6. Triage bookkeeping stages never hijack explicit `TrackerAction` calls:
+        //    every bookkeeping stage routes `TrackerAction` through `tracker_action`, never
+        //    executing triage bookkeeping or returning `Succeeded`.
+        for stage in [
+            "triage.mark",
+            "labels.write",
+            "triage.unmark",
+            "split.create",
+        ] {
+            let d = lone_step(stage);
+            let triage_ctx = StepContext {
+                run_id: "run-tracker-triage",
+                depth: 0,
+                directive: &d,
+                cancel: &cancel,
+            };
+            let known = exec.execute(
+                &triage_ctx,
+                &ExactCall::TrackerAction {
+                    action: "tracker.issue.label".into(),
+                    params: None,
+                },
+            );
+            assert_eq!(known.status, CallStatus::Blocked, "{stage}");
+            assert_eq!(
+                known.note.as_deref(),
+                Some("tracker_action.unsupported"),
+                "{stage}"
+            );
+            let unknown = exec.execute(
+                &triage_ctx,
+                &ExactCall::TrackerAction {
+                    action: "made_up.not_in_matrix".into(),
+                    params: None,
+                },
+            );
+            assert_eq!(unknown.status, CallStatus::Blocked, "{stage}");
+            assert_eq!(
+                unknown.note.as_deref(),
+                Some("tracker_action.unknown_action"),
+                "{stage}"
+            );
         }
     }
     mod check_results;

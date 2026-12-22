@@ -2287,3 +2287,90 @@ async fn an_interrupted_executor_persists_a_failure_for_the_person_monitoring_th
         );
     }
 }
+
+/// A denied `tracker_action` on a stage named after a delivery action (`push`) must never be
+/// attributed to `action_key: "push"`, and a tracker denial after a successful `git_action`
+/// in a mixed-call step must take precedence over the earlier delivery outcome.
+#[tokio::test]
+async fn tracker_action_denial_never_attributes_to_delivery_action_and_overrides_mixed_step() {
+    use tamma_brain_client::protocol::{ActionOutcome, Role};
+    struct MixedExec;
+    impl ExactCallExecutor for MixedExec {
+        fn execute(&self, _ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+            match call {
+                ExactCall::GitAction { .. } => CallOutcome {
+                    action_outcome: Some(ActionOutcome::Done),
+                    ..CallOutcome::default()
+                },
+                ExactCall::TrackerAction { .. } => CallOutcome {
+                    action_outcome: Some(ActionOutcome::Denied),
+                    ..CallOutcome::blocked("tracker_action.denied")
+                },
+                _ => CallOutcome::default(),
+            }
+        }
+    }
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    mock.set_playbook(
+        "tracker-on-push.v2",
+        vec![(
+            "push",
+            Role::Orchestrator,
+            vec![ExactCall::TrackerAction {
+                action: "tracker.issue.label".into(),
+                params: None,
+            }],
+        )],
+        MARKER,
+    );
+    mock.set_playbook(
+        "tracker-mixed.v2",
+        vec![(
+            "deliver",
+            Role::Orchestrator,
+            vec![
+                ExactCall::GitAction {
+                    action_key: "push".into(),
+                    base_ref: None,
+                    allow_detached: None,
+                },
+                ExactCall::TrackerAction {
+                    action: "tracker.issue.label".into(),
+                    params: None,
+                },
+            ],
+        )],
+        MARKER,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(config(dir.path()), Arc::new(MixedExec)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(mock.url()),
+        engine: None,
+    })
+    .unwrap();
+    svc.accept_workflow_consent().unwrap();
+    svc.set_session(session(fixture)).await.unwrap();
+    svc.register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    for wf in ["tracker-on-push.v2", "tracker-mixed.v2"] {
+        let v = svc.run_start(start_params(wf, true)).await.unwrap();
+        assert_eq!(v["status"], "completed", "{wf}: {v}");
+    }
+    let receipts = mock.receipts();
+    assert_eq!(receipts.len(), 2, "{receipts:?}");
+    for (idx, r) in receipts.iter().enumerate() {
+        assert_eq!(
+            *r,
+            json!({
+                "status": "blocked",
+                "notes": "tracker_action.denied",
+                "action_outcome": "denied"
+            }),
+            "receipt[{idx}] must carry tracker denial with no delivery action_key"
+        );
+    }
+}
