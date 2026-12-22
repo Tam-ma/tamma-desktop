@@ -691,3 +691,42 @@ pub fn recorded_roles(
         })
         .collect()
 }
+
+/// A made-up flow that finds, records and reports repositories.
+#[allow(dead_code)]
+pub const SAMPLE_SCAN: &str = "sample.repos.scan";
+
+/// The sample flows' folder, and `more` (`(id, definition)`), loaded as the host provides them.
+#[allow(dead_code)]
+pub fn sample_flows(more: &[(&str, &Value)]) -> tamma_workflows::shared_flows::Loaded {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample-flows");
+    let mut flows = tamma_workflows::shared_flows::load_dir(&dir);
+    for (id, def) in more {
+        let one = tamma_workflows::shared_flows::load(&[(*id, &def.to_string())]);
+        assert!(one.broken.is_empty(), "{:?}", one.broken);
+        flows.flows.extend(one.flows);
+    }
+    flows
+}
+
+/// A made-up stop flow (the app ships no definition).
+#[allow(dead_code)]
+pub fn sample_stop() -> Value {
+    json!({
+        "id": tamma_workflows::processes::STOP_FLOW,
+        "version": "1.0.0",
+        "requires": {"engine": ">=2"},
+        "title": "Sample stop",
+        "description": "A sample flow for tests.",
+        "triggers": {"run-ended": {}, "person-request": {}},
+        "stages": [
+            {"kind": "action", "stage_id": "a", "action": "processes.list",
+             "params": {"kinds": ["preview", "browser", "test_runner"], "max_processes": 7}},
+            {"kind": "action", "stage_id": "b", "action": "processes.stop",
+             "params": {"grace_ms": 300, "kill_after_grace": true, "kill_confirm_ms": 400,
+                        "unverifiable_max_age_ms": 7_200_000, "max_passes": 2,
+                        "total_wait_ms": 9_000}},
+            {"kind": "action", "stage_id": "c", "action": "processes.report", "params": {}}
+        ]
+    })
+}

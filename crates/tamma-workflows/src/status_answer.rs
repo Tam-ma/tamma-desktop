@@ -36,6 +36,7 @@ use crate::events::ev;
 use crate::orc::{record_message, OrcMessage};
 use crate::repo_hygiene::LocalOp;
 use crate::service::{receipt_lookup, receipt_store};
+use crate::shared_flows::Primitive;
 use crate::Workflows;
 
 /// Reads a caller-supplied field. `workflow_start` nests the caller's fields under
@@ -73,12 +74,38 @@ fn desktop_link(workflow_id: Option<&str>, cursor: Option<i64>) -> String {
 
 pub const DEFINITION_ID: &str = "status-answer";
 pub const DEFINITION_ALIAS: &str = "adl.status-answer";
+/// The shared local flow built from the same steps (the `status.*` primitives below). Status
+/// questions still run [`definition`]; the host provides this one's definition.
+pub const SHARED_FLOW_ID: &str = "status.report";
+
+/// Whether a row of `workflows` (as `table`) is a status run, as SQL: one of the ids a status
+/// question runs under, or a run whose graph has a status step (a `status.*` action, or a
+/// status step of the built-in definition), whatever its flow is called. The gather leaves
+/// status runs out: their own rows and events would answer the question with itself. The ids
+/// are constants without quotes, so they are safe as literals.
+fn status_run_sql(table: &str) -> String {
+    let ids = OWN_IDS
+        .iter()
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "({table}.definition_id IN ({ids}) OR EXISTS (SELECT 1 FROM json_each({table}.graph) s
+           WHERE json_extract(s.value, '$.action') LIKE 'status.%'
+              OR json_extract(s.value, '$.op') LIKE 'status!_%' ESCAPE '!'))"
+    )
+}
+const OWN_IDS: [&str; 3] = [DEFINITION_ID, DEFINITION_ALIAS, SHARED_FLOW_ID];
 pub const STALE_FLAGGED_EVENT: &str = "STATUS.STALE.FLAGGED";
 pub const STALE_UPDATED_EVENT: &str = "STATUS.STALE.UPDATED";
 /// Event types follow `AGGREGATE.ACTION.STATUS`, which the event store enforces.
 pub const ANSWERED_EVENT: &str = "STATUS.ANSWER.COMPLETED";
-/// Maximum gather retries when the deterministic claim-source check finds unsourced claims.
+/// Maximum gathers in one run (the first and its loop-backs) when the deterministic
+/// claim-source check finds unsourced claims.
 pub const MAX_GATHER_LOOPS: u32 = 3;
+/// The most times a flow's `status.answer` may send the run back to gather (the ceiling of
+/// `max_gather_loops`).
+pub const MAX_LOOP_BACKS: u32 = MAX_GATHER_LOOPS - 1;
 /// The broad question Tamma Desktop's Overview asks: every part of the answer, no subject.
 pub const OVERVIEW_QUESTION: &str = "What's the status?";
 /// `workflow.status_answer` when its run did not finish: the answer would be empty, not "nothing
@@ -289,6 +316,243 @@ pub fn definition() -> WorkflowDefinition {
         deliverable_stage: Some("answer".into()),
     }
 }
+
+/// The status steps as primitives a shared flow calls: the same code, each a read (`fs.read`,
+/// level 0) as in [`definition`]. `status.fix_stale` asks for each edit through that edit's own
+/// matrix action. Their outputs give no `outcome`, so no trigger can skip on one.
+const fn read_step(
+    id: &'static str,
+    title: &'static str,
+    description: &'static str,
+    after: &'static [&'static str],
+    needs_own_run: bool,
+) -> Primitive {
+    Primitive {
+        id,
+        action_key: "fs.read",
+        level: 0,
+        mutating: false,
+        title,
+        description,
+        outcomes: &[],
+        after,
+        needs_own_run,
+    }
+}
+
+// Classifying a question makes the flow answer one start.
+pub const CLASSIFY: Primitive = read_step(
+    "status.classify",
+    "Classify the status question",
+    "Reads the question text and decides which live sources and sections apply. Changes nothing.",
+    &[],
+    true,
+);
+pub const GATHER: Primitive = read_step(
+    "status.gather",
+    "Gather the live sources",
+    "Reads Tamma's own live records (tasks, runs, events, notes and linked issues) within the row limits given. Changes nothing.",
+    &["status.classify"],
+    false,
+);
+pub const RECONCILE: Primitive = read_step(
+    "status.reconcile",
+    "Reconcile the sources",
+    "Compares the gathered live records against older docs or labels so live runtime state wins. Changes nothing.",
+    &["status.gather"],
+    false,
+);
+pub const ANSWER: Primitive = read_step(
+    "status.answer",
+    "Answer from the sources",
+    "Builds the status reply from the reconciled sources, checking every claim against a source read in this run. Changes nothing.",
+    &["status.gather", "status.reconcile"],
+    false,
+);
+pub const FIX_STALE: Primitive = read_step(
+    "status.fix_stale",
+    "Fix or flag the stale sources",
+    "Flags stale status sources and proposes any needed updates through each edit's own approval gate.",
+    &["status.answer"],
+    false,
+);
+
+/// `status.gather`'s parameters: rows read per source, newest first. The constants are the
+/// ceilings; a flow may read fewer, never more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatherParams {
+    pub task_rows: usize,
+    pub run_rows: usize,
+    pub event_rows: usize,
+    pub note_rows: usize,
+    pub link_rows: usize,
+}
+
+impl GatherParams {
+    /// The ceilings, which the built-in `status-answer` (no parameters) uses.
+    pub const CEILINGS: GatherParams = GatherParams {
+        task_rows: TASK_ROWS,
+        run_rows: RUN_ROWS,
+        event_rows: EVENT_ROWS,
+        note_rows: NOTE_ROWS,
+        link_rows: LINK_ROWS,
+    };
+
+    /// Each limit within the code's floor and ceiling, or the first one that is not, by name.
+    /// Never clamped: a flow that asks for more or less is refused when it loads.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        let c = Self::CEILINGS;
+        within(
+            "status.gather",
+            "task_rows",
+            self.task_rows,
+            MIN_ROWS,
+            c.task_rows,
+        )?;
+        within(
+            "status.gather",
+            "run_rows",
+            self.run_rows,
+            MIN_ROWS,
+            c.run_rows,
+        )?;
+        within(
+            "status.gather",
+            "event_rows",
+            self.event_rows,
+            MIN_ROWS,
+            c.event_rows,
+        )?;
+        within(
+            "status.gather",
+            "note_rows",
+            self.note_rows,
+            MIN_ROWS,
+            c.note_rows,
+        )?;
+        within(
+            "status.gather",
+            "link_rows",
+            self.link_rows,
+            MIN_ROWS,
+            c.link_rows,
+        )
+    }
+}
+
+/// The fewest rows a flow may read per source: a safety floor (a source is always read). How
+/// many make a good answer is the flow's to say.
+pub const MIN_ROWS: usize = 1;
+/// The shortest claim line a flow may ask for: a safety floor (a claim is never empty). How
+/// long makes a good answer is the flow's to say.
+pub const MIN_CLAIM_CHARS: usize = 1;
+
+/// `value` of `step`'s `limit` within `[floor, ceiling]`, or why not.
+fn within(
+    step: &str,
+    limit: &str,
+    value: usize,
+    floor: usize,
+    ceiling: usize,
+) -> std::result::Result<(), String> {
+    if (floor..=ceiling).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{step}'s {limit} is {value}; it must be between {floor} and {ceiling}"
+        ))
+    }
+}
+
+/// `status.answer`'s parameters. The constants are the ceilings; a flow may ask for less,
+/// never more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerParams {
+    /// How many times the answer may send the run back to gather when a claim has no source:
+    /// `0` gathers once and never loops back (ceiling [`MAX_LOOP_BACKS`]).
+    pub max_gather_loops: u32,
+    /// Most claims listed per section; the rest are counted, not dropped silently.
+    pub max_claims_per_section: usize,
+    /// Longest single claim line, after redaction. Source links are not shortened by it.
+    pub max_claim_chars: usize,
+}
+
+impl AnswerParams {
+    /// The ceilings, which the built-in `status-answer` (no parameters) uses.
+    pub const CEILINGS: AnswerParams = AnswerParams {
+        max_gather_loops: MAX_LOOP_BACKS,
+        max_claims_per_section: MAX_CLAIMS_PER_SECTION,
+        max_claim_chars: MAX_CLAIM_CHARS,
+    };
+
+    /// Each limit within the code's floor and ceiling, or the first one that is not, by name.
+    /// Never clamped: a flow that asks for more or less is refused when it loads.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        let c = Self::CEILINGS;
+        let step = "status.answer";
+        within(
+            step,
+            "max_gather_loops",
+            self.max_gather_loops as usize,
+            0,
+            c.max_gather_loops as usize,
+        )?;
+        within(
+            step,
+            "max_claims_per_section",
+            self.max_claims_per_section,
+            1,
+            c.max_claims_per_section,
+        )?;
+        within(
+            step,
+            "max_claim_chars",
+            self.max_claim_chars,
+            MIN_CLAIM_CHARS,
+            c.max_claim_chars,
+        )
+    }
+}
+
+/// The status primitive a step of the built-in `status-answer` (a local op) runs.
+fn op_action(op: LocalOp) -> Option<&'static str> {
+    Some(match op {
+        LocalOp::StatusClassify => "status.classify",
+        LocalOp::StatusGather => "status.gather",
+        LocalOp::StatusReconcile => "status.reconcile",
+        LocalOp::StatusAnswer => "status.answer",
+        LocalOp::StatusFixStale => "status.fix_stale",
+        _ => return None,
+    })
+}
+
+/// The index and id of the step of `wf` that runs status primitive `action`, whatever the flow
+/// named it.
+fn step_of<'a>(wf: &'a WorkflowRow, action: &str) -> Option<(usize, &'a str)> {
+    wf.graph.iter().enumerate().find_map(|(i, s)| match s {
+        StageDef::Action {
+            stage_id,
+            action: a,
+            ..
+        } if a == action => Some((i, stage_id.as_str())),
+        StageDef::Local { stage_id, op } if op_action(*op) == Some(action) => {
+            Some((i, stage_id.as_str()))
+        }
+        _ => None,
+    })
+}
+
+/// The output of the step of `wf` that ran status primitive `action`.
+pub(crate) fn output_of<'a>(wf: &'a WorkflowRow, action: &str) -> Option<&'a Value> {
+    step_of(wf, action).and_then(|(_, id)| wf.outputs.get(id))
+}
+
+/// Steps that take no parameters (`status.classify`, `status.reconcile`, `status.fix_stale`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoParams {}
 
 /// Longest message (in words) still read as a status question: a long message is a request
 /// that may mention status, not a question about it.
@@ -1630,21 +1894,29 @@ pub fn verify_claims_backed_by_gather(
     }
 }
 
-/// Most claims listed per section; the rest are counted, not dropped silently.
+/// The ceiling of `max_claims_per_section`.
 const MAX_CLAIMS_PER_SECTION: usize = 12;
-/// Longest single claim line, after redaction.
+/// The ceiling of `max_claim_chars`, and the length of a source link whatever the flow says: a
+/// cut link opens nothing.
 const MAX_CLAIM_CHARS: usize = 300;
 
-fn clean(text: &str) -> String {
+fn clean(text: &str, max_chars: usize) -> String {
     tamma_core::redact::strip_control_and_bidi(&tamma_core::redact::sanitize(
         &text.replace('\n', " "),
-        MAX_CLAIM_CHARS,
+        max_chars,
     ))
 }
 
 /// Render the main-chat status answer with explicit Done / Waiting / What's next / Stale sections
 /// and full source links on every single claim. Never guesses when unknown.
-pub fn render_answer(reconciled: &ReconciledStatus, question: &str) -> String {
+pub fn render_answer(
+    reconciled: &ReconciledStatus,
+    question: &str,
+    limits: &AnswerParams,
+) -> String {
+    let clean = |text: &str| clean(text, limits.max_claim_chars);
+    let link = |text: &str| self::clean(text, MAX_CLAIM_CHARS);
+    let listed = limits.max_claims_per_section;
     let wanted = |b: ClaimBucket| reconciled.focus.is_none_or(|f| f == b);
     let pick = |b: ClaimBucket| -> Vec<&StatusClaim> {
         if !wanted(b) {
@@ -1708,28 +1980,25 @@ pub fn render_answer(reconciled: &ReconciledStatus, question: &str) -> String {
             return;
         }
         out.push_str(&format!("\n**{title}**\n"));
-        for c in claims.iter().take(MAX_CLAIMS_PER_SECTION) {
+        for c in claims.iter().take(listed) {
             if waiting {
                 let who = c.waiting_on.as_deref().unwrap_or("not recorded");
                 out.push_str(&format!(
                     "- {} [waiting on: {}] (source: {})\n",
                     clean(&c.statement),
                     clean(who),
-                    clean(&c.source_link)
+                    link(&c.source_link)
                 ));
             } else {
                 out.push_str(&format!(
                     "- {} (source: {})\n",
                     clean(&c.statement),
-                    clean(&c.source_link)
+                    link(&c.source_link)
                 ));
             }
         }
-        if claims.len() > MAX_CLAIMS_PER_SECTION {
-            out.push_str(&format!(
-                "- …and {} more\n",
-                claims.len() - MAX_CLAIMS_PER_SECTION
-            ));
+        if claims.len() > listed {
+            out.push_str(&format!("- …and {} more\n", claims.len() - listed));
         }
     };
     section("Done", &done, false);
@@ -1738,14 +2007,36 @@ pub fn render_answer(reconciled: &ReconciledStatus, question: &str) -> String {
     section("Other activity", &other, false);
     if !reconciled.stale_items.is_empty() {
         out.push_str("\n**Stale docs / PR bodies flagged**\n");
-        for s in reconciled.stale_items.iter().take(MAX_CLAIMS_PER_SECTION) {
+        // Every item `status.fix_stale` edits or asks about is named, whatever the limit; the
+        // ones it only flags fill the room left, and the rest are counted. Items stay in the
+        // order they were gathered.
+        let edits = |s: &StaleSourceFinding| {
+            matches!(
+                crate::status_fix_stale::plan_fix(s),
+                crate::status_fix_stale::StaleFix::Edit { .. }
+            )
+        };
+        let mut room =
+            listed.saturating_sub(reconciled.stale_items.iter().filter(|s| edits(s)).count());
+        let mut unlisted = 0usize;
+        for s in &reconciled.stale_items {
+            if !edits(s) {
+                if room == 0 {
+                    unlisted += 1;
+                    continue;
+                }
+                room -= 1;
+            }
             out.push_str(&format!(
                 "- {} — live source {} shows `{}` (stale: {})\n",
-                clean(&s.stale_link),
-                clean(&s.live_link),
+                link(&s.stale_link),
+                link(&s.live_link),
                 clean(&s.live_state),
                 clean(&s.stale_claim)
             ));
+        }
+        if unlisted > 0 {
+            out.push_str(&format!("- …and {unlisted} more only flagged\n"));
         }
     }
     out.push_str(&footer);
@@ -1778,6 +2069,7 @@ struct GatherCtx<'a> {
     run_id: &'a str,
     project_id: &'a str,
     tokens: &'a [String],
+    rows: GatherParams,
 }
 
 /// What one source read gave: its records, and a note when the read hit its row limit.
@@ -1803,7 +2095,7 @@ fn gather_tasks(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceR
          ORDER BY CASE WHEN LOWER(TRIM(state)) = 'pending' THEN 0 ELSE 1 END, updated_at DESC LIMIT ?2",
     )?;
     let rows = stmt
-        .query_map(params![ctx.project_id, TASK_ROWS as i64], |r| {
+        .query_map(params![ctx.project_id, ctx.rows.task_rows as i64], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1818,7 +2110,7 @@ fn gather_tasks(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceR
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let truncated = truncation_note(rows.len(), TASK_ROWS, "cards and decisions");
+    let truncated = truncation_note(rows.len(), ctx.rows.task_rows, "cards and decisions");
     let mut out = Vec::new();
     for (
         task_id,
@@ -1888,13 +2180,15 @@ fn replaced_runs(
     ctx: &GatherCtx<'_>,
 ) -> Result<(Vec<String>, Vec<String>)> {
     const MAX_NOTES: usize = 5;
-    let mut stmt = c.prepare(
+    let mut stmt = c.prepare(&format!(
         "SELECT workflow_id, definition_id, issue_id, status FROM workflows
-         WHERE project_id = ?1 AND workflow_id != ?2 AND definition_id != ?3 AND issue_id != ''
+         WHERE project_id = ?1 AND workflow_id != ?2 AND NOT {}
+           AND issue_id != ''
          ORDER BY updated_at DESC, workflow_id DESC",
-    )?;
+        status_run_sql("workflows")
+    ))?;
     let rows = stmt
-        .query_map(params![ctx.project_id, ctx.run_id, DEFINITION_ID], |r| {
+        .query_map(params![ctx.project_id, ctx.run_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1914,10 +2208,10 @@ fn replaced_runs(
                 if notes.len() < MAX_NOTES {
                     notes.push(format!(
                         "Not shown: run {} ({}, {}) was replaced by {}.",
-                        clean(&wf_id),
-                        clean(&issue_id),
-                        clean(&def_id),
-                        clean(by)
+                        clean(&wf_id, MAX_CLAIM_CHARS),
+                        clean(&issue_id, MAX_CLAIM_CHARS),
+                        clean(&def_id, MAX_CLAIM_CHARS),
+                        clean(by, MAX_CLAIM_CHARS)
                     ));
                 } else {
                     unnoted += 1;
@@ -1938,7 +2232,7 @@ fn replaced_runs(
 }
 
 /// Workflow runs: the newest run per issue and flow only (a retried issue's old failed run is
-/// history, and said so in a note), never a status-answer run.
+/// history, and said so in a note), never a status run.
 fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRead> {
     let pending_cards: BTreeSet<String> = {
         let mut q = c.prepare(
@@ -1949,14 +2243,16 @@ fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRe
             .collect::<std::result::Result<_, _>>()?;
         ids
     };
-    let mut stmt = c.prepare(
+    let mut stmt = c.prepare(&format!(
         "SELECT workflow_id, definition_id, issue_id, status, stage_index, escalation, updated_at
-         FROM workflows WHERE project_id = ?1 AND workflow_id != ?2 AND definition_id != ?3
-         ORDER BY updated_at DESC, workflow_id DESC LIMIT ?4",
-    )?;
+         FROM workflows WHERE project_id = ?1 AND workflow_id != ?2
+           AND NOT {}
+         ORDER BY updated_at DESC, workflow_id DESC LIMIT ?3",
+        status_run_sql("workflows")
+    ))?;
     let rows = stmt
         .query_map(
-            params![ctx.project_id, ctx.run_id, DEFINITION_ID, RUN_ROWS as i64],
+            params![ctx.project_id, ctx.run_id, ctx.rows.run_rows as i64],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -1970,7 +2266,7 @@ fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRe
             },
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let truncated = truncation_note(rows.len(), RUN_ROWS, "runs");
+    let truncated = truncation_note(rows.len(), ctx.rows.run_rows, "runs");
     let (superseded, notes) = replaced_runs(c, ctx)?;
     let replaced: BTreeSet<&str> = superseded.iter().map(String::as_str).collect();
     let mut out = Vec::new();
@@ -2033,11 +2329,11 @@ fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRe
     })
 }
 
-/// The event store: this project's events, minus chat traffic and status-answer runs (their
+/// The event store: this project's events, minus chat traffic and status runs (their
 /// own events would otherwise fill the window). A run's events share its `run:` key, so the run
 /// row and its newest event reconcile into one claim.
 fn gather_events(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRead> {
-    let mut stmt = c.prepare(
+    let mut stmt = c.prepare(&format!(
         "SELECT o.id, o.event_type, o.payload, o.created_at FROM outbox o
          WHERE (json_extract(o.payload, '$.projectId') = ?1
                 OR json_extract(o.payload, '$.project_id') = ?1)
@@ -2045,23 +2341,21 @@ fn gather_events(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<Source
            AND o.event_type NOT LIKE 'STATUS.%'
            AND COALESCE(json_extract(o.payload, '$.workflowId'),
                         json_extract(o.payload, '$.workflow_id'), '') NOT IN
-               (SELECT workflow_id FROM workflows WHERE project_id = ?1 AND definition_id = ?2)
-         ORDER BY o.id DESC LIMIT ?3",
-    )?;
+               (SELECT workflow_id FROM workflows WHERE project_id = ?1 AND {})
+         ORDER BY o.id DESC LIMIT ?2",
+        status_run_sql("workflows")
+    ))?;
     let rows = stmt
-        .query_map(
-            params![ctx.project_id, DEFINITION_ID, EVENT_ROWS as i64],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            },
-        )?
+        .query_map(params![ctx.project_id, ctx.rows.event_rows as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let truncated = truncation_note(rows.len(), EVENT_ROWS, "events");
+    let truncated = truncation_note(rows.len(), ctx.rows.event_rows, "events");
     let mut out = Vec::new();
     for (id, event_type, payload_str, created_at) in rows {
         let payload: Value = serde_json::from_str(&payload_str).unwrap_or(Value::Null);
@@ -2148,7 +2442,7 @@ fn gather_thread_notes(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<
          ORDER BY seq DESC LIMIT ?2",
     )?;
     let rows = stmt
-        .query_map(params![ctx.project_id, NOTE_ROWS as i64], |r| {
+        .query_map(params![ctx.project_id, ctx.rows.note_rows as i64], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -2159,7 +2453,7 @@ fn gather_thread_notes(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let truncated = truncation_note(rows.len(), NOTE_ROWS, "thread notes");
+    let truncated = truncation_note(rows.len(), ctx.rows.note_rows, "thread notes");
     let mut out = Vec::new();
     for (seq, msg_id, channel, kind, body_str, created_at) in rows {
         if !matches_subject(ctx.tokens, &body_str) {
@@ -2205,7 +2499,7 @@ fn gather_issue_links(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<S
          FROM issue_links WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT ?2",
     )?;
     let rows = stmt
-        .query_map(params![ctx.project_id, LINK_ROWS as i64], |r| {
+        .query_map(params![ctx.project_id, ctx.rows.link_rows as i64], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
@@ -2217,7 +2511,7 @@ fn gather_issue_links(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<S
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let truncated = truncation_note(rows.len(), LINK_ROWS, "linked issues");
+    let truncated = truncation_note(rows.len(), ctx.rows.link_rows, "linked issues");
     let mut out = Vec::new();
     for (thread_id, issue_ref, _blocked_by_proj, blocked_by_ref, pr, state, updated_at) in rows {
         let label = issue_ref.clone().unwrap_or_else(|| thread_id.clone());
@@ -2232,7 +2526,10 @@ fn gather_issue_links(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<S
         let pr_url = pr
             .as_deref()
             .filter(|p| p.starts_with("https://") || p.starts_with("http://"));
-        let link = pr_url.map_or_else(|| desktop_link(None, None), clean);
+        let link = pr_url.map_or_else(
+            || desktop_link(None, None),
+            |url| clean(url, MAX_CLAIM_CHARS),
+        );
         let norm_state = match state.trim().to_ascii_lowercase().as_str() {
             "done" => "done",
             "needs_you" => "waiting",
@@ -2284,17 +2581,24 @@ impl Workflows {
         stage_id: &str,
         op: LocalOp,
     ) -> Result<Step> {
+        // The built-in flow pins no version and gives its steps no parameters: the ceilings.
+        let stamp = crate::shared_flows::FlowStamp {
+            flow_id: wf.definition_id.clone(),
+            flow_version: None,
+            workflow_id: wf.workflow_id.clone(),
+            trigger: None,
+        };
         match op {
-            LocalOp::StatusClassify => self.status_classify(wf),
-            LocalOp::StatusGather => self.status_gather(wf),
+            LocalOp::StatusClassify => self.status_classify(wf, stage_id),
+            LocalOp::StatusGather => self.status_gather(wf, GatherParams::CEILINGS),
             LocalOp::StatusReconcile => self.status_reconcile(wf),
-            LocalOp::StatusAnswer => self.status_answer_step(wf, stage_id),
-            LocalOp::StatusFixStale => self.status_fix_stale(wf),
+            LocalOp::StatusAnswer => self.status_answer_step(wf, &stamp, AnswerParams::CEILINGS),
+            LocalOp::StatusFixStale => self.status_fix_stale(wf, stage_id, &stamp),
             _ => unreachable!("non-status LocalOp dispatched to run_status_answer"),
         }
     }
 
-    fn status_classify(&self, wf: &WorkflowRow) -> Result<Step> {
+    pub(crate) fn status_classify(&self, wf: &WorkflowRow, stage_id: &str) -> Result<Step> {
         let question = input_param(wf, "question")
             .as_str()
             .or_else(|| input_param(wf, "brief").as_str())
@@ -2302,16 +2606,14 @@ impl Workflows {
             .unwrap_or("What is the current status?");
         let classification = classify_question(question);
         Ok(Step::Done {
-            capture: Some(json!({"owner_role": "orchestrator", "stage": "classify"})),
+            capture: Some(json!({"owner_role": "orchestrator", "stage": stage_id})),
             document_id: None,
             output: Some(serde_json::to_value(classification)?),
         })
     }
 
-    fn status_gather(&self, wf: &WorkflowRow) -> Result<Step> {
-        let classification: StatusClassification = wf
-            .outputs
-            .get("classify")
+    pub(crate) fn status_gather(&self, wf: &WorkflowRow, rows: GatherParams) -> Result<Step> {
+        let classification: StatusClassification = output_of(wf, "status.classify")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_else(|| {
                 classify_question(input_param(wf, "question").as_str().unwrap_or(""))
@@ -2327,6 +2629,7 @@ impl Workflows {
             run_id: &run_id,
             project_id: &wf.project_id,
             tokens: &classification.subject_tokens,
+            rows,
         };
 
         let mut gathered: Vec<GatheredSource> = Vec::new();
@@ -2443,8 +2746,10 @@ impl Workflows {
         })
     }
 
-    fn status_reconcile(&self, wf: &WorkflowRow) -> Result<Step> {
-        let gather_out = wf.outputs.get("gather").cloned().unwrap_or(Value::Null);
+    pub(crate) fn status_reconcile(&self, wf: &WorkflowRow) -> Result<Step> {
+        let gather_out = output_of(wf, "status.gather")
+            .cloned()
+            .unwrap_or(Value::Null);
         let sources: Vec<GatheredSource> = gather_out
             .get("sources")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -2472,15 +2777,19 @@ impl Workflows {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        // Test-only hook: inject an unverified draft claim on loop 1 so contract tests
-        // can verify that the deterministic claim-source check catches it and loops back to gather.
+        // Test-only hooks: inject an unverified draft claim on loop 1 (or on every loop) so
+        // tests can verify that the deterministic claim-source check catches it and loops back
+        // to gather, as many times as the flow allows.
         let loop_num = gather_out.get("loop").and_then(Value::as_u64).unwrap_or(1);
         #[cfg(test)]
-        if loop_num == 1 {
-            if let Ok(extra) = serde_json::from_value::<StatusClaim>(
-                input_param(wf, "inject_unsourced_claim_on_first_pass").clone(),
-            ) {
-                reconciled.claims.push(extra);
+        for (key, this_pass) in [
+            ("inject_unsourced_claim_on_first_pass", loop_num == 1),
+            ("inject_unsourced_claim_every_pass", true),
+        ] {
+            if let Ok(extra) = serde_json::from_value::<StatusClaim>(input_param(wf, key).clone()) {
+                if this_pass {
+                    reconciled.claims.push(extra);
+                }
             }
         }
         #[cfg(not(test))]
@@ -2497,16 +2806,21 @@ impl Workflows {
         })
     }
 
-    fn status_answer_step(&self, wf: &WorkflowRow, _stage_id: &str) -> Result<Step> {
-        let gather_out = wf.outputs.get("gather").cloned().unwrap_or(Value::Null);
+    pub(crate) fn status_answer_step(
+        &self,
+        wf: &WorkflowRow,
+        stamp: &crate::shared_flows::FlowStamp,
+        limits: AnswerParams,
+    ) -> Result<Step> {
+        let gather_out = output_of(wf, "status.gather")
+            .cloned()
+            .unwrap_or(Value::Null);
         let gathered: Vec<GatheredSource> = gather_out
             .get("sources")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
         let loop_num = gather_out.get("loop").and_then(Value::as_u64).unwrap_or(1) as u32;
-        let mut reconciled: ReconciledStatus = wf
-            .outputs
-            .get("reconcile")
+        let mut reconciled: ReconciledStatus = output_of(wf, "status.reconcile")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or(ReconciledStatus {
                 claims: Vec::new(),
@@ -2520,13 +2834,11 @@ impl Workflows {
 
         // Deterministic computed done check (NOT model-judged).
         let check = verify_claims_backed_by_gather(&wf.workflow_id, &reconciled.claims, &gathered);
-        if !check.ok && loop_num < MAX_GATHER_LOOPS {
-            // Loop back to stage 1 (`gather`) to re-read live sources.
-            let gather_index = wf
-                .graph
-                .iter()
-                .position(|s| s.id() == "gather")
-                .unwrap_or(1);
+        if !check.ok && loop_num.saturating_sub(1) < limits.max_gather_loops {
+            // Loop back to the flow's gather step to re-read live sources.
+            let (gather_index, _) = step_of(wf, "status.gather").ok_or_else(|| {
+                crate::error::WorkflowError::invalid("the status flow has no status.gather step")
+            })?;
             return Ok(Step::RevisitStage {
                 target_index: gather_index,
                 output: Some(json!({
@@ -2557,25 +2869,23 @@ impl Workflows {
             .as_str()
             .or_else(|| input_param(wf, "brief").as_str())
             .unwrap_or("");
-        let reply = render_answer(&reconciled, question);
+        let reply = render_answer(&reconciled, question, &limits);
         let final_check =
             verify_claims_backed_by_gather(&wf.workflow_id, &reconciled.claims, &gathered);
 
+        let mut answered = serde_json::Map::new();
+        answered.insert("projectId".into(), json!(wf.project_id));
+        answered.insert("workflowId".into(), json!(wf.workflow_id));
+        stamp.add_to(&mut answered);
+        answered.insert("claims".into(), json!(reconciled.claims.len()));
+        answered.insert("staleCount".into(), json!(reconciled.stale_items.len()));
+        answered.insert("gatherLoops".into(), json!(loop_num));
+        answered.insert("computedCheckOk".into(), json!(final_check.ok));
         self.tx(|tx| {
-            ev(
-                ANSWERED_EVENT,
-                json!({
-                    "projectId": wf.project_id,
-                    "workflowId": wf.workflow_id,
-                    "claims": reconciled.claims.len(),
-                    "staleCount": reconciled.stale_items.len(),
-                    "gatherLoops": loop_num,
-                    "computedCheckOk": final_check.ok,
-                }),
-            )
-            .tag("projectId", &wf.project_id)
-            .tag("workflowId", &wf.workflow_id)
-            .emit(tx)?;
+            ev(ANSWERED_EVENT, Value::Object(answered.clone()))
+                .tag("projectId", &wf.project_id)
+                .tag("workflowId", &wf.workflow_id)
+                .emit(tx)?;
             Ok(())
         })?;
 
@@ -2655,7 +2965,9 @@ impl Workflows {
                 "status": wf.status,
             })));
         }
-        let answer = wf.outputs.get("answer").cloned().unwrap_or(Value::Null);
+        let answer = output_of(&wf, "status.answer")
+            .cloned()
+            .unwrap_or(Value::Null);
         let list = |key: &str| match &answer[key] {
             Value::Array(items) => Value::Array(items.clone()),
             _ => json!([]),
@@ -2709,7 +3021,7 @@ impl Workflows {
         // the run, rather than pretending nothing was recorded.
         let driven = self.drive(&workflow_id);
         let wf = self.read(|c| crate::engine::load_workflow(c, &workflow_id))?;
-        let answer = wf.outputs.get("answer").and_then(|v| v["reply"].as_str());
+        let answer = output_of(&wf, "status.answer").and_then(|v| v["reply"].as_str());
         let reply = match answer {
             Some(reply) => reply.to_owned(),
             None => {
@@ -2723,9 +3035,7 @@ impl Workflows {
                 )
             }
         };
-        let stale_count = wf
-            .outputs
-            .get("fix-stale")
+        let stale_count = output_of(&wf, "status.fix_stale")
             .and_then(|v| v["flagged_count"].as_u64())
             .unwrap_or(0);
 
@@ -3138,6 +3448,648 @@ mod tests {
         assert_eq!(retried, 1);
     }
 
+    /// A made-up flow over the status steps (the app ships no definition).
+    const SAMPLE_ID: &str = "sample.status.ask";
+    const SAMPLE: &str = include_str!("../tests/fixtures/sample-status-flow.json");
+
+    /// The sample definition with `edit` applied, as text.
+    fn edited(edit: impl FnOnce(&mut Value)) -> String {
+        let mut flow: Value = serde_json::from_str(SAMPLE).unwrap();
+        edit(&mut flow);
+        flow.to_string()
+    }
+
+    /// The workflows in `dir`, where every project is one the person has, in `dir`.
+    fn open_wfs(dir: &tempfile::TempDir) -> Workflows {
+        let wfs = Workflows::open(
+            WorkflowsConfig::new(
+                dir.path().to_path_buf(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            null_sink(),
+        )
+        .unwrap();
+        let folder = dir.path().to_path_buf();
+        wfs.set_registered_project_folder(std::sync::Arc::new(move |_| Ok(Some(folder.clone()))));
+        wfs
+    }
+
+    /// A claim no source read in the run backs: the answer's check never passes.
+    fn unsourced() -> Value {
+        json!({
+            "bucket": "waiting",
+            "entity_key": "phantom",
+            "statement": "Unsourced guess",
+            "waiting_on": "You",
+            "source_id": "never-read",
+            "source_link": "memory"
+        })
+    }
+
+    /// Starts the sample flow `text` for proj-1 without running it.
+    fn start(wfs: &Workflows, text: &str, input: Value) -> String {
+        let flows = crate::shared_flows::load(&[(SAMPLE_ID, text)]);
+        assert!(flows.broken.is_empty(), "{:?}", flows.broken);
+        let started = wfs
+            .shared_flow_run_in(
+                &flows,
+                json!({"flow_id": SAMPLE_ID, "trigger": "person-request", "wait": false,
+                       "project_id": "proj-1", "input": input}),
+                "user:owner",
+            )
+            .unwrap();
+        started["workflow_id"].as_str().unwrap().to_owned()
+    }
+
+    fn finish(wfs: &Workflows, id: &str) -> WorkflowRow {
+        assert_eq!(wfs.drive(id).unwrap(), "completed");
+        wfs.read(|c| crate::engine::load_workflow(c, id)).unwrap()
+    }
+
+    fn count(wfs: &Workflows, event_type: &str) -> i64 {
+        wfs.read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM outbox WHERE event_type = ?1",
+                [event_type],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+    }
+
+    /// `n` events of proj-1 for the gather to read.
+    fn seed_events(wfs: &Workflows, n: usize) {
+        wfs.tx(|tx| {
+            for i in 0..n {
+                ev(
+                    "WORKFLOW.STAGE.COMPLETED",
+                    json!({"projectId": "proj-1", "issueId": format!("D{i}")}),
+                )
+                .tag("projectId", "proj-1")
+                .emit(tx)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn max_gather_loops_counts_the_loop_backs_and_stops_at_the_ceiling() {
+        // 0 gathers once and never loops back; the ceiling loops back that often and stops (a
+        // flow asking for more is refused when it loads).
+        for (asked, gathers) in [(0, 1), (1, 2), (MAX_LOOP_BACKS, 3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let wfs = open_wfs(&dir);
+            let text = edited(|f| f["stages"][3]["params"]["max_gather_loops"] = json!(asked));
+            let id = start(
+                &wfs,
+                &text,
+                json!({"question": "Did we decide model-routing?",
+                       "inject_unsourced_claim_every_pass": unsourced()}),
+            );
+            let row = finish(&wfs, &id);
+            assert_eq!(
+                row.outputs["reply"]["gather_loops"].as_u64(),
+                Some(gathers),
+                "max_gather_loops {asked}"
+            );
+            assert_eq!(
+                count(&wfs, "WORKFLOW.STAGE.RETRIED"),
+                i64::try_from(gathers - 1).unwrap(),
+                "max_gather_loops {asked}"
+            );
+            // Out of loops, the unsourced claim is left out and the answer says so.
+            let reply = row.outputs["reply"]["reply"].as_str().unwrap();
+            assert!(!reply.contains("Unsourced guess"), "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_flow_that_names_its_own_steps_loops_back_to_its_gather() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        let id = start(
+            &wfs,
+            SAMPLE,
+            json!({"question": "Did we decide model-routing?",
+                   "inject_unsourced_claim_on_first_pass": unsourced()}),
+        );
+        let row = finish(&wfs, &id);
+        assert_eq!(row.outputs["reply"]["gather_loops"].as_u64(), Some(2));
+        assert_eq!(row.outputs["read"]["loop"].as_u64(), Some(2));
+        assert_eq!(
+            row.outputs["reply"]["computed_check"]["ok"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(count(&wfs, "WORKFLOW.STAGE.RETRIED"), 1);
+    }
+
+    #[test]
+    fn a_flow_asking_for_fewer_rows_reads_fewer() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        seed_events(&wfs, 7);
+        let text = edited(|f| f["stages"][1]["params"]["event_rows"] = json!(5));
+        let id = start(&wfs, &text, json!({"question": OVERVIEW_QUESTION}));
+        let row = finish(&wfs, &id);
+        let notes = row.outputs["read"]["notes"].to_string();
+        assert!(
+            notes.contains("Searched the newest 5 events only."),
+            "{notes}"
+        );
+    }
+
+    /// A stale PR body beside the live decision that replaced it: fix-stale flags the PR.
+    fn stale_pr() -> Value {
+        json!([
+            {
+                "source_id": "pr-855-body", "read_in_run_id": "",
+                "entity_key": "decision:model-routing", "kind": "pull_requests",
+                "tier": "doc_or_pr_body", "seq": 1, "recorded_at": "2026-12-18T10:00:00Z",
+                "state": "awaiting_owner_approval", "title": "PR #855",
+                "summary": "PR body says awaiting approval", "waiting_on": "owner",
+                "link": "https://github.com/Tam-ma/tamma-desktop/pull/855"
+            },
+            {
+                "source_id": "lawh-model-routing", "read_in_run_id": "",
+                "entity_key": "decision:model-routing", "kind": "decision_board",
+                "tier": "live", "seq": 2, "recorded_at": "2026-12-18T12:00:00Z",
+                "state": "decided", "title": "tamma/model-routing",
+                "summary": "Owner approved decisions", "waiting_on": null,
+                "link": "https://lawh.tamma.dev/tamma/model-routing"
+            }
+        ])
+    }
+
+    /// The payloads of `event_type`, oldest first.
+    fn payloads(wfs: &Workflows, event_type: &str) -> Vec<Value> {
+        wfs.read(|c| {
+            let mut stmt =
+                c.prepare("SELECT payload FROM outbox WHERE event_type = ?1 ORDER BY rowid")?;
+            let rows = stmt
+                .query_map([event_type], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows
+                .iter()
+                .map(|p| serde_json::from_str(p).unwrap())
+                .collect())
+        })
+        .unwrap()
+    }
+
+    /// Rewrites run `id` to `graph`, its stored steps.
+    fn set_graph(wfs: &Workflows, id: &str, graph: &[StageDef]) {
+        wfs.tx(|tx| {
+            tx.execute(
+                "UPDATE workflows SET graph = ?2 WHERE workflow_id = ?1",
+                params![id, serde_json::to_string(graph)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn the_built_in_flow_reads_and_loops_with_the_ceilings_and_names_no_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        seed_events(&wfs, EVENT_ROWS + 1);
+        let started = wfs
+            .workflow_start(
+                json!({"definition_id": DEFINITION_ID, "project_id": "proj-1", "wait": false,
+                       "input": {"question": "What's the status of model-routing?",
+                                 "external_sources": stale_pr(),
+                                 "inject_unsourced_claim_every_pass": unsourced()}}),
+                "user:owner",
+            )
+            .unwrap();
+        let row = finish(&wfs, started["workflow_id"].as_str().unwrap());
+        let notes = row.outputs["gather"]["notes"].to_string();
+        assert!(
+            notes.contains(&format!("Searched the newest {EVENT_ROWS} events only.")),
+            "{notes}"
+        );
+        assert_eq!(
+            row.outputs["answer"]["gather_loops"].as_u64(),
+            Some(u64::from(MAX_GATHER_LOOPS))
+        );
+        // Its events name the id it ran under and no version: never a null one.
+        let flagged = payloads(&wfs, STALE_FLAGGED_EVENT);
+        let answered = payloads(&wfs, ANSWERED_EVENT);
+        assert_eq!(flagged.len(), 1, "{flagged:?}");
+        assert_eq!(answered.len(), 1, "{answered:?}");
+        for payload in flagged.iter().chain(&answered) {
+            assert_eq!(payload["flowId"], DEFINITION_ID, "{payload}");
+            assert!(payload.get("flowVersion").is_none(), "{payload}");
+        }
+    }
+
+    #[test]
+    fn a_step_whose_parameters_do_not_parse_fails_instead_of_reading_the_ceilings() {
+        for (step, action) in [(1, "status.gather"), (3, "status.answer")] {
+            let dir = tempfile::tempdir().unwrap();
+            let wfs = open_wfs(&dir);
+            let id = start(&wfs, SAMPLE, json!({"question": "Is it done?"}));
+            // The load never lets such parameters through: only a changed stored run has them.
+            let mut row = wfs.read(|c| crate::engine::load_workflow(c, &id)).unwrap();
+            let StageDef::Action { params, .. } = &mut row.graph[step] else {
+                unreachable!()
+            };
+            *params = json!({"event_rows": "all", "max_claim_chars": "long"});
+            set_graph(&wfs, &id, &row.graph);
+            let _ = wfs.drive(&id);
+            let row = wfs.read(|c| crate::engine::load_workflow(c, &id)).unwrap();
+            assert_ne!(row.status, "completed", "{action}");
+            let why = format!("{:?}", row.escalation);
+            assert!(
+                why.contains(&format!("parameters for {action} are not valid")),
+                "{why}"
+            );
+            assert_eq!(count(&wfs, ANSWERED_EVENT), 0, "{action}");
+        }
+    }
+
+    /// `n` waiting claims, each with a statement and a link of `len` characters or more.
+    fn many_claims(n: usize, len: usize) -> ReconciledStatus {
+        let claims: Vec<Value> = (0..n)
+            .map(|i| {
+                json!({
+                    "bucket": "waiting", "entity_key": format!("e{i}"),
+                    "statement": format!("claim {i} {}", "word ".repeat(len / 5)),
+                    "waiting_on": "You", "source_id": format!("s{i}"),
+                    "source_link": format!("https://example.test/{i}/{}", "section/".repeat(len / 8)),
+                })
+            })
+            .collect();
+        ReconciledStatus {
+            claims: serde_json::from_value(json!(claims)).unwrap(),
+            stale_items: Vec::new(),
+            sources_checked: vec!["runs".into()],
+            sources_unread: Vec::new(),
+            notes: Vec::new(),
+            focus: None,
+            failed_only: false,
+        }
+    }
+
+    /// A stale PR label `fix_stale` edits (or asks about) when `edit`; one it only flags
+    /// otherwise.
+    fn stale(n: u64, edit: bool) -> StaleSourceFinding {
+        StaleSourceFinding {
+            entity_key: format!("pr:{n}"),
+            stale_source_id: format!("label:{n}"),
+            stale_link: format!("https://example.invalid/pr/{n}"),
+            stale_claim: "in progress".into(),
+            live_source_id: format!("run:{n}"),
+            live_link: format!("tamma://run/{n}"),
+            live_state: "done".into(),
+            suggested_action: "update the label".into(),
+            stale_state: "in progress".into(),
+            target: edit.then(|| StaleTarget::PrLabel {
+                repo: "acme/shop".into(),
+                number: n,
+                label: "in-progress".into(),
+                live_label: Some("done".into()),
+            }),
+        }
+    }
+
+    /// #967 review, item 3: the stale list names every item `fix_stale` will edit or ask about,
+    /// whatever the flow's limit, and counts the flagged ones it leaves out.
+    #[test]
+    fn the_stale_list_names_every_item_to_be_edited_and_counts_the_rest() {
+        let limits = AnswerParams {
+            max_claims_per_section: 1,
+            ..AnswerParams::CEILINGS
+        };
+        let mut status = many_claims(1, 10);
+        status.stale_items = vec![
+            stale(1, false),
+            stale(2, true),
+            stale(3, false),
+            stale(4, true),
+            stale(5, true),
+        ];
+        let out = render_answer(&status, "status?", &limits);
+        for n in [2, 4, 5] {
+            assert!(
+                out.contains(&format!("https://example.invalid/pr/{n}")),
+                "{n}: {out}"
+            );
+        }
+        for n in [1, 3] {
+            assert!(
+                !out.contains(&format!("https://example.invalid/pr/{n} ")),
+                "{n}: {out}"
+            );
+        }
+        assert!(out.contains("- …and 2 more only flagged"), "{out}");
+        // With room, the flagged ones are listed too, and nothing is counted.
+        let all = render_answer(&status, "status?", &AnswerParams::CEILINGS);
+        for n in 1..=5 {
+            assert!(
+                all.contains(&format!("https://example.invalid/pr/{n}")),
+                "{n}: {all}"
+            );
+        }
+        assert!(!all.contains("only flagged"), "{all}");
+    }
+
+    /// #967 re-review nit: the stale list keeps the order the items were gathered in, edited
+    /// and flagged alike.
+    #[test]
+    fn the_stale_list_keeps_the_gathered_order() {
+        let mut status = many_claims(1, 10);
+        status.stale_items = vec![
+            stale(1, false),
+            stale(2, true),
+            stale(3, false),
+            stale(4, true),
+        ];
+        let out = render_answer(&status, "status?", &AnswerParams::CEILINGS);
+        let at = |n: usize| {
+            out.find(&format!("https://example.invalid/pr/{n}"))
+                .unwrap_or_else(|| panic!("{n}: {out}"))
+        };
+        assert!(at(1) < at(2) && at(2) < at(3) && at(3) < at(4), "{out}");
+    }
+
+    #[test]
+    fn the_answer_lists_and_cuts_claims_as_the_flow_asks_and_never_cuts_a_link() {
+        let limits = AnswerParams {
+            max_claims_per_section: 2,
+            max_claim_chars: 40,
+            ..AnswerParams::CEILINGS
+        };
+        let status = many_claims(5, 100);
+        let out = render_answer(&status, "status?", &limits);
+        let listed: Vec<&str> = out.lines().filter(|l| l.contains("(source: ")).collect();
+        assert_eq!(listed.len(), 2, "{out}");
+        assert!(out.contains("- …and 3 more"), "{out}");
+        for (line, claim) in listed.iter().zip(&status.claims) {
+            assert!(!line.contains(claim.statement.trim()), "{line}");
+            assert!(line.contains(&claim.source_link), "{line}");
+        }
+        // At the ceilings the same claims are all there, whole.
+        let whole = render_answer(&status, "status?", &AnswerParams::CEILINGS);
+        for claim in &status.claims {
+            assert!(whole.contains(claim.statement.trim()), "{whole}");
+        }
+        assert!(!whole.contains("more\n"), "{whole}");
+    }
+
+    #[test]
+    fn the_answer_and_the_stale_flags_carry_the_flow_and_the_pinned_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        let id = start(
+            &wfs,
+            SAMPLE,
+            json!({"question": "Did we decide model-routing?", "external_sources": stale_pr()}),
+        );
+        finish(&wfs, &id);
+        let flagged = payloads(&wfs, STALE_FLAGGED_EVENT);
+        let answered = payloads(&wfs, ANSWERED_EVENT);
+        assert_eq!(flagged.len(), 1, "{flagged:?}");
+        assert_eq!(answered.len(), 1, "{answered:?}");
+        for payload in flagged.iter().chain(&answered) {
+            assert_eq!(payload["flowId"], SAMPLE_ID, "{payload}");
+            assert_eq!(payload["flowVersion"], "3.1.4", "{payload}");
+            assert_eq!(payload["workflowId"], id.as_str(), "{payload}");
+        }
+    }
+
+    #[test]
+    fn an_answer_whose_run_lost_its_gather_step_fails_instead_of_looping_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        let id = start(
+            &wfs,
+            SAMPLE,
+            json!({"question": "Is it done?", "inject_unsourced_claim_every_pass": unsourced()}),
+        );
+        // The load never lets a definition drop its gather: only a changed stored run can.
+        let row = wfs.read(|c| crate::engine::load_workflow(c, &id)).unwrap();
+        let without: Vec<StageDef> = row.graph.into_iter().filter(|s| s.id() != "read").collect();
+        set_graph(&wfs, &id, &without);
+        // The step's error ends the drive: the run holds it, not completed.
+        let _ = wfs.drive(&id);
+        let row = wfs.read(|c| crate::engine::load_workflow(c, &id)).unwrap();
+        assert_ne!(row.status, "completed");
+        let why = format!("{:?}", row.escalation);
+        assert!(
+            why.contains("the status flow has no status.gather step"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_step_naming_no_primitive_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        let id = start(&wfs, SAMPLE, json!({"question": "Is it done?"}));
+        let mut row = wfs.read(|c| crate::engine::load_workflow(c, &id)).unwrap();
+        if let StageDef::Action { action, .. } = &mut row.graph[0] {
+            *action = "repos.erase".into();
+        }
+        set_graph(&wfs, &id, &row.graph);
+        let _ = wfs.drive(&id);
+        let row = wfs.read(|c| crate::engine::load_workflow(c, &id)).unwrap();
+        assert_ne!(row.status, "completed");
+        let why = format!("{:?}", row.escalation);
+        assert!(
+            why.contains("no primitive action named repos.erase"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_flow_asking_for_the_ceiling_of_any_source_reads_the_ceiling_and_says_so() {
+        // (parameter, ceiling, what the note calls the rows, seeds ceiling + 1 rows)
+        let cases: [(&str, usize, &str, &str); 3] = [
+            (
+                "run_rows",
+                RUN_ROWS,
+                "runs",
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                    project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                    graph, accepted, outputs, created_at, updated_at)
+                 SELECT 'wf-seed-' || i, 'adl.plan', 1, 'D' || i, 'proj-1', 'c-' || i,
+                    'completed', 0, 0, 0, '{}', '[]', '{}', '{}',
+                    '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z' FROM n",
+            ),
+            (
+                "note_rows",
+                NOTE_ROWS,
+                "thread notes",
+                "INSERT INTO orc_messages (message_id, channel, direction, project_id, kind, body,
+                    state, created_at)
+                 SELECT 'm-' || i, 'thread:t-1', 'in', 'proj-1', 'note', '{\"text\":\"note\"}',
+                    'sent', '2026-12-18T00:00:00Z' FROM n",
+            ),
+            (
+                "link_rows",
+                LINK_ROWS,
+                "linked issues",
+                "INSERT INTO issue_links (thread_id, project_id, issue_ref, blocked_by_project_id,
+                    state, created_at, updated_at)
+                 SELECT 't-' || i, 'proj-1', 'I-' || i, 'proj-2', 'open',
+                    '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z' FROM n",
+            ),
+        ];
+        for (param, ceiling, what, seed) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let wfs = open_wfs(&dir);
+            wfs.tx(|tx| {
+                tx.execute(
+                    &format!(
+                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) {seed}"
+                    ),
+                    [i64::try_from(ceiling + 1).unwrap()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            // A flow asking for more is refused when it loads.
+            let text = edited(|f| f["stages"][1]["params"][param] = json!(ceiling));
+            let id = start(&wfs, &text, json!({"question": OVERVIEW_QUESTION}));
+            let row = finish(&wfs, &id);
+            let notes = row.outputs["read"]["notes"].to_string();
+            assert!(
+                notes.contains(&format!("Searched the newest {ceiling} {what} only.")),
+                "{param}: {notes}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_run_records_the_trigger_checked_not_the_one_in_its_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        let id = start(
+            &wfs,
+            SAMPLE,
+            json!({"question": "Is it done?", "trigger": "project-added"}),
+        );
+        let row = finish(&wfs, &id);
+        assert_eq!(row.params["input"]["trigger"], "person-request");
+        assert_eq!(row.params["input"]["flow_version"], "3.1.4");
+    }
+
+    #[test]
+    fn an_earlier_status_run_under_any_id_is_left_out_of_every_read() {
+        for own in OWN_IDS {
+            let c = scratch_db();
+            // Two runs of the same issue: the older would be a replaced run, the newer a run
+            // to report, and both have an event.
+            c.execute_batch(&format!(
+                "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-s1','{own}','status-x','p1','failed',4,NULL,'2026-12-17T10:00:00Z');
+                 INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-s2','{own}','status-x','p1','completed',4,NULL,'2026-12-18T10:00:00Z');"
+            ))
+            .unwrap();
+            for id in ["wf-s1", "wf-s2"] {
+                c.execute(
+                    "INSERT INTO outbox (event_type, payload, created_at) VALUES ('WORKFLOW.STAGE.COMPLETED', ?1, '2026-12-18T10:00:00Z')",
+                    [json!({"projectId": "p1", "workflowId": id}).to_string()],
+                )
+                .unwrap();
+            }
+            let ctx = GatherCtx {
+                run_id: "wf-now",
+                project_id: "p1",
+                tokens: &[],
+                rows: GatherParams::CEILINGS,
+            };
+            let (replaced, notes) = replaced_runs(&c, &ctx).unwrap();
+            assert!(
+                replaced.is_empty() && notes.is_empty(),
+                "{own}: {replaced:?}"
+            );
+            let runs = gather_runs(&c, &ctx).unwrap();
+            assert!(runs.sources.is_empty(), "{own}: {:?}", runs.sources);
+            let events = gather_events(&c, &ctx).unwrap();
+            assert!(events.sources.is_empty(), "{own}: {:?}", events.sources);
+        }
+    }
+
+    /// #967 review, item 1: a run is a status run by what it is (a step of its graph is a
+    /// `status.*` action or a status step), whatever id its flow has.
+    #[test]
+    fn a_status_run_under_any_flow_id_is_left_out_of_every_read() {
+        let action = json!([{"kind": "action", "stage_id": "ask", "action": "status.classify",
+                             "params": {}}]);
+        let local = json!([{"kind": "local", "stage_id": "gather", "op": "status_gather"}]);
+        for graph in [action, local] {
+            let c = scratch_db();
+            for (id, status, at) in [
+                ("wf-s1", "failed", "2026-12-17T10:00:00Z"),
+                ("wf-s2", "completed", "2026-12-18T10:00:00Z"),
+            ] {
+                c.execute(
+                    "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id,
+                        status, stage_index, escalation, updated_at, graph)
+                     VALUES (?1, 'sample.status.ask', 'status-x', 'p1', ?2, 1, NULL, ?3, ?4)",
+                    params![id, status, at, graph.to_string()],
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO outbox (event_type, payload, created_at) VALUES ('WORKFLOW.STAGE.COMPLETED', ?1, ?2)",
+                    params![json!({"projectId": "p1", "workflowId": id}).to_string(), at],
+                )
+                .unwrap();
+            }
+            // A run of another kind stays a source.
+            c.execute(
+                "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status,
+                    stage_index, escalation, updated_at, graph)
+                 VALUES ('wf-real', 'adl.feature', 'D1', 'p1', 'running', 1, NULL,
+                    '2026-12-18T09:00:00Z',
+                    '[{\"kind\":\"action\",\"stage_id\":\"find\",\"action\":\"repos.find\"}]')",
+                [],
+            )
+            .unwrap();
+            let ctx = GatherCtx {
+                run_id: "wf-now",
+                project_id: "p1",
+                tokens: &[],
+                rows: GatherParams::CEILINGS,
+            };
+            let (replaced, notes) = replaced_runs(&c, &ctx).unwrap();
+            assert!(replaced.is_empty() && notes.is_empty(), "{replaced:?}");
+            let runs = gather_runs(&c, &ctx).unwrap();
+            assert_eq!(runs.sources.len(), 1, "{:?}", runs.sources);
+            let events = gather_events(&c, &ctx).unwrap();
+            assert!(events.sources.is_empty(), "{:?}", events.sources);
+        }
+    }
+
+    #[test]
+    fn task_rows_is_the_number_of_cards_read() {
+        let c = scratch_db();
+        for i in 0..3 {
+            c.execute(
+                "INSERT INTO tasks VALUES (?1,'decision','wf-1','D1','p1','Pick db','','pending',NULL,1,'2026-12-18T00:00:00Z')",
+                [format!("t-{i}")],
+            )
+            .unwrap();
+        }
+        let ctx = GatherCtx {
+            run_id: "wf-now",
+            project_id: "p1",
+            tokens: &[],
+            rows: GatherParams {
+                task_rows: 1,
+                ..GatherParams::CEILINGS
+            },
+        };
+        let read = gather_tasks(&c, &ctx).unwrap();
+        assert_eq!(read.sources.len(), 1);
+        assert_eq!(
+            read.truncated.as_deref(),
+            Some("Searched the newest 1 cards and decisions only.")
+        );
+    }
+
     #[test]
     fn the_overview_status_check_returns_sourced_claims_without_posting_to_chat() {
         let dir = tempfile::tempdir().unwrap();
@@ -3345,7 +4297,8 @@ mod tests {
             "CREATE TABLE tasks (task_id TEXT, kind TEXT, workflow_id TEXT, issue_id TEXT, project_id TEXT,
                 title TEXT, summary TEXT, state TEXT, resolved_by TEXT, revision INTEGER, updated_at TEXT);
              CREATE TABLE workflows (workflow_id TEXT, definition_id TEXT, issue_id TEXT, project_id TEXT,
-                status TEXT, stage_index INTEGER, escalation TEXT, updated_at TEXT);
+                status TEXT, stage_index INTEGER, escalation TEXT, updated_at TEXT,
+                graph TEXT NOT NULL DEFAULT '[]');
              CREATE TABLE outbox (id INTEGER PRIMARY KEY, event_type TEXT, payload TEXT, created_at TEXT);",
         )
         .unwrap();
@@ -3356,7 +4309,7 @@ mod tests {
     fn a_second_status_question_still_sees_the_project_events() {
         let c = scratch_db();
         c.execute(
-            "INSERT INTO workflows VALUES ('wf-real','adl.feature','D15-1','p1','running',2,NULL,'2026-12-18T09:00:00Z')",
+            "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-real','adl.feature','D15-1','p1','running',2,NULL,'2026-12-18T09:00:00Z')",
             [],
         )
         .unwrap();
@@ -3369,7 +4322,7 @@ mod tests {
         for i in 0..5 {
             let id = format!("wf-status-{i}");
             c.execute(
-                "INSERT INTO workflows VALUES (?1,'status-answer','status-x','p1','completed',4,NULL,'2026-12-18T10:00:00Z')",
+                "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES (?1,'status-answer','status-x','p1','completed',4,NULL,'2026-12-18T10:00:00Z')",
                 [&id],
             )
             .unwrap();
@@ -3385,6 +4338,7 @@ mod tests {
             run_id: "wf-now",
             project_id: "p1",
             tokens: &[],
+            rows: GatherParams::CEILINGS,
         };
         let read = gather_events(&c, &ctx).unwrap();
         assert_eq!(read.sources.len(), 1, "{:?}", read.sources);
@@ -3411,6 +4365,7 @@ mod tests {
             run_id: "wf-now",
             project_id: "p1",
             tokens: &[],
+            rows: GatherParams::CEILINGS,
         };
         let read = gather_tasks(&c, &ctx).unwrap();
         let old = read
@@ -3429,9 +4384,9 @@ mod tests {
     fn runs_keep_the_newest_per_issue_and_say_what_a_wait_is_on() {
         let c = scratch_db();
         c.execute_batch(
-            "INSERT INTO workflows VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-new','adl.feature','D1','p1','waiting',2,NULL,'2026-12-18T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-card','adl.feature','D2','p1','waiting',2,NULL,'2026-12-18T00:00:00Z');
+            "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-new','adl.feature','D1','p1','waiting',2,NULL,'2026-12-18T00:00:00Z');
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-card','adl.feature','D2','p1','waiting',2,NULL,'2026-12-18T00:00:00Z');
              INSERT INTO tasks VALUES ('t1','decision','wf-card','D2','p1','Approve plan','','pending',NULL,1,'2026-12-18T00:00:00Z');",
         )
         .unwrap();
@@ -3439,6 +4394,7 @@ mod tests {
             run_id: "wf-now",
             project_id: "p1",
             tokens: &[],
+            rows: GatherParams::CEILINGS,
         };
         let read = gather_runs(&c, &ctx).unwrap();
         let ids: Vec<_> = read.sources.iter().map(|s| s.source_id.as_str()).collect();
@@ -3528,14 +4484,14 @@ mod tests {
             r.claims.iter().all(|c| c.entity_key != "run:c"),
             "cancelled work is left out"
         );
-        let all = render_answer(&r, "status?");
+        let all = render_answer(&r, "status?", &AnswerParams::CEILINGS);
         assert!(
             all.contains("**Other activity**") && all.contains("title d"),
             "{all}"
         );
         assert!(all.contains("[waiting on: not recorded]"), "{all}");
         r.focus = Some(ClaimBucket::Waiting);
-        let waiting = render_answer(&r, "What's waiting on me?");
+        let waiting = render_answer(&r, "What's waiting on me?", &AnswerParams::CEILINGS);
         assert!(
             waiting.contains("title b") && !waiting.contains("title a"),
             "{waiting}"
@@ -3676,15 +4632,16 @@ mod tests {
     fn events_never_bring_back_a_replaced_run() {
         let c = scratch_db();
         c.execute_batch(
-            "INSERT INTO workflows VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-new','adl.feature','D1','p1','running',2,NULL,'2026-12-18T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-plan','adl.plan','D1','p1','completed',3,NULL,'2026-12-16T00:00:00Z');",
+            "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-new','adl.feature','D1','p1','running',2,NULL,'2026-12-18T00:00:00Z');
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-plan','adl.plan','D1','p1','completed',3,NULL,'2026-12-16T00:00:00Z');",
         )
         .unwrap();
         let ctx = GatherCtx {
             run_id: "wf-now",
             project_id: "p1",
             tokens: &[],
+            rows: GatherParams::CEILINGS,
         };
         let read = gather_runs(&c, &ctx).unwrap();
         assert_eq!(read.superseded, vec!["wf-old".to_owned()]);
@@ -3697,7 +4654,7 @@ mod tests {
         let mut r = reconcile_sources(&[], Vec::new());
         r.focus = Some(ClaimBucket::Waiting);
         r.sources_unread = vec!["workflow runs".into()];
-        let out = render_answer(&r, "What's waiting on me?");
+        let out = render_answer(&r, "What's waiting on me?", &AnswerParams::CEILINGS);
         assert!(
             out.starts_with("Could not read this project's records"),
             "{out}"
@@ -3734,7 +4691,7 @@ mod tests {
         let mut r = reconcile_sources(&sources, vec!["workflow runs".into()]);
         r.focus = Some(ClaimBucket::Waiting);
         r.failed_only = true;
-        let out = render_answer(&r, "Why did the run fail?");
+        let out = render_answer(&r, "Why did the run fail?", &AnswerParams::CEILINGS);
         assert!(out.contains("title a"), "{out}");
         assert!(
             !out.contains("title b") && !out.contains("title c"),
@@ -3828,6 +4785,7 @@ mod tests {
             run_id: "wf-now",
             project_id: "p1",
             tokens: &[],
+            rows: GatherParams::CEILINGS,
         }
     }
 
@@ -3871,10 +4829,10 @@ mod tests {
     fn a_replaced_run_is_said_and_a_cancelled_retry_keeps_the_failure() {
         let c = scratch_db();
         c.execute_batch(
-            "INSERT INTO workflows VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-new','adl.feature','D1','p1','running',2,NULL,'2026-12-18T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-9old','adl.feature','D9','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-9new','adl.feature','D9','p1','cancelled',2,NULL,'2026-12-18T00:00:00Z');",
+            "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-new','adl.feature','D1','p1','running',2,NULL,'2026-12-18T00:00:00Z');
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-9old','adl.feature','D9','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-9new','adl.feature','D9','p1','cancelled',2,NULL,'2026-12-18T00:00:00Z');",
         )
         .unwrap();
         let read = gather_runs(&c, &ctx_all()).unwrap();
@@ -3891,7 +4849,7 @@ mod tests {
         rec.focus = class.focus;
         rec.failed_only = class.failed_only;
         rec.notes = read.notes;
-        let out = render_answer(&rec, "Why did the run fail?");
+        let out = render_answer(&rec, "Why did the run fail?", &AnswerParams::CEILINGS);
         assert!(out.contains("D9 (adl.feature) — failed"), "{out}");
         assert!(!out.contains("Nothing has failed"), "{out}");
         assert!(out.contains("replaced by wf-new"), "{out}");
@@ -3901,19 +4859,19 @@ mod tests {
     fn a_run_replaced_past_the_row_limit_stays_replaced() {
         let c = scratch_db();
         c.execute(
-            "INSERT INTO workflows VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-01-01T00:00:00Z')",
+            "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-01-01T00:00:00Z')",
             [],
         )
         .unwrap();
         for i in 0..RUN_ROWS {
             c.execute(
-                "INSERT INTO workflows VALUES (?1,'adl.feature',?2,'p1','completed',1,NULL,'2026-06-01T00:00:00Z')",
+                "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES (?1,'adl.feature',?2,'p1','completed',1,NULL,'2026-06-01T00:00:00Z')",
                 [format!("wf-{i}"), format!("X{i}")],
             )
             .unwrap();
         }
         c.execute(
-            "INSERT INTO workflows VALUES ('wf-new','adl.feature','D1','p1','running',1,NULL,'2026-12-18T00:00:00Z')",
+            "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-new','adl.feature','D1','p1','running',1,NULL,'2026-12-18T00:00:00Z')",
             [],
         )
         .unwrap();
@@ -3939,7 +4897,7 @@ mod tests {
         let mut rec = reconcile_sources(&read.sources, vec![LOCAL_LINKS_LABEL.into()]);
         rec.focus = Some(ClaimBucket::Waiting);
         rec.failed_only = true;
-        let out = render_answer(&rec, "Why did the run fail?");
+        let out = render_answer(&rec, "Why did the run fail?", &AnswerParams::CEILINGS);
         assert!(out.contains("ISSUE-8 — failed"), "{out}");
         // A state stored in another case is still read as failed.
         let upper = GatheredSource {
@@ -3949,7 +4907,7 @@ mod tests {
         let mut rec = reconcile_sources(&[upper], vec![LOCAL_LINKS_LABEL.into()]);
         rec.focus = Some(ClaimBucket::Waiting);
         rec.failed_only = true;
-        let out = render_answer(&rec, "Why did the run fail?");
+        let out = render_answer(&rec, "Why did the run fail?", &AnswerParams::CEILINGS);
         assert!(out.contains("— FAILED"), "{out}");
     }
 
@@ -4083,7 +5041,7 @@ mod tests {
         let c = scratch_db();
         c.execute_batch(
             "INSERT INTO tasks VALUES ('t-1','decision','wf-1','D1','p1','Pick db','','Pending',NULL,1,'2026-12-01T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-1','adl.feature','D1','p1','waiting',2,NULL,'2026-12-18T00:00:00Z');",
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-1','adl.feature','D1','p1','waiting',2,NULL,'2026-12-18T00:00:00Z');",
         )
         .unwrap();
         let read = gather_tasks(&c, &ctx_all()).unwrap();

@@ -15,6 +15,13 @@ fn db(h: &Harness) -> rusqlite::Connection {
 
 #[test]
 fn a_retried_requirements_answer_reports_the_failed_drive_that_followed_it() {
+    // The requirements engine drives its run whatever the run's id looks like.
+    for run_id in ["req-invoices", "invoice-needs"] {
+        retried_requirements_answer(run_id);
+    }
+}
+
+fn retried_requirements_answer(run_id: &str) {
     let h = Harness::new();
     let wf = h.open();
     let wait = json!({"wait_id":"invoice-users","stage_id":"ask","kind":"question",
@@ -25,18 +32,18 @@ fn a_retried_requirements_answer_reports_the_failed_drive_that_followed_it() {
             "INSERT INTO requirements_runs
             (run_id, workflow_id, engine, remote_run_id, project_id, thread_id, wire_thread_id, origin,
              status, phase, stage, waiting_for, wait, bookmark_token, max_rounds, started_at_ms, updated_at_ms)
-            VALUES ('req-invoices','desktop-requirements','brain','req-invoices','shop','invoices','invoices',
+            VALUES (?2,'desktop-requirements','brain',?2,'shop','invoices','invoices',
              'chat','active','human','ask','human',?1,'saved-token',2,0,0)",
-            [wait.to_string()],
+            [wait.to_string().as_str(), run_id],
         )
         .unwrap();
     db(&h)
         .execute(
-            "INSERT INTO requirements_data(run_id,request) VALUES ('req-invoices','Export invoices')",
-            [],
+            "INSERT INTO requirements_data(run_id,request) VALUES (?1,'Export invoices')",
+            [run_id],
         )
         .unwrap();
-    let answer = json!({"run_id":"req-invoices","wait_id":"invoice-users","choice":"answer",
+    let answer = json!({"run_id":run_id,"wait_id":"invoice-users","choice":"answer",
         "note":"Only the finance team.","command_id":"finance-only"});
     // No kicker: the answer is driven in this call, and Tamma AI is not connected.
     let first = wf
@@ -52,9 +59,7 @@ fn a_retried_requirements_answer_reports_the_failed_drive_that_followed_it() {
     assert_eq!(retried["replayed"], true);
     retried.as_object_mut().unwrap().remove("replayed");
     assert_eq!(retried, first);
-    let saved = wf
-        .requirements_get(json!({"run_id":"req-invoices"}))
-        .unwrap();
+    let saved = wf.requirements_get(json!({"run_id":run_id})).unwrap();
     assert_eq!(saved["answers"].as_array().unwrap().len(), 1, "{saved}");
     assert_eq!(saved["last_error"], first["last_error"]);
 }

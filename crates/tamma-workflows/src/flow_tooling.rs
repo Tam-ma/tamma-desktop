@@ -41,20 +41,28 @@ pub const MAX_INDEX_BYTES: usize = 1 << 20;
 
 const SCHEMA_TEXT: &str = include_str!("../flows/shared-flow.schema.json");
 
-/// The engine version that introduced each feature a definition can use: `kind:<stage kind>`
-/// and `action:<primitive>` here, `trigger:<name>` in [`TRIGGERS`]. A definition must declare at
-/// least the highest one it uses.
-///
-/// Every feature is at 1 today, so `engine_too_low` needs a higher number to show: the `flow`
-/// parameter (a step that starts a flow, #966) is the first that will have its own.
+/// The engine version that introduced each feature a definition can use: `kind:<stage kind>`,
+/// `action:<primitive>`, `field:<name>`, and `trigger_option:<name>` here, `trigger:<name>` in
+/// [`TRIGGERS`]. A definition must declare at least the highest one it uses.
 const FEATURES: &[(&str, u32)] = &[
     ("kind:action", 1),
     ("action:repos.find", 1),
     ("action:repos.record", 1),
     ("action:repos.report", 1),
+    ("action:processes.list", 2),
+    ("action:processes.stop", 2),
+    ("action:processes.report", 2),
     ("action:worktree.status", 1),
     ("action:worktree.reuse", 1),
     ("action:worktree.create", 1),
+    ("action:status.classify", 2),
+    ("action:status.gather", 2),
+    ("action:status.reconcile", 2),
+    ("action:status.answer", 2),
+    ("action:status.fix_stale", 2),
+    ("field:deliverable", 2),
+    ("field:needs_project_folder", 2),
+    ("trigger_option:each_start_runs", 2),
 ];
 
 /// A code floor on one parameter: a flow may ask for at most `max`.
@@ -79,10 +87,80 @@ const FIND_FLOORS: &[Floor] = &[
     },
 ];
 
+const PROCESSES_LIST_FLOORS: &[Floor] = &[Floor {
+    param: "max_processes",
+    max: crate::processes::CEILINGS.max_processes as u64,
+}];
+
+const PROCESSES_STOP_FLOORS: &[Floor] = &[
+    Floor {
+        param: "grace_ms",
+        max: crate::processes::CEILINGS.grace_ms,
+    },
+    Floor {
+        param: "kill_confirm_ms",
+        max: crate::processes::CEILINGS.kill_confirm_ms,
+    },
+    Floor {
+        param: "unverifiable_max_age_ms",
+        max: crate::processes::CEILINGS.unverifiable_max_age_ms,
+    },
+    Floor {
+        param: "max_passes",
+        max: crate::processes::CEILINGS.passes as u64,
+    },
+    Floor {
+        param: "total_wait_ms",
+        max: crate::processes::CEILINGS.total_stop_ms,
+    },
+];
+
+const GATHER_FLOORS: &[Floor] = &[
+    Floor {
+        param: "task_rows",
+        max: crate::status_answer::GatherParams::CEILINGS.task_rows as u64,
+    },
+    Floor {
+        param: "run_rows",
+        max: crate::status_answer::GatherParams::CEILINGS.run_rows as u64,
+    },
+    Floor {
+        param: "event_rows",
+        max: crate::status_answer::GatherParams::CEILINGS.event_rows as u64,
+    },
+    Floor {
+        param: "note_rows",
+        max: crate::status_answer::GatherParams::CEILINGS.note_rows as u64,
+    },
+    Floor {
+        param: "link_rows",
+        max: crate::status_answer::GatherParams::CEILINGS.link_rows as u64,
+    },
+];
+
+const ANSWER_FLOORS: &[Floor] = &[
+    Floor {
+        param: "max_gather_loops",
+        max: crate::status_answer::AnswerParams::CEILINGS.max_gather_loops as u64,
+    },
+    Floor {
+        param: "max_claims_per_section",
+        max: crate::status_answer::AnswerParams::CEILINGS.max_claims_per_section as u64,
+    },
+    Floor {
+        param: "max_claim_chars",
+        max: crate::status_answer::AnswerParams::CEILINGS.max_claim_chars as u64,
+    },
+];
+
 /// The floors of the primitive `action`.
 pub fn floors(action: &str) -> &'static [Floor] {
     match action {
         "repos.find" => FIND_FLOORS,
+        "processes.list" => PROCESSES_LIST_FLOORS,
+        "processes.stop" => PROCESSES_STOP_FLOORS,
+        "status.gather" => GATHER_FLOORS,
+        "status.answer" => ANSWER_FLOORS,
         _ => &[],
     }
 }
@@ -95,10 +173,61 @@ const INPUTS: &[(&str, Inputs)] = &[
     ("repos.find", find_inputs),
     ("repos.record", record_inputs),
     ("repos.report", report_inputs),
+    ("processes.list", processes_list_inputs),
+    ("processes.stop", processes_stop_inputs),
+    ("processes.report", processes_report_inputs),
+    ("status.classify", empty_inputs),
+    ("status.gather", gather_inputs),
+    ("status.reconcile", empty_inputs),
+    ("status.answer", answer_inputs),
+    ("status.fix_stale", empty_inputs),
     ("worktree.status", status_inputs),
     ("worktree.reuse", reuse_inputs),
     ("worktree.create", create_inputs),
 ];
+
+fn empty_inputs() -> Value {
+    json!({"type": "object", "additionalProperties": false})
+}
+
+fn gather_inputs() -> Value {
+    let c = crate::status_answer::GatherParams::CEILINGS;
+    let min = crate::status_answer::MIN_ROWS;
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["task_rows", "run_rows", "event_rows", "note_rows", "link_rows"],
+        "properties": {
+            "task_rows": {"type": "integer", "minimum": min, "maximum": c.task_rows,
+                          "description": "Most task rows read from the project store, newest first."},
+            "run_rows": {"type": "integer", "minimum": min, "maximum": c.run_rows,
+                         "description": "Most workflow run rows read from the project store, newest first."},
+            "event_rows": {"type": "integer", "minimum": min, "maximum": c.event_rows,
+                           "description": "Most recent event rows read from the project store."},
+            "note_rows": {"type": "integer", "minimum": min, "maximum": c.note_rows,
+                          "description": "Most recent thread notes read for the project."},
+            "link_rows": {"type": "integer", "minimum": min, "maximum": c.link_rows,
+                          "description": "Most linked issue or pull request rows read for the project."},
+        },
+    })
+}
+
+fn answer_inputs() -> Value {
+    let c = crate::status_answer::AnswerParams::CEILINGS;
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["max_gather_loops", "max_claims_per_section", "max_claim_chars"],
+        "properties": {
+            "max_gather_loops": {"type": "integer", "minimum": 0, "maximum": c.max_gather_loops,
+                                 "description": "Most times the answer step may send the run back to gather more sources."},
+            "max_claims_per_section": {"type": "integer", "minimum": 1, "maximum": c.max_claims_per_section,
+                                       "description": "Most claims listed in each section of the reply."},
+            "max_claim_chars": {"type": "integer", "minimum": crate::status_answer::MIN_CLAIM_CHARS, "maximum": c.max_claim_chars,
+                                "description": "Longest single claim line in characters, after redaction."},
+        },
+    })
+}
 
 fn find_inputs() -> Value {
     let caps = tamma_git::repos::FLOORS;
@@ -139,6 +268,84 @@ fn record_inputs() -> Value {
 }
 
 fn report_inputs() -> Value {
+    json!({"type": "object", "additionalProperties": false})
+}
+
+fn processes_list_inputs() -> Value {
+    let caps = crate::processes::CEILINGS;
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kinds", "max_processes"],
+        "properties": {
+            "kinds": {
+                "type": "array",
+                "description": "The kinds of recorded long-lived processes to include.",
+                "items": {"enum": ["preview", "browser", "test_runner"]},
+            },
+            "max_processes": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": caps.max_processes,
+                "description": "The most recorded processes to list in one pass.",
+            },
+        },
+    })
+}
+
+fn processes_stop_inputs() -> Value {
+    let caps = crate::processes::CEILINGS;
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "grace_ms",
+            "kill_after_grace",
+            "kill_confirm_ms",
+            "unverifiable_max_age_ms",
+            "max_passes",
+            "total_wait_ms"
+        ],
+        "properties": {
+            "grace_ms": {
+                "type": "integer",
+                "minimum": crate::processes::MIN_GRACE_MS,
+                "maximum": caps.grace_ms,
+                "description": "How long to wait after asking a process to end before ending it, in milliseconds.",
+            },
+            "kill_after_grace": {
+                "type": "boolean",
+                "description": "Whether to end a process that is still running after the grace period.",
+            },
+            "kill_confirm_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": caps.kill_confirm_ms,
+                "description": "How long to wait for a forced stop to take effect, in milliseconds.",
+            },
+            "unverifiable_max_age_ms": {
+                "type": "integer",
+                "minimum": crate::processes::MIN_UNVERIFIABLE_AGE_MS,
+                "maximum": caps.unverifiable_max_age_ms,
+                "description": "How long an unverifiable record may stay open before closing unsignalled, in milliseconds.",
+            },
+            "max_passes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": caps.passes,
+                "description": "How many list-and-stop passes one step may run.",
+            },
+            "total_wait_ms": {
+                "type": "integer",
+                "minimum": crate::processes::MIN_GRACE_MS,
+                "maximum": caps.total_stop_ms,
+                "description": "The longest all waits in one stop step may take together, in milliseconds.",
+            },
+        },
+    })
+}
+
+fn processes_report_inputs() -> Value {
     json!({"type": "object", "additionalProperties": false})
 }
 
@@ -193,6 +400,18 @@ pub fn features() -> BTreeMap<String, u32> {
 /// The lowest engine that has every feature `doc` uses, by the table `features`.
 pub fn min_engine_with(features: &BTreeMap<String, u32>, doc: &Value) -> u32 {
     let stages = doc["stages"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let top_fields = [
+        doc.get("deliverable")
+            .map(|_| "field:deliverable".to_owned()),
+        doc.get("needs_project_folder")
+            .map(|_| "field:needs_project_folder".to_owned()),
+    ];
+    let trigger_opts = doc["triggers"]
+        .as_object()
+        .into_iter()
+        .flat_map(|t| t.values())
+        .filter(|rule| rule.get("each_start_runs").is_some())
+        .map(|_| "trigger_option:each_start_runs".to_owned());
     stages
         .iter()
         .flat_map(|s| {
@@ -208,6 +427,8 @@ pub fn min_engine_with(features: &BTreeMap<String, u32>, doc: &Value) -> u32 {
                 .into_iter()
                 .flat_map(|t| t.keys().map(|name| format!("trigger:{name}"))),
         )
+        .chain(top_fields.into_iter().flatten())
+        .chain(trigger_opts)
         .filter_map(|f| features.get(&f).copied())
         .fold(1, u32::max)
 }
@@ -427,8 +648,10 @@ impl Bump {
 }
 
 /// The bump going from `old` to `new` needs. Major: a step id gone, a kept step's action
-/// changed, kept steps reordered, or a trigger gone. Minor: a step or trigger added, a higher
-/// engine, or a change to the flows it starts. Anything else: patch.
+/// changed, kept steps reordered, a trigger gone, `deliverable` changed or removed,
+/// `needs_project_folder` tightened (`false` -> `true`), or `each_start_runs` changed on a kept
+/// trigger. Minor: a step or trigger added, `deliverable` added, `needs_project_folder` relaxed
+/// (`true` -> `false`), a higher engine, or a change to the flows it starts. Anything else: patch.
 pub fn needed_bump(old: &SharedFlow, new: &SharedFlow) -> Bump {
     let steps = |f: &SharedFlow| -> Vec<(String, String)> {
         f.stages
@@ -453,11 +676,29 @@ pub fn needed_bump(old: &SharedFlow, new: &SharedFlow) -> Bump {
         .filter(|(id, _)| was_ids.contains(id.as_str()))
         .collect();
     let trigger_gone = old.triggers.keys().any(|t| !new.triggers.contains_key(t));
-    if kept_was.len() < was.len() || kept_was != kept_now || trigger_gone {
+    let deliverable_changed_or_removed =
+        old.deliverable.is_some() && old.deliverable != new.deliverable;
+    let folder_tightened = !old.needs_project_folder && new.needs_project_folder;
+    let each_start_runs_changed = old.triggers.iter().any(|(name, old_rule)| {
+        new.triggers
+            .get(name)
+            .is_some_and(|new_rule| old_rule.each_start_runs != new_rule.each_start_runs)
+    });
+    if kept_was.len() < was.len()
+        || kept_was != kept_now
+        || trigger_gone
+        || deliverable_changed_or_removed
+        || folder_tightened
+        || each_start_runs_changed
+    {
         return Bump::Major;
     }
     let added = now.len() > was.len() || new.triggers.len() > old.triggers.len();
+    let deliverable_added = old.deliverable.is_none() && new.deliverable.is_some();
+    let folder_relaxed = old.needs_project_folder && !new.needs_project_folder;
     if added
+        || deliverable_added
+        || folder_relaxed
         || new.requires.engine.0 > old.requires.engine.0
         || new.requires.flows != old.requires.flows
     {
@@ -779,6 +1020,7 @@ impl std::fmt::Display for Problem {
             "more" => "there are more problems than these",
             "trigger" => "a trigger has a name that nothing fires",
             "step_twice" => "a step is named twice",
+            "deliverable" => "the deliverable is not a step",
             "outcome" => "a trigger counts an outcome the last step never gives",
             "flow_undeclared" => "a step starts a flow that requires.flows does not list",
             "flow_unused" => "requires.flows lists a flow no step starts",
@@ -808,6 +1050,15 @@ pub struct Reading {
 /// Reads one definition and runs every check that needs nothing but the definition. The app's
 /// loader and `tamma flow check` both use this, so they never disagree.
 pub fn read_definition(doc: &Value, features: &BTreeMap<String, u32>) -> Reading {
+    read_definition_for_engine(doc, features, ENGINE_API_VERSION)
+}
+
+/// [`read_definition`] as an engine of version `this_engine` would.
+pub fn read_definition_for_engine(
+    doc: &Value,
+    features: &BTreeMap<String, u32>,
+    this_engine: u32,
+) -> Reading {
     let problem =
         |code: &'static str, at: Option<String>, needs: Option<String>| Problem { code, at, needs };
     let capped = |mut problems: Vec<Problem>| {
@@ -825,7 +1076,7 @@ pub fn read_definition(doc: &Value, features: &BTreeMap<String, u32>) -> Reading
     let declared = doc["requires"]["engine"]
         .as_str()
         .and_then(|e| EngineAtLeast::try_from(e.to_owned()).ok());
-    if let Some(engine) = declared.filter(|e| e.0 > ENGINE_API_VERSION) {
+    if let Some(engine) = declared.filter(|e| e.0 > this_engine) {
         let needs = Some(String::from(engine));
         return stopped(vec![problem("engine_too_new", None, needs)]);
     }
@@ -877,6 +1128,11 @@ pub fn read_definition(doc: &Value, features: &BTreeMap<String, u32>) -> Reading
                 .difference(&floored)
                 .map(|at| problem("inputs", Some(format!("{base}{at}")), None)),
         );
+    }
+    if let Some(deliverable) = doc["deliverable"].as_str() {
+        if !step_ids.contains(&Some(deliverable)) {
+            out.push(problem("deliverable", Some("/deliverable".into()), None));
+        }
     }
     let need = min_engine_with(features, doc);
     if declared.is_some_and(|d| d.0 < need) {
@@ -1155,6 +1411,8 @@ mod tests {
             title: "Sample",
             description: "A made-up step.",
             outcomes: &[],
+            after: &[],
+            needs_own_run: false,
         });
     }
 }

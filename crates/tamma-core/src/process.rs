@@ -27,6 +27,8 @@ pub struct Cmd {
     action: Option<&'static str>,
     fold: bool,
     runs: Option<(String, Vec<String>)>,
+    /// Started leading a process group of its own (`process_group(0)`).
+    leads_group: bool,
 }
 
 impl Cmd {
@@ -36,6 +38,7 @@ impl Cmd {
             action: None,
             fold: false,
             runs: None,
+            leads_group: false,
         }
     }
 
@@ -123,6 +126,7 @@ impl Cmd {
     #[cfg(unix)]
     pub fn process_group(&mut self, pgroup: i32) -> &mut Cmd {
         std::os::unix::process::CommandExt::process_group(&mut self.inner, pgroup);
+        self.leads_group = pgroup == 0;
         self
     }
 
@@ -174,6 +178,31 @@ impl Cmd {
     pub fn spawn_retrying(&mut self) -> io::Result<Child> {
         self.record();
         crate::spawn_retry::SpawnRetry::spawn_retrying(&mut self.inner)
+    }
+
+    /// [`Self::spawn`] for a program that outlives this call: recorded for the run on this
+    /// thread right after it starts ([`crate::long_lived::started`]). Hold the [`Recorded`] as
+    /// long as the program runs.
+    ///
+    /// [`Recorded`]: crate::long_lived::Recorded
+    pub fn spawn_long_lived(
+        &mut self,
+        kind: crate::long_lived::LongLived,
+    ) -> io::Result<(Child, crate::long_lived::Recorded)> {
+        let child = self.spawn()?;
+        let recorded = crate::long_lived::started(kind, child.id(), self.leads_group);
+        Ok((child, recorded))
+    }
+
+    /// [`Self::spawn_retrying`] for a program that outlives this call, recorded like
+    /// [`Self::spawn_long_lived`].
+    pub fn spawn_retrying_long_lived(
+        &mut self,
+        kind: crate::long_lived::LongLived,
+    ) -> io::Result<(Child, crate::long_lived::Recorded)> {
+        let child = self.spawn_retrying()?;
+        let recorded = crate::long_lived::started(kind, child.id(), self.leads_group);
+        Ok((child, recorded))
     }
 
     /// Records the act, then [`crate::spawn_retry::SpawnRetry::output_retrying`].

@@ -107,6 +107,8 @@ pub fn plain_label(key: &str) -> Option<&'static str> {
         "mcp.servers.read" => "See the tool servers you added and their tools",
         "mcp.servers.call" => "Ask Tamma to use a tool on a server you added",
         "mcp.server.start" => "Start a tool server you added",
+        "project.processes.list" => "List the programs Tamma started for a project",
+        "process.stop.recorded" => "Stop programs Tamma started that its ended runs left behind",
         "fs.delete" => "Delete a file Git can bring back",
         "git.commit" => "Commit changes to the run's own branch",
         "lawh.publish.own" => "Publish a page to your own local notebook",
