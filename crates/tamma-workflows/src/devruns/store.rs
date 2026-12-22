@@ -794,6 +794,21 @@ pub struct Facts {
     /// cleared on recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_data: Option<serde_json::Value>,
+    /// Active provider session for the current coding round + routing role so same-role,
+    /// same-model stages within one coding round continue the same session without re-reading
+    /// files. Always ignored by reviews and cleared when a new round begins or a turn fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_session: Option<RoundCodingSession>,
+}
+
+/// Provider session kept across non-review coding stages of the same round and routing role.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundCodingSession {
+    pub round: u32,
+    pub routing_role: String,
+    pub account_id: String,
+    pub model: String,
+    pub native_thread_id: String,
 }
 
 /// Persistent restore journal for in-place base verification. Every entry stores the pre-swap

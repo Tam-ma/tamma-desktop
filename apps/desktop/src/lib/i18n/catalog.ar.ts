@@ -533,6 +533,7 @@ export const ar: Record<MessageKey, string> = {
   "decision.recommended": "موصى به",
   "decision.decidedBy": "حسمه {who} عبر {surface} في {time}",
   "decision.ack": "أفهم أن هذا الإجراء لا يمكن الموافقة عليه تلقائيًا وأنني أحسمه بنفسي.",
+  "decision.ackHint": "حدّد مربع التأكيد أعلاه لإرسال إجاباتك.",
   "decision.voteIn": "اختر خيارًا للتصويت.",
   "decision.voteThenLock": "اختر خيارًا ثم سجّل قرارك.",
   "decision.confirmToRecord": "أكّد لحفظ إجابتك.",

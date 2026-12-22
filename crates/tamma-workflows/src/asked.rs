@@ -1413,6 +1413,25 @@ pub fn criteria_asks(document: &str) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
+/// Asked item ids (`ASK-n`) cited under `## Checks a person must run` in `document` whose
+/// recorded check passes [`crate::completion::is_eligible_person_check`] AND whose actual ask
+/// quote in `ledger` passes [`crate::completion::is_pure_external_ask_quote`]. Fails closed on
+/// misclassified repo-implementable asks and mixed repo+external asks.
+pub fn eligible_person_check_asks(ledger: &Ledger, document: &str) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for check in crate::requirements::stages::parsed_person_checks(document) {
+        for ask_id in check.asks {
+            let Some(item) = ledger.items.iter().find(|i| i.id == ask_id && i.live()) else {
+                continue;
+            };
+            if crate::completion::is_pure_external_ask_quote(&item.quote, &check.dependency) {
+                ids.insert(ask_id);
+            }
+        }
+    }
+    ids
+}
+
 /// The live items `text` names neither directly nor through an acceptance criterion that
 /// delivers them (`criteria` from [`criteria_asks`]).
 pub fn uncovered<'a>(
@@ -1534,25 +1553,40 @@ pub fn document_violations(
     }
     if covers {
         let criteria = requirements.map(criteria_asks).unwrap_or_default();
-        out.extend(uncovered(ledger, &text, &criteria).into_iter().map(|item| {
-            Violation::new(
-                MISSING,
-                String::new(),
-                format!(
-                    "nothing in the document delivers {}. Name {} (or an acceptance criterion that lists it) in the task or test that delivers it.",
-                    item.line(),
-                    item.id
-                ),
-                true,
-            )
-        }));
+        let manual = requirements
+            .map(|doc| eligible_person_check_asks(ledger, doc))
+            .unwrap_or_default();
+        let delivered_by_criteria: BTreeSet<&str> =
+            criteria.values().flatten().map(String::as_str).collect();
+        out.extend(
+            uncovered(ledger, &text, &criteria)
+                .into_iter()
+                .filter(|item| {
+                    // Purely person-only external checks recorded in requirements never require a
+                    // coding task in the plan.
+                    !(manual.contains(item.id.as_str())
+                        && !delivered_by_criteria.contains(item.id.as_str()))
+                })
+                .map(|item| {
+                    Violation::new(
+                        MISSING,
+                        String::new(),
+                        format!(
+                            "nothing in the document delivers {}. Name {} (or an acceptance criterion that lists it) in the task or test that delivers it.",
+                            item.line(),
+                            item.id
+                        ),
+                        true,
+                    )
+                }),
+        );
     }
     out
 }
 
 /// What a requirements document does wrong with the asked items: each live item with no
-/// criterion that lists it, and each one its out of scope list or any sentence says is not
-/// delivered. `(item, what the document says instead)`.
+/// criterion (or eligible person check) that lists it, and each one its out of scope list or
+/// any sentence says is not delivered. `(item, what the document says instead)`.
 pub fn requirements_problems<'a>(
     ledger: &'a Ledger,
     document: &str,
@@ -1560,7 +1594,13 @@ pub fn requirements_problems<'a>(
 ) -> Vec<(&'a Item, String)> {
     let mut problems = contradictions(ledger, document, out_of_scope);
     let criteria = criteria_asks(document);
-    let delivered: BTreeSet<&str> = criteria.values().flatten().map(String::as_str).collect();
+    let manual = eligible_person_check_asks(ledger, document);
+    let delivered: BTreeSet<&str> = criteria
+        .values()
+        .flatten()
+        .map(String::as_str)
+        .chain(manual.iter().map(String::as_str))
+        .collect();
     for item in ledger.live() {
         if !delivered.contains(item.id.as_str()) && !problems.iter().any(|(i, _)| i.id == item.id) {
             problems.push((item, "no acceptance criterion delivers it".to_owned()));

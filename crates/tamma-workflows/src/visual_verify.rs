@@ -7461,6 +7461,8 @@ impl Workflows {
         //    end-to-end on the live page — even when configured interactions also ran.
         let mut flow_summary: Option<String> = None;
         let mut flow_no_flow = false;
+        let mut flow_inconclusive = false;
+        let mut flow_skipped_reason: Option<String> = None;
         if let Some(ctx_text) = interactive_flow_context.filter(|s| !s.trim().is_empty()) {
             let mut flow_state = InteractiveFlowState {
                 governed_actions: &mut governed_actions,
@@ -7490,6 +7492,8 @@ impl Workflows {
             )?;
             flow_summary = outcome.summary;
             flow_no_flow = outcome.no_flow;
+            flow_inconclusive = outcome.inconclusive;
+            flow_skipped_reason = outcome.inconclusive_reason;
         }
 
         deduplicate_findings(&mut findings);
@@ -7525,7 +7529,7 @@ impl Workflows {
                 executed_count: None,
             },
             interactions: CheckStatus {
-                passed: interaction_failures == 0,
+                passed: interaction_failures == 0 && !flow_inconclusive,
                 issue_count: interaction_failures,
                 measured_count: None,
                 executed_count: Some(interactions_executed),
@@ -7540,15 +7544,19 @@ impl Workflows {
         let has_blocking = findings
             .iter()
             .any(|f| f.severity == "blocking" && !f.accepted);
-        // `no_flow` means the interactive flow was not verified (unverified, not pass, not
-        // blocking): never report `passed: true` for a `no_flow` ending.
-        let passed = checks.all_passed() && !has_blocking && !flow_no_flow;
+        // `no_flow` and `inconclusive` mean the interactive flow was not verified (not done, not
+        // pass, not blocking): never report `passed: true` and never ask the person to "Accept
+        // blocking screen check findings?" for an unfinished check.
+        let passed = checks.all_passed() && !has_blocking && !flow_no_flow && !flow_inconclusive;
         let blocking_count = findings
             .iter()
             .filter(|f| f.severity == "blocking" && !f.accepted)
             .count();
         let summary = if passed {
             "App screens passed visual checks.".to_owned()
+        } else if flow_inconclusive && !has_blocking {
+            "App screen checks completed; interactive UI flow check did not finish (not done)."
+                .to_owned()
         } else if flow_no_flow && !has_blocking {
             "App screen checks completed; interactive UI flow was unverified (no_flow).".to_owned()
         } else if blocking_count == 1 {
@@ -7580,7 +7588,7 @@ impl Workflows {
             design_checks: Vec::new(),
             flow_summary,
             flow_no_flow,
-            flow_skipped_reason: None,
+            flow_skipped_reason,
         })
     }
 
@@ -7689,15 +7697,15 @@ impl Workflows {
             });
             let data = tamma_core::redact::redact(&turn_payload.to_string());
             let mut prompt = format!("{FLOW_VERIFY_PROMPT}\n\nState:\n{data}");
-            let mut retried_non_json = false;
+            let mut retried_turn = false;
             let parsed = loop {
                 // Advisory turn matching `engine.rs` (`size_fix_round`): `cwd: None`, default
                 // approval policy, per-turn stateless `workflow_id`, and `forget_turn` prevent the
                 // turn from accessing repo files or accumulating unbounded multi-turn session
                 // history while reading untrusted page content. `allowed_tools: None` avoids
                 // failing closed (`restrictions_unenforced`) on drivers without native tool
-                // allowlists (Codex, ACP), and any reply containing tool calls is rejected below as
-                // inconclusive.
+                // allowlists (Codex, ACP), and any reply containing tool calls is retried once
+                // before reporting the check as not done.
                 let call_seq = NEXT_FLOW_CALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let turn_key = format!("{}:{stage_id}:flow:{turn}:{call_seq:x}", wf.workflow_id);
                 let req = crate::ports::ChatRequest {
@@ -7727,6 +7735,10 @@ impl Workflows {
                 let reply = match reply_res {
                     ChatTimeoutResult::Replied(Ok(r)) => r,
                     ChatTimeoutResult::Replied(Err(err)) => {
+                        if !retried_turn {
+                            retried_turn = true;
+                            continue;
+                        }
                         verdict = Some(FlowVerdict::Inconclusive(format!(
                             "flow planner chat error: {}",
                             scrub_text(&err.message)
@@ -7747,6 +7759,13 @@ impl Workflows {
                     }
                 };
                 if !reply.tool_calls.is_empty() {
+                    if !retried_turn {
+                        retried_turn = true;
+                        prompt = format!(
+                            "{prompt}\n\nDo not invoke tools. Reply with JSON ONLY matching one of the allowed response shapes above."
+                        );
+                        continue;
+                    }
                     verdict = Some(FlowVerdict::Inconclusive(
                         "flow planner returned tool calls instead of JSON actions".to_owned(),
                     ));
@@ -7755,8 +7774,8 @@ impl Workflows {
                 if let Some(parsed) = extract_flow_turn_reply(&reply.text) {
                     break Some(parsed);
                 }
-                if !retried_non_json {
-                    retried_non_json = true;
+                if !retried_turn {
+                    retried_turn = true;
                     prompt = format!(
                         "{prompt}\n\nYour previous reply was not valid JSON. Reply with JSON ONLY matching one of the allowed response shapes above — no prose, no explanation, and no tool calls."
                     );
@@ -8065,25 +8084,33 @@ impl Workflows {
             }
             FlowVerdict::Failed => {}
             FlowVerdict::Inconclusive(reason) => {
-                // Inconclusive is NEVER a pass: emit a blocking "not verified" finding on
-                // `interactions` (which a person can explicitly accept via `accept_findings`).
-                *state.interaction_failures += 1;
+                // An unfinished/inconclusive check is NOT a product defect finding: report it as
+                // not done (warning, non-blocking) so the person is never asked to "Accept
+                // blocking screen check findings?" for an incomplete flow planner reply.
                 push_finding(
                     state.findings,
                     "interactions",
-                    "blocking",
-                    format!("[flow] primary UI flow not verified (inconclusive: {reason})"),
+                    "warning",
+                    format!("[flow] primary UI flow check not done (inconclusive: {reason})"),
                 );
                 let note = match last_summary.take() {
-                    Some(prev) => format!("Inconclusive ({reason}): {prev}"),
-                    None => format!("Inconclusive ({reason})."),
+                    Some(prev) => format!("Not done (inconclusive: {reason}): {prev}"),
+                    None => format!("Not done (inconclusive: {reason})."),
                 };
                 last_summary = Some(note);
+                return Ok(FlowCheckOutcome {
+                    summary: last_summary,
+                    no_flow: false,
+                    inconclusive: true,
+                    inconclusive_reason: Some(format!("inconclusive: {reason}")),
+                });
             }
         }
         Ok(FlowCheckOutcome {
             summary: last_summary,
             no_flow,
+            inconclusive: false,
+            inconclusive_reason: None,
         })
     }
 }
@@ -8091,6 +8118,8 @@ impl Workflows {
 struct FlowCheckOutcome {
     summary: Option<String>,
     no_flow: bool,
+    inconclusive: bool,
+    inconclusive_reason: Option<String>,
 }
 
 enum ChatTimeoutResult {
@@ -13915,20 +13944,27 @@ mod rev580r6 {
                 res.findings
             );
             assert!(
-                res.blocks_completion,
-                "{label}: inconclusive flow must block completion until fixed or accepted"
+                !res.blocks_completion,
+                "{label}: unfinished/inconclusive flow must report not done without blocking completion"
             );
             assert!(
                 !res.checks.interactions.passed,
                 "{label}: interactions check must not pass"
             );
             assert!(
-                res.findings.iter().any(|f| f.severity == "blocking"
+                res.findings.iter().any(|f| f.severity == "warning"
                     && f.check == "interactions"
                     && f.message.contains("inconclusive")
                     && f.message.contains(expected_reason)),
-                "{label}: expected blocking inconclusive finding mentioning {expected_reason:?}, got {:?}",
+                "{label}: expected warning inconclusive finding mentioning {expected_reason:?}, got {:?}",
                 res.findings
+            );
+            assert!(
+                res.flow_skipped_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains(expected_reason)),
+                "{label}: expected flow_skipped_reason mentioning {expected_reason:?}, got {:?}",
+                res.flow_skipped_reason
             );
             let brief = format_review_brief(res);
             assert!(
@@ -13960,19 +13996,21 @@ mod rev580r6 {
             assert_inconclusive(&res, "chat_error", "chat error");
         }
 
-        // 2. Stray tool call reply
+        // 2. Stray tool call reply (retried once, then reported not done)
         {
             let chat = crate::ports::ScriptedChat::new();
-            chat.push(crate::ports::ChatReply {
-                text: r#"{"done":true,"passed":true}"#.into(),
-                tool_calls: vec![crate::ports::ToolCall {
-                    tool: "workflow.status".into(),
-                    args: json!({}),
-                }],
-                provider_instance_id: Some("scripted".into()),
-                output_tokens: 10,
-                models: Default::default(),
-            });
+            for _ in 0..2 {
+                chat.push(crate::ports::ChatReply {
+                    text: r#"{"done":true,"passed":true}"#.into(),
+                    tool_calls: vec![crate::ports::ToolCall {
+                        tool: "workflow.status".into(),
+                        args: json!({}),
+                    }],
+                    provider_instance_id: Some("scripted".into()),
+                    output_tokens: 10,
+                    models: Default::default(),
+                });
+            }
             let (_tmp, wf_svc, row, artifacts, _fake) = make_wf(chat.clone());
             let broker_handle = wf_svc.resolve_headless_broker().unwrap();
             let res = wf_svc
@@ -13994,10 +14032,10 @@ mod rev580r6 {
             assert_inconclusive(&res, "tool_calls", "tool calls");
             // Advisory turn checks (Finding 5): cwd is None, default policy, forget_turn called.
             let calls = chat.calls();
-            assert_eq!(calls.len(), 1);
+            assert_eq!(calls.len(), 2);
             assert_eq!(calls[0].cwd, None);
             assert_eq!(calls[0].approval_policy, Default::default());
-            assert_eq!(chat.forgotten().len(), 1);
+            assert_eq!(chat.forgotten().len(), 2);
         }
 
         // 3. Non-JSON / prose reply (exact reviewer probe case)
@@ -14239,18 +14277,19 @@ mod rev580r6 {
                 )
                 .unwrap();
             assert_eq!(chat.calls().len(), 0, "expired deadline must not call chat");
-            assert_eq!(fails, 1);
+            assert_eq!(fails, 0);
+            assert!(outcome.inconclusive);
             assert!(!outcome.no_flow);
             assert!(
                 findings
                     .iter()
-                    .any(|f| f.severity == "blocking" && f.message.contains("exceeded time limit")),
+                    .any(|f| f.severity == "warning" && f.message.contains("exceeded time limit")),
                 "{findings:?}"
             );
             assert!(outcome
                 .summary
                 .as_deref()
-                .is_some_and(|s| s.contains("Inconclusive")));
+                .is_some_and(|s| s.contains("inconclusive")));
         }
     }
 
@@ -14882,11 +14921,12 @@ mod rev580r6 {
             !held_chat.answered.load(std::sync::atomic::Ordering::SeqCst),
             "per-turn timeout must return without waiting for chat.reply, which was still held"
         );
-        assert_eq!(f, 1);
+        assert_eq!(f, 0);
+        assert!(outcome.inconclusive);
         assert!(
             findings
                 .iter()
-                .any(|x| x.severity == "blocking" && x.message.contains("timed out")),
+                .any(|x| x.severity == "warning" && x.message.contains("timed out")),
             "{findings:?}"
         );
         assert!(outcome
@@ -15447,16 +15487,16 @@ mod rev580r6 {
                 .unwrap()
         };
 
-        // 1. passed:true with 0 executed actions must be inconclusive (blocking), never pass.
+        // 1. passed:true with 0 executed actions must be inconclusive (not done, non-blocking), never pass.
         let p_zero = run_case(
             vec![r#"{"done":true,"passed":true,"summary":"looks fine"}"#],
             vec![],
         );
         assert!(!p_zero.passed, "0-action passed:true must fail: {p_zero:?}");
-        assert!(p_zero.blocks_completion);
+        assert!(!p_zero.blocks_completion);
         assert!(!p_zero.flow_no_flow);
         assert!(!p_zero.checks.interactions.passed);
-        assert!(p_zero.findings.iter().any(|f| f.severity == "blocking"
+        assert!(p_zero.findings.iter().any(|f| f.severity == "warning"
             && f.message
                 .contains("without executing any successful interactive browser actions")));
 
@@ -15472,7 +15512,7 @@ mod rev580r6 {
             !p_after.passed,
             "no_flow after action must fail: {p_after:?}"
         );
-        assert!(p_after.blocks_completion);
+        assert!(!p_after.blocks_completion);
         assert!(!p_after.flow_no_flow);
         let brief_after = format_review_brief(&p_after);
         assert!(
@@ -15657,7 +15697,8 @@ mod rev580r6 {
                 std::time::Duration::from_millis(30),
             )
             .unwrap();
-        assert_eq!(fails, 1);
+        assert_eq!(fails, 0);
+        assert!(outcome.inconclusive);
         assert!(outcome
             .summary
             .as_deref()
@@ -20288,8 +20329,11 @@ mod probes_r5 {
         let res: VisualVerifyResult = serde_json::from_value(out).unwrap();
         assert_eq!(chat.calls().len(), 2);
         assert!(!res.passed, "missing target must not pass: {res:?}");
-        assert!(res.blocks_completion, "missing target must block: {res:?}");
-        assert_eq!(res.event_status(), "failed");
+        assert!(
+            !res.blocks_completion,
+            "unfinished/inconclusive flow check must report unverified without blocking: {res:?}"
+        );
+        assert_eq!(res.event_status(), "unverified");
         assert_eq!(res.checks.interactions.executed_count, Some(0));
     }
 
@@ -21084,7 +21128,8 @@ mod probes_r6 {
         assert_ne!(calls1[0].workflow_id, calls1[1].workflow_id);
         assert_eq!(chat_recover.forgotten().len(), 3);
 
-        // 2. Two consecutive non-JSON replies on turn 1 stop after one retry and block.
+        // 2. Two consecutive non-JSON replies on turn 1 stop after one retry and report not done
+        //    without asking the person to accept blocking screen check findings.
         let chat_fail = crate::ports::ScriptedChat::new();
         chat_fail.push(reply("Still prose."));
         chat_fail.push(reply("Still not JSON."));
@@ -21100,8 +21145,235 @@ mod probes_r6 {
                 .unwrap(),
         );
         assert!(!res2.passed, "two non-JSON replies must not pass");
-        assert!(res2.blocks_completion, "two non-JSON replies must block");
+        assert!(
+            !res2.blocks_completion,
+            "unfinished flow check must report not done without blocking completion"
+        );
         assert_eq!(chat_fail.calls().len(), 2, "must retry at most once");
+    }
+
+    /// Reproduces Opus 0.1.69 visual_verify: an incomplete provider reply
+    /// ("The provider did not complete the reply.") is retried once; if it succeeds, the check
+    /// passes; if both attempts fail, the check is reported as not done (never as a blocking
+    /// product finding that asks the person "Accept blocking screen check findings?").
+    #[test]
+    fn flow_incomplete_provider_reply_retries_once_then_reports_not_done_without_blocking() {
+        #[derive(Debug)]
+        struct FlakyFlowChat {
+            calls: std::sync::Mutex<usize>,
+            outcomes:
+                std::sync::Mutex<std::collections::VecDeque<std::result::Result<String, String>>>,
+        }
+        impl crate::ports::ChatModel for FlakyFlowChat {
+            fn reply(
+                &self,
+                _req: &crate::ports::ChatRequest,
+            ) -> std::result::Result<crate::ports::ChatReply, crate::ports::PortError> {
+                *self.calls.lock().unwrap() += 1;
+                match self.outcomes.lock().unwrap().pop_front() {
+                    Some(Ok(text)) => Ok(crate::ports::ChatReply {
+                        text,
+                        tool_calls: Vec::new(),
+                        provider_instance_id: Some("scripted".into()),
+                        output_tokens: 16,
+                        models: Default::default(),
+                    }),
+                    Some(Err(msg)) => Err(crate::ports::PortError::retryable(msg)),
+                    None => Err(crate::ports::PortError::retryable(
+                        "The provider did not complete the reply.",
+                    )),
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button id=move>Move</button></body></html>",
+        )
+        .unwrap();
+
+        let make_svc = |dir: &Path, chat: Arc<dyn crate::ports::ChatModel>| {
+            let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+            fake.set_console(vec![]);
+            fake.set_network(vec![]);
+            fake.set_snapshot(vec![tamma_computer_use::browser::backend::DomNode {
+                node_id: "move".into(),
+                role: "button".into(),
+                name: "Move".into(),
+                value: None,
+                input_type: None,
+                autocomplete: None,
+                field_name: "move".into(),
+            }]);
+            let mut rt_cfg = RuntimeConfig::new(dir.join("native"));
+            let mut backends = Backends::platform_default();
+            backends.browser = vec![Arc::new(fake)];
+            rt_cfg.backends = backends;
+            rt_cfg.clock = Arc::new(ManualClock::new(0));
+            let rt = Arc::new(NativeRuntime::open(rt_cfg, memory_sink().0).unwrap());
+            let mut wf_cfg = crate::WorkflowsConfig::new(
+                dir.join("workflows"),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            );
+            wf_cfg.ports.native = Some(rt);
+            wf_cfg.ports.chat = chat;
+            let s = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+            let ticks: Vec<Value> = crate::tutorial::STATEMENTS
+                .iter()
+                .map(|(a, b)| json!({"screen": a, "statement": b, "at": "2026-12-01T10:00:00Z"}))
+                .collect();
+            s.governance_tutorial_complete(
+                json!({"version": crate::tutorial::TUTORIAL_VERSION, "level": 100, "ticks": ticks}),
+                "local",
+            )
+            .unwrap();
+            s
+        };
+
+        // 1. First attempt errors ("The provider did not complete the reply."), retry succeeds.
+        let chat_recover = Arc::new(FlakyFlowChat {
+            calls: std::sync::Mutex::new(0),
+            outcomes: std::sync::Mutex::new(std::collections::VecDeque::from([
+                Err("The provider did not complete the reply.".into()),
+                Ok(r#"{"done":false,"label":"click-move","actions":[{"kind":"click","target":"Move"}]}"#.into()),
+                Ok(r#"{"done":true,"passed":true,"summary":"Moved booking."}"#.into()),
+            ])),
+        });
+        let s1 = make_svc(&tmp.path().join("recover"), chat_recover.clone());
+        let row1 = insert(
+            &s1,
+            "wf-incomplete-recover",
+            json!({"brief": "Move a booking with the Move button", "repo_path": repo}),
+            json!({}),
+        );
+        let res1 = done(
+            s1.run_visual_verify(&row1, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert!(res1.passed, "should recover after one retry: {res1:?}");
+        assert_eq!(*chat_recover.calls.lock().unwrap(), 3);
+
+        // 2. Both attempts error -> reported as not done without blocking completion or opening
+        //    an "Accept blocking screen check findings?" gate.
+        let chat_fail = Arc::new(FlakyFlowChat {
+            calls: std::sync::Mutex::new(0),
+            outcomes: std::sync::Mutex::new(std::collections::VecDeque::from([
+                Err("The provider did not complete the reply.".into()),
+                Err("The provider did not complete the reply.".into()),
+            ])),
+        });
+        let s2 = make_svc(&tmp.path().join("fail"), chat_fail.clone());
+        let row2 = insert(
+            &s2,
+            "wf-incomplete-not-done",
+            json!({"brief": "Move a booking with the Move button", "repo_path": repo}),
+            json!({}),
+        );
+        let res2 = done(
+            s2.run_visual_verify(&row2, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert!(!res2.passed, "unfinished check must not pass");
+        assert!(
+            !res2.blocks_completion,
+            "unfinished check must not ask the person to accept blocking findings"
+        );
+        assert_eq!(
+            *chat_fail.calls.lock().unwrap(),
+            2,
+            "must retry incomplete provider reply at most once"
+        );
+        assert!(
+            res2.summary.contains("not done"),
+            "summary must report check as not done: {}",
+            res2.summary
+        );
+        assert!(
+            res2.findings.iter().all(|f| f.severity != "blocking"),
+            "must emit no blocking findings: {:?}",
+            res2.findings
+        );
+
+        // 3. An inconclusive flow planner alongside an independent blocking finding (console error)
+        //    MUST preserve `blocks_completion: true` — inconclusive never masks real defects.
+        let fake_err = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake_err.set_console(vec![tamma_computer_use::browser::backend::ConsoleEntry {
+            level: "error".into(),
+            text: "TypeError: Cannot read properties of undefined".into(),
+            url: Some("http://127.0.0.1/app.js:42".into()),
+            request_id: None,
+        }]);
+        fake_err.set_network(vec![]);
+        fake_err.set_snapshot(vec![tamma_computer_use::browser::backend::DomNode {
+            node_id: "move".into(),
+            role: "button".into(),
+            name: "Move".into(),
+            value: None,
+            input_type: None,
+            autocomplete: None,
+            field_name: "move".into(),
+        }]);
+        let mut rt_cfg3 = RuntimeConfig::new(tmp.path().join("combo").join("native"));
+        let mut backends3 = Backends::platform_default();
+        backends3.browser = vec![Arc::new(fake_err)];
+        rt_cfg3.backends = backends3;
+        rt_cfg3.clock = Arc::new(ManualClock::new(0));
+        let rt3 = Arc::new(NativeRuntime::open(rt_cfg3, memory_sink().0).unwrap());
+        let chat_fail3 = Arc::new(FlakyFlowChat {
+            calls: std::sync::Mutex::new(0),
+            outcomes: std::sync::Mutex::new(std::collections::VecDeque::from([
+                Err("The provider did not complete the reply.".into()),
+                Err("The provider did not complete the reply.".into()),
+            ])),
+        });
+        let mut wf_cfg3 = crate::WorkflowsConfig::new(
+            tmp.path().join("combo").join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        wf_cfg3.ports.native = Some(rt3);
+        wf_cfg3.ports.chat = chat_fail3;
+        let s3 = Workflows::open(wf_cfg3, Arc::new(|_| Ok(()))).unwrap();
+        let ticks3: Vec<Value> = crate::tutorial::STATEMENTS
+            .iter()
+            .map(|(a, b)| json!({"screen": a, "statement": b, "at": "2026-12-01T10:00:00Z"}))
+            .collect();
+        s3.governance_tutorial_complete(
+            json!({"version": crate::tutorial::TUTORIAL_VERSION, "level": 100, "ticks": ticks3}),
+            "local",
+        )
+        .unwrap();
+        let row3 = insert(
+            &s3,
+            "wf-incomplete-with-blocking-console",
+            json!({"brief": "Move a booking with the Move button", "repo_path": repo}),
+            json!({}),
+        );
+        let res3 = done(
+            s3.run_visual_verify(&row3, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert!(!res3.passed, "blocking console error must fail");
+        assert!(
+            res3.blocks_completion,
+            "inconclusive flow planner must never mask an independent blocking finding: {res3:?}"
+        );
+        assert!(
+            res3.findings
+                .iter()
+                .any(|f| f.check == "console_errors" && f.severity == "blocking"),
+            "blocking console finding must remain blocking: {:?}",
+            res3.findings
+        );
+        assert!(
+            res3.findings
+                .iter()
+                .any(|f| f.check == "interactions" && f.severity == "warning"),
+            "inconclusive flow planner finding must remain non-blocking warning: {:?}",
+            res3.findings
+        );
     }
 
     /// #936 end to end: creating the isolated preview worktree (dependency sharing included)

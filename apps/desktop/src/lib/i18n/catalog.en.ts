@@ -478,6 +478,7 @@ export const en = {
   "decision.recommended": "recommended",
   "decision.decidedBy": "Decided by {who} on {surface} at {time}",
   "decision.ack": "I understand this action can't be auto-approved and I'm deciding it myself.",
+  "decision.ackHint": "Check the confirmation box above to send your answers.",
   "decision.voteIn": "Choose an option to vote.",
   "decision.voteThenLock": "Choose an option, then record your decision.",
   "decision.confirmToRecord": "Confirm to save your answer.",
