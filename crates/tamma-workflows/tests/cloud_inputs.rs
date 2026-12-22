@@ -123,7 +123,7 @@ fn the_planner_gets_the_request() {
 #[test]
 fn the_tester_gets_the_plan_kept_from_the_planning_step() {
     let (h, wf, row) = cycle();
-    wf.keep_cloud_output(&row, "planner", "plan", 1, CANARY)
+    wf.keep_cloud_output(&row, "run-1", "planner", "plan", 1, CANARY)
         .unwrap();
     let text = wf
         .cloud_turn_inputs(&row, &step("tester", "spec", 2))
@@ -132,7 +132,7 @@ fn the_tester_gets_the_plan_kept_from_the_planning_step() {
     has(&kinds_of(&h, "tester")[0], &["request", "plan"]);
     // The clarify summary is not a plan.
     let (h2, wf2, row2) = cycle();
-    wf2.keep_cloud_output(&row2, "planner", "clarify", 1, "summary")
+    wf2.keep_cloud_output(&row2, "run-1", "planner", "clarify", 1, "summary")
         .unwrap();
     wf2.cloud_turn_inputs(&row2, &step("tester", "spec", 2))
         .unwrap();
@@ -142,14 +142,15 @@ fn the_tester_gets_the_plan_kept_from_the_planning_step() {
 #[test]
 fn the_implementer_gets_the_plan_the_test_spec_and_the_review_it_answers() {
     let (h, wf, row) = cycle();
-    wf.keep_cloud_output(&row, "planner", "plan", 1, "the plan")
+    wf.keep_cloud_output(&row, "run-1", "planner", "plan", 1, "the plan")
         .unwrap();
-    wf.keep_cloud_output(&row, "tester", "spec", 2, "the spec")
+    wf.keep_cloud_output(&row, "run-1", "tester", "spec", 2, "the spec")
         .unwrap();
-    wf.keep_cloud_output(&row, "implementer", "build", 3, "built")
+    wf.keep_cloud_output(&row, "run-1", "implementer", "build", 3, "built")
         .unwrap();
     wf.keep_cloud_output(
         &row,
+        "run-1",
         "reviewer",
         "review",
         4,
@@ -175,9 +176,9 @@ fn the_implementer_gets_the_plan_the_test_spec_and_the_review_it_answers() {
 #[test]
 fn an_implementer_after_its_own_change_does_not_answer_an_older_review() {
     let (h, wf, row) = cycle();
-    wf.keep_cloud_output(&row, "reviewer", "review", 1, "old")
+    wf.keep_cloud_output(&row, "run-1", "reviewer", "review", 1, "old")
         .unwrap();
-    wf.keep_cloud_output(&row, "implementer", "build", 2, "fixed")
+    wf.keep_cloud_output(&row, "run-1", "implementer", "build", 2, "fixed")
         .unwrap();
     wf.cloud_turn_inputs(&row, &step("implementer", "build", 3))
         .unwrap();
@@ -189,7 +190,7 @@ fn an_implementer_after_its_own_change_does_not_answer_an_older_review() {
 #[test]
 fn the_repairer_gets_the_change_and_the_check_output() {
     let (h, wf, row) = cycle();
-    wf.keep_cloud_output(&row, "planner", "plan", 1, "the plan")
+    wf.keep_cloud_output(&row, "run-1", "planner", "plan", 1, "the plan")
         .unwrap();
     let mut s = step("repairer", "repair", 2);
     s.diff = Some("diff --git a/x b/x\n+fn x() {}\n");
@@ -209,9 +210,9 @@ fn the_repairer_gets_the_change_and_the_check_output() {
 #[test]
 fn the_reviewer_gets_the_change_the_checks_and_its_previous_review() {
     let (h, wf, row) = cycle();
-    wf.keep_cloud_output(&row, "planner", "plan", 1, "the plan")
+    wf.keep_cloud_output(&row, "run-1", "planner", "plan", 1, "the plan")
         .unwrap();
-    wf.keep_cloud_output(&row, "reviewer", "review", 2, "issue A open")
+    wf.keep_cloud_output(&row, "run-1", "reviewer", "review", 2, "issue A open")
         .unwrap();
     let mut s = step("reviewer", "review", 3);
     s.diff = Some("diff --git a/x b/x\n");
@@ -227,7 +228,7 @@ fn the_reviewer_gets_the_change_the_checks_and_its_previous_review() {
 #[test]
 fn kept_outputs_and_their_text_never_reach_events() {
     let (h, wf, row) = cycle();
-    wf.keep_cloud_output(&row, "planner", "plan", 1, CANARY)
+    wf.keep_cloud_output(&row, "run-1", "planner", "plan", 1, CANARY)
         .unwrap();
     wf.cloud_turn_inputs(&row, &step("tester", "spec", 2))
         .unwrap();
@@ -297,7 +298,7 @@ fn cloud_input_events_record_actual_stage_id_separately_from_policy_key_and_role
 fn reads_stages_forwards_researcher_output_to_devops_and_enforces_missing_and_truncated_rules() {
     let (h, wf, row) = cycle();
     let finding = "RESEARCHER_TARGET_PROFILE_CANARY_7742";
-    wf.keep_cloud_output(&row, "researcher", "understand", 1, finding)
+    wf.keep_cloud_output(&row, "cell-run-1", "researcher", "understand", 1, finding)
         .unwrap();
 
     // Without `reads_stages`, the legacy desktop-issue-cycle role table drops researcher output
@@ -328,8 +329,15 @@ fn reads_stages_forwards_researcher_output_to_devops_and_enforces_missing_and_tr
 
     // Loop-back: a newer attempt of `understand` replaces the older one for downstream readers.
     let finding_v2 = "RESEARCHER_TARGET_PROFILE_ATTEMPT_2";
-    wf.keep_cloud_output(&row, "researcher", "understand", 3, finding_v2)
-        .unwrap();
+    wf.keep_cloud_output(
+        &row,
+        "cell-run-1",
+        "researcher",
+        "understand",
+        3,
+        finding_v2,
+    )
+    .unwrap();
     let looped = wf
         .cloud_turn_inputs(
             &row,
@@ -379,7 +387,7 @@ fn reads_stages_forwards_researcher_output_to_devops_and_enforces_missing_and_tr
 
     // Truncated output (> 64 KiB): read-only continues with warning, mutating stops closed.
     let huge = "X".repeat(tamma_workflows::cloud_inputs::MAX_TEXT + 512);
-    wf.keep_cloud_output(&row, "researcher", "big_scan", 7, &huge)
+    wf.keep_cloud_output(&row, "cell-run-1", "researcher", "big_scan", 7, &huge)
         .unwrap();
     let trunc_reads = vec!["big_scan".to_owned()];
     let ro_trunc = wf
@@ -411,11 +419,14 @@ fn reads_stages_forwards_researcher_output_to_devops_and_enforces_missing_and_tr
         Some(tamma_workflows::inputs::STAGE_OUTPUT_TRUNCATED)
     );
 
-    // Invalid `reads_stages` (self-ref, duplicate, > 8) fails closed with `INVALID_READS_STAGES`.
+    // Invalid `reads_stages` (self-ref, duplicate, > 8, invalid id chars) fails closed with
+    // `INVALID_READS_STAGES` and records a blocked event.
     for bad in [
         vec!["apply".to_owned()],
         vec!["understand".to_owned(), "understand".to_owned()],
         (0..9).map(|i| format!("s{i}")).collect::<Vec<_>>(),
+        vec!["bad stage/id".to_owned()],
+        vec!["".to_owned()],
     ] {
         let err = wf
             .cloud_turn_inputs(
@@ -434,17 +445,261 @@ fn reads_stages_forwards_researcher_output_to_devops_and_enforces_missing_and_tr
         );
     }
 
-    // Verify `WORKFLOW.INPUTS.RECORDED` captured `missing_stages` and `truncated_stages` without
-    // leaking any step output text.
+    // Verify `WORKFLOW.INPUTS.RECORDED` captured `missing_stages`, `truncated_stages`,
+    // `status: "blocked"` on stopped steps, and `invalid_reads_stages: true` without leaking text.
     let events = h.events_of(tamma_workflows::inputs::EVENT);
-    assert!(events
-        .iter()
-        .any(|e| e["stage_id"] == "apply_missing" && e["missing_stages"] == json!(["never_ran"])));
-    assert!(events
-        .iter()
-        .any(|e| e["stage_id"] == "apply_big" && e["truncated_stages"] == json!(["big_scan"])));
+    assert!(events.iter().any(|e| e["stage_id"] == "apply_missing"
+        && e["status"] == "blocked"
+        && e["missing_stages"] == json!(["never_ran"])));
+    assert!(events.iter().any(|e| e["stage_id"] == "apply_big"
+        && e["status"] == "blocked"
+        && e["truncated_stages"] == json!(["big_scan"])));
+    assert!(events.iter().any(|e| e["stage_id"] == "apply"
+        && e["status"] == "blocked"
+        && e["invalid_reads_stages"] == json!(true)));
     for e in &events {
         let s = e.to_string();
         assert!(!s.contains(finding) && !s.contains(finding_v2), "{s}");
     }
+}
+
+#[test]
+fn reads_stages_isolates_runs_evicts_superseded_first_and_handles_boundaries_and_order() {
+    let (h, wf, row) = cycle();
+
+    // B1: Output from run-1 must NOT satisfy `reads_stages` for continuation run-2 or child-1.
+    wf.keep_cloud_output(&row, "run-1", "researcher", "understand", 1, "RUN1_SECRET")
+        .unwrap();
+    wf.keep_cloud_output(&row, "", "researcher", "legacy_stage", 1, "LEGACY_ROW")
+        .unwrap();
+    let reads_u = vec!["understand".to_owned()];
+    let err_cont = wf
+        .cloud_turn_inputs(
+            &row,
+            &CloudStep {
+                run_id: "run-2",
+                reads_stages: &reads_u,
+                mutating: true,
+                ..step("devops", "apply", 2)
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err_cont.stable_code(),
+        Some(tamma_workflows::inputs::STAGE_OUTPUT_MISSING)
+    );
+    // Rows without a `run_id` count as missing for explicit `reads_stages`.
+    let reads_legacy = vec!["legacy_stage".to_owned()];
+    let err_legacy = wf
+        .cloud_turn_inputs(
+            &row,
+            &CloudStep {
+                run_id: "run-1",
+                reads_stages: &reads_legacy,
+                mutating: true,
+                ..step("devops", "apply", 2)
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err_legacy.stable_code(),
+        Some(tamma_workflows::inputs::STAGE_OUTPUT_MISSING)
+    );
+    // Child run saving the same stage id must not overwrite or shadow parent's run-1 entry.
+    wf.keep_cloud_output(
+        &row,
+        "child-1",
+        "researcher",
+        "understand",
+        1,
+        "CHILD1_DATA",
+    )
+    .unwrap();
+    let parent_text = wf
+        .cloud_turn_inputs(
+            &row,
+            &CloudStep {
+                run_id: "run-1",
+                reads_stages: &reads_u,
+                mutating: true,
+                ..step("devops", "apply", 2)
+            },
+        )
+        .unwrap();
+    assert!(parent_text.contains("RUN1_SECRET") && !parent_text.contains("CHILD1_DATA"));
+    let child_text = wf
+        .cloud_turn_inputs(
+            &row,
+            &CloudStep {
+                run_id: "child-1",
+                reads_stages: &reads_u,
+                mutating: true,
+                ..step("devops", "apply", 2)
+            },
+        )
+        .unwrap();
+    assert!(child_text.contains("CHILD1_DATA") && !child_text.contains("RUN1_SECRET"));
+
+    // Exact 64 KiB boundary is NOT truncated; multi-byte UTF-8 over 64 KiB is truncated safely
+    // and never double-sliced at the start (N6).
+    let exact = "A".repeat(tamma_workflows::cloud_inputs::MAX_TEXT);
+    wf.keep_cloud_output(&row, "run-1", "researcher", "exact_64k", 3, &exact)
+        .unwrap();
+    let reads_exact = vec!["exact_64k".to_owned()];
+    let exact_out = wf
+        .cloud_turn_inputs(
+            &row,
+            &CloudStep {
+                run_id: "run-1",
+                reads_stages: &reads_exact,
+                mutating: true,
+                ..step("devops", "apply_exact", 4)
+            },
+        )
+        .unwrap();
+    assert!(!exact_out.contains("TRUNCATED"));
+
+    let mut multibyte = String::from("START_MARKER:");
+    while multibyte.len() <= tamma_workflows::cloud_inputs::MAX_TEXT + 16 {
+        multibyte.push('€'); // 3-byte UTF-8 char straddling MAX_TEXT boundary
+    }
+    wf.keep_cloud_output(&row, "run-1", "researcher", "utf8_big", 5, &multibyte)
+        .unwrap();
+    let kept = wf.cloud_outputs(&row.workflow_id).unwrap();
+    let kept_utf8 = kept
+        .iter()
+        .find(|s| s.stage_id == "utf8_big")
+        .expect("utf8_big kept");
+    assert!(kept_utf8.truncated);
+    assert!(
+        kept_utf8.text.len() <= tamma_workflows::cloud_inputs::MAX_TEXT,
+        "cut() must stay within MAX_TEXT bytes including marker so fenced() does not trim leading bytes"
+    );
+    let reads_utf8 = vec!["utf8_big".to_owned()];
+    let ro_utf8 = wf
+        .cloud_turn_inputs(
+            &row,
+            &CloudStep {
+                run_id: "run-1",
+                reads_stages: &reads_utf8,
+                mutating: false,
+                ..step("devops", "read_utf8", 6)
+            },
+        )
+        .unwrap();
+    assert!(
+        ro_utf8.contains("START_MARKER:") && ro_utf8.contains("TRUNCATED"),
+        "leading bytes must survive fencing without double-cut"
+    );
+
+    // Multiple stages appear in declared order; dotted stage ids stay readable in missing_stages.
+    wf.keep_cloud_output(&row, "run-1", "researcher", "stage.alpha", 7, "ALPHA_FIRST")
+        .unwrap();
+    wf.keep_cloud_output(&row, "run-1", "researcher", "stage.beta", 8, "BETA_SECOND")
+        .unwrap();
+    let ordered = vec![
+        "stage.beta".to_owned(),
+        "stage.alpha".to_owned(),
+        "stage.missing".to_owned(),
+    ];
+    let ordered_out = wf
+        .cloud_turn_inputs(
+            &row,
+            &CloudStep {
+                run_id: "run-1",
+                reads_stages: &ordered,
+                mutating: false,
+                ..step("devops", "read_order", 9)
+            },
+        )
+        .unwrap();
+    let pos_beta = ordered_out.find("BETA_SECOND").expect("beta present");
+    let pos_alpha = ordered_out.find("ALPHA_FIRST").expect("alpha present");
+    assert!(pos_beta < pos_alpha, "declared order must be preserved");
+    let events = h.events_of(tamma_workflows::inputs::EVENT);
+    assert!(events
+        .iter()
+        .any(|e| e["missing_stages"] == json!(["stage.missing"])));
+
+    // N3: Empty output counts as missing for explicit `reads_stages`.
+    wf.keep_cloud_output(&row, "run-1", "researcher", "empty_stage", 10, "   \n")
+        .unwrap();
+    let reads_empty = vec!["empty_stage".to_owned()];
+    let err_empty = wf
+        .cloud_turn_inputs(
+            &row,
+            &CloudStep {
+                run_id: "run-1",
+                reads_stages: &reads_empty,
+                mutating: true,
+                ..step("devops", "apply_empty", 11)
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err_empty.stable_code(),
+        Some(tamma_workflows::inputs::STAGE_OUTPUT_MISSING)
+    );
+
+    // N1: Eviction drops superseded attempts first so an early unique stage survives 32 retries
+    // of a loop stage, and once > 32 unique stages evict an early stage, read-only notes say
+    // "evicted" instead of "has not completed".
+    let (_, wf2, row2) = cycle();
+    wf2.keep_cloud_output(&row2, "run-ev", "researcher", "early_plan", 1, "EARLY_KEEP")
+        .unwrap();
+    for seq in 2..=40 {
+        wf2.keep_cloud_output(
+            &row2,
+            "run-ev",
+            "implementer",
+            "retry_loop",
+            seq,
+            &format!("attempt-{seq}"),
+        )
+        .unwrap();
+    }
+    let reads_early = vec!["early_plan".to_owned()];
+    let survived = wf2
+        .cloud_turn_inputs(
+            &row2,
+            &CloudStep {
+                run_id: "run-ev",
+                reads_stages: &reads_early,
+                mutating: true,
+                ..step("devops", "apply_after_retries", 41)
+            },
+        )
+        .unwrap();
+    assert!(
+        survived.contains("EARLY_KEEP"),
+        "superseded attempts must be evicted before unique early stages"
+    );
+
+    // Now push > MAX_STEPS unique stages so `early_plan` truly gets evicted.
+    for i in 0..tamma_workflows::cloud_inputs::MAX_STEPS {
+        wf2.keep_cloud_output(
+            &row2,
+            "run-ev",
+            "researcher",
+            &format!("uniq_{i}"),
+            50 + i as u32,
+            &format!("uniq-body-{i}"),
+        )
+        .unwrap();
+    }
+    let ro_evicted = wf2
+        .cloud_turn_inputs(
+            &row2,
+            &CloudStep {
+                run_id: "run-ev",
+                reads_stages: &reads_early,
+                mutating: false,
+                ..step("devops", "check_evicted", 99)
+            },
+        )
+        .unwrap();
+    assert!(
+        ro_evicted.contains("evicted"),
+        "evicted stage must be distinguished from never-ran: {ro_evicted}"
+    );
 }

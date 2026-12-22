@@ -339,3 +339,283 @@ async fn reads_stages_stops_mutating_step_on_missing_or_truncated_output_and_not
     assert_eq!(out_bad.status, CallStatus::Blocked);
     assert_eq!(out_bad.note.as_deref(), Some("inputs.invalid_reads_stages"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_stages_enforces_cross_run_isolation_non_provider_calls_mixed_directives_and_no_workflow(
+) {
+    let w = world().await;
+    enable_researcher_and_devops_roles(&w.hub);
+    let exec = w.executor("#44");
+    let cancel = CancellationToken::new();
+
+    // Cross-crate constant parity (N7).
+    assert_eq!(
+        tamma_workflows::cloud_inputs::MAX_READS_STAGES,
+        tamma_brain_client::protocol::limits::MAX_READS_STAGES
+    );
+
+    // B1: Output from run-A must NOT satisfy `reads_stages` for run-B (continuation or child).
+    w.account.next_turn_from(|_| reply("RUN_A_FINDING".into()));
+    let understand = directive_for(1, "understand", Role::Researcher, &["read"], &[]);
+    let out1 = tokio::task::block_in_place(|| {
+        exec.execute(
+            &StepContext {
+                run_id: "run-A",
+                depth: 0,
+                directive: &understand,
+                cancel: &cancel,
+            },
+            &understand.exact_calls[0],
+        )
+    });
+    assert_eq!(out1.status, CallStatus::Succeeded);
+
+    let apply_b = directive_for(2, "apply", Role::Devops, &["read", "edit"], &["understand"]);
+    let out_b = tokio::task::block_in_place(|| {
+        exec.execute(
+            &StepContext {
+                run_id: "run-B",
+                depth: 0,
+                directive: &apply_b,
+                cancel: &cancel,
+            },
+            &apply_b.exact_calls[0],
+        )
+    });
+    assert_eq!(out_b.status, CallStatus::Blocked);
+    assert_eq!(out_b.note.as_deref(), Some("inputs.stage_missing"));
+
+    // B4a: A standalone `GitAction` (`push`) with missing `reads_stages` stops closed.
+    let mut git_only = directive_for(3, "deliver", Role::Devops, &["read"], &["never_ran"]);
+    git_only.exact_calls = vec![ExactCall::GitAction {
+        action_key: "push".into(),
+    }];
+    let out_git = tokio::task::block_in_place(|| {
+        exec.execute(
+            &StepContext {
+                run_id: "run-A",
+                depth: 0,
+                directive: &git_only,
+                cancel: &cancel,
+            },
+            &git_only.exact_calls[0],
+        )
+    });
+    assert_eq!(out_git.status, CallStatus::Blocked);
+    assert_eq!(out_git.note.as_deref(), Some("inputs.stage_missing"));
+
+    // B4b: Mixed directive (read-only ProviderTurn + mutating GitAction) stops BEFORE the
+    // read-only turn runs when a declared stage is missing.
+    let mut mixed = directive_for(4, "mixed_deliver", Role::Devops, &["read"], &["never_ran"]);
+    mixed.exact_calls.push(ExactCall::GitAction {
+        action_key: "commit".into(),
+    });
+    let out_mixed = tokio::task::block_in_place(|| {
+        exec.execute(
+            &StepContext {
+                run_id: "run-A",
+                depth: 0,
+                directive: &mixed,
+                cancel: &cancel,
+            },
+            &mixed.exact_calls[0],
+        )
+    });
+    assert_eq!(out_mixed.status, CallStatus::Blocked);
+    assert_eq!(out_mixed.note.as_deref(), Some("inputs.stage_missing"));
+
+    // B5: Workflow-less executor (standalone brain.run.start) validates malformed lists,
+    // blocks mutating steps, and injects an explicit NOT AVAILABLE note on read-only steps.
+    let standalone_dir = tempfile::tempdir().unwrap();
+    let standalone = DaemonExecutor::new(
+        Some(Arc::clone(&w.hub)),
+        Some(standalone_dir.path().to_path_buf()),
+        Arc::downgrade(&w.wf),
+        None,
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let bad_standalone = directive_for(1, "self_loop", Role::Devops, &["read"], &["self_loop"]);
+    let out_bad_sa = tokio::task::block_in_place(|| {
+        standalone.execute(
+            &StepContext {
+                run_id: "run-sa",
+                depth: 0,
+                directive: &bad_standalone,
+                cancel: &cancel,
+            },
+            &bad_standalone.exact_calls[0],
+        )
+    });
+    assert_eq!(out_bad_sa.status, CallStatus::Blocked);
+    assert_eq!(
+        out_bad_sa.note.as_deref(),
+        Some("inputs.invalid_reads_stages")
+    );
+
+    let mut_standalone = directive_for(2, "mut_sa", Role::Devops, &["read", "edit"], &["missing"]);
+    let out_mut_sa = tokio::task::block_in_place(|| {
+        standalone.execute(
+            &StepContext {
+                run_id: "run-sa",
+                depth: 0,
+                directive: &mut_standalone,
+                cancel: &cancel,
+            },
+            &mut_standalone.exact_calls[0],
+        )
+    });
+    assert_eq!(out_mut_sa.status, CallStatus::Blocked);
+    assert_eq!(out_mut_sa.note.as_deref(), Some("inputs.stage_missing"));
+
+    let seen_sa = Arc::new(Mutex::new(String::new()));
+    let seen_sa_c = Arc::clone(&seen_sa);
+    w.account.next_turn_from(move |req| {
+        *seen_sa_c.lock().unwrap() = req.input.clone();
+        reply("standalone ro ok".into())
+    });
+    let ro_standalone = directive_for(3, "ro_sa", Role::Devops, &["read"], &["earlier_stage"]);
+    let out_ro_sa = tokio::task::block_in_place(|| {
+        standalone.execute(
+            &StepContext {
+                run_id: "run-sa",
+                depth: 0,
+                directive: &ro_standalone,
+                cancel: &cancel,
+            },
+            &ro_standalone.exact_calls[0],
+        )
+    });
+    assert_eq!(out_ro_sa.status, CallStatus::Succeeded);
+    let sa_prompt = seen_sa.lock().unwrap().clone();
+    assert!(
+        sa_prompt.contains("earlier_stage") && sa_prompt.contains("NOT AVAILABLE"),
+        "workflow-less read-only step must still receive explicit missing-stage note:\n{sa_prompt}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn specialized_drivers_and_coding_child_reject_reads_stages_and_omit_capability() {
+    use tamma_brain_client::protocol::{
+        Decision, RunContext, RunOrigin, SubWorkflowSpawn, CAPABILITY_READS_STAGES,
+    };
+
+    // B3: Debug, coding, and requirements start requests omit `reads_stages`.
+    let ctx = RunContext {
+        device_id: "dev".into(),
+        thread_id: "thr".into(),
+        project_id: Some("proj".into()),
+        request_id: Some("req".into()),
+        origin: RunOrigin::Chat,
+    };
+    let req_start = tamma_brain_client::requirements::start_request(ctx.clone(), "r1");
+    assert!(
+        !req_start
+            .capabilities
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|c| c == CAPABILITY_READS_STAGES),
+        "desktop-requirements must not advertise reads_stages"
+    );
+    for wf_id in [
+        tamma_brain_client::devruns::DESKTOP_DEBUG_WORKFLOW_ID,
+        tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID,
+    ] {
+        let dev_start = tamma_brain_client::devruns::start_request(wf_id, ctx.clone(), &[], "r2");
+        assert!(
+            !dev_start
+                .capabilities
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|c| c == CAPABILITY_READS_STAGES),
+            "{wf_id} must not advertise reads_stages"
+        );
+    }
+
+    // B3: Debug/coding and requirements decision mappers halt on non-empty `reads_stages`.
+    let d_with_reads = directive_for(1, "step", Role::Developer, &["read"], &["prior"]);
+    assert!(matches!(
+        crate::brain_devruns::decision(Decision::Execute(d_with_reads.clone())),
+        tamma_workflows::devruns::DevDecision::Halt { code, .. }
+            if code == "unsupported_reads_stages"
+    ));
+    assert!(matches!(
+        crate::brain_requirements::decision(Decision::Execute(d_with_reads.clone())),
+        tamma_workflows::requirements::ReqDecision::Halt { code, .. }
+            if code == "unsupported_reads_stages"
+    ));
+
+    // B3: Coding child fails closed if parent's spawn directive carries `reads_stages`.
+    let w = world().await;
+    let exec = w.executor("#45");
+    let cancel = CancellationToken::new();
+    let spawn = SubWorkflowSpawn {
+        child_run_id: "child-1".into(),
+        child_run_token: "tok".into(),
+        workflow_id: tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID.into(),
+        role: Role::Developer,
+        depth: 1,
+        directive: d_with_reads,
+    };
+    let err =
+        tokio::task::block_in_place(|| exec.run_child("parent-1", spawn, &cancel)).unwrap_err();
+    assert!(
+        matches!(err, tamma_brain_client::BrainClientError::Protocol(ref m) if m.contains("reads_stages")),
+        "coding child must reject reads_stages: {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_local_output_save_fails_the_step_instead_of_leaving_stale_output() {
+    let w = world().await;
+    enable_researcher_and_devops_roles(&w.hub);
+    let exec = w.executor("#46");
+    let cancel = CancellationToken::new();
+
+    // Attempt 1 succeeds and saves locally.
+    w.account.next_turn_from(|_| reply("ATTEMPT_1_OK".into()));
+    let u1 = directive_for(1, "understand", Role::Researcher, &["read"], &[]);
+    let out1 = tokio::task::block_in_place(|| {
+        exec.execute(
+            &StepContext {
+                run_id: "run-save-fail",
+                depth: 0,
+                directive: &u1,
+                cancel: &cancel,
+            },
+            &u1.exact_calls[0],
+        )
+    });
+    assert_eq!(out1.status, CallStatus::Succeeded);
+
+    // Make `receipts` writes (used by `inputs::keep`, prefix `inputs.kept.`) fail on attempt 2.
+    let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER block_keep_writes BEFORE INSERT ON receipts
+         WHEN NEW.scope LIKE 'inputs.kept.%'
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+         CREATE TRIGGER block_keep_updates BEFORE UPDATE ON receipts
+         WHEN NEW.scope LIKE 'inputs.kept.%'
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    w.account
+        .next_turn_from(|_| reply("ATTEMPT_2_UNSAVED".into()));
+    let u2 = directive_for(2, "understand", Role::Researcher, &["read"], &[]);
+    let out2 = tokio::task::block_in_place(|| {
+        exec.execute(
+            &StepContext {
+                run_id: "run-save-fail",
+                depth: 0,
+                directive: &u2,
+                cancel: &cancel,
+            },
+            &u2.exact_calls[0],
+        )
+    });
+    assert_eq!(out2.status, CallStatus::Failed);
+    assert_eq!(out2.note.as_deref(), Some("step.failed"));
+}

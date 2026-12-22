@@ -16,6 +16,8 @@ use crate::inputs::{self, InputKind, InputSet};
 use crate::Workflows;
 
 const SCOPE: &str = "cloud.steps";
+const EVICTED_SCOPE: &str = "cloud.steps.evicted";
+const CUT_MARKER: &str = "\n…[cut]";
 /// The definition the issue-cycle steps are checked and recorded against.
 pub const DEFINITION: &str = "desktop-issue-cycle";
 /// The most step outputs kept per work run (the newest).
@@ -26,10 +28,17 @@ pub const MAX_TEXT: usize = 64 * 1024;
 pub const MAX_READS_STAGES: usize = 8;
 /// The most of a diff or a check output one step gets.
 const MAX_LIVE: usize = 48 * 1024;
+/// Cap on evicted run/stage tombstones kept per workflow row.
+const MAX_EVICTED_RUNS: usize = 64;
+const MAX_EVICTED_STAGES_PER_RUN: usize = 64;
 
 /// One step output kept on this computer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptStep {
+    /// The Brain run id that produced this output (empty on legacy rows written before
+    /// `reads_stages`). Explicit `reads_stages` matches only outputs from the current `run_id`.
+    #[serde(default)]
+    pub run_id: String,
     pub role: String,
     pub stage_id: String,
     pub step_seq: u32,
@@ -69,11 +78,66 @@ fn cut(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }
-    let mut end = max;
+    // Reserve space for `CUT_MARKER` so the stored string itself never exceeds `max` bytes and
+    // `inputs::fenced(..., MAX_TEXT)` does not slice its leading bytes a second time.
+    let mut end = max.saturating_sub(CUT_MARKER.len());
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}\n…[cut]", &text[..end])
+    format!("{}{CUT_MARKER}", &text[..end])
+}
+
+/// Formats read-only unavailable notes for every declared stage when no local workflow store is
+/// attached to the executor.
+pub fn format_unavailable_reads_stages(reads_stages: &[String]) -> String {
+    let mut out = String::new();
+    for req_stage in reads_stages {
+        out.push_str(&format!(
+            "\n\nOutput of earlier stage '{req_stage}':\nNOT AVAILABLE (this stage has not completed in this run)."
+        ));
+    }
+    out
+}
+
+/// Drops superseded attempts (older entries for a `(run_id, stage_id)` that already has a newer
+/// entry) first, then oldest unique entries if still over [`MAX_STEPS`]. Returns the evicted
+/// `(run_id, stage_id)` pairs that no longer have any kept copy.
+fn evict_excess(steps: &mut Vec<KeptStep>) -> Vec<(String, String)> {
+    if steps.len() <= MAX_STEPS {
+        return Vec::new();
+    }
+    // Pass 1: evict superseded attempts from oldest to newest while keeping the newest attempt
+    // of every `(run_id, stage_id)` pair intact.
+    let mut latest_idx: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    for (idx, s) in steps.iter().enumerate() {
+        latest_idx.insert((s.run_id.clone(), s.stage_id.clone()), idx);
+    }
+    let mut drop_count = steps.len() - MAX_STEPS;
+    let mut kept_after_pass1 = Vec::with_capacity(steps.len());
+    for (idx, s) in steps.drain(..).enumerate() {
+        let is_latest = latest_idx
+            .get(&(s.run_id.clone(), s.stage_id.clone()))
+            .is_some_and(|&last| last == idx);
+        if drop_count > 0 && !is_latest {
+            drop_count -= 1;
+            continue;
+        }
+        kept_after_pass1.push(s);
+    }
+    *steps = kept_after_pass1;
+
+    // Pass 2: if still over `MAX_STEPS`, evict oldest surviving entries and record tombstones.
+    let mut evicted = Vec::new();
+    if steps.len() > MAX_STEPS {
+        let extra = steps.len() - MAX_STEPS;
+        for s in steps.drain(..extra) {
+            if !s.run_id.is_empty() {
+                evicted.push((s.run_id, s.stage_id));
+            }
+        }
+    }
+    evicted
 }
 
 /// The plan a planner step produced (its `clarify` step is a summary, not a plan).
@@ -86,6 +150,7 @@ impl Workflows {
     pub fn keep_cloud_output(
         &self,
         wf: &WorkflowRow,
+        run_id: &str,
         role: &str,
         stage_id: &str,
         step_seq: u32,
@@ -95,21 +160,149 @@ impl Workflows {
             let mut steps: Vec<KeptStep> = inputs::kept(tx, SCOPE, &wf.workflow_id)?
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
-            steps.retain(|s| !(s.stage_id == stage_id && s.step_seq == step_seq && s.role == role));
+            steps.retain(|s| {
+                !(s.run_id == run_id
+                    && s.stage_id == stage_id
+                    && s.step_seq == step_seq
+                    && s.role == role)
+            });
             let truncated = text.len() > MAX_TEXT;
             steps.push(KeptStep {
+                run_id: run_id.to_owned(),
                 role: role.to_owned(),
                 stage_id: stage_id.to_owned(),
                 step_seq,
                 text: cut(text, MAX_TEXT),
                 truncated,
             });
-            if steps.len() > MAX_STEPS {
-                let extra = steps.len() - MAX_STEPS;
-                steps.drain(..extra);
+            let evicted = evict_excess(&mut steps);
+            let mut tombstones: std::collections::BTreeMap<String, Vec<String>> =
+                inputs::kept(tx, EVICTED_SCOPE, &wf.workflow_id)?
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+            let mut tombstones_changed = false;
+            if !run_id.is_empty() {
+                if let Some(list) = tombstones.get_mut(run_id) {
+                    let before = list.len();
+                    list.retain(|st| st != stage_id);
+                    if list.len() != before {
+                        tombstones_changed = true;
+                    }
+                    if list.is_empty() {
+                        tombstones.remove(run_id);
+                    }
+                }
+            }
+            for (ev_run, ev_stage) in evicted {
+                let list = tombstones.entry(ev_run).or_default();
+                if !list.iter().any(|st| st == &ev_stage) {
+                    list.push(ev_stage);
+                    if list.len() > MAX_EVICTED_STAGES_PER_RUN {
+                        let extra = list.len() - MAX_EVICTED_STAGES_PER_RUN;
+                        list.drain(..extra);
+                    }
+                    tombstones_changed = true;
+                }
+            }
+            while tombstones.len() > MAX_EVICTED_RUNS {
+                if let Some(first_key) = tombstones.keys().next().cloned() {
+                    tombstones.remove(&first_key);
+                    tombstones_changed = true;
+                }
+            }
+            if tombstones_changed {
+                inputs::keep(
+                    tx,
+                    EVICTED_SCOPE,
+                    &wf.workflow_id,
+                    &serde_json::to_value(&tombstones)?,
+                )?;
             }
             inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::to_value(&steps)?)
         })
+    }
+
+    fn cloud_evicted(
+        &self,
+        workflow_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+        Ok(self
+            .read(|c| inputs::kept(c, EVICTED_SCOPE, workflow_id))?
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default())
+    }
+
+    /// Pre-checks explicit `reads_stages` before any approval prompt, worktree creation, or
+    /// non-provider call (`GitAction`, `FileIssue`, `sync`, triage writes). Records a blocked
+    /// `WORKFLOW.INPUTS.RECORDED` event ONLY when stopping the step; returns `Ok(())` without
+    /// emitting an event when the step may proceed.
+    pub fn check_cloud_reads_stages(&self, wf: &WorkflowRow, step: &CloudStep<'_>) -> Result<()> {
+        if step.reads_stages.is_empty() {
+            return Ok(());
+        }
+        let turn_id = format!(
+            "{}:{}:{}:{}",
+            step.run_id, step.stage_id, step.step_seq, step.role
+        );
+        if let Err(err) = validate_reads_stages(step.stage_id, step.reads_stages) {
+            let mut set = InputSet::new(&wf.definition_id, step.stage_id, step.role)
+                .with_brain_role(Some(step.role));
+            set.mark_invalid_reads_stages();
+            self.tx(|tx| {
+                inputs::record(
+                    tx,
+                    inputs::TurnOf {
+                        workflow_id: &wf.workflow_id,
+                        project_id: &wf.project_id,
+                        run_id: Some(step.run_id),
+                        turn_id: &turn_id,
+                        live_turn_id: step.live_turn_id,
+                    },
+                    &set,
+                )
+            })?;
+            return Err(err);
+        }
+        if !step.mutating {
+            return Ok(());
+        }
+        let kept = self.cloud_outputs(&wf.workflow_id)?;
+        let mut set = InputSet::new(&wf.definition_id, step.stage_id, step.role)
+            .with_brain_role(Some(step.role));
+        let id_of = |s: &KeptStep| format!("tamma-ai:{}:{}:{}", s.role, s.stage_id, s.step_seq);
+        for req_stage in step.reads_stages {
+            match kept.iter().rev().find(|s| {
+                s.stage_id == *req_stage && !s.run_id.is_empty() && s.run_id == step.run_id
+            }) {
+                None => set.mark_missing_stage(req_stage),
+                Some(s) if s.text.trim().is_empty() => set.mark_missing_stage(req_stage),
+                Some(s) if s.truncated || s.text.ends_with(CUT_MARKER) => {
+                    set.add(InputKind::StageResult, &id_of(s));
+                    set.mark_truncated_stage(req_stage);
+                }
+                Some(s) => {
+                    set.add(InputKind::StageResult, &id_of(s));
+                }
+            }
+        }
+        if !set.missing_stages().is_empty() || !set.truncated_stages().is_empty() {
+            set.mark_blocked();
+            self.tx(|tx| {
+                inputs::record(
+                    tx,
+                    inputs::TurnOf {
+                        workflow_id: &wf.workflow_id,
+                        project_id: &wf.project_id,
+                        run_id: Some(step.run_id),
+                        turn_id: &turn_id,
+                        live_turn_id: step.live_turn_id,
+                    },
+                    &set,
+                )
+            })?;
+            return Err(reads_stages_block_error(step.stage_id, &set));
+        }
+        Ok(())
     }
 
     /// The step outputs kept for a work run, oldest first.
@@ -126,11 +319,38 @@ impl Workflows {
     /// input the run has would be left out; records the step's input set.
     pub fn cloud_turn_inputs(&self, wf: &WorkflowRow, step: &CloudStep<'_>) -> Result<String> {
         let explicit_reads = !step.reads_stages.is_empty();
+        let turn_id = format!(
+            "{}:{}:{}:{}",
+            step.run_id, step.stage_id, step.step_seq, step.role
+        );
         if explicit_reads {
-            validate_reads_stages(step.stage_id, step.reads_stages)?;
+            if let Err(err) = validate_reads_stages(step.stage_id, step.reads_stages) {
+                let mut set = InputSet::new(&wf.definition_id, step.stage_id, step.role)
+                    .with_brain_role(Some(step.role));
+                set.mark_invalid_reads_stages();
+                self.tx(|tx| {
+                    inputs::record(
+                        tx,
+                        inputs::TurnOf {
+                            workflow_id: &wf.workflow_id,
+                            project_id: &wf.project_id,
+                            run_id: Some(step.run_id),
+                            turn_id: &turn_id,
+                            live_turn_id: step.live_turn_id,
+                        },
+                        &set,
+                    )
+                })?;
+                return Err(err);
+            }
         }
         let asked = self.request_inputs(wf)?;
         let kept = self.cloud_outputs(&wf.workflow_id)?;
+        let evicted = if explicit_reads {
+            self.cloud_evicted(&wf.workflow_id)?
+        } else {
+            std::collections::BTreeMap::new()
+        };
         let mut set = if explicit_reads {
             InputSet::new(&wf.definition_id, step.stage_id, step.role)
                 .with_brain_role(Some(step.role))
@@ -177,17 +397,37 @@ impl Workflows {
         }
         let id_of = |s: &KeptStep| format!("tamma-ai:{}:{}:{}", s.role, s.stage_id, s.step_seq);
         if explicit_reads {
+            let run_evicted = evicted.get(step.run_id);
             for req_stage in step.reads_stages {
-                match kept.iter().rev().find(|s| s.stage_id == *req_stage) {
+                match kept.iter().rev().find(|s| {
+                    s.stage_id == *req_stage && !s.run_id.is_empty() && s.run_id == step.run_id
+                }) {
                     None => {
+                        set.mark_missing_stage(req_stage);
+                        let reason = if run_evicted
+                            .is_some_and(|list| list.iter().any(|st| st == req_stage))
+                        {
+                            format!(
+                                "NOT AVAILABLE (this stage's output was evicted after more than {MAX_STEPS} later stages completed in this run)."
+                            )
+                        } else {
+                            "NOT AVAILABLE (this stage has not completed in this run).".to_owned()
+                        };
+                        section(
+                            &mut out,
+                            &format!("Output of earlier stage '{req_stage}':"),
+                            &reason,
+                        );
+                    }
+                    Some(s) if s.text.trim().is_empty() => {
                         set.mark_missing_stage(req_stage);
                         section(
                             &mut out,
                             &format!("Output of earlier stage '{req_stage}':"),
-                            "NOT AVAILABLE (this stage has not completed in this run).",
+                            "NOT AVAILABLE (this stage produced no output).",
                         );
                     }
-                    Some(s) if s.truncated || s.text.ends_with("\n…[cut]") => {
+                    Some(s) if s.truncated || s.text.ends_with(CUT_MARKER) => {
                         available.insert(InputKind::StageResult);
                         set.add(InputKind::StageResult, &id_of(s));
                         set.mark_truncated_stage(req_stage);
@@ -323,10 +563,12 @@ impl Workflows {
             }
         }
         set.enforce(&available)?;
-        let turn_id = format!(
-            "{}:{}:{}:{}",
-            step.run_id, step.stage_id, step.step_seq, step.role
-        );
+        let will_block = explicit_reads
+            && step.mutating
+            && (!set.missing_stages().is_empty() || !set.truncated_stages().is_empty());
+        if will_block {
+            set.mark_blocked();
+        }
         self.tx(|tx| {
             inputs::record(
                 tx,
@@ -340,46 +582,48 @@ impl Workflows {
                 &set,
             )
         })?;
-        if explicit_reads && step.mutating {
-            if !set.missing_stages().is_empty() {
-                return Err(crate::error::WorkflowError::coded(
-                    tamma_core::ErrorCode::Conflict,
-                    inputs::STAGE_OUTPUT_MISSING,
-                    format!(
-                        "The {} step changes state and requires output from earlier stage(s) ({}), which have not completed in this run.",
-                        inputs::safe_id(step.stage_id),
-                        set.missing_stages().join(", ")
-                    ),
-                )
-                .with_data(serde_json::json!({
-                    "code": inputs::STAGE_OUTPUT_MISSING,
-                    "stage": inputs::safe_id(step.stage_id),
-                    "missing_stages": set.missing_stages(),
-                })));
-            }
-            if !set.truncated_stages().is_empty() {
-                return Err(crate::error::WorkflowError::coded(
-                    tamma_core::ErrorCode::Conflict,
-                    inputs::STAGE_OUTPUT_TRUNCATED,
-                    format!(
-                        "The {} step changes state and requires output from earlier stage(s) ({}), whose stored output was truncated at {} bytes.",
-                        inputs::safe_id(step.stage_id),
-                        set.truncated_stages().join(", "),
-                        MAX_TEXT
-                    ),
-                )
-                .with_data(serde_json::json!({
-                    "code": inputs::STAGE_OUTPUT_TRUNCATED,
-                    "stage": inputs::safe_id(step.stage_id),
-                    "truncated_stages": set.truncated_stages(),
-                })));
-            }
+        if will_block {
+            return Err(reads_stages_block_error(step.stage_id, &set));
         }
         Ok(out)
     }
 }
 
-fn validate_reads_stages(current_stage: &str, reads_stages: &[String]) -> Result<()> {
+fn reads_stages_block_error(stage_id: &str, set: &InputSet) -> crate::error::WorkflowError {
+    if !set.missing_stages().is_empty() {
+        return crate::error::WorkflowError::coded(
+            tamma_core::ErrorCode::Conflict,
+            inputs::STAGE_OUTPUT_MISSING,
+            format!(
+                "The {} step changes state and requires output from earlier stage(s) ({}), which have not completed in this run.",
+                inputs::safe_stage_id(stage_id),
+                set.missing_stages().join(", ")
+            ),
+        )
+        .with_data(serde_json::json!({
+            "code": inputs::STAGE_OUTPUT_MISSING,
+            "stage": inputs::safe_stage_id(stage_id),
+            "missing_stages": set.missing_stages(),
+        }));
+    }
+    crate::error::WorkflowError::coded(
+        tamma_core::ErrorCode::Conflict,
+        inputs::STAGE_OUTPUT_TRUNCATED,
+        format!(
+            "The {} step changes state and requires output from earlier stage(s) ({}), whose stored output was truncated at {} bytes.",
+            inputs::safe_stage_id(stage_id),
+            set.truncated_stages().join(", "),
+            MAX_TEXT
+        ),
+    )
+    .with_data(serde_json::json!({
+        "code": inputs::STAGE_OUTPUT_TRUNCATED,
+        "stage": inputs::safe_stage_id(stage_id),
+        "truncated_stages": set.truncated_stages(),
+    }))
+}
+
+pub fn validate_reads_stages(current_stage: &str, reads_stages: &[String]) -> Result<()> {
     if reads_stages.len() > MAX_READS_STAGES {
         return Err(crate::error::WorkflowError::coded(
             tamma_core::ErrorCode::InvalidParams,

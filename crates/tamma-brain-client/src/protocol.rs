@@ -2190,7 +2190,7 @@ mod tests {
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(
             v["capabilities"],
-            json!(["file_issue", "optional_max_turns", "reads_stages"])
+            json!(["file_issue", "optional_max_turns"])
         );
         assert!(v.get("follow_up_of").is_none());
     }

@@ -503,6 +503,29 @@ pub struct InputSet {
     missing_stages: Vec<String>,
     /// Stage ids declared in `reads_stages` whose stored local output was truncated at the cap.
     truncated_stages: Vec<String>,
+    /// True when the step was stopped before running a turn because its required inputs were
+    /// missing, truncated, or malformed.
+    blocked: bool,
+    /// True when `reads_stages` failed validation.
+    invalid_reads_stages: bool,
+}
+
+/// A validated stage id safe to record in `WORKFLOW.INPUTS.RECORDED` (`missing_stages` /
+/// `truncated_stages`). Allows `.` inside stage ids like `triage.mark` while refusing leading/
+/// trailing dots, `..`, slashes, and any non-id character (falling back to [`safe_id`]).
+pub fn safe_stage_id(raw: &str) -> String {
+    let plain = !raw.is_empty()
+        && raw.len() <= 96
+        && !raw.starts_with('.')
+        && !raw.ends_with('.')
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'@' | b'.'));
+    if plain {
+        return raw.to_owned();
+    }
+    safe_id(raw)
 }
 
 /// An input id from a fixed alphabet. An id made only of `[A-Za-z0-9_:@-]` (at most 96
@@ -534,6 +557,8 @@ impl InputSet {
             items: Vec::new(),
             missing_stages: Vec::new(),
             truncated_stages: Vec::new(),
+            blocked: false,
+            invalid_reads_stages: false,
         }
     }
 
@@ -577,7 +602,7 @@ impl InputSet {
 
     /// Records a `reads_stages` stage id that has no completed local output yet.
     pub fn mark_missing_stage(&mut self, stage_id: &str) {
-        let id = safe_id(stage_id);
+        let id = safe_stage_id(stage_id);
         if !self.missing_stages.contains(&id) {
             self.missing_stages.push(id);
         }
@@ -585,10 +610,25 @@ impl InputSet {
 
     /// Records a `reads_stages` stage id whose stored local output was truncated at the cap.
     pub fn mark_truncated_stage(&mut self, stage_id: &str) {
-        let id = safe_id(stage_id);
+        let id = safe_stage_id(stage_id);
         if !self.truncated_stages.contains(&id) {
             self.truncated_stages.push(id);
         }
+    }
+
+    /// Marks this input set as blocked (the step was stopped before running a turn).
+    pub fn mark_blocked(&mut self) {
+        self.blocked = true;
+    }
+
+    /// Marks `reads_stages` as malformed.
+    pub fn mark_invalid_reads_stages(&mut self) {
+        self.invalid_reads_stages = true;
+        self.blocked = true;
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.blocked
     }
 
     pub fn missing_stages(&self) -> &[String] {
@@ -662,6 +702,9 @@ impl InputSet {
         if !self.truncated_stages.is_empty() {
             payload["truncated_stages"] = json!(self.truncated_stages);
         }
+        if self.invalid_reads_stages {
+            payload["invalid_reads_stages"] = json!(true);
+        }
         payload
     }
 }
@@ -685,7 +728,11 @@ pub struct TurnOf<'a> {
 pub fn record(conn: &Connection, turn: TurnOf<'_>, set: &InputSet) -> Result<()> {
     let mut payload = set.payload();
     payload["workflow_id"] = json!(turn.workflow_id);
-    payload["status"] = json!("recorded");
+    payload["status"] = json!(if set.is_blocked() {
+        "blocked"
+    } else {
+        "recorded"
+    });
     payload["definition_id"] = json!(set.workflow);
     payload["turn_id"] = json!(safe_id(turn.turn_id));
     if let Some(ltid) = turn.live_turn_id.filter(|s| !s.is_empty()) {

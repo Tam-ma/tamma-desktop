@@ -109,6 +109,10 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
 /// which keeps it in memory only.
 pub(crate) fn decision(d: Decision) -> DevDecision {
     match d {
+        Decision::Execute(step) if !step.reads_stages.is_empty() => DevDecision::Halt {
+            code: "unsupported_reads_stages".into(),
+            message: "Tamma AI asked for reads_stages in a debug or coding run.".into(),
+        },
         Decision::Execute(step) => DevDecision::Execute {
             stage_id: step.stage_id.clone(),
             step_seq: step.step_seq,
