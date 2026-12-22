@@ -6555,6 +6555,11 @@ impl Workflows {
                         devrun_event(tx, ty, &row, json!({"code": code}))?;
                         if !cancelled {
                             let parent_will_stop = code == "workflow_not_available"
+                                && row.parent_run_id.is_none()
+                                && !row
+                                    .work_stage
+                                    .as_deref()
+                                    .is_some_and(|s| s.starts_with("child/"))
                                 && row.work_workflow_id.as_deref().is_some_and(|id| {
                                     crate::engine::load_workflow(tx, id)
                                         .is_ok_and(|w| crate::orc::orc_run(&w))
