@@ -584,7 +584,10 @@ fn call(
         "provider.roles.get" => {
             let mut spec = params::<RolesGetSpec>(raw)?;
             let tier = crate::flow_roles::active_tier(state.brain.as_deref());
-            spec.visible = Some(crate::flow_roles::settings_roles(tier));
+            spec.visible = Some(crate::flow_roles::settings_roles_for(
+                tier,
+                state.brain.as_deref(),
+            ));
             let mut view = hub.roles(spec);
             view["tier"] = json!(tier);
             Ok(view)

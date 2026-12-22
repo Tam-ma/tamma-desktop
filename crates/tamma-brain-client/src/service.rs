@@ -22,7 +22,9 @@ use crate::auth_flow::{
     IssuerLogin, IssuerStart, LoginEntry, LoginFlow, LoginSlot, LoginStatus, LoginView, SeatAuth,
     AUTH_URL_ENV, DEFAULT_AUTH_URL,
 };
-use crate::client::{build_http, validate_brain_url, HttpSettings, RemoteWorkflowBrain};
+use crate::client::{
+    build_http, validate_brain_url, CatalogFetch, HttpSettings, RemoteWorkflowBrain,
+};
 use crate::device::{
     unverified_seat_tier, unverified_tamma_ai_enabled, DeviceIdentity, SeatSession, SessionStore,
 };
@@ -35,7 +37,7 @@ use crate::error::{BrainClientError, BrainResult};
 use crate::oidc::{IssuerClient, IssuerVault};
 use crate::protocol::{
     limits, AnsweredBy, AutonomyLevel, ErrorCode, EvaluateKind, EvaluateRequest, IssueContext,
-    RunEvent, RunEventsRequest, SeatTier, StartRunRequest,
+    RunEvent, RunEventsRequest, SeatTier, StartRunRequest, WorkflowCatalogResponse,
 };
 use crate::scrub::scrub_request_text;
 use crate::seat_vault::SeatVault;
@@ -341,6 +343,7 @@ struct LoginParts<'a> {
 }
 
 type LocalRunObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
+type RunStartedObserver = Arc<dyn Fn(&str, Option<bool>) + Send + Sync>;
 
 pub struct BrainService {
     standalone_finished: Option<LocalRunObserver>,
@@ -805,6 +808,7 @@ impl BrainService {
                 self.store.set_device_registered(false)?;
                 self.store.set_seat_tier(SeatTier::Free)?;
                 self.store.set_url(&normalized)?;
+                self.store.clear_catalog()?;
                 // GitHub updates (cursor, installation, bindings) belong to the old seat.
                 self.store.gh_reset()?;
             }
@@ -1184,6 +1188,7 @@ impl BrainService {
         drop(guard);
         self.store.set_device_registered(false)?;
         self.store.set_seat_tier(SeatTier::Free)?;
+        self.store.clear_catalog()?;
         // GitHub updates belong to the seat that connected them (its cursor would acknowledge
         // another seat's events).
         self.store.gh_reset()?;
@@ -1201,6 +1206,7 @@ impl BrainService {
         // Another seat: its GitHub state is forgotten before the new session is saved.
         if crate::github_app::seat_changed(previous.as_ref(), &origin, &p.seat_jwt) {
             self.store.gh_reset()?;
+            self.store.clear_catalog()?;
         }
         drop(previous);
         self.session.save(&origin, &p.seat_jwt)?;
@@ -1311,6 +1317,7 @@ impl BrainService {
         let previous = self.session.load_any().ok().flatten();
         if crate::github_app::seat_changed(previous.as_ref(), &brain_origin, &seat_value) {
             self.store.gh_reset()?;
+            self.store.clear_catalog()?;
         }
         drop(previous);
         {
@@ -1356,6 +1363,7 @@ impl BrainService {
         let existed = self.session.clear()?;
         self.store.set_device_registered(false)?;
         self.store.set_seat_tier(SeatTier::Free)?;
+        self.store.clear_catalog()?;
         self.store.gh_reset()?;
         self.seat_changed();
         let mut v = self.status()?;
@@ -1413,8 +1421,103 @@ impl BrainService {
     /// `brain.run.start`. Free mode fails here with `ENTITLEMENT.TAMMA_AI_REQUIRED` before any
     /// request is built (zero network I/O).
     pub async fn run_start(&self, p: RunStartParams) -> BrainResult<Value> {
-        self.run_with_executor(p, self.executor(), self.standalone_finished.clone(), None)
+        self.run_with_executor(
+            p,
+            self.executor(),
+            None,
+            self.standalone_finished.clone(),
+            None,
+        )
+        .await
+    }
+
+    /// Starts a run with a workflow-backed executor and lifecycle callbacks (`on_started` runs
+    /// before the driver spawns with `(run_id, delivers_changes)`; `on_finish` runs when the
+    /// driver ends with `(run_id, outcome_status)`). Used when `brain.run.start` executes
+    /// through a real `WorkflowRow`.
+    pub async fn run_in_workflow(
+        &self,
+        p: RunStartParams,
+        exec: Arc<dyn ExactCallExecutor>,
+        on_started: Option<RunStartedObserver>,
+        on_finish: Option<LocalRunObserver>,
+    ) -> BrainResult<Value> {
+        self.run_with_executor(p, exec, on_started, on_finish, None)
             .await
+    }
+
+    fn catalog_cache_key(&self, engine: Engine) -> BrainResult<String> {
+        let (origin, _) = self.brain_url()?;
+        Ok(format!("{origin}::{}", engine.as_str()))
+    }
+
+    /// Cached playbook catalog for the active Brain origin and engine (zero network I/O).
+    pub fn cached_workflow_catalog(&self) -> BrainResult<Option<WorkflowCatalogResponse>> {
+        let Some(engine) = self.active_engine()? else {
+            return Ok(None);
+        };
+        let key = self.catalog_cache_key(engine)?;
+        Ok(self.store.cached_catalog(&key)?.map(|c| c.catalog))
+    }
+
+    /// Fetches the server's playbook catalog using `If-None-Match` against the local cache.
+    ///
+    /// * `Ok(Some(catalog))`: fresh (`200`), still current (`304`), or cached fallback on a
+    ///   transient fetch failure.
+    /// * `Ok(None)`: server returned `404` (e.g. Full catalog endpoint not deployed yet) and
+    ///   nothing is cached.
+    /// * `Err(_)`: failed to fetch and nothing is cached.
+    pub async fn workflow_catalog(&self) -> BrainResult<Option<WorkflowCatalogResponse>> {
+        self.check_can_run()?;
+        let client = self.client()?;
+        let route = client.route().await?;
+        let key = self.catalog_cache_key(route.engine())?;
+        let cached = self.store.cached_catalog(&key)?;
+        let etag = cached.as_ref().and_then(|c| c.etag.as_deref());
+        match client.workflow_catalog_on(route, etag).await {
+            Ok(CatalogFetch::Updated { catalog, etag }) => {
+                self.store.save_catalog(&key, etag.as_deref(), &catalog)?;
+                Ok(Some(catalog))
+            }
+            Ok(CatalogFetch::NotModified) => Ok(cached.map(|c| c.catalog)),
+            Ok(CatalogFetch::NotSupported) => Ok(None),
+            Err(e) => {
+                if let Some(c) = cached {
+                    tracing::debug!(
+                        code = %e.stable_code(),
+                        "playbook catalog fetch failed; using cached catalog"
+                    );
+                    Ok(Some(c.catalog))
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// `brain.catalog`: returns the current playbook catalog (refreshing when `refresh` is
+    /// true, or returning cached / fetching if uncached).
+    pub async fn catalog_rpc(&self, refresh: bool) -> BrainResult<Value> {
+        let catalog = if refresh {
+            self.workflow_catalog().await?
+        } else {
+            match self.cached_workflow_catalog()? {
+                Some(c) => Some(c),
+                None => self.workflow_catalog().await?,
+            }
+        };
+        match catalog {
+            Some(c) => Ok(json!({
+                "available": true,
+                "protocol_version": c.protocol_version,
+                "pack_version": c.pack_version,
+                "workflows": c.workflows,
+            })),
+            None => Ok(json!({
+                "available": false,
+                "workflows": [],
+            })),
+        }
     }
 
     pub async fn run_from_chat(
@@ -1422,7 +1525,7 @@ impl BrainService {
         p: RunStartParams,
         exec: Arc<dyn ExactCallExecutor>,
     ) -> BrainResult<Value> {
-        self.run_with_executor(p, exec, None, None).await
+        self.run_with_executor(p, exec, None, None, None).await
     }
 
     /// Starts the workflow a finished `desktop-requirements` run named next
@@ -1434,7 +1537,8 @@ impl BrainService {
         context: crate::protocol::RunContext,
         exec: Arc<dyn ExactCallExecutor>,
     ) -> BrainResult<Value> {
-        self.run_with_executor(p, exec, None, Some(context)).await
+        self.run_with_executor(p, exec, None, None, Some(context))
+            .await
     }
 
     /// Fails exactly as `brain.run.start` would before contacting Tamma AI: free mode, signed
@@ -1483,6 +1587,7 @@ impl BrainService {
         &self,
         p: RunStartParams,
         exec: Arc<dyn ExactCallExecutor>,
+        on_started: Option<RunStartedObserver>,
         observer: Option<LocalRunObserver>,
         context: Option<crate::protocol::RunContext>,
     ) -> BrainResult<Value> {
@@ -1542,6 +1647,9 @@ impl BrainService {
         // Also on a replay: the event is recorded once per run (a crash between the start and
         // the record is mended by the retry).
         self.report_engine(&req.workflow_id, route, &started.run_id, &started.run_token);
+        if let Some(cb) = &on_started {
+            cb(&started.run_id, started.delivers_changes);
+        }
         if !inserted {
             // Server replay of client_request_id. Never reset the local receipt or
             // execute the first directive again after a restart or a concurrent retry.
@@ -1550,9 +1658,10 @@ impl BrainService {
             });
         }
         let run_id = started.run_id.clone();
-        let (pack_version, workflow_version) = (
+        let (pack_version, workflow_version, delivers_changes) = (
             started.pack_version.clone(),
             started.workflow_version.clone(),
+            started.delivers_changes,
         );
         if let Ok(mut a) = self.active.lock() {
             a.insert(run_id.clone(), cancel);
@@ -1579,13 +1688,17 @@ impl BrainService {
             v["outcome"] = json!(outcome.status());
             return Ok(v);
         }
-        Ok(json!({
+        let mut out = json!({
             "run_id": run_id,
             "status": status::RUNNING,
             "workflow_id": req.workflow_id,
             "pack_version": pack_version,
             "workflow_version": workflow_version,
-        }))
+        });
+        if let Some(dc) = delivers_changes {
+            out["delivers_changes"] = json!(dc);
+        }
+        Ok(out)
     }
 
     fn run_json(&self, r: &RunRecord) -> Value {

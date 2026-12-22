@@ -53,7 +53,16 @@ const TAMMA_AI: &[Tier] = &[Tier::Lite, Tier::Full];
 const FULL: &[Tier] = &[Tier::Full];
 
 /// Every flow implemented on this computer, with the tiers it runs on.
+/// When a Tamma AI playbook catalog is cached locally, its entries supply the dynamic cloud
+/// playbooks and their AI-turn roles; otherwise the baseline Tamma AI routing roles apply.
 pub fn implemented_flows() -> Vec<ImplementedFlow> {
+    implemented_flows_with_catalog(None)
+}
+
+/// [`implemented_flows`] enriched with the cached server playbook catalog when present.
+pub fn implemented_flows_with_catalog(
+    catalog: Option<&tamma_brain_client::WorkflowCatalogResponse>,
+) -> Vec<ImplementedFlow> {
     let mut flows = vec![
         // The orchestrator answers the person in chat.
         ImplementedFlow::new("orc.chat", EVERY_TIER, ["orchestrator"]),
@@ -72,15 +81,30 @@ pub fn implemented_flows() -> Vec<ImplementedFlow> {
         };
         flows.push(ImplementedFlow::new(def.id.clone(), EVERY_TIER, roles));
     }
-    // Tamma AI playbooks (Lite ships the reference pack: `issue-to-pr`, `bugfix-fast`).
-    for (id, tiers) in [
-        ("tamma-ai.issue-to-pr", TAMMA_AI),
-        ("tamma-ai.bugfix-fast", TAMMA_AI),
-        ("tamma-ai.parallel-feature", FULL),
-    ] {
-        if let Some(def) = tamma_workflows::engine::definition(id) {
-            flows.push(ImplementedFlow::new(id, tiers, def.routing_roles()));
+    if let Some(catalog) = catalog {
+        for entry in &catalog.workflows {
+            let tiers = match entry.tier {
+                tamma_brain_client::WorkflowCatalogTier::Lite => TAMMA_AI,
+                tamma_brain_client::WorkflowCatalogTier::Full => FULL,
+            };
+            let roles: Vec<&str> = entry
+                .roles
+                .iter()
+                .map(|r| r.canonical().as_str())
+                .collect();
+            flows.push(ImplementedFlow::new(
+                format!("{}{}", tamma_workflows::engine::CLOUD_PREFIX, entry.id),
+                tiers,
+                roles,
+            ));
         }
+    } else {
+        // Baseline Tamma AI routing roles before a playbook catalog has been fetched.
+        flows.push(ImplementedFlow::new(
+            "tamma-ai.catalog-baseline",
+            TAMMA_AI,
+            tamma_providers::roles::TAMMA_AI_ROUTING_ROLES.iter().copied(),
+        ));
     }
     // Full Brain cells this computer runs.
     flows.push(ImplementedFlow::new(
@@ -135,7 +159,23 @@ fn dev_flows() -> [(
 /// The roles Settings lists for `tier`: every role an AI turn of a flow implemented for that
 /// tier runs as, in [`CanonicalRole::ALL`]'s order.
 pub fn settings_roles(tier: Tier) -> Vec<CanonicalRole> {
-    let used: BTreeSet<CanonicalRole> = implemented_flows()
+    settings_roles_with_catalog(tier, None)
+}
+
+/// [`settings_roles`] reading any cached Tamma AI playbook catalog from `brain`.
+pub(crate) fn settings_roles_for(
+    tier: Tier,
+    brain: Option<&tamma_brain_client::service::BrainService>,
+) -> Vec<CanonicalRole> {
+    let catalog = brain.and_then(|b| b.cached_workflow_catalog().ok().flatten());
+    settings_roles_with_catalog(tier, catalog.as_ref())
+}
+
+pub fn settings_roles_with_catalog(
+    tier: Tier,
+    catalog: Option<&tamma_brain_client::WorkflowCatalogResponse>,
+) -> Vec<CanonicalRole> {
+    let used: BTreeSet<CanonicalRole> = implemented_flows_with_catalog(catalog)
         .into_iter()
         .filter(|f| f.tiers.contains(&tier))
         .flat_map(|f| f.ai_turn_roles)

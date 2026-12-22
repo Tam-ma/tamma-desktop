@@ -273,12 +273,68 @@ pub enum CellRunPresence {
     Unknown,
 }
 
+/// One remote playbook advertised by the Tamma AI catalog.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CloudCatalogEntry {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_version: Option<String>,
+    pub tier: String,
+    pub delivers_changes: bool,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+/// Result of loading the remote playbook catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudCatalogResult {
+    /// Fresh or cached catalog entries.
+    Loaded(Vec<CloudCatalogEntry>),
+    /// No catalog is available from the server and none is cached locally.
+    Unavailable,
+}
+
+/// Outcome of starting a remote Brain run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudStart {
+    pub run_id: String,
+    /// Pinned workflow version's `delivers_changes` from `StartRunResponse` (`None` on older
+    /// gateways, where clients fail safe to `true`).
+    pub delivers_changes: Option<bool>,
+}
+
 /// Remote playbook execution through the host. Only the explicitly submitted request
 /// crosses the service boundary. The repository path stays with the local executor.
 pub trait CloudPlanner: Send + Sync {
     fn enabled(&self) -> Result<bool>;
     fn validate_request(&self, request: &str) -> Result<()>;
     fn start(&self, workflow: &crate::engine::WorkflowRow, playbook: &str) -> Result<String>;
+    /// Starts a remote playbook and returns its run id plus the pinned `delivers_changes` flag
+    /// from the start response when present.
+    fn start_run(
+        &self,
+        workflow: &crate::engine::WorkflowRow,
+        playbook: &str,
+    ) -> Result<CloudStart> {
+        Ok(CloudStart {
+            run_id: self.start(workflow, playbook)?,
+            delivers_changes: None,
+        })
+    }
+    /// Loads the remote playbook catalog (fresh, or cached fallback on transient error).
+    fn catalog(&self) -> Result<CloudCatalogResult> {
+        Ok(CloudCatalogResult::Unavailable)
+    }
+    /// Reads the locally cached playbook catalog without contacting the server.
+    fn cached_catalog(&self) -> Result<Option<Vec<CloudCatalogEntry>>> {
+        Ok(None)
+    }
     fn status(&self, run_id: &str) -> Result<String>;
     fn cancel(&self, run_id: &str) -> Result<()>;
     /// Checks whether `run_id` still exists on the remote cell or has expired/been purged.

@@ -46,12 +46,13 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
-use crate::device::{access_hash, b64d, now_ms, DpopClaims};
+use crate::device::{access_hash, b64d, now_ms, sha256_hex, DpopClaims};
 use crate::protocol::{
     limits, ActionOutcome, AwaitHumanDirective, ChildOutcome, ChildRunSummary, Decision, ErrorCode,
     EscalationDirective, ExactCall, HumanWaitKind, ModelTier, NextStepRequest, ReceiptStatus,
     RespondRequest, Role, RunSummary, SpawnSubWorkflows, StepDirective, SubWorkflowSpawn,
-    WaitOption, DPOP_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    WaitOption, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowCatalogTier, DPOP_HEADER,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -174,6 +175,15 @@ struct State {
     /// Workflows configured to spawn a `desktop-coding` child after `plan` and run `review`
     /// (`Role::Reviewer`) after `fan-in`.
     coding_child_workflows: HashSet<String>,
+    /// Optional explicit playbook catalog served by `GET /v1/lite/workflows/catalog` and
+    /// `GET /v1/workflows/catalog`. `None` uses the default built-in test catalog.
+    catalog_entries: Option<Vec<WorkflowCatalogEntry>>,
+    /// When `true`, `GET /v1/lite/workflows/catalog` and `/v1/workflows/catalog` return 404.
+    catalog_not_found: bool,
+    /// When `true`, only `GET /v1/workflows/catalog` returns 404 (mirrors Hetzner before follow-up).
+    full_catalog_not_found: bool,
+    /// Per-workflow overrides for `StartRunResponse.delivers_changes`.
+    start_delivers_changes: HashMap<String, Option<bool>>,
 }
 
 /// How the cell's compiled workflow leaves the playbook's straight path, as far as the mock
@@ -294,6 +304,34 @@ impl MockBrain {
             .expect("mock state")
             .playbooks
             .insert(id.into(), steps);
+    }
+
+    /// Configures the entries returned by `GET /v1/lite/workflows/catalog` and
+    /// `GET /v1/workflows/catalog`.
+    pub fn set_catalog(&self, entries: Vec<WorkflowCatalogEntry>) {
+        self.state.lock().expect("mock state").catalog_entries = Some(entries);
+    }
+
+    /// Makes both catalog endpoints return `404 Not Found`.
+    pub fn set_catalog_not_found(&self, not_found: bool) {
+        self.state.lock().expect("mock state").catalog_not_found = not_found;
+    }
+
+    /// Makes `GET /v1/workflows/catalog` return `404 Not Found` while keeping Lite catalog on.
+    pub fn set_full_catalog_not_found(&self, not_found: bool) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .full_catalog_not_found = not_found;
+    }
+
+    /// Overrides `StartRunResponse.delivers_changes` for `workflow_id`.
+    pub fn set_start_delivers_changes(&self, workflow_id: &str, delivers_changes: Option<bool>) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .start_delivers_changes
+            .insert(workflow_id.to_owned(), delivers_changes);
     }
 
     /// Install custom [`StepDirective`]s for a playbook (e.g. D15-2 `review_vote` /
@@ -617,7 +655,7 @@ async fn serve(mut stream: TcpStream, ctx: Ctx) -> std::io::Result<()> {
     if let Some(ms) = delay {
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
     }
-    let (mut status, mut body) = handle(&ctx, &req);
+    let (mut status, mut body, resp_etag) = handle_with_headers(&ctx, &req);
     if status == 200 && req.method == "GET" && req.path.starts_with("/v2/events") {
         // Long-poll: hold until something is queued or `wait` runs out.
         let wait = query_u64(&req.path, "wait").unwrap_or(30).min(55);
@@ -640,13 +678,139 @@ async fn serve(mut stream: TcpStream, ctx: Ctx) -> std::io::Result<()> {
             status,
         });
     }
-    let text = body.to_string();
-    let reply = format!(
-        "HTTP/1.1 {status} MOCK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
-        text.len()
-    );
+    let etag_hdr = resp_etag
+        .map(|t| format!("etag: {t}\r\n"))
+        .unwrap_or_default();
+    let reply = if status == 304 {
+        format!("HTTP/1.1 304 Not Modified\r\n{etag_hdr}content-length: 0\r\nconnection: close\r\n\r\n")
+    } else {
+        let text = body.to_string();
+        format!(
+            "HTTP/1.1 {status} MOCK\r\ncontent-type: application/json\r\n{etag_hdr}content-length: {}\r\nconnection: close\r\n\r\n{text}",
+            text.len()
+        )
+    };
     stream.write_all(reply.as_bytes()).await?;
     stream.shutdown().await
+}
+
+fn default_catalog_entries(tier: WorkflowCatalogTier) -> Vec<WorkflowCatalogEntry> {
+    let mut entries = vec![
+        WorkflowCatalogEntry {
+            id: "bugfix-fast".into(),
+            title: "Bugfix fast".into(),
+            description: Some("Focused repair for a bug or regression".into()),
+            workflow_version: Some("2.0.0".into()),
+            tier,
+            delivers_changes: true,
+            roles: vec![Role::Developer, Role::Tester, Role::Reviewer],
+            available: true,
+            unavailable_reason: None,
+        },
+        WorkflowCatalogEntry {
+            id: "issue-to-pr".into(),
+            title: "Issue to pull request".into(),
+            description: Some("Plan, implement, verify, and open a pull request".into()),
+            workflow_version: Some("2.0.0".into()),
+            tier,
+            delivers_changes: true,
+            roles: vec![Role::Architect, Role::Developer, Role::Tester, Role::Reviewer],
+            available: true,
+            unavailable_reason: None,
+        },
+    ];
+    if tier == WorkflowCatalogTier::Full {
+        entries.push(WorkflowCatalogEntry {
+            id: "parallel-feature".into(),
+            title: "Parallel feature".into(),
+            description: Some("Independent feature tasks worked in parallel".into()),
+            workflow_version: Some("2.0.0".into()),
+            tier,
+            delivers_changes: true,
+            roles: vec![Role::Architect, Role::Developer, Role::Tester, Role::Reviewer],
+            available: true,
+            unavailable_reason: None,
+        });
+    }
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    entries
+}
+
+fn handle_with_headers(ctx: &Ctx, req: &Request) -> (u16, Value, Option<String>) {
+    if req.method == "GET"
+        && matches!(
+            req.path.as_str(),
+            "/v1/workflows/catalog" | "/v1/lite/workflows/catalog"
+        )
+    {
+        let Ok(mut st) = ctx.state.lock() else {
+            let (s, b) = err(500, ErrorCode::Internal, "poisoned");
+            return (s, b, None);
+        };
+        if let Some(i) = st.injected.iter().position(|(p, _, _)| *p == req.path) {
+            if let Some((_, status, code)) = st.injected.remove(i) {
+                let (s, b) = err(status, code, "injected");
+                return (s, b, None);
+            }
+        }
+        let auth = req
+            .headers
+            .get("authorization")
+            .cloned()
+            .unwrap_or_default();
+        let bearer = match auth.strip_prefix("Bearer ") {
+            Some(b) if ctx.ledger.accepts(b) => b.to_owned(),
+            _ => {
+                let (s, b) = err(401, ErrorCode::Unauthorized, "invalid bearer");
+                return (s, b, None);
+            }
+        };
+        st.request_paths.push(req.path.clone());
+        st.request_headers.push(
+            req.headers
+                .iter()
+                .filter(|(k, _)| k.as_str() != "authorization" && k.as_str() != DPOP_HEADER)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        let proof = req.headers.get(DPOP_HEADER).cloned().unwrap_or_default();
+        if let Err((s, b)) = verify_proof(&mut st, &proof, "GET", &req.path, &bearer, None) {
+            return (s, b, None);
+        }
+        if st.catalog_not_found
+            || (req.path == "/v1/workflows/catalog" && st.full_catalog_not_found)
+        {
+            let (s, b) = err(404, ErrorCode::NotFound, "catalog not available");
+            return (s, b, None);
+        }
+        let tier = if req.path == "/v1/lite/workflows/catalog" {
+            WorkflowCatalogTier::Lite
+        } else {
+            WorkflowCatalogTier::Full
+        };
+        let mut entries = st
+            .catalog_entries
+            .clone()
+            .unwrap_or_else(|| default_catalog_entries(tier));
+        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        let catalog = WorkflowCatalogResponse {
+            protocol_version: PROTOCOL_VERSION_V2.to_owned(),
+            pack_version: Some(if tier == WorkflowCatalogTier::Lite {
+                "reference@2.0.0".to_owned()
+            } else {
+                "core@2026.11".to_owned()
+            }),
+            workflows: entries,
+        };
+        let value = serde_json::to_value(&catalog).unwrap_or_default();
+        let etag = format!("\"{}\"", &sha256_hex(value.to_string().as_bytes())[..16]);
+        if req.headers.get("if-none-match").map(String::as_str) == Some(etag.as_str()) {
+            return (304, Value::Null, Some(etag));
+        }
+        return (200, value, Some(etag));
+    }
+    let (status, body) = handle(ctx, req);
+    (status, body, None)
 }
 
 fn err(status: u16, code: ErrorCode, message: &str) -> (u16, Value) {
@@ -1230,13 +1394,23 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
         Vec::new()
     };
     let d = first.unwrap_or_else(|| directive(&ctx.marker, 1, "plan", Role::Planner, calls));
-    (
-        200,
-        json!({
-            "protocol_version": PROTOCOL_VERSION, "run_id": run_id, "pack_version": d.pack_version,
-            "workflow_version": d.workflow_version, "run_token": token, "directive": d,
-        }),
-    )
+    let delivers_changes = match st.start_delivers_changes.get(workflow) {
+        Some(explicit) => *explicit,
+        None => st
+            .catalog_entries
+            .as_ref()
+            .and_then(|entries| entries.iter().find(|e| e.id == workflow))
+            .map(|e| e.delivers_changes)
+            .or_else(|| (workflow == "provider_turn.v1").then_some(false)),
+    };
+    let mut out = json!({
+        "protocol_version": PROTOCOL_VERSION, "run_id": run_id, "pack_version": d.pack_version,
+        "workflow_version": d.workflow_version, "run_token": token, "directive": d,
+    });
+    if let Some(dc) = delivers_changes {
+        out["delivers_changes"] = json!(dc);
+    }
+    (200, out)
 }
 
 fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {

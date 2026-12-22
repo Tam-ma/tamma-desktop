@@ -88,6 +88,14 @@ impl Route {
         }
     }
 
+    /// Playbook catalog path for this route's engine.
+    pub const fn catalog_path(self) -> &'static str {
+        match self.engine() {
+            Engine::Lite => paths::LITE_CATALOG,
+            Engine::Full => paths::CATALOG,
+        }
+    }
+
     /// Whether this route registers on Lite's own device registry through the Lite path
     /// (tracked apart from the ordinary registration).
     pub const fn is_chosen_lite(self) -> bool {
@@ -123,6 +131,7 @@ mod tests {
             assert_eq!(r.engine(), Engine::Lite);
             assert_eq!(r.start_path(), "/v1/workflows/start");
             assert_eq!(r.register_path(), "/v1/devices/register");
+            assert_eq!(r.catalog_path(), "/v1/lite/workflows/catalog");
         }
     }
 
@@ -133,10 +142,12 @@ mod tests {
             assert_eq!(full.engine(), Engine::Full);
             assert_eq!(full.start_path(), "/v1/workflows/start");
             assert_eq!(full.register_path(), "/v1/devices/register");
+            assert_eq!(full.catalog_path(), "/v1/workflows/catalog");
             let lite = Route::for_seat(tier, Engine::Lite);
             assert_eq!(lite.engine(), Engine::Lite);
             assert_eq!(lite.start_path(), "/v1/lite/workflows/start");
             assert_eq!(lite.register_path(), "/v1/lite/devices/register");
+            assert_eq!(lite.catalog_path(), "/v1/lite/workflows/catalog");
         }
     }
 

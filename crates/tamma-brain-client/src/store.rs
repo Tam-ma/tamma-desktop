@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::engine::{Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
-use crate::protocol::SeatTier;
+use crate::protocol::{SeatTier, WorkflowCatalogResponse};
 
 /// Default production Brain origin.
 pub const DEFAULT_BRAIN_URL: &str = "https://brain.tamma.dev";
@@ -47,8 +47,15 @@ CREATE TABLE IF NOT EXISTS brain_runs (
     escalation_code    TEXT,
     escalation_message TEXT,
     last_error_code    TEXT,
+    delivers_changes   INTEGER,
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workflow_catalog (
+    cache_key    TEXT PRIMARY KEY,
+    etag         TEXT,
+    catalog_json TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS brain_runs_parent ON brain_runs(parent_run_id);
 CREATE INDEX IF NOT EXISTS brain_runs_created ON brain_runs(created_at);
@@ -162,7 +169,17 @@ pub struct RunRecord {
     pub escalation_code: Option<String>,
     pub escalation_message: Option<String>,
     pub last_error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivers_changes: Option<bool>,
     pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Cached server playbook catalog entry (per origin and engine).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedCatalog {
+    pub etag: Option<String>,
+    pub catalog: WorkflowCatalogResponse,
     pub updated_at: String,
 }
 
@@ -178,6 +195,7 @@ pub struct NewRun<'a> {
     pub stage_id: &'a str,
     pub step_seq: u32,
     pub run_token: &'a str,
+    pub delivers_changes: Option<bool>,
 }
 
 /// A partial update of a run row (`None` leaves a column unchanged).
@@ -354,8 +372,9 @@ impl BrainStore {
         let at = now();
         let inserted = self.lock()?.execute(
             "INSERT INTO brain_runs (run_id, parent_run_id, depth, workflow_id, pack_version,
-                workflow_version, status, stage_id, step_seq, run_token, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+                workflow_version, status, stage_id, step_seq, run_token, delivers_changes,
+                created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
              ON CONFLICT(run_id) DO NOTHING",
             params![
                 run.run_id,
@@ -368,6 +387,7 @@ impl BrainStore {
                 run.stage_id,
                 i64::from(run.step_seq),
                 run.run_token,
+                run.delivers_changes.map(i64::from),
                 at,
             ],
         )?;
@@ -454,11 +474,62 @@ impl BrainStore {
             ],
         )?)
     }
+
+    /// Reads the cached playbook catalog for `cache_key` (origin + engine).
+    pub fn cached_catalog(&self, cache_key: &str) -> BrainResult<Option<CachedCatalog>> {
+        let row: Option<(Option<String>, String, String)> = self
+            .lock()?
+            .query_row(
+                "SELECT etag, catalog_json, updated_at FROM workflow_catalog WHERE cache_key = ?1",
+                params![cache_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((etag, raw, updated_at)) = row else {
+            return Ok(None);
+        };
+        let Ok(catalog) = serde_json::from_str::<WorkflowCatalogResponse>(&raw) else {
+            return Ok(None);
+        };
+        Ok(Some(CachedCatalog {
+            etag,
+            catalog,
+            updated_at,
+        }))
+    }
+
+    /// Persists the playbook catalog and optional `ETag` for `cache_key`.
+    pub fn save_catalog(
+        &self,
+        cache_key: &str,
+        etag: Option<&str>,
+        catalog: &WorkflowCatalogResponse,
+    ) -> BrainResult<()> {
+        let raw = serde_json::to_string(catalog)
+            .map_err(|e| BrainClientError::Local(format!("serialize catalog: {e}")))?;
+        self.lock()?.execute(
+            "INSERT INTO workflow_catalog (cache_key, etag, catalog_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                etag = excluded.etag,
+                catalog_json = excluded.catalog_json,
+                updated_at = excluded.updated_at",
+            params![cache_key, etag, raw, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Clears every cached playbook catalog (sign-out, account change, Brain origin change).
+    pub fn clear_catalog(&self) -> BrainResult<()> {
+        self.lock()?.execute("DELETE FROM workflow_catalog", [])?;
+        Ok(())
+    }
 }
 
 const SELECT_RUN: &str = "SELECT run_id, parent_run_id, depth, workflow_id, pack_version,
     workflow_version, status, stage_id, step_seq, run_token, receipt_chain_hash,
-    escalation_code, escalation_message, last_error_code, created_at, updated_at FROM brain_runs";
+    escalation_code, escalation_message, last_error_code, delivers_changes,
+    created_at, updated_at FROM brain_runs";
 
 fn row_to_run(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
     Ok(RunRecord {
@@ -476,12 +547,13 @@ fn row_to_run(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
         escalation_code: r.get(11)?,
         escalation_message: r.get(12)?,
         last_error_code: r.get(13)?,
-        created_at: r.get(14)?,
-        updated_at: r.get(15)?,
+        delivers_changes: r.get::<_, Option<i64>>(14)?.map(|v| v != 0),
+        created_at: r.get(15)?,
+        updated_at: r.get(16)?,
     })
 }
 
-/// Adds the columns later versions brought to an existing `brain_config`.
+/// Adds the columns later versions brought to existing tables.
 fn migrate(conn: &Connection) -> BrainResult<()> {
     let cols: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('brain_config')")?
@@ -500,6 +572,16 @@ fn migrate(conn: &Connection) -> BrainResult<()> {
         if !cols.iter().any(|c| c == name) {
             conn.execute(ddl, [])?;
         }
+    }
+    let run_cols: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('brain_runs')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    if !run_cols.iter().any(|c| c == "delivers_changes") {
+        conn.execute(
+            "ALTER TABLE brain_runs ADD COLUMN delivers_changes INTEGER",
+            [],
+        )?;
     }
     Ok(())
 }
@@ -631,6 +713,7 @@ mod tests {
             stage_id: "plan",
             step_seq: 1,
             run_token: "opaque",
+            delivers_changes: Some(false),
         };
         s.insert_run(&root).unwrap();
         s.insert_run(&NewRun {
@@ -659,5 +742,40 @@ mod tests {
         assert_eq!(s.interrupt_live_runs().unwrap(), 1);
         let v = serde_json::to_value(&r).unwrap();
         assert!(v.get("run_token").is_none(), "run_token never serialized");
+        assert_eq!(r.delivers_changes, Some(false));
+        assert_eq!(v["delivers_changes"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn workflow_catalog_cache_round_trips_and_clears() {
+        use crate::protocol::{Role, WorkflowCatalogEntry, WorkflowCatalogTier};
+        let s = BrainStore::open_in_memory().unwrap();
+        assert!(s.cached_catalog("https://brain.tamma.dev::lite").unwrap().is_none());
+        let cat = WorkflowCatalogResponse {
+            protocol_version: "v2".into(),
+            pack_version: Some("reference@2.0.0".into()),
+            workflows: vec![WorkflowCatalogEntry {
+                id: "repo-audit".into(),
+                title: "Repo audit".into(),
+                description: Some("Read-only audit".into()),
+                workflow_version: Some("2.0.0".into()),
+                tier: WorkflowCatalogTier::Lite,
+                delivers_changes: false,
+                roles: vec![Role::Researcher],
+                available: true,
+                unavailable_reason: None,
+            }],
+        };
+        s.save_catalog("https://brain.tamma.dev::lite", Some("\"abc\""), &cat)
+            .unwrap();
+        let loaded = s
+            .cached_catalog("https://brain.tamma.dev::lite")
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.etag.as_deref(), Some("\"abc\""));
+        assert_eq!(loaded.catalog, cat);
+        assert!(s.cached_catalog("https://brain.tamma.dev::full").unwrap().is_none());
+        s.clear_catalog().unwrap();
+        assert!(s.cached_catalog("https://brain.tamma.dev::lite").unwrap().is_none());
     }
 }

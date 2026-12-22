@@ -5002,10 +5002,10 @@
     "adl.ux-design",
     "git-commit-push",
     "repo-hygiene",
-    "status-answer",
-    "tamma-ai.bugfix-fast",
-    "tamma-ai.issue-to-pr",
-    "tamma-ai.parallel-feature"
+    "status-answer"
+  ],
+  "built_in_prefixes": [
+    "tamma-ai."
   ],
   "definitionFormat": 1,
   "engine": {

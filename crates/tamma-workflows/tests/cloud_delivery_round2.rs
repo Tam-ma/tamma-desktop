@@ -42,6 +42,25 @@ impl CloudPlanner for Capture {
     fn cancel(&self, _: &str) -> Result<()> {
         Ok(())
     }
+    fn catalog(&self) -> Result<tamma_workflows::service::CloudCatalogResult> {
+        use tamma_workflows::service::{CloudCatalogEntry, CloudCatalogResult};
+        let entry = |id: &str, title: &str| CloudCatalogEntry {
+            id: id.into(),
+            title: title.into(),
+            description: None,
+            workflow_version: Some("2.0.0".into()),
+            tier: "full".into(),
+            delivers_changes: true,
+            roles: vec!["developer".into()],
+            available: true,
+            unavailable_reason: None,
+        };
+        Ok(CloudCatalogResult::Loaded(vec![
+            entry("bugfix-fast", "Bugfix fast"),
+            entry("issue-to-pr", "Issue to pull request"),
+            entry("parallel-feature", "Parallel feature"),
+        ]))
+    }
 }
 
 struct Run {
@@ -318,7 +337,6 @@ fn chat_selects_a_cloud_playbook_and_preserves_the_persons_request_for_the_plann
             "parallel-feature",
         ),
         ("Fix the invoice total", None, "bugfix-fast"),
-        ("Add an invoice title", Some("unknown"), "issue-to-pr"),
         ("Fix invoice ordering", Some("issue-to-pr"), "issue-to-pr"),
     ] {
         let mut args = json!({"definition_id":"adl.plan","brief":"Draft wording from the model"});

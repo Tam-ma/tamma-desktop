@@ -1399,6 +1399,7 @@ async fn cell_run_presence_reports_exists_missing_and_unknown() {
             stage_id: "ambiguity.ask",
             step_seq: 3,
             run_token: "tok-live",
+            delivers_changes: None,
         })
         .unwrap();
     svc.store()
@@ -1440,6 +1441,7 @@ async fn cell_run_presence_reports_exists_missing_and_unknown() {
             stage_id: "ambiguity.ask",
             step_seq: 3,
             run_token: "tok-old",
+            delivers_changes: None,
         })
         .unwrap();
     svc.store()

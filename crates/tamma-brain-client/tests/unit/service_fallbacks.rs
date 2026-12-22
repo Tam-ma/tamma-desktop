@@ -118,6 +118,7 @@ fn run_pending_attaches_root_run_id_for_child_waits_and_omits_it_for_root_waits(
         stage_id: "coding",
         step_seq: 2,
         run_token: "tok-root",
+        delivers_changes: None,
     })?;
     svc.store.insert_run(&crate::store::NewRun {
         run_id: "child-run",
@@ -129,6 +130,7 @@ fn run_pending_attaches_root_run_id_for_child_waits_and_omits_it_for_root_waits(
         stage_id: "green",
         step_seq: 4,
         run_token: "tok-child",
+        delivers_changes: None,
     })?;
     let wait = |run_id: &str, wait_id: &str| crate::driver::PendingHuman {
         run_id: run_id.into(),

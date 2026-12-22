@@ -106,6 +106,10 @@ pub(crate) async fn dispatch(
             params::<Empty>(raw)?;
             brain.status()
         }
+        "brain.catalog" => {
+            let p: CatalogParams = params(raw)?;
+            brain.catalog_rpc(p.refresh.unwrap_or(false)).await
+        }
         "brain.workflow_consent" => {
             params::<Empty>(raw)?;
             brain.accept_workflow_consent()
@@ -161,14 +165,16 @@ pub(crate) async fn dispatch(
                 None,
                 tamma_providers::roles::TAMMA_AI_ROUTING_ROLES,
             )?;
-            // The test command stage: Tamma checks a standalone run's work with the project's
-            // confirmed test command, so the person confirms one before the run starts.
-            if let Some(early) =
-                test_command_stage(state, peer, &brain, raw, person, p.wait).await?
-            {
-                return Ok(early);
+            let cached_dc = cached_delivers_changes(&brain, p.workflow_id.trim());
+            // Only delivering playbooks need a confirmed project test command before start.
+            if cached_dc != Some(false) {
+                if let Some(early) =
+                    test_command_stage(state, peer, &brain, raw, person, p.wait).await?
+                {
+                    return Ok(early);
+                }
             }
-            brain.run_start(p).await
+            start_brain_workflow_run(state, &brain, p, person, cached_dc).await
         }
         "brain.run.status" => brain.run_status(params(raw)?),
         "brain.run.list" => brain.run_list(params(raw)?),
@@ -338,7 +344,7 @@ async fn test_command_stage(
                 .map_err(wf_error),
         };
     }
-    let (brain, deferred_workflows) = (brain.clone(), workflows.clone());
+    let (brain, deferred_workflows, deferred_state) = (brain.clone(), workflows.clone(), state.clone());
     let deferred_folder = folder.clone();
     tokio::spawn(async move {
         let answer = wait_for_answer(
@@ -353,7 +359,10 @@ async fn test_command_stage(
         let Ok(p) = serde_json::from_value::<tamma_brain_client::RunStartParams>(raw) else {
             return;
         };
-        if let Err(e) = brain.run_start(p).await {
+        let cached_dc = cached_delivers_changes(&brain, p.workflow_id.trim());
+        if let Err(e) =
+            start_brain_workflow_run(&deferred_state, &brain, p, person, cached_dc).await
+        {
             tracing::warn!(code = %e.stable_code(), "a Tamma AI run waiting on its test command could not start");
         }
     });
@@ -381,6 +390,110 @@ async fn wait_for_answer(
         }
         tokio::time::sleep(TEST_COMMAND_POLL).await;
     }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogParams {
+    #[serde(default)]
+    refresh: Option<bool>,
+}
+
+fn cached_delivers_changes(brain: &BrainService, workflow_id: &str) -> Option<bool> {
+    brain
+        .cached_workflow_catalog()
+        .ok()
+        .flatten()
+        .and_then(|c| c.workflows.into_iter().find(|e| e.id == workflow_id))
+        .map(|e| e.delivers_changes)
+}
+
+/// Starts a `brain.run.start` request as a real `tamma-ai.<playbook>` workflow row so every
+/// playbook run gets managed worktree isolation, local step outputs, and standard completion
+/// checks (no standalone workflow-less runs).
+async fn start_brain_workflow_run(
+    state: &Arc<ServerState>,
+    brain: &Arc<BrainService>,
+    p: tamma_brain_client::RunStartParams,
+    person: bool,
+    cached_dc: Option<bool>,
+) -> tamma_brain_client::BrainResult<Value> {
+    let Some(workflows) = state.workflows.clone() else {
+        return brain.run_start(p).await;
+    };
+    let playbook = p.workflow_id.trim().to_owned();
+    if !tamma_workflows::engine::is_valid_cloud_playbook_id(&playbook) {
+        return Err(BrainClientError::Invalid(
+            "workflow_id must be a server-side playbook id (1-128 of A-Z a-z 0-9 - _ . :)".into(),
+        ));
+    }
+    let (project_id, repo_path) = match standalone_project(state) {
+        Some((proj, folder)) => (proj, Some(folder)),
+        None => (tamma_workflows::orc::DEFAULT_PROJECT.to_owned(), None),
+    };
+    let brief = match p
+        .issue
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(summary) => format!("{}\n\n{summary}", p.issue.title.trim()),
+        None => p.issue.title.trim().to_owned(),
+    };
+    let wf = workflows
+        .create_cloud_workflow_for_brain_run(
+            &playbook,
+            &project_id,
+            repo_path.as_deref(),
+            &brief,
+            person,
+            p.client_request_id.as_deref(),
+            cached_dc,
+        )
+        .map_err(|e| BrainClientError::Local(e.message))?;
+    let exec = Arc::new(crate::brain_exec::DaemonExecutor::new(
+        state.providers.clone(),
+        repo_path,
+        Arc::downgrade(&workflows),
+        Some(wf.clone()),
+        state.agent_pids.clone(),
+    ));
+    let wf_id = wf.workflow_id.clone();
+    let wf_for_start = workflows.clone();
+    let wf_id_start = wf_id.clone();
+    let playbook_start = playbook.clone();
+    let on_started: Arc<dyn Fn(&str, Option<bool>) + Send + Sync> =
+        Arc::new(move |run_id, started_dc| {
+            let effective_dc = started_dc.or(cached_dc).unwrap_or(true);
+            if let Err(e) =
+                wf_for_start.bind_cloud_workflow_run(&wf_id_start, &playbook_start, run_id, effective_dc)
+            {
+                tracing::warn!(error = %e, "could not bind brain run to workflow row");
+            }
+        });
+    let wf_for_finish = workflows.clone();
+    let wf_id_finish = wf_id.clone();
+    let playbook_finish = playbook.clone();
+    let on_finish: Arc<dyn Fn(&str, &str) + Send + Sync> = Arc::new(move |run_id, status| {
+        if let Err(e) =
+            wf_for_finish.finish_cloud_workflow_run(&wf_id_finish, &playbook_finish, run_id, status)
+        {
+            tracing::warn!(error = %e, "could not finalize brain workflow run");
+        }
+    });
+    let mut out = match brain
+        .run_in_workflow(p, exec, Some(on_started), Some(on_finish))
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = workflows.fail_unbound_cloud_workflow(&wf_id, &playbook);
+            return Err(e);
+        }
+    };
+    out["local_workflow_id"] = json!(wf_id);
+    Ok(out)
 }
 
 #[derive(Debug, serde::Deserialize)]

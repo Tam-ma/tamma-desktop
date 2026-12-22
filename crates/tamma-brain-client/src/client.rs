@@ -14,7 +14,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
@@ -29,9 +29,23 @@ use crate::protocol::{
     EvaluateRequest, EvaluateResponse, NextStepRequest, NextStepResponse, RegisterDeviceRequest,
     RegisterDeviceResponse, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
     RunEventsRequest, RunEventsResponse, StartRunRequest, StartRunResponse,
-    CAPABILITY_OPTIONAL_MAX_TURNS, CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
-    PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    WorkflowCatalogResponse, CAPABILITY_OPTIONAL_MAX_TURNS, CLIENT_CAPABILITIES_HEADER,
+    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
+
+/// Result of fetching the server's playbook catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogFetch {
+    /// Server returned a fresh catalog body (`200`).
+    Updated {
+        catalog: WorkflowCatalogResponse,
+        etag: Option<String>,
+    },
+    /// Cached `ETag` is still current (`304 Not Modified`).
+    NotModified,
+    /// Gateway does not serve a catalog endpoint on this route yet (`404`).
+    NotSupported,
+}
 
 /// Largest response body accepted from the Brain.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -433,6 +447,106 @@ impl RemoteWorkflowBrain {
         self.post(paths::EVALUATE, req, None).await
     }
 
+    /// `GET /v1/lite/workflows/catalog` (or `GET /v1/workflows/catalog` for Full), using the
+    /// same bearer + DPoP + protocol/capability headers as start and optional `If-None-Match`.
+    pub async fn workflow_catalog(&self, etag: Option<&str>) -> BrainResult<(Route, CatalogFetch)> {
+        let route = self.route().await?;
+        let fetch = self.workflow_catalog_on(route, etag).await?;
+        Ok((route, fetch))
+    }
+
+    /// Fetches the catalog on `route`'s path.
+    pub async fn workflow_catalog_on(
+        &self,
+        route: Route,
+        etag: Option<&str>,
+    ) -> BrainResult<CatalogFetch> {
+        self.require_consent()?;
+        let path = route.catalog_path();
+        let bearer = self.bearer().await?;
+        match self.get_catalog_once(path, etag, &bearer).await {
+            Err(e) if e.is_unauthorized() => {
+                let Some(Bearer::Managed(auth)) = &self.bearer else {
+                    return Err(e);
+                };
+                match auth.after_unauthorized(bearer.as_str()).await {
+                    Ok(Some(fresh))
+                        if is_routed(path)
+                            && free_seat(fresh.as_str()) != free_seat(bearer.as_str()) =>
+                    {
+                        Err(e)
+                    }
+                    Ok(Some(fresh)) => self.get_catalog_once(path, etag, &fresh).await,
+                    Ok(None) => Err(e),
+                    Err(re) => {
+                        tracing::debug!(code = %re.stable_code(), "seat refresh after 401 failed");
+                        Err(e)
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
+    async fn get_catalog_once(
+        &self,
+        path: &'static str,
+        etag: Option<&str>,
+        bearer: &Zeroizing<String>,
+    ) -> BrainResult<CatalogFetch> {
+        let proof = self
+            .device
+            .sign_dpop("GET", path, bearer.as_str(), now_ms(), None)?;
+        let auth_line = zeroize::Zeroizing::new(["Bearer ", bearer.as_str()].concat());
+        let mut auth = HeaderValue::from_str(auth_line.as_str()).map_err(|_| {
+            BrainClientError::Invalid("seat sign-in value is not a valid header".into())
+        })?;
+        auth.set_sensitive(true);
+        let dpop = dpop_header(&proof);
+        let mut req = self
+            .http
+            .get(format!("{}{}", self.base_url, path))
+            .header(AUTHORIZATION, auth)
+            .header(DPOP_HEADER, dpop)
+            .header(ACCEPT, HeaderValue::from_static("application/json"))
+            .header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2)
+            .header(CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS);
+        if let Some(tag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(v) = HeaderValue::from_str(tag) {
+                req = req.header(IF_NONE_MATCH, v);
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(CatalogFetch::NotModified);
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(CatalogFetch::NotSupported);
+        }
+        let resp_etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+            .map(str::to_owned);
+        let bytes = read_bounded(resp, MAX_RESPONSE_BYTES).await?;
+        if status.is_success() {
+            let catalog: WorkflowCatalogResponse = serde_json::from_slice(&bytes)
+                .map_err(|e| BrainClientError::Protocol(format!("{path}: {e}")))?;
+            validate_catalog(&catalog)?;
+            return Ok(CatalogFetch::Updated {
+                catalog,
+                etag: resp_etag,
+            });
+        }
+        Err(api_error(status.as_u16(), &bytes))
+    }
+
     async fn bearer(&self) -> BrainResult<Arc<Zeroizing<String>>> {
         match &self.bearer {
             None => Err(BrainClientError::NotSignedIn),
@@ -664,8 +778,29 @@ fn is_routed(path: &str) -> bool {
         paths::LITE_START,
         paths::REGISTER_DEVICE,
         paths::LITE_REGISTER_DEVICE,
+        paths::CATALOG,
+        paths::LITE_CATALOG,
     ]
     .contains(&path)
+}
+
+fn validate_catalog(catalog: &WorkflowCatalogResponse) -> BrainResult<()> {
+    let mut seen = std::collections::HashSet::with_capacity(catalog.workflows.len());
+    for entry in &catalog.workflows {
+        if !crate::driver::is_wire_id(&entry.id) {
+            return Err(BrainClientError::Protocol(format!(
+                "catalog entry has invalid workflow_id `{}`",
+                clip(&entry.id, 64)
+            )));
+        }
+        if !seen.insert(entry.id.as_str()) {
+            return Err(BrainClientError::Protocol(format!(
+                "catalog contains duplicate workflow_id `{}`",
+                clip(&entry.id, 64)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `bearer` is a free seat, as the edge router reads it (`None` when it can't tell).

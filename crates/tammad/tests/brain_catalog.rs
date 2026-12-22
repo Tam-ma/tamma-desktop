@@ -1,0 +1,1011 @@
+//! End-to-end daemon tests for dynamic Tamma AI playbook catalogs, `delivers_changes`, and
+//! running every playbook as a real workflow (`feat/cloud-workflow-catalog`).
+#![allow(clippy::disallowed_types)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+#[cfg(unix)]
+#[path = "common/fake_provider.rs"]
+#[allow(dead_code)]
+mod fake_provider;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{client, Home};
+use serde_json::{json, Value};
+use tamma_brain_client::mock::MockBrain;
+use tamma_brain_client::protocol::{
+    ErrorCode, ExactCall, ModelTier, Role, WorkflowCatalogEntry, WorkflowCatalogTier,
+};
+use tamma_brain_client::RetryPolicy;
+use tamma_providers::drivers::scripted::InteractiveTurn;
+use tamma_providers::drivers::ScriptedFactory;
+use tamma_providers::{AmbientEnv, HubConfig};
+use tamma_workflows::ports::{ChatReply, ScriptedChat, ToolCall};
+use tammad::{Client, RunningDaemon};
+
+const MARKER: &str = "SENTINEL-catalog-8b3e-BRIEF";
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_git_repo(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    for (name, content) in files {
+        let p = dir.join(name);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, content).unwrap();
+    }
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["config", "user.name", "Test"]);
+    git(dir, &["config", "user.email", "test@example.invalid"]);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "initial"]);
+    tamma_core::paths::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+fn entry(
+    id: &str,
+    title: &str,
+    tier: WorkflowCatalogTier,
+    delivers_changes: bool,
+    roles: Vec<Role>,
+    available: bool,
+    unavailable_reason: Option<&str>,
+) -> WorkflowCatalogEntry {
+    WorkflowCatalogEntry {
+        id: id.into(),
+        title: title.into(),
+        description: Some(format!("Description for {id}")),
+        workflow_version: Some("2.0.0".into()),
+        tier,
+        delivers_changes,
+        roles,
+        available,
+        unavailable_reason: unavailable_reason.map(str::to_owned),
+    }
+}
+
+async fn start_daemon(
+    home: &Home,
+    mock: &MockBrain,
+    factory: &Arc<ScriptedFactory>,
+    model: Option<Arc<ScriptedChat>>,
+) -> RunningDaemon {
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    cfg.brain.retry = RetryPolicy {
+        attempts: 2,
+        base: Duration::from_millis(5),
+        max: Duration::from_millis(20),
+    };
+    cfg.inject_tamma_mcp = false;
+    cfg.providers = HubConfig {
+        providers_dir: home.root.path().join("providers"),
+        factory: factory.clone(),
+        clock: Arc::new(tamma_providers::clock::SystemClock),
+        ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+        default_mcp_servers: Vec::new(),
+        secrets: None,
+        env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
+        sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+    };
+    if let Some(chat) = model {
+        cfg.workflow_ports_injected = true;
+        cfg.workflows.ports.chat = chat;
+    }
+    tammad::start(cfg).await.unwrap()
+}
+
+async fn setup_seat_and_accounts(c: &mut Client, seat_jwt: &str, engine: &str) {
+    c.call(
+        "provider.account.register",
+        json!({
+            "instance_id": "ranked",
+            "driver": "claude",
+            "account_home": "isolated",
+            "account": "ranked",
+            "models": ["claude-opus-5-5"],
+        }),
+    )
+    .await
+    .unwrap();
+    common::rank_every_role(c, &[("ranked", "claude-opus-5-5")]).await;
+    c.call(
+        "brain.configure",
+        json!({"tamma_ai_enabled": true, "engine": engine}),
+    )
+    .await
+    .unwrap();
+    c.call("brain.workflow_consent", json!({})).await.unwrap();
+    let st = c
+        .call(
+            "brain.auth.set_session",
+            json!({"seat_jwt": seat_jwt, "auto_register_device": true}),
+        )
+        .await
+        .unwrap();
+    if st["device_registered"] != true {
+        c.call("brain.device.register", json!({})).await.unwrap();
+    }
+}
+
+async fn all_events(c: &mut Client) -> Value {
+    let mut out = Vec::new();
+    let mut after = json!("0");
+    loop {
+        let page = c
+            .call("events.replay", json!({"after_seq": after, "limit": 128}))
+            .await
+            .unwrap();
+        out.extend(page["events"].as_array().cloned().unwrap_or_default());
+        if page["has_more"] != true {
+            break;
+        }
+        after = page["next_after_seq"].clone();
+    }
+    Value::Array(out)
+}
+
+async fn wait_workflow_terminal(c: &mut Client, workflow_id: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let s = c
+                .call("workflow.status", json!({"workflow_id": workflow_id}))
+                .await
+                .unwrap();
+            if matches!(
+                s["status"].as_str(),
+                Some("completed" | "failed" | "cancelled" | "rejected" | "escalated")
+            ) {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// Lite catalog uses `GET /v1/lite/workflows/catalog`, honours `ETag`/`If-None-Match` → 304,
+/// updates `provider.roles.get` from cached catalog roles, and treats Full 404 as unavailable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lite_catalog_fetches_etag_304_updates_roles_and_full_404_is_unavailable() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let seat = format!("h.{claims}.s");
+    let mock = MockBrain::start(&seat, MARKER).await.unwrap();
+    mock.set_full_catalog_not_found(true);
+    mock.set_catalog(vec![
+        entry(
+            "repo-audit",
+            "Audit repository",
+            WorkflowCatalogTier::Lite,
+            false,
+            vec![Role::Researcher, Role::Pentester],
+            true,
+            None,
+        ),
+        entry(
+            "sample-refactor",
+            "Sample refactor",
+            WorkflowCatalogTier::Lite,
+            true,
+            vec![Role::Architect, Role::Developer, Role::Reviewer],
+            true,
+            None,
+        ),
+    ]);
+
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let d = start_daemon(&home, &mock, &factory, None).await;
+    let mut c = client(&d).await;
+    setup_seat_and_accounts(&mut c, &seat, "lite").await;
+
+    let first = c
+        .call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+    assert_eq!(first["available"], true, "{first}");
+    assert_eq!(first["pack_version"], "reference@2.0.0");
+    assert_eq!(first["workflows"].as_array().unwrap().len(), 2);
+
+    // Second refresh sends `If-None-Match` and receives `304 Not Modified`.
+    let second = c
+        .call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+    assert_eq!(second["available"], true, "{second}");
+    assert_eq!(second["workflows"], first["workflows"]);
+    let catalog_seen: Vec<u16> = mock
+        .seen()
+        .into_iter()
+        .filter(|s| s.method == "GET" && s.path == "/v1/lite/workflows/catalog")
+        .map(|s| s.status)
+        .collect();
+    assert_eq!(catalog_seen, vec![200, 304]);
+
+    // Cached catalog roles (including `pentester`) flow into `provider.roles.get`.
+    let roles_view = c.call("provider.roles.get", json!({})).await.unwrap();
+    let role_ids: Vec<&str> = roles_view["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert!(
+        role_ids.contains(&"pentester"),
+        "cached catalog role missing from Settings roles: {role_ids:?}"
+    );
+
+    // Switching to Full hits `/v1/workflows/catalog`, which returns 404 → `available: false`.
+    c.call("brain.configure", json!({"engine": "full"}))
+        .await
+        .unwrap();
+    let full = c
+        .call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+    assert_eq!(full["available"], false, "{full}");
+    assert_eq!(full["workflows"], json!([]));
+    d.shutdown().await;
+}
+
+/// Chat omits held playbooks from the prompt, refuses held and unknown playbooks without
+/// fallback, and refuses honestly when no catalog can be loaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_excludes_held_playbooks_and_never_falls_back_without_catalog() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let seat = format!("h.{claims}.s");
+    let mock = MockBrain::start(&seat, MARKER).await.unwrap();
+    mock.set_catalog(vec![
+        entry(
+            "repo-audit",
+            "Audit repository",
+            WorkflowCatalogTier::Lite,
+            false,
+            vec![Role::Researcher],
+            true,
+            None,
+        ),
+        entry(
+            "held-deploy",
+            "Deploy to prod",
+            WorkflowCatalogTier::Lite,
+            true,
+            vec![Role::Devops],
+            false,
+            Some("This flow is not available yet."),
+        ),
+    ]);
+
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let model = ScriptedChat::new();
+    let d = start_daemon(&home, &mock, &factory, Some(model.clone())).await;
+    let mut c = client(&d).await;
+    let repo = init_git_repo(&home.dir.path().join("shop"), &[("README.md", "hi\n")]);
+    c.call(
+        "thread.create",
+        json!({"project_id": "shop", "repo_path": repo, "title": "shop", "command_id": "bind-shop"}),
+    )
+    .await
+    .unwrap();
+    setup_seat_and_accounts(&mut c, &seat, "lite").await;
+    c.call("governance.dial.set", json!({"value": 100}))
+        .await
+        .unwrap();
+
+    // 1) Model requests the held playbook -> refused with its neutral reason; held id absent from prompt.
+    model.push(ChatReply {
+        models: Default::default(),
+        text: "Trying held playbook.".into(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 1,
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.plan", "playbook": "held-deploy"}),
+        }],
+    });
+    let held_chat = c
+        .call(
+            "orc.chat",
+            json!({"project_id": "shop", "text": "Deploy now"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(held_chat["tool_results"][0]["status"], "failed", "{held_chat}");
+    assert_eq!(
+        held_chat["tool_results"][0]["reason"],
+        "This flow is not available yet."
+    );
+    let calls = model.calls();
+    assert!(calls[0].prompt.contains("`repo-audit`"), "{}", calls[0].prompt);
+    assert!(!calls[0].prompt.contains("held-deploy"), "{}", calls[0].prompt);
+
+    // 2) Model requests an unknown playbook -> refused, no silent fallback to issue-to-pr.
+    model.push(ChatReply {
+        models: Default::default(),
+        text: "Trying unknown playbook.".into(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 1,
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.plan", "playbook": "does-not-exist"}),
+        }],
+    });
+    let unknown_chat = c
+        .call(
+            "orc.chat",
+            json!({"project_id": "shop", "text": "Run unknown"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        unknown_chat["tool_results"][0]["status"],
+        "failed",
+        "{unknown_chat}"
+    );
+    assert!(
+        unknown_chat["tool_results"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not in the Tamma AI catalog"),
+        "{unknown_chat}"
+    );
+    assert_eq!(mock.count("/v1/lite/workflows/start"), 0);
+    d.shutdown().await;
+
+    // 3) Fresh daemon with 404 catalog (and empty cache): refuses honestly with zero fallback.
+    let mock2 = MockBrain::start(&seat, MARKER).await.unwrap();
+    mock2.set_catalog_not_found(true);
+    let home2 = Home::new();
+    let model2 = ScriptedChat::new();
+    let d2 = start_daemon(&home2, &mock2, &factory, Some(model2.clone())).await;
+    let mut c2 = client(&d2).await;
+    let repo2 = init_git_repo(&home2.dir.path().join("shop"), &[("README.md", "hi\n")]);
+    c2.call(
+        "thread.create",
+        json!({"project_id": "shop", "repo_path": repo2, "title": "shop", "command_id": "bind-shop2"}),
+    )
+    .await
+    .unwrap();
+    setup_seat_and_accounts(&mut c2, &seat, "lite").await;
+    c2.call("governance.dial.set", json!({"value": 100}))
+        .await
+        .unwrap();
+
+    model2.push(ChatReply {
+        models: Default::default(),
+        text: "Trying without catalog.".into(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 1,
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.plan", "playbook": "issue-to-pr"}),
+        }],
+    });
+    let no_cat_chat = c2
+        .call(
+            "orc.chat",
+            json!({"project_id": "shop", "text": "Fix something"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        no_cat_chat["tool_results"][0]["status"],
+        "failed",
+        "{no_cat_chat}"
+    );
+    assert!(
+        no_cat_chat["tool_results"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("playbook list could not be loaded"),
+        "{no_cat_chat}"
+    );
+    let calls2 = model2.calls();
+    assert!(
+        calls2[0].prompt.contains("playbook list could not be loaded"),
+        "{}",
+        calls2[0].prompt
+    );
+    assert_eq!(mock2.count("/v1/lite/workflows/start"), 0);
+    d2.shutdown().await;
+}
+
+/// Non-delivering playbooks (`delivers_changes: false`) finish `all_done` once Brain completes
+/// and the redacted result is shown, never waiting for landed git changes; refused/failed steps
+/// never report done; and `StartRunResponse.delivers_changes` overrides the cached catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_delivering_playbook_end_to_end_and_start_override() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let seat = format!("h.{claims}.s");
+    let mock = MockBrain::start(&seat, MARKER).await.unwrap();
+    mock.set_catalog(vec![
+        entry(
+            "repo-audit",
+            "Repository audit",
+            WorkflowCatalogTier::Lite,
+            false,
+            vec![Role::Researcher],
+            true,
+            None,
+        ),
+        entry(
+            "repo-audit-refused",
+            "Refused audit",
+            WorkflowCatalogTier::Lite,
+            false,
+            vec![Role::Researcher],
+            true,
+            None,
+        ),
+        entry(
+            "pinned-override",
+            "Pinned override",
+            WorkflowCatalogTier::Lite,
+            false,
+            vec![Role::Researcher],
+            true,
+            None,
+        ),
+    ]);
+    mock.set_playbook(
+        "repo-audit",
+        vec![(
+            "audit",
+            Role::Researcher,
+            vec![ExactCall::ProviderTurn {
+                role: Role::Researcher,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns: Some(2),
+                skill: None,
+            }],
+        )],
+        MARKER,
+    );
+    mock.set_playbook(
+        "repo-audit-refused",
+        vec![(
+            "blocked_step",
+            Role::Researcher,
+            vec![ExactCall::McpTool {
+                server: "unknown".into(),
+                tool: "forbidden".into(),
+                args_schema_ref: "schemas/none.json".into(),
+            }],
+        )],
+        MARKER,
+    );
+    mock.set_playbook(
+        "pinned-override",
+        vec![(
+            "audit",
+            Role::Researcher,
+            vec![ExactCall::ProviderTurn {
+                role: Role::Researcher,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns: Some(2),
+                skill: None,
+            }],
+        )],
+        MARKER,
+    );
+    // Pinned version delivers changes even though the cached catalog says `false`.
+    mock.set_start_delivers_changes("pinned-override", Some(true));
+
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let model = ScriptedChat::new();
+    let d = start_daemon(&home, &mock, &factory, Some(model.clone())).await;
+    let mut c = client(&d).await;
+    // Notice: NO confirmed test command for the project — non-delivering playbooks don't need one!
+    let repo = init_git_repo(&home.dir.path().join("shop"), &[("README.md", "hi\n")]);
+    let registered = c
+        .call("project.add", json!({"path": repo}))
+        .await
+        .unwrap();
+    let project_id = registered["project_id"].as_str().unwrap().to_owned();
+    setup_seat_and_accounts(&mut c, &seat, "lite").await;
+    c.call("governance.dial.set", json!({"value": 100}))
+        .await
+        .unwrap();
+
+    // Populate cache first so `brain.run.start` knows `delivers_changes: false` pre-start.
+    c.call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+
+    // Part A1: `brain.run.start` on non-delivering playbook succeeds with redacted chat result.
+    let secret_token = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    factory.account("ranked").next_interactive_turn(InteractiveTurn {
+        text_after: format!("Audit passed: 0 critical findings. leak={secret_token}"),
+        ..Default::default()
+    });
+    let started = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "repo-audit",
+                "issue": {"title": "Audit the repo"},
+                "wait": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(started["status"], "completed", "{started}");
+    assert_eq!(started["delivers_changes"], false, "{started}");
+    assert_eq!(
+        started["completion_check"]["verdict"], "all_done",
+        "{started}"
+    );
+    let local_wf = started["local_workflow_id"].as_str().unwrap();
+    let wf_status = c
+        .call("workflow.status", json!({"workflow_id": local_wf}))
+        .await
+        .unwrap();
+    assert_eq!(wf_status["definition_id"], "tamma-ai.repo-audit");
+    assert_eq!(wf_status["status"], "completed", "{wf_status}");
+
+    let events_text = all_events(&mut c).await.to_string();
+    assert!(
+        events_text.contains("Audit passed: 0 critical findings."),
+        "result was not shown in chat events: {events_text}"
+    );
+    assert!(
+        !events_text.contains(secret_token),
+        "secret token leaked into chat events"
+    );
+
+    // Part A2: same non-delivering playbook started from chat completes `all_done`.
+    factory.account("ranked").next_interactive_turn(InteractiveTurn {
+        text_after: "Chat audit report: all dependencies current.".into(),
+        ..Default::default()
+    });
+    model.push(ChatReply {
+        models: Default::default(),
+        text: "Starting audit.".into(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 1,
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.plan", "playbook": "repo-audit"}),
+        }],
+    });
+    let chat = c
+        .call(
+            "orc.chat",
+            json!({"project_id": project_id, "text": "Audit this repository"}),
+        )
+        .await
+        .unwrap();
+    let chat_wf_id = chat["tool_results"][0]["result"]["workflow_id"]
+        .as_str()
+        .unwrap();
+    let chat_done = wait_workflow_terminal(&mut c, chat_wf_id).await;
+    assert_eq!(chat_done["status"], "completed", "{chat_done}");
+    assert_eq!(
+        chat_done["completion_check"]["verdict"], "all_done",
+        "{chat_done}"
+    );
+
+    // Part B: refused/blocked step NEVER reports done even if Brain completes.
+    let refused = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "repo-audit-refused",
+                "issue": {"title": "Audit with blocked tool"},
+                "wait": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused["status"], "not_done", "{refused}");
+    assert_eq!(
+        refused["completion_check"]["verdict"], "not_finished",
+        "{refused}"
+    );
+    let end_check = refused["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ch| ch["id"] == "end_state")
+        .unwrap();
+    assert_eq!(end_check["ok"], false, "{refused}");
+
+    // Part C: `StartRunResponse.delivers_changes: Some(true)` overrides cached catalog `false`.
+    factory.account("ranked").next_interactive_turn(InteractiveTurn {
+        text_after: "Report text only, no git changes landed.".into(),
+        ..Default::default()
+    });
+    let overridden = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "pinned-override",
+                "issue": {"title": "Pinned delivering version"},
+                "wait": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overridden["delivers_changes"], true, "{overridden}");
+    assert_eq!(overridden["status"], "not_done", "{overridden}");
+    assert_eq!(
+        overridden["completion_check"]["verdict"], "not_finished",
+        "{overridden}"
+    );
+    d.shutdown().await;
+}
+
+/// Every playbook in a mock pack starts as a real workflow (`WorkflowRow`), from both
+/// `orc.chat` and `brain.run.start`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_playbook_in_a_pack_starts_as_a_real_workflow() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let seat = format!("h.{claims}.s");
+    let mock = MockBrain::start(&seat, MARKER).await.unwrap();
+    let pack = vec![
+        entry(
+            "docs-audit",
+            "Docs audit",
+            WorkflowCatalogTier::Lite,
+            false,
+            vec![Role::TechWriter],
+            true,
+            None,
+        ),
+        entry(
+            "dep-check",
+            "Dependency check",
+            WorkflowCatalogTier::Lite,
+            false,
+            vec![Role::Researcher],
+            true,
+            None,
+        ),
+        entry(
+            "sample-refactor",
+            "Sample refactor",
+            WorkflowCatalogTier::Lite,
+            true,
+            vec![Role::Architect, Role::Developer, Role::Reviewer],
+            true,
+            None,
+        ),
+        entry(
+            "hotfix-patch",
+            "Hotfix patch",
+            WorkflowCatalogTier::Lite,
+            true,
+            vec![Role::Developer, Role::Tester],
+            true,
+            None,
+        ),
+    ];
+    mock.set_catalog(pack.clone());
+    for e in &pack {
+        mock.set_playbook(
+            &e.id,
+            vec![(
+                "step1",
+                e.roles[0],
+                vec![ExactCall::ProviderTurn {
+                    role: e.roles[0],
+                    tier: ModelTier::Balanced,
+                    allowed_tools: vec!["read".into()],
+                    max_turns: Some(2),
+                    skill: None,
+                }],
+            )],
+            MARKER,
+        );
+    }
+
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let model = ScriptedChat::new();
+    let d = start_daemon(&home, &mock, &factory, Some(model.clone())).await;
+    let mut c = client(&d).await;
+    let repo = init_git_repo(&home.dir.path().join("shop"), &[("README.md", "hi\n")]);
+    let registered = c
+        .call("project.add", json!({"path": repo}))
+        .await
+        .unwrap();
+    let project_id = registered["project_id"].as_str().unwrap().to_owned();
+    common::confirm_test_command(&mut c, &repo, &["git", "diff", "--check"]).await;
+    setup_seat_and_accounts(&mut c, &seat, "lite").await;
+    c.call("governance.dial.set", json!({"value": 100}))
+        .await
+        .unwrap();
+    c.call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+
+    // Start all 4 via `orc.chat` first (before delivering runs finish and trigger background
+    // Orchestrator wake-up turns on the shared `ScriptedChat` queue).
+    let mut chat_workflows = Vec::new();
+    for e in &pack {
+        factory.account("ranked").next_interactive_turn(InteractiveTurn {
+            text_after: format!("Result from chat for {}", e.id),
+            ..Default::default()
+        });
+        model.push(ChatReply {
+            models: Default::default(),
+            text: format!("Starting {}.", e.id),
+            provider_instance_id: Some("scripted".into()),
+            output_tokens: 1,
+            tool_calls: vec![ToolCall {
+                tool: "workflow.start".into(),
+                args: json!({"definition_id": "adl.plan", "playbook": e.id}),
+            }],
+        });
+        let chat = c
+            .call(
+                "orc.chat",
+                json!({"project_id": project_id, "text": format!("Run {}", e.id)}),
+            )
+            .await
+            .unwrap();
+        let chat_wf = chat["tool_results"][0]["result"]["workflow_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("chat must start a real workflow row for {}: {chat}", e.id))
+            .to_owned();
+        chat_workflows.push((e.id.clone(), e.delivers_changes, chat_wf));
+    }
+    for (id, delivers, chat_wf) in &chat_workflows {
+        let chat_done = wait_workflow_terminal(&mut c, chat_wf).await;
+        assert_eq!(chat_done["definition_id"], format!("tamma-ai.{id}"));
+        if !delivers {
+            assert_eq!(chat_done["status"], "completed", "{chat_done}");
+        }
+    }
+
+    // Start all 4 via `brain.run.start` -> every one creates a real `tamma-ai.<id>` workflow row.
+    for e in &pack {
+        factory.account("ranked").next_interactive_turn(InteractiveTurn {
+            text_after: format!("Result from brain.run.start for {}", e.id),
+            ..Default::default()
+        });
+        let run = c
+            .call(
+                "brain.run.start",
+                json!({
+                    "workflow_id": e.id,
+                    "issue": {"title": format!("Direct start {}", e.id)},
+                    "wait": true,
+                }),
+            )
+            .await
+            .unwrap();
+        let direct_wf = run["local_workflow_id"]
+            .as_str()
+            .expect("brain.run.start must create a local workflow row");
+        let direct_status = c
+            .call("workflow.status", json!({"workflow_id": direct_wf}))
+            .await
+            .unwrap();
+        assert_eq!(direct_status["definition_id"], format!("tamma-ai.{}", e.id));
+        if !e.delivers_changes {
+            assert_eq!(run["status"], "completed", "{run}");
+            assert_eq!(direct_status["status"], "completed", "{direct_status}");
+        }
+    }
+
+    let list = c.call("workflow.list", json!({})).await.unwrap();
+    let def_ids: Vec<&str> = list["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["definition_id"].as_str())
+        .collect();
+    for e in &pack {
+        let want = format!("tamma-ai.{}", e.id);
+        let count = def_ids.iter().filter(|id| **id == want).count();
+        assert_eq!(count, 2, "expected 2 workflow rows for {want}, got {def_ids:?}");
+    }
+    d.shutdown().await;
+}
+
+/// An editing playbook outside the original three (`sample-refactor`) executes end-to-end
+/// through a real managed worktree, verifies, reviews, lands on `main`, and passes completion.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn editing_playbook_outside_original_three_runs_end_to_end() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let seat = format!("h.{claims}.s");
+    let mock = MockBrain::start(&seat, MARKER).await.unwrap();
+    mock.set_catalog(vec![entry(
+        "sample-refactor",
+        "Sample refactor",
+        WorkflowCatalogTier::Lite,
+        true,
+        vec![Role::Architect, Role::Developer, Role::Reviewer],
+        true,
+        None,
+    )]);
+    let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
+    mock.set_playbook("sample-refactor", stages, MARKER);
+
+    let home = Home::new();
+    let verify = "const value = require('fs').readFileSync('change.txt','utf8');
+                  require('node:assert/strict').equal(value,'SENTINEL-catalog-8b3e-BRIEF');
+                  console.log(value);";
+    let repo = init_git_repo(
+        &home.dir.path().join("refactor-repo"),
+        &[("change.txt", "before"), ("verify.js", verify)],
+    );
+    git(&repo, &["checkout", "-q", "-b", "side"]);
+
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = c
+        .call("project.add", json!({"path": repo}))
+        .await
+        .unwrap();
+    let project_id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        project_id,
+        json!({"rules":[
+            {"match":"## clarify","reply":{"summary":MARKER}},
+            {"match":"## plan","reply":{"summary":MARKER,"tasks":["Refactor change.txt"]}},
+            {"match":"## implement","approval":"Bash","command":"git diff --check","files":{"change.txt":MARKER}},
+            {"match":"## verify","reply":{"summary":MARKER}},
+            {"match":"## review","reply":{"verdict":"approve"}}
+        ]}),
+        "claude",
+    )
+    .await;
+    c.call(
+        "brain.configure",
+        json!({"tamma_ai_enabled": true, "engine": "lite"}),
+    )
+    .await
+    .unwrap();
+    c.call("brain.workflow_consent", json!({})).await.unwrap();
+    c.call(
+        "brain.auth.set_session",
+        json!({"seat_jwt": seat, "auto_register_device": true}),
+    )
+    .await
+    .unwrap();
+    c.call("governance.dial.set", json!({"value": 94}))
+        .await
+        .unwrap();
+    common::confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
+
+    let started = c
+        .call(
+            "workflow.start",
+            json!({
+                "definition_id": "tamma-ai.sample-refactor",
+                "project_id": project_id,
+                "brief": "Refactor change.txt cleanly",
+                "wait": false,
+                "base_ref": "main",
+                "test_command": ["node", "verify.js"],
+                "lint_command": ["git", "diff", "--check"],
+            }),
+        )
+        .await
+        .unwrap();
+    let workflow_id = started["workflow_id"].as_str().unwrap();
+    let mut approved_merge = false;
+    let done = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let inbox = c
+                .call("task.inbox", json!({"workflow_id": workflow_id}))
+                .await
+                .unwrap();
+            if let Some(task) = inbox["tasks"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|t| t["state"] == "pending"))
+            {
+                assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
+                approved_merge |= task["action_key"] == "effect:forge.pr.merge";
+                c.call(
+                    "task.respond",
+                    json!({
+                        "task_id": task["task_id"],
+                        "expected_revision": task["revision"],
+                        "response": "accept",
+                        "command_id": format!("accept-{}", task["task_id"].as_str().unwrap()),
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+            let s = c
+                .call("workflow.status", json!({"workflow_id": workflow_id}))
+                .await
+                .unwrap();
+            if s["status"] != "running" {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(approved_merge, "merge gate never opened: {done}");
+    common::assert_ended(&done);
+    assert_eq!(done["definition_id"], "tamma-ai.sample-refactor");
+    assert_eq!(git(&repo, &["show", "main:change.txt"]), MARKER);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("change.txt")).unwrap(),
+        "before",
+        "person's checkout was never modified"
+    );
+    daemon.shutdown().await;
+}
+
+/// Transient catalog fetch error falls back to the cached catalog instead of failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_catalog_error_uses_cached_catalog() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let seat = format!("h.{claims}.s");
+    let mock = MockBrain::start(&seat, MARKER).await.unwrap();
+    mock.set_catalog(vec![entry(
+        "repo-audit",
+        "Audit repository",
+        WorkflowCatalogTier::Lite,
+        false,
+        vec![Role::Researcher],
+        true,
+        None,
+    )]);
+
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let d = start_daemon(&home, &mock, &factory, None).await;
+    let mut c = client(&d).await;
+    setup_seat_and_accounts(&mut c, &seat, "lite").await;
+
+    let initial = c
+        .call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+    assert_eq!(initial["available"], true);
+
+    mock.inject("/v1/lite/workflows/catalog", 503, ErrorCode::CellUnavailable);
+    let fallback = c
+        .call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+    assert_eq!(fallback["available"], true, "{fallback}");
+    assert_eq!(fallback["workflows"], initial["workflows"]);
+    d.shutdown().await;
+}

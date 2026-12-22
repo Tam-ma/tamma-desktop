@@ -48,6 +48,10 @@ pub mod paths {
     pub const LITE_START: &str = "/v1/lite/workflows/start";
     /// Registers this device on Lite's own registry (before the first explicit-Lite start).
     pub const LITE_REGISTER_DEVICE: &str = "/v1/lite/devices/register";
+    /// Full Brain playbook catalog (returns 404 until deployed on the Full gateway).
+    pub const CATALOG: &str = "/v1/workflows/catalog";
+    /// Lite playbook catalog (any signed-in seat registered for Lite).
+    pub const LITE_CATALOG: &str = "/v1/lite/workflows/catalog";
     pub const NEXT_STEP: &str = "/v1/workflows/next-step";
     pub const EVALUATE: &str = "/v1/workflows/evaluate";
     pub const RESPOND: &str = "/v1/workflows/respond";
@@ -578,6 +582,56 @@ pub struct StartRunResponse {
     pub workflow_version: String,
     pub run_token: String,
     pub directive: StepDirective,
+    /// Whether the pinned workflow version delivers repository changes (`false` for read-only /
+    /// report playbooks). Omitted by older gateways, where clients fail safe to `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivers_changes: Option<bool>,
+}
+
+/// Engine tier of a catalog playbook entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowCatalogTier {
+    Lite,
+    Full,
+}
+
+impl WorkflowCatalogTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WorkflowCatalogTier::Lite => "lite",
+            WorkflowCatalogTier::Full => "full",
+        }
+    }
+}
+
+/// One server-side playbook advertised by `GET /v1/lite/workflows/catalog` or
+/// `GET /v1/workflows/catalog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowCatalogEntry {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_version: Option<String>,
+    pub tier: WorkflowCatalogTier,
+    pub delivers_changes: bool,
+    #[serde(default)]
+    pub roles: Vec<Role>,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+/// Response from `GET /v1/lite/workflows/catalog` (or `GET /v1/workflows/catalog`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowCatalogResponse {
+    pub protocol_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_version: Option<String>,
+    #[serde(default)]
+    pub workflows: Vec<WorkflowCatalogEntry>,
 }
 
 /// A single, disposable, task-specific work order.
