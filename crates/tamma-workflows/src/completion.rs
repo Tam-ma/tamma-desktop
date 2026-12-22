@@ -1144,7 +1144,7 @@ pub(crate) fn pre_filter_cannot_check_here(
     true
 }
 
-/// Words indicating local software implementation/verification work that cannot be delegated
+/// Words indicating local software implementation/behavior obligations that cannot be delegated
 /// exclusively to a manual external `personChecks` entry.
 const LOCAL_WORK_INTENT_TERMS: &[&str] = &[
     "implement",
@@ -1189,6 +1189,23 @@ const LOCAL_WORK_INTENT_TERMS: &[&str] = &[
     "reject",
     "calculate",
     "compute",
+    "keep",
+    "ensure",
+    "support",
+    "allow",
+    "enable",
+    "display",
+    "show",
+    "publish",
+    "return",
+    "send",
+    "save",
+    "store",
+    "load",
+    "move",
+    "cancel",
+    "delete",
+    "remove",
 ];
 
 fn has_local_work_intent(lower: &str) -> bool {
@@ -1197,9 +1214,90 @@ fn has_local_work_intent(lower: &str) -> bool {
         .any(|term| contains_term(lower, term))
 }
 
+/// Clause-linking tokens that indicate a multi-obligation ask rather than one pure external check.
+const MULTI_CLAUSE_SEPARATORS: &[&str] = &[
+    ",",
+    " while ",
+    " plus ",
+    " as well as ",
+    " also ",
+    " then ",
+    " so that ",
+    " unless ",
+    " except ",
+    " without ",
+    " instead of ",
+];
+
+/// Prepositions introducing a scope/target phrase.
+const SCOPE_PREPOSITIONS: &[&str] = &[" in ", " on ", " across ", " via ", " from ", " into "];
+
+/// Positive structural check that a quote expresses a SINGLE check scoped to `dependency` rather
+/// than a compound/mixed ask combining local repo obligations with an external check.
+///
+/// - Rejects multi-clause separators (commas, `while`, `also`, `then`, `so that`, etc.).
+/// - Allows `" and "` ONLY for coordinating a short noun/adjective pair (at most 2 words on the
+///   non-dependency side before the scope preposition, with no independent scope preposition
+///   targeting anything other than `dependency`), e.g. `"Retain personal reminders and notes in
+///   a third-party calendar client"`, while rejecting mixed asks such as `"Keep UIDs stable in
+///   room feeds and retain personal reminders in a third-party calendar client"`.
+fn is_single_clause_scoped_to_dependency(q_lower: &str, d_lower: &str) -> bool {
+    if !dependency_appears_in_item(d_lower, q_lower) {
+        return false;
+    }
+    if MULTI_CLAUSE_SEPARATORS
+        .iter()
+        .any(|sep| q_lower.contains(sep))
+    {
+        return false;
+    }
+    let parts: Vec<&str> = q_lower.split(" and ").collect();
+    if parts.len() > 2 {
+        return false;
+    }
+    if let [left, right] = parts.as_slice() {
+        let left_has_dep = dependency_appears_in_item(d_lower, left);
+        let right_has_dep = dependency_appears_in_item(d_lower, right);
+        if left_has_dep && right_has_dep {
+            // Two separate clauses each mentioning the dependency — ok only if neither carries
+            // an unrelated scope preposition.
+            return true;
+        }
+        if !left_has_dep && !right_has_dep {
+            return false;
+        }
+        if right_has_dep {
+            // Left side must NOT introduce a separate scope target (e.g. `in room feeds`).
+            if SCOPE_PREPOSITIONS.iter().any(|p| left.contains(p)) {
+                return false;
+            }
+            // Right side before the preposition introducing `dependency` must be a short
+            // coordinated noun (<= 2 words, e.g. `notes in a third-party calendar client`), not
+            // a second predicate clause (`retain personal reminders in a third-party ...`).
+            let before_dep_prep = SCOPE_PREPOSITIONS
+                .iter()
+                .filter_map(|p| right.find(p).map(|idx| &right[..idx]))
+                .min_by_key(|s| s.len())
+                .unwrap_or(right);
+            if before_dep_prep.split_whitespace().count() > 2 {
+                return false;
+            }
+        } else {
+            // Left side names `dependency`; right side must be a short noun phrase (<= 2 words)
+            // with no independent scope preposition.
+            if SCOPE_PREPOSITIONS.iter().any(|p| right.contains(p))
+                || right.split_whitespace().count() > 2
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Validates whether a recorded requirements `personChecks` entry is genuinely an outside-only
 /// check that cannot be verified in this repo (reusing [`pre_filter_cannot_check_here`] plus
-/// refusing local implementation intent).
+/// requiring a single external-scoped clause with zero local-work obligations).
 pub(crate) fn is_eligible_person_check(
     statement: &str,
     dependency: &str,
@@ -1218,15 +1316,18 @@ pub(crate) fn is_eligible_person_check(
         return None;
     }
     let stmt_lower = normalize_whitespace(statement.trim()).to_lowercase();
-    if has_local_work_intent(&stmt_lower) {
+    let dep_lower = normalize_whitespace(dependency.trim()).to_lowercase();
+    if has_local_work_intent(&stmt_lower)
+        || !is_single_clause_scoped_to_dependency(&stmt_lower, &dep_lower)
+    {
         return None;
     }
     Some(lim)
 }
 
-/// True when a cited `ASK-n` quote is purely an external verification check for `dependency`
-/// (eligible to be covered exclusively by `## Checks a person must run` without a coding
-/// criterion). Mixed repo+external asks and repo-implementable asks return `false` so they
+/// True when a cited `ASK-n` quote is positively proven to be a single pure-external check for
+/// `dependency` (eligible to be covered exclusively by `## Checks a person must run` without a
+/// coding criterion). Mixed repo+external asks and repo-implementable asks return `false` so they
 /// remain covered by `criteria`, plan tasks, and completion verification.
 pub(crate) fn is_pure_external_ask_quote(quote: &str, dependency: &str) -> bool {
     let q = quote.trim();
@@ -1247,7 +1348,7 @@ pub(crate) fn is_pure_external_ask_quote(quote: &str, dependency: &str) -> bool 
             .iter()
             .any(|m| contains_term(&q_lower, m))
         || has_local_work_intent(&q_lower)
-        || !dependency_appears_in_item(&d_lower, &q_lower)
+        || !is_single_clause_scoped_to_dependency(&q_lower, &d_lower)
     {
         return false;
     }

@@ -1912,12 +1912,14 @@ mod open_point_regression {
             "plan must not be forced to add a coding task for a person-only external check: {violations:?}"
         );
 
-        // Misclassified repo-implementable ask put into `personChecks` MUST be rejected so it
-        // cannot bypass acceptance criteria, plan coverage, or completion verification.
+        // Misclassified repo-implementable ask AND mixed repo+external asks (including phrasings
+        // without specific verbs like "Keep UIDs stable in room feeds and retain personal
+        // reminders in a third-party calendar client") put exclusively into `personChecks` MUST
+        // be rejected so they cannot bypass acceptance criteria, plan coverage, or completion.
         let repo_ledger = crate::asked::build(&[crate::asked::Source {
             id: "msg-2".into(),
             kind: crate::asked::SourceKind::Message,
-            text: "- Add the POST /move endpoint.\n- Preserve UID in room feeds and retain personal reminders in a third-party calendar client.\n".into(),
+            text: "- Add the POST /move endpoint.\n- Keep UIDs stable in room feeds and retain personal reminders in a third-party calendar client.\n- Maintain stable UIDs and retain personal reminders in a third-party calendar client.\n".into(),
         }]);
         let bad_reply = json!({
             "issueId": "local",
@@ -1947,7 +1949,7 @@ mod open_point_regression {
                     "dependency": "third-party calendar client",
                     "limitation": "not_installed",
                     "reason": "No third-party calendar client is installed here.",
-                    "asks": ["ASK-2"]
+                    "asks": ["ASK-2", "ASK-3"]
                 }
             ]
         });
@@ -1963,7 +1965,7 @@ mod open_point_regression {
         assert_eq!(
             rejected.receipt.status,
             ReceiptStatus::NeedsRevision,
-            "misclassified repo ask and mixed repo+external ask must NOT pass exclusively as personChecks: {rejected:?}"
+            "misclassified repo ask and mixed repo+external asks must NOT pass exclusively as personChecks: {rejected:?}"
         );
         assert_eq!(rejected.retry_code, Some("asked_items"));
         let retry_note = rejected.retry_note.unwrap_or_default();
@@ -1973,7 +1975,11 @@ mod open_point_regression {
         );
         assert!(
             retry_note.contains("ASK-2"),
-            "mixed ask must stay uncovered: {retry_note}"
+            "mixed ask with scope preposition must stay uncovered: {retry_note}"
+        );
+        assert!(
+            retry_note.contains("ASK-3"),
+            "mixed ask with second predicate clause must stay uncovered: {retry_note}"
         );
     }
 }
