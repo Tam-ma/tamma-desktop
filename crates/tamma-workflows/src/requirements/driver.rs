@@ -965,6 +965,12 @@ pub(crate) fn approved_requirements(
     let approved_by = store::load(conn, run_id).ok().and_then(|r| r.answered_by);
     let answers = super::stages::qa_text(&data.questions, &data.answers);
     let mut settled = crate::open_points::settled(conn, &wf.workflow_id)?;
+    for qa in settled_in_chat(Some(wf)) {
+        settled.push(crate::open_points::Settled {
+            point: qa.question,
+            answer: qa.answer,
+        });
+    }
     for round in &data.answers {
         for question in data.questions.iter().filter(|q| {
             q.id.starts_with(&format!("r{}q", round.round))
@@ -2032,15 +2038,21 @@ impl Workflows {
                         } else {
                             "The requirements have been written. Approve them or ask for a change.".into()
                         };
-                        // The Orchestrator's run asks the Orchestrator first: no card and no
-                        // note reach the person unless it gives them the question.
-                        // Requirements ask-stage questions are gated by `orc.resolve.ambiguity`
-                        // (always asks unless overridden to 100 and dial is 100); when not
-                        // automated, go straight to the person without holding for the Orchestrator.
-                        let allow_hold = ask_decision.as_ref().is_none_or(|d| {
-                            !d.always_escalate
-                                && d.decision == crate::governance::Decision::Automated
-                        });
+                        // The Orchestrator's run asks the Orchestrator first ONLY when the
+                        // Orchestrator can actually act on the wait. Requirements ask-stage
+                        // questions are gated by `orc.resolve.ambiguity`, and `APPROVE` waits
+                        // with assumptions, open points, unwritten messages, or no action key
+                        // can ONLY be approved by the person — send those straight to the person
+                        // so they are never asked once by the Orchestrator in chat and again on
+                        // the requirements card.
+                        let allow_hold = if row.stage == APPROVE {
+                            !on_assumptions && !unwritten && approve_decision.is_some()
+                        } else {
+                            ask_decision.as_ref().is_none_or(|d| {
+                                !d.always_escalate
+                                    && d.decision == crate::governance::Decision::Automated
+                            })
+                        };
                         let held = !automated
                             && !late
                             && allow_hold
@@ -2715,6 +2727,7 @@ impl Workflows {
                     )?;
                 }
             }
+            let approve_note = note.clone();
             let count = answers.len() + usize::from(note.is_some());
             if choice == policy::CHOICE_ANSWER
                 || (choice == "retry" && (!answers.is_empty() || note.is_some()))
@@ -2725,6 +2738,38 @@ impl Workflows {
                     note,
                     ..AnswerRound::default()
                 });
+            }
+            // When the person approves requirements that carry `## Open points` with explicit
+            // person-authored answer text (verified chat `person_words` on forwarded chat
+            // approvals, or direct card `note` when there is no forwarded chat message), record
+            // ONLY the points that text actually addresses so unanswered points stay open.
+            if row.stage == APPROVE
+                && choice == policy::CHOICE_APPROVE
+                && !automated_only
+                && crate::open_points::may_answer(by)
+            {
+                let answer_text = if person_words.is_some() {
+                    person_words
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| is_substantive_open_point_answer(s))
+                } else {
+                    approve_note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| is_substantive_open_point_answer(s))
+                };
+                if let (Some(work_id), Some(doc), Some(ans)) = (
+                    row.work_workflow_id.as_deref(),
+                    data.document.as_deref(),
+                    answer_text,
+                ) {
+                    let open = stages::open_points(doc);
+                    let pairs = settled_open_points_from_reply(&open, ans);
+                    if !pairs.is_empty() {
+                        crate::open_points::record_settled_points(tx, work_id, &pairs)?;
+                    }
+                }
             }
             if choice == policy::CHOICE_CHANGE {
                 if let Some(text) = &change {
@@ -3745,6 +3790,228 @@ fn release_work(tx: &Connection, row: &RequirementsRunRow, work: &str, now: &str
         params![work, serde_json::to_string(&params)?, now],
     )?;
     Ok(())
+}
+
+/// Returns true when a person's approval text contains substantive answer wording beyond bare
+/// approval phrasing (e.g. `"Approve with both choices"` or `"Approve: use original series
+/// order"`), so generic `"Yes, approve these requirements"`, `"Agreed"`, `"Looks good to me"`,
+/// or bare Arabic `"موافق"` never falsely marks unanswered `## Open points` as settled.
+fn is_substantive_open_point_answer(text: &str) -> bool {
+    const FILLER: &[&str] = &[
+        "yes",
+        "yeah",
+        "yep",
+        "sure",
+        "ok",
+        "okay",
+        "please",
+        "go",
+        "ahead",
+        "and",
+        "do",
+        "it",
+        "now",
+        "i",
+        "we",
+        "to",
+        "me",
+        "approve",
+        "approved",
+        "accept",
+        "accepted",
+        "confirm",
+        "confirmed",
+        "agreed",
+        "agree",
+        "looks",
+        "good",
+        "fine",
+        "great",
+        "lgtm",
+        "ship",
+        "proceed",
+        "this",
+        "that",
+        "these",
+        "those",
+        "the",
+        "them",
+        "requirements",
+        "requirement",
+        "plan",
+        "spec",
+        "document",
+        "doc",
+        "thanks",
+        "thank",
+        "you",
+        "موافق",
+        "أوافق",
+        "اعتمد",
+        "نعم",
+    ];
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .map(|w| w.trim_matches('\'').to_lowercase())
+        .filter(|w| !w.is_empty())
+        .any(|w| !FILLER.contains(&w.as_str()))
+}
+
+/// Maps a substantive approval reply onto ONLY the open points it actually settles:
+/// Returns true when a clause expresses deferral or indecision rather than an affirmative
+/// resolution of an open point (e.g. `"Leave the calendar client undecided."`, `"Keep the export
+/// format open."`, `"TBD"`, `"decide later"`, `"not sure yet"`).
+fn is_deferred_clause(clause_lower: &str) -> bool {
+    const DEFERRAL_PHRASES: &[&str] = &[
+        "undecided",
+        "unsettled",
+        "unresolved",
+        "not decided",
+        "haven't decided",
+        "havent decided",
+        "still open",
+        "keep open",
+        "leave open",
+        "left open",
+        "open for now",
+        "decide later",
+        "for later",
+        "deferred",
+        "postponed",
+        "not sure",
+        "unsure",
+        "don't know",
+        "dont know",
+        "do not know",
+        "unanswered",
+        "need to think",
+        "no answer",
+        "skip this",
+        "skip that",
+    ];
+    if DEFERRAL_PHRASES.iter().any(|p| clause_lower.contains(p)) {
+        return true;
+    }
+    let words: std::collections::BTreeSet<&str> = clause_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words
+        .iter()
+        .any(|w| matches!(*w, "tbd" | "tbc" | "defer" | "postpone"))
+    {
+        return true;
+    }
+    let has_defer_verb = words
+        .iter()
+        .any(|w| matches!(*w, "leave" | "keep" | "hold" | "revisit"));
+    let has_open_state = words.iter().any(|w| {
+        matches!(
+            *w,
+            "open" | "undecided" | "unsettled" | "unresolved" | "later" | "pending"
+        )
+    });
+    has_defer_verb && has_open_state
+}
+
+/// Splits an approval reply into clause segments so an explicit deferral on one point
+/// (`"Leave the calendar client undecided."`) never rides on an affirmative answer to another.
+fn split_reply_clauses(text: &str) -> Vec<&str> {
+    let mut clauses = Vec::new();
+    for part in text.split(['.', ';', '\n']) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            clauses.push(trimmed);
+        }
+    }
+    if clauses.is_empty() && !text.trim().is_empty() {
+        clauses.push(text.trim());
+    }
+    clauses
+}
+
+/// Maps a substantive approval reply onto ONLY the open points it affirmatively resolves:
+/// - Any explicit deferral/indecision clause (`"undecided"`, `"leave … open"`, `"TBD"`, etc.)
+///   never settles a point (and vetoes settlement of any point it names).
+/// - Single open point: settled by a substantive reply with no deferral wording.
+/// - Multiple open points:
+///   1. Explicit all-points settlement (`"both choices"` / `"both options"` / `"both points"`
+///      when there are 2 points, or `"all choices"` / `"all options"` / `"all open points"` /
+///      `"all defaults"` for any count) when no clause defers a point.
+///   2. Otherwise, settle ONLY the specific open points that match a non-deferral clause by
+///      distinctive topic keywords AND are not matched by any deferral clause.
+fn settled_open_points_from_reply(open: &[String], text: &str) -> Vec<(String, String)> {
+    if open.is_empty() || !is_substantive_open_point_answer(text) {
+        return Vec::new();
+    }
+    let clauses = split_reply_clauses(text);
+    let has_any_deferral = clauses
+        .iter()
+        .any(|c| is_deferred_clause(&c.to_lowercase()));
+
+    if open.len() == 1 {
+        if has_any_deferral {
+            return Vec::new();
+        }
+        return vec![(open[0].clone(), text.to_owned())];
+    }
+    let lower = text.to_lowercase();
+    let settles_all = !has_any_deferral
+        && ([
+            "all choices",
+            "all options",
+            "all open points",
+            "all points",
+            "all defaults",
+        ]
+        .iter()
+        .any(|p| lower.contains(p))
+            || (open.len() == 2
+                && [
+                    "both choices",
+                    "both options",
+                    "both points",
+                    "both defaults",
+                ]
+                .iter()
+                .any(|p| lower.contains(p))));
+    if settles_all {
+        return open.iter().map(|p| (p.clone(), text.to_owned())).collect();
+    }
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "from", "into", "should", "must", "would",
+        "could", "which", "what", "when", "where", "after", "before", "have", "been", "already",
+        "does", "will", "only", "also", "other", "their", "there", "these", "those", "such", "use",
+        "using", "approve", "approved", "yes", "please",
+    ];
+    let tokens = |s: &str| -> std::collections::BTreeSet<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .map(str::to_lowercase)
+            .filter(|w| w.len() >= 4 && !STOP.contains(&w.as_str()))
+            .collect()
+    };
+    let mut affirmative_clauses: Vec<(&str, std::collections::BTreeSet<String>)> = Vec::new();
+    let mut deferred_tokens: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for clause in &clauses {
+        let clause_lower = clause.to_lowercase();
+        let toks = tokens(clause);
+        if is_deferred_clause(&clause_lower) {
+            deferred_tokens.extend(toks);
+        } else if is_substantive_open_point_answer(clause) {
+            affirmative_clauses.push((clause, toks));
+        }
+    }
+    open.iter()
+        .filter_map(|point| {
+            let pt = tokens(point);
+            if pt.iter().any(|tok| deferred_tokens.contains(tok)) {
+                return None;
+            }
+            let matched = affirmative_clauses
+                .iter()
+                .find(|(_, toks)| pt.iter().any(|tok| toks.contains(tok)))?;
+            Some((point.clone(), matched.0.to_owned()))
+        })
+        .collect()
 }
 
 /// A new requirements run id.

@@ -469,6 +469,20 @@ pub struct ApprovedRedChange {
     pub reason: String,
 }
 
+/// A deterministic test or lint run recorded against a specific worktree code fingerprint so
+/// subsequent stages (`VERIFY`, `SELF_REVIEW`, etc.) reuse the verified result instead of
+/// re-running the same command when the code has not changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedCommandRun {
+    pub worktree_sha256: String,
+    pub command: Vec<String>,
+    pub outcome: crate::ports::CommandOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<super::runner_report::RunnerReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_source: Option<String>,
+}
+
 /// What a run keeps on this computer besides its documents: the closed values the UI shows
 /// and the local text the next stages need. Never sent, never in events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -509,6 +523,12 @@ pub struct Facts {
     /// machine-readable report) or `heuristic` (its printed output).
     #[serde(default)]
     pub last_test_source: Option<String>,
+    /// Last executed test run keyed by worktree code fingerprint and exact command argv.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_test_run: Option<CachedCommandRun>,
+    /// Last executed lint run keyed by worktree code fingerprint and exact command argv.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_lint_run: Option<CachedCommandRun>,
     // --- debug ---
     #[serde(default)]
     pub environment: Option<String>,
