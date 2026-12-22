@@ -744,11 +744,41 @@ pub struct BrainWorkflowStart<'a> {
     pub brief: &'a str,
     pub person: bool,
     pub client_request_id: Option<&'a str>,
-    pub delivers_changes_hint: Option<bool>,
+    pub seat_scope: Option<&'a str>,
 }
 
 /// Prefix for server-side Tamma AI playbooks (`tamma-ai.<playbook>`).
 pub const CLOUD_PREFIX: &str = "tamma-ai.";
+
+/// Internal keys stored at the top level of `workflows.outputs`; a dynamic playbook id matching
+/// one of these must never overwrite them (bindings live under `outputs.cloud_binding` and
+/// per-run evidence under `outputs.cloud_runs[run_id]`).
+pub(crate) fn is_reserved_cloud_output_key(key: &str) -> bool {
+    matches!(
+        key,
+        "cloud_binding"
+            | "cloud_runs"
+            | "cloud_plan"
+            | "cloud_plan_expected"
+            | "cloud_review"
+            | "cloud_result"
+            | "cloud_result_shown"
+            | "cloud_step_outcomes"
+            | "cloud_delivers_changes"
+            | "completion_check"
+            | "completion_test_cache"
+            | "completion_remediation"
+            | "premerge_check"
+            | "done_evidence"
+            | "merge"
+            | "pr"
+            | "push"
+            | "implement"
+            | "visual_verify"
+            | "planned"
+            | "failure_baseline"
+    )
+}
 
 /// Whether `playbook` is a syntactically valid wire-level playbook identifier
 /// (`1-128` ASCII alphanumerics or `- _ . :`).
@@ -2470,10 +2500,6 @@ pub(crate) struct StartParams {
     pub(crate) input: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     command_id: Option<String>,
-    /// Preliminary `delivers_changes` hint from the playbook catalog when starting a cloud
-    /// workflow from chat (overridden by the pinned `StartRunResponse.delivers_changes`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cloud_delivers_changes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wait: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2716,9 +2742,6 @@ impl Workflows {
         let mut initial_outputs = serde_json::Map::new();
         if let Some(record) = &design_skip {
             initial_outputs.insert(crate::ux_design::STAGE_ID.into(), record.clone());
-        }
-        if let Some(dc) = p.cloud_delivers_changes {
-            initial_outputs.insert("cloud_delivers_changes".into(), json!(dc));
         }
         if let Some(repo) = repo_path
             .as_ref()
@@ -7673,18 +7696,21 @@ impl Workflows {
         })
     }
 
-    /// Posts a non-delivering Tamma AI playbook's final redacted result to the project's chat
-    /// thread once per run and marks `outputs.cloud_result_shown`. Returns `true` if a result
-    /// was recorded and shown (or already shown).
+    /// Posts a non-delivering Tamma AI playbook's final redacted result for `run_id` to the
+    /// project's chat thread once per run and marks `outputs.cloud_runs[run_id].result_shown`.
+    /// Reads strictly from `run_id`'s own recorded result (never an earlier run's).
     fn note_cloud_result(&self, wf: &WorkflowRow, run_id: &str) -> Result<bool> {
         const KIND: &str = "tamma_ai.result";
         let latest = self.read(|c| load_workflow(c, &wf.workflow_id))?;
-        if crate::completion::cloud_result_shown(&latest) {
+        let run_entry = latest.outputs.get("cloud_runs").and_then(|m| m.get(run_id));
+        if run_entry
+            .and_then(|r| r.get("result_shown"))
+            .is_some_and(|v| v == true || v["message_id"].is_string())
+        {
             return Ok(true);
         }
-        let Some(raw_text) = latest
-            .outputs
-            .get("cloud_result")
+        let Some(raw_text) = run_entry
+            .and_then(|r| r.get("result"))
             .and_then(|v| v["text"].as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -7747,8 +7773,22 @@ impl Workflows {
             };
             let cur = load_workflow(tx, &latest.workflow_id)?;
             let mut outputs = cur.outputs.clone();
-            outputs.insert(
-                "cloud_result_shown".into(),
+            let runs = outputs
+                .entry("cloud_runs".to_owned())
+                .or_insert_with(|| json!({}));
+            if !runs.is_object() {
+                *runs = json!({});
+            }
+            let entry = runs
+                .as_object_mut()
+                .expect("object")
+                .entry(run_id.to_owned())
+                .or_insert_with(|| json!({}));
+            if !entry.is_object() {
+                *entry = json!({});
+            }
+            entry.as_object_mut().expect("object").insert(
+                "result_shown".into(),
                 json!({"run_id": run_id, "message_id": message_id}),
             );
             tx.execute(
@@ -7756,6 +7796,66 @@ impl Workflows {
                 params![latest.workflow_id, serde_json::to_string(&outputs)?, now],
             )?;
             Ok(true)
+        })
+    }
+
+    /// Whether a cloud workflow has a confirmed test command (or no test-command store /
+    /// project folder that requires one). Used by pre-drive gates when `StartRunResponse`
+    /// pins `delivers_changes: true` after a cached catalog said `false`.
+    pub fn cloud_test_command_ready(&self, wf: &WorkflowRow) -> Result<bool> {
+        if !self.has_test_command_store() {
+            return Ok(true);
+        }
+        let Some(repo) = wf.params["repo_path"].as_str() else {
+            return Ok(true);
+        };
+        let path = std::path::Path::new(repo);
+        Ok(matches!(
+            self.test_command_answer(path)?,
+            Some(crate::test_command::TestCommandState::Confirmed(_))
+        ))
+    }
+
+    fn save_cloud_binding_state(
+        &self,
+        workflow_id: &str,
+        playbook: &str,
+        state: &Value,
+        run_delivers_changes: Option<(&str, bool)>,
+    ) -> Result<()> {
+        let now = self.now();
+        self.tx(|tx| {
+            let wf = load_workflow(tx, workflow_id)?;
+            let mut outputs = wf.outputs.clone();
+            outputs.insert("cloud_binding".into(), state.clone());
+            if !is_reserved_cloud_output_key(playbook) {
+                outputs.insert(playbook.to_owned(), state.clone());
+            }
+            if let Some((run_id, dc)) = run_delivers_changes {
+                let runs = outputs
+                    .entry("cloud_runs".to_owned())
+                    .or_insert_with(|| json!({}));
+                if !runs.is_object() {
+                    *runs = json!({});
+                }
+                let entry = runs
+                    .as_object_mut()
+                    .expect("object")
+                    .entry(run_id.to_owned())
+                    .or_insert_with(|| json!({}));
+                if !entry.is_object() {
+                    *entry = json!({});
+                }
+                entry
+                    .as_object_mut()
+                    .expect("object")
+                    .insert("delivers_changes".into(), json!(dc));
+            }
+            tx.execute(
+                "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
+                params![workflow_id, serde_json::to_string(&outputs)?, now],
+            )?;
+            Ok(())
         })
     }
 
@@ -7772,16 +7872,19 @@ impl Workflows {
                 .and_then(|entries| entries.into_iter().find(|e| e.id == playbook))
                 .map(|e| e.delivers_changes)
         };
-        let mut id = match wf.outputs.get(playbook).and_then(|v| v["run_id"].as_str()) {
+        fn binding_of<'a>(row: &'a WorkflowRow, playbook: &str) -> Option<&'a Value> {
+            row.outputs.get("cloud_binding").or_else(|| {
+                (!is_reserved_cloud_output_key(playbook))
+                    .then(|| row.outputs.get(playbook))
+                    .flatten()
+            })
+        }
+        let mut id = match binding_of(wf, playbook).and_then(|v| v["run_id"].as_str()) {
             Some(id) => id.to_owned(),
             None => {
-                // Only delivering playbooks need a confirmed project test command before start.
-                let prelim_delivers = wf
-                    .outputs
-                    .get("cloud_delivers_changes")
-                    .and_then(Value::as_bool)
-                    .or_else(cached_dc)
-                    .unwrap_or(true);
+                // Preliminary `delivers_changes` comes strictly from the trusted cached catalog,
+                // never caller-supplied workflow start parameters.
+                let prelim_delivers = cached_dc().unwrap_or(true);
                 let reloaded;
                 let wf = if prelim_delivers {
                     match self.test_command_gate(wf)? {
@@ -7795,40 +7898,35 @@ impl Workflows {
                 } else {
                     wf
                 };
-                let started = cloud.start_run(wf, playbook)?;
+                let started = match cloud.start_run(wf, playbook) {
+                    Ok(s) => s,
+                    Err(e) if e.stable_code() == Some("TAMMA_AI.TEST_COMMAND_REQUIRED") => {
+                        // The server pinned `delivers_changes: true` even though cached catalog
+                        // said `false`; the pre-drive gate cancelled the start before directive 1.
+                        // Run the test-command gate now so the person confirms (or unattended fails).
+                        return match self.test_command_gate(wf)? {
+                            crate::test_command::Stage::Stop(step) => Ok(step),
+                            crate::test_command::Stage::Ready
+                            | crate::test_command::Stage::Updated => Err(e),
+                        };
+                    }
+                    Err(e) => return Err(e),
+                };
                 // Pinned start response wins over cached catalog; absent fails safe to true.
-                let effective_dc = started
-                    .delivers_changes
-                    .or_else(|| {
-                        wf.outputs
-                            .get("cloud_delivers_changes")
-                            .and_then(Value::as_bool)
-                    })
-                    .or_else(cached_dc)
-                    .unwrap_or(true);
-                self.save_stage_state(
+                let effective_dc = started.delivers_changes.or_else(cached_dc).unwrap_or(true);
+                self.save_cloud_binding_state(
                     &wf.workflow_id,
                     playbook,
-                    &json!({"run_id": started.run_id}),
-                )?;
-                self.save_stage_state(
-                    &wf.workflow_id,
-                    "cloud_delivers_changes",
-                    &json!(effective_dc),
+                    &json!({"run_id": started.run_id, "playbook": playbook}),
+                    Some((&started.run_id, effective_dc)),
                 )?;
                 started.run_id
             }
         };
-        let mut consecutive_restarts = wf
-            .outputs
-            .get(playbook)
+        let mut consecutive_restarts = binding_of(wf, playbook)
             .and_then(|v| v["consecutive_restarts"].as_u64())
             .unwrap_or(0) as u32;
-        if let Some(until) = wf
-            .outputs
-            .get(playbook)
-            .and_then(|v| v["retry_after_ms"].as_i64())
-        {
+        if let Some(until) = binding_of(wf, playbook).and_then(|v| v["retry_after_ms"].as_i64()) {
             if self.now_ms() < until {
                 return Ok(Step::Waiting {
                     bookmark_id: id,
@@ -7908,24 +8006,24 @@ impl Workflows {
                     // bounded exponential backoff if repeated restarts fail immediately.
                     consecutive_restarts = consecutive_restarts.saturating_add(1);
                     let mut latest = self.read(|c| load_workflow(c, &wf.workflow_id))?;
-                    let prev_continuations = latest
-                        .outputs
-                        .get(playbook)
+                    let prev_continuations = binding_of(&latest, playbook)
                         .and_then(|v| v["continuations"].as_u64())
                         .unwrap_or(0);
                     if restarts_this_drive >= 1 {
                         let shift = consecutive_restarts.saturating_sub(2).min(8);
                         let backoff_ms = (1_000_i64 << shift).min(300_000);
                         let retry_after_ms = self.now_ms().saturating_add(backoff_ms);
-                        self.save_stage_state(
+                        self.save_cloud_binding_state(
                             &wf.workflow_id,
                             playbook,
                             &json!({
                                 "run_id": id,
+                                "playbook": playbook,
                                 "continuations": prev_continuations,
                                 "consecutive_restarts": consecutive_restarts,
                                 "retry_after_ms": retry_after_ms,
                             }),
+                            None,
                         )?;
                         return Ok(Step::Waiting {
                             bookmark_id: id,
@@ -7933,29 +8031,45 @@ impl Workflows {
                         });
                     }
                     let continuations = prev_continuations + 1;
-                    latest.outputs.insert(
-                        playbook.to_owned(),
-                        json!({"run_id": id, "continuations": continuations}),
-                    );
-                    let started = cloud.start_run(&latest, playbook)?;
+                    let continuation_hint = json!({
+                        "run_id": id,
+                        "playbook": playbook,
+                        "continuations": continuations,
+                    });
+                    latest
+                        .outputs
+                        .insert("cloud_binding".to_owned(), continuation_hint.clone());
+                    if !is_reserved_cloud_output_key(playbook) {
+                        latest
+                            .outputs
+                            .insert(playbook.to_owned(), continuation_hint);
+                    }
+                    let started = match cloud.start_run(&latest, playbook) {
+                        Ok(s) => s,
+                        Err(e) if e.stable_code() == Some("TAMMA_AI.TEST_COMMAND_REQUIRED") => {
+                            return match self.test_command_gate(&latest)? {
+                                crate::test_command::Stage::Stop(step) => Ok(step),
+                                crate::test_command::Stage::Ready
+                                | crate::test_command::Stage::Updated => Err(e),
+                            };
+                        }
+                        Err(e) => return Err(e),
+                    };
                     let next_id = started.run_id;
+                    // Fresh run gets its own `delivers_changes` (never inheriting a previous run's).
+                    let next_dc = started.delivers_changes.or_else(cached_dc).unwrap_or(true);
                     restarts_this_drive += 1;
-                    self.save_stage_state(
+                    self.save_cloud_binding_state(
                         &wf.workflow_id,
                         playbook,
                         &json!({
                             "run_id": next_id,
+                            "playbook": playbook,
                             "continuations": continuations,
                             "consecutive_restarts": consecutive_restarts,
                         }),
+                        Some((&next_id, next_dc)),
                     )?;
-                    if let Some(dc) = started.delivers_changes {
-                        self.save_stage_state(
-                            &wf.workflow_id,
-                            "cloud_delivers_changes",
-                            &json!(dc),
-                        )?;
-                    }
                     id = next_id;
                 }
             }
@@ -9476,13 +9590,15 @@ impl Workflows {
         self.save_stage_state(&wf.workflow_id, "cloud_plan", &json!({"tasks": tasks}))
     }
 
-    /// Records the outcome of one executed call within `(stage_id, step_seq)` of a `tamma-ai.*`
-    /// workflow. Within the same `(stage_id, step_seq)` the strictest outcome wins
-    /// (`blocked > failed > needs_revision > succeeded`); a higher `step_seq` for the same
-    /// stage replaces the earlier attempt.
+    /// Records the outcome of one executed call within `(run_id, step_seq)` of a `tamma-ai.*`
+    /// workflow. Each `step_seq` is stored separately under `outputs.cloud_runs[run_id].steps`
+    /// so an earlier refusal or failure is never overwritten by a later step; within the same
+    /// `(run_id, step_seq)` the strictest outcome wins (`blocked > failed > needs_revision >
+    /// succeeded`).
     pub fn record_cloud_step_outcome(
         &self,
         wf: &WorkflowRow,
+        run_id: &str,
         stage_id: &str,
         step_seq: u32,
         status: &str,
@@ -9498,38 +9614,50 @@ impl Workflows {
             }
         }
         let now = self.now();
+        let seq_key = step_seq.to_string();
         self.tx(|tx| {
             let cur = load_workflow(tx, &wf.workflow_id)?;
             let mut outputs = cur.outputs.clone();
-            let mut map = outputs
-                .get("cloud_step_outcomes")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            let replace = match map.get(stage_id) {
+            let runs = outputs
+                .entry("cloud_runs".to_owned())
+                .or_insert_with(|| json!({}));
+            if !runs.is_object() {
+                *runs = json!({});
+            }
+            let run_entry = runs
+                .as_object_mut()
+                .expect("object")
+                .entry(run_id.to_owned())
+                .or_insert_with(|| json!({}));
+            if !run_entry.is_object() {
+                *run_entry = json!({});
+            }
+            let steps = run_entry
+                .as_object_mut()
+                .expect("object")
+                .entry("steps".to_owned())
+                .or_insert_with(|| json!({}));
+            if !steps.is_object() {
+                *steps = json!({});
+            }
+            let steps_map = steps.as_object_mut().expect("object");
+            let replace = match steps_map.get(&seq_key) {
                 None => true,
                 Some(prev) => {
-                    let prev_seq = prev["step_seq"].as_u64().unwrap_or(0) as u32;
-                    if step_seq > prev_seq {
-                        true
-                    } else if step_seq == prev_seq {
-                        let prev_status = prev["status"].as_str().unwrap_or("succeeded");
-                        rank(status) >= rank(prev_status)
-                    } else {
-                        false
-                    }
+                    let prev_status = prev["status"].as_str().unwrap_or("succeeded");
+                    rank(status) >= rank(prev_status)
                 }
             };
             if replace {
                 let mut entry = json!({
+                    "stage_id": stage_id,
                     "status": status,
                     "step_seq": step_seq,
                 });
                 if let Some(n) = note.filter(|s| !s.is_empty()) {
                     entry["note"] = json!(n);
                 }
-                map.insert(stage_id.to_owned(), entry);
-                outputs.insert("cloud_step_outcomes".into(), Value::Object(map));
+                steps_map.insert(seq_key.clone(), entry);
                 tx.execute(
                     "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
                     params![wf.workflow_id, serde_json::to_string(&outputs)?, now],
@@ -9539,11 +9667,12 @@ impl Workflows {
         })
     }
 
-    /// Records the latest redacted text result produced by a `tamma-ai.*` step so a
-    /// non-delivering playbook can present it to the person when Brain completes.
+    /// Records the latest redacted text result produced by `run_id` in a `tamma-ai.*` workflow
+    /// (strictly scoped under `outputs.cloud_runs[run_id].result`).
     pub fn record_cloud_result(
         &self,
         wf: &WorkflowRow,
+        run_id: &str,
         stage_id: &str,
         step_seq: u32,
         text: &str,
@@ -9554,21 +9683,42 @@ impl Workflows {
         }
         let redacted = tamma_core::redact::redact(trimmed);
         let bounded = tamma_core::redact::truncate_to_budget(&redacted, 16 * 1024).to_string();
-        self.save_stage_state(
-            &wf.workflow_id,
-            "cloud_result",
-            &json!({
-                "stage_id": stage_id,
-                "step_seq": step_seq,
-                "text": bounded,
-            }),
-        )
+        let now = self.now();
+        self.tx(|tx| {
+            let cur = load_workflow(tx, &wf.workflow_id)?;
+            let mut outputs = cur.outputs.clone();
+            let runs = outputs
+                .entry("cloud_runs".to_owned())
+                .or_insert_with(|| json!({}));
+            if !runs.is_object() {
+                *runs = json!({});
+            }
+            let run_entry = runs
+                .as_object_mut()
+                .expect("object")
+                .entry(run_id.to_owned())
+                .or_insert_with(|| json!({}));
+            if !run_entry.is_object() {
+                *run_entry = json!({});
+            }
+            run_entry.as_object_mut().expect("object").insert(
+                "result".into(),
+                json!({
+                    "stage_id": stage_id,
+                    "step_seq": step_seq,
+                    "text": bounded,
+                }),
+            );
+            tx.execute(
+                "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
+                params![wf.workflow_id, serde_json::to_string(&outputs)?, now],
+            )?;
+            Ok(())
+        })
     }
 
-    /// Creates (or returns on idempotent `client_request_id` replay) a real `tamma-ai.<playbook>`
-    /// workflow row for `brain.run.start` so every playbook run is a real workflow with
-    /// worktree isolation, local step outputs, and completion checks.
-    /// Parameters for [`Workflows::create_cloud_workflow_for_brain_run`].
+    /// Creates (or returns on idempotent `client_request_id` replay with matching request
+    /// parameters) a real `tamma-ai.<playbook>` workflow row for `brain.run.start`.
     pub fn create_cloud_workflow_for_brain_run(
         &self,
         start: BrainWorkflowStart<'_>,
@@ -9580,7 +9730,7 @@ impl Workflows {
             brief,
             person,
             client_request_id,
-            delivers_changes_hint,
+            seat_scope,
         } = start;
         let def_id = format!("{CLOUD_PREFIX}{playbook}");
         let def = definition(&def_id).ok_or_else(|| {
@@ -9639,23 +9789,41 @@ impl Workflows {
         } else {
             project_id
         };
-        let mut initial_outputs = serde_json::Map::new();
-        if let Some(dc) = delivers_changes_hint {
-            initial_outputs.insert("cloud_delivers_changes".into(), json!(dc));
-        }
+        let repo_str = canonical_repo
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let idempotency_req = json!({
+            "definition_id": def.id,
+            "project_id": project,
+            "repo_path": repo_str,
+            "brief": brief,
+            "person": person,
+            "seat_scope": seat_scope,
+        });
+        let initial_outputs = serde_json::Map::new();
         self.tx(|tx| {
             if let Some(cid) = client_request_id.filter(|s| !s.is_empty()) {
-                let existing: Option<String> = tx
-                    .query_row(
-                        "SELECT workflow_id FROM workflows
-                         WHERE definition_id = ?1 AND correlation_id = ?2
-                         ORDER BY created_at DESC LIMIT 1",
-                        params![def.id, cid],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(wf_id) = existing {
-                    return load_workflow(tx, &wf_id);
+                let (_, existing) = receipt_lookup(tx, "brain.run.start", cid, &idempotency_req)?;
+                if let Some(prev) = existing {
+                    if let Some(wf_id) = prev["workflow_id"].as_str() {
+                        let wf = load_workflow(tx, wf_id)?;
+                        // Explicit lifecycle transition when retrying a provably unbound start
+                        // whose previous attempt failed before receiving a remote run id.
+                        let unbound = wf
+                            .outputs
+                            .get("cloud_binding")
+                            .and_then(|b| b["run_id"].as_str())
+                            .is_none();
+                        if wf.status == "failed" && unbound {
+                            tx.execute(
+                                "UPDATE workflows SET status = 'running', generation = generation + 1, updated_at = ?2
+                                 WHERE workflow_id = ?1 AND status = 'failed'",
+                                params![wf_id, now],
+                            )?;
+                            return load_workflow(tx, wf_id);
+                        }
+                        return Ok(wf);
+                    }
                 }
             }
             let workflow_id = format!("wf-{}", new_id());
@@ -9665,7 +9833,7 @@ impl Workflows {
                 .map(str::to_owned)
                 .unwrap_or_else(new_id);
             let params = json!({
-                "repo_path": canonical_repo.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                "repo_path": repo_str,
                 "test_command": test_command,
                 "lint_command": lint_command,
                 "build_command": build_command,
@@ -9713,12 +9881,22 @@ impl Workflows {
             if let Some(first) = def.stages.first() {
                 sub_thread(tx, &wf, first, "SUBTHREAD.SPAWN.RECORDED", "running", None)?;
             }
+            if let Some(cid) = client_request_id.filter(|s| !s.is_empty()) {
+                let (digest, _) = receipt_lookup(tx, "brain.run.start", cid, &idempotency_req)?;
+                receipt_store(
+                    tx,
+                    "brain.run.start",
+                    cid,
+                    &digest,
+                    &json!({"workflow_id": workflow_id}),
+                )?;
+            }
             Ok(wf)
         })
     }
 
-    /// Binds a `brain.run.start` remote run id and pinned `delivers_changes` flag onto its
-    /// local workflow row.
+    /// Binds a remote `run_id` and its pinned `delivers_changes` flag onto `workflow_id`
+    /// under the collision-free `outputs.cloud_binding` and `outputs.cloud_runs[run_id]`.
     pub fn bind_cloud_workflow_run(
         &self,
         workflow_id: &str,
@@ -9730,8 +9908,36 @@ impl Workflows {
         self.tx(|tx| {
             let wf = load_workflow(tx, workflow_id)?;
             let mut outputs = wf.outputs.clone();
-            outputs.insert(playbook.to_owned(), json!({"run_id": run_id}));
-            outputs.insert("cloud_delivers_changes".into(), json!(delivers_changes));
+            let mut binding = outputs
+                .get("cloud_binding")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            binding.insert("run_id".into(), json!(run_id));
+            binding.insert("playbook".into(), json!(playbook));
+            let binding_val = Value::Object(binding);
+            outputs.insert("cloud_binding".into(), binding_val.clone());
+            if !is_reserved_cloud_output_key(playbook) {
+                outputs.insert(playbook.to_owned(), binding_val);
+            }
+            let runs = outputs
+                .entry("cloud_runs".to_owned())
+                .or_insert_with(|| json!({}));
+            if !runs.is_object() {
+                *runs = json!({});
+            }
+            let entry = runs
+                .as_object_mut()
+                .expect("object")
+                .entry(run_id.to_owned())
+                .or_insert_with(|| json!({}));
+            if !entry.is_object() {
+                *entry = json!({});
+            }
+            entry
+                .as_object_mut()
+                .expect("object")
+                .insert("delivers_changes".into(), json!(delivers_changes));
             tx.execute(
                 "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
                 params![workflow_id, serde_json::to_string(&outputs)?, now],
@@ -9742,16 +9948,51 @@ impl Workflows {
 
     /// Marks an unbound `brain.run.start` workflow row failed if the remote start request
     /// itself failed before returning a `run_id` (leaves already-bound replays untouched).
-    pub fn fail_unbound_cloud_workflow(&self, workflow_id: &str, playbook: &str) -> Result<()> {
+    pub fn fail_unbound_cloud_workflow(&self, workflow_id: &str, _playbook: &str) -> Result<()> {
         let now = self.now();
         self.tx(|tx| {
             let wf = load_workflow(tx, workflow_id)?;
-            if wf.status != "running" || wf.outputs.get(playbook).is_some() {
+            let bound = wf
+                .outputs
+                .get("cloud_binding")
+                .and_then(|b| b["run_id"].as_str())
+                .is_some();
+            if wf.status != "running" || bound {
                 return Ok(());
             }
             tx.execute(
                 "UPDATE workflows SET status = 'failed', updated_at = ?2
                  WHERE workflow_id = ?1 AND status = 'running'",
+                params![workflow_id, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Records a durable `not_finished` completion check if local finalization itself errored
+    /// after Brain reported completion, so `brain.run.status` never reports `completed` or
+    /// stalls indefinitely in `verifying`.
+    pub fn record_cloud_verification_error(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let now = self.now();
+        self.tx(|tx| {
+            let cur = load_workflow(tx, workflow_id)?;
+            if cur.outputs.get("completion_check").is_some() {
+                return Ok(());
+            }
+            crate::completion::interrupted(
+                tx,
+                &cur,
+                &format!("verification_error:{run_id}:{reason}"),
+                &now,
+            )?;
+            tx.execute(
+                "UPDATE workflows SET status = 'failed', updated_at = ?2
+                 WHERE workflow_id = ?1 AND status IN ('running', 'waiting')",
                 params![workflow_id, now],
             )?;
             Ok(())

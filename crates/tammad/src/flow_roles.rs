@@ -82,7 +82,7 @@ pub fn implemented_flows_with_catalog(
         flows.push(ImplementedFlow::new(def.id.clone(), EVERY_TIER, roles));
     }
     if let Some(catalog) = catalog {
-        for entry in &catalog.workflows {
+        for entry in catalog.workflows.iter().filter(|e| e.available) {
             let tiers = match entry.tier {
                 tamma_brain_client::WorkflowCatalogTier::Lite => TAMMA_AI,
                 tamma_brain_client::WorkflowCatalogTier::Full => FULL,

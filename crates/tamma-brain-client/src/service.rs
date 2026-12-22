@@ -343,7 +343,7 @@ struct LoginParts<'a> {
 }
 
 type LocalRunObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
-type RunStartedObserver = Arc<dyn Fn(&str, Option<bool>) + Send + Sync>;
+pub type RunStartedObserver = Arc<dyn Fn(&str, Option<bool>) -> BrainResult<()> + Send + Sync>;
 
 pub struct BrainService {
     standalone_finished: Option<LocalRunObserver>,
@@ -369,6 +369,9 @@ pub struct BrainService {
     refresher_started: std::sync::atomic::AtomicBool,
     /// Stops the background refresher (at shutdown, or when the service is dropped).
     refresher_cancel: CancellationToken,
+    /// Monotonic epoch bumped on every origin change, sign-out, or seat switch so an in-flight
+    /// catalog fetch for a previous seat can never commit into the cache afterward.
+    catalog_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for BrainService {
@@ -438,6 +441,7 @@ impl BrainService {
             seat_changed,
             refresher_started: std::sync::atomic::AtomicBool::new(false),
             refresher_cancel,
+            catalog_epoch: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -808,6 +812,8 @@ impl BrainService {
                 self.store.set_device_registered(false)?;
                 self.store.set_seat_tier(SeatTier::Free)?;
                 self.store.set_url(&normalized)?;
+                self.catalog_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.store.clear_catalog()?;
                 // GitHub updates (cursor, installation, bindings) belong to the old seat.
                 self.store.gh_reset()?;
@@ -1188,6 +1194,8 @@ impl BrainService {
         drop(guard);
         self.store.set_device_registered(false)?;
         self.store.set_seat_tier(SeatTier::Free)?;
+        self.catalog_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.store.clear_catalog()?;
         // GitHub updates belong to the seat that connected them (its cursor would acknowledge
         // another seat's events).
@@ -1206,6 +1214,8 @@ impl BrainService {
         // Another seat: its GitHub state is forgotten before the new session is saved.
         if crate::github_app::seat_changed(previous.as_ref(), &origin, &p.seat_jwt) {
             self.store.gh_reset()?;
+            self.catalog_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.store.clear_catalog()?;
         }
         drop(previous);
@@ -1317,6 +1327,8 @@ impl BrainService {
         let previous = self.session.load_any().ok().flatten();
         if crate::github_app::seat_changed(previous.as_ref(), &brain_origin, &seat_value) {
             self.store.gh_reset()?;
+            self.catalog_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.store.clear_catalog()?;
         }
         drop(previous);
@@ -1363,6 +1375,8 @@ impl BrainService {
         let existed = self.session.clear()?;
         self.store.set_device_registered(false)?;
         self.store.set_seat_tier(SeatTier::Free)?;
+        self.catalog_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.store.clear_catalog()?;
         self.store.gh_reset()?;
         self.seat_changed();
@@ -1448,49 +1462,76 @@ impl BrainService {
 
     fn catalog_cache_key(&self, engine: Engine) -> BrainResult<String> {
         let (origin, _) = self.brain_url()?;
-        Ok(format!("{origin}::{}", engine.as_str()))
+        let session = self
+            .current_session()?
+            .ok_or(BrainClientError::NotSignedIn)?;
+        let seat_id = crate::github_app::seat_key(&origin, &session.seat_jwt)
+            .or_else(|| crate::device::unverified_seat_subject(&session.seat_jwt))
+            .unwrap_or_else(|| crate::device::sha256_hex(session.seat_jwt.as_bytes()));
+        let seat_hash = &crate::device::sha256_hex(seat_id.as_bytes())[..16];
+        Ok(format!("{origin}::{}::{seat_hash}", engine.as_str()))
     }
 
-    /// Cached playbook catalog for the active Brain origin and engine (zero network I/O).
+    /// Cached playbook catalog for the active Brain origin, engine, and signed-in seat
+    /// (zero network I/O).
     pub fn cached_workflow_catalog(&self) -> BrainResult<Option<WorkflowCatalogResponse>> {
         let Some(engine) = self.active_engine()? else {
             return Ok(None);
         };
-        let key = self.catalog_cache_key(engine)?;
+        let key = match self.catalog_cache_key(engine) {
+            Ok(k) => k,
+            Err(BrainClientError::NotSignedIn | BrainClientError::KeychainUnavailable) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         Ok(self.store.cached_catalog(&key)?.map(|c| c.catalog))
     }
 
     /// Fetches the server's playbook catalog using `If-None-Match` against the local cache.
     ///
     /// * `Ok(Some(catalog))`: fresh (`200`), still current (`304`), or cached fallback on a
-    ///   transient fetch failure.
-    /// * `Ok(None)`: server returned `404` (e.g. Full catalog endpoint not deployed yet) and
-    ///   nothing is cached.
-    /// * `Err(_)`: failed to fetch and nothing is cached.
+    ///   transient transport/availability failure (never on auth failures).
+    /// * `Ok(None)`: server returned `404` (clears any stale cached entry for this key).
+    /// * `Err(_)`: failed to fetch with no usable transient fallback, or the seat changed
+    ///   while the request was in flight.
     pub async fn workflow_catalog(&self) -> BrainResult<Option<WorkflowCatalogResponse>> {
         self.check_can_run()?;
+        let epoch_before = self.catalog_epoch.load(std::sync::atomic::Ordering::SeqCst);
         let client = self.client()?;
         let route = client.route().await?;
         let key = self.catalog_cache_key(route.engine())?;
         let cached = self.store.cached_catalog(&key)?;
         let etag = cached.as_ref().and_then(|c| c.etag.as_deref());
-        match client.workflow_catalog_on(route, etag).await {
+        let fetched = client.workflow_catalog_on(route, etag).await;
+        let same_seat = self.catalog_epoch.load(std::sync::atomic::Ordering::SeqCst)
+            == epoch_before
+            && self.catalog_cache_key(route.engine()).ok().as_deref() == Some(key.as_str());
+        if !same_seat {
+            return Err(BrainClientError::Cancelled);
+        }
+        match fetched {
             Ok(CatalogFetch::Updated { catalog, etag }) => {
                 self.store.save_catalog(&key, etag.as_deref(), &catalog)?;
                 Ok(Some(catalog))
             }
             Ok(CatalogFetch::NotModified) => Ok(cached.map(|c| c.catalog)),
-            Ok(CatalogFetch::NotSupported) => Ok(None),
+            Ok(CatalogFetch::NotSupported) => {
+                self.store.delete_catalog(&key)?;
+                Ok(None)
+            }
             Err(e) => {
-                if let Some(c) = cached {
-                    tracing::debug!(
-                        code = %e.stable_code(),
-                        "playbook catalog fetch failed; using cached catalog"
-                    );
-                    Ok(Some(c.catalog))
-                } else {
-                    Err(e)
+                let transient = matches!(e, BrainClientError::Transport(_)) || e.is_transient();
+                if transient {
+                    if let Some(c) = cached {
+                        tracing::debug!(
+                            code = %e.stable_code(),
+                            "playbook catalog fetch failed transiently; using cached catalog"
+                        );
+                        return Ok(Some(c.catalog));
+                    }
                 }
+                Err(e)
             }
         }
     }
@@ -1528,6 +1569,18 @@ impl BrainService {
         self.run_with_executor(p, exec, None, None, None).await
     }
 
+    /// [`Self::run_from_chat`] with a pre-drive gate/binding callback that runs after start
+    /// and before the first directive executes.
+    pub async fn run_from_chat_gated(
+        &self,
+        p: RunStartParams,
+        exec: Arc<dyn ExactCallExecutor>,
+        on_started: Option<RunStartedObserver>,
+    ) -> BrainResult<Value> {
+        self.run_with_executor(p, exec, on_started, None, None)
+            .await
+    }
+
     /// Starts the workflow a finished `desktop-requirements` run named next
     /// (`desktop-issue-cycle`) with the same run context, on protocol v2. It starts on the full
     /// Brain, where the requirements run was, also after the seat chose Lite for new runs.
@@ -1538,6 +1591,18 @@ impl BrainService {
         exec: Arc<dyn ExactCallExecutor>,
     ) -> BrainResult<Value> {
         self.run_with_executor(p, exec, None, None, Some(context))
+            .await
+    }
+
+    /// [`Self::run_in_context`] with a pre-drive gate/binding callback.
+    pub async fn run_in_context_gated(
+        &self,
+        p: RunStartParams,
+        context: crate::protocol::RunContext,
+        exec: Arc<dyn ExactCallExecutor>,
+        on_started: Option<RunStartedObserver>,
+    ) -> BrainResult<Value> {
+        self.run_with_executor(p, exec, on_started, None, Some(context))
             .await
     }
 
@@ -1648,7 +1713,24 @@ impl BrainService {
         // the record is mended by the retry).
         self.report_engine(&req.workflow_id, route, &started.run_id, &started.run_token);
         if let Some(cb) = &on_started {
-            cb(&started.run_id, started.delivers_changes);
+            if let Err(e) = cb(&started.run_id, started.delivers_changes) {
+                let _ = self.store.update_run(
+                    &started.run_id,
+                    &RunUpdate {
+                        status: Some(status::CANCELLED),
+                        last_error_code: Some(&e.stable_code()),
+                        ..Default::default()
+                    },
+                );
+                if let Ok(client) = self.client() {
+                    let _ = client
+                        .cancel_run(&crate::protocol::CancelRunRequest {
+                            run_token: started.run_token.clone(),
+                        })
+                        .await;
+                }
+                return Err(e);
+            }
         }
         if !inserted {
             // Server replay of client_request_id. Never reset the local receipt or

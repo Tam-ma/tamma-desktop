@@ -519,6 +519,15 @@ impl BrainStore {
         Ok(())
     }
 
+    /// Deletes the cached playbook catalog for a single `cache_key` (e.g. on 404).
+    pub fn delete_catalog(&self, cache_key: &str) -> BrainResult<()> {
+        self.lock()?.execute(
+            "DELETE FROM workflow_catalog WHERE cache_key = ?1",
+            params![cache_key],
+        )?;
+        Ok(())
+    }
+
     /// Clears every cached playbook catalog (sign-out, account change, Brain origin change).
     pub fn clear_catalog(&self) -> BrainResult<()> {
         self.lock()?.execute("DELETE FROM workflow_catalog", [])?;

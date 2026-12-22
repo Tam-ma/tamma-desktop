@@ -552,7 +552,7 @@ async fn non_delivering_playbook_end_to_end_and_start_override() {
         .unwrap();
 
     // Part A1: `brain.run.start` on non-delivering playbook succeeds with redacted chat result.
-    let secret_token = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    let secret_token = ["ghp_", "0123456789", "abcdefghijklmnopqrstuvwxyz"].concat();
     factory
         .account("ranked")
         .next_interactive_turn(InteractiveTurn {
@@ -590,7 +590,7 @@ async fn non_delivering_playbook_end_to_end_and_start_override() {
         "result was not shown in chat events: {events_text}"
     );
     assert!(
-        !events_text.contains(secret_token),
+        !events_text.contains(&secret_token),
         "secret token leaked into chat events"
     );
 
@@ -653,7 +653,36 @@ async fn non_delivering_playbook_end_to_end_and_start_override() {
         .unwrap();
     assert_eq!(end_check["ok"], false, "{refused}");
 
-    // Part C: `StartRunResponse.delivers_changes: Some(true)` overrides cached catalog `false`.
+    // Part C1: `StartRunResponse.delivers_changes: Some(true)` overrides cached catalog `false`
+    // and enforces the test-command gate BEFORE directive 1 executes (0 provider turns).
+    let receipts_before = mock.receipts().len();
+    let blocked_by_tc = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "pinned-override",
+                "issue": {"title": "Pinned delivering version without test command"},
+                "wait": true,
+                "person": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_by_tc["status"], "not_done", "{blocked_by_tc}");
+    assert_eq!(
+        blocked_by_tc["failed_checks"],
+        json!(["test_command"]),
+        "{blocked_by_tc}"
+    );
+    assert_eq!(
+        mock.receipts().len(),
+        receipts_before,
+        "directive 1 must not execute before the test-command gate"
+    );
+
+    // Part C2: once the test command is confirmed, `pinned-override` runs directive 1 and still
+    // enforces delivering completion checks (not_finished because no git changes landed).
+    common::confirm_test_command(&mut c, &repo, &["git", "diff", "--check"]).await;
     factory
         .account("ranked")
         .next_interactive_turn(InteractiveTurn {
@@ -1026,5 +1055,287 @@ async fn transient_catalog_error_uses_cached_catalog() {
         .unwrap();
     assert_eq!(fallback["available"], true, "{fallback}");
     assert_eq!(fallback["workflows"], initial["workflows"]);
+    d.shutdown().await;
+}
+
+/// Direct `workflow.start` callers cannot inject `cloud_delivers_changes: false` to bypass
+/// test-command gates or delivering completion checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_workflow_start_rejects_caller_delivers_changes_override() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let seat = format!("h.{claims}.s");
+    let mock = MockBrain::start(&seat, MARKER).await.unwrap();
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let d = start_daemon(&home, &mock, &factory, None).await;
+    let mut c = client(&d).await;
+    let repo = init_git_repo(&home.dir.path().join("shop"), &[("README.md", "hi\n")]);
+    let registered = c.call("project.add", json!({"path": repo})).await.unwrap();
+    let project_id = registered["project_id"].as_str().unwrap().to_owned();
+    setup_seat_and_accounts(&mut c, &seat, "lite").await;
+
+    let err = c
+        .call(
+            "workflow.start",
+            json!({
+                "definition_id": "tamma-ai.sample-refactor",
+                "project_id": project_id,
+                "brief": "Try to spoof delivers_changes",
+                "cloud_delivers_changes": false,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("unknown field")
+            || err.to_string().contains("cloud_delivers_changes"),
+        "expected unknown field rejection, got: {err}"
+    );
+    d.shutdown().await;
+}
+
+/// `brain.run.start` idempotency: a failed unbound start can be retried with the exact same
+/// `client_request_id` and payload; reusing that id with a different payload is rejected; and
+/// raw secrets in issue fields are scrubbed before touching `workflows.sqlite`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn brain_run_start_idempotency_retry_conflict_and_secret_scrubbing() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let seat = format!("h.{claims}.s");
+    let mock = MockBrain::start(&seat, MARKER).await.unwrap();
+    mock.set_catalog(vec![entry(
+        "repo-audit",
+        "Audit repository",
+        WorkflowCatalogTier::Lite,
+        false,
+        vec![Role::Researcher],
+        true,
+        None,
+    )]);
+    mock.set_playbook(
+        "repo-audit",
+        vec![(
+            "audit",
+            Role::Researcher,
+            vec![ExactCall::ProviderTurn {
+                role: Role::Researcher,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns: Some(2),
+                skill: None,
+            }],
+        )],
+        MARKER,
+    );
+
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let d = start_daemon(&home, &mock, &factory, None).await;
+    let mut c = client(&d).await;
+    let repo = init_git_repo(&home.dir.path().join("shop"), &[("README.md", "hi\n")]);
+    c.call("project.add", json!({"path": repo})).await.unwrap();
+    setup_seat_and_accounts(&mut c, &seat, "lite").await;
+    c.call("governance.dial.set", json!({"value": 100}))
+        .await
+        .unwrap();
+    c.call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+
+    // 1) Inject a transient start error so the first attempt fails before binding a remote run.
+    let raw_secret = ["ghp_", "9876543210", "zyxwvutsrqponmlkjihgfedcba"].concat();
+    mock.inject(
+        "/v1/lite/workflows/start",
+        409,
+        ErrorCode::WorkflowNotAvailable,
+    );
+    let first_err = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "repo-audit",
+                "client_request_id": "req-retry-1",
+                "issue": {
+                    "title": format!("Audit with leak {raw_secret}"),
+                    "summary": format!("Body also has {raw_secret}"),
+                },
+                "wait": true,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        first_err.to_string().contains("not available"),
+        "{first_err}"
+    );
+
+    // Verify raw secret never hit workflows.sqlite even on the failed start.
+    let db_bytes = std::fs::read(home.config().workflows.dir.join("workflows.sqlite")).unwrap();
+    assert!(
+        !db_bytes
+            .windows(raw_secret.len())
+            .any(|w| w == raw_secret.as_bytes()),
+        "raw secret leaked into workflows.sqlite"
+    );
+
+    // 2) Reusing the same `client_request_id` with a DIFFERENT payload must be rejected.
+    let conflict = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "repo-audit",
+                "client_request_id": "req-retry-1",
+                "issue": {"title": "Completely different request"},
+                "wait": true,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        conflict.to_string().contains("different")
+            || conflict.to_string().contains("conflict")
+            || conflict.to_string().contains("already"),
+        "expected idempotency conflict, got: {conflict}"
+    );
+
+    // 3) Retrying with the EXACT same `client_request_id` and payload transitions the unbound
+    // failed row back to running and completes cleanly.
+    factory
+        .account("ranked")
+        .next_interactive_turn(InteractiveTurn {
+            text_after: "Retry succeeded cleanly.".into(),
+            ..Default::default()
+        });
+    let retried = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "repo-audit",
+                "client_request_id": "req-retry-1",
+                "issue": {
+                    "title": format!("Audit with leak {raw_secret}"),
+                    "summary": format!("Body also has {raw_secret}"),
+                },
+                "wait": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried["status"], "completed", "{retried}");
+    assert_eq!(
+        retried["completion_check"]["verdict"], "all_done",
+        "{retried}"
+    );
+    d.shutdown().await;
+}
+
+/// Catalog hygiene: held playbook roles are omitted from `provider.roles.get`, `401` auth
+/// errors never fall back to stale cache, `404` clears any cached catalog for that engine,
+/// and switching seats isolates cached catalogs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_404_clears_cache_auth_error_never_falls_back_and_seat_isolation() {
+    let claims_a = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro","sub":"seat-alpha"}"#);
+    let seat_a = format!("h.{claims_a}.s");
+    let claims_b = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro","sub":"seat-beta"}"#);
+    let seat_b = format!("h.{claims_b}.s");
+    let mock = MockBrain::start(&seat_a, MARKER).await.unwrap();
+    mock.ledger().allow(&seat_b);
+    mock.set_catalog(vec![
+        entry(
+            "repo-audit",
+            "Audit repository",
+            WorkflowCatalogTier::Lite,
+            false,
+            vec![Role::Researcher],
+            true,
+            None,
+        ),
+        entry(
+            "held-dba-migration",
+            "Held database migration",
+            WorkflowCatalogTier::Lite,
+            true,
+            vec![Role::Dba],
+            false,
+            Some("This flow is not available yet."),
+        ),
+    ]);
+
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let d = start_daemon(&home, &mock, &factory, None).await;
+    let mut c = client(&d).await;
+    setup_seat_and_accounts(&mut c, &seat_a, "lite").await;
+
+    let cat_a = c
+        .call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+    assert_eq!(cat_a["available"], true, "{cat_a}");
+
+    // Held playbook's exclusive role (`dba`) must NOT show up in Settings roles.
+    let roles_view = c.call("provider.roles.get", json!({})).await.unwrap();
+    let role_ids: Vec<&str> = roles_view["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert!(
+        !role_ids.contains(&"dba"),
+        "held playbook role must not appear in provider.roles.get: {role_ids:?}"
+    );
+
+    // 401 auth error must NOT silently serve the cached catalog.
+    mock.inject("/v1/lite/workflows/catalog", 401, ErrorCode::Unauthorized);
+    let auth_err = c
+        .call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap_err();
+    assert!(
+        auth_err.to_string().contains("401"),
+        "expected 401 auth error, got: {auth_err}"
+    );
+
+    // 404 Not Found clears the previously cached catalog (subsequent non-refresh read sees unavailable).
+    mock.set_catalog_not_found(true);
+    let cleared = c
+        .call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+    assert_eq!(cleared["available"], false, "{cleared}");
+    let after_clear = c
+        .call("brain.catalog", json!({"refresh": false}))
+        .await
+        .unwrap();
+    assert_eq!(after_clear["available"], false, "{after_clear}");
+
+    // Re-populate Seat A's cache, then switch to Seat B while catalog is 503:
+    // Seat B must NOT see Seat A's cached catalog.
+    mock.set_catalog_not_found(false);
+    let repop = c
+        .call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+    assert_eq!(repop["available"], true);
+
+    c.call(
+        "brain.auth.set_session",
+        json!({"seat_jwt": seat_b, "auto_register_device": true}),
+    )
+    .await
+    .unwrap();
+    mock.inject(
+        "/v1/lite/workflows/catalog",
+        503,
+        ErrorCode::CellUnavailable,
+    );
+    let err_for_b = c
+        .call("brain.catalog", json!({"refresh": false}))
+        .await
+        .unwrap_err();
+    assert!(
+        err_for_b.to_string().contains("503") || err_for_b.to_string().contains("unavailable"),
+        "Seat B must miss Seat A's cache and fail on 503 instead of inheriting Seat A's cache: {err_for_b}"
+    );
     d.shutdown().await;
 }

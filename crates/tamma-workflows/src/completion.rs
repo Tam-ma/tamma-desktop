@@ -7810,32 +7810,80 @@ fn is_docs_only_definition(wf: &WorkflowRow) -> bool {
     })
 }
 
-/// Whether a `tamma-ai.*` workflow delivers repository changes (pinned `StartRunResponse`
-/// wins over cached catalog; absent defaults to `true`, fail-safe for older gateways).
-pub(crate) fn cloud_delivers_changes(wf: &WorkflowRow) -> bool {
+/// Returns the active remote `run_id` bound to a `tamma-ai.*` workflow, preferring the
+/// collision-free `outputs.cloud_binding.run_id` and falling back to legacy `outputs[playbook]`.
+pub(crate) fn current_cloud_run_id(wf: &WorkflowRow) -> Option<&str> {
     wf.outputs
-        .get("cloud_delivers_changes")
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
-}
-
-/// Whether any executed step in a `tamma-ai.*` workflow ended failed or blocked/refused
-/// (checked per stage's latest recorded attempt).
-pub(crate) fn cloud_step_failed(wf: &WorkflowRow) -> bool {
-    wf.outputs
-        .get("cloud_step_outcomes")
-        .and_then(Value::as_object)
-        .is_some_and(|stages| {
-            stages
-                .values()
-                .any(|entry| matches!(entry["status"].as_str(), Some("failed" | "blocked")))
+        .get("cloud_binding")
+        .and_then(|v| v["run_id"].as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let playbook = wf.definition_id.strip_prefix(crate::engine::CLOUD_PREFIX)?;
+            if crate::engine::is_reserved_cloud_output_key(playbook) {
+                return None;
+            }
+            wf.outputs
+                .get(playbook)
+                .and_then(|v| v["run_id"].as_str())
+                .filter(|s| !s.is_empty())
         })
 }
 
-/// Whether a non-delivering `tamma-ai.*` workflow's redacted result was posted to the person.
+/// Returns the per-run metadata object `outputs.cloud_runs[current_run_id]`.
+fn current_cloud_run(wf: &WorkflowRow) -> Option<&Value> {
+    let run_id = current_cloud_run_id(wf)?;
+    wf.outputs.get("cloud_runs").and_then(|m| m.get(run_id))
+}
+
+/// Whether the current remote run of a `tamma-ai.*` workflow delivers repository changes
+/// (pinned `StartRunResponse` > cached catalog > fail-safe `true`, scoped to the current run).
+pub(crate) fn cloud_delivers_changes(wf: &WorkflowRow) -> bool {
+    current_cloud_run(wf)
+        .and_then(|r| r["delivers_changes"].as_bool())
+        .unwrap_or(true)
+}
+
+/// Whether the current remote run of a non-delivering `tamma-ai.*` workflow has any refused
+/// step, unresolved failed step, or missing step-execution evidence (fails closed).
+pub(crate) fn cloud_step_failed(wf: &WorkflowRow) -> bool {
+    let Some(run) = current_cloud_run(wf) else {
+        return true;
+    };
+    let Some(steps) = run.get("steps").and_then(Value::as_object) else {
+        return true;
+    };
+    if steps.is_empty() {
+        return true;
+    }
+    for (seq_str, entry) in steps {
+        let Ok(seq) = seq_str.parse::<u32>() else {
+            return true;
+        };
+        match entry["status"].as_str() {
+            Some("succeeded") => {}
+            Some("failed") => {
+                let stage = entry["stage_id"].as_str().unwrap_or_default();
+                let retried_ok = steps.iter().any(|(other_seq_str, other)| {
+                    other_seq_str.parse::<u32>().is_ok_and(|o| o > seq)
+                        && other["stage_id"].as_str() == Some(stage)
+                        && other["status"].as_str() == Some("succeeded")
+                });
+                if !retried_ok {
+                    return true;
+                }
+            }
+            // `"blocked"`, missing, or any unknown status fails completion closed: a later step
+            // can never erase an earlier refusal or unrecognised outcome.
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Whether the current remote run's redacted result was posted to the person.
 pub(crate) fn cloud_result_shown(wf: &WorkflowRow) -> bool {
-    wf.outputs
-        .get("cloud_result_shown")
+    current_cloud_run(wf)
+        .and_then(|r| r.get("result_shown"))
         .is_some_and(|v| v == true || v["message_id"].is_string())
 }
 
@@ -9108,7 +9156,8 @@ impl Workflows {
                 .query_row(
                     "SELECT json_extract(w.outputs,'$.completion_check') FROM workflows w
                      WHERE w.definition_id LIKE 'tamma-ai.%'
-                       AND json_extract(w.outputs,'$.\"' || substr(w.definition_id,10) || '\".run_id')=?1
+                       AND (json_extract(w.outputs,'$.cloud_binding.run_id')=?1
+                            OR json_extract(w.outputs,'$.\"' || substr(w.definition_id,10) || '\".run_id')=?1)
                      UNION ALL SELECT payload FROM outbox WHERE event_type=?2
                        AND json_extract(payload,'$.workflow_id')=?3 LIMIT 1",
                     params![run_id, EVENT, format!("brain-{run_id}")],
@@ -18349,5 +18398,79 @@ mod rr889_probes {
             ),
             "src/app.c reached via build/libapp.a <- build/app.o must still carry forward"
         );
+    }
+
+    #[test]
+    fn cloud_completion_is_run_scoped_and_never_forgives_blocked_steps() {
+        let mut wf = WorkflowRow {
+            workflow_id: "wf-cloud-scope".into(),
+            definition_id: "tamma-ai.repo-audit".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-1".into(),
+            project_id: "p1".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({}),
+            graph: vec![],
+            accepted: Default::default(),
+            outputs: Default::default(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-22T00:00:00.000Z".into(),
+            updated_at: "2026-12-22T00:00:00.000Z".into(),
+        };
+        // Missing binding/steps fails closed and defaults delivers_changes to true.
+        assert!(cloud_delivers_changes(&wf));
+        assert!(cloud_step_failed(&wf));
+        assert!(!cloud_result_shown(&wf));
+
+        // Run 1: non-delivering, empty steps still fails closed.
+        wf.outputs.insert(
+            "cloud_binding".into(),
+            json!({"run_id": "run-1", "playbook": "repo-audit"}),
+        );
+        wf.outputs.insert(
+            "cloud_runs".into(),
+            json!({
+                "run-1": {
+                    "delivers_changes": false,
+                    "steps": {},
+                    "result_shown": true,
+                }
+            }),
+        );
+        assert!(!cloud_delivers_changes(&wf));
+        assert!(cloud_step_failed(&wf));
+        assert!(cloud_result_shown(&wf));
+
+        // Blocked step 1 followed by succeeded step 2 on the SAME stage still fails closed.
+        wf.outputs["cloud_runs"]["run-1"]["steps"] = json!({
+            "1": {"stage_id": "audit", "status": "blocked"},
+            "2": {"stage_id": "audit", "status": "succeeded"},
+        });
+        assert!(cloud_step_failed(&wf));
+
+        // Genuine retry: failed step 1 followed by succeeded step 2 on the SAME stage passes.
+        wf.outputs["cloud_runs"]["run-1"]["steps"] = json!({
+            "1": {"stage_id": "audit", "status": "failed"},
+            "2": {"stage_id": "audit", "status": "succeeded"},
+        });
+        assert!(!cloud_step_failed(&wf));
+
+        // Failed step 1 followed by succeeded step 2 on a DIFFERENT stage still fails closed.
+        wf.outputs["cloud_runs"]["run-1"]["steps"] = json!({
+            "1": {"stage_id": "audit", "status": "failed"},
+            "2": {"stage_id": "summarize", "status": "succeeded"},
+        });
+        assert!(cloud_step_failed(&wf));
+
+        // Continuation switches current run_id to run-2: must NOT inherit run-1's state.
+        wf.outputs["cloud_binding"] = json!({"run_id": "run-2", "playbook": "repo-audit"});
+        assert!(cloud_delivers_changes(&wf));
+        assert!(cloud_step_failed(&wf));
+        assert!(!cloud_result_shown(&wf));
     }
 }

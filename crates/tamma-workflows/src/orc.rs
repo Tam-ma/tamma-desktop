@@ -3073,7 +3073,6 @@ impl Workflows {
                             "definition_id": format!("tamma-ai.{}", selected.id),
                             "project_id": project,
                             "brief": chat.text,
-                            "cloud_delivers_changes": selected.delivers_changes,
                             "wait": false,
                         });
                         if let Some(value) = local_context {
