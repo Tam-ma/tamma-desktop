@@ -5293,18 +5293,71 @@ fn visual_verify_records_tamma_executor_with_no_model_role_across_events_and_pro
 }
 
 #[test]
-fn fake_broker_auto_detected_preview_script_requires_unconfirmed_consent_at_default_dial_75() {
-    // Regression for P0 (visual_verify.rs:1639 and 1794): auto-detected package.json scripts are
-    // unconfirmed host commands and must apply the unconfirmed-command policy (level 85) instead
-    // of auto-running at preview.run level 35 under the default dial (75).
+fn fake_broker_auto_detected_preview_script_runs_at_default_dial_75_and_gates_at_dial_40() {
+    // At the shipped default dial (75), auto-detected preview commands run without asking
+    // (governed at `process.server` level 45 <= 75). When the user turns autonomy below 45
+    // (e.g. dial 40), unconfirmed preview scripts still pause for consent with a SHA-256
+    // fingerprint and fall back to static HTML when declined.
+    let (h_default, repo_default) = Harness::new().with_git();
+    let fake_default = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake_default.set_console(vec![]);
+    let rt_default = fake_native_runtime(&h_default.base.join("native-auto-dial-75"), fake_default);
+    let h_default = h_default.with_native(rt_default);
+    let wf_default = h_default.open();
+    wf_default
+        .governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+
+    let pkg_default = json!({
+        "name": "roombook",
+        "scripts": {
+            "start": "node src/server.js",
+        }
+    });
+    h_default.implementer.on(
+        ImplementPhase::Green,
+        &[
+            ("public/index.html", "<!doctype html><h1>Roombook</h1>"),
+            ("package.json", &pkg_default.to_string()),
+        ],
+    );
+    h_default.runner.outcomes(&[false, true]);
+    let s_default = wf_default
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "AUTO-DIAL-75",
+                "project_id": "web-app",
+                "repo_path": repo_default.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "visual_verify": "auto",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id_default = s_default["workflow_id"].as_str().unwrap().to_owned();
+    let tasks_default = wf_default
+        .task_inbox(json!({"workflow_id": id_default}))
+        .unwrap();
+    let preview_tasks: Vec<_> = tasks_default["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["action_key"] == ACTION_PREVIEW_COMMAND)
+        .collect();
+    assert!(
+        preview_tasks.is_empty(),
+        "auto-detected preview command must NOT ask at default dial 75: {preview_tasks:?}"
+    );
+
+    // At dial 40 (below `process.server` level 45), unconfirmed scripts still pause for consent.
     let (h, repo) = Harness::new().with_git();
     let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
     fake.set_console(vec![]);
     let rt = fake_native_runtime(&h.base.join("native-auto-unconfirmed"), fake);
     let h = h.with_native(rt);
     let wf = h.open();
-    // Explicitly test at the shipped default dial (75).
-    wf.governance_dial_set(json!({"value": 75}), "local:test")
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
         .unwrap();
 
     let marker = h.base.join("unconfirmed-dev-ran.marker");
@@ -5338,11 +5391,11 @@ fn fake_broker_auto_detected_preview_script_requires_unconfirmed_consent_at_defa
         .unwrap();
     assert_eq!(
         s["status"], "waiting",
-        "auto-detected script must pause for consent at default dial 75: {s}"
+        "auto-detected script must pause for consent at dial 40: {s}"
     );
     assert!(
         !marker.exists(),
-        "auto-detected script must NOT execute on host without consent at dial 75"
+        "auto-detected script must NOT execute on host without consent at dial 40"
     );
 
     let id = s["workflow_id"].as_str().unwrap().to_owned();
@@ -5354,7 +5407,7 @@ fn fake_broker_auto_detected_preview_script_requires_unconfirmed_consent_at_defa
     }
     assert_eq!(task["action_key"], ACTION_PREVIEW_COMMAND, "{task}");
     assert_eq!(task["subject"]["auto_detected"], true, "{task}");
-    assert_eq!(task["subject"]["unconfirmed_level"], 85, "{task}");
+    assert_eq!(task["subject"]["unconfirmed_level"], 45, "{task}");
     assert!(
         task["subject"]["fingerprint"]
             .as_str()
@@ -5401,7 +5454,7 @@ fn fake_broker_auto_detected_preview_approval_invalidated_when_manifest_or_lockf
     let rt = fake_native_runtime(&h.base.join("native-auto-rev-gate"), fake);
     let h = h.with_native(rt);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 75}), "local:test")
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
         .unwrap();
 
     let marker_v2 = h.base.join("mutated-v2.marker");
@@ -5531,7 +5584,7 @@ fn fake_broker_auto_detected_preview_approval_invalidated_when_manifest_or_lockf
     let rt2 = fake_native_runtime(&h2.base.join("native-auto-rev-lockfile"), fake2);
     let h2 = h2.with_native(rt2);
     let wf2 = h2.open();
-    wf2.governance_dial_set(json!({"value": 75}), "local:test")
+    wf2.governance_dial_set(json!({"value": 40}), "local:test")
         .unwrap();
     std::fs::create_dir_all(repo2.join("public")).unwrap();
     std::fs::write(
@@ -5633,7 +5686,7 @@ fn fake_broker_auto_detected_preview_approval_binds_command_deciding_files_and_s
     let rt = fake_native_runtime(&h.base.join("native-auto-option-b"), fake);
     let h = h.with_native(rt);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 75}), "local:test")
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
         .unwrap();
 
     let marker = h.base.join("mutated-bin-or-ws.marker");

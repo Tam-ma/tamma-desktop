@@ -2588,6 +2588,20 @@ impl Workflows {
         let Some(c) = facts.test_command.clone().filter(|c| !c.is_empty()) else {
             return Ok(None);
         };
+        let git = self.cfg.ports.workspace.as_ref().map(|w| w.git());
+        let fp = git.and_then(|g| trusted::worktree_code_fingerprint(g, root));
+        if let (Some(fp), Some(cached)) = (fp.as_deref(), facts.cached_test_run.as_ref()) {
+            if cached.worktree_sha256 == fp && cached.command == c && cached.outcome.passed() {
+                if let Some(src) = &cached.test_source {
+                    facts.last_test_source = Some(src.clone());
+                }
+                let mut outcome = cached.outcome.clone();
+                if outcome.report.is_none() {
+                    outcome.report = cached.report.clone().map(std::sync::Arc::new);
+                }
+                return Ok(Some(outcome));
+            }
+        }
         self.gate_devrun_deps(work, root)?;
         let out = self.heavy_step(
             work.map(|w| w.workflow_id.as_str()),
@@ -2601,10 +2615,26 @@ impl Workflows {
                 )
             },
         )?;
-        facts.last_test_source = Some(match runner_report::source_of(&out) {
+        let source = match runner_report::source_of(&out) {
             (source, Some(runner)) => format!("{source}:{runner}"),
             (source, None) => source.to_owned(),
-        });
+        };
+        facts.last_test_source = Some(source.clone());
+        if out.passed() {
+            // Recompute after running in case the test command wrote tracked/untracked files.
+            let after_fp = git
+                .and_then(|g| trusted::worktree_code_fingerprint(g, root))
+                .or(fp);
+            facts.cached_test_run = after_fp.map(|after_fp| store::CachedCommandRun {
+                worktree_sha256: after_fp,
+                command: c,
+                outcome: out.clone(),
+                report: out.report.as_deref().cloned(),
+                test_source: Some(source),
+            });
+        } else {
+            facts.cached_test_run = None;
+        }
         Ok(Some(out))
     }
 
@@ -5131,10 +5161,56 @@ impl Workflows {
                         stages::set_check(receipt, facts, stage, "tests", passed, tests_evidence);
                         let before_lint = red_hash(facts);
                         // This verify's lint run replaces the last one, including when it
-                        // cannot start: an earlier verify's output never stands in for it.
+                        // cannot start: an earlier verify's output never stands in for it
+                        // unless the exact worktree code fingerprint and lint command match.
                         facts.last_lint_output = None;
-                        let lint_run =
-                            self.run_tests(work, root, facts.lint_command.as_ref(), "lint")?;
+                        let lint_fp = git.and_then(|g| trusted::worktree_code_fingerprint(g, root));
+                        let lint_run = match (
+                            lint_fp.as_deref(),
+                            facts.lint_command.as_ref(),
+                            facts.cached_lint_run.as_ref(),
+                        ) {
+                            (Some(fp), Some(cmd), Some(cached))
+                                if !cmd.is_empty()
+                                    && cached.worktree_sha256 == fp
+                                    && cached.command == *cmd
+                                    && cached.outcome.passed() =>
+                            {
+                                Some(cached.outcome.clone())
+                            }
+                            _ => {
+                                let out = self.run_tests(
+                                    work,
+                                    root,
+                                    facts.lint_command.as_ref(),
+                                    "lint",
+                                )?;
+                                if let (Some(cmd), Some(o)) =
+                                    (facts.lint_command.as_ref(), out.as_ref())
+                                {
+                                    if !cmd.is_empty() && o.passed() {
+                                        let after_fp = git
+                                            .and_then(|g| {
+                                                trusted::worktree_code_fingerprint(g, root)
+                                            })
+                                            .or(lint_fp);
+                                        facts.cached_lint_run =
+                                            after_fp.map(|after_fp| store::CachedCommandRun {
+                                                worktree_sha256: after_fp,
+                                                command: cmd.clone(),
+                                                outcome: o.clone(),
+                                                report: None,
+                                                test_source: None,
+                                            });
+                                    } else {
+                                        facts.cached_lint_run = None;
+                                    }
+                                } else {
+                                    facts.cached_lint_run = None;
+                                }
+                                out
+                            }
+                        };
                         // A fixing lint command (`eslint --fix`, prettier) may rewrite the
                         // guarded tests; that is Tamma's run, not the agent's edit.
                         let linted = red_hash(facts);

@@ -5410,8 +5410,11 @@ fn the_persons_message_while_a_question_is_held_goes_to_the_orchestrator_not_the
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
-    set_dial(&wf, 100);
-    let (_, run) = held_approval(&h, &model, &wf, &["Totals round half up to the cent."]);
+    set_dial(&wf, 50);
+    // An approval without assumptions/open points below its built-in level (55) is held for the
+    // Orchestrator first; while held, a chat message from the person goes to the Orchestrator
+    // rather than answering the unseen run wait directly.
+    let (_, run) = held_approval(&h, &model, &wf, &[]);
     // The person writes while the Orchestrator holds the approval: it is a chat turn for the
     // Orchestrator, never an unseen answer to the run.
     tamma_says(&h, "I am looking at the requirements now.", vec![]);
@@ -6299,7 +6302,12 @@ fn orchestrator_can_answer_brain_wait_and_shared_safety_rules_block_unsafe_appro
         &wf,
         "Add a CSV export button to the invoices page for admins",
     );
-    assert_eq!(get(&wf, &run)["held_for"], "orchestrator");
+    // Person-only approvals (assumptions, open points, or no action key) go straight to the
+    // person without being held for the Orchestrator, and the Orchestrator still cannot approve
+    // them without the person's reply.
+    let r2 = get(&wf, &run);
+    assert!(r2["held_for"].is_null(), "{r2}");
+    assert_eq!(r2["waiting_for_you"], true, "{r2}");
     let refused = approval_refused(&h, &wf, &work, &run);
     assert!(
         refused
@@ -6308,7 +6316,7 @@ fn orchestrator_can_answer_brain_wait_and_shared_safety_rules_block_unsafe_appro
         "{refused}"
     );
 
-    // 3. Document with open points at dial 100 -> orchestrator approval refused.
+    // 3. Document with open points at dial 100 -> goes straight to person, orchestrator refused.
     let h = Harness::new();
     let model = Model::new();
     let brain = FakeBrain::new();
@@ -6320,7 +6328,9 @@ fn orchestrator_can_answer_brain_wait_and_shared_safety_rules_block_unsafe_appro
         &wf,
         "Add a CSV export button to the invoices page for admins",
     );
-    assert_eq!(get(&wf, &run)["held_for"], "orchestrator");
+    let r3 = get(&wf, &run);
+    assert!(r3["held_for"].is_null(), "{r3}");
+    assert_eq!(r3["waiting_for_you"], true, "{r3}");
     let refused = approval_refused(&h, &wf, &work, &run);
     assert!(
         refused
@@ -6329,7 +6339,7 @@ fn orchestrator_can_answer_brain_wait_and_shared_safety_rules_block_unsafe_appro
         "{refused}"
     );
 
-    // 4. Brain wait with no action key at dial 100 -> orchestrator approval refused.
+    // 4. Brain wait with no action key at dial 100 -> goes straight to person, orchestrator refused.
     let h = Harness::new();
     let model = Model::new();
     let brain = FakeBrain::new();
@@ -6341,7 +6351,9 @@ fn orchestrator_can_answer_brain_wait_and_shared_safety_rules_block_unsafe_appro
         &wf,
         "Add a CSV export button to the invoices page for admins",
     );
-    assert_eq!(get(&wf, &run)["held_for"], "orchestrator");
+    let r4 = get(&wf, &run);
+    assert!(r4["held_for"].is_null(), "{r4}");
+    assert_eq!(r4["waiting_for_you"], true, "{r4}");
     let refused = approval_refused(&h, &wf, &work, &run);
     assert!(refused.to_string().contains("no action key"), "{refused}");
 }
@@ -7096,44 +7108,11 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
     assert_eq!(answered_evs[0].payload["messageId"], reply_msg_id);
 
     // 6. Run is now at `approve` (v1) with assumptions (person-only).
-    //    With a waker installed, `approve` starts held for the Orchestrator (who can revise or
-    //    release it via `workflow.ask_person`). While still held (not yet shown to the person),
-    //    even a fresh person message MUST NOT approve it (fail-closed).
-    let at_approve_v1_held = get(&wf, &run);
-    assert_eq!(
-        at_approve_v1_held["stage"], "approve",
-        "{at_approve_v1_held}"
-    );
-    assert_eq!(
-        at_approve_v1_held["held_for"], "orchestrator",
-        "{at_approve_v1_held}"
-    );
-    tamma_says(
-        &h,
-        "Trying to approve while still held.",
-        vec![ToolCall {
-            tool: "workflow.answer".into(),
-            args: json!({
-                "workflow_id": work,
-                "choice": "approve",
-                "person_message_id": reply_msg_id
-            }),
-        }],
-    );
-    tamma_says(&h, "Still held.", vec![]);
-    let while_held_chat = person_says(&wf, "Go ahead and approve");
-    assert_eq!(
-        while_held_chat["tool_results"][0]["status"], "failed",
-        "held approval not yet shown to person must fail closed: {while_held_chat}"
-    );
-
-    // Release v1 to the person via `workflow.ask_person` -> now shown with exact v1 document hash.
-    let rel_v1 = wf
-        .workflow_ask_person(&json!({"workflow_id": work}))
-        .unwrap();
-    assert_eq!(rel_v1["questions_given_to_person"], 1, "{rel_v1}");
+    //    Person-only `approve` waits go straight to the person (never held for the Orchestrator)
+    //    so the person is not asked once in chat and again on the card.
     let at_approve_v1 = get(&wf, &run);
     assert_eq!(at_approve_v1["stage"], "approve", "{at_approve_v1}");
+    assert!(at_approve_v1["held_for"].is_null(), "{at_approve_v1}");
     assert_eq!(at_approve_v1["waiting_for_you"], true, "{at_approve_v1}");
 
     // Reusing `reply_msg_id` (both already consumed AND sent BEFORE v1 was shown) MUST fail!
@@ -7158,8 +7137,8 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
     let v1_msg_id = v1_chat["message_id"].as_str().unwrap().to_owned();
 
     // 7. Request a change on v1 -> writes v2 with a DIFFERENT document hash.
-    //    Release v2 to the person. `v1_msg_id` (sent after v1, BEFORE v2 was shown!) MUST NOT
-    //    be able to approve v2!
+    //    v2 (also with assumptions) goes straight to the person with its new hash.
+    //    `v1_msg_id` (sent after v1, BEFORE v2 was shown!) MUST NOT be able to approve v2!
     model.push(
         "write",
         write_with(&["CSV uses UTF-8 with BOM and header row"]),
@@ -7175,12 +7154,9 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
             "local:test",
         )
         .unwrap();
-    let rel_v2 = wf
-        .workflow_ask_person(&json!({"workflow_id": work}))
-        .unwrap();
-    assert_eq!(rel_v2["questions_given_to_person"], 1, "{rel_v2}");
     let at_approve_v2 = get(&wf, &run);
     assert_eq!(at_approve_v2["stage"], "approve", "{at_approve_v2}");
+    assert!(at_approve_v2["held_for"].is_null(), "{at_approve_v2}");
     assert_eq!(at_approve_v2["waiting_for_you"], true, "{at_approve_v2}");
 
     tamma_says(
@@ -7438,4 +7414,121 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
         "queued edit whose original seen snapshot had two waits must NOT approve Run B: {queued_edit_res}"
     );
     assert_eq!(get(&wf, &run_b)["status"], "active");
+}
+
+/// Reproduces v0.1.69 Astra/Opus Roombook turns 9–13:
+/// 1. When `WRITE` produces requirements with two `## Open points`, the person-only `APPROVE` wait
+///    goes straight to the person (never `held_for: "orchestrator"`), so the Orchestrator cannot
+///    trigger `ORC.TOOL.FAILED` ("This question has not been shown to the person in main chat yet")
+///    or ask the same points in chat before releasing the card.
+/// 2. When the person replies in chat with substantive approval wording settling the two points
+///    (`"Approve with both choices: use original series order and UID/revision preservation is sufficient"`),
+///    the approval records them as settled and `open_points` NEVER opens a duplicate card.
+/// 3. Meanwhile, bare approval wording (`"Yes, approve these requirements"`) does NOT falsely
+///    settle unanswered open points, so the `open_points` card still asks them once.
+#[test]
+fn roombook_open_points_settled_on_approval_are_never_asked_again() {
+    let roombook_doc = || {
+        json!({
+            "issueId": "local",
+            "summary": "Move a room booking or recurring series.",
+            "criteria": [
+                {"id": "AC-1", "form": "checklist", "statement": "Moving a recurring meeting offers this one or this and following.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}
+            ],
+            "outOfScope": [],
+            "assumptions": [],
+            "openPoints": [
+                "After an occurrence has already moved, should “this and following” use the original series order or the occurrences’ current scheduled order?",
+                "For a move between room feeds, is preserving the event identity and publishing its revision sufficient for acceptance, or must a specific calendar client retain the user's reminders and notes, and if so, which client?"
+            ]
+        })
+    };
+
+    // Case 1: Substantive chat approval settles the open points -> ZERO duplicate open_points card.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 75);
+    wf.set_waker(Arc::new(|_, _| {}));
+    model.push("write", roombook_doc());
+    let (work, run) = start(&wf, "Let users move a room booking or recurring series");
+
+    let at_approve = get(&wf, &run);
+    assert_eq!(at_approve["stage"], "approve", "{at_approve}");
+    assert!(
+        at_approve["held_for"].is_null(),
+        "person-only approve with open points must NOT be held for orchestrator: {at_approve}"
+    );
+    assert_eq!(at_approve["waiting_for_you"], true, "{at_approve}");
+
+    tamma_says(&h, "I will record your approval.", vec![]);
+    let person_reply = person_says(
+        &wf,
+        "Approve with both choices: use original series order, and preserving event identity and revision is sufficient.",
+    );
+    let reply_id = person_reply["message_id"].as_str().unwrap().to_owned();
+    tamma_says(
+        &h,
+        "Recording approval with your answers.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({
+                "workflow_id": work,
+                "choice": "approve",
+                "person_message_id": reply_id
+            }),
+        }],
+    );
+    tamma_says(&h, "Approved and planning started.", vec![]);
+    let recorded = person_says(&wf, "Thanks");
+    assert_eq!(
+        recorded["tool_results"][0]["status"], "completed",
+        "{recorded}"
+    );
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    assert_eq!(
+        open_points_task(&wf, &work),
+        Value::Null,
+        "settled open points must NOT open a duplicate 'Open points in the requirements' card"
+    );
+
+    // Case 2: Bare approval phrasing ("Yes, approve these requirements") does NOT falsely settle
+    // unanswered open points, so the `open_points` card asks them once.
+    let h2 = Harness::new();
+    let model2 = Model::new();
+    let wf2 = open(&h2, &model2, None, 3);
+    set_dial(&wf2, 75);
+    wf2.set_waker(Arc::new(|_, _| {}));
+    model2.push("write", roombook_doc());
+    let (work2, run2) = start(&wf2, "Let users move a room booking or recurring series");
+    assert!(get(&wf2, &run2)["held_for"].is_null());
+
+    tamma_says(&h2, "Recording approval.", vec![]);
+    let bare_id = person_says(&wf2, "Yes, approve these requirements")["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tamma_says(
+        &h2,
+        "Approving.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({
+                "workflow_id": work2,
+                "choice": "approve",
+                "person_message_id": bare_id
+            }),
+        }],
+    );
+    tamma_says(&h2, "Approved.", vec![]);
+    let bare_res = person_says(&wf2, "Ok");
+    assert_eq!(
+        bare_res["tool_results"][0]["status"], "completed",
+        "{bare_res}"
+    );
+    assert_eq!(
+        open_points_task(&wf2, &work2)["title"],
+        "Open points in the requirements",
+        "bare approval phrasing must not falsely settle unanswered open points"
+    );
 }

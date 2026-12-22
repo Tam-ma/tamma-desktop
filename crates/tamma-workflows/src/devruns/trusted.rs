@@ -1937,6 +1937,71 @@ pub fn dirty_files(git: &tamma_git::Git, root: &Path) -> Vec<(String, String)> {
     files.into_iter().collect()
 }
 
+/// Deterministic SHA-256 fingerprint of the entire worktree state (`HEAD` OID + every staged,
+/// unstaged, and untracked non-ignored file's status and bytes). Returns `None` (fail closed)
+/// if `git` fails, a nested repository has changes, or a dirty file cannot be read cleanly, so
+/// callers re-run checks instead of reusing a stale result.
+pub fn worktree_code_fingerprint(git: &tamma_git::Git, root: &Path) -> Option<String> {
+    let head = git
+        .cmd(root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .run()
+        .ok()?;
+    if head.code != Some(0) {
+        return None;
+    }
+    let status = git
+        .cmd(root)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ])
+        .run()
+        .ok()?;
+    if status.code != Some(0) {
+        return None;
+    }
+    if !tamma_git::nested::changed(git, root, true).ok()?.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<(String, String, String)> = Vec::new();
+    for entry in status.stdout.split(|b| *b == 0).filter(|e| e.len() > 3) {
+        let code = String::from_utf8_lossy(&entry[..2]).into_owned();
+        let path = String::from_utf8_lossy(&entry[3..]).into_owned();
+        let full = root.join(&path);
+        let file_hash = match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&full).ok()?;
+                format!(
+                    "symlink:{}",
+                    sha256_hex(target.to_string_lossy().as_bytes())
+                )
+            }
+            Ok(meta) if meta.is_file() => sha256_hex(&std::fs::read(&full).ok()?),
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "deleted".to_owned(),
+            Err(_) => return None,
+        };
+        entries.push((path, code, file_hash));
+    }
+    entries.sort();
+    let mut material = Vec::new();
+    material.extend_from_slice(head.stdout.trim_ascii());
+    material.push(0);
+    for (path, code, hash) in entries {
+        material.extend_from_slice(code.as_bytes());
+        material.push(0);
+        material.extend_from_slice(path.as_bytes());
+        material.push(0);
+        material.extend_from_slice(hash.as_bytes());
+        material.push(0);
+    }
+    Some(sha256_hex(&material))
+}
+
 /// A path a snapshot may read and restore: relative, plain components only.
 fn snapshot_path_ok(path: &str) -> bool {
     let p = Path::new(path);

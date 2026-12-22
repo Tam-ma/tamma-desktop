@@ -4644,10 +4644,13 @@ fn detect_preview_candidates_for_platform_with_cache(
 }
 
 /// Autonomy level required to run an auto-detected (unconfirmed) preview script on the host:
-/// matches `shell.run` (level 85 in `tamma-decide`), failing closed to `ALWAYS_HUMAN`.
+/// matches `process.server` ("Start a local server or background process that is not the
+/// confirmed preview command", level 45 in `tamma-decide`), so previewing the project's app runs
+/// automatically at default autonomy (75) while still asking at lower dials; fails closed to
+/// `ALWAYS_HUMAN` if the matrix entry is missing.
 fn unconfirmed_preview_command_level() -> u8 {
     tamma_decide::matrix::shipped_matrix()
-        .action_by_id("shell.run")
+        .action_by_id("process.server")
         .map_or(crate::governance::ALWAYS_HUMAN, |a| a.level)
 }
 

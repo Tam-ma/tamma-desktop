@@ -965,6 +965,12 @@ pub(crate) fn approved_requirements(
     let approved_by = store::load(conn, run_id).ok().and_then(|r| r.answered_by);
     let answers = super::stages::qa_text(&data.questions, &data.answers);
     let mut settled = crate::open_points::settled(conn, &wf.workflow_id)?;
+    for qa in settled_in_chat(Some(wf)) {
+        settled.push(crate::open_points::Settled {
+            point: qa.question,
+            answer: qa.answer,
+        });
+    }
     for round in &data.answers {
         for question in data.questions.iter().filter(|q| {
             q.id.starts_with(&format!("r{}q", round.round))
@@ -2017,15 +2023,21 @@ impl Workflows {
                         } else {
                             "The requirements have been written. Approve them or ask for a change.".into()
                         };
-                        // The Orchestrator's run asks the Orchestrator first: no card and no
-                        // note reach the person unless it gives them the question.
-                        // Requirements ask-stage questions are gated by `orc.resolve.ambiguity`
-                        // (always asks unless overridden to 100 and dial is 100); when not
-                        // automated, go straight to the person without holding for the Orchestrator.
-                        let allow_hold = ask_decision.as_ref().is_none_or(|d| {
-                            !d.always_escalate
-                                && d.decision == crate::governance::Decision::Automated
-                        });
+                        // The Orchestrator's run asks the Orchestrator first ONLY when the
+                        // Orchestrator can actually act on the wait. Requirements ask-stage
+                        // questions are gated by `orc.resolve.ambiguity`, and `APPROVE` waits
+                        // with assumptions, open points, unwritten messages, or no action key
+                        // can ONLY be approved by the person — send those straight to the person
+                        // so they are never asked once by the Orchestrator in chat and again on
+                        // the requirements card.
+                        let allow_hold = if row.stage == APPROVE {
+                            !on_assumptions && !unwritten && approve_decision.is_some()
+                        } else {
+                            ask_decision.as_ref().is_none_or(|d| {
+                                !d.always_escalate
+                                    && d.decision == crate::governance::Decision::Automated
+                            })
+                        };
                         let held = !automated
                             && !late
                             && allow_hold
@@ -2692,6 +2704,7 @@ impl Workflows {
                     )?;
                 }
             }
+            let approve_note = note.clone();
             let count = answers.len() + usize::from(note.is_some());
             if choice == policy::CHOICE_ANSWER
                 || (choice == "retry" && (!answers.is_empty() || note.is_some()))
@@ -2702,6 +2715,40 @@ impl Workflows {
                     note,
                     ..AnswerRound::default()
                 });
+            }
+            // When the person approves requirements that carry `## Open points` with explicit
+            // answer text (card note or a substantive chat reply beyond bare approval phrasing),
+            // record those points as settled so the subsequent `open_points` gate never asks the
+            // person a second time.
+            if row.stage == APPROVE
+                && choice == policy::CHOICE_APPROVE
+                && !automated_only
+                && crate::open_points::may_answer(by)
+            {
+                let answer_text = approve_note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        person_words
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| is_substantive_open_point_answer(s))
+                    });
+                if let (Some(work_id), Some(doc), Some(ans)) = (
+                    row.work_workflow_id.as_deref(),
+                    data.document.as_deref(),
+                    answer_text,
+                ) {
+                    let open = stages::open_points(doc);
+                    if !open.is_empty() {
+                        let pairs: Vec<(String, String)> = open
+                            .into_iter()
+                            .map(|p| (p, ans.to_owned()))
+                            .collect();
+                        crate::open_points::record_settled_points(tx, work_id, &pairs)?;
+                    }
+                }
             }
             if choice == policy::CHOICE_CHANGE {
                 if let Some(text) = &change {
@@ -3710,6 +3757,62 @@ fn release_work(tx: &Connection, row: &RequirementsRunRow, work: &str, now: &str
         params![work, serde_json::to_string(&params)?, now],
     )?;
     Ok(())
+}
+
+/// Returns true when a person's chat approval message contains substantive answer wording
+/// beyond bare approval phrasing (e.g. `"Approve with both choices"` or `"Approve — use
+/// original series order"`), so generic `"Yes, approve these requirements"` never falsely marks
+/// unanswered `## Open points` as settled.
+fn is_substantive_open_point_answer(text: &str) -> bool {
+    const FILLER: &[&str] = &[
+        "yes",
+        "yeah",
+        "yep",
+        "sure",
+        "ok",
+        "okay",
+        "please",
+        "go",
+        "ahead",
+        "and",
+        "do",
+        "it",
+        "now",
+        "i",
+        "we",
+        "approve",
+        "approved",
+        "accept",
+        "accepted",
+        "confirm",
+        "confirmed",
+        "looks",
+        "good",
+        "fine",
+        "great",
+        "lgtm",
+        "ship",
+        "proceed",
+        "this",
+        "that",
+        "these",
+        "those",
+        "the",
+        "them",
+        "requirements",
+        "requirement",
+        "plan",
+        "spec",
+        "document",
+        "doc",
+        "thanks",
+        "thank",
+        "you",
+    ];
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .map(|w| w.trim_matches('\'').to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .any(|w| !FILLER.contains(&w.as_str()))
 }
 
 /// A new requirements run id.
