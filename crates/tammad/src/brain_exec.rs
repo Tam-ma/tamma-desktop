@@ -65,6 +65,20 @@ fn undelivered(
     use tamma_workflows::engine::CloudDelivered;
     match result {
         Ok(CloudDelivered::Delivered) => CallOutcome::default(),
+        Ok(CloudDelivered::DeliveredNoRemote) => CallOutcome {
+            action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Done),
+            note: Some("git_action.no_remote".into()),
+            ..CallOutcome::default()
+        },
+        Ok(CloudDelivered::DeliveredLocalMerge) => CallOutcome {
+            action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Done),
+            note: Some("git_action.merged_locally_no_pr".into()),
+            ..CallOutcome::default()
+        },
+        Ok(CloudDelivered::Denied) => CallOutcome {
+            action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
+            ..CallOutcome::blocked("governance.denied")
+        },
         Ok(CloudDelivered::ChecksFailed(failed_checks)) => {
             tracing::warn!(
                 ?failed_checks,
@@ -1135,14 +1149,14 @@ Return a JSON object with:
             return CallOutcome::blocked("git_action.requires_approval");
         };
         if key == "push" {
-            match project_has_remote(wf) {
-                Ok(true) => {}
-                Ok(false) => return denied("git_action.no_remote"),
-                Err(e) => {
-                    // The cause stays in this computer's log; the Brain hears the code only.
-                    tracing::warn!(error = %e, "could not read the project's git remotes");
-                    return CallOutcome::failed("git_action.failed");
-                }
+            // An unreadable repository (missing git, moved folder, ownership error) still fails
+            // honestly instead of falling into the local delivery path. A readable project with
+            // no git remote flows through `CloudDelivery::Push` so the run continues to
+            // `open_pull_request` (approved local merge) while reporting `git_action.no_remote`.
+            if let Err(e) = project_has_remote(wf) {
+                // The cause stays in this computer's log; the Brain hears the code only.
+                tracing::warn!(error = %e, "could not read the project's git remotes");
+                return CallOutcome::failed("git_action.failed");
             }
         }
         if !delivery.verified || !delivery.approved {
@@ -1247,15 +1261,18 @@ Return a JSON object with:
                 return CallOutcome::blocked("git_action.requires_approval");
             };
             if key == "open_pull_request" {
-                if !delivery.verified
-                    || !delivery.approved
-                    || !self.allowed(
-                        ctx,
-                        "document-type:review",
-                        "Accept the review and deliver this change?",
-                    )
-                {
+                if !delivery.verified || !delivery.approved {
                     return CallOutcome::blocked("git_action.requires_approval");
+                }
+                if !self.allowed(
+                    ctx,
+                    "document-type:review",
+                    "Accept the review and deliver this change?",
+                ) {
+                    return CallOutcome {
+                        action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
+                        ..CallOutcome::blocked("governance.denied")
+                    };
                 }
                 let change = match self.deliverable_change(ctx, &w, wf, delivery) {
                     Ok(change) => change,
@@ -5825,11 +5842,73 @@ mod tests {
             assert_eq!(out.action_outcome, None, "{repo_path}");
         }
 
-        // No remote: denied, so the run falls back to the local merge.
+        // No remote: flows through the normal review/approval gate (not an early denial), so an
+        // unverified/unapproved delivery asks for approval instead of claiming `no_remote`.
         let out = exec_for(repo_json(no_remote.path())).execute(&ctx, &call("push"));
         assert_eq!(out.status, CallStatus::Blocked);
-        assert_eq!(out.note.as_deref(), Some("git_action.no_remote"));
-        assert_eq!(out.action_outcome, Some(ActionOutcome::Denied));
+        assert_eq!(out.note.as_deref(), Some("git_action.requires_approval"));
+        assert_eq!(
+            tamma_brain_client::derive_action_outcome(&out),
+            Some(ActionOutcome::NeedsApproval)
+        );
+
+        // `undelivered` maps honest local-delivery outcomes and gate denials to exact receipts.
+        let mut delivery = Delivery::default();
+        let row = WorkflowRow {
+            workflow_id: "wf-undeliv".into(),
+            definition_id: "tamma-ai.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-1".into(),
+            project_id: "p1".into(),
+            correlation_id: "c1".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: serde_json::json!({}),
+            graph: Vec::new(),
+            accepted: Default::default(),
+            outputs: Default::default(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let no_remote_out = undelivered(
+            &wf,
+            &row,
+            &serde_json::json!({}),
+            &mut delivery,
+            Ok(tamma_workflows::engine::CloudDelivered::DeliveredNoRemote),
+        );
+        assert_eq!(no_remote_out.status, CallStatus::Succeeded);
+        assert_eq!(no_remote_out.action_outcome, Some(ActionOutcome::Done));
+        assert_eq!(no_remote_out.note.as_deref(), Some("git_action.no_remote"));
+
+        let local_merge_out = undelivered(
+            &wf,
+            &row,
+            &serde_json::json!({}),
+            &mut delivery,
+            Ok(tamma_workflows::engine::CloudDelivered::DeliveredLocalMerge),
+        );
+        assert_eq!(local_merge_out.status, CallStatus::Succeeded);
+        assert_eq!(local_merge_out.action_outcome, Some(ActionOutcome::Done));
+        assert_eq!(
+            local_merge_out.note.as_deref(),
+            Some("git_action.merged_locally_no_pr")
+        );
+
+        let denied_out = undelivered(
+            &wf,
+            &row,
+            &serde_json::json!({}),
+            &mut delivery,
+            Ok(tamma_workflows::engine::CloudDelivered::Denied),
+        );
+        assert_eq!(denied_out.status, CallStatus::Blocked);
+        assert_eq!(denied_out.action_outcome, Some(ActionOutcome::Denied));
+        assert_eq!(denied_out.note.as_deref(), Some("governance.denied"));
     }
 
     #[test]

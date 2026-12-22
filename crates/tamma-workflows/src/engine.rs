@@ -250,11 +250,21 @@ pub(crate) fn workflow_checkout(
 /// What [`Workflows::cloud_deliver_effects`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudDelivered {
-    /// Every effect ran (or a real pull request was opened).
+    /// Every effect ran remotely (a real push or real pull request was opened), or an explicit
+    /// `LocalMerge` stage merged locally.
     Delivered,
+    /// A `Push` stage ran in a project without a bound GitHub remote: nothing was pushed to a
+    /// remote; the run continues so the next delivery step can land locally under approval.
+    DeliveredNoRemote,
+    /// A `PullRequest` delivery ran in a project without a bound GitHub remote and landed via
+    /// the approved local merge gate (no pull request was opened).
+    DeliveredLocalMerge,
+    /// The person (or governance) declined an effect gate (push, pull request, or merge).
+    /// Never falls back to a local merge.
+    Denied,
     /// The done checks ran on the commit in this call and failed: nothing was delivered.
     ChecksFailed(Vec<String>),
-    /// An effect gate was declined, an effect failed, or the run was cancelled.
+    /// An effect failed or the run was cancelled.
     NotDelivered,
 }
 
@@ -9375,10 +9385,12 @@ impl Workflows {
         change: &Value,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
-        Ok(
-            self.cloud_deliver_effects(wf, change, CloudDelivery::PullRequest, cancelled)?
-                == CloudDelivered::Delivered,
-        )
+        Ok(matches!(
+            self.cloud_deliver_effects(wf, change, CloudDelivery::PullRequest, cancelled)?,
+            CloudDelivered::Delivered
+                | CloudDelivered::DeliveredNoRemote
+                | CloudDelivered::DeliveredLocalMerge
+        ))
     }
 
     /// Run one delivery of a Tamma AI run's reviewed change: the push and PR effects (see
@@ -9489,17 +9501,106 @@ impl Workflows {
                         ..
                     } => {
                         self.save_stage_state(&wf.workflow_id, stage_name, &result)?;
+                        if action == "effect:git.push"
+                            && delivery == CloudDelivery::Push
+                            && result["mode"] == "local"
+                        {
+                            return Ok(CloudDelivered::DeliveredNoRemote);
+                        }
                         if action == "effect:forge.pr.create" && result["mode"] != "local" {
                             return Ok(CloudDelivered::Delivered);
+                        }
+                        if action == "effect:forge.pr.merge"
+                            && delivery == CloudDelivery::PullRequest
+                            && result["mode"] == "local"
+                        {
+                            let _ = self.note_cloud_local_merge(&wf, head, &result);
+                            return Ok(CloudDelivered::DeliveredLocalMerge);
                         }
                         previous = Some(result);
                         break;
                     }
+                    Step::Rejected { .. } => return Ok(CloudDelivered::Denied),
                     _ => return Ok(CloudDelivered::NotDelivered),
                 }
             }
         }
         Ok(CloudDelivered::Delivered)
+    }
+
+    /// Posts, once per `(workflow_id, head)`, an honest chat notice when a pull-request delivery
+    /// landed via local merge because the project has no bound GitHub remote.
+    fn note_cloud_local_merge(&self, wf: &WorkflowRow, head: &str, result: &Value) -> Result<()> {
+        const KIND: &str = "tamma_ai.delivered_local_merge";
+        let project = if wf.project_id.is_empty() {
+            crate::orc::DEFAULT_PROJECT
+        } else {
+            wf.project_id.as_str()
+        };
+        let corr = format!("{}:{head}", wf.workflow_id);
+        let posted = |c: &Connection| -> Result<bool> {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orc_messages WHERE kind = ?1 AND correlation_id = ?2)",
+                params![KIND, corr],
+                |r| r.get(0),
+            )?)
+        };
+        if self.read(posted)? {
+            return Ok(());
+        }
+        let text = if result["merged"] == true {
+            match result["base"].as_str().filter(|b| !b.is_empty()) {
+                Some(base) => format!(
+                    "Merged locally into {base}; no pull request was opened (no bound GitHub remote)."
+                ),
+                None => "Merged locally; no pull request was opened (no bound GitHub remote)."
+                    .to_owned(),
+            }
+        } else if let Some(msg) = result["message"].as_str().filter(|m| !m.is_empty()) {
+            format!("No pull request was opened (no bound GitHub remote). {msg}")
+        } else {
+            "Merged locally; no pull request was opened (no bound GitHub remote).".to_owned()
+        };
+        let now = self.now();
+        self.tx(|tx| {
+            if posted(tx)? {
+                return Ok(());
+            }
+            let orc_id = crate::orc::ensure_orc(tx, project, &now)?;
+            let id = crate::orc::record_message(
+                tx,
+                &crate::orc::OrcMessage {
+                    channel: "chat",
+                    direction: "outbound",
+                    project_id: project,
+                    kind: KIND,
+                    body: json!({
+                        "text": text,
+                        "workflow_id": wf.workflow_id,
+                        "mode": "local",
+                        "merged": result["merged"],
+                        "base": result["base"],
+                    }),
+                    correlation_id: Some(&corr),
+                    causation_id: None,
+                },
+                &now,
+            )?;
+            ev(
+                "ORC.MESSAGE.APPENDED",
+                json!({
+                    "projectId": project,
+                    "text": text,
+                    "author": "orc",
+                    "messageId": id,
+                    "kind": KIND,
+                    "workflowId": wf.workflow_id,
+                }),
+            )
+            .tag("projectId", project)
+            .tag("orcId", &orc_id)
+            .emit(tx)
+        })
     }
 
     /// Opens (or re-reads) a governed approval gate for `action_key` on this stage. Returns
