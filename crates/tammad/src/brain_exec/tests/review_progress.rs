@@ -1,0 +1,150 @@
+//! End-to-end component tests for Q-D3 catalog review progress (`approved`, `progress`, `stuck`)
+//! through [`DaemonExecutor::execute`].
+
+use super::triage_run::{reply, world};
+use serde_json::json;
+use tamma_brain_client::driver::{CallStatus, ExactCallExecutor, StepContext};
+use tamma_brain_client::protocol::{ExactCall, ModelTier, ReportValue, Role, StepDirective};
+use tokio_util::sync::CancellationToken;
+
+fn review_directive(step_seq: u32, with_progress_output: bool) -> StepDirective {
+    StepDirective {
+        step_id: format!("step-review-{step_seq}"),
+        step_seq,
+        stage_id: "review".into(),
+        pack_version: "made-up@1.0.0".into(),
+        workflow_version: "1".into(),
+        role: Role::Reviewer,
+        recommended_tier: ModelTier::Balanced,
+        compiled_brief: "## review\nReview the made-up fix.".into(),
+        acceptance_checks: Vec::new(),
+        exact_calls: vec![ExactCall::ProviderTurn {
+            role: Role::Reviewer,
+            tier: ModelTier::Balanced,
+            allowed_tools: vec!["read".into()],
+            max_turns: Some(4),
+            skill: None,
+            timeout_ms: None,
+        }],
+        max_retries: 1,
+        directive_hash: "0".repeat(64),
+        expires_at_ms: 0,
+        watermark_id: "wm-review-progress".into(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
+        reads_stages: Vec::new(),
+        output: with_progress_output.then(|| {
+            json!({
+                "report": {
+                    "progress": {
+                        "enum": ["approved", "progress", "stuck"]
+                    }
+                }
+            })
+        }),
+        hash: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_review_reports_progress_stuck_and_approved_across_rounds() {
+    let w = world().await;
+    let exec = w.executor("#88");
+    let cancel = CancellationToken::new();
+
+    let run_round = |seq: u32, body: serde_json::Value, with_output: bool| {
+        w.account.next_turn_from(move |_| reply(body.to_string()));
+        let d = review_directive(seq, with_output);
+        let ctx = StepContext {
+            run_id: "run-qd3-1",
+            depth: 0,
+            directive: &d,
+            cancel: &cancel,
+        };
+        let call = d.exact_calls[0].clone();
+        exec.execute(&ctx, &call)
+    };
+
+    // Round 1: initial blocking finding `f1` -> `progress`.
+    let r1 = run_round(
+        1,
+        json!({
+            "verdict": "request_changes",
+            "review_issues": [{"id": "f1", "severity": "major", "category": "bug"}]
+        }),
+        true,
+    );
+    assert_eq!(r1.status, CallStatus::NeedsRevision);
+    assert_eq!(r1.result.as_deref(), Some("progress"));
+    assert_eq!(
+        r1.report.get("progress"),
+        Some(&ReportValue::Text("progress".into()))
+    );
+
+    // Round 2: `f1` resolved, new finding `f2` -> `progress`.
+    let r2 = run_round(
+        2,
+        json!({
+            "verdict": "request_changes",
+            "review_issues": [{"id": "f2", "severity": "major", "category": "bug"}]
+        }),
+        true,
+    );
+    assert_eq!(r2.result.as_deref(), Some("progress"));
+    assert_eq!(
+        r2.report.get("progress"),
+        Some(&ReportValue::Text("progress".into()))
+    );
+
+    // Round 3: `f1` comes back (strike 1 -> try different -> still `progress`).
+    let r3 = run_round(
+        3,
+        json!({
+            "verdict": "request_changes",
+            "review_issues": [{"id": "f1", "severity": "major", "category": "bug"}]
+        }),
+        true,
+    );
+    assert_eq!(r3.result.as_deref(), Some("progress"));
+    assert_eq!(
+        r3.report.get("progress"),
+        Some(&ReportValue::Text("progress".into()))
+    );
+
+    // Round 4: `f1` repeats again (strike 2 -> `stuck`!).
+    let r4 = run_round(
+        4,
+        json!({
+            "verdict": "request_changes",
+            "review_issues": [{"id": "f1", "severity": "major", "category": "bug"}]
+        }),
+        true,
+    );
+    assert_eq!(r4.result.as_deref(), Some("stuck"));
+    assert_eq!(
+        r4.report.get("progress"),
+        Some(&ReportValue::Text("stuck".into()))
+    );
+
+    // Round 5: reviewer approves -> `approved`!
+    let r5 = run_round(5, json!({"verdict": "approve", "review_issues": []}), true);
+    assert_eq!(r5.status, CallStatus::Succeeded);
+    assert_eq!(r5.result.as_deref(), Some("approved"));
+    assert_eq!(
+        r5.report.get("progress"),
+        Some(&ReportValue::Text("approved".into()))
+    );
+
+    // Legacy directive without `output` leaves `report` and `result` empty for backward compat.
+    let legacy = run_round(6, json!({"verdict": "approve", "review_issues": []}), false);
+    assert_eq!(legacy.status, CallStatus::Succeeded);
+    assert!(legacy.result.is_none());
+    assert!(legacy.report.is_empty());
+}

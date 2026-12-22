@@ -62,6 +62,8 @@ fn step_directive(
         retry_policy: None,
         approval_policy: None,
         reads_stages: Vec::new(),
+        output: None,
+        hash: None,
     }
 }
 

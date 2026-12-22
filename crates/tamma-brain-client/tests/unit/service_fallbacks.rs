@@ -145,6 +145,7 @@ fn run_pending_attaches_root_run_id_for_child_waits_and_omits_it_for_root_waits(
         options: vec![],
         action_key: None,
         expires_at_ms: 0,
+        requires_user_answer: false,
     };
     let _rx_root = svc.waits.register(wait("root-run", "w-root"));
     let _rx_child = svc.waits.register(wait("child-run", "w-child"));

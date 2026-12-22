@@ -546,6 +546,7 @@ async fn start_brain_workflow_run(
         capabilities: None,
         follow_up_of: None,
         client_facts: None,
+        inputs: p.inputs.clone(),
     };
     tamma_brain_client::client::validate_start(&preview_req)?;
     let (project_id, repo_path) = match pinned_project {

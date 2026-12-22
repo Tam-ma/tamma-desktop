@@ -136,6 +136,8 @@ struct RunState {
     ended: Option<Value>,
     /// Tokens the run held before its current one (see [`DevRun::spent`]).
     spent: Vec<String>,
+    /// Optional `not_delivered` reason_code to emit on terminal `Complete` (Engine 9 test hook).
+    not_delivered_reason: Option<String>,
 }
 
 impl RunState {
@@ -1223,6 +1225,8 @@ fn directive(
         retry_policy: None,
         approval_policy: None,
         reads_stages: Vec::new(),
+        output: None,
+        hash: None,
     }
 }
 
@@ -1375,6 +1379,8 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             child_human,
             coding_child: coding_child.clone(),
             review_after_fan_in: coding_child_with_review,
+            not_delivered_reason: (workflow == "not-delivered-undo-failed.v2")
+                .then(|| "undo_failed".to_owned()),
             ..Default::default()
         },
     );
@@ -1561,6 +1567,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         assumption_reason: None,
                         expires_at_ms,
                         questions: Vec::new(),
+                        timeout: None,
                     });
                     return (
                         200,
@@ -1611,6 +1618,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         assumption_reason: None,
                         expires_at_ms,
                         questions: Vec::new(),
+                        timeout: None,
                     });
                     return (
                         200,
@@ -1660,6 +1668,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 assumption_reason: None,
                 expires_at_ms,
                 questions: Vec::new(),
+                timeout: None,
             });
             return (
                 200,
@@ -1673,6 +1682,14 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         if let Some(r) = st.runs.get_mut(run_id) {
             r.event(json!({"kind": "run.finished", "outcome": "succeeded"}));
         }
+        let (outcome, reason_code) = match st
+            .runs
+            .get(run_id)
+            .and_then(|r| r.not_delivered_reason.clone())
+        {
+            Some(code) => (Some(crate::protocol::RunOutcome::NotDelivered), Some(code)),
+            None => (None, None),
+        };
         let d = Decision::Complete(RunSummary {
             child_deferrals: Vec::new(),
             deferral: None,
@@ -1680,7 +1697,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             parent_run_id: parent,
             steps_executed: 2,
             receipt_chain_hash: "c".repeat(64),
-            outcome: None,
+            outcome,
+            reason_code,
             document: None,
             assumed: None,
             next_workflow_id: None,
@@ -2430,6 +2448,7 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
                 steps_executed: r.step_seq,
                 receipt_chain_hash: "c".repeat(64),
                 outcome: None,
+                reason_code: None,
                 document: r
                     .document
                     .clone()

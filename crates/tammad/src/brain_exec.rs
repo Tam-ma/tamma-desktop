@@ -792,6 +792,53 @@ Return a JSON object with:
                             }
                         }
                     }
+                    let mut report = std::collections::BTreeMap::new();
+                    let mut result = None;
+                    if is_review && !is_triage && !output_unsaved && !plan_unsaved {
+                        if let Some(Some(approved)) = verdict {
+                            if let (Some(w), Some(wf)) =
+                                (self.workflows.upgrade(), self.workflow.as_ref())
+                            {
+                                let blocking_ids =
+                                    tamma_workflows::review_progress::extract_blocking_finding_ids(
+                                        &output,
+                                    );
+                                let change_sha = delivery
+                                    .change
+                                    .as_ref()
+                                    .and_then(|c| c["head"].as_str())
+                                    .or(delivery.checked_tree.as_deref());
+                                match w.judge_catalog_review_round(
+                                    wf,
+                                    ctx.run_id,
+                                    &d.stage_id,
+                                    approved,
+                                    blocking_ids.as_deref(),
+                                    delivery.done_checks.is_none(),
+                                    None,
+                                    change_sha,
+                                ) {
+                                    Ok(progress) => {
+                                        if let Some(field) = d.expects_review_progress() {
+                                            let code = progress.as_str().to_owned();
+                                            report.insert(
+                                                field,
+                                                tamma_brain_client::ReportValue::Text(code.clone()),
+                                            );
+                                            result = Some(code);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            stage = %d.stage_id,
+                                            "could not evaluate catalog review progress"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     CallOutcome {
                         review_approved,
                         status,
@@ -806,6 +853,8 @@ Return a JSON object with:
                             summary: format!("{} turn output", role.as_str()),
                         }],
                         executed_role,
+                        result,
+                        report,
                         ..Default::default()
                     }
                 }
@@ -2745,6 +2794,7 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 playbook,
             )),
             wait: false,
+            inputs: std::collections::BTreeMap::new(),
         };
         let root = workflow.params["repo_path"].as_str().map(PathBuf::from);
         let exec = Arc::new(DaemonExecutor::new(
@@ -5903,6 +5953,8 @@ mod tests {
             retry_policy: None,
             approval_policy: None,
             reads_stages: Vec::new(),
+            output: None,
+            hash: None,
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -5987,6 +6039,8 @@ mod tests {
             retry_policy: None,
             approval_policy: None,
             reads_stages: Vec::new(),
+            output: None,
+            hash: None,
         }
     }
 
@@ -6016,6 +6070,7 @@ mod tests {
             assumption_reason: None,
             expires_at_ms: 0,
             questions: vec![],
+            timeout: None,
         };
         let cancel = tokio_util::sync::CancellationToken::new();
         for key in ["push", "merge", "open_pull_request"] {
@@ -6256,6 +6311,8 @@ mod tests {
             retry_policy: None,
             approval_policy: None,
             reads_stages: Vec::new(),
+            output: None,
+            hash: None,
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -7055,6 +7112,7 @@ mod tests {
     mod out_of_time;
     mod probe816;
     mod reads_stages;
+    mod review_progress;
     mod role_floor;
     mod sec816_gap;
     mod shell_approvals;

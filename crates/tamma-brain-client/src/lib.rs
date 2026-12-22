@@ -66,7 +66,9 @@ pub use error::{
 };
 pub use github_app::{GithubApp, GithubAppConfig, GithubHost, LocalRepo};
 pub use oidc::{IssuerVault, MemoryVault, NoVault};
-pub use protocol::{WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowCatalogTier};
+pub use protocol::{
+    ReportValue, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowCatalogTier,
+};
 pub use seat_vault::{MemorySeatVault, NoSeatVault, SeatVault};
 pub use service::{
     borrowed_seat_value, BrainConfig, BrainService, ConfigureParams, EnrollTestSeatParams,

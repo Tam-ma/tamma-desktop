@@ -423,6 +423,8 @@ fn directive(stage: &str, role: Role) -> StepDirective {
         retry_policy: None,
         approval_policy: None,
         reads_stages: Vec::new(),
+        output: None,
+        hash: None,
     }
 }
 

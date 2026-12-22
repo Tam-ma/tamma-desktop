@@ -40,6 +40,7 @@ pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRe
         ]),
         follow_up_of: None,
         client_facts: None,
+        inputs: std::collections::BTreeMap::new(),
     }
 }
 

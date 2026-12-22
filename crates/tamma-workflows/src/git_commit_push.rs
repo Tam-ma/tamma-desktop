@@ -100,7 +100,13 @@ pub const STEP_OUTCOMES: &[(&str, &[&str])] = &[
     ("commit", &["committed", "failed"]),
     (
         "push",
-        &["pushed", "not-requested", "blocked-secret", "failed"],
+        &[
+            "pushed",
+            "not-requested",
+            "blocked-secret",
+            "no-remote",
+            "failed",
+        ],
     ),
     ("report", &["reported"]),
 ];

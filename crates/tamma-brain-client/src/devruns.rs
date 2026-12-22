@@ -80,6 +80,7 @@ pub fn start_request(
         ]),
         follow_up_of: None,
         client_facts: None,
+        inputs: std::collections::BTreeMap::new(),
     }
 }
 

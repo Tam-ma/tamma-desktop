@@ -192,6 +192,7 @@ pub(crate) fn wire_receipt(r: &ReqReceipt) -> StepReceipt {
         review_issues: None,
         acceptance: None,
         result: None,
+        report: std::collections::BTreeMap::new(),
     }
 }
 

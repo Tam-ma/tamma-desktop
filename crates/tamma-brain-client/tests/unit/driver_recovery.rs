@@ -15,6 +15,7 @@ async fn discontinued_waits_never_acknowledge_an_answer() {
         options: vec![],
         action_key: None,
         expires_at_ms: 0,
+        requires_user_answer: false,
     };
     let answer = || HumanAnswer {
         wait_id: "wait".into(),

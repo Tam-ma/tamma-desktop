@@ -1317,6 +1317,8 @@ async fn desktop_triage_run_strips_issue_text_and_unknown_labels_on_the_wire() {
                 triage,
                 changed: None,
                 action_outcome: None,
+                result: None,
+                report: std::collections::BTreeMap::new(),
             }
         }
     }
@@ -2471,5 +2473,136 @@ async fn tracker_action_denial_never_attributes_to_delivery_action_and_overrides
             "action_outcome": "denied"
         }),
         "triage stage receipt must preserve tracker denial on the wire"
+    );
+}
+
+#[tokio::test]
+async fn git_commit_push_no_remote_reports_no_remote_outcome_and_keeps_other_cases_unchanged() {
+    use tamma_brain_client::protocol::{ActionOutcome, ReportValue, Role};
+
+    struct PushExec;
+    impl ExactCallExecutor for PushExec {
+        fn execute(&self, ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            match ctx.directive.stage_id.as_str() {
+                "push" | "git-commit-push.push" => CallOutcome {
+                    status: CallStatus::Succeeded,
+                    action_outcome: Some(ActionOutcome::Done),
+                    note: Some("git_action.no_remote".into()),
+                    ..Default::default()
+                },
+                "push_real" => CallOutcome {
+                    status: CallStatus::Succeeded,
+                    action_outcome: Some(ActionOutcome::Done),
+                    report: [("outcome".into(), ReportValue::Text("pushed".into()))]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                _ => CallOutcome::default(),
+            }
+        }
+    }
+
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    mock.set_playbook(
+        "git-commit-push",
+        vec![
+            (
+                "push",
+                Role::Implementer,
+                vec![ExactCall::GitAction {
+                    action_key: "push".into(),
+                    base_ref: None,
+                    allow_detached: None,
+                }],
+            ),
+            (
+                "push_real",
+                Role::Implementer,
+                vec![ExactCall::GitAction {
+                    action_key: "push".into(),
+                    base_ref: None,
+                    allow_detached: None,
+                }],
+            ),
+        ],
+        MARKER,
+    );
+    mock.set_playbook(
+        "other-flow",
+        vec![(
+            "push",
+            Role::Implementer,
+            vec![ExactCall::GitAction {
+                action_key: "push".into(),
+                base_ref: None,
+                allow_detached: None,
+            }],
+        )],
+        MARKER,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(config(dir.path()), Arc::new(PushExec)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(mock.url()),
+        engine: None,
+    })
+    .unwrap();
+    svc.accept_workflow_consent().unwrap();
+    svc.set_session(session(fixture)).await.unwrap();
+    svc.register_device(RegisterParams::default())
+        .await
+        .unwrap();
+
+    let v = svc
+        .run_start(start_params("git-commit-push", true))
+        .await
+        .unwrap();
+    assert_eq!(v["status"], "completed", "{v}");
+    let v2 = svc
+        .run_start(start_params("other-flow", true))
+        .await
+        .unwrap();
+    assert_eq!(v2["status"], "completed", "{v2}");
+
+    let receipts = mock.receipts();
+    assert_eq!(receipts.len(), 3, "{receipts:?}");
+    // 1. `git-commit-push.push` with `done` + `git_action.no_remote` puts `outcome: "no-remote"` in `report`.
+    assert_eq!(receipts[0]["action_outcome"], "done");
+    assert_eq!(receipts[0]["notes"], "git_action.no_remote");
+    assert_eq!(receipts[0]["report"], json!({"outcome": "no-remote"}));
+    // 2. Real push keeps `outcome: "pushed"` unchanged.
+    assert_eq!(receipts[1]["report"], json!({"outcome": "pushed"}));
+    // 3. Unrelated workflow's `push` stage does not add `report.outcome`.
+    assert!(receipts[2].get("report").is_none(), "{}", receipts[2]);
+
+    // Closed `inputs` pass `validate_start`; free-text `inputs` are refused locally.
+    let bad_inputs: RunStartParams = serde_json::from_value(json!({
+        "workflow_id": "git-commit-push",
+        "issue": {"title": "Ship fix"},
+        "inputs": {"priority": "free text with spaces"}
+    }))
+    .unwrap();
+    let err = svc.run_start(bad_inputs).await.unwrap_err();
+    assert!(matches!(err, BrainClientError::Invalid(_)), "{err:?}");
+
+    // Engine 9: `not_delivered` with `reason_code: "undo_failed"` records the plain-language
+    // undo-failed message on the run so the person sees that the undo failed too.
+    let undo_run = svc
+        .run_start(start_params("not-delivered-undo-failed.v2", true))
+        .await
+        .unwrap();
+    let undo_id = undo_run["run_id"].as_str().unwrap().to_owned();
+    let undo_status = svc.run_status(RunIdParams { run_id: undo_id }).unwrap();
+    assert_eq!(undo_status["status"], "completed", "{undo_status}");
+    assert_eq!(
+        undo_status["escalation_code"], "undo_failed",
+        "{undo_status}"
+    );
+    assert_eq!(
+        undo_status["escalation_message"], "It failed, and the undo failed too.",
+        "{undo_status}"
     );
 }

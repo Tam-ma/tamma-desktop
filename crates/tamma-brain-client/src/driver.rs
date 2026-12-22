@@ -115,6 +115,10 @@ pub struct CallOutcome {
     /// a turn no account ran: refused before admission, or every ranked account failed or ran
     /// out, so no role was admitted.
     pub executed_role: Option<crate::protocol::CanonicalRole>,
+    /// Closed-vocabulary step outcome key for declarative `routes`.
+    pub result: Option<String>,
+    /// Engine 8: closed structured step report (`{name: value}`, never free text).
+    pub report: std::collections::BTreeMap<String, crate::protocol::ReportValue>,
 }
 
 impl CallOutcome {
@@ -279,8 +283,21 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
     // The last AI turn's admitted role: a step's calls run in order, so a later turn (a
     // retry, or the turn after a check) is the one whose role the step ends on.
     let mut executed_role = None;
+    let mut result = None;
+    let mut report = std::collections::BTreeMap::new();
     for o in outcomes {
         executed_role = o.executed_role.or(executed_role);
+        if o.result.is_some() {
+            result = o.result;
+        }
+        for (k, v) in o.report {
+            if report.len() >= crate::protocol::MAX_REPORT_FIELDS && !report.contains_key(&k) {
+                break;
+            }
+            if crate::protocol::is_valid_report_key(&k) && v.is_valid() {
+                report.insert(k, v);
+            }
+        }
         if o.status == CallStatus::Succeeded {
             filed_issue = o.filed_issue.clone().or(filed_issue);
         }
@@ -340,7 +357,8 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         filed_issue,
         executed_role,
         acceptance: None,
-        result: None,
+        result,
+        report,
     }
 }
 
@@ -452,6 +470,10 @@ pub struct PendingHuman {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_key: Option<String>,
     pub expires_at_ms: u64,
+    /// Engine 8: true when `timeout: "none"` was declared — waits until the person answers or
+    /// cancels, and rejects `AnsweredBy::Auto`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub requires_user_answer: bool,
 }
 
 impl std::fmt::Debug for PendingHuman {
@@ -470,6 +492,7 @@ impl PendingHuman {
     /// Bounds every field: ids must look like ids, text is clipped, only delivery action keys
     /// are kept.
     pub fn from_directive(run_id: &str, d: AwaitHumanDirective) -> Self {
+        let no_timeout = d.has_no_timeout();
         PendingHuman {
             run_id: run_id.to_owned(),
             root_run_id: None,
@@ -492,7 +515,8 @@ impl PendingHuman {
             action_key: d
                 .action_key
                 .filter(|k| is_delivery_action(k) || is_wire_id(k)),
-            expires_at_ms: d.expires_at_ms,
+            expires_at_ms: if no_timeout { 0 } else { d.expires_at_ms },
+            requires_user_answer: no_timeout,
         }
     }
 
@@ -615,6 +639,11 @@ impl HumanWaits {
                     "`{}` is not one of this wait's options",
                     answer.choice
                 )));
+            }
+            if slot.pending.requires_user_answer && answer.answered_by != AnsweredBy::User {
+                return Err(BrainClientError::Invalid(
+                    "this wait has no timeout and requires a person to answer".into(),
+                ));
             }
             g.remove(run_id)
         };
@@ -805,10 +834,12 @@ impl RemoteRunDriver {
         first: StepDirective,
         depth: u8,
     ) -> BrainResult<RunOutcome> {
-        let is_triage = self
+        let workflow_id = self
             .store
             .run(run_id)?
-            .is_some_and(|r| r.workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID);
+            .map(|r| r.workflow_id)
+            .unwrap_or_default();
+        let is_triage = workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID;
         let mut decision = Decision::Execute(first);
         loop {
             if self.cancel.is_cancelled() {
@@ -829,7 +860,7 @@ impl RemoteRunDriver {
                     )?;
                     // `directive` is moved in and dropped inside; only the receipt returns.
                     let (receipt, unsupported, no_workspace) = self
-                        .execute_step(run_id, depth, is_triage, directive)
+                        .execute_step(run_id, &workflow_id, depth, is_triage, directive)
                         .await?;
                     let resp = self
                         .next(NextStepRequest {
@@ -898,12 +929,22 @@ impl RemoteRunDriver {
                     }
                 }
                 Decision::Complete(summary) => {
+                    let not_delivered_reason = (summary.outcome
+                        == Some(crate::protocol::RunOutcome::NotDelivered))
+                    .then_some(summary.reason_code.as_deref())
+                    .flatten()
+                    .filter(|code| is_wire_id(code));
+                    let not_delivered_message =
+                        not_delivered_reason.map(|code| format_escalation_message(code, ""));
+                    let escalation = not_delivered_reason.zip(not_delivered_message.as_deref());
                     self.store.update_run(
                         run_id,
                         &RunUpdate {
                             status: Some(status::COMPLETED),
                             run_token: Some(&run_token),
                             receipt_chain_hash: Some(&summary.receipt_chain_hash),
+                            escalation,
+                            last_error_code: not_delivered_reason,
                             ..Default::default()
                         },
                     )?;
@@ -1079,6 +1120,7 @@ impl RemoteRunDriver {
             executed_role: None,
             acceptance: None,
             result: None,
+            report: std::collections::BTreeMap::new(),
         })
     }
 
@@ -1088,6 +1130,7 @@ impl RemoteRunDriver {
     async fn execute_step(
         &self,
         run_id: &str,
+        workflow_id: &str,
         depth: u8,
         is_triage: bool,
         directive: StepDirective,
@@ -1095,6 +1138,7 @@ impl RemoteRunDriver {
         let exec = self.exec.clone();
         let cancel = self.cancel.clone();
         let run_id = run_id.to_owned();
+        let workflow_id = workflow_id.to_owned();
         let task = tokio::task::spawn_blocking(move || {
             let directive = directive;
             let stage_id = directive.stage_id.clone();
@@ -1202,6 +1246,17 @@ impl RemoteRunDriver {
             if is_sync && receipt.changed.is_none() {
                 receipt.changed = Some(false);
             }
+            let is_git_commit_push_push = (workflow_id == "git-commit-push" && stage_id == "push")
+                || stage_id == "git-commit-push.push";
+            if is_git_commit_push_push
+                && receipt.action_outcome == Some(ActionOutcome::Done)
+                && receipt.notes.as_deref() == Some("git_action.no_remote")
+            {
+                receipt.report.insert(
+                    "outcome".to_owned(),
+                    crate::protocol::ReportValue::Text("no-remote".to_owned()),
+                );
+            }
             (
                 receipt,
                 unsupported,
@@ -1240,6 +1295,7 @@ impl RemoteRunDriver {
                 "await_human carries an invalid wait_id".into(),
             ));
         }
+        let no_timeout = wait.has_no_timeout();
         let note = self.exec.wait_note(&wait);
         let pending = PendingHuman::from_directive(run_id, wait).with_local_note(note.as_deref());
         let wait_id = pending.wait_id.clone();
@@ -1278,7 +1334,7 @@ impl RemoteRunDriver {
                     return res.map(Some);
                 }
                 _ = tokio::time::sleep(tick) => {
-                    if self.wait_closed_by_cell(run_token, &wait_id, &mut after_seq).await? {
+                    if self.wait_closed_by_cell(run_token, &wait_id, no_timeout, &mut after_seq).await? {
                         return Ok(None);
                     }
                 }
@@ -1320,6 +1376,7 @@ impl RemoteRunDriver {
         &self,
         run_token: &str,
         wait_id: &str,
+        no_timeout: bool,
         after_seq: &mut u32,
     ) -> BrainResult<bool> {
         let req = RunEventsRequest {
@@ -1335,7 +1392,7 @@ impl RemoteRunDriver {
         for e in resp.events.iter().take(limits::MAX_RUN_EVENTS) {
             *after_seq = (*after_seq).max(e.seq);
             let this_wait = e.wait_id.as_deref().is_none_or(|w| w == wait_id);
-            if (e.kind == event_kind::RUN_HUMAN_WAIT_EXPIRED && this_wait)
+            if (!no_timeout && e.kind == event_kind::RUN_HUMAN_WAIT_EXPIRED && this_wait)
                 || e.kind == event_kind::RUN_FINISHED
             {
                 closed = true;
@@ -1525,6 +1582,7 @@ mod tests {
             assumption_reason: None,
             expires_at_ms: 0,
             questions: Vec::new(),
+            timeout: None,
         };
         let pending = PendingHuman::from_directive("run-1", wait())
             .with_local_note(Some("Failed checks:\n- acceptance\u{7}"));
@@ -1578,6 +1636,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 1,
                 questions: Vec::new(),
+                timeout: None,
             },
         );
         assert_eq!(pending.question, "Merge?");
@@ -1683,6 +1742,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
+                timeout: None,
             },
         );
         let timed = PendingHuman::from_directive(
@@ -1703,6 +1763,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 1_900_000_000_000,
                 questions: Vec::new(),
+                timeout: None,
             },
         );
         assert_eq!(no_deadline.expires_at_ms, 0);
@@ -1763,6 +1824,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
+                timeout: None,
             },
         );
         assert_eq!(valid.action_key.as_deref(), Some("tracker.issue.label"));
@@ -1782,8 +1844,85 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
+                timeout: None,
             },
         );
         assert_eq!(unsafe_key.action_key, None);
+    }
+
+    #[tokio::test]
+    async fn timeout_none_wait_has_no_deadline_rejects_auto_and_accepts_user() {
+        let waits = HumanWaits::default();
+        let pending = PendingHuman::from_directive(
+            "run-no-timeout",
+            AwaitHumanDirective {
+                wait_id: "w-inf".into(),
+                step_seq: 3,
+                stage_id: "confirm".into(),
+                kind: HumanWaitKind::PlanDecision,
+                reason_code: None,
+                question: "Confirm indefinitely?".into(),
+                options: vec![WaitOption {
+                    id: "approve".into(),
+                    label: "Approve".into(),
+                }],
+                action_key: None,
+                assumed: None,
+                assumption_reason: None,
+                expires_at_ms: 9_999_999,
+                questions: Vec::new(),
+                timeout: Some("none".into()),
+            },
+        );
+        assert_eq!(pending.expires_at_ms, 0);
+        assert!(pending.requires_user_answer);
+        let rx = waits.register(pending);
+
+        // `AnsweredBy::Auto` is refused atomically without closing the wait.
+        let auto_err = waits
+            .answer(
+                "run-no-timeout",
+                HumanAnswer {
+                    wait_id: "w-inf".into(),
+                    choice: "approve".into(),
+                    answer: None,
+                    answered_by: AnsweredBy::Auto,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(auto_err, BrainClientError::Invalid(_)),
+            "{auto_err:?}"
+        );
+        assert_eq!(
+            waits.all().len(),
+            1,
+            "wait must stay open after Auto refusal"
+        );
+
+        // `AnsweredBy::User` delivers the answer and ends the wait.
+        let answer_task = tokio::spawn({
+            let waits = waits.clone();
+            async move {
+                waits
+                    .answer(
+                        "run-no-timeout",
+                        HumanAnswer {
+                            wait_id: "w-inf".into(),
+                            choice: "approve".into(),
+                            answer: None,
+                            answered_by: AnsweredBy::User,
+                        },
+                    )
+                    .await
+            }
+        });
+        let (got, delivered) = rx.await.expect("user answer delivered");
+        assert_eq!(got.answered_by, AnsweredBy::User);
+        assert_eq!(got.choice, "approve");
+        delivered.send(Ok(())).unwrap();
+        answer_task.await.unwrap().unwrap();
+        assert!(waits.all().is_empty());
     }
 }

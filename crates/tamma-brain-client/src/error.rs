@@ -140,9 +140,10 @@ impl BrainClientError {
         }
     }
 
-    /// Worth retrying after a pause (cell offline, rate limit, transport blip).
+    /// Worth retrying after a pause (cell offline, 503 recovery, rate limit, transport blip).
     pub fn is_transient(&self) -> bool {
         matches!(self, BrainClientError::Transport(_))
+            || matches!(self.http_status(), Some(503))
             || matches!(
                 self.code(),
                 Some(ErrorCode::CellUnavailable)

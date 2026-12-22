@@ -509,6 +509,14 @@ pub struct StartRunRequest {
     /// Omitted on v1/v2 starts for strict backward compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_facts: Option<ClientStartFacts>,
+    /// Engine 8: closed scalar inputs required by the flow (`{name: value}`, never free text).
+    /// Omitted when empty for backward compatibility.
+    #[serde(
+        default,
+        skip_serializing_if = "omit_report_map",
+        serialize_with = "serialize_valid_report_map"
+    )]
+    pub inputs: std::collections::BTreeMap<String, ReportValue>,
 }
 
 /// The client runs the `file_issue` step: it files (or reuses, by exact title) a tracker issue
@@ -798,6 +806,12 @@ pub struct StepDirective {
     /// device and never travel through Brain.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads_stages: Vec<String>,
+    /// Engine 8: expected `StepReceipt.report` field schema declared by the flow (left out when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<serde_json::Value>,
+    /// Engine 8: hash-lock or hash-match rule declared by the flow (`lock` | `match`; left out when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<serde_json::Value>,
 }
 
 impl StepDirective {
@@ -813,8 +827,37 @@ impl StepDirective {
     pub fn is_review_operation(&self, turn_role: Role) -> bool {
         self.is_review_vote()
             || self.output_schema.as_deref() == Some("review_findings")
+            || self.expects_review_progress().is_some()
             || turn_role == Role::Reviewer
             || crate::triage::is_desktop_triage_review_stage(&self.stage_id)
+    }
+
+    /// Returns the `StepReceipt.report` key name when `StepDirective.output` declares a
+    /// Q-D3 review-progress field (accepting `"approved"`, `"progress"`, and `"stuck"`), under
+    /// either `output.report` (Engine 8 contract shape) or top-level `output`.
+    pub fn expects_review_progress(&self) -> Option<String> {
+        let root = self.output.as_ref()?.as_object()?;
+        let obj = root
+            .get("report")
+            .and_then(serde_json::Value::as_object)
+            .unwrap_or(root);
+        for (key, spec) in obj {
+            if !is_valid_report_key(key) {
+                continue;
+            }
+            let values = spec
+                .as_array()
+                .or_else(|| spec.get("values").and_then(serde_json::Value::as_array))
+                .or_else(|| spec.get("enum").and_then(serde_json::Value::as_array));
+            let Some(values) = values else {
+                continue;
+            };
+            let has = |expected: &str| values.iter().any(|v| v.as_str() == Some(expected));
+            if has("approved") && has("progress") && has("stuck") {
+                return Some(key.clone());
+            }
+        }
+        None
     }
 }
 
@@ -1184,7 +1227,13 @@ pub const HYGIENE_STEPS: &[(&str, &str, &[&str])] = &[
     (
         "git-commit-push",
         "push",
-        &["pushed", "not-requested", "blocked-secret", "failed"],
+        &[
+            "pushed",
+            "not-requested",
+            "blocked-secret",
+            "no-remote",
+            "failed",
+        ],
     ),
     ("git-commit-push", "report", &["reported"]),
     (
@@ -1397,6 +1446,87 @@ pub struct StepReceipt {
     /// Malformed or free-text values are omitted at serialization time so they never cross the wire.
     #[serde(default, skip_serializing_if = "omit_receipt_result")]
     pub result: Option<String>,
+    /// Engine 8: closed structured step report (`{name: value}`: enum token, count, bool, or
+    /// lowercase 64-hex sha256; never free text). Invalid entries are stripped at serialization.
+    #[serde(
+        default,
+        skip_serializing_if = "omit_report_map",
+        serialize_with = "serialize_valid_report_map"
+    )]
+    pub report: std::collections::BTreeMap<String, ReportValue>,
+}
+
+/// Maximum number of entries serialized in [`StepReceipt::report`] or [`StartRunRequest::inputs`].
+pub const MAX_REPORT_FIELDS: usize = 32;
+
+/// Closed scalar value for Engine 8 [`StepReceipt::report`] and [`StartRunRequest::inputs`]:
+/// boolean, non-negative integer count, closed lowercase enum token, or lowercase 64-hex SHA-256.
+/// Never arbitrary free text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ReportValue {
+    Bool(bool),
+    Count(u64),
+    Text(String),
+}
+
+impl ReportValue {
+    /// True iff this value is a closed scalar permitted on the Brain wire.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            ReportValue::Bool(_) | ReportValue::Count(_) => true,
+            ReportValue::Text(s) => is_closed_report_token(s) || is_valid_sha256_hex_token(s),
+        }
+    }
+}
+
+/// Validates a report/input field name (`^[a-z][a-z0-9_.-]{0,63}$`).
+pub fn is_valid_report_key(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..].iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
+        })
+}
+
+/// Validates a closed lowercase enum token (`^[a-z0-9][a-z0-9_.:-]{0,63}$`).
+pub fn is_closed_report_token(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..].iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b':')
+        })
+}
+
+/// Validates a lowercase 64-hex SHA-256 digest token.
+pub fn is_valid_sha256_hex_token(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn omit_report_map(map: &std::collections::BTreeMap<String, ReportValue>) -> bool {
+    !map.iter()
+        .any(|(k, v)| is_valid_report_key(k) && v.is_valid())
+}
+
+fn serialize_valid_report_map<S: serde::Serializer>(
+    map: &std::collections::BTreeMap<String, ReportValue>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let valid: Vec<(&String, &ReportValue)> = map
+        .iter()
+        .filter(|(k, v)| is_valid_report_key(k) && v.is_valid())
+        .take(MAX_REPORT_FIELDS)
+        .collect();
+    let mut ser = serializer.serialize_map(Some(valid.len()))?;
+    for (k, v) in valid {
+        ser.serialize_entry(k, v)?;
+    }
+    ser.end()
 }
 
 fn omit_receipt_result(r: &Option<String>) -> bool {
@@ -1565,6 +1695,17 @@ pub struct AwaitHumanDirective {
     /// Questions to answer in one go (`desktop-requirements`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<WaitQuestion>,
+    /// Engine 8: `"none"` waits indefinitely until the person answers or cancels; only
+    /// `AnsweredBy::User` may end a `timeout: "none"` wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
+}
+
+impl AwaitHumanDirective {
+    /// True when the cell declared `timeout: "none"` (no deadline; only `AnsweredBy::User` ends it).
+    pub fn has_no_timeout(&self) -> bool {
+        self.timeout.as_deref() == Some("none")
+    }
 }
 
 /// Who answered a paused run (audit only; the workflow treats both the same).
@@ -1733,6 +1874,9 @@ pub struct RunSummary {
     /// Terminal outcome (v2 runs: `succeeded` or `not_delivered`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<RunOutcome>,
+    /// Engine 9: optional closed reason code on `not_delivered` (e.g. `"undo_failed"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
     /// `desktop-requirements`: the document's digest (the document stays here).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document: Option<DocumentSummary>,
@@ -1992,10 +2136,24 @@ pub enum ErrorCode {
     InstanceFinished,
     /// `cancel` of a child run (only roots are cancelled).
     NotARoot,
+    /// Cell 409: child outcome disagreed with parent expectation (`tamma-brain` #85).
+    ChildOutcomeMismatch,
+    /// Cell 409: bookmark or state moved before reply (`tamma-brain` #85).
+    StaleBookmark,
+    /// Cell 400: start request omitted one or more declared flow inputs (`tamma#800`).
+    MissingInputs,
+    /// Cell 400: `items` sent on a step without `for_each` (`tamma#799`).
+    UnexpectedItems,
+    /// Cell 400: malformed `for_each` `items` list (`tamma#799`).
+    InvalidItems,
+    /// Cell 422: client lacks a required flow capability (`tamma#799`).
+    ClientUpdateRequired,
     PayloadTooLarge,
     RateLimited,
     Internal,
     Unavailable,
+    #[serde(rename = "PROTOCOL.UPDATE_REQUIRED")]
+    ProtocolUpdateRequired,
     #[serde(rename = "ENTITLEMENT.TAMMA_AI_REQUIRED")]
     EntitlementTammaAiRequired,
     #[serde(rename = "WORKFLOW.VERSION_RETIRED")]
@@ -2028,10 +2186,17 @@ impl ErrorCode {
             ErrorCode::Conflict => "conflict",
             ErrorCode::InstanceFinished => "instance_finished",
             ErrorCode::NotARoot => "not_a_root",
+            ErrorCode::ChildOutcomeMismatch => "child_outcome_mismatch",
+            ErrorCode::StaleBookmark => "stale_bookmark",
+            ErrorCode::MissingInputs => "missing_inputs",
+            ErrorCode::UnexpectedItems => "unexpected_items",
+            ErrorCode::InvalidItems => "invalid_items",
+            ErrorCode::ClientUpdateRequired => "client_update_required",
             ErrorCode::PayloadTooLarge => "payload_too_large",
             ErrorCode::RateLimited => "rate_limited",
             ErrorCode::Internal => "internal",
             ErrorCode::Unavailable => "unavailable",
+            ErrorCode::ProtocolUpdateRequired => "PROTOCOL.UPDATE_REQUIRED",
             ErrorCode::EntitlementTammaAiRequired => "ENTITLEMENT.TAMMA_AI_REQUIRED",
             ErrorCode::WorkflowVersionRetired => "WORKFLOW.VERSION_RETIRED",
             ErrorCode::WorkflowNotAvailable => "WORKFLOW.NOT_AVAILABLE",
@@ -2344,6 +2509,8 @@ mod tests {
             retry_policy: None,
             approval_policy: None,
             reads_stages: Vec::new(),
+            output: None,
+            hash: None,
         };
         let shown = format!("{d:?}");
         assert!(!shown.contains("MARKER"), "{shown}");
@@ -2739,5 +2906,103 @@ mod tests {
         assert!(legacy.client_facts.is_none());
         let legacy_wire = serde_json::to_value(&legacy).unwrap();
         assert!(legacy_wire.get("client_facts").is_none(), "{legacy_wire}");
+        assert!(legacy_wire.get("inputs").is_none(), "{legacy_wire}");
+    }
+
+    #[test]
+    fn engine8_report_inputs_error_codes_and_review_progress_output_enforce_closed_shapes() {
+        let mut receipt = crate::driver::build_receipt(vec![]);
+        receipt
+            .report
+            .insert("outcome".into(), ReportValue::Text("no-remote".into()));
+        receipt.report.insert("count".into(), ReportValue::Count(3));
+        receipt
+            .report
+            .insert("verified".into(), ReportValue::Bool(true));
+        receipt
+            .report
+            .insert("digest".into(), ReportValue::Text("a".repeat(64)));
+        // Free text and invalid keys are dropped at serialization time.
+        receipt.report.insert(
+            "free_text".into(),
+            ReportValue::Text("secret user prompt".into()),
+        );
+        receipt
+            .report
+            .insert("Bad Key".into(), ReportValue::Bool(true));
+        let wire = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(
+            wire["report"],
+            json!({
+                "count": 3,
+                "digest": "a".repeat(64),
+                "outcome": "no-remote",
+                "verified": true,
+            })
+        );
+
+        // `no-remote` is accepted on `git-commit-push.push` HygieneReceipt.
+        assert!(HYGIENE_STEPS
+            .iter()
+            .any(|(w, s, o)| *w == "git-commit-push" && *s == "push" && o.contains(&"no-remote")));
+
+        // StepDirective.expects_review_progress detects Q-D3 review progress output schemas.
+        let mut d: StepDirective = serde_json::from_value(json!({
+            "step_id": "s1",
+            "step_seq": 1,
+            "stage_id": "review",
+            "pack_version": "p@1",
+            "workflow_version": "1",
+            "role": "reviewer",
+            "compiled_brief": "check",
+            "acceptance_checks": [],
+            "max_retries": 1,
+            "directive_hash": "0".repeat(64),
+            "expires_at_ms": 0,
+            "watermark_id": "wm",
+            "output": { "report": { "progress": { "enum": ["approved", "progress", "stuck"] } } },
+            "hash": { "match": "draft", "sha256": "a".repeat(64) }
+        }))
+        .unwrap();
+        assert_eq!(d.expects_review_progress().as_deref(), Some("progress"));
+        d.output = None;
+        assert_eq!(d.expects_review_progress(), None);
+
+        // Engine 9 RunSummary carries optional `reason_code` (e.g. `undo_failed`).
+        let done: Decision = serde_json::from_value(json!({
+            "kind": "complete",
+            "body": {
+                "run_id": "r-undo",
+                "steps_executed": 4,
+                "receipt_chain_hash": "h",
+                "outcome": "not_delivered",
+                "reason_code": "undo_failed"
+            }
+        }))
+        .unwrap();
+        let Decision::Complete(summary) = done else {
+            panic!("expected complete")
+        };
+        assert_eq!(summary.outcome, Some(RunOutcome::NotDelivered));
+        assert_eq!(summary.reason_code.as_deref(), Some("undo_failed"));
+
+        // New gateway/cell ErrorCodes round-trip cleanly.
+        for (code, wire_str) in [
+            (ErrorCode::ChildOutcomeMismatch, "child_outcome_mismatch"),
+            (ErrorCode::StaleBookmark, "stale_bookmark"),
+            (ErrorCode::MissingInputs, "missing_inputs"),
+            (ErrorCode::UnexpectedItems, "unexpected_items"),
+            (ErrorCode::InvalidItems, "invalid_items"),
+            (ErrorCode::ClientUpdateRequired, "client_update_required"),
+            (
+                ErrorCode::ProtocolUpdateRequired,
+                "PROTOCOL.UPDATE_REQUIRED",
+            ),
+        ] {
+            assert_eq!(code.as_str(), wire_str);
+            let encoded = serde_json::to_value(code).unwrap();
+            assert_eq!(encoded, json!(wire_str));
+            assert_eq!(serde_json::from_value::<ErrorCode>(encoded).unwrap(), code);
+        }
     }
 }
