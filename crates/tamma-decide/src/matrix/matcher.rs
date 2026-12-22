@@ -21790,9 +21790,50 @@ fn extract_universal_read_operands(cmd0: &str, argv: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let skip_start = if cmd0 == "git" { 2 } else { 1 };
     let mut prev_flag: Option<&str> = None;
+    let mut scp_saw_positional = false;
+    let mut scp_skip_next = false;
 
     for arg in argv.iter().skip(skip_start) {
         let a = arg.as_str();
+        if cmd0 == "scp" {
+            if scp_skip_next {
+                scp_skip_next = false;
+                prev_flag = None;
+                continue;
+            }
+            if !scp_saw_positional && a == "--" {
+                scp_saw_positional = true;
+                prev_flag = None;
+                continue;
+            }
+            if !scp_saw_positional && a.starts_with('-') && a.len() > 1 {
+                if matches!(
+                    a,
+                    "-c" | "-D" | "-F" | "-i" | "-J" | "-l" | "-o" | "-P" | "-S" | "-X"
+                ) {
+                    scp_skip_next = true;
+                } else if !a.starts_with("--") && a.len() > 2 {
+                    let bytes = &a.as_bytes()[1..];
+                    for (idx, &b) in bytes.iter().enumerate() {
+                        if matches!(
+                            b,
+                            b'c' | b'D' | b'F' | b'i' | b'J' | b'l' | b'o' | b'P' | b'S' | b'X'
+                        ) {
+                            scp_skip_next = idx + 1 == bytes.len();
+                            break;
+                        }
+                    }
+                }
+                prev_flag = Some(a);
+                continue;
+            }
+            scp_saw_positional = true;
+            if !is_remote_transfer_spec("scp://", a) {
+                out.push(a.to_owned());
+            }
+            prev_flag = None;
+            continue;
+        }
         // Skip URLs (`https://...`, `http://...`, `ssh://...`, `git://...`).
         if a.contains("://") {
             prev_flag = None;
@@ -21868,11 +21909,19 @@ fn extract_universal_read_operands(cmd0: &str, argv: &[String]) -> Vec<String> {
                     out.push(rhs.to_owned());
                 }
             } else {
-                // Plain operand (skip real remote specs for scp; check all local path operands,
-                // including paths with `/` before `:` or leading `:`).
-                if !(cmd0 == "scp" && is_remote_transfer_spec("scp://", a)) {
-                    out.push(a.to_owned());
+                // `gh release create <tag> <file>#<label>` uploads `<file>` with display label
+                // `<label>`: inspect the file part before `#` so `.env#notes` cannot hide `.env`.
+                if cmd0 == "gh"
+                    && argv.get(1).map(String::as_str) == Some("release")
+                    && argv.get(2).map(String::as_str) == Some("create")
+                {
+                    if let Some((file_part, _label)) = a.split_once('#') {
+                        if !file_part.is_empty() {
+                            out.push(file_part.to_owned());
+                        }
+                    }
                 }
+                out.push(a.to_owned());
             }
         }
         prev_flag = None;
@@ -22928,17 +22977,19 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
             }
         }
         "scp" => {
-            let mut after_dd = false;
+            // OpenSSH `scp` stops parsing options at `--` OR at the first non-option operand:
+            // any `-...` argument after the first operand is a local path, not a flag.
+            let mut after_opts = false;
             let mut positional = Vec::new();
             let mut i = 1usize;
             while i < argv.len() {
                 let arg = argv[i].as_str();
-                if !after_dd && arg == "--" {
-                    after_dd = true;
+                if !after_opts && arg == "--" {
+                    after_opts = true;
                     i += 1;
                     continue;
                 }
-                if !after_dd && arg.starts_with('-') {
+                if !after_opts && arg.starts_with('-') && arg.len() > 1 {
                     if matches!(
                         arg,
                         "-c" | "-D" | "-F" | "-i" | "-J" | "-l" | "-o" | "-P" | "-S" | "-X"
@@ -22969,6 +23020,7 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                     i += 1;
                     continue;
                 }
+                after_opts = true;
                 positional.push(arg.to_owned());
                 i += 1;
             }
@@ -23601,9 +23653,10 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
 }
 
 /// True when `spec` is a remote transfer operand for `scp` or `rsync` (`scp://...`, `rsync://...`,
-/// `[v6]:...`, `user@[v6]:...`, `host:path`, or `host::module`). Paths with a `/` or `\` before
-/// the first `:` (`a/f:g`, `src/b:c/../lib.rs`, `./x:y`), leading `:` (`:e/../src/lib.rs`), and
-/// (on Windows) drive prefixes (`C:\...`) are local paths and return `false`.
+/// `[v6]:...`, `user@[v6]:...`, `host:path`, or `host::module`). Matches OpenSSH `scp`'s `colon()`
+/// and upstream `rsync`'s `parse_hostspec` conservatively: any leading `:`, `/` or `\` before the
+/// first `:`, Windows drive prefix (`cfg!(windows)`), unclosed `@[x:y`, `a@b@[x:y`, or mid-host
+/// `a[b:c` is treated as a local path (`false`).
 fn is_remote_transfer_spec(scheme_prefix: &str, spec: &str) -> bool {
     if spec.starts_with(scheme_prefix) {
         return true;
@@ -23615,28 +23668,104 @@ fn is_remote_transfer_spec(scheme_prefix: &str, spec: &str) -> bool {
     {
         return false;
     }
-    let after_user = match spec.split_once('@') {
-        Some((u, rest)) if !u.is_empty() && !u.contains('/') && !u.contains(':') => rest,
-        _ => spec,
+    if spec.is_empty() || spec.starts_with(':') {
+        return false;
+    }
+    if spec.contains('[') {
+        let host_part = match spec.split_once('@') {
+            Some((user, rest))
+                if !user.is_empty() && !user.contains(['/', '\\', ':', '[', ']', '@']) =>
+            {
+                rest
+            }
+            None => spec,
+            _ => return false,
+        };
+        let Some(after_open) = host_part.strip_prefix('[') else {
+            return false;
+        };
+        let Some((host, _)) = after_open.split_once("]:") else {
+            return false;
+        };
+        return !host.is_empty() && !host.contains(['/', '\\', '[', ']']);
+    }
+    match spec.split_once(':') {
+        Some((host, _)) => !host.is_empty() && !host.contains(['/', '\\']),
+        None => false,
+    }
+}
+
+/// True when `target` is a port (`3000`) or `host:port` (optionally with `http://` or `https://`,
+/// never `file://`, `unix://`, local paths, or free text) for `ngrok` / `tailscale funnel` /
+/// `cloudflared --url`.
+fn is_safe_expose_target(target: &str) -> bool {
+    let valid_port = |p: &str| {
+        !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|n| n > 0)
     };
-    if let Some(rest) = after_user.strip_prefix('[') {
-        if let Some((host, _)) = rest.split_once("]:") {
-            return !host.is_empty() && !host.contains('/') && !host.contains('\\');
+    let valid_host = |h: &str| {
+        if h.is_empty() || h.contains(['/', '\\', ' ', '\t', '?', '#', '@']) {
+            return false;
+        }
+        if let Some(inner) = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            !inner.is_empty()
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        } else {
+            !h.contains(['[', ']'])
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        }
+    };
+    if let Some(rest) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    {
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.contains(['/', '\\', '?', '#']) {
+            return false;
+        }
+        if let Some(after_open) = authority.strip_prefix('[') {
+            if let Some((v6, tail)) = after_open.split_once(']') {
+                let host = format!("[{v6}]");
+                return valid_host(&host)
+                    && (tail.is_empty() || tail.strip_prefix(':').is_some_and(valid_port));
+            }
+            return false;
+        }
+        return match authority.split_once(':') {
+            Some((h, p)) => valid_host(h) && valid_port(p),
+            None => valid_host(authority),
+        };
+    }
+    if target.contains("://") || target.contains(['/', '\\']) {
+        return false;
+    }
+    if valid_port(target) {
+        return true;
+    }
+    if let Some(after_open) = target.strip_prefix('[') {
+        if let Some((v6, port)) = after_open.split_once("]:") {
+            let host = format!("[{v6}]");
+            return valid_host(&host) && valid_port(port);
         }
         return false;
     }
-    match spec.split_once(':') {
-        Some((host, _)) => !host.is_empty() && !host.contains('/') && !host.contains('\\'),
+    match target.split_once(':') {
+        Some((h, p)) => valid_host(h) && valid_port(p),
         None => false,
     }
 }
 
 /// True when `name` is a bare registry package identifier (no local paths, URLs, `file:`/`git:`
-/// specs, or archive/script suffixes such as `.tgz`, `.deb`, `.rb`). When `allow_npm_scope` is
-/// true, `@scope/pkg[@ver]` is also accepted.
+/// specs, trailing `-` removal syntax, or archive/script suffixes such as `.tgz`, `.deb`, `.rb`).
+/// When `allow_npm_scope` is true, `@scope/pkg[@ver]` is also accepted.
 fn is_safe_registry_pkg_name(name: &str, allow_npm_scope: bool) -> bool {
     if name.is_empty()
         || name.starts_with(['.', '/', '\\', '-', '~'])
+        || name.ends_with('-')
         || name.contains(':')
         || name.contains('\\')
         || name.contains("..")
@@ -23755,7 +23884,7 @@ fn phase_b_command_is_option_safe(
             ],
         )
         .is_some(),
-        "scp" => check_safe_options(
+        "scp" => check_safe_options_mode(
             argv,
             unquoted,
             unquoted_expands,
@@ -23763,6 +23892,7 @@ fn phase_b_command_is_option_safe(
             b"Plc",
             &[],
             &[],
+            false,
         )
         .is_some(),
         "rsync" => check_safe_options(
@@ -23806,10 +23936,9 @@ fn phase_b_command_is_option_safe(
             ],
         )
         .is_some_and(|positionals| {
-            positionals
-                .first()
-                .copied()
-                .is_some_and(|v| matches!(v, "http" | "tcp" | "tls"))
+            positionals.len() == 2
+                && matches!(positionals[0], "http" | "tcp" | "tls")
+                && is_safe_expose_target(positionals[1])
         }),
         "cloudflared" => check_safe_options(
             argv,
@@ -23821,8 +23950,20 @@ fn phase_b_command_is_option_safe(
             &["--url", "--protocol"],
         )
         .is_some_and(|positionals| {
-            positionals.as_slice() == ["tunnel"]
-                || (positionals.len() == 2 && positionals[0] == "tunnel" && positionals[1] == "run")
+            let url_ok = argv.iter().enumerate().all(|(i, a)| {
+                if let Some(u) = a.strip_prefix("--url=") {
+                    is_safe_expose_target(u)
+                } else if a == "--url" {
+                    argv.get(i + 1).is_some_and(|u| is_safe_expose_target(u))
+                } else {
+                    true
+                }
+            });
+            url_ok
+                && (positionals.as_slice() == ["tunnel"]
+                    || (positionals.len() == 2
+                        && positionals[0] == "tunnel"
+                        && positionals[1] == "run"))
         }),
         "tailscale" => check_safe_options(
             argv,
@@ -23833,7 +23974,11 @@ fn phase_b_command_is_option_safe(
             &["--bg", "--yes"],
             &["--https", "--set-path"],
         )
-        .is_some_and(|positionals| positionals.first().copied() == Some("funnel")),
+        .is_some_and(|positionals| {
+            positionals.len() == 2
+                && positionals[0] == "funnel"
+                && is_safe_expose_target(positionals[1])
+        }),
         "gh" => match (
             argv.get(1).map(String::as_str),
             argv.get(2).map(String::as_str),
@@ -23912,7 +24057,9 @@ fn phase_b_command_is_option_safe(
                     "--discussion-category",
                 ],
             )
-            .is_some(),
+            // Only `gh release create <tag>` without extra file/asset operands (which accept
+            // `file#label` upload specs).
+            .is_some_and(|positionals| positionals.len() == 3),
             _ => false,
         },
         "docker" | "podman" => check_safe_options(
@@ -24067,7 +24214,11 @@ fn phase_b_command_is_option_safe(
                         | "status"
                         | "is-active"
                 )
-                && positionals[1..].iter().all(|u| is_safe_unit_name(u))
+                // Allow only `.service` units or unsuffixed service names (never `.target`
+                // units such as `poweroff.target` / `reboot.target`).
+                && positionals[1..].iter().all(|u| {
+                    is_safe_unit_name(u) && (!u.contains('.') || u.ends_with(".service"))
+                })
         }),
         "launchctl" => check_safe_options(argv, unquoted, unquoted_expands, b"k", b"", &[], &[])
             .is_some_and(|positionals| {
@@ -24100,6 +24251,29 @@ fn check_safe_options<'a>(
     bool_long: &[&str],
     val_long: &[&str],
 ) -> Option<Vec<&'a str>> {
+    check_safe_options_mode(
+        argv,
+        unquoted,
+        unquoted_expands,
+        bool_short,
+        val_short,
+        bool_long,
+        val_long,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_safe_options_mode<'a>(
+    argv: &'a [String],
+    unquoted: &[(bool, bool)],
+    unquoted_expands: &[bool],
+    bool_short: &[u8],
+    val_short: &[u8],
+    bool_long: &[&str],
+    val_long: &[&str],
+    allow_trailing_options: bool,
+) -> Option<Vec<&'a str>> {
     if unquoted_expands.iter().skip(1).any(|&b| b) || unquoted.iter().skip(1).any(|&(dyn_, _)| dyn_)
     {
         return None;
@@ -24109,6 +24283,9 @@ fn check_safe_options<'a>(
     while i < argv.len() {
         let arg = argv[i].as_str();
         if arg == "--" {
+            return None;
+        }
+        if !allow_trailing_options && !positionals.is_empty() && arg.starts_with('-') {
             return None;
         }
         if let Some(rest) = arg.strip_prefix("--") {
@@ -26429,5 +26606,40 @@ mod out_of_time_tests {
             "a tracked .env was not found"
         );
         assert_eq!(ctx.out_of_time(), None);
+    }
+
+    #[test]
+    fn remote_transfer_spec_matches_scp_and_rsync_host_rules() {
+        let cases: &[(&str, &str, bool)] = &[
+            ("scp://", "host:path", true),
+            ("scp://", "user@host:path", true),
+            ("scp://", "scp://host/path", true),
+            ("scp://", "[::1]:/tmp/x", true),
+            ("scp://", "user@[2001:db8::1]:/tmp/x", true),
+            ("rsync://", "host::module/x", true),
+            ("rsync://", "rsync://host/module/x", true),
+            ("scp://", "a/f:g", false),
+            ("scp://", "src/b:c/../lib.rs", false),
+            ("scp://", ":e/../src/lib.rs", false),
+            ("scp://", "@[x:y", false),
+            ("scp://", "@[x:y/../src/lib.rs", false),
+            ("scp://", "a@b@[x:y/../src/lib.rs", false),
+            ("scp://", "a[b:c/../src/lib.rs", false),
+            ("scp://", "./b://../.env", false),
+            ("rsync://", "a[b:c/../src/lib.rs", false),
+            ("rsync://", "a/b:c/../../src/lib.rs", false),
+        ];
+        for &(scheme, spec, expected) in cases {
+            assert_eq!(
+                is_remote_transfer_spec(scheme, spec),
+                expected,
+                "is_remote_transfer_spec({scheme:?}, {spec:?})"
+            );
+        }
+        assert_eq!(
+            is_remote_transfer_spec("scp://", "h:"),
+            !cfg!(windows),
+            "one-letter host is remote on Unix and drive prefix on Windows"
+        );
     }
 }
