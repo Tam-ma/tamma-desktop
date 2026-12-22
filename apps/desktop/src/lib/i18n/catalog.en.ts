@@ -1366,6 +1366,7 @@ export const en = {
   "tammaAi.wait.pillCount": "{count} waiting",
   "tammaAi.wait.expires": "Time left to answer: {time}",
   "tammaAi.wait.noDeadline": "Waiting for your answer.",
+  "tammaAi.wait.planTruncated": "This plan was shortened when saved, so approving here will still ask you to confirm before running.",
   "tammaAi.pill.free": "This computer",
   "tammaAi.pill.paid": "Tamma AI",
   "tammaAi.pill.label": "Tamma plans on: {mode}. Open Tamma AI settings",

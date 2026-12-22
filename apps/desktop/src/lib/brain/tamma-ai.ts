@@ -79,6 +79,11 @@ export interface BrainWait {
   options: { id: string; label: string }[];
   actionKey: string | null;
   expiresAtMs: number | null;
+  binds?: string | null;
+  planStageId?: string | null;
+  planBody?: string | null;
+  planSha256?: string | null;
+  planTruncated?: boolean;
 }
 
 /** Open waits belonging to `brainRunId` itself or any of its child sub-workflows. */
@@ -87,6 +92,7 @@ export function waitsForBrainRun(waits: readonly BrainWait[], brainRunId: string
 }
 
 const WAIT_KINDS = new Set(["question", "plan_decision", "action_approval", "escalation"]);
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 export const MAX_ANSWER_CHARS = 4000;
 
 export function normalizeBrainWaits(v: unknown): BrainWait[] {
@@ -98,6 +104,14 @@ export function normalizeBrainWaits(v: unknown): BrainWait[] {
     const rawRoot = sOrNull(o["root_run_id"]);
     const rootRunId = rawRoot && WORKFLOW_ID_RE.test(rawRoot) && rawRoot !== runId ? rawRoot : null;
     const kind = s(o["kind"]);
+    const rawBinds = sOrNull(o["binds"]);
+    const binds = rawBinds && WORKFLOW_ID_RE.test(rawBinds) ? rawBinds : null;
+    const rawPlanStage = sOrNull(o["plan_stage_id"]);
+    const planStageId = rawPlanStage && WORKFLOW_ID_RE.test(rawPlanStage) ? rawPlanStage : null;
+    const rawPlanBody = typeof o["plan_body"] === "string" && o["plan_body"].trim().length > 0 ? o["plan_body"] : null;
+    const rawPlanSha = sOrNull(o["plan_sha256"]);
+    const planSha256 = rawPlanSha && SHA256_HEX_RE.test(rawPlanSha) ? rawPlanSha : null;
+    const planTruncated = o["plan_truncated"] === true;
     return [
       {
         runId,
@@ -115,6 +129,11 @@ export function normalizeBrainWaits(v: unknown): BrainWait[] {
           const rawExpires = nOrNull(o["expires_at_ms"]);
           return rawExpires !== null && rawExpires > 0 ? rawExpires : null;
         })(),
+        ...(binds ? { binds } : {}),
+        ...(planStageId ? { planStageId } : {}),
+        ...(rawPlanBody ? { planBody: rawPlanBody } : {}),
+        ...(planSha256 ? { planSha256 } : {}),
+        ...(planTruncated ? { planTruncated: true } : {}),
       },
     ];
   });

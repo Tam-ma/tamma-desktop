@@ -9220,7 +9220,21 @@ impl Workflows {
         title: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
-        self.authorize_cloud_action_inner(workflow, action, None, title, None, cancelled)
+        self.authorize_cloud_action_inner(workflow, action, None, title, None, false, cancelled)
+    }
+
+    /// Like [`Self::authorize_cloud_action`], but forces an explicit human approval card even
+    /// when the governance dial would otherwise automate the action (for example when a
+    /// previously approved bound plan changed before execution). Fails closed (`Ok(false)`) when
+    /// no workflow/inbox is attached.
+    pub fn authorize_cloud_action_forced(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        action: &str,
+        title: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        self.authorize_cloud_action_inner(workflow, action, None, title, None, true, cancelled)
     }
 
     /// The project's checks pinned at the run's base commit, as a local stage turn pins them
@@ -9248,7 +9262,15 @@ impl Workflows {
         title: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
-        self.authorize_cloud_action_inner(workflow, action, Some(level), title, None, cancelled)
+        self.authorize_cloud_action_inner(
+            workflow,
+            action,
+            Some(level),
+            title,
+            None,
+            false,
+            cancelled,
+        )
     }
 
     /// [`Self::authorize_cloud_action_at_level`] whose card, when it asks, says what the call
@@ -9273,10 +9295,12 @@ impl Workflows {
             Some(level),
             title,
             Some(card),
+            false,
             cancelled,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn authorize_cloud_action_inner(
         &self,
         workflow: Option<&WorkflowRow>,
@@ -9284,6 +9308,7 @@ impl Workflows {
         level: Option<u8>,
         title: &str,
         summary: Option<CardSummary<'_>>,
+        force_human: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
         let decide = |c: &Connection| match level {
@@ -9291,6 +9316,9 @@ impl Workflows {
             Some(level) => crate::policy::decide_at_level(c, action, level),
         };
         let Some(wf) = workflow else {
+            if force_human {
+                return Ok(false);
+            }
             return self.read(|c| Ok(decide(c)?.decision == Decision::Automated));
         };
         if wf.params.get("person").and_then(Value::as_bool) == Some(false) {
@@ -9334,7 +9362,7 @@ impl Workflows {
             title,
             summary.map(|card| card.shared),
             subject,
-            false,
+            force_human,
             None,
             level,
         )?;

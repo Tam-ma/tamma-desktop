@@ -15,6 +15,12 @@ async fn discontinued_waits_never_acknowledge_an_answer() {
         options: vec![],
         action_key: None,
         expires_at_ms: 0,
+        binds: None,
+        plan_stage_id: None,
+        plan_body: None,
+        plan_sha256: None,
+        plan_truncated: false,
+        plan_invalid: false,
     };
     let answer = || HumanAnswer {
         wait_id: "wait".into(),
