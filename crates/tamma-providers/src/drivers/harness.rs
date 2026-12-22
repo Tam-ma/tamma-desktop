@@ -1135,9 +1135,10 @@ fn u64_at(v: &Value, key: &str) -> u64 {
 pub fn is_claude_limit_notice(text: &str) -> bool {
     static NOTICE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = NOTICE.get_or_init(|| {
-        const PLAN: &str = "(?:5-hour|five-hour|session|weekly|daily|monthly|opus|sonnet|usage|plan|extra)";
+        const PLAN: &str =
+            "(?:5-hour|five-hour|session|weekly|daily|monthly|opus|sonnet|haiku|usage|plan|extra)";
         regex::Regex::new(&format!(
-            r"(?i)^\s*(?:claude ai usage limit reached(?:\|\d{{9,13}})?|(?:you(?:'|\x{{2019}})ve hit your (?:{PLAN} )?limit|you(?:'|\x{{2019}})re out of (?:extra )?usage|{PLAN} limit reached)(?:\s*[\x{{b7}}\x{{2219}}\x{{2022}}|\x{{2013}}\x{{2014}}-]\s*resets\s[\w ,:./()+-]{{1,60}})?)\.?\s*$"
+            r"(?i)^\s*(?:claude ai usage limit reached(?:\|\d{{9,13}})?|(?:you(?:'|\x{{2019}})ve hit your (?:{PLAN} ){{0,2}}limit|you(?:'|\x{{2019}})re out of (?:extra )?usage|(?:{PLAN} ){{1,2}}limit reached)(?:\s*[\x{{b7}}\x{{2219}}\x{{2022}}|\x{{2013}}\x{{2014}}-]\s*resets\s[\w ,:./()+-]{{1,60}})?)\.?\s*$"
         ))
         .expect("static Claude limit pattern")
     });

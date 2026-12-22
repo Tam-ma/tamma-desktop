@@ -321,3 +321,39 @@ fn claude_usage_fixture_preserves_window_percentages_and_reset_times() {
     assert_eq!(read.windows[1].used_percent, 45.5);
     assert_eq!(read.windows[1].resets_at_ms, Some(1784710800000));
 }
+
+#[test]
+fn claude_usage_snapshot_parses_per_model_weekly_limits_and_skips_missing_or_non_model_keys() {
+    let body = serde_json::json!({
+        "rate_limits_available": true,
+        "rate_limits": {
+            "five_hour": { "utilization": 10, "resets_at": "2026-07-18T14:39:00Z" },
+            "seven_day": { "utilization": 40, "resets_at": "2026-07-22T09:00:00Z" },
+            "seven_day_sonnet": { "utilization": 25.5, "resets_at": "2026-07-23T12:00:00Z" },
+            "seven_day_opus": { "utilization": 82, "resets_at": null },
+            "seven_day_haiku": { "utilization": null, "resets_at": "2026-07-24T00:00:00Z" },
+            "seven_day_oauth_apps": { "utilization": 99, "resets_at": "2026-07-22T09:00:00Z" },
+            "seven_day_cowork": { "utilization": 50, "resets_at": "2026-07-22T09:00:00Z" }
+        }
+    });
+    let read = tamma_providers::probers::claude_usage_snapshot(&body, 100).unwrap();
+    // 5h + 7d + opus + sonnet (haiku omitted because utilization is null; oauth_apps & cowork skipped).
+    assert_eq!(read.windows.len(), 4);
+    assert_eq!(read.windows[2].id, "weekly:opus");
+    assert_eq!(read.windows[2].kind, WindowKind::Weekly);
+    assert_eq!(read.windows[2].label, "Opus weekly");
+    assert_eq!(read.windows[2].used_percent, 82.0);
+    assert_eq!(read.windows[2].resets_at_ms, None);
+    assert_eq!(read.windows[2].model_scope.as_deref(), Some("opus"));
+    assert!(read.windows[2].applies_to(Some("claude-opus-4-6")));
+    assert!(!read.windows[2].applies_to(Some("claude-sonnet-4-6")));
+
+    assert_eq!(read.windows[3].id, "weekly:sonnet");
+    assert_eq!(read.windows[3].kind, WindowKind::Weekly);
+    assert_eq!(read.windows[3].label, "Sonnet weekly");
+    assert_eq!(read.windows[3].used_percent, 25.5);
+    assert_eq!(read.windows[3].resets_at_ms, Some(1784808000000));
+    assert_eq!(read.windows[3].model_scope.as_deref(), Some("sonnet"));
+    assert!(read.windows[3].applies_to(Some("claude-sonnet-4-6")));
+    assert!(!read.windows[3].applies_to(Some("claude-opus-4-6")));
+}

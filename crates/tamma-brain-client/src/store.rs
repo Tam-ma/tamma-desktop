@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS brain_runs (
     escalation_message TEXT,
     last_error_code    TEXT,
     delivers_changes   INTEGER,
+    next_flow_id       TEXT,
+    next_flow_version  TEXT,
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL
 );
@@ -171,6 +173,8 @@ pub struct RunRecord {
     pub last_error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivers_changes: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_flow: Option<crate::protocol::NextFlowOffer>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -208,6 +212,7 @@ pub struct RunUpdate<'a> {
     pub receipt_chain_hash: Option<&'a str>,
     pub escalation: Option<(&'a str, &'a str)>,
     pub last_error_code: Option<&'a str>,
+    pub next_flow: Option<&'a crate::protocol::NextFlowOffer>,
 }
 
 /// Called after the GitHub App state was reset (see [`BrainStore::gh_reset`]).
@@ -399,6 +404,10 @@ impl BrainStore {
             Some((c, m)) => (Some(c), Some(m)),
             None => (None, None),
         };
+        let (next_flow_id, next_flow_version) = match u.next_flow {
+            Some(nf) if nf.is_valid() => (Some(nf.workflow_id.as_str()), Some(nf.version.as_str())),
+            _ => (None, None),
+        };
         self.lock()?.execute(
             "UPDATE brain_runs SET
                 status = COALESCE(?2, status),
@@ -409,7 +418,9 @@ impl BrainStore {
                 escalation_code = COALESCE(?7, escalation_code),
                 escalation_message = COALESCE(?8, escalation_message),
                 last_error_code = COALESCE(?9, last_error_code),
-                updated_at = ?10
+                next_flow_id = COALESCE(?10, next_flow_id),
+                next_flow_version = COALESCE(?11, next_flow_version),
+                updated_at = ?12
              WHERE run_id = ?1",
             params![
                 run_id,
@@ -421,6 +432,8 @@ impl BrainStore {
                 esc_code,
                 esc_msg,
                 u.last_error_code,
+                next_flow_id,
+                next_flow_version,
                 now(),
             ],
         )?;
@@ -538,9 +551,22 @@ impl BrainStore {
 const SELECT_RUN: &str = "SELECT run_id, parent_run_id, depth, workflow_id, pack_version,
     workflow_version, status, stage_id, step_seq, run_token, receipt_chain_hash,
     escalation_code, escalation_message, last_error_code, delivers_changes,
-    created_at, updated_at FROM brain_runs";
+    next_flow_id, next_flow_version, created_at, updated_at FROM brain_runs";
 
 fn row_to_run(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
+    let next_flow = match (
+        r.get::<_, Option<String>>(15)?,
+        r.get::<_, Option<String>>(16)?,
+    ) {
+        (Some(workflow_id), Some(version)) => {
+            let offer = crate::protocol::NextFlowOffer {
+                workflow_id,
+                version,
+            };
+            offer.is_valid().then_some(offer)
+        }
+        _ => None,
+    };
     Ok(RunRecord {
         run_id: r.get(0)?,
         parent_run_id: r.get(1)?,
@@ -557,8 +583,9 @@ fn row_to_run(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
         escalation_message: r.get(12)?,
         last_error_code: r.get(13)?,
         delivers_changes: r.get::<_, Option<i64>>(14)?.map(|v| v != 0),
-        created_at: r.get(15)?,
-        updated_at: r.get(16)?,
+        next_flow,
+        created_at: r.get(17)?,
+        updated_at: r.get(18)?,
     })
 }
 
@@ -586,11 +613,23 @@ fn migrate(conn: &Connection) -> BrainResult<()> {
         .prepare("SELECT name FROM pragma_table_info('brain_runs')")?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    if !run_cols.iter().any(|c| c == "delivers_changes") {
-        conn.execute(
+    for (name, ddl) in [
+        (
+            "delivers_changes",
             "ALTER TABLE brain_runs ADD COLUMN delivers_changes INTEGER",
-            [],
-        )?;
+        ),
+        (
+            "next_flow_id",
+            "ALTER TABLE brain_runs ADD COLUMN next_flow_id TEXT",
+        ),
+        (
+            "next_flow_version",
+            "ALTER TABLE brain_runs ADD COLUMN next_flow_version TEXT",
+        ),
+    ] {
+        if !run_cols.iter().any(|c| c == name) {
+            conn.execute(ddl, [])?;
+        }
     }
     Ok(())
 }
@@ -795,5 +834,68 @@ mod tests {
             .cached_catalog("https://brain.tamma.dev::lite")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn an_older_runs_table_gains_next_flow_columns_and_round_trips() {
+        use crate::protocol::NextFlowOffer;
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let c = Connection::open(dir.path().join("brain.sqlite")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE brain_runs (
+                    run_id TEXT PRIMARY KEY,
+                    parent_run_id TEXT,
+                    depth INTEGER NOT NULL DEFAULT 0,
+                    workflow_id TEXT NOT NULL,
+                    pack_version TEXT NOT NULL DEFAULT '',
+                    workflow_version TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    stage_id TEXT,
+                    step_seq INTEGER NOT NULL DEFAULT 0,
+                    run_token TEXT,
+                    receipt_chain_hash TEXT,
+                    escalation_code TEXT,
+                    escalation_message TEXT,
+                    last_error_code TEXT,
+                    delivers_changes INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL);",
+            )
+            .unwrap();
+        }
+        let s = BrainStore::open(dir.path()).unwrap();
+        assert!(s
+            .insert_run(&NewRun {
+                run_id: "run-next-1",
+                parent_run_id: None,
+                depth: 0,
+                workflow_id: "sample-flow",
+                pack_version: "p@1",
+                workflow_version: "1.0.0",
+                stage_id: "start",
+                step_seq: 0,
+                run_token: "tok-0",
+                delivers_changes: Some(false),
+            })
+            .unwrap());
+        let offer = NextFlowOffer {
+            workflow_id: "sample-release".into(),
+            version: "1.0.0".into(),
+        };
+        s.update_run(
+            "run-next-1",
+            &RunUpdate {
+                status: Some(status::COMPLETED),
+                next_flow: Some(&offer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let row = s.run("run-next-1").unwrap().unwrap();
+        assert_eq!(row.next_flow, Some(offer));
+        let json = serde_json::to_value(&row).unwrap();
+        assert_eq!(json["next_flow"]["workflow_id"], "sample-release");
+        assert_eq!(json["next_flow"]["version"], "1.0.0");
     }
 }

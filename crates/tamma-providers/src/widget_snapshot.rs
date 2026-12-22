@@ -56,6 +56,16 @@ pub enum WidgetSpendBasis {
     NotReported,
 }
 
+/// Per-model weekly quota reading for widget surfaces (content-free).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WidgetModelLimit {
+    pub model: String,
+    pub label: String,
+    pub used_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
+}
+
 /// Compact per-account quota reading for widget surfaces.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WidgetAccount {
@@ -73,6 +83,9 @@ pub struct WidgetAccount {
     pub resets_at_ms: Option<i64>,
     /// True when the account's quota reading is stale.
     pub stale: bool,
+    /// Per-model weekly limits reported by the provider (e.g. Claude `Opus weekly`, `Sonnet weekly`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_weekly_limits: Vec<WidgetModelLimit>,
 }
 
 /// Compact API-equivalent spend and token rollup for Today (24h) and 7-day windows.
@@ -207,10 +220,16 @@ fn parse_account_row(row: &Value, now_ms: i64) -> Option<WidgetAccount> {
         checked_at_ms.is_some_and(|t| now_ms.saturating_sub(t) > SNAPSHOT_STALE_AFTER_MS);
     let stale = limit_stale || row_stale || age_stale;
 
-    let hard_blocked = row.get("hard_block").is_some_and(|v| !v.is_null());
+    // Only a whole-account hard block marks the account exhausted in the widget; a model-scoped
+    // block (e.g. Opus weekly) leaves the rest of the account active.
+    let hard_blocked = row
+        .get("hard_block")
+        .is_some_and(|v| !v.is_null() && v.get("model").is_none_or(Value::is_null));
 
     let (state, remaining_percent) = if limit_state == "out" || hard_blocked {
-        (WidgetAccountState::Exhausted, Some(0))
+        // Never fabricate 0% when utilization was not reported.
+        let rem = used_percent.map(|used| (100.0 - used).round().clamp(0.0, 100.0) as u8);
+        (WidgetAccountState::Exhausted, rem)
     } else if let Some(used) = used_percent {
         let rem = (100.0 - used).round().clamp(0.0, 100.0) as u8;
         let state = if rem == 0 {
@@ -225,6 +244,46 @@ fn parse_account_row(row: &Value, now_ms: i64) -> Option<WidgetAccount> {
         (WidgetAccountState::Unknown, None)
     };
 
+    let is_claude = matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "claude" | "claude-code" | "claude_code" | "claudeagent" | "claude-agent"
+    );
+    let mut model_weekly_limits: Vec<WidgetModelLimit> = if is_claude {
+        row.get("windows")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|w| {
+                let scope = w
+                    .get("model_scope")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| crate::probers::is_valid_claude_model_scope(s))?;
+                let kind = w.get("kind").and_then(Value::as_str).unwrap_or("");
+                if !kind.eq_ignore_ascii_case("weekly") {
+                    return None;
+                }
+                let used = w
+                    .get("used_percent")
+                    .and_then(Value::as_f64)
+                    .filter(|u| u.is_finite())
+                    .map(|u| u.clamp(0.0, 100.0))?;
+                let resets = w.get("resets_at_ms").and_then(Value::as_i64);
+                // Always derive the display label from the validated Claude scope so untrusted
+                // provider labels can never leak into the lock-screen snapshot.
+                Some(WidgetModelLimit {
+                    model: scope.to_owned(),
+                    label: crate::probers::claude_weekly_label(scope),
+                    used_percent: used,
+                    resets_at_ms: resets,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    model_weekly_limits.sort_by(|a, b| a.model.cmp(&b.model));
+
     Some(WidgetAccount {
         id: id.to_owned(),
         provider,
@@ -235,6 +294,7 @@ fn parse_account_row(row: &Value, now_ms: i64) -> Option<WidgetAccount> {
         window_label,
         resets_at_ms,
         stale,
+        model_weekly_limits,
     })
 }
 
@@ -533,5 +593,126 @@ mod tests {
         assert_eq!(live.freshness, WidgetFreshness::Live);
         let offline = read_widget_snapshot(dir.path(), true).unwrap();
         assert_eq!(offline.freshness, WidgetFreshness::Offline);
+    }
+
+    #[test]
+    fn extracts_per_model_weekly_limits_and_omits_missing_numbers() {
+        let now = 1_000_000;
+        let row = json!({
+            "instance_id": "claude-max",
+            "projection": { "provider": "claude", "account": "Claude Max" },
+            "limits": {
+                "state": "ok",
+                "used_pct": 40.0,
+                "window": "weekly",
+                "resets_at_ms": now + 10_000,
+                "stale": false
+            },
+            "windows": [
+                { "id": "weekly", "kind": "weekly", "label": "Weekly", "used_percent": 40.0, "resets_at_ms": now + 10_000 },
+                { "id": "weekly:sonnet", "kind": "weekly", "label": "Sonnet weekly", "model_scope": "sonnet", "used_percent": 22.5, "resets_at_ms": null },
+                { "id": "weekly:opus", "kind": "weekly", "label": "Untrusted ACP private text", "model_scope": "opus", "used_percent": 88.0, "resets_at_ms": now + 20_000 },
+                { "id": "weekly:haiku", "kind": "weekly", "label": "Haiku weekly", "model_scope": "haiku", "used_percent": null, "resets_at_ms": now + 30_000 },
+                { "id": "session:opus", "kind": "session", "label": "Opus 5h", "model_scope": "opus", "used_percent": 10.0, "resets_at_ms": now + 5_000 }
+            ]
+        });
+        let snap = build_widget_snapshot(
+            &[
+                row,
+                json!({
+                    "instance_id": "acp-other",
+                    "projection": { "provider": "acp", "account": "ACP" },
+                    "limits": { "state": "ok", "used_pct": 10.0, "window": "weekly", "resets_at_ms": now + 10_000, "stale": false },
+                    "windows": [
+                        { "id": "weekly:secret", "kind": "weekly", "label": "Private prompt text", "model_scope": "opus", "used_percent": 50.0, "resets_at_ms": now + 10_000 }
+                    ]
+                }),
+            ],
+            &Totals::default(),
+            &Totals::default(),
+            now,
+        );
+        assert_eq!(snap.accounts.len(), 2);
+        let claude = snap.accounts.iter().find(|a| a.id == "claude-max").unwrap();
+        assert_eq!(
+            claude.model_weekly_limits,
+            vec![
+                WidgetModelLimit {
+                    model: "opus".into(),
+                    label: "Opus weekly".into(),
+                    used_percent: 88.0,
+                    resets_at_ms: Some(now + 20_000),
+                },
+                WidgetModelLimit {
+                    model: "sonnet".into(),
+                    label: "Sonnet weekly".into(),
+                    used_percent: 22.5,
+                    resets_at_ms: None,
+                },
+            ]
+        );
+        // Non-Claude providers never project arbitrary model labels into the lock-screen snapshot.
+        let acp = snap.accounts.iter().find(|a| a.id == "acp-other").unwrap();
+        assert!(acp.model_weekly_limits.is_empty());
+    }
+
+    #[test]
+    fn opus_only_hard_block_stays_active_and_unknown_exhausted_keeps_none_remaining() {
+        let now = 1_000_000;
+        let claude_opus_blocked = json!({
+            "instance_id": "claude-max",
+            "projection": { "provider": "claude", "account": "Claude Max" },
+            "limits": {
+                "state": "ok",
+                "used_pct": 40.0,
+                "window": "weekly",
+                "resets_at_ms": now + 10_000,
+                "stale": false
+            },
+            "hard_block": {
+                "window_id": "weekly:opus",
+                "kind": "weekly",
+                "model": "opus",
+                "resets_at_ms": now + 20_000,
+                "observed_at_ms": now - 100,
+                "source": "turn_error"
+            },
+            "windows": [
+                { "id": "weekly:opus", "kind": "weekly", "label": "Opus weekly", "model_scope": "opus", "used_percent": 100.0, "resets_at_ms": now + 20_000 }
+            ]
+        });
+        let exhausted_no_pct = json!({
+            "instance_id": "claude-out",
+            "projection": { "provider": "claude", "account": "Claude Out" },
+            "limits": {
+                "state": "out",
+                "used_pct": null,
+                "window": "weekly",
+                "resets_at_ms": now + 30_000,
+                "stale": false
+            },
+            "hard_block": {
+                "window_id": "weekly",
+                "kind": "weekly",
+                "model": null,
+                "resets_at_ms": now + 30_000,
+                "observed_at_ms": now - 100,
+                "source": "turn_error"
+            }
+        });
+        let snap = build_widget_snapshot(
+            &[claude_opus_blocked, exhausted_no_pct],
+            &Totals::default(),
+            &Totals::default(),
+            now,
+        );
+        let max = snap.accounts.iter().find(|a| a.id == "claude-max").unwrap();
+        assert_eq!(max.state, WidgetAccountState::Active);
+        assert_eq!(max.remaining_percent, Some(60));
+        let out = snap.accounts.iter().find(|a| a.id == "claude-out").unwrap();
+        assert_eq!(out.state, WidgetAccountState::Exhausted);
+        assert_eq!(out.remaining_percent, None);
+        // Pooled remaining uses only reporting accounts (60%), never fabricating 0% for unknown.
+        assert_eq!(snap.pooled_remaining_percent, Some(60));
     }
 }

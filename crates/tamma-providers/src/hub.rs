@@ -1959,7 +1959,13 @@ fn record_quota_error(inner: &mut Inner, inst: &ProviderInstance, err: &Provider
         (None, None) => (None, ResetSource::Unknown),
     };
     let last_trial = u.hard_block.as_ref().and_then(|b| b.last_trial_ms);
-    u.record_quota_error(window_id, window_kind, err.model.clone(), resets, now);
+    let model = err.model.clone().or_else(|| {
+        window_id
+            .as_deref()
+            .and_then(crate::probers::claude_weekly_scope_from_window_id)
+            .map(str::to_owned)
+    });
+    u.record_quota_error(window_id, window_kind, model, resets, now);
     if let Some(b) = &mut u.hard_block {
         b.recovery_trial_used = trial_used;
         b.reset_source = Some(source);
@@ -3059,7 +3065,7 @@ impl HubState {
         let u = self.usage.get(&inst.instance_id.fold_key());
         if u.is_some_and(|u| u.cannot_run_at(now).is_some()) {
             "cannot_run"
-        } else if u.is_some_and(|u| u.hard_block.is_some()) {
+        } else if u.is_some_and(|u| u.hard_block.as_ref().is_some_and(|b| b.model.is_none())) {
             "exhausted"
         } else if u.is_some_and(|u| u.circuit_open_until(now).is_some()) {
             "cooldown"
@@ -6478,6 +6484,11 @@ impl ProviderHub {
             })),
             "windows": windows,
             "hard_block": u.hard_block,
+            "rejected_windows": u
+                .rejected_windows
+                .values()
+                .filter(|r| r.resets_at_ms.is_none_or(|t| t > now))
+                .collect::<Vec<_>>(),
             "circuit_open_until_ms": u.circuit_open_until(now),
             "reset_credits": u.reset_credits,
             "zero_spend_cap": u.zero_spend_cap,
@@ -8078,6 +8089,90 @@ impl ProviderHub {
                 && !(standing[d.position] == Standing::Weak
                     && (plans_or_codes(req.role.as_deref()) || ranked_stronger))
         })
+    }
+
+    /// Returns the canonical lowercase provider vendor for `account_id` if present in the
+    /// registry, or `None` if unknown.
+    pub fn account_vendor(&self, account_id: &str) -> Option<String> {
+        self.lock()
+            .state
+            .registry
+            .get(account_id)
+            .map(|inst| inst.driver.vendor().to_ascii_lowercase())
+    }
+
+    /// Returns every registered account id whose provider vendor is in `vendors` (case-insensitive).
+    pub fn accounts_for_vendors(&self, vendors: &BTreeSet<String>) -> Vec<String> {
+        if vendors.is_empty() {
+            return Vec::new();
+        }
+        let guard = self.lock();
+        guard
+            .state
+            .registry
+            .list(true)
+            .into_iter()
+            .filter(|inst| vendors.contains(&inst.driver.vendor().to_ascii_lowercase()))
+            .map(|inst| inst.instance_id.as_str().to_owned())
+            .collect()
+    }
+
+    /// Returns every registered account id whose provider vendor matches any author in
+    /// `author_accounts`, for strict cross-provider seat exclusion (Engine 10).
+    ///
+    /// Returns `Some(Vec::new())` when `author_accounts` is empty. Returns `None` if any author
+    /// account id cannot be resolved in the registry (fail closed: when an author's provider is
+    /// unknown, no seat can prove it uses a different provider).
+    pub fn author_vendor_accounts(&self, author_accounts: &[String]) -> Option<Vec<String>> {
+        if author_accounts.is_empty() {
+            return Some(Vec::new());
+        }
+        let guard = self.lock();
+        let registry = &guard.state.registry;
+        let mut author_vendors = BTreeSet::new();
+        for author_id in author_accounts {
+            let account = registry.get(author_id)?;
+            author_vendors.insert(account.driver.vendor().to_ascii_lowercase());
+        }
+        let excluded = registry
+            .list(true)
+            .into_iter()
+            .filter(|inst| author_vendors.contains(&inst.driver.vendor().to_ascii_lowercase()))
+            .map(|inst| inst.instance_id.as_str().to_owned())
+            .collect();
+        Some(excluded)
+    }
+
+    /// Returns `true` iff `account_id` is registered and its provider vendor differs from every
+    /// author in `author_accounts`. Returns `true` when `author_accounts` is empty, and `false`
+    /// (fail closed) if `account_id` or any author cannot be resolved in the registry.
+    pub fn is_different_provider_from_authors(
+        &self,
+        account_id: &str,
+        author_accounts: &[String],
+    ) -> bool {
+        if author_accounts.is_empty() {
+            return true;
+        }
+        let guard = self.lock();
+        let registry = &guard.state.registry;
+        let Some(selected) = registry.get(account_id) else {
+            return false;
+        };
+        let selected_vendor = selected.driver.vendor();
+        for author_id in author_accounts {
+            let Some(author) = registry.get(author_id) else {
+                return false;
+            };
+            if author
+                .driver
+                .vendor()
+                .eq_ignore_ascii_case(&selected_vendor)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// [`crate::roles::NEEDS_RANKING`] when this routing role has no ranking for the project
@@ -10181,6 +10276,7 @@ impl ProviderHub {
             // The role the dispatch that ran was admitted as (D15-1 `executed_role`).
             "executed_role": d.executed_role,
             "provider": inst.driver.display_provider(),
+            "vendor": inst.driver.vendor(),
             "output": outcome.output,
             "native_thread_id": outcome.native_thread_id,
             "ordinal": ordinal,
@@ -14043,5 +14139,81 @@ mod r17_findings {
 
         // Unsupported explicit `selected_model` stays empty.
         assert!(default_turn_option_candidates(&claude_inst, "claude-3-opus").is_empty());
+    }
+
+    #[test]
+    fn author_vendor_exclusion_blocks_all_same_vendor_accounts_and_fails_closed_on_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = HubConfig::new(dir.path().to_path_buf());
+        cfg.factory = crate::drivers::ScriptedFactory::new();
+        cfg.ambient = crate::AmbientEnv::Fixed(vec![
+            ("HOME".into(), dir.path().to_string_lossy().into_owned()),
+            (
+                "USERPROFILE".into(),
+                dir.path().to_string_lossy().into_owned(),
+            ),
+        ]);
+        cfg.env_secrets = Arc::new(crate::env_secrets::MemoryEnvSecrets::default());
+        cfg.sign_in_keychain = Arc::new(crate::sign_ins::NoKeychainItems);
+        let hub = Arc::new(
+            ProviderHub::open(
+                cfg,
+                crate::events::null_sink(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": "claude-work",
+                "driver": "claude",
+                "account_home": "isolated",
+                "models": ["opus"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": "claude-alt",
+                "driver": "anthropicApi",
+                "account_home": "isolated",
+                "models": ["sonnet"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": "codex-work",
+                "driver": "codex",
+                "account_home": "isolated",
+                "models": ["gpt-5"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Empty authors excludes nothing and permits any registered account.
+        assert_eq!(hub.author_vendor_accounts(&[]), Some(Vec::new()));
+        assert!(hub.is_different_provider_from_authors("claude-work", &[]));
+
+        // Author on `claude-work` (anthropic) excludes BOTH `claude-work` and `claude-alt`
+        // (anthropicApi), while leaving `codex-work` (openai) eligible.
+        let excluded = hub
+            .author_vendor_accounts(&["claude-work".into()])
+            .expect("known author");
+        assert!(excluded.iter().any(|id| id == "claude-work"));
+        assert!(excluded.iter().any(|id| id == "claude-alt"));
+        assert!(!excluded.iter().any(|id| id == "codex-work"));
+
+        assert!(!hub.is_different_provider_from_authors("claude-work", &["claude-work".into()]));
+        assert!(!hub.is_different_provider_from_authors("claude-alt", &["claude-work".into()]));
+        assert!(hub.is_different_provider_from_authors("codex-work", &["claude-work".into()]));
+
+        // Unknown author fails closed.
+        assert_eq!(hub.author_vendor_accounts(&["removed-author".into()]), None);
+        assert!(!hub.is_different_provider_from_authors("codex-work", &["removed-author".into()]));
+        assert!(!hub.is_different_provider_from_authors("unknown-seat", &["claude-work".into()]));
     }
 }

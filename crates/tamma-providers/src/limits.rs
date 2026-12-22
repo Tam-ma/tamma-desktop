@@ -751,7 +751,7 @@ pub fn status(u: &UsageState, limits: &[PlanLimit], now_ms: i64) -> LimitStatus 
     .into_iter()
     .flatten()
     .max();
-    if let Some(b) = &u.hard_block {
+    if let Some(b) = u.hard_block.as_ref().filter(|b| b.model.is_none()) {
         let window = b
             .window_id
             .as_ref()
@@ -769,9 +769,14 @@ pub fn status(u: &UsageState, limits: &[PlanLimit], now_ms: i64) -> LimitStatus 
         let seen = b.observed_at_ms.max(checked.unwrap_or(i64::MIN));
         let stale = u.stale || now_ms - seen > STALE_AFTER_MS;
         let passed = b.resets_at_ms.is_some_and(|r| r <= now_ms);
+        let used_pct = if b.source == "upstream_probe" {
+            Some(window.map_or(100.0, |w| w.used_percent))
+        } else {
+            window.map(|w| w.used_percent)
+        };
         return LimitStatus {
             state: LimitState::Out,
-            used_pct: Some(100.0),
+            used_pct,
             window: name,
             window_id: b.window_id.clone(),
             resets_at_ms: b.resets_at_ms,
@@ -784,6 +789,32 @@ pub fn status(u: &UsageState, limits: &[PlanLimit], now_ms: i64) -> LimitStatus 
             stale,
             recheck_due: passed || stale || b.resets_at_ms.is_none(),
             can_auto_check: u.probe_supported != Some(false) || b.resets_at_ms.is_some(),
+        };
+    }
+    if let Some(r) = u
+        .rejected_windows
+        .values()
+        .filter(|r| r.model_scope.is_none() && r.resets_at_ms.is_none_or(|t| t > now_ms))
+        .max_by_key(|r| r.resets_at_ms.unwrap_or(i64::MAX))
+    {
+        let name = window_name(r.kind, None);
+        let seen = r.observed_at_ms.max(checked.unwrap_or(i64::MIN));
+        let stale = u.stale || now_ms - seen > STALE_AFTER_MS;
+        return LimitStatus {
+            state: LimitState::Out,
+            used_pct: None,
+            window: (name != "other").then(|| name.to_owned()),
+            window_id: Some(r.window_id.clone()),
+            resets_at_ms: r.resets_at_ms,
+            source: if r.resets_at_ms.is_some() {
+                ResetSource::Exact
+            } else {
+                ResetSource::Unknown
+            },
+            checked_at_ms: Some(seen),
+            stale,
+            recheck_due: stale || r.resets_at_ms.is_none(),
+            can_auto_check: u.probe_supported != Some(false) || r.resets_at_ms.is_some(),
         };
     }
     // A window whose reset has passed no longer says anything about now.
@@ -1346,11 +1377,14 @@ mod tests {
         );
         assert_eq!(u.upstream["session"].used_percent.round(), 91.0);
         assert_eq!(u.upstream["session"].resets_at_ms, Some(NOW + 1_800_000));
-        let weekly = &u.passive["seven_day"];
+        // A rejected event without a utilization percentage does not invent a 100% passive window.
+        assert!(!u.passive.contains_key("seven_day"));
+        let weekly = &u.rejected_windows["seven_day"];
         assert_eq!(weekly.kind, WindowKind::Weekly);
-        assert_eq!(weekly.used_percent, 100.0);
+        assert_eq!(weekly.model_scope, None);
         let s = status(&u, &[], NOW + 2);
         assert_eq!(s.state, LimitState::Out);
+        assert_eq!(s.used_pct, None);
         assert_eq!(s.window.as_deref(), Some("weekly"));
         assert_eq!(s.resets_at_ms, Some(NOW + 2 * DAY_MS));
     }
