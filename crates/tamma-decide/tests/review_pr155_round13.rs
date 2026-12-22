@@ -9,7 +9,7 @@
 //!   `--`, disambiguate as a work-tree path only if it exists and is not 4-40 hex, HEAD-like,
 //!   or a loose/packed ref.
 //! - L3: Global `~/.gitconfig` and `~/.config/git/config` `insteadOf`/`pushInsteadOf` applied to
-//!   configured remotes; unreadable or `[include]` configs fail closed to 85.
+//!   configured remotes, through the files they include; unreadable configs fail closed to 85.
 //! - L4: `.git/config` cached per classification and capped at 1 MiB / 10k entries -> fail closed
 //!   to 85 quickly.
 //! - Over-raises: `git diff --stat origin/main...HEAD` and `git log --follow src/main.rs` -> 1.
@@ -404,15 +404,29 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
         ],
     );
 
-    // If `~/.gitconfig` uses `[include]` (cannot be verified without chasing includes) -> 85!
+    // `[include]` in `~/.gitconfig` is followed as git follows it (tests/git_config_includes.rs).
+    // A missing include is skipped, as in git: the network remote stays low.
     std::fs::write(
         home.join(".gitconfig"),
         "[include]\n\tpath = ~/.gitconfig.local\n",
     )
     .unwrap();
+    table_with(
+        &c,
+        "L3 missing [include] in ~/.gitconfig is skipped",
+        &[
+            ("git fetch origin", "git.fetch", 3),
+            ("git pull origin main", "git.pull", 40),
+            ("git ls-remote origin", "git.fetch", 3),
+            ("git push origin tamma/x", "git.push.shell", 101),
+        ],
+    );
+
+    // An include Tamma cannot read (here a folder) fails closed.
+    std::fs::create_dir_all(home.join(".gitconfig.local")).unwrap();
     floor_with(
         &c,
-        "L3 [include] in ~/.gitconfig fails closed to 85",
+        "L3 unreadable [include] in ~/.gitconfig fails closed to 85",
         85,
         &[
             "git fetch origin",
