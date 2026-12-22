@@ -21797,6 +21797,11 @@ fn extract_universal_read_operands(cmd0: &str, argv: &[String]) -> Vec<String> {
         let a = arg.as_str();
         if cmd0 == "scp" {
             if scp_skip_next {
+                // Still inspect option values (e.g. `-F .env`, `-i ~/.ssh/id_rsa`) for secret
+                // reads, without marking a positional as seen (B2).
+                if !a.is_empty() && a != "-" {
+                    out.push(a.to_owned());
+                }
                 scp_skip_next = false;
                 prev_flag = None;
                 continue;
@@ -21819,7 +21824,15 @@ fn extract_universal_read_operands(cmd0: &str, argv: &[String]) -> Vec<String> {
                             b,
                             b'c' | b'D' | b'F' | b'i' | b'J' | b'l' | b'o' | b'P' | b'S' | b'X'
                         ) {
-                            scp_skip_next = idx + 1 == bytes.len();
+                            if idx + 1 == bytes.len() {
+                                scp_skip_next = true;
+                            } else {
+                                // Attached option value such as `-F.env` or `-i~/.ssh/id_rsa`.
+                                let attached = &a[1 + idx + 1..];
+                                if !attached.is_empty() {
+                                    out.push(attached.to_owned());
+                                }
+                            }
                             break;
                         }
                     }
@@ -21909,11 +21922,15 @@ fn extract_universal_read_operands(cmd0: &str, argv: &[String]) -> Vec<String> {
                     out.push(rhs.to_owned());
                 }
             } else {
-                // `gh release create <tag> <file>#<label>` uploads `<file>` with display label
-                // `<label>`: inspect the file part before `#` so `.env#notes` cannot hide `.env`.
+                // `gh release create|new|upload <tag> <file>#<label>` uploads `<file>` with
+                // display label `<label>`: inspect the file part before `#` so `.env#notes`
+                // cannot hide `.env`.
                 if cmd0 == "gh"
                     && argv.get(1).map(String::as_str) == Some("release")
-                    && argv.get(2).map(String::as_str) == Some("create")
+                    && matches!(
+                        argv.get(2).map(String::as_str),
+                        Some("create" | "new" | "upload")
+                    )
                 {
                     if let Some((file_part, _label)) = a.split_once('#') {
                         if !file_part.is_empty() {
@@ -23803,13 +23820,15 @@ fn is_safe_registry_pkg_name(name: &str, allow_npm_scope: bool) -> bool {
     }
 }
 
-/// True when `name` is a plain service/unit name with no path separators or leading `.`.
+/// True when `name` is a plain service/unit name with no path separators, shell/systemd globs,
+/// or leading `.`/`-`.
 fn is_safe_unit_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with(['.', '-', '/'])
-        && !name.contains('/')
-        && !name.contains('\\')
         && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b':' | b'-'))
 }
 
 /// True when `target` is a `launchctl kickstart` domain target (`system/<id>`, `gui/<uid>/<id>`,
@@ -24215,9 +24234,21 @@ fn phase_b_command_is_option_safe(
                         | "is-active"
                 )
                 // Allow only `.service` units or unsuffixed service names (never `.target`
-                // units such as `poweroff.target` / `reboot.target`).
+                // units, systemd globs, or power/reboot services).
                 && positionals[1..].iter().all(|u| {
-                    is_safe_unit_name(u) && (!u.contains('.') || u.ends_with(".service"))
+                    let base = u.strip_suffix(".service").unwrap_or(u);
+                    is_safe_unit_name(u)
+                        && (!u.contains('.') || u.ends_with(".service"))
+                        && !matches!(
+                            base,
+                            "systemd-poweroff"
+                                | "systemd-reboot"
+                                | "systemd-halt"
+                                | "systemd-kexec"
+                                | "systemd-suspend"
+                                | "systemd-hibernate"
+                                | "systemd-hybrid-sleep"
+                        )
                 })
         }),
         "launchctl" => check_safe_options(argv, unquoted, unquoted_expands, b"k", b"", &[], &[])
