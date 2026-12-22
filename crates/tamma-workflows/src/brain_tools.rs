@@ -356,11 +356,13 @@ fn derive_action_tools(
     let aliases: Vec<String> = alias_set.into_iter().collect();
 
     let is_read_only = action.traits.flags.contains(&MatrixFlag::ReadOnly)
-        && !action
-            .traits
-            .flags
-            .iter()
-            .any(|f| matches!(f, MatrixFlag::Mutating | MatrixFlag::Destructive));
+        && !action.traits.flags.iter().any(|f| {
+            matches!(
+                f,
+                MatrixFlag::Mutating | MatrixFlag::Destructive | MatrixFlag::Command
+            )
+        })
+        && action.id != "git.fetch";
 
     let unavailable = |reason: &'static str| MatrixActionTools {
         action_id: action.id.clone(),
@@ -511,12 +513,11 @@ fn derive_action_tools(
         });
     }
 
-    let mutating_shell = grants_shell
-        && action
-            .traits
-            .flags
-            .iter()
-            .any(|f| matches!(f, MatrixFlag::Mutating | MatrixFlag::Destructive));
+    // Every matrix shell action that is not strictly read-only (including code-executing actions
+    // such as `shell.run.local`, `test.run`, `deps.add`, `deps.install`, `process.server`,
+    // `container.run.host`, etc.) requires a managed worktree so it never runs in the person's
+    // original checkout.
+    let mutating_shell = grants_shell && !is_read_only;
 
     MatrixActionTools {
         action_id: action.id.clone(),

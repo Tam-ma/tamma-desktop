@@ -3,7 +3,7 @@ schema: 1
 kind: pr
 pr: 1055
 title: Resolve action matrix keys generically in Brain allowed_tools and publish machine-readable catalog
-date: 2026-12-22
+date: 2026-12-21
 session: 3a293411-28c2-420d-8eea-a8cd2d2e495b
 agent: antigravity
 ---

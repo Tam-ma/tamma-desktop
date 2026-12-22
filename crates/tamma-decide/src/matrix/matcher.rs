@@ -1006,6 +1006,13 @@ pub struct Classification {
     /// What the curl/wget secret scan found, as closed codes and counts (`None` for any other
     /// program).
     pub net: Option<crate::netscan::NetFacts>,
+    /// Every matrix action ID observed across all expanded targets/destinations (e.g. multi-target
+    /// `tee`/`cp`/`mv`/`sed -i`, brace/glob edit paths, redirects, or multi-call steps), so
+    /// allowlist membership can verify every target rather than only the highest-level winner.
+    pub target_action_ids: Vec<String>,
+    /// True when any target list was truncated (e.g. brace overflow, path-budget exhaustion, or
+    /// `redirect_parts` > 8 targets / unquotable target), so allowlist membership fails closed.
+    pub target_actions_truncated: bool,
 }
 
 /// Stable code for a shell part whose program, or program and subcommand, the command map does
@@ -1084,13 +1091,15 @@ fn unreadable_opaque(
 
 /// [`unreadable`] for a limit the matcher itself reached while reading a part.
 fn oversize(matrix: &ActionMatrix, resolver: &dyn LevelResolver, what: &str) -> Classification {
-    unreadable(
+    let mut cls = unreadable(
         matrix,
         resolver,
         SHELL_OVERSIZE,
         "<size>",
         format!("limit: {what}"),
-    )
+    );
+    cls.target_actions_truncated = true;
+    cls
 }
 
 /// One part of a shell command, as recorded with the decision. It names only the program and
@@ -1512,6 +1521,18 @@ fn classify_step_with_inner(
     let mut any_elevated = winner.elevated;
     let mut any_opaque = winner.opaque_wrapper;
     let mut total_unknown: u16 = winner.facts_unknown;
+    let mut all_targets: Vec<String> = Vec::new();
+    let mut any_truncated = winner.target_actions_truncated;
+    for id in winner
+        .target_action_ids
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(winner.action_id.as_str()))
+    {
+        if !all_targets.iter().any(|existing| existing == id) {
+            all_targets.push(id.to_owned());
+        }
+    }
 
     for call in rest {
         let c = classify_call_with_map(matrix, &child_ctx, call, map, resolver);
@@ -1519,6 +1540,17 @@ fn classify_step_with_inner(
         any_elevated |= c.elevated;
         any_opaque |= c.opaque_wrapper;
         total_unknown = total_unknown.saturating_add(c.facts_unknown);
+        any_truncated |= c.target_actions_truncated;
+        for id in c
+            .target_action_ids
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(c.action_id.as_str()))
+        {
+            if !all_targets.iter().any(|existing| existing == id) {
+                all_targets.push(id.to_owned());
+            }
+        }
         if c.level > winner.level {
             winner = c;
         }
@@ -1528,6 +1560,8 @@ fn classify_step_with_inner(
     winner.elevated = any_elevated;
     winner.opaque_wrapper = any_opaque;
     winner.facts_unknown = total_unknown;
+    winner.target_action_ids = all_targets;
+    winner.target_actions_truncated = any_truncated;
     if any_elevated {
         winner.traits.insert(ActionTrait::Elevated);
     }
@@ -1586,6 +1620,8 @@ fn unknown_classification(parts: u16) -> Classification {
         part_decisions: Vec::new(),
         net_target: None,
         net: None,
+        target_action_ids: Vec::new(),
+        target_actions_truncated: true,
     }
 }
 
@@ -1639,6 +1675,8 @@ fn build_classification(
         part_decisions: Vec::new(),
         net_target: None,
         net: None,
+        target_action_ids: Vec::new(),
+        target_actions_truncated: false,
     }
 }
 
@@ -4108,6 +4146,8 @@ fn classify_edit(
         return unknown_classification(1);
     }
     let mut best: Option<Classification> = None;
+    let mut all_targets: Vec<String> = Vec::new();
+    let mut truncated = overflow;
     for alt in &alts {
         let mut resolved = resolve_logical_path_for_ctx(alt, cwd, ctx);
         if overflow {
@@ -4120,19 +4160,36 @@ fn classify_edit(
             }
             for er in expanded {
                 let cls = classify_edit_single(matrix, ctx, &er.expanded_raw, &er, resolver);
+                truncated |= cls.target_actions_truncated;
+                if !all_targets
+                    .iter()
+                    .any(|existing| existing == &cls.action_id)
+                {
+                    all_targets.push(cls.action_id.clone());
+                }
                 if best.as_ref().is_none_or(|b| cls.level > b.level) {
                     best = Some(cls);
                 }
             }
         } else {
             let cls = classify_edit_single(matrix, ctx, alt, &resolved, resolver);
+            truncated |= cls.target_actions_truncated;
+            if !all_targets
+                .iter()
+                .any(|existing| existing == &cls.action_id)
+            {
+                all_targets.push(cls.action_id.clone());
+            }
             if best.as_ref().is_none_or(|b| cls.level > b.level) {
                 best = Some(cls);
             }
         }
     }
     // See `classify_read`: every alternative sets `best` or returns on an exhausted budget.
-    best.expect("every path alternative yields a classification")
+    let mut winner = best.expect("every path alternative yields a classification");
+    winner.target_action_ids = all_targets;
+    winner.target_actions_truncated |= truncated;
+    winner
 }
 
 /// For each part of a line of plain commands, the variables an earlier `unset` surely removed
@@ -6829,6 +6886,8 @@ fn classify_bash(
         st.restart_budget();
     }
     let mut parts: Vec<PartDecision> = Vec::new();
+    let mut all_target_ids: Vec<String> = whole.target_action_ids.clone();
+    let mut any_truncated: bool = whole.target_actions_truncated;
     match &flat {
         // One part with no `cd`: the whole command is that part.
         Some(f) if f.parts.len() == 1 && literal_cd_target(&f.parts[0].text).is_none() => {
@@ -6845,6 +6904,8 @@ fn classify_bash(
                 map,
                 resolver,
                 &mut parts,
+                &mut all_target_ids,
+                &mut any_truncated,
             );
         }
         Some(f) => {
@@ -6929,8 +6990,23 @@ fn classify_bash(
                     let piped = p.sep == "|";
                     hold_line_breaks(matrix, &part_ctx, map, resolver, semis, piped, &mut d);
                 }
+                any_truncated |= cls.target_actions_truncated;
+                for id in &cls.target_action_ids {
+                    if !all_target_ids.iter().any(|existing| existing == id) {
+                        all_target_ids.push(id.clone());
+                    }
+                }
                 parts.push(d);
-                redirect_parts(matrix, &part_ctx, &p.text, map, resolver, &mut parts);
+                redirect_parts(
+                    matrix,
+                    &part_ctx,
+                    &p.text,
+                    map,
+                    resolver,
+                    &mut parts,
+                    &mut all_target_ids,
+                    &mut any_truncated,
+                );
                 seen.insert(key, first..parts.len());
             }
         }
@@ -7033,6 +7109,8 @@ fn classify_bash(
         p.opaque_cause = reader_cause.or(p.opaque_cause);
     }
     whole.part_decisions = parts;
+    whole.target_action_ids = all_target_ids;
+    whole.target_actions_truncated = any_truncated;
     if whole.net_target.is_none() {
         whole.net_target = ctx.net_target.clone();
     }
@@ -7937,6 +8015,7 @@ const NETWORK_REACH: &[&str] = &["deps.install", "deps.add", "deps.upgrade.major
 
 /// Each file a part redirects its output to is its own write part (item 3): `npm test > out`
 /// is the test and a write of `out`, so a read-only turn sees the write.
+#[allow(clippy::too_many_arguments)]
 fn redirect_parts(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
@@ -7944,23 +8023,43 @@ fn redirect_parts(
     map: &CommandMap,
     resolver: &dyn LevelResolver,
     parts: &mut Vec<PartDecision>,
+    target_action_ids: &mut Vec<String>,
+    truncated: &mut bool,
 ) {
     let parsed = parse_segment_redirects(text);
+    if parsed.output_targets.len() > 8 {
+        *truncated = true;
+    }
     for target in parsed.output_targets.iter().take(8) {
         // Single quotes keep every byte as written. shlex would double-quote a `\` and double
         // it (`"C:\\x"`), which a Windows path reader then takes as two separators.
         if target.contains('\0') {
+            *truncated = true;
             continue;
         }
         let quoted = if target.contains('\'') {
             match shlex::try_quote(target) {
                 Ok(q) => q.into_owned(),
-                Err(_) => continue,
+                Err(_) => {
+                    *truncated = true;
+                    continue;
+                }
             }
         } else {
             format!("'{target}'")
         };
         let cls = classify_bash_depth(matrix, ctx, &format!(": > {quoted}"), map, resolver, 0);
+        *truncated |= cls.target_actions_truncated;
+        for id in cls
+            .target_action_ids
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(cls.action_id.as_str()))
+        {
+            if !target_action_ids.iter().any(|existing| existing == id) {
+                target_action_ids.push(id.to_owned());
+            }
+        }
         parts.push(PartDecision {
             command: ">".to_owned(),
             subcommand: None,
@@ -8238,7 +8337,15 @@ fn evaluate_env_assignments(
     depth: usize,
 ) -> Option<Classification> {
     let mut best: Option<Classification> = None;
+    let mut all_target_ids: Vec<String> = Vec::new();
+    let mut any_truncated = false;
     let mut consider = |c: Classification| {
+        any_truncated |= c.target_actions_truncated;
+        for id in &c.target_action_ids {
+            if !all_target_ids.iter().any(|existing| existing == id) {
+                all_target_ids.push(id.clone());
+            }
+        }
         if best.as_ref().is_none_or(|b| {
             c.level > b.level
                 || (c.level == b.level
@@ -9166,7 +9273,15 @@ fn classify_bash_within(
     let trimmed = trim_shell_ws(&heredoc_cleaned);
 
     let mut best: Option<Classification> = None;
+    let mut all_target_ids: Vec<String> = Vec::new();
+    let mut any_truncated = false;
     let mut consider = |c: Classification| {
+        any_truncated |= c.target_actions_truncated;
+        for id in &c.target_action_ids {
+            if !all_target_ids.iter().any(|existing| existing == id) {
+                all_target_ids.push(id.clone());
+            }
+        }
         if best.as_ref().is_none_or(|b| {
             c.level > b.level
                 || (c.level == b.level
@@ -9760,6 +9875,8 @@ fn classify_bash_within(
     winner.elevated |= any_elevated;
     winner.opaque_wrapper |= any_opaque;
     winner.facts_unknown = winner.facts_unknown.max(total_unknown);
+    winner.target_action_ids = all_target_ids;
+    winner.target_actions_truncated |= any_truncated;
     if winner.elevated {
         winner.traits.insert(ActionTrait::Elevated);
     }
@@ -17173,6 +17290,8 @@ fn classify_bash_segment_inner(
     write_dests.extend(sed_w_targets);
     write_dests.extend(awk_w_targets);
     let has_write_dests = !write_dests.is_empty();
+    let mut write_target_action_ids: Vec<String> = Vec::new();
+    let mut write_targets_truncated = false;
     if has_write_dests {
         let mut worst_write_scope: Option<&str> = None;
         let cwd = eff_ctx.cwd.as_deref().or(eff_ctx.run_root.as_deref());
@@ -17181,6 +17300,20 @@ fn classify_bash_segment_inner(
             if stripped.elevated {
                 write_cls.elevated = true;
                 write_cls.traits.insert(ActionTrait::Elevated);
+            }
+            write_targets_truncated |= write_cls.target_actions_truncated;
+            for id in write_cls
+                .target_action_ids
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(write_cls.action_id.as_str()))
+            {
+                if !write_target_action_ids
+                    .iter()
+                    .any(|existing| existing == id)
+                {
+                    write_target_action_ids.push(id.to_owned());
+                }
             }
             consider(write_cls);
             for resolved in resolve_logical_paths_ctx(dst, cwd, eff_ctx) {
@@ -17776,6 +17909,16 @@ fn classify_bash_segment_inner(
     // The scan's facts ride with the part whatever decided it.
     if let Some((_, v)) = &net_verdict {
         best.net = Some(v.facts.clone());
+    }
+    best.target_actions_truncated |= write_targets_truncated;
+    for id in write_target_action_ids {
+        if !best
+            .target_action_ids
+            .iter()
+            .any(|existing| existing == &id)
+        {
+            best.target_action_ids.push(id);
+        }
     }
     best
 }

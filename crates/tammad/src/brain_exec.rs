@@ -402,6 +402,8 @@ impl DaemonExecutor {
             }
         }
         if permissions.write
+            || permissions.mutating_matrix_shell
+            || permissions.has_non_readonly_matrix_action
             || (role.canonical() == CanonicalRole::Developer && !is_review && !is_triage)
         {
             delivery.change = None;
@@ -547,6 +549,8 @@ Return a JSON object with:
             worktree_edits: permissions.write,
             commands,
             allowed_matrix_actions: permissions.allowed_matrix_actions.clone(),
+            matrix_write_only: permissions.write && !permissions.harness_write,
+            allow_mutating_matrix_shell: in_worktree,
             // The project's checks pinned at the run's base commit, as a local stage turn pins
             // them: a confirmed check whose script the agent changed is no longer `test.run`.
             project_checks: self.check_pin(),
@@ -1703,10 +1707,47 @@ fn brain_env_facts_note(
         "reads outside the run folder"
     };
 
-    let write_label = if permissions.write && !permissions.harness_write {
-        "matrix-scoped file edits in the run folder"
+    let matrix = tamma_decide::matrix::shipped_matrix();
+    let classify_level = |level: u8| -> BrainAccess {
+        if level <= policy.global_dial {
+            BrainAccess::Auto
+        } else if has_workflow {
+            BrainAccess::Asks
+        } else {
+            BrainAccess::Denied
+        }
+    };
+    let max_matrix_level_for =
+        |pred: &dyn Fn(&tamma_workflows::brain_tools::MatrixActionTools) -> bool| -> Option<u8> {
+            permissions
+                .allowed_matrix_actions
+                .iter()
+                .filter_map(|id| {
+                    let info = tamma_workflows::brain_tools::lookup_matrix_action(id)?;
+                    if !pred(info) {
+                        return None;
+                    }
+                    Some(
+                        matrix
+                            .action_by_id(id)
+                            .map_or(tamma_decide::decision::ALWAYS_HUMAN, |a| a.level),
+                    )
+                })
+                .max()
+        };
+
+    let (write_label, write_access) = if permissions.write && !permissions.harness_write {
+        let lvl = max_matrix_level_for(&|info| info.grants_write)
+            .unwrap_or(tamma_decide::decision::ALWAYS_HUMAN);
+        (
+            "matrix-scoped file edits in the run folder",
+            classify_level(lvl),
+        )
     } else {
-        "editing files in the run folder"
+        (
+            "editing files in the run folder",
+            classify(permissions.write, "tool:file_write"),
+        )
     };
 
     let mut items: Vec<(&'static str, BrainAccess)> = vec![
@@ -1714,7 +1755,7 @@ fn brain_env_facts_note(
             read_label,
             classify(permissions.has_read(), "tool:file_read"),
         ),
-        (write_label, classify(permissions.write, "tool:file_write")),
+        (write_label, write_access),
     ];
 
     if permissions.harness_shell {
@@ -1724,7 +1765,7 @@ fn brain_env_facts_note(
         if has_confirmed_commands {
             items.push(("confirmed project checks", classify(true, "tool:test_run")));
         }
-        let (other_label, other_access, denied_shell_label) = match (permissions.write, has_confirmed_commands) {
+        let (other_label, other_access, denied_shell_label) = match (permissions.harness_write, has_confirmed_commands) {
             (true, true) => (
                 "other known in-scope run-folder commands",
                 classify(true, "tool:shell_execute"),
@@ -1750,16 +1791,11 @@ fn brain_env_facts_note(
         if has_confirmed_commands {
             items.push(("confirmed project checks", classify(true, "tool:test_run")));
         }
+        let shell_lvl = max_matrix_level_for(&|info| info.grants_shell)
+            .unwrap_or(tamma_decide::decision::ALWAYS_HUMAN);
         items.push((
             "matrix-scoped shell commands matching this step's listed actions",
-            classify(
-                true,
-                if permissions.mutating_matrix_shell {
-                    "tool:shell_execute"
-                } else {
-                    "tool:file_read"
-                },
-            ),
+            classify_level(shell_lvl),
         ));
         items.push((
             "unlisted shell commands, inline interpreter scripts, and out-of-scope or unclassified commands",
@@ -1769,25 +1805,17 @@ fn brain_env_facts_note(
         items.push(("shell commands and project checks", BrainAccess::Denied));
     }
 
-    if permissions
-        .tools
-        .iter()
-        .any(|t| matches!(t.as_str(), "WebFetch" | "WebSearch"))
-    {
-        items.push((
-            "allowlisted web lookups (subject to dial)",
-            BrainAccess::Auto,
-        ));
+    if let Some(web_lvl) = max_matrix_level_for(&|info| {
+        info.tools
+            .iter()
+            .any(|t| matches!(t.as_str(), "WebFetch" | "WebSearch"))
+    }) {
+        items.push(("allowlisted web lookups", classify_level(web_lvl)));
     }
-    if permissions
-        .tools
-        .iter()
-        .any(|t| t.starts_with("mcp__tamma__"))
+    if let Some(mcp_lvl) =
+        max_matrix_level_for(&|info| info.tools.iter().any(|t| t.starts_with("mcp__tamma__")))
     {
-        items.push((
-            "allowlisted Tamma MCP tools (subject to dial)",
-            BrainAccess::Auto,
-        ));
+        items.push(("allowlisted Tamma MCP tools", classify_level(mcp_lvl)));
     }
 
     items.push((outside_read_label, BrainAccess::Denied));
@@ -2486,11 +2514,17 @@ impl StepToolScope {
     }
 
     /// True when the harness tool channel is granted unscoped by a harness tool name.
+    ///
+    /// When `harness_shell` is combined with matrix-only writes (e.g. `["run_tests", "fs_write_ci"]`
+    /// or `["bash", "fs_write_ci"]` where `!harness_write`), shell calls are NOT unscoped so that
+    /// matrix write keys can never widen shell writes across the worktree.
     fn is_channel_unscoped(&self, canonical_tool_name: &str) -> bool {
         match canonical_tool_name {
             "Read" | "Grep" | "Glob" => self.harness_read,
             "Write" | "Edit" | "MultiEdit" | "apply_patch" => self.harness_write,
-            "Bash" | "shell" => self.harness_shell,
+            "Bash" | "shell" => {
+                self.harness_shell && (self.harness_write || self.allowed_matrix_actions.is_empty())
+            }
             _ => false,
         }
     }
@@ -2498,6 +2532,20 @@ impl StepToolScope {
     /// True when one classified action part on a scoped channel is permitted by this step.
     fn permits_part_action(&self, canonical_tool_name: &str, action_id: &str) -> bool {
         if self.allowed_matrix_actions.contains(action_id) {
+            return true;
+        }
+        // Harness shell without harness write (e.g. `["run_tests", "fs_write_ci"]`,
+        // `["bash", "fs_write_ci"]`): permits local reads and confirmed `test.run`, while
+        // requiring any mutating/remote shell action to be explicitly listed in
+        // `allowed_matrix_actions`.
+        if self.harness_shell
+            && !self.harness_write
+            && matches!(canonical_tool_name, "Bash" | "shell")
+            && matches!(
+                action_id,
+                "fs.read" | "fs.read.toolchain" | "git.read" | "test.run"
+            )
+        {
             return true;
         }
         // Harness read steps (`["read", "grep", "glob"]`) allow Codex's pure-read shell path
@@ -2512,9 +2560,7 @@ impl StepToolScope {
     }
 
     /// Verifies that EVERY part/target of `classified` (plus `winning_action_id`) is permitted
-    /// by this step's scope. Returns `Err(disallowed_action_id)` on the first unlisted part so
-    /// high-level parts can never smuggle unlisted lower-level actions (e.g. a mixed CI + `src/`
-    /// `apply_patch` or `mkdir a && git switch main`).
+    /// by this step's scope, and fails closed if any target list was truncated.
     fn permits_classified_call(
         &self,
         canonical_tool_name: &str,
@@ -2523,6 +2569,9 @@ impl StepToolScope {
     ) -> Result<(), String> {
         if self.is_channel_unscoped(canonical_tool_name) {
             return Ok(());
+        }
+        if classified.part_actions_truncated {
+            return Err("truncated_targets".to_owned());
         }
         if classified.part_action_ids.is_empty() {
             return Err(winning_action_id.to_owned());
@@ -2610,6 +2659,8 @@ impl BrainStepApprovals {
             .map(|wf| wf.effective_dial())
             .unwrap_or(self.policy.dial);
         let eff_worktree_edits = self.policy.worktree_edits && self.in_worktree;
+        let eff_allow_mutating_matrix_shell =
+            self.policy.allow_mutating_matrix_shell && self.in_worktree;
         let inherited_env = self
             .inherited_env
             .lock()
@@ -2620,12 +2671,14 @@ impl BrainStepApprovals {
             && inherited_env == self.policy.inherited_env
             && live_dial == self.policy.dial
             && eff_worktree_edits == self.policy.worktree_edits
+            && eff_allow_mutating_matrix_shell == self.policy.allow_mutating_matrix_shell
         {
             std::borrow::Cow::Borrowed(&self.policy)
         } else {
             std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
                 dial: live_dial,
                 worktree_edits: eff_worktree_edits,
+                allow_mutating_matrix_shell: eff_allow_mutating_matrix_shell,
                 sandbox_verified,
                 inherited_env,
                 ..self.policy.clone()

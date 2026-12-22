@@ -419,10 +419,14 @@ pub fn permits(allowed_tools: &[String], raw_tool_name: &str, category: &ToolCat
 }
 
 /// `*`-only glob match for MCP tool patterns (`mcp__*`, `mcp__tamma__*`,
-/// `mcp__tamma__tamma_*_read`, `mcp:tamma/*`). Exact strings match verbatim.
+/// `mcp__tamma__tamma_*_read`, `mcp:tamma/*`). Exact strings match verbatim; wildcard patterns
+/// must carry an explicit `mcp__` or `mcp:` prefix so a bare `*` never grants MCP access.
 fn mcp_glob_matches(pattern: &str, candidate: &str) -> bool {
     if !pattern.contains('*') {
         return pattern == candidate;
+    }
+    if !pattern.starts_with("mcp__") && !pattern.starts_with("mcp:") {
+        return false;
     }
     let parts: Vec<&str> = pattern.split('*').collect();
     let mut rest = candidate;
@@ -642,6 +646,7 @@ mod tests {
             }
         );
         assert!(!permits(&["read".into()], &r.tool_name, &cat));
+        assert!(!permits(&["*".into()], &r.tool_name, &cat));
         assert!(permits(&["mcp".into()], &r.tool_name, &cat));
         assert!(permits(&["mcp__tamma__*".into()], &r.tool_name, &cat));
         assert!(permits(

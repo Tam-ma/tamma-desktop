@@ -825,6 +825,8 @@ async fn b6_mutating_bash_only_matrix_action_runs_in_worktree_and_triage_read_on
             dial: 100,
             worktree_edits: perms.write,
             allowed_matrix_actions: perms.allowed_matrix_actions.clone(),
+            matrix_write_only: perms.write && !perms.harness_write,
+            allow_mutating_matrix_shell: true,
             inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
             ..Default::default()
         },
@@ -1169,6 +1171,8 @@ async fn b6_every_supported_matrix_action_is_actually_allowed_at_high_dial() {
                 worktree_edits: perms.write,
                 commands: vec![vec!["cargo".into(), "test".into()]],
                 allowed_matrix_actions: perms.allowed_matrix_actions.clone(),
+                matrix_write_only: perms.write && !perms.harness_write,
+                allow_mutating_matrix_shell: true,
                 sandbox_verified: true,
                 agent_anchor: Some(ProcessAnchor {
                     pid: 4242,
@@ -1211,5 +1215,323 @@ async fn b6_every_supported_matrix_action_is_actually_allowed_at_high_dial() {
         "supported catalog actions that were NOT allowed at dial 100 ({}):\n{}",
         failures.len(),
         failures.join("\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r1_run_tests_and_bash_with_matrix_write_never_allow_unlisted_shell_writes() {
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 90}), "desktop")
+        .unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
+    let wf_dir = repo_root.join(".github").join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    let ci_file = wf_dir.join("ci.yml");
+    let src_dir = repo_root.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src_file = src_dir.join("lib.rs");
+    std::fs::write(&ci_file, "name: ci\n").unwrap();
+    std::fs::write(&src_file, "pub fn ok() {}\n").unwrap();
+
+    for harness_shell_key in ["run_tests", "bash"] {
+        let perms =
+            TurnPermissions::for_call(Role::Developer, &tools(&[harness_shell_key, "fs_write_ci"]))
+                .expect("perms resolve");
+        assert!(perms.harness_shell && !perms.harness_write && perms.write);
+
+        let handler = Arc::new(BrainStepApprovals {
+            step: format!("r1-{harness_shell_key}"),
+            role: Role::Developer,
+            in_worktree: true,
+            workflows: Arc::downgrade(&w.wf),
+            workflow: None,
+            policy: tamma_providers::approvals::ReadPolicy {
+                dial: 90,
+                worktree_edits: perms.write,
+                commands: vec![vec!["cargo".into(), "test".into()]],
+                allowed_matrix_actions: perms.allowed_matrix_actions.clone(),
+                matrix_write_only: perms.write && !perms.harness_write,
+                allow_mutating_matrix_shell: true,
+                inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+                ..Default::default()
+            },
+            scope: Some(repo_root.clone()),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+            inherited_env: Arc::new(std::sync::Mutex::new(Some(
+                tamma_decide::matrix::InheritedEnv::empty_known(),
+            ))),
+            step_scope: StepToolScope::from_permissions(&perms),
+        });
+        let exec = TurnExecutionContext::default().with_approvals(handler);
+        let allowed = Some(perms.tools.as_slice());
+
+        // Allowed: CI edit, read command, and confirmed test command.
+        assert_eq!(
+            tool_allowlist::decide(&exec, allowed, Some(&repo_root), &edit_req("ci", &ci_file)),
+            ApprovalDecision::AllowOnce,
+            "R1 ({harness_shell_key}): CI edit must succeed"
+        );
+        assert_eq!(
+            tool_allowlist::decide(
+                &exec,
+                allowed,
+                Some(&repo_root),
+                &bash_req("cat", "cat src/lib.rs"),
+            ),
+            ApprovalDecision::AllowOnce,
+            "R1 ({harness_shell_key}): shell read must succeed"
+        );
+        assert_eq!(
+            tool_allowlist::decide(
+                &exec,
+                allowed,
+                Some(&repo_root),
+                &bash_req("test", "cargo test"),
+            ),
+            ApprovalDecision::AllowOnce,
+            "R1 ({harness_shell_key}): confirmed test command must succeed"
+        );
+
+        // Denied: shell writes targeting ordinary source files outside `fs.write.ci`.
+        for (label, cmd) in [
+            ("touch-src", "touch src/x.rs"),
+            ("tee-src", "tee src/lib.rs"),
+        ] {
+            let dec =
+                tool_allowlist::decide(&exec, allowed, Some(&repo_root), &bash_req(label, cmd));
+            assert!(
+                matches!(dec, ApprovalDecision::Deny { .. }),
+                "R1 ({harness_shell_key}): '{cmd}' must be denied, got {dec:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_multi_target_write_brace_edit_and_truncated_redirects_fail_closed() {
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 90}), "desktop")
+        .unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
+    let wf_dir = repo_root.join(".github").join("workflows");
+    let src_dir = repo_root.join("src");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(wf_dir.join("ci.yml"), "name: ci\n").unwrap();
+    std::fs::write(src_dir.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let perms =
+        TurnPermissions::for_call(Role::Developer, &tools(&["fs_write_ci", "tracker_read"]))
+            .expect("perms resolve");
+    let handler = Arc::new(BrainStepApprovals {
+        step: "r2-multi-target".into(),
+        role: Role::Developer,
+        in_worktree: true,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 90,
+            worktree_edits: perms.write,
+            allowed_matrix_actions: perms.allowed_matrix_actions.clone(),
+            matrix_write_only: perms.write && !perms.harness_write,
+            allow_mutating_matrix_shell: true,
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        },
+        scope: Some(repo_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
+        step_scope: StepToolScope::from_permissions(&perms),
+    });
+    let exec = TurnExecutionContext::default().with_approvals(handler);
+    let allowed = Some(perms.tools.as_slice());
+
+    let wf = [".github", "workflows"].join("/");
+    // R2a: `tee <ci> src/lib.rs` must be DENIED (fs.write.ci must not hide fs.write).
+    assert!(
+        matches!(
+            tool_allowlist::decide(
+                &exec,
+                allowed,
+                Some(&repo_root),
+                &bash_req("tee-mixed", &format!("tee {wf}/ci.yml src/lib.rs")),
+            ),
+            ApprovalDecision::Deny { .. }
+        ),
+        "R2a: multi-target tee touching ci.yml and src/lib.rs must be denied on fs_write_ci step"
+    );
+
+    // R2b: brace-expanded Edit path touching both CI and src/lib.rs must be DENIED.
+    let brace_edit = ApprovalRequest {
+        request_id: "brace-edit".into(),
+        tool_name: "Edit".into(),
+        input: json!({
+            "file_path": format!("{{{wf}/ci.yml,src/lib.rs}}"),
+            "old_string": "a",
+            "new_string": "b",
+        }),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(ToolSet::Claude),
+    };
+    assert!(
+        matches!(
+            tool_allowlist::decide(&exec, allowed, Some(&repo_root), &brace_edit),
+            ApprovalDecision::Deny { .. }
+        ),
+        "R2b: brace Edit spanning ci.yml and src/lib.rs must be denied on fs_write_ci step"
+    );
+
+    // R2c: > 8 redirects (9th target is src/lib.rs) must fail closed on truncation.
+    let nine_redirects = format!(
+        ": > {wf}/a1.yml > {wf}/a2.yml > {wf}/a3.yml > {wf}/a4.yml \
+         > {wf}/a5.yml > {wf}/a6.yml > {wf}/a7.yml > {wf}/a8.yml > src/lib.rs"
+    );
+    assert!(
+        matches!(
+            tool_allowlist::decide(
+                &exec,
+                allowed,
+                Some(&repo_root),
+                &bash_req("nine-redir", &nine_redirects),
+            ),
+            ApprovalDecision::Deny { .. }
+        ),
+        "R2c: > 8 redirects must fail closed on matrix-scoped step"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_code_executing_matrix_shell_actions_require_managed_worktree_and_s1_env_note_is_accurate(
+) {
+    let w = super::triage_run::world_with_checkouts().await;
+    w.wf.governance_dial_set(json!({"value": 100}), "desktop")
+        .unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    // R3a: Through real `provider_turn` with NO pre-existing worktree, both `shell_run_local`
+    // and `deps_add` must create and run inside a managed worktree (`worktree != workspace_root`),
+    // never the person's original checkout.
+    for (idx, key) in ["shell_run_local", "deps_add"].into_iter().enumerate() {
+        let (exec, checkout) = w.executor_without_worktree();
+        let workspace_root = tamma_core::paths::canonicalize(&checkout).unwrap();
+        assert!(
+            exec.worktree.get().is_none(),
+            "R3a ({key}): precondition must start with no worktree"
+        );
+        w.account
+            .next_turn_from(|_| reply("Finished made-up step.".to_owned()));
+        let dir = step_directive(
+            &format!("r3-{idx}"),
+            (idx + 1) as u32,
+            &format!("stage-{idx}"),
+            Role::Developer,
+            &[key],
+            "## worktree-check\nMade-up step.",
+        );
+        let out = tokio::task::block_in_place(|| {
+            exec.execute(
+                &StepContext {
+                    run_id: &format!("run-r3-{idx}"),
+                    depth: 0,
+                    directive: &dir,
+                    cancel: &cancel,
+                },
+                &dir.exact_calls[0],
+            )
+        });
+        assert_eq!(
+            (out.status, out.note.as_deref()),
+            (CallStatus::Succeeded, None),
+            "R3a ({key}): step must succeed"
+        );
+        let created_wt = exec
+            .worktree
+            .get()
+            .and_then(|p| tamma_core::paths::canonicalize(p).ok())
+            .unwrap_or_else(|| {
+                panic!(
+                    "R3a ({key}): code-executing matrix shell step must create a managed worktree"
+                )
+            });
+        assert_ne!(
+            created_wt, workspace_root,
+            "R3a ({key}): managed worktree must not be the person's original checkout"
+        );
+    }
+
+    // R3b: Without `in_worktree`, mutating matrix shell exemption must NOT apply.
+    let (_, checkout) = w.executor_without_worktree();
+    let workspace_root = tamma_core::paths::canonicalize(&checkout).unwrap();
+    w.wf.governance_dial_set(json!({"value": 100}), "desktop")
+        .unwrap();
+    let deps_perms =
+        TurnPermissions::for_call(Role::Developer, &tools(&["deps_add"])).expect("deps_add");
+    assert!(deps_perms.needs_worktree());
+    let no_wt_handler = Arc::new(BrainStepApprovals {
+        step: "no-wt".into(),
+        role: Role::Developer,
+        in_worktree: false,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 100,
+            worktree_edits: false,
+            allowed_matrix_actions: deps_perms.allowed_matrix_actions.clone(),
+            allow_mutating_matrix_shell: true,
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        },
+        scope: Some(workspace_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
+        step_scope: StepToolScope::from_permissions(&deps_perms),
+    });
+    let no_wt_exec = TurnExecutionContext::default().with_approvals(no_wt_handler);
+    assert!(
+        matches!(
+            tool_allowlist::decide(
+                &no_wt_exec,
+                Some(deps_perms.tools.as_slice()),
+                Some(&workspace_root),
+                &bash_req("npm-add", "npm install lodash"),
+            ),
+            ApprovalDecision::Deny { .. }
+        ),
+        "R3b: mutating matrix shell action must be denied when in_worktree is false"
+    );
+
+    // S1: Environment note at dial 65 for `["read", "fs_write_ci"]` must NOT say matrix-scoped
+    // file edits run automatically (`fs.write.ci` is level 70).
+    let ci_perms = TurnPermissions::for_call(Role::Developer, &tools(&["read", "fs_write_ci"]))
+        .expect("fs_write_ci");
+    let policy65 = tamma_workflows::governance::AutonomyPolicy {
+        global_dial: 65,
+        ..Default::default()
+    };
+    let note = brain_env_facts_note(&ci_perms, false, false, true, &policy65);
+    assert!(
+        !note
+            .lines()
+            .find(|l| l.starts_with("- Runs automatically:"))
+            .unwrap_or("")
+            .contains("matrix-scoped file edits"),
+        "S1: dial 65 env note must not say fs.write.ci (70) runs automatically:\n{note}"
+    );
+    assert!(
+        note.lines()
+            .find(|l| l.starts_with("- Asks the person:"))
+            .unwrap_or("")
+            .contains("matrix-scoped file edits"),
+        "S1: dial 65 env note must list fs.write.ci (70) under asks:\n{note}"
     );
 }

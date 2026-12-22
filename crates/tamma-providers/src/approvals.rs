@@ -143,10 +143,12 @@ pub struct Classified {
     /// check with time would have: a refusal then is about time, not the call.
     pub out_of_time: Option<tamma_decide::matrix::OutOfTime>,
     /// Every matrix action ID represented in this request: every target path of a multi-file
-    /// `apply_patch`, every shell part of a compound command, or the single classified action ID.
-    /// Used for per-part step allowlist membership (so a high-level part cannot smuggle a
-    /// lower-level unlisted part).
+    /// `apply_patch`, every shell part and write/redirect destination of a compound command, or
+    /// the single classified action ID. Used for per-part step allowlist membership.
     pub part_action_ids: Vec<String>,
+    /// True when any target list was truncated (e.g. brace overflow, path-budget exhaustion, or
+    /// > 8 redirects), so scoped allowlist membership fails closed.
+    pub part_actions_truncated: bool,
 }
 
 #[cfg(test)]
@@ -343,6 +345,16 @@ pub struct ReadPolicy {
     /// secret guards, `ACTION.MISSING`, or `ALWAYS_HUMAN`).
     #[serde(default, skip)]
     pub allowed_matrix_actions: std::collections::BTreeSet<String>,
+    /// True when `worktree_edits` came only from scoped matrix write keys (e.g. `fs_write_ci`)
+    /// rather than harness `edit`/`write`: shell commands still stay read-only unless every part
+    /// and target matches `allowed_matrix_actions`.
+    #[serde(default, skip)]
+    pub matrix_write_only: bool,
+    /// True only when this Brain step runs inside a managed Git worktree, allowing explicitly
+    /// allowlisted non-read-only matrix shell actions (e.g. `git.branch.create`, `deps.add`) to
+    /// execute there without ever waiving the read-only guard on the person's original checkout.
+    #[serde(default, skip)]
+    pub allow_mutating_matrix_shell: bool,
     /// The turn's last "clean at its pinned commit" answer for declared checks on a read-only
     /// turn, so one approval does not start `git` for each place that asks it.
     #[serde(default, skip)]
@@ -473,7 +485,7 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Classified {
-        let (request, reason, in_scope, out_of_time, part_action_ids) =
+        let (request, reason, in_scope, out_of_time, part_action_ids, part_actions_truncated) =
             self.classify_decision_inner(project_id, run_id, root, req);
         Classified {
             request,
@@ -481,6 +493,7 @@ impl ReadPolicy {
             in_scope,
             out_of_time,
             part_action_ids,
+            part_actions_truncated,
         }
     }
 
@@ -556,6 +569,7 @@ impl ReadPolicy {
         bool,
         Option<tamma_decide::matrix::OutOfTime>,
         Vec<String>,
+        bool,
     ) {
         #[cfg(test)]
         CLASSIFIER_RUNS.with(|n| n.set(n.get() + 1));
@@ -639,6 +653,7 @@ impl ReadPolicy {
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
         let mut part_action_ids: Vec<String> = Vec::new();
+        let mut part_actions_truncated = false;
         let mut net_target: Option<tamma_decide::matrix::NetTargetEvent> = None;
         // The guard that puts the primary action out of scope or forces a person, set wherever
         // either flag is: what [`ask_reason_of`] names when the rules ask for that reason.
@@ -1038,6 +1053,18 @@ impl ReadPolicy {
                         cls = raised;
                     }
                 }
+                part_actions_truncated |= cls.target_actions_truncated;
+                for id in &cls.target_action_ids {
+                    if !part_action_ids.iter().any(|existing| existing == id) {
+                        part_action_ids.push(id.clone());
+                    }
+                }
+                if !part_action_ids
+                    .iter()
+                    .any(|existing| existing == &cls.action_id)
+                {
+                    part_action_ids.push(cls.action_id.clone());
+                }
                 let mut abs = AbstractContext::from_classification(&cls);
                 // Read-only turns (`!worktree_edits`), protected dep trees, and symlink/path-escape writes stay out-of-scope.
                 let out_of_scope = protected_dep || !in_scope();
@@ -1109,11 +1136,20 @@ impl ReadPolicy {
                         if !calls.is_empty() {
                             for call in &calls {
                                 let part = classify_call(matrix, &match_ctx, call);
-                                if !part_action_ids.contains(&part.action_id) {
-                                    part_action_ids.push(part.action_id);
+                                part_actions_truncated |= part.target_actions_truncated;
+                                for id in part
+                                    .target_action_ids
+                                    .iter()
+                                    .map(String::as_str)
+                                    .chain(std::iter::once(part.action_id.as_str()))
+                                {
+                                    if !part_action_ids.iter().any(|existing| existing == id) {
+                                        part_action_ids.push(id.to_owned());
+                                    }
                                 }
                             }
                             let rem_cls = classify_step(matrix, &match_ctx, &calls);
+                            part_actions_truncated |= rem_cls.target_actions_truncated;
                             if rem_cls.level > c.level {
                                 c = rem_cls;
                             }
@@ -1130,16 +1166,27 @@ impl ReadPolicy {
                                 path: String::new(),
                             },
                         );
+                        part_actions_truncated |= c.target_actions_truncated;
                         part_action_ids.push(c.action_id.clone());
                         c
                     } else {
                         for call in &calls {
                             let part = classify_call(matrix, &match_ctx, call);
-                            if !part_action_ids.contains(&part.action_id) {
-                                part_action_ids.push(part.action_id);
+                            part_actions_truncated |= part.target_actions_truncated;
+                            for id in part
+                                .target_action_ids
+                                .iter()
+                                .map(String::as_str)
+                                .chain(std::iter::once(part.action_id.as_str()))
+                            {
+                                if !part_action_ids.iter().any(|existing| existing == id) {
+                                    part_action_ids.push(id.to_owned());
+                                }
                             }
                         }
-                        classify_step(matrix, &match_ctx, &calls)
+                        let step_cls = classify_step(matrix, &match_ctx, &calls);
+                        part_actions_truncated |= step_cls.target_actions_truncated;
+                        step_cls
                     }
                 };
                 if protected_dep {
@@ -1237,9 +1284,15 @@ impl ReadPolicy {
                 // `ACT.SANDBOX.BYPASSED` records `honored: false`). Classify the request strictly
                 // as the command it carries.
                 shape_parts = cls.part_decisions.clone();
+                part_actions_truncated |= cls.target_actions_truncated;
                 for id in shell_part_ids(&cls) {
                     if !part_action_ids.iter().any(|existing| existing == id) {
                         part_action_ids.push(id.to_owned());
+                    }
+                }
+                for id in &cls.target_action_ids {
+                    if !part_action_ids.iter().any(|existing| existing == id) {
+                        part_action_ids.push(id.clone());
                     }
                 }
                 if !part_action_ids
@@ -1253,17 +1306,20 @@ impl ReadPolicy {
                     shell_matches_allowed_matrix_actions(&cls, &self.allowed_matrix_actions);
                 shell_stays_in = shell_stays_in_folder(&cls) || matrix_shell_allowed;
                 let mut abs = AbstractContext::from_classification(&cls);
-                // A read-only turn runs a shell part that changes or runs something in the
-                // folder only as Edit would: it asks. The confirmed test command and explicitly
-                // allowlisted matrix shell actions (e.g. `git.switch.ref`, `git.commit`) still
-                // run inside the step's managed checkout.
+                // A read-only turn (or a step whose only write permission comes from matrix write
+                // keys like `fs_write_ci`, not harness `edit`/`write`) runs a shell part that
+                // changes or runs something in the folder only as Edit would: it asks. The
+                // confirmed test command and explicitly allowlisted matrix shell actions inside a
+                // managed worktree (`allow_mutating_matrix_shell`) still run.
                 let guard_failed = canonical_root.is_none()
                     || validated_cwd.is_none()
                     || !posix_shell(req)
                     || shell_guard.is_some()
                     || mutates_protected_dep;
-                let read_only_step =
-                    !self.worktree_edits && !shell_reads_only(&cls) && !matrix_shell_allowed;
+                let shell_allows_writes = self.worktree_edits && !self.matrix_write_only;
+                let read_only_step = !shell_allows_writes
+                    && !shell_reads_only(&cls)
+                    && !(matrix_shell_allowed && self.allow_mutating_matrix_shell);
                 let out_of_scope = guard_failed || read_only_step;
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
@@ -1492,6 +1548,7 @@ impl ReadPolicy {
         );
         let matrix_non_shell_in_scope = own.is_none()
             && !matches!(req.tool_name.as_str(), "Bash" | "shell")
+            && !part_actions_truncated
             && !part_action_ids.is_empty()
             && part_action_ids
                 .iter()
@@ -1543,6 +1600,7 @@ impl ReadPolicy {
             request_in_scope,
             match_ctx.out_of_time(),
             part_action_ids,
+            part_actions_truncated,
         )
     }
 
@@ -2097,7 +2155,7 @@ impl ReadPolicy {
     /// unread is all it asks about: the list names every path the call opens, and each is classed
     /// against the floor. Whatever else the floor asks about is ([`Self::floor_beyond_reading`]).
     pub(crate) fn held_beyond_reading(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        let (request, reason, _, _, _) = self.classify_decision_inner("", "", root, req);
+        let (request, reason, _, _, _, _) = self.classify_decision_inner("", "", root, req);
         let action = &request.action;
         let holds = |e: &ActionEntry| {
             !crate::env_access::is_unresolved(e)
@@ -2130,7 +2188,7 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Option<AskReason> {
-        let (request, reason, _, _, _) = self.classify_decision_inner("", "", root, req);
+        let (request, reason, _, _, _, _) = self.classify_decision_inner("", "", root, req);
         let reason = reason?;
         let soft = reason.is_soft_scope_guard();
         let action = &request.action;
@@ -3988,9 +4046,11 @@ fn shell_matches_allowed_matrix_actions(
     allowed: &std::collections::BTreeSet<String>,
 ) -> bool {
     !cls.action_missing()
+        && !cls.target_actions_truncated
         && !allowed.is_empty()
         && shell_part_ids(cls)
             .into_iter()
+            .chain(cls.target_action_ids.iter().map(String::as_str))
             .all(|id| id != SHELL_OPAQUE && id != UNKNOWN_ACTION && allowed.contains(id))
 }
 
