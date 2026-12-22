@@ -75,6 +75,11 @@ fn undelivered(
             note: Some("git_action.merged_locally_no_pr".into()),
             ..CallOutcome::default()
         },
+        Ok(CloudDelivered::DeliveredLocalReady) => CallOutcome {
+            action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Done),
+            note: Some("git_action.local_branch_ready".into()),
+            ..CallOutcome::default()
+        },
         Ok(CloudDelivered::Denied) => CallOutcome {
             action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
             ..CallOutcome::blocked("governance.denied")
@@ -117,6 +122,9 @@ struct Delivery {
     authors: Vec<tamma_providers::model_kinds::TurnAuthor>,
     verified: bool,
     approved: bool,
+    /// Set when the person (or governance) explicitly refused a delivery gate in this review
+    /// cycle; prevents any later fallback `merge` stage from landing the refused change.
+    refused: bool,
     /// With no recorded change, the worktree tree the verify gate checked (unchanged by the
     /// checks). Delivery commits only this tree.
     checked_tree: Option<String>,
@@ -652,6 +660,9 @@ Return a JSON object with:
                         .map(|(_, open)| open)
                         .unwrap_or_default();
                     delivery.approved = verdict == Some(Some(true));
+                    if delivery.approved {
+                        delivery.refused = false;
+                    }
                     // A plan this computer could not save would leave the run's tasks unverified
                     // at its completion check: the planning step fails instead of passing.
                     let mut plan_unsaved = false;
@@ -1159,6 +1170,9 @@ Return a JSON object with:
                 return CallOutcome::failed("git_action.failed");
             }
         }
+        if delivery.refused {
+            return denied("governance.denied");
+        }
         if !delivery.verified || !delivery.approved {
             return CallOutcome::blocked("git_action.requires_approval");
         }
@@ -1261,6 +1275,12 @@ Return a JSON object with:
                 return CallOutcome::blocked("git_action.requires_approval");
             };
             if key == "open_pull_request" {
+                if delivery.refused {
+                    return CallOutcome {
+                        action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
+                        ..CallOutcome::blocked("governance.denied")
+                    };
+                }
                 if !delivery.verified || !delivery.approved {
                     return CallOutcome::blocked("git_action.requires_approval");
                 }
@@ -1548,12 +1568,14 @@ impl ExactCallExecutor for DaemonExecutor {
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
             ExactCall::FileIssue(f) => return self.file_issue(ctx, f),
         };
-        // A delivery action reported `denied` leaves the review standing: the run's fallback
-        // (the local merge) delivers that same reviewed change.
-        if outcome.status != CallStatus::Succeeded
-            && outcome.action_outcome != Some(tamma_brain_client::protocol::ActionOutcome::Denied)
-        {
+        // Any unsuccessful step — including a person's `denied` refusal on push, PR, merge,
+        // commit, or review — invalidates delivery authorization so a later fallback `merge`
+        // stage can never land a change the person refused.
+        if outcome.status != CallStatus::Succeeded {
             delivery.approved = false;
+            if outcome.action_outcome == Some(tamma_brain_client::protocol::ActionOutcome::Denied) {
+                delivery.refused = true;
+            }
         }
         outcome
     }
@@ -5897,6 +5919,20 @@ mod tests {
         assert_eq!(
             local_merge_out.note.as_deref(),
             Some("git_action.merged_locally_no_pr")
+        );
+
+        let local_ready_out = undelivered(
+            &wf,
+            &row,
+            &serde_json::json!({}),
+            &mut delivery,
+            Ok(tamma_workflows::engine::CloudDelivered::DeliveredLocalReady),
+        );
+        assert_eq!(local_ready_out.status, CallStatus::Succeeded);
+        assert_eq!(local_ready_out.action_outcome, Some(ActionOutcome::Done));
+        assert_eq!(
+            local_ready_out.note.as_deref(),
+            Some("git_action.local_branch_ready")
         );
 
         let denied_out = undelivered(

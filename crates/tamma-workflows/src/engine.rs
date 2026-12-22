@@ -256,9 +256,13 @@ pub enum CloudDelivered {
     /// A `Push` stage ran in a project without a bound GitHub remote: nothing was pushed to a
     /// remote; the run continues so the next delivery step can land locally under approval.
     DeliveredNoRemote,
-    /// A `PullRequest` delivery ran in a project without a bound GitHub remote and landed via
-    /// the approved local merge gate (no pull request was opened).
+    /// A `PullRequest` delivery ran in a project without a bound GitHub remote and merged into
+    /// the base branch via the approved local merge gate (no pull request was opened).
     DeliveredLocalMerge,
+    /// A `PullRequest` delivery ran in a project without a bound GitHub remote and approved the
+    /// local merge gate, but automatic landing into the base branch was blocked (work waits on
+    /// its local branch; not merged and no pull request was opened).
+    DeliveredLocalReady,
     /// The person (or governance) declined an effect gate (push, pull request, or merge).
     /// Never falls back to a local merge.
     Denied,
@@ -9390,6 +9394,7 @@ impl Workflows {
             CloudDelivered::Delivered
                 | CloudDelivered::DeliveredNoRemote
                 | CloudDelivered::DeliveredLocalMerge
+                | CloudDelivered::DeliveredLocalReady
         ))
     }
 
@@ -9515,7 +9520,11 @@ impl Workflows {
                             && result["mode"] == "local"
                         {
                             let _ = self.note_cloud_local_merge(&wf, head, &result);
-                            return Ok(CloudDelivered::DeliveredLocalMerge);
+                            return Ok(if result["merged"] == true {
+                                CloudDelivered::DeliveredLocalMerge
+                            } else {
+                                CloudDelivered::DeliveredLocalReady
+                            });
                         }
                         previous = Some(result);
                         break;
@@ -9559,7 +9568,7 @@ impl Workflows {
         } else if let Some(msg) = result["message"].as_str().filter(|m| !m.is_empty()) {
             format!("No pull request was opened (no bound GitHub remote). {msg}")
         } else {
-            "Merged locally; no pull request was opened (no bound GitHub remote).".to_owned()
+            "Work is ready on its local branch (not merged into base); no pull request was opened (no bound GitHub remote).".to_owned()
         };
         let now = self.now();
         self.tx(|tx| {

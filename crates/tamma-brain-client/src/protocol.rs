@@ -916,6 +916,7 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "git_action.sync_conflict"
         | "git_action.no_remote"
         | "git_action.merged_locally_no_pr"
+        | "git_action.local_branch_ready"
         | "git_action.premerge_failed"
         | "mcp_tool.not_approved"
         | "git_action.no_executor"
@@ -1859,6 +1860,10 @@ mod tests {
         assert_eq!(
             receipt_reason("git_action.merged_locally_no_pr"),
             Some("git_action.merged_locally_no_pr")
+        );
+        assert_eq!(
+            receipt_reason("git_action.local_branch_ready"),
+            Some("git_action.local_branch_ready")
         );
         assert_eq!(receipt_reason("git_action.no_remote_x"), None);
         let receipt = crate::driver::build_receipt(vec![crate::driver::CallOutcome::blocked(
