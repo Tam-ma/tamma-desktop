@@ -28,6 +28,97 @@ pub const BACKLOG: &str = "backlog";
 pub const FIX_NEXT: &str = "fix_next";
 pub const MAX_TITLE_CHARS: usize = 200;
 pub const MAX_BODY_CHARS: usize = 8_000;
+/// Maximum body length accepted by Engine 12 `tracker_action` `file_issue`.
+pub const TRACKER_FILE_ISSUE_MAX_BODY_CHARS: usize = 4_000;
+/// Closed label allowlist for Engine 12 `tracker_action` `file_issue`.
+pub const TRACKER_FILE_ISSUE_LABELS: [&str; 6] = [
+    TECH_DEBT,
+    KNOWN_ISSUE,
+    "tamma:p0",
+    "tamma:p1",
+    "tamma:p2",
+    "tamma:p3",
+];
+
+/// What to file for an Engine 12 `tracker_action` `file_issue` call: required title (<= 200 chars)
+/// and body (<= 4,000 chars), plus optional labels from [`TRACKER_FILE_ISSUE_LABELS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerFileIssue {
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+}
+
+impl TrackerFileIssue {
+    /// Scrubs title and body of credentials, personal details, and local paths for posting.
+    pub fn scrubbed(&self) -> Self {
+        Self {
+            title: tamma_core::redact::scrub_for_posting(self.title.trim()),
+            body: tamma_core::redact::scrub_for_posting(&self.body),
+            labels: self.labels.clone(),
+        }
+    }
+
+    /// True iff title, body, and optional labels all satisfy the Engine 12 closed bounds.
+    pub fn is_valid(&self) -> bool {
+        let title = self.title.trim();
+        let body = self.body.trim();
+        if title.is_empty()
+            || title.chars().count() > MAX_TITLE_CHARS
+            || title.chars().any(char::is_control)
+        {
+            return false;
+        }
+        if body.is_empty()
+            || self.body.chars().count() > TRACKER_FILE_ISSUE_MAX_BODY_CHARS
+            || self
+                .body
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            return false;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        self.labels.iter().all(|label| {
+            TRACKER_FILE_ISSUE_LABELS.contains(&label.as_str()) && seen.insert(label.as_str())
+        })
+    }
+
+    /// The body as posted: the scrubbed body, then the hidden [`marker`] on its own line.
+    pub fn posted_body(&self, project_id: &str) -> String {
+        let body = self.body.trim_end();
+        let m = marker(project_id, &self.title);
+        if body.is_empty() {
+            m
+        } else {
+            format!("{body}\n\n{m}")
+        }
+    }
+
+    /// Human-readable approval prompt built from the scrubbed call on this computer.
+    pub fn approval_question(&self) -> String {
+        const PREVIEW_CHARS: usize = 300;
+        let body: String = self.body.trim().chars().take(PREVIEW_CHARS).collect();
+        let more = if self.body.trim().chars().count() > PREVIEW_CHARS {
+            "…"
+        } else {
+            ""
+        };
+        if self.labels.is_empty() {
+            format!(
+                "File the issue \"{}\"? It says: \"{body}{more}\"",
+                self.title.trim()
+            )
+        } else {
+            format!(
+                "File the issue \"{}\" ({})? It says: \"{body}{more}\"",
+                self.title.trim(),
+                self.labels.join(", ")
+            )
+        }
+    }
+}
 
 /// What to file: the `file_issue` call's own fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +297,17 @@ fn is_unsupported(e: &crate::ports::PortError) -> bool {
     e.reason.as_deref() == Some("unsupported")
 }
 
+/// The issue number from a GitHub (`acme/app#812`) or Linear (`ENG-42`) reference.
+fn number_of_tracker_ref(reference: &str) -> Option<u64> {
+    reference
+        .rsplit_once('#')
+        .or_else(|| reference.rsplit_once('-'))?
+        .1
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0 && *n <= i32::MAX as u64)
+}
+
 /// The number after `#` in a reference such as `acme/app#812`.
 fn number_of(reference: &str) -> Option<u64> {
     reference
@@ -285,6 +387,70 @@ impl Workflows {
         };
         match sources.create(&ctx, &new, command_id, confirmed) {
             Ok(filed) => match number_of(&filed.reference) {
+                Some(number) => Filing::Done {
+                    number,
+                    url: Some(filed.url).filter(|u| !u.is_empty()),
+                    reused: false,
+                    doc_location: "none",
+                },
+                None => Filing::failed("the tracker did not say which issue it filed"),
+            },
+            Err(e) if is_unsupported(&e) => Filing::Unsupported,
+            Err(e) => Filing::from_port(e),
+        }
+    }
+
+    /// Files an Engine 12 `tracker_action` `file_issue` call in the project's configured tracker,
+    /// reusing an open own-marked filing when a kind label (`tech-debt` or `known-issue`) is
+    /// present and returning the real tracker result (`Done` / `Unsupported` / `Failed`).
+    pub fn file_tracker_issue(
+        &self,
+        project_id: &str,
+        issue: &TrackerFileIssue,
+        command_id: &str,
+        confirmed: bool,
+    ) -> Filing {
+        if !issue.is_valid() {
+            return Filing::failed("the file_issue call is outside its closed values");
+        }
+        let issue = issue.scrubbed();
+        if !issue.is_valid() {
+            return Filing::failed("the file_issue call is outside its closed values");
+        }
+        let ctx = match self.triage_ctx(project_id) {
+            Ok(ctx) => ctx,
+            Err(e) => return Filing::failed(e.to_string()),
+        };
+        let sources = self.issue_sources();
+        let m = marker(project_id, &issue.title);
+        if let Some(kind_label) = issue
+            .labels
+            .iter()
+            .find(|l| matches!(l.as_str(), TECH_DEBT | KNOWN_ISSUE))
+        {
+            match sources.find_own_marked(&ctx, kind_label, &m) {
+                Ok((_, Some(found))) => {
+                    return Filing::Done {
+                        number: found.number,
+                        url: found.url,
+                        reused: true,
+                        doc_location: "none",
+                    };
+                }
+                Ok((_, None)) => {}
+                Err(e) if is_unsupported(&e) => {}
+                Err(e) => return Filing::from_port(e),
+            }
+        }
+        let new = NewIssue {
+            title: issue.title.clone(),
+            body: issue.posted_body(project_id),
+            labels: issue.labels.clone(),
+            parent: None,
+            source_alert: None,
+        };
+        match sources.create(&ctx, &new, command_id, confirmed) {
+            Ok(filed) => match number_of_tracker_ref(&filed.reference) {
                 Some(number) => Filing::Done {
                     number,
                     url: Some(filed.url).filter(|u| !u.is_empty()),

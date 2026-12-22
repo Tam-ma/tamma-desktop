@@ -480,6 +480,10 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
 pub struct ChildRun {
     pub outcome: ChildOutcome,
     pub completion_proof: String,
+    /// True when the child stopped because the person chose to cancel it (`status::CANCELLED`),
+    /// while still reporting `ChildOutcome::Halted` on the Brain wire so the parent cell can
+    /// propagate `HaltCode::Cancelled`.
+    pub cancelled: bool,
 }
 
 /// The call executed when a directive carries no `exact_calls`: one role turn.
@@ -872,6 +876,9 @@ impl RunOutcome {
         match self {
             RunOutcome::Completed { .. } => status::COMPLETED,
             RunOutcome::Escalated { .. } => status::ESCALATED,
+            RunOutcome::Halted { code, .. } if code == HaltCode::Cancelled.as_str() => {
+                status::CANCELLED
+            }
             RunOutcome::Halted { .. } => status::HALTED,
             RunOutcome::Cancelled => status::CANCELLED,
             RunOutcome::Interrupted => status::INTERRUPTED,
@@ -1614,11 +1621,22 @@ impl RemoteRunDriver {
                     });
                 }
                 Decision::Halt(h) => {
-                    let message = clip(&h.message, 500);
+                    let is_cancelled = h.code == HaltCode::Cancelled;
+                    let trimmed = h.message.trim();
+                    let message = if is_cancelled && trimmed.is_empty() {
+                        "Stopped by you.".to_owned()
+                    } else {
+                        clip(&h.message, 500)
+                    };
+                    let run_status = if is_cancelled {
+                        status::CANCELLED
+                    } else {
+                        status::HALTED
+                    };
                     self.store.update_run(
                         run_id,
                         &RunUpdate {
-                            status: Some(status::HALTED),
+                            status: Some(run_status),
                             run_token: Some(&run_token),
                             escalation: Some((h.code.as_str(), &message)),
                             ..Default::default()
@@ -1678,10 +1696,14 @@ impl RemoteRunDriver {
                         .map_err(|_| {
                             BrainClientError::Protocol("the child run stopped".into())
                         })??;
-                let st = match ran.outcome {
-                    ChildOutcome::Completed => status::COMPLETED,
-                    ChildOutcome::Escalated => status::ESCALATED,
-                    ChildOutcome::Halted => status::HALTED,
+                let st = if ran.cancelled {
+                    status::CANCELLED
+                } else {
+                    match ran.outcome {
+                        ChildOutcome::Completed => status::COMPLETED,
+                        ChildOutcome::Escalated => status::ESCALATED,
+                        ChildOutcome::Halted => status::HALTED,
+                    }
                 };
                 self.store.update_run(
                     &child_id,
