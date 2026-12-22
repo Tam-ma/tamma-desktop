@@ -2717,35 +2717,33 @@ impl Workflows {
                 });
             }
             // When the person approves requirements that carry `## Open points` with explicit
-            // answer text (card note or a substantive chat reply beyond bare approval phrasing),
-            // record those points as settled so the subsequent `open_points` gate never asks the
-            // person a second time.
+            // person-authored answer text (verified chat `person_words` on forwarded chat
+            // approvals, or direct card `note` when there is no forwarded chat message), record
+            // ONLY the points that text actually addresses so unanswered points stay open.
             if row.stage == APPROVE
                 && choice == policy::CHOICE_APPROVE
                 && !automated_only
                 && crate::open_points::may_answer(by)
             {
-                let answer_text = approve_note
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        person_words
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| is_substantive_open_point_answer(s))
-                    });
+                let answer_text = if person_words.is_some() {
+                    person_words
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| is_substantive_open_point_answer(s))
+                } else {
+                    approve_note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| is_substantive_open_point_answer(s))
+                };
                 if let (Some(work_id), Some(doc), Some(ans)) = (
                     row.work_workflow_id.as_deref(),
                     data.document.as_deref(),
                     answer_text,
                 ) {
                     let open = stages::open_points(doc);
-                    if !open.is_empty() {
-                        let pairs: Vec<(String, String)> = open
-                            .into_iter()
-                            .map(|p| (p, ans.to_owned()))
-                            .collect();
+                    let pairs = settled_open_points_from_reply(&open, ans);
+                    if !pairs.is_empty() {
                         crate::open_points::record_settled_points(tx, work_id, &pairs)?;
                     }
                 }
@@ -3759,10 +3757,10 @@ fn release_work(tx: &Connection, row: &RequirementsRunRow, work: &str, now: &str
     Ok(())
 }
 
-/// Returns true when a person's chat approval message contains substantive answer wording
-/// beyond bare approval phrasing (e.g. `"Approve with both choices"` or `"Approve — use
-/// original series order"`), so generic `"Yes, approve these requirements"` never falsely marks
-/// unanswered `## Open points` as settled.
+/// Returns true when a person's approval text contains substantive answer wording beyond bare
+/// approval phrasing (e.g. `"Approve with both choices"` or `"Approve: use original series
+/// order"`), so generic `"Yes, approve these requirements"`, `"Agreed"`, `"Looks good to me"`,
+/// or bare Arabic `"موافق"` never falsely marks unanswered `## Open points` as settled.
 fn is_substantive_open_point_answer(text: &str) -> bool {
     const FILLER: &[&str] = &[
         "yes",
@@ -3780,12 +3778,16 @@ fn is_substantive_open_point_answer(text: &str) -> bool {
         "now",
         "i",
         "we",
+        "to",
+        "me",
         "approve",
         "approved",
         "accept",
         "accepted",
         "confirm",
         "confirmed",
+        "agreed",
+        "agree",
         "looks",
         "good",
         "fine",
@@ -3808,11 +3810,74 @@ fn is_substantive_open_point_answer(text: &str) -> bool {
         "thanks",
         "thank",
         "you",
+        "موافق",
+        "أوافق",
+        "اعتمد",
+        "نعم",
     ];
     text.split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .map(|w| w.trim_matches('\'').to_ascii_lowercase())
+        .map(|w| w.trim_matches('\'').to_lowercase())
         .filter(|w| !w.is_empty())
         .any(|w| !FILLER.contains(&w.as_str()))
+}
+
+/// Maps a substantive approval reply onto ONLY the open points it actually settles:
+/// - Single open point: settled by any substantive reply.
+/// - Multiple open points:
+///   1. Explicit all-points settlement (`"both choices"` / `"both options"` / `"both points"`
+///      when there are 2 points, or `"all choices"` / `"all options"` / `"all open points"` /
+///      `"all defaults"` for any count).
+///   2. Otherwise, settle ONLY the specific open points that share distinctive topic keywords
+///      with the reply, leaving every unaddressed open point open for the person.
+fn settled_open_points_from_reply(open: &[String], text: &str) -> Vec<(String, String)> {
+    if open.is_empty() || !is_substantive_open_point_answer(text) {
+        return Vec::new();
+    }
+    if open.len() == 1 {
+        return vec![(open[0].clone(), text.to_owned())];
+    }
+    let lower = text.to_lowercase();
+    let settles_all = [
+        "all choices",
+        "all options",
+        "all open points",
+        "all points",
+        "all defaults",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+        || (open.len() == 2
+            && [
+                "both choices",
+                "both options",
+                "both points",
+                "both defaults",
+            ]
+            .iter()
+            .any(|p| lower.contains(p)));
+    if settles_all {
+        return open.iter().map(|p| (p.clone(), text.to_owned())).collect();
+    }
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "from", "into", "should", "must", "would",
+        "could", "which", "what", "when", "where", "after", "before", "have", "been", "already",
+        "does", "will", "only", "also", "other", "their", "there", "these", "those", "such", "use",
+        "using", "approve", "approved", "yes", "please",
+    ];
+    let tokens = |s: &str| -> std::collections::BTreeSet<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .map(str::to_lowercase)
+            .filter(|w| w.len() >= 4 && !STOP.contains(&w.as_str()))
+            .collect()
+    };
+    let reply_tokens = tokens(text);
+    open.iter()
+        .filter(|point| {
+            let pt = tokens(point);
+            pt.iter().any(|tok| reply_tokens.contains(tok))
+        })
+        .map(|p| (p.clone(), text.to_owned()))
+        .collect()
 }
 
 /// A new requirements run id.

@@ -7189,6 +7189,15 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
         ("who-approved", "Who approved this"),
         ("other-proposal", "I approve the other proposal"),
         ("cross-action-file-issue", "file the issue"),
+        (
+            "approve-colon-file-issue",
+            "Approve: file the issue instead",
+        ),
+        (
+            "approve-with-reservations",
+            "Approve with reservations, but wait",
+        ),
+        ("approve-not-these", "Approve: not these requirements"),
     ] {
         tamma_says(&h, "Ack.", vec![]);
         let unrelated_id = person_says(&wf, unrelated_text)["message_id"]
@@ -7492,43 +7501,108 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
         "settled open points must NOT open a duplicate 'Open points in the requirements' card"
     );
 
-    // Case 2: Bare approval phrasing ("Yes, approve these requirements") does NOT falsely settle
-    // unanswered open points, so the `open_points` card asks them once.
-    let h2 = Harness::new();
-    let model2 = Model::new();
-    let wf2 = open(&h2, &model2, None, 3);
-    set_dial(&wf2, 75);
-    wf2.set_waker(Arc::new(|_, _| {}));
-    model2.push("write", roombook_doc());
-    let (work2, run2) = start(&wf2, "Let users move a room booking or recurring series");
-    assert!(get(&wf2, &run2)["held_for"].is_null());
+    // Case 2: Bare approval phrasing (including "Yes, approve these requirements", "Agreed",
+    // "Looks good to me", and bare Arabic "موافق") MUST NOT settle unanswered open points even
+    // when the Orchestrator tries to attach a `note`.
+    for bare_phrase in [
+        "Yes, approve these requirements",
+        "Agreed",
+        "Looks good to me",
+        "موافق",
+    ] {
+        let h2 = Harness::new();
+        let model2 = Model::new();
+        let wf2 = open(&h2, &model2, None, 3);
+        set_dial(&wf2, 75);
+        wf2.set_waker(Arc::new(|_, _| {}));
+        model2.push("write", roombook_doc());
+        let (work2, run2) = start(&wf2, "Let users move a room booking or recurring series");
+        assert!(get(&wf2, &run2)["held_for"].is_null());
 
-    tamma_says(&h2, "Recording approval.", vec![]);
-    let bare_id = person_says(&wf2, "Yes, approve these requirements")["message_id"]
+        tamma_says(&h2, "Recording approval.", vec![]);
+        let bare_id = person_says(&wf2, bare_phrase)["message_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        tamma_says(
+            &h2,
+            "Approving.",
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({
+                    "workflow_id": work2,
+                    "choice": "approve",
+                    "note": "Orchestrator invented note for both choices",
+                    "person_message_id": bare_id
+                }),
+            }],
+        );
+        tamma_says(&h2, "Approved.", vec![]);
+        let bare_res = person_says(&wf2, "Ok");
+        assert_eq!(
+            bare_res["tool_results"][0]["status"], "completed",
+            "phrase {bare_phrase:?}: {bare_res}"
+        );
+        let task = open_points_task(&wf2, &work2);
+        assert_eq!(
+            task["title"], "Open points in the requirements",
+            "bare approval phrasing ({bare_phrase:?}) must not settle unanswered open points"
+        );
+        assert_eq!(
+            task["subject"]["questions"].as_array().unwrap().len(),
+            2,
+            "both unanswered points must remain open for bare phrase {bare_phrase:?}: {task}"
+        );
+    }
+
+    // Case 3: Partial answer addressing ONLY question #1 settles question #1 while keeping
+    // unanswered question #2 open on the `open_points` card.
+    let h3 = Harness::new();
+    let model3 = Model::new();
+    let wf3 = open(&h3, &model3, None, 3);
+    set_dial(&wf3, 75);
+    wf3.set_waker(Arc::new(|_, _| {}));
+    model3.push("write", roombook_doc());
+    let (work3, _run3) = start(&wf3, "Let users move a room booking or recurring series");
+    tamma_says(&h3, "Recording approval.", vec![]);
+    let partial_id = person_says(
+        &wf3,
+        "Approve: use the original series order for already moved occurrences.",
+    )["message_id"]
         .as_str()
         .unwrap()
         .to_owned();
     tamma_says(
-        &h2,
-        "Approving.",
+        &h3,
+        "Approving with partial answer.",
         vec![ToolCall {
             tool: "workflow.answer".into(),
             args: json!({
-                "workflow_id": work2,
+                "workflow_id": work3,
                 "choice": "approve",
-                "person_message_id": bare_id
+                "person_message_id": partial_id
             }),
         }],
     );
-    tamma_says(&h2, "Approved.", vec![]);
-    let bare_res = person_says(&wf2, "Ok");
+    tamma_says(&h3, "Approved.", vec![]);
+    let partial_res = person_says(&wf3, "Ok");
     assert_eq!(
-        bare_res["tool_results"][0]["status"], "completed",
-        "{bare_res}"
+        partial_res["tool_results"][0]["status"], "completed",
+        "{partial_res}"
     );
+    let partial_task = open_points_task(&wf3, &work3);
+    assert_eq!(partial_task["title"], "Open points in the requirements");
+    let remaining = partial_task["subject"]["questions"].as_array().unwrap();
     assert_eq!(
-        open_points_task(&wf2, &work2)["title"],
-        "Open points in the requirements",
-        "bare approval phrasing must not falsely settle unanswered open points"
+        remaining.len(),
+        1,
+        "only the unanswered second open point should remain open: {partial_task}"
+    );
+    assert!(
+        remaining[0]["question"]
+            .as_str()
+            .unwrap()
+            .contains("calendar client"),
+        "expected unanswered calendar-client point to remain open: {remaining:?}"
     );
 }

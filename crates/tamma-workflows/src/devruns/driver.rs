@@ -2620,18 +2620,26 @@ impl Workflows {
             (source, None) => source.to_owned(),
         };
         facts.last_test_source = Some(source.clone());
-        if out.passed() {
-            // Recompute after running in case the test command wrote tracked/untracked files.
-            let after_fp = git
-                .and_then(|g| trusted::worktree_code_fingerprint(g, root))
-                .or(fp);
-            facts.cached_test_run = after_fp.map(|after_fp| store::CachedCommandRun {
-                worktree_sha256: after_fp,
-                command: c,
-                outcome: out.clone(),
-                report: out.report.as_deref().cloned(),
-                test_source: Some(source),
-            });
+        // Cache only when:
+        // 1. The command passed;
+        // 2. Both pre-run and post-run worktree fingerprints succeeded and are identical (so a
+        //    command that mutated files during execution never stamps the post-mutation tree as
+        //    tested, and a failed recomputation never falls back to a stale fingerprint); and
+        // 3. Complete measurement data survives persistence (no truncated heuristic `full_output`
+        //    without a structured `RunnerReport`).
+        let lossless = out.full_output.is_none() || out.report.is_some();
+        if out.passed() && lossless {
+            let after_fp = git.and_then(|g| trusted::worktree_code_fingerprint(g, root));
+            facts.cached_test_run = match (fp, after_fp) {
+                (Some(before), Some(after)) if before == after => Some(store::CachedCommandRun {
+                    worktree_sha256: after,
+                    command: c,
+                    outcome: out.clone(),
+                    report: out.report.as_deref().cloned(),
+                    test_source: Some(source),
+                }),
+                _ => None,
+            };
         } else {
             facts.cached_test_run = None;
         }
@@ -5188,20 +5196,23 @@ impl Workflows {
                                 if let (Some(cmd), Some(o)) =
                                     (facts.lint_command.as_ref(), out.as_ref())
                                 {
-                                    if !cmd.is_empty() && o.passed() {
-                                        let after_fp = git
-                                            .and_then(|g| {
-                                                trusted::worktree_code_fingerprint(g, root)
-                                            })
-                                            .or(lint_fp);
-                                        facts.cached_lint_run =
-                                            after_fp.map(|after_fp| store::CachedCommandRun {
-                                                worktree_sha256: after_fp,
-                                                command: cmd.clone(),
-                                                outcome: o.clone(),
-                                                report: None,
-                                                test_source: None,
-                                            });
+                                    let lossless = o.full_output.is_none();
+                                    if !cmd.is_empty() && o.passed() && lossless {
+                                        let after_fp = git.and_then(|g| {
+                                            trusted::worktree_code_fingerprint(g, root)
+                                        });
+                                        facts.cached_lint_run = match (lint_fp, after_fp) {
+                                            (Some(before), Some(after)) if before == after => {
+                                                Some(store::CachedCommandRun {
+                                                    worktree_sha256: after,
+                                                    command: cmd.clone(),
+                                                    outcome: o.clone(),
+                                                    report: None,
+                                                    test_source: None,
+                                                })
+                                            }
+                                            _ => None,
+                                        };
                                     } else {
                                         facts.cached_lint_run = None;
                                     }

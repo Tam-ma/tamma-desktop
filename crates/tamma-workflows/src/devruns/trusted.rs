@@ -1938,9 +1938,10 @@ pub fn dirty_files(git: &tamma_git::Git, root: &Path) -> Vec<(String, String)> {
 }
 
 /// Deterministic SHA-256 fingerprint of the entire worktree state (`HEAD` OID + every staged,
-/// unstaged, and untracked non-ignored file's status and bytes). Returns `None` (fail closed)
-/// if `git` fails, a nested repository has changes, or a dirty file cannot be read cleanly, so
-/// callers re-run checks instead of reusing a stale result.
+/// unstaged, and untracked non-ignored file's status, native path bytes, executable mode bit,
+/// and contents/symlink target bytes). Returns `None` (fail closed) if `git` fails, a nested
+/// repository has changes, a path cannot be represented natively, or a dirty file cannot be
+/// read cleanly, so callers re-run checks instead of reusing a stale result.
 pub fn worktree_code_fingerprint(git: &tamma_git::Git, root: &Path) -> Option<String> {
     let head = git
         .cmd(root)
@@ -1967,34 +1968,53 @@ pub fn worktree_code_fingerprint(git: &tamma_git::Git, root: &Path) -> Option<St
     if !tamma_git::nested::changed(git, root, true).ok()?.is_empty() {
         return None;
     }
-    let mut entries: Vec<(String, String, String)> = Vec::new();
+    let mut entries: Vec<(Vec<u8>, [u8; 2], String)> = Vec::new();
     for entry in status.stdout.split(|b| *b == 0).filter(|e| e.len() > 3) {
-        let code = String::from_utf8_lossy(&entry[..2]).into_owned();
-        let path = String::from_utf8_lossy(&entry[3..]).into_owned();
-        let full = root.join(&path);
+        let code = [entry[0], entry[1]];
+        let path_bytes = &entry[3..];
+        #[cfg(unix)]
+        let rel_path = {
+            use std::os::unix::ffi::OsStrExt;
+            Path::new(std::ffi::OsStr::from_bytes(path_bytes))
+        };
+        #[cfg(not(unix))]
+        let rel_path = Path::new(std::str::from_utf8(path_bytes).ok()?);
+        let full = root.join(rel_path);
         let file_hash = match std::fs::symlink_metadata(&full) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 let target = std::fs::read_link(&full).ok()?;
                 format!(
                     "symlink:{}",
-                    sha256_hex(target.to_string_lossy().as_bytes())
+                    sha256_hex(target.as_os_str().as_encoded_bytes())
                 )
             }
-            Ok(meta) if meta.is_file() => sha256_hex(&std::fs::read(&full).ok()?),
+            Ok(meta) if meta.is_file() => {
+                #[cfg(unix)]
+                let exec_bits = {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.permissions().mode() & 0o111
+                };
+                #[cfg(not(unix))]
+                let exec_bits = 0u32;
+                format!(
+                    "file:{exec_bits:03o}:{}",
+                    sha256_hex(&std::fs::read(&full).ok()?)
+                )
+            }
             Ok(_) => return None,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => "deleted".to_owned(),
             Err(_) => return None,
         };
-        entries.push((path, code, file_hash));
+        entries.push((path_bytes.to_vec(), code, file_hash));
     }
     entries.sort();
     let mut material = Vec::new();
     material.extend_from_slice(head.stdout.trim_ascii());
     material.push(0);
     for (path, code, hash) in entries {
-        material.extend_from_slice(code.as_bytes());
+        material.extend_from_slice(&code);
         material.push(0);
-        material.extend_from_slice(path.as_bytes());
+        material.extend_from_slice(&path);
         material.push(0);
         material.extend_from_slice(hash.as_bytes());
         material.push(0);
@@ -9884,6 +9904,46 @@ test('dynamic ' + suffix, () => {});
         assert!(d.names.contains("plain title"), "{d:?}");
         assert!(d.templates.contains("case ${currency}"), "{d:?}");
         assert!(!d.names.contains("dynamic"), "{d:?}");
+    }
+
+    #[test]
+    fn worktree_code_fingerprint_tracks_content_untracked_files_and_exec_bit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        let run_git = |args: &[&str]| {
+            let out = git.cmd(tmp.path()).args(args).run().unwrap();
+            assert_eq!(out.code, Some(0), "git {args:?}: {:?}", out.stderr);
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(tmp.path().join("run.sh"), "#!/bin/sh\necho v1\n").unwrap();
+        run_git(&["add", "run.sh"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let fp_clean = worktree_code_fingerprint(&git, tmp.path()).expect("clean fp");
+        std::fs::write(tmp.path().join("run.sh"), "#!/bin/sh\necho v2\n").unwrap();
+        let fp_mod = worktree_code_fingerprint(&git, tmp.path()).expect("modified fp");
+        assert_ne!(fp_clean, fp_mod);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = tmp.path().join("run.sh");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let fp_exec = worktree_code_fingerprint(&git, tmp.path()).expect("exec fp");
+            assert_ne!(
+                fp_mod, fp_exec,
+                "changing executable bit on an already-modified script must change fingerprint"
+            );
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let fp_no_exec = worktree_code_fingerprint(&git, tmp.path()).expect("no-exec fp");
+            assert_eq!(fp_no_exec, fp_mod);
+        }
+
+        std::fs::write(tmp.path().join("extra.txt"), "hello\n").unwrap();
+        let fp_untracked = worktree_code_fingerprint(&git, tmp.path()).expect("untracked fp");
+        assert_ne!(fp_mod, fp_untracked);
     }
 }
 

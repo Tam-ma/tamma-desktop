@@ -5336,18 +5336,38 @@ fn fake_broker_auto_detected_preview_script_runs_at_default_dial_75_and_gates_at
         )
         .unwrap();
     let id_default = s_default["workflow_id"].as_str().unwrap().to_owned();
-    let tasks_default = wf_default
-        .task_inbox(json!({"workflow_id": id_default}))
-        .unwrap();
-    let preview_tasks: Vec<_> = tasks_default["tasks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|t| t["action_key"] == ACTION_PREVIEW_COMMAND)
-        .collect();
+    // Advance through any non-preview gates (plan, etc.) until `visual_verify` finishes; it must
+    // NEVER open a consent gate for `ACTION_PREVIEW_COMMAND` at default dial 75.
+    for _ in 0..8 {
+        let st_default = status(&wf_default, &id_default);
+        if st_default["outputs"]
+            .get("visual_verify")
+            .is_some_and(|v| !v.is_null())
+        {
+            break;
+        }
+        let t = pending_task(&wf_default, &id_default);
+        assert_ne!(
+            t["action_key"], ACTION_PREVIEW_COMMAND,
+            "auto-detected preview command must NOT ask at default dial 75: {t}"
+        );
+        if t["task_id"].is_null() {
+            break;
+        }
+        let _ = respond(&wf_default, &t, "accept", json!({}));
+    }
+    let st_default = status(&wf_default, &id_default);
+    let vv_default = &st_default["outputs"]["visual_verify"];
+    assert_eq!(
+        vv_default["skipped"], false,
+        "visual_verify must have executed without asking for preview consent at default dial 75: {vv_default}"
+    );
     assert!(
-        preview_tasks.is_empty(),
-        "auto-detected preview command must NOT ask at default dial 75: {preview_tasks:?}"
+        !h_default
+            .events_of("TASK.GATE.OPENED")
+            .iter()
+            .any(|e| e["action_key"] == ACTION_PREVIEW_COMMAND),
+        "no preview-command gate may open at default dial 75"
     );
 
     // At dial 40 (below `process.server` level 45), unconfirmed scripts still pause for consent.

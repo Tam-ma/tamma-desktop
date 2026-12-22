@@ -15066,7 +15066,22 @@ fn unchanged_worktree_reuses_recorded_test_and_lint_results_and_reruns_after_edi
         coding::REFACTOR,
         json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
     );
-    // Verify #1 makes NO edits -> reuses GREEN's test pass, runs lint ONCE.
+    // Verify #1 makes NO edits -> reuses GREEN's test pass, runs lint ONCE, then replies blocked
+    // so VERIFY #2 runs on the exact same unchanged worktree and MUST hit the lint cache!
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "blocked", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+            {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
+            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
+        ]}),
+    );
+    // Verify #1b on the exact same unchanged worktree -> reuses BOTH test pass AND lint pass!
     f.agent.on(
         Kind::Coding,
         coding::VERIFY,
@@ -15160,8 +15175,18 @@ fn unchanged_worktree_reuses_recorded_test_and_lint_results_and_reruns_after_edi
         test_runs, 4,
         "expected exactly 4 test runs (baseline, red, green #1, green #2) with zero redundant refactor/verify/self_review reruns; got {ran:?}"
     );
+    let verify_calls = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::VERIFY)
+        .count();
+    assert_eq!(
+        verify_calls, 3,
+        "expected 3 verify turns (verify #1 blocked, verify #1b lint cache hit, verify #2 after edit)"
+    );
     assert_eq!(
         lint_runs, 2,
-        "expected exactly 2 lint runs (once per distinct worktree code fingerprint); got {ran:?}"
+        "expected exactly 2 lint runs across 3 verify turns (verify #1b must hit the lint cache); got {ran:?}"
     );
 }
