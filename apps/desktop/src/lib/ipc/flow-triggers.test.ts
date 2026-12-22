@@ -9,12 +9,17 @@ it("every trigger in the engine's catalog is accounted for by Desktop, the daemo
   const path = resolve(process.cwd(), "../../crates/tamma-workflows/flows/flow-catalog.v1.json");
   const catalog = JSON.parse(readFileSync(path, "utf8")) as { triggers: { id: string }[] };
   const daemon = ["project-added"];
-  // Fired by the engine (`run-ended`, `thread-checkout`), or reserved for follow-up wiring
-  // (`workflow-checkout` waits for #954b; `chat-request` and `overview-request` wait for #967b).
+  // Engine triggers (`thread-checkout`, `run-ended`, `load-leftovers`), `stop_on` values
+  // (`heavy-hold`), or triggers reserved for follow-up wiring (`workflow-checkout` waits for
+  // #954b; `chat-request` and `overview-request` wait for #967b; `status-request` waits for
+  // #966b).
   const engine = [
     "chat-request",
+    "heavy-hold",
+    "load-leftovers",
     "overview-request",
     "run-ended",
+    "status-request",
     "thread-checkout",
     "workflow-checkout",
   ];

@@ -330,6 +330,7 @@ impl FlowStore {
                 }),
             }
         }
+        crate::shared_flows::refuse_cycles(&mut out.loaded);
         out
     }
 

@@ -13,7 +13,17 @@ use tokio_util::sync::CancellationToken;
 
 /// A Node project (no build script) and a run whose confirmed checks are `test` and `lint`.
 async fn verify(params: Value, checks: &[&str]) -> (CallOutcome, bool, String) {
+    verify_in(params, checks, |_| {}).await.0
+}
+
+/// As [`verify`], with `before` run on the daemon's workflows first; also gives the worktree.
+async fn verify_in(
+    params: Value,
+    checks: &[&str],
+    before: impl FnOnce(&tamma_workflows::Workflows),
+) -> ((CallOutcome, bool, String), tempfile::TempDir) {
     let w = world().await;
+    before(&w.wf);
     let base = w.executor("acme/gridcalc#9");
     let mut row = base.workflow.clone().unwrap();
     for (key, value) in params.as_object().unwrap() {
@@ -71,7 +81,7 @@ async fn verify(params: Value, checks: &[&str]) -> (CallOutcome, bool, String) {
         .map(|a| String::from_utf8_lossy(&a.bytes).into_owned())
         .unwrap_or_default();
     let verified = exec.delivery.lock().unwrap().verified;
-    (outcome, verified, report)
+    ((outcome, verified, report), tmp)
 }
 
 fn node_checks(test: &[&str]) -> Value {
@@ -175,4 +185,126 @@ async fn a_gate_that_ran_no_check_blocks() {
         (CallStatus::Blocked, Some("verify_gate.nothing_ran"))
     );
     assert!(!verified);
+}
+
+/// A machine whose free memory is always `available_mb`.
+#[derive(Debug)]
+struct Memory(u64);
+
+impl tamma_workflows::machine::LoadSource for Memory {
+    fn read(
+        &self,
+        volumes: &[(tamma_workflows::machine::VolumeRole, std::path::PathBuf)],
+        _processes: tamma_workflows::machine::ProcessAsk,
+    ) -> tamma_workflows::machine::LoadReading {
+        const MB: u64 = 1024 * 1024;
+        tamma_workflows::machine::LoadReading {
+            cpus: 8,
+            cpu_share: Ok(10.0),
+            load_1m: Ok(0.5),
+            memory: Ok(tamma_workflows::machine::Memory {
+                total_bytes: 16_384 * MB,
+                available_bytes: self.0 * MB,
+            }),
+            volumes: volumes
+                .iter()
+                .map(|(role, _)| {
+                    let free = tamma_workflows::machine::VolumeFree {
+                        free_bytes: 100_000 * MB,
+                        total_bytes: 500_000 * MB,
+                    };
+                    (*role, Ok(free))
+                })
+                .collect(),
+            busiest: Ok(Vec::new()),
+        }
+    }
+}
+
+/// A sample load check written for this test: under 1 GiB free the step fails
+/// after the shortest wait the code allows.
+const SAMPLE_CHECK: &str = r#"{
+  "id": "machine.load.check",
+  "version": "1.0.0",
+  "requires": {"engine": ">=2", "flows": {"project.processes.stop": "^1.0"}},
+  "title": "Sample load check",
+  "description": "A test sample.",
+  "triggers": {"person-request": {}},
+  "stages": [
+    {"kind": "action", "stage_id": "read", "action": "load.read",
+     "params": {"top_processes": 1, "volumes": ["tamma_home"], "read_timeout_ms": 1000,
+                "cpu_window_ms": 60000}},
+    {"kind": "action", "stage_id": "judge", "action": "load.judge",
+     "params": {"max_load_per_cpu": 4, "max_cpu_percent": 90, "min_free_memory_mb": 1024, "min_free_disk_mb": 1024,
+                "max_heavy_steps": 4,
+                "heavy": {"test_run": {"max": 4}, "build": {"max": 4},
+                          "mutation_run": {"max": 4}, "browser": {"max": 4}},
+                "checks": {"tests": "test_run"},
+                "queue_wait_ms": 1000, "recheck_ms": 250,
+                "on_unknown": {"cpu": "proceed", "memory": "proceed", "disk": "proceed"},
+                "on_timeout": {"cpu": "proceed", "memory": "fail", "disk": "proceed",
+                               "heavy_steps": "proceed"}}},
+    {"kind": "action", "stage_id": "leftovers", "action": "load.leftovers",
+     "params": {"flow": "project.processes.stop", "stop_on": []}},
+    {"kind": "action", "stage_id": "report", "action": "load.report", "params": {}}
+  ]
+}"#;
+
+fn gated(available_mb: u64) -> impl FnOnce(&tamma_workflows::Workflows) {
+    move |wf| {
+        let flows = tamma_workflows::shared_flows::load(&[("machine.load.check", SAMPLE_CHECK)]);
+        assert!(flows.broken.is_empty(), "{:?}", flows.broken);
+        wf.set_shared_flows(flows);
+        wf.set_load_gate(Arc::new(Memory(available_mb)));
+    }
+}
+
+/// #959: the brain's project checks are heavy steps. On a machine the load flow finds too
+/// busy, the check never starts and the gate fails the step with its code; on a calm one the
+/// same check runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_check_waits_for_the_load_gate_like_any_heavy_step() {
+    let touch = ["touch", "check-ran"];
+    let ((outcome, verified, report), wt) =
+        verify_in(node_checks(&touch), &["test", "lint"], gated(10)).await;
+    assert_eq!(
+        (outcome.status, outcome.note.as_deref()),
+        // The check did not run: no failed tests, so no turn to fix them (#966 review, item 5).
+        (CallStatus::Blocked, Some("verify_gate.load_gate")),
+        "{report}"
+    );
+    assert!(!verified);
+    assert!(
+        !wt.path().join("check-ran").exists(),
+        "a held check never starts"
+    );
+
+    let ((outcome, verified, report), wt) =
+        verify_in(node_checks(&touch), &["test", "lint"], gated(8_192)).await;
+    assert_eq!(outcome.status, CallStatus::Succeeded, "{report}");
+    assert!(verified, "{report}");
+    assert!(
+        wt.path().join("check-ran").exists(),
+        "a calm machine runs the check"
+    );
+}
+
+/// #966 review, item 5: a check the gate turned away because Tamma is stopping did not run and
+/// did not fail: the step says Tamma is stopping, so the driver sends no receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_check_the_closing_gate_turned_away_says_tamma_is_stopping() {
+    let touch = ["touch", "check-ran"];
+    let ((outcome, verified, report), wt) =
+        verify_in(node_checks(&touch), &["test", "lint"], |wf| {
+            gated(8_192)(wf);
+            wf.close_load_gate();
+        })
+        .await;
+    assert_eq!(
+        (outcome.status, outcome.note.as_deref()),
+        (CallStatus::Failed, Some(tamma_brain_client::STOPPING)),
+        "{report}"
+    );
+    assert!(!verified);
+    assert!(!wt.path().join("check-ran").exists());
 }

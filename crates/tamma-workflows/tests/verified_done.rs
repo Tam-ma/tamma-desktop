@@ -11,7 +11,7 @@ mod common;
 use std::path::Path;
 use std::sync::Arc;
 
-use common::{git, Harness, LocalMergeForge};
+use common::{git, ClosingMachine, Harness, LocalMergeForge};
 use serde_json::{json, Value};
 use tamma_workflows::ports::{
     Agent, AgentOutput, AgentRequest, ChatModel, ChatReply, ChatRequest, ImplementPhase, PortError,
@@ -184,7 +184,20 @@ fn start(h: &Harness, wf: &Workflows, repo: &Path, s: Start<'_>) -> Value {
         if task["subject"]["kind"] == "not_done" {
             break;
         }
-        common::respond(wf, &task, "accept", json!({}));
+        let answer = json!({
+            "task_id": task["task_id"],
+            "expected_revision": task["revision"],
+            "command_id": format!("cmd-{}-accept", task["task_id"].as_str().unwrap()),
+            "response": "accept",
+        });
+        // A shutdown that stops the run on the way says so to the answer: the run is left for
+        // the restart, and its status says how it stands.
+        match wf.task_respond(answer, "local:test") {
+            Err(e) if e.stable_code() == Some(tamma_workflows::ports::DAEMON_STOPPING) => break,
+            other => {
+                other.unwrap();
+            }
+        }
     }
     status(wf, &id)
 }
@@ -1997,13 +2010,18 @@ impl tamma_workflows::ports::CommandRunner for SortRunner {
 }
 
 fn sort_run() -> (Harness, std::path::PathBuf) {
+    sort_run_with(SORT_TEST)
+}
+
+/// A sort run whose test file is `test`.
+fn sort_run_with(test: &str) -> (Harness, std::path::PathBuf) {
     let (mut h, repo) = Harness::new().with_git();
     h.test_runner = Some(Arc::new(SortRunner(h.runner.clone())));
     h.implementer.on(
         ImplementPhase::Green,
         &[
             ("src/lib.rs", "pub fn sort() {}\n"),
-            ("test/sort.test.js", SORT_TEST),
+            ("test/sort.test.js", test),
         ],
     );
     h.runner.outcomes(&[false]);
@@ -2036,6 +2054,112 @@ fn wait_for_formula(h: &Harness, wf: &Workflows, repo: &Path) -> String {
     assert_eq!(proofs[1]["verdict"], "proven", "{proofs}");
     wf.workflow_ask_person(&json!({"workflow_id": id})).unwrap();
     id
+}
+
+/// #966 review: the mutation sweep of a completion check that the load gate turned away at
+/// shutdown is not a failed check: the run is left as it is, and checked after the restart.
+#[test]
+fn a_sweep_the_gate_turned_away_at_shutdown_is_checked_after_the_restart() {
+    let (h, repo) = sort_run();
+    let wf = open(&h);
+    wf.set_load_gate(Arc::new(common::CalmMachine));
+    wf.close_load_gate();
+    let requirements = seed_requirements(
+        &h,
+        "# Requirements\n\n## Acceptance criteria\n\n- AC-1: Show exactly '=B4*C4' and '=B2*C2' after sorting.\n",
+    );
+    let stopped = start(
+        &h,
+        &wf,
+        &repo,
+        Start {
+            requirements: Some(requirements),
+            ..Start::default()
+        },
+    );
+    let id = id_of(&stopped);
+    assert_eq!(stopped["status"], "running", "{stopped}");
+    // The stop returns before the check is recorded.
+    assert!(stopped["completion_check"].is_null(), "{stopped}");
+    let kept: Option<String> = db(&h)
+        .query_row(
+            "SELECT json_extract(outputs, '$.done_evidence') FROM workflows WHERE workflow_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, None, "nothing was checked");
+    drop(wf);
+
+    let wf = open(&h);
+    wf.recover().unwrap();
+    let held = status(&wf, &id);
+    assert_eq!(held["status"], "escalated", "{held}");
+    assert_eq!(failed(&held), ["exact_strings"]);
+    let proofs = &evidence(&h, &id)["exact_proofs"];
+    assert_eq!(proofs[1]["verdict"], "proven", "{proofs}");
+}
+
+/// #966 review and re-review: whichever sweep the shutdown stops, the check is not failed: the
+/// run is left running for the restart, and no heavy step runs after the stopped one. The test
+/// holds both formulas only in what it expects, so the check before merge proves them with a
+/// sweep and the run goes on, unheld, to the completion check on the landed commit, which
+/// reads the gate for its own sweep (reusing the proofs). Every heavy step is stopped in turn;
+/// the stops that hit a sweep are told apart by whether any mutation was recorded yet.
+#[test]
+fn every_sweep_the_gate_turns_away_at_shutdown_leaves_its_check_for_the_restart() {
+    let test = SORT_TEST.replace("D4: '=B4*C4'", "D4: 'x'");
+    let (mut before_merge, mut landed) = (0, 0);
+    for at in 1.. {
+        let (h, repo) = sort_run_with(&test);
+        let wf = open(&h);
+        let machine = ClosingMachine::install(&wf, at);
+        let requirements = seed_requirements(
+            &h,
+            "# Requirements\n\n## Acceptance criteria\n\n- AC-1: Show exactly '=B4*C4' and '=B2*C2' after sorting.\n",
+        );
+        let run = start(
+            &h,
+            &wf,
+            &repo,
+            Start {
+                requirements: Some(requirements),
+                ..Start::default()
+            },
+        );
+        machine.disarm();
+        if machine.reads() < at {
+            // The run made fewer heavy steps than `at`: each one was stopped once.
+            all_done(&run);
+            break;
+        }
+        assert_eq!(
+            machine.reads(),
+            at,
+            "a heavy step ran after the shutdown: {at}"
+        );
+        assert_eq!(run["status"], "running", "step {at}: {run}");
+        // A stopped step returns before its check is recorded: nothing failed, nothing kept.
+        assert!(run["completion_check"].is_null(), "step {at}: {run}");
+        // The stop is the first closed event: the gate is closed for good after it.
+        let swept = h
+            .events_of(tamma_workflows::machine::HELD_EVENT)
+            .iter()
+            .find(|e| e["outcome"] == "closed")
+            .is_some_and(|e| e["step"] == "mutation_run");
+        if swept {
+            if h.events_of("WORKFLOW.EXACT_STRING.MUTATED").is_empty() {
+                before_merge += 1;
+            } else {
+                landed += 1;
+            }
+        }
+    }
+    assert!(
+        before_merge >= 1,
+        "the check before merge's sweep was never stopped"
+    );
+    assert!(landed >= 1, "the landed check's sweep was never stopped");
 }
 
 #[test]
