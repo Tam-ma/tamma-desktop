@@ -81,6 +81,11 @@ fn repository_fetch_and_push_urls_are_read_into_separate_ordered_lists() {
             &mut fetch,
             &mut push,
             &super::WalkDeadline::at(Instant::now() + Duration::from_secs(60)),
+            &mut super::GitConfigIncludes::new(
+                Vec::new(),
+                None,
+                &super::WalkDeadline::at(Instant::now() + Duration::from_secs(60)),
+            ),
         );
         assert_eq!(incomplete, super::GitConfigRead::Clean);
         if collect {
@@ -95,11 +100,19 @@ fn repository_fetch_and_push_urls_are_read_into_separate_ordered_lists() {
         }
         assert_eq!(
             fetch,
-            [("sample:".to_owned(), "https://example.org/".to_owned())]
+            [super::GitUrlRewrite {
+                prefix: "sample:".to_owned(),
+                base: "https://example.org/".to_owned(),
+                unconditional: true,
+            }]
         );
         assert_eq!(
             push,
-            [("publish:".to_owned(), "https://example.org/".to_owned())]
+            [super::GitUrlRewrite {
+                prefix: "publish:".to_owned(),
+                base: "https://example.org/".to_owned(),
+                unconditional: true,
+            }]
         );
     }
 }
@@ -138,10 +151,11 @@ fn command_options_infer_review_visibility_and_environment_facts_unless_supplied
         let ctx =
             MatchContext::default().with_inherited_env(crate::matrix::InheritedEnv::empty_known());
         let mut inferred = FactSet::new();
-        infer_bash_facts(&argv[0], &argv, &ctx, &mut inferred);
+        let dirs = super::CommandGitDirs::default();
+        infer_bash_facts(&argv[0], &argv, &ctx, &dirs, &[], &mut inferred);
         assert_eq!(inferred.get(key), expected, "{command}");
         let mut supplied = FactSet::new().with(key, "caller");
-        infer_bash_facts(&argv[0], &argv, &ctx, &mut supplied);
+        infer_bash_facts(&argv[0], &argv, &ctx, &dirs, &[], &mut supplied);
         assert_eq!(supplied.get(key), Some("caller"), "{command}");
     }
 }
@@ -275,12 +289,12 @@ fn git_config_sources_contribute_fetch_and_push_aliases_in_order() {
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
     .collect();
-    let rules = load_global_git_url_rules(&vars, &ctx);
+    let rules = load_global_git_url_rules(&vars, &test_repo(), &ctx);
     assert!(!rules.failed_closed);
-    let pairs = |entries: Vec<(String, String)>| {
+    let pairs = |entries: Vec<super::GitUrlRewrite>| {
         entries
             .into_iter()
-            .map(|(from, to)| format!("{from} {to}"))
+            .map(|r| format!("{} {}", r.prefix, r.base))
             .collect::<Vec<_>>()
     };
     assert_eq!(
@@ -298,7 +312,7 @@ fn git_config_sources_contribute_fetch_and_push_aliases_in_order() {
         ]
     );
     vars.push(("GIT_CONFIG_COUNT".into(), "invalid".into()));
-    assert!(load_global_git_url_rules(&vars, &ctx).failed_closed);
+    assert!(load_global_git_url_rules(&vars, &test_repo(), &ctx).failed_closed);
 }
 
 #[test]
@@ -630,11 +644,15 @@ fn interrupted_git_metadata_cache_still_reads_refs_remotes_and_the_index() {
             dir.path().join("xdg").to_string_lossy().into_owned(),
         ),
     ];
-    let rules = super::load_global_git_url_rules(&env, &ctx);
+    let rules = super::load_global_git_url_rules(&env, &test_repo(), &ctx);
     assert!(!rules.failed_closed);
     assert_eq!(
         rules.instead_of,
-        [("team:".into(), "https://example.invalid/team/".into())]
+        [super::GitUrlRewrite {
+            prefix: "team:".into(),
+            base: "https://example.invalid/team/".into(),
+            unconditional: true,
+        }]
     );
     for context in [
         &ctx,
@@ -1048,11 +1066,15 @@ fn project_tools_find_the_same_home_configuration_when_only_userprofile_is_set()
         .with_home_dir(&home)
         .with_inherited_env(inherited);
     let env = [("GIT_CONFIG_NOSYSTEM".to_owned(), "true".to_owned())];
-    let rules = super::load_global_git_url_rules(&env, &ctx);
+    let rules = super::load_global_git_url_rules(&env, &test_repo(), &ctx);
     assert!(!rules.failed_closed);
     assert_eq!(
         rules.instead_of,
-        [("team:".into(), "https://example.invalid/team/".into())]
+        [super::GitUrlRewrite {
+            prefix: "team:".into(),
+            base: "https://example.invalid/team/".into(),
+            unconditional: true,
+        }]
     );
 }
 
@@ -1317,6 +1339,660 @@ fn when_only_a_run_root_is_known_the_activity_view_places_the_next_command_in_th
     assert_eq!(parts, [("cd", "fs.read"), ("cat", "fs.read")]);
 }
 
+/// `gitdir:` and `onbranch:` patterns match as git's `wildmatch` with `WM_PATHNAME` does.
+#[test]
+fn git_wildmatch_follows_gits_pathname_rules() {
+    use std::time::{Duration, Instant};
+    let later = super::WalkDeadline::at(Instant::now() + Duration::from_secs(60));
+    let wm = |p: &str, t: &str, icase: bool| super::git_wildmatch(p, t, icase, &later);
+    let yes = [
+        ("/home/me/work/**", "/home/me/work/repo/.git", false),
+        ("**/repo/.git", "/home/me/work/repo/.git", false),
+        ("/home/**/.git", "/home/me/work/repo/.git", false),
+        ("/home/**/.git", "/home/.git", false),
+        ("/home/me/*/repo/.git", "/home/me/work/repo/.git", false),
+        ("/home/me/w?rk/**", "/home/me/work/x", false),
+        ("/home/me/[vw]ork/**", "/home/me/work/x", false),
+        ("/home/me/[!v]ork/**", "/home/me/work/x", false),
+        ("/home/me/[a-z]ork/**", "/home/me/work/x", false),
+        ("/home/me/\\*/x", "/home/me/*/x", false),
+        ("/HOME/ME/WORK/**", "/home/me/work/x", true),
+        ("release/**", "release/1.0/hotfix", false),
+        ("main", "main", false),
+    ];
+    for (p, t, icase) in yes {
+        assert_eq!(wm(p, t, icase), Some(true), "{p:?} should match {t:?}");
+    }
+    let no = [
+        ("/home/me/*/.git", "/home/me/work/repo/.git", false),
+        ("/home/me/w?rk/**", "/home/me/w/rk/x", false),
+        ("/home/me/[v]ork/**", "/home/me/work/x", false),
+        ("/home/me/[!w]ork/**", "/home/me/work/x", false),
+        ("/HOME/ME/WORK/**", "/home/me/work/x", false),
+        ("/home/me/[work/**", "/home/me/work/x", false),
+        ("release/**", "main", false),
+        ("main", "main2", false),
+    ];
+    for (p, t, icase) in no {
+        assert_eq!(wm(p, t, icase), Some(false), "{p:?} should not match {t:?}");
+    }
+    // What it does not handle fails closed instead of guessing.
+    assert_eq!(wm("/home/[[:alpha:]]ork/**", "/home/work/x", false), None);
+    assert_eq!(wm(&"a".repeat(5000), "a", false), None);
+    assert_eq!(
+        wm(&"*a".repeat(33), "a", false),
+        None,
+        "more than 32 runs of `*`"
+    );
+    assert_eq!(wm(&"*a".repeat(32), &"a".repeat(32), false), Some(true));
+    // A `[` set that ends in a lone `\\` can't be read: refused.
+    assert_eq!(wm("/x/[a\\", "/x/a", false), None);
+    assert_eq!(wm("/x/[a-\\", "/x/a", false), None);
+    // `gitdir/i:` folds ASCII letters only, as git's `WM_CASEFOLD` does.
+    assert_eq!(wm("/x/A", "/x/a", true), Some(true));
+    assert_eq!(wm("/x/a", "/x/A", true), Some(true));
+    assert_eq!(wm("/x/\u{c9}", "/x/\u{e9}", true), Some(false));
+    // ... and only where git folds: the text and plain pattern letters. A range also matches a
+    // lowercase letter whose uppercase form it holds; set letters and escaped letters are compared
+    // as written (wildmatch.c).
+    assert_eq!(
+        wm("[A-Z]x", "qx", true),
+        Some(true),
+        "`q` matches through its uppercase form"
+    );
+    assert_eq!(wm("[A-Z]x", "qx", false), Some(false));
+    // git compares a range's low end on its own first: `[c-a]` is empty as a range, yet
+    // matches `c`.
+    assert_eq!(wm("[c-a]", "c", false), Some(true));
+    assert_eq!(wm("[c-a]", "b", false), Some(false));
+    assert_eq!(wm("[Z-a]", "z", true), Some(true), "`Z` is in `Z-a`");
+    assert_eq!(wm("[Z-a]", "A", true), Some(true), "`A` folds to `a`");
+    assert_eq!(wm("[Z-a]", "b", true), Some(false));
+    assert_eq!(wm("[Z-a]", "z", false), Some(false));
+    assert_eq!(
+        wm("[A]", "a", true),
+        Some(false),
+        "a set letter is not folded"
+    );
+    assert_eq!(
+        wm("\\A", "a", true),
+        Some(false),
+        "an escaped letter is not folded"
+    );
+    // `**\/` is a whole component too, but needs at least the `/`.
+    assert_eq!(wm("/a/**\\/c/**", "/a/x/y/c/.git", false), Some(true));
+    assert_eq!(wm("/a/**\\/c", "/a/c", false), Some(false));
+    assert_eq!(wm("/a/**/c", "/a/c", false), Some(true));
+    // A `*` past the walk deadline stops matching and fails closed.
+    assert_eq!(
+        super::git_wildmatch(
+            "/home/*/x",
+            "/home/me/x",
+            false,
+            &super::WalkDeadline::at(Instant::now()),
+        ),
+        None
+    );
+}
+
+/// What `[includeIf]` conditions and include paths Tamma can't place fail closed (`None`), as
+/// do a header past the walk deadline and a git dir that isn't Unicode; the rest follow git.
+#[test]
+fn git_include_conditions_follow_git_or_fail_closed() {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+    let later = super::WalkDeadline::at(Instant::now() + Duration::from_secs(60));
+    let home = PathBuf::from("/h");
+    let git_dir = PathBuf::from("/h/work/repo/.git");
+    let inc = super::GitConfigIncludes::new(vec![git_dir.clone()], Some(home.as_path()), &later);
+    let cfg = Path::new("/h/.gitconfig");
+    let cond = |c: &str| super::git_config_include_condition(c, cfg, &inc);
+    use super::IncludeCondition;
+    assert_eq!(cond("hasconfig:remote.*.url:https://x/**"), None);
+    assert_eq!(cond("gitdir:~someone/work/"), None, "~user can't be placed");
+    assert_eq!(cond("gitdir:~/work/"), Some(IncludeCondition::Always));
+    assert_eq!(cond("gitdir:~/other/"), Some(IncludeCondition::No));
+    assert_eq!(
+        cond("gitdir:work/repo/.git"),
+        Some(IncludeCondition::Always),
+        "**/ before a relative pattern"
+    );
+    assert_eq!(cond("onbranch:release/"), Some(IncludeCondition::OnBranch));
+    assert_eq!(cond("unknownkind:x"), None, "a kind a later git may know");
+    assert_eq!(cond("gitdir/i:~/WORK/"), Some(IncludeCondition::Always));
+    assert_eq!(cond("gitdir:~/WORK/"), Some(IncludeCondition::No));
+
+    let no_home = super::GitConfigIncludes::new(vec![git_dir.clone()], None, &later);
+    assert_eq!(
+        super::git_config_include_condition("gitdir:~/work/", cfg, &no_home),
+        None,
+        "~/ with no home"
+    );
+    // Each header is charged to the deadline, even one with no wildcard to match.
+    let now = super::WalkDeadline::at(Instant::now());
+    let late = super::GitConfigIncludes::new(vec![git_dir], Some(home.as_path()), &now);
+    assert_eq!(
+        super::git_config_include_condition("gitdir:/h/work/repo/.git", cfg, &late),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_git_dir_that_is_not_unicode_fails_closed() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+    let dir = PathBuf::from(std::ffi::OsStr::from_bytes(b"/h/w\xff/.git"));
+    assert_eq!(super::git_config_slashed(&dir), None);
+    let later = super::WalkDeadline::at(Instant::now() + Duration::from_secs(60));
+    let inc = super::GitConfigIncludes::new(vec![dir], None, &later);
+    assert_eq!(
+        super::git_config_include_condition("gitdir:/h/**", Path::new("/h/.gitconfig"), &inc),
+        None
+    );
+}
+
+#[test]
+fn git_config_slashed_writes_paths_as_gitdir_sees_them() {
+    use std::path::Path;
+    let s = |p: &str| super::git_config_slashed(Path::new(p));
+    assert_eq!(
+        s(r"\\?\UNC\srv\share\r\.git").as_deref(),
+        Some("//srv/share/r/.git")
+    );
+    assert_eq!(s(r"\\?\C:\r\.git").as_deref(), Some("C:/r/.git"));
+    assert_eq!(s(r"C:\r\.git").as_deref(), Some("C:/r/.git"));
+    assert_eq!(s("/r/.git").as_deref(), Some("/r/.git"));
+}
+
+/// `gitdir:./` is relative to the including file's folder, resolved through links, and that
+/// folder is matched literally, as git's `include_by_gitdir` does.
+#[test]
+fn gitdir_dot_slash_is_relative_to_the_including_file() {
+    use std::time::{Duration, Instant};
+    let later = super::WalkDeadline::at(Instant::now() + Duration::from_secs(60));
+    let root = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(root.path()).unwrap();
+    for dir in [
+        "cfg/repo/.git",
+        "c[ab]g",
+        "cag/repo/.git",
+        "cfg/a/b/c/d/e/f",
+    ] {
+        std::fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    for file in [
+        "cfg/x.gitconfig",
+        "c[ab]g/x.gitconfig",
+        "cfg/a/b/c/d/e/f/x.gitconfig",
+    ] {
+        std::fs::write(base.join(file), "").unwrap();
+    }
+    let at = |git_dir: &str, cfg: &str, cond: &str| {
+        let inc = super::GitConfigIncludes::new(vec![base.join(git_dir)], None, &later);
+        super::git_config_include_condition(cond, &base.join(cfg), &inc)
+    };
+    use super::IncludeCondition;
+    assert_eq!(
+        at("cfg/repo/.git", "cfg/x.gitconfig", "gitdir:./repo/"),
+        Some(IncludeCondition::Always)
+    );
+    assert_eq!(
+        at("cfg/repo/.git", "cfg/x.gitconfig", "gitdir:./other/"),
+        Some(IncludeCondition::No)
+    );
+    // `[ab]` in the including folder's name is literal, not a set matching `cag`.
+    assert_eq!(
+        at("cag/repo/.git", "c[ab]g/x.gitconfig", "gitdir:./repo/"),
+        Some(IncludeCondition::No)
+    );
+    // A git dir shorter than the including folder can't match it.
+    assert_eq!(
+        at(
+            "cfg/repo/.git",
+            "cfg/a/b/c/d/e/f/x.gitconfig",
+            "gitdir:./**"
+        ),
+        Some(IncludeCondition::No)
+    );
+    // An including file that can't be resolved fails closed.
+    assert_eq!(
+        at("cfg/repo/.git", "missing/x.gitconfig", "gitdir:./repo/"),
+        None
+    );
+}
+
+#[test]
+fn git_config_include_paths_git_cannot_place_fail_closed() {
+    use std::path::{Path, PathBuf};
+    let inc = Path::new("/h/.gitconfig");
+    let home = Path::new("/h");
+    let p = |v: &str, h: Option<&Path>| super::git_config_include_path(v, inc, h);
+    assert_eq!(
+        p("~/x.inc", Some(home)),
+        Some(PathBuf::from("/h").join("x.inc"))
+    );
+    assert_eq!(p("~/x.inc", None), None, "~/ with no home");
+    assert_eq!(p("~someone/x.inc", Some(home)), None);
+    assert_eq!(p("%(prefix)/etc/x.inc", Some(home)), None);
+    assert_eq!(
+        p("x.inc", Some(home)),
+        Some(PathBuf::from("/h").join("x.inc"))
+    );
+    assert_eq!(
+        super::git_config_include_path("x.inc", Path::new("/"), None),
+        None,
+        "no folder to resolve from"
+    );
+}
+
+/// Where an include is on disk: `..` after a link resolves from the link's target, as the
+/// kernel does. A path with nothing that resolves gives `None`, and counts as writable.
+#[test]
+fn git_config_resolved_location_follows_the_kernel() {
+    use std::path::PathBuf;
+    let root = tempfile::tempdir().unwrap();
+    // Tamma's own spelling: on Windows `std::fs::canonicalize` gives a `\\?\` path, and the
+    // resolved location is a plain one.
+    let base = tamma_core::paths::canonicalize(root.path()).unwrap();
+    std::fs::create_dir_all(base.join("real/sub")).unwrap();
+    assert_eq!(
+        super::git_config_resolved_location(&base.join("real/sub/missing/x.inc")),
+        Some(base.join("real/sub/missing/x.inc"))
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(base.join("real/sub"), base.join("lnk")).unwrap();
+        assert_eq!(
+            super::git_config_resolved_location(&base.join("lnk/../x.inc")),
+            Some(base.join("real/x.inc"))
+        );
+    }
+    let relative = PathBuf::from("no-such-folder-tamma-test/x.inc");
+    assert_eq!(super::git_config_resolved_location(&relative), None);
+
+    let ctx = super::MatchContext::for_run(base.join("real"))
+        .with_inherited_env(super::InheritedEnv::empty_known());
+    let later =
+        super::WalkDeadline::at(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    let mut inc = super::GitConfigIncludes::new(Vec::new(), None, &later);
+    inc.targets.push(relative);
+    assert!(super::git_config_includes_writable(&inc, &ctx));
+}
+
+/// A repo for loaders whose tests don't use `includeIf "gitdir:"`.
+fn test_repo() -> super::GitRepoInfo {
+    let git_dir = std::path::PathBuf::from("/tamma-test-no-repo/.git");
+    super::GitRepoInfo {
+        common_dir: git_dir.clone(),
+        git_dir,
+        written_git_dir: None,
+    }
+}
+
+/// A `gitdir:./` pattern from a config at the root is `/<rest>`, not `//<rest>`.
+#[test]
+fn gitdir_dot_slash_from_the_root_has_one_slash() {
+    use std::path::Path;
+    assert_eq!(
+        super::git_config_dot_slash_pattern(Path::new("/.gitconfig"), "work/"),
+        Some(("/work/".to_owned(), 1))
+    );
+    assert_eq!(
+        super::git_config_dot_slash_pattern(Path::new("/h/.gitconfig"), "work/"),
+        Some(("/h/work/".to_owned(), 3))
+    );
+}
+
+/// An include met past the walk deadline counts as writable: the config fails closed.
+#[test]
+fn an_include_met_past_the_deadline_counts_as_writable() {
+    let root = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(root.path()).unwrap();
+    std::fs::create_dir_all(base.join("run")).unwrap();
+    let ctx = super::MatchContext::for_run(base.join("run"))
+        .with_inherited_env(super::InheritedEnv::empty_known());
+    let later =
+        super::WalkDeadline::at(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    let mut inc = super::GitConfigIncludes::new(Vec::new(), None, &later);
+    inc.targets.push(base.join("elsewhere/x.inc"));
+    assert!(!super::git_config_includes_writable(&inc, &ctx));
+    let now = super::WalkDeadline::at(std::time::Instant::now());
+    inc.walk_deadline = &now;
+    assert!(super::git_config_includes_writable(&inc, &ctx));
+}
+
+/// A run repo with a network `origin`, and a nested repo whose `origin` is another network URL.
+fn run_and_nested_repo() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tamma_core::paths::canonicalize(tmp.path())
+        .unwrap()
+        .join("run");
+    let nested = run.join("vendor/lib");
+    for (dir, url) in [
+        (&run, "https://example.com/run.git"),
+        (&nested, "https://example.com/other.git"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", url][..]] {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        }
+    }
+    (tmp, run, nested)
+}
+
+/// S1's trailing `git push <remote> tamma/…` counts only for the run's own remote: a `GIT_DIR`
+/// naming another repo makes `origin` that repo's, whatever its URL.
+#[test]
+fn an_s1_push_to_another_repos_origin_is_not_the_runs() {
+    let (_tmp, run, nested) = run_and_nested_repo();
+    let matrix = crate::matrix::shipped_matrix();
+    let ctx =
+        super::MatchContext::for_run(&run).with_inherited_env(super::InheritedEnv::empty_known());
+    let n = nested.join(".git");
+    let n = n.display();
+    for (line, runs_own) in [
+        ("git push origin tamma/x".to_owned(), true),
+        ("GIT_DIR=.git git push origin tamma/x".to_owned(), true),
+        (format!("GIT_DIR='{n}' git push origin tamma/x"), false),
+        (
+            format!("GIT_COMMON_DIR='{n}' git push origin tamma/x"),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            super::is_s1_commit_or_verified_push_segment(matrix, &line, &ctx, &[None]),
+            runs_own,
+            "{line}"
+        );
+    }
+}
+
+/// `branch.owned_by_run` is inferred only for a push to the run's own remote: `--git-dir` or
+/// `GIT_DIR` naming another repo makes `origin` that repo's, whatever its URL.
+#[test]
+fn a_push_to_another_repos_origin_is_not_owned_by_the_run() {
+    let (_tmp, run, nested) = run_and_nested_repo();
+    let ctx =
+        super::MatchContext::for_run(&run).with_inherited_env(super::InheritedEnv::empty_known());
+    let n = nested.join(".git").display().to_string();
+    let owned = |words: &[&str], env: &[(String, String)]| {
+        let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+        let peeled = super::peel_git_global_options(&words, &ctx);
+        let dirs = super::CommandGitDirs::of(Some(&peeled), env, &ctx);
+        let mut facts = crate::matrix::FactSet::new();
+        super::infer_bash_facts("git", &peeled.argv, &ctx, &dirs, env, &mut facts);
+        facts.get("branch.owned_by_run").map(str::to_owned)
+    };
+    let git_dir_env = vec![("GIT_DIR".to_owned(), n.clone())];
+    let git_dir_opt = format!("--git-dir={n}");
+    assert_eq!(
+        owned(&["git", "push", "origin", "tamma/x"], &[]).as_deref(),
+        Some("true"),
+        "control: the run's origin"
+    );
+    assert_eq!(
+        owned(&["git", "--git-dir=.git", "push", "origin", "tamma/x"], &[]).as_deref(),
+        Some("true"),
+        "control: the run's git dir named"
+    );
+    for (label, words, env) in [
+        (
+            "--git-dir",
+            vec!["git", git_dir_opt.as_str(), "push", "origin", "tamma/x"],
+            Vec::new(),
+        ),
+        (
+            "GIT_DIR",
+            vec!["git", "push", "origin", "tamma/x"],
+            git_dir_env.clone(),
+        ),
+    ] {
+        assert_eq!(owned(&words, &env), None, "{label}");
+    }
+}
+
+/// A push from inside a nested repo, after `-C` or a `cd`, writes to that repo's `origin`,
+/// not the run's: it is never the run's own branch, even with no git dir named.
+#[test]
+fn a_push_from_a_nested_repo_is_not_owned_by_the_run() {
+    let (_tmp, run, nested) = run_and_nested_repo();
+    let base =
+        super::MatchContext::for_run(&run).with_inherited_env(super::InheritedEnv::empty_known());
+    let owned = |words: &[&str], cwd: Option<&std::path::Path>| {
+        let mut ctx = base.clone();
+        ctx.cwd = cwd.map(std::path::Path::to_path_buf);
+        let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+        let peeled = super::peel_git_global_options(&words, &ctx);
+        let dirs = super::CommandGitDirs::of(Some(&peeled), &[], &ctx);
+        let git_ctx = super::git_cwd_ctx(&ctx, &dirs);
+        let mut facts = crate::matrix::FactSet::new();
+        super::infer_bash_facts("git", &peeled.argv, &git_ctx, &dirs, &[], &mut facts);
+        facts.get("branch.owned_by_run").map(str::to_owned)
+    };
+    let push = ["git", "push", "origin", "tamma/x"];
+    let subdir = run.join("src");
+    std::fs::create_dir_all(&subdir).unwrap();
+    assert_eq!(owned(&push, None).as_deref(), Some("true"), "control");
+    assert_eq!(
+        owned(&push, Some(&subdir)).as_deref(),
+        Some("true"),
+        "control: a folder of the run's repo"
+    );
+    assert_eq!(
+        owned(
+            &["git", "-C", "vendor/lib", "push", "origin", "tamma/x"],
+            None
+        ),
+        None,
+        "git -C vendor/lib"
+    );
+    assert_eq!(owned(&push, Some(&nested)), None, "cd vendor/lib");
+}
+
+/// S1's trailing push run after `cd` into a nested repo is that repo's, not the run's.
+#[test]
+fn an_s1_push_after_cd_into_a_nested_repo_is_not_the_runs() {
+    let (_tmp, run, nested) = run_and_nested_repo();
+    let matrix = crate::matrix::shipped_matrix();
+    let ctx =
+        super::MatchContext::for_run(&run).with_inherited_env(super::InheritedEnv::empty_known());
+    let line = "git push origin tamma/x";
+    assert!(super::is_s1_commit_or_verified_push_segment(
+        matrix,
+        line,
+        &ctx,
+        &[Some(run.clone())]
+    ));
+    assert!(!super::is_s1_commit_or_verified_push_segment(
+        matrix,
+        line,
+        &ctx,
+        &[Some(nested.clone())]
+    ));
+    assert!(!super::is_s1_commit_or_verified_push_segment(
+        matrix,
+        line,
+        &ctx,
+        &[Some(run), Some(nested)]
+    ));
+}
+
+/// With no run folder on disk, or git dirs the line can't read, nothing vouches for a push
+/// remote: the name is not verified and the branch is not the run's.
+#[test]
+fn a_push_remote_with_no_run_folder_is_not_verified() {
+    let (_tmp, run, _nested) = run_and_nested_repo();
+    let dirs = |ctx: &super::MatchContext| super::CommandGitDirs::of(None, &[], ctx);
+    let real =
+        super::MatchContext::for_run(&run).with_inherited_env(super::InheritedEnv::empty_known());
+    assert!(super::is_run_repo_push_remote(
+        "origin",
+        &real,
+        &dirs(&real),
+        &[]
+    ));
+    let mut tainted = real.clone();
+    tainted.git_dirs_tainted = true;
+    assert!(!super::is_run_repo_push_remote(
+        "origin",
+        &tainted,
+        &dirs(&tainted),
+        &[]
+    ));
+    for ctx in [
+        super::MatchContext::default().with_inherited_env(super::InheritedEnv::empty_known()),
+        super::MatchContext::for_run("/tamma-test-missing/run")
+            .with_inherited_env(super::InheritedEnv::empty_known()),
+    ] {
+        let d = dirs(&ctx);
+        assert!(!super::is_verified_configured_git_remote_for(
+            "origin",
+            true,
+            &ctx,
+            &d,
+            &[]
+        ));
+        assert!(!super::is_verified_configured_git_remote_for(
+            "origin",
+            false,
+            &ctx,
+            &d,
+            &[]
+        ));
+        assert!(!super::is_run_repo_push_remote("origin", &ctx, &d, &[]));
+    }
+}
+
+/// A git dir the line names but Tamma can't place or open (`GIT_DIR=$X`, or one outside the
+/// project, here a repo whose `origin` has the run's own URL) leaves the repo git uses unknown:
+/// the push is never the run's own, on the per-part path or S1's. Falling back to the folder's
+/// repo would read the run's.
+#[test]
+fn a_push_through_a_git_dir_that_cant_be_placed_is_not_the_runs() {
+    let (tmp, run, _nested) = run_and_nested_repo();
+    let outside = tamma_core::paths::canonicalize(tmp.path())
+        .unwrap()
+        .join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "https://example.com/run.git"][..],
+    ] {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&outside)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+    let ctx =
+        super::MatchContext::for_run(&run).with_inherited_env(super::InheritedEnv::empty_known());
+    let o = outside.join(".git").display().to_string();
+    let owned = |words: &[&str], env: &[(String, String)]| {
+        let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+        let peeled = super::peel_git_global_options(&words, &ctx);
+        let dirs = super::CommandGitDirs::of(Some(&peeled), env, &ctx);
+        let git_ctx = super::git_cwd_ctx(&ctx, &dirs);
+        let mut facts = crate::matrix::FactSet::new();
+        super::infer_bash_facts("git", &peeled.argv, &git_ctx, &dirs, env, &mut facts);
+        facts.get("branch.owned_by_run").map(str::to_owned)
+    };
+    let env = |k: &str, v: &str| vec![(k.to_owned(), v.to_owned())];
+    let push = ["git", "push", "origin", "tamma/x"];
+    assert_eq!(owned(&push, &[]).as_deref(), Some("true"), "control");
+    // Controls: the run's own git dir or common dir, named relative or absolute, is the run's.
+    let own = run.join(".git").display().to_string();
+    let own_opt = format!("--git-dir={own}");
+    for (label, words, e) in [
+        ("GIT_DIR=.git", push.to_vec(), env("GIT_DIR", ".git")),
+        ("GIT_DIR=<run>/.git", push.to_vec(), env("GIT_DIR", &own)),
+        (
+            "GIT_COMMON_DIR=<run>/.git",
+            push.to_vec(),
+            env("GIT_COMMON_DIR", &own),
+        ),
+        (
+            "--git-dir=<run>/.git",
+            vec!["git", own_opt.as_str(), "push", "origin", "tamma/x"],
+            Vec::new(),
+        ),
+    ] {
+        assert_eq!(
+            owned(&words, &e).as_deref(),
+            Some("true"),
+            "control: {label}"
+        );
+    }
+    let git_dir_opt = format!("--git-dir={o}");
+    for (label, words, e) in [
+        ("GIT_DIR=$X", push.to_vec(), env("GIT_DIR", "$X")),
+        (
+            "GIT_COMMON_DIR=$X",
+            push.to_vec(),
+            env("GIT_COMMON_DIR", "$X"),
+        ),
+        ("GIT_DIR=<outside>", push.to_vec(), env("GIT_DIR", &o)),
+        (
+            "--git-dir=<outside>",
+            vec!["git", git_dir_opt.as_str(), "push", "origin", "tamma/x"],
+            Vec::new(),
+        ),
+    ] {
+        assert_eq!(owned(&words, &e), None, "{label}");
+    }
+    let matrix = crate::matrix::shipped_matrix();
+    let s1 = |line: &str| {
+        super::is_s1_commit_or_verified_push_segment(matrix, line, &ctx, &[Some(run.clone())])
+    };
+    assert!(s1("git push origin tamma/x"), "control");
+    for line in [
+        "GIT_DIR=$X git push origin tamma/x".to_owned(),
+        "GIT_COMMON_DIR=$X git push origin tamma/x".to_owned(),
+        format!("GIT_DIR='{o}' git push origin tamma/x"),
+        format!("git --git-dir='{o}' push origin tamma/x"),
+    ] {
+        assert!(!s1(&line), "{line}");
+    }
+}
+
+/// A `--git-dir` or `--work-tree` whose path can't be resolved because the classification's
+/// path budget ran out is outside, as a `-C` there is: the git dir is unknown, so a push through
+/// it is not the run's own and its remotes are unknown.
+#[test]
+fn a_git_dir_past_the_path_budget_is_outside() {
+    let (_tmp, run, _nested) = run_and_nested_repo();
+    let ctx =
+        super::MatchContext::for_run(&run).with_inherited_env(super::InheritedEnv::empty_known());
+    let words = |w: &[&str]| w.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+    let control = super::peel_git_global_options(
+        &words(&["git", "--git-dir=.git", "push", "origin", "tamma/x"]),
+        &ctx,
+    );
+    assert!(!control.git_dir_outside, "control: within the budget");
+    ctx.eval_state.lock().unwrap().budget_exceeded = true;
+    let peeled = super::peel_git_global_options(
+        &words(&["git", "--git-dir=.git", "push", "origin", "tamma/x"]),
+        &ctx,
+    );
+    assert!(peeled.git_dir_outside && peeled.explicit_dir_outside);
+    let dirs = super::CommandGitDirs::of(Some(&peeled), &[], &ctx);
+    assert!(dirs.unusable);
+    assert!(super::git_remotes_unknown(&dirs, &ctx));
+    assert!(!super::is_run_repo_push_remote("origin", &ctx, &dirs, &[]));
+    let work_tree = super::peel_git_global_options(
+        &words(&["git", "--work-tree=src", "push", "origin", "tamma/x"]),
+        &ctx,
+    );
+    assert!(work_tree.explicit_dir_outside, "--work-tree");
+}
+
 /// A fixed layout for the rules that read the shell's environment: a home with no settings of
 /// its own, a git checkout, and the files each variable may point a program at.
 /// A rule's name, the variables it is read with, and the one that changes it.
@@ -1434,10 +2110,10 @@ fn env_rule_decision(l: &EnvRulesLayout, name: &str, env: super::InheritedEnv) -
     let no_system = [("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned())];
     match name {
         "git url rules" | "xdg git config" => {
-            let r = super::load_global_git_url_rules(&no_system, &ctx);
+            let r = super::load_global_git_url_rules(&no_system, &test_repo(), &ctx);
             format!("{:?} {:?}", r.instead_of, r.push_instead_of)
         }
-        "git config parameters" => super::load_global_git_url_rules(&no_system, &ctx)
+        "git config parameters" => super::load_global_git_url_rules(&no_system, &test_repo(), &ctx)
             .failed_closed
             .to_string(),
         "git hooks" => super::git_hooks_present(&ctx).to_string(),
@@ -1595,12 +2271,13 @@ fn a_value_only_the_desktop_has_is_weighed_with_its_absence() {
         let ctx = super::MatchContext::for_run(&home)
             .with_home_dir(&home)
             .with_inherited_env(env);
-        super::load_global_git_url_rules(&no_system, &ctx).push_instead_of
+        super::load_global_git_url_rules(&no_system, &test_repo(), &ctx).push_instead_of
     };
-    let rewrite = [(
-        "team:".to_owned(),
-        "https://example.invalid/team/".to_owned(),
-    )];
+    let rewrite = [super::GitUrlRewrite {
+        prefix: "team:".to_owned(),
+        base: "https://example.invalid/team/".to_owned(),
+        unconditional: true,
+    }];
     assert_eq!(
         rules(super::InheritedEnv::launched(
             [("HOME", home.as_os_str())],
@@ -1628,7 +2305,7 @@ fn a_context_without_an_environment_fails_closed() {
         .with_home_dir(&l.home)
         .with_log_fallbacks(false);
     assert_eq!(ctx.inherited_env.candidates("HOME"), None);
-    assert!(super::load_global_git_url_rules(&[], &ctx).failed_closed);
+    assert!(super::load_global_git_url_rules(&[], &test_repo(), &ctx).failed_closed);
     assert!(super::git_hooks_present(&ctx));
     assert!(super::super::local_hosts::curlrc_has_dangerous_directives(
         Some(&l.home),
@@ -1675,7 +2352,7 @@ fn a_git_setting_that_is_not_utf8_fails_closed() {
                 std::ffi::OsString::from_vec(vec![0xff]),
             )]));
         assert!(
-            super::load_global_git_url_rules(&[], &ctx).failed_closed,
+            super::load_global_git_url_rules(&[], &test_repo(), &ctx).failed_closed,
             "{name}"
         );
         // The command's own prefix sets it as text: that value is the one git reads.
@@ -1684,7 +2361,7 @@ fn a_git_setting_that_is_not_utf8_fails_closed() {
             ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
         ];
         assert!(
-            !super::load_global_git_url_rules(&own, &ctx).failed_closed,
+            !super::load_global_git_url_rules(&own, &test_repo(), &ctx).failed_closed,
             "{name}"
         );
     }
@@ -1724,7 +2401,7 @@ fn a_variable_env_removes_is_not_read_for_the_command() {
             .with_inherited_env(env);
         let mut cmd_env = stripped.env_assignments.clone();
         cmd_env.push(("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()));
-        !super::load_global_git_url_rules(&cmd_env, &ctx)
+        !super::load_global_git_url_rules(&cmd_env, &test_repo(), &ctx)
             .instead_of
             .is_empty()
     };
@@ -1870,4 +2547,38 @@ fn incomplete_sensitive_file_walk_never_lowers_level_below_always_human() {
             cls.level
         );
     }
+}
+
+/// With no home folder of its own, the hook check reads an include's `~/` as each home the
+/// shell may have: a file only one of them holds may set `core.hooksPath`.
+#[test]
+fn an_include_in_any_home_the_shell_may_have_can_set_a_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    let project = base.join("project");
+    let (launch, desktop) = (base.join("launch"), base.join("desktop"));
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::create_dir_all(&launch).unwrap();
+    std::fs::create_dir_all(&desktop).unwrap();
+    let global = base.join("global.cfg");
+    std::fs::write(&global, "[include]\n\tpath = ~/h.inc\n").unwrap();
+    let hooks = |homes: (&std::path::Path, &std::path::Path)| {
+        let mut ctx = super::MatchContext::for_run(&project).with_inherited_env(
+            super::InheritedEnv::launched(
+                [
+                    ("HOME", homes.0.as_os_str()),
+                    ("GIT_CONFIG_GLOBAL", global.as_os_str()),
+                    ("GIT_CONFIG_NOSYSTEM", std::ffi::OsStr::new("1")),
+                ],
+                [("HOME", homes.1.as_os_str())],
+            ),
+        );
+        ctx.home_dir = None;
+        super::git_hooks_present(&ctx)
+    };
+    assert!(!hooks((&launch, &desktop)), "control: neither has the file");
+    std::fs::write(desktop.join("h.inc"), "[core]\n\thooksPath = h\n").unwrap();
+    assert!(!hooks((&launch, &launch)), "control: not a home here");
+    assert!(hooks((&launch, &desktop)));
+    assert!(hooks((&desktop, &launch)));
 }
