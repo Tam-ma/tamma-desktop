@@ -1163,6 +1163,13 @@ fn every_emitted_event_appends_to_a_real_store() {
                         "WORKFLOW.DEFINITION.UNKNOWN",
                         "WORKFLOW.STATE.TERMINAL",
                         "WORKFLOW.INPUT.MISSING",
+                        // Closed error codes for invalid `reads_stages` declarations or
+                        // missing/truncated required stage outputs (carried in workflow/stage
+                        // error payloads, not standalone event types; tested in
+                        // tests/reads_stages.rs and tests/flow_check.rs).
+                        "WORKFLOW.INPUT.INVALID_READS_STAGES",
+                        "WORKFLOW.STAGE_OUTPUT.MISSING",
+                        "WORKFLOW.STAGE_OUTPUT.TRUNCATED",
                         "TASK.REVISION.CONFLICT",
                         "POLICY.AUTONOMY.CHANGED_UNUSED",
                         // Closed codes of a refused Orchestrator start, carried in
