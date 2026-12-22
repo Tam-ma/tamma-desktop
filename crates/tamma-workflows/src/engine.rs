@@ -3592,6 +3592,68 @@ impl Workflows {
             "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1",
             params![wf.workflow_id, now],
         )?;
+        // An explicit Continue on a work run stopped by `WORKFLOW.NOT_AVAILABLE` resets a
+        // halted requirements run (or clears a halted `devrun` / `devrun_r{n}` pointer and bumps
+        // `{key}_attempts` so `devrun_start_inner` creates a fresh run) so the person can retry
+        // once after the flow becomes available, while background resume still never retries.
+        if wf.params["requirements"]["state"] == "gathering" {
+            if let Some(rid) = wf.params["requirements"]["run_id"].as_str() {
+                tx.execute(
+                    "UPDATE requirements_runs
+                     SET status = 'active', phase = 'start', waiting_for = 'step',
+                         bookmark_token = NULL, remote_run_id = NULL,
+                         outcome_code = NULL, last_error = NULL, updated_at_ms = ?2
+                     WHERE run_id = ?1 AND status = 'halted' AND outcome_code = 'workflow_not_available'",
+                    params![rid, self.now_ms()],
+                )?;
+            }
+        }
+        if wf.escalation.as_ref().and_then(|e| e["code"].as_str())
+            == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE)
+        {
+            if let Some(stage) = wf.graph.get(wf.stage_index) {
+                let stage_id = stage.id();
+                let mut outputs = load_workflow(tx, &wf.workflow_id)?.outputs;
+                let held_keys: Vec<String> = outputs
+                    .get(stage_id)
+                    .and_then(|v| v.as_object())
+                    .into_iter()
+                    .flat_map(|obj| obj.iter())
+                    .filter(|(k, _)| {
+                        *k == "devrun"
+                            || k.strip_prefix("devrun_r").is_some_and(|n| {
+                                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                            })
+                    })
+                    .filter_map(|(k, v)| {
+                        let rid = v.as_str()?;
+                        let is_held_halt = crate::devruns::store::load(tx, rid).is_ok_and(|r| {
+                            r.status == crate::devruns::store::status::HALTED
+                                && r.outcome_code.as_deref() == Some("workflow_not_available")
+                        });
+                        is_held_halt.then(|| k.clone())
+                    })
+                    .collect();
+                if !held_keys.is_empty() {
+                    if let Some(s) = outputs.get_mut(stage_id).and_then(|v| v.as_object_mut()) {
+                        for key in held_keys {
+                            s.remove(&key);
+                            let attempts_key = format!("{key}_attempts");
+                            let next = s
+                                .get(&attempts_key)
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0)
+                                .saturating_add(1);
+                            s.insert(attempts_key, json!(next));
+                        }
+                    }
+                    tx.execute(
+                        "UPDATE workflows SET outputs = ?2 WHERE workflow_id = ?1",
+                        params![wf.workflow_id, serde_json::to_string(&outputs)?],
+                    )?;
+                }
+            }
+        }
         // A resume of the failed stage: its next drive records a new start (the event below
         // says the run resumed).
         let stage_key = format!("{}:g{}:{}", wf.workflow_id, wf.generation, wf.stage_index);
@@ -5265,7 +5327,8 @@ impl Workflows {
                         .read(|c| crate::requirements::store::trouble(c, rid))
                         .is_ok_and(|t| t.paused_at(self.now_ms()));
                     if req.status == crate::requirements::store::status::ACTIVE
-                        && req.last_error.is_some()
+                        && (req.last_error.is_some()
+                            || req.phase == crate::requirements::store::phase::START)
                         && !paused
                     {
                         self.kick_requirements(rid);
@@ -11407,6 +11470,16 @@ impl Workflows {
                 Ok(Some(Step::Rejected {
                     reason: "stopped by person".into(),
                 }))
+            }
+            // The Brain gateway held this flow back (`409 WORKFLOW.NOT_AVAILABLE`): fail the
+            // parent work run immediately without automatic devrun continuations so
+            // `orc::run_failed` posts one plain message and stops with `must_ask`.
+            "halted" if run.outcome_code.as_deref() == Some("workflow_not_available") => {
+                Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    crate::inputs::WORKFLOW_NOT_AVAILABLE,
+                    crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE,
+                ))
             }
             status => {
                 if self.read(|c| Ok(load_workflow(c, &wf.workflow_id)?.status == "cancelled"))? {

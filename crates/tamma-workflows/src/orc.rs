@@ -678,6 +678,8 @@ pub(crate) fn run_failed(
         format!(
             "Only a much weaker model is left for the {stage} step, so Tamma stopped the run instead of handing it over. Wait for a stronger account's limits to reset or sign in to another account, then press Continue. To use the weaker model anyway, rank it for this work by name in Settings → AI accounts → Roles."
         )
+    } else if failure.code == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE) {
+        crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE.to_owned()
     } else if failure.code == Some(crate::ports::CONTEXT_TOO_SMALL) {
         format!(
             "Tamma stopped the run at the {stage} step: {} Then press Continue.",

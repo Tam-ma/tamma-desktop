@@ -95,6 +95,9 @@ pub struct CallOutcome {
     pub changed: Option<bool>,
     /// Short machine reason (e.g. `git_action.requires_approval`), never content.
     pub note: Option<String>,
+    /// Local-only diagnostic detail (e.g. which unknown allowlist entry or unavailable matrix
+    /// action blocked the step). Never serialized into a [`StepReceipt`] sent to the Brain.
+    pub local_detail: Option<String>,
     /// Closed-vocabulary triage report for `desktop-triage` steps.
     pub triage: Option<TriageReceipt>,
     /// Delivery actions (`push`, `open_pull_request`, `merge`): what happened to the action.
@@ -115,6 +118,15 @@ impl CallOutcome {
         CallOutcome {
             status: CallStatus::Blocked,
             note: Some(note.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn blocked_with_detail(note: impl Into<String>, detail: impl Into<String>) -> Self {
+        CallOutcome {
+            status: CallStatus::Blocked,
+            note: Some(note.into()),
+            local_detail: Some(detail.into()),
             ..Default::default()
         }
     }

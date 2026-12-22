@@ -1003,8 +1003,8 @@ impl TurnSandboxController {
         self.confinement() == TurnConfinement::Failed
     }
 
-    #[cfg(test)]
-    pub(crate) fn arm_for_tests(&self) {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn arm_for_tests(&self) {
         self.active.store(true, Ordering::SeqCst);
         self.wrapper_seen.store(true, Ordering::SeqCst);
     }

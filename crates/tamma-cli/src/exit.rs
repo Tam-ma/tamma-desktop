@@ -190,6 +190,9 @@ impl From<ClientError> for CliError {
                     _ => rpc.message.clone(),
                 };
                 let mut err = CliError::new(exit, message);
+                if daemon_code.as_deref() == Some(WORKFLOW_NOT_AVAILABLE) {
+                    err.retryable = false;
+                }
                 err.daemon_code = daemon_code;
                 err
             }
@@ -230,6 +233,9 @@ fn needs_ranking_message(data: Option<&serde_json::Value>) -> String {
 /// The Brain client's own code for a locked or unavailable OS keychain
 /// (`tamma_brain_client::KEYCHAIN_UNAVAILABLE`), as `auto_register_error` carries it.
 pub const BRAIN_KEYCHAIN_UNAVAILABLE: &str = "BRAIN.KEYCHAIN_UNAVAILABLE";
+
+/// Stable code when the Brain gateway holds back a workflow (`WORKFLOW.NOT_AVAILABLE`).
+pub const WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
 
 /// Refines the exit code from a daemon machine code (design §9).
 pub fn exit_for_code(code: &str) -> Option<Exit> {
@@ -326,6 +332,27 @@ mod tests {
             assert_eq!(err.daemon_code.as_deref(), Some(code));
         }
         assert_eq!(exit_for_code("POLICY.DIAL.OUT_OF_RANGE"), None);
+
+        assert_eq!(
+            WORKFLOW_NOT_AVAILABLE,
+            tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE
+        );
+        let held_rpc = RpcError::new(
+            ErrorCode::Conflict,
+            tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE,
+        )
+        .with_data(serde_json::json!({
+            "code": tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE,
+            "status": 409,
+        }));
+        let held_err: CliError = ClientError::Rpc(held_rpc).into();
+        assert_eq!(held_err.exit, Exit::Conflict);
+        assert!(!held_err.retryable);
+        assert_eq!(
+            held_err.daemon_code.as_deref(),
+            Some("WORKFLOW.NOT_AVAILABLE")
+        );
+        assert_eq!(held_err.message, "This flow is not available yet.");
     }
 
     #[test]

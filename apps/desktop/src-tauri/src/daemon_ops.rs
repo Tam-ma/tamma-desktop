@@ -6619,6 +6619,10 @@ mod tests {
             client_error(rpc(json!({"code": "WORKFLOW.VERSION_RETIRED"}))).code,
             "WORKFLOW.VERSION_RETIRED"
         );
+        assert_eq!(
+            client_error(rpc(json!({"code": "WORKFLOW.NOT_AVAILABLE"}))).code,
+            "WORKFLOW.NOT_AVAILABLE"
+        );
         // A held message already routed: Desktop says "already handled" in the person's words.
         assert_eq!(
             client_error(rpc(json!({"code": "WORKFLOW.HELD_MESSAGE_GONE"}))).code,

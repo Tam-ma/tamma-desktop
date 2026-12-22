@@ -316,6 +316,38 @@ fn a_prompt_too_big_for_every_model_stops_at_once_with_the_hub_words() {
     assert_eq!(failed_wakes(&h)[0]["must_ask"], true);
 }
 
+#[test]
+fn workflow_not_available_stops_at_once_with_must_ask_wake() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = opened(&h);
+    h.agent.push(
+        DocumentTypeKey::Review,
+        fail(
+            Some(tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE),
+            tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE,
+        ),
+    );
+
+    let run = start(&wf, &repo);
+
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(resumed_by(&h).is_empty());
+    assert!(notes(&h, "run.auto_continued").is_empty());
+    let stopped = notes(&h, "run.stopped");
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert_eq!(stopped[0], "This flow is not available yet.");
+    let wakes = failed_wakes(&h);
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert_eq!(wakes[0]["must_ask"], true);
+    assert!(
+        wakes[0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Do not resume or start it again"),
+        "{wakes:?}"
+    );
+}
+
 /// Failures running the step again would not fix go to the Orchestrator as before: a turn
 /// that failed for one account's usage (the hub already failed over), and an error about the
 /// request itself.
