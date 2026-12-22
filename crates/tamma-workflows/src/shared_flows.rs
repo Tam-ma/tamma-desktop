@@ -420,7 +420,7 @@ const RECORD: Primitive = Primitive {
     title: "Record the project's repositories?",
     description: "Updates Tamma's own list of the project's repositories with what the search found. It is skipped unless a repos.find step before it succeeded. No file or repository changes.",
     outcomes: &[outcome::RECORDED, outcome::SKIPPED, outcome::FAILED],
-    after: &[],
+    after: &["repos.find"],
     needs_own_run: false,
 };
 
@@ -437,7 +437,7 @@ const REPORT: Primitive = Primitive {
         outcome::LIMITED,
         outcome::FAILED,
     ],
-    after: &[],
+    after: &["repos.find", "repos.record"],
     needs_own_run: false,
 };
 
@@ -717,13 +717,11 @@ fn check_for_engine(
         .map_err(|e| format!("the definition does not parse: {e}"))?;
     let reading =
         flow_tooling::read_definition_for_engine(&doc, &flow_tooling::features(), this_engine);
-    // Once every step's action and parameters were read, the step rules come first: a step out
-    // of place is the cause, and a trigger counting what the wrong last step never gives follows.
-    let steps_read = !reading
-        .problems
-        .iter()
-        .any(|p| matches!(p.code, "action" | "inputs" | "floor" | "unreadable"));
-    if let Some(flow) = reading.flow.as_ref().filter(|_| steps_read) {
+    // Once every other read check passed (or only trigger-outcome errors remain), the step rules
+    // come first: a step out of place is the cause, and a trigger counting what the wrong last
+    // step never gives follows.
+    let only_outcomes = reading.problems.iter().all(|p| p.code == "outcome");
+    if let Some(flow) = reading.flow.as_ref().filter(|_| only_outcomes) {
         steps_fit(flow, &doc)?;
     }
     match (reading.flow, reading.problems.as_slice()) {
@@ -2020,7 +2018,7 @@ mod tests {
                 // first fails its `after` dependency before reaching the position check (which
                 // `create_first` below still exercises).
                 format!(
-                    "step {}: repos.report reads a repos.find step, which must come before it",
+                    "step {} (repos.report) reads a repos.find step, which must come before it",
                     step(&discover, 2)
                 ),
             ),
@@ -2150,9 +2148,10 @@ mod tests {
                 f["stages"].as_array_mut().unwrap().remove(i);
             }))
         };
-        let record = "step record: repos.record reads a repos.find step, which must come before it";
+        let record =
+            "step record (repos.record) reads a repos.find step, which must come before it";
         let report =
-            "step report: repos.report reads a repos.record step, which must come before it";
+            "step report (repos.report) reads a repos.record step, which must come before it";
         assert_eq!(swapped(0, 1), record);
         assert_eq!(swapped(1, 2), report);
         assert_eq!(without(0), record);
@@ -2162,7 +2161,7 @@ mod tests {
             reason(&discover_with(|f| {
                 f["stages"].as_array_mut().unwrap().drain(..2);
             })),
-            "step report: repos.report reads a repos.find step, which must come before it"
+            "step report (repos.report) reads a repos.find step, which must come before it"
         );
     }
 
