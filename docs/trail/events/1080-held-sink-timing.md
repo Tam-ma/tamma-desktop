@@ -1,7 +1,7 @@
 ---
 schema: 1
 kind: pr
-pr: 0
+pr: 1080
 title: The blocked-sink approval test bounds the caller by the sink's block, not a round-trip budget
 date: 2026-12-22
 session: 4f6796bc-2ac4-483f-9fdc-0b1992b54eb5
