@@ -228,7 +228,7 @@ pub const ORCH_TOOLS: &[OrchToolSpec] = &[
     OrchToolSpec {
         name: "diagram.render",
         group: ToolGroup::SearchDocs,
-        action_id: "shell.run.local",
+        action_id: "diagram.render",
         read_only: false,
         paginated: false,
         step: "Render diagram",
