@@ -305,9 +305,10 @@ async fn for_each_executes_targets_handles_denial_and_preserves_indices_on_undo(
             if from_stage == "find" {
                 self.source.lock().unwrap().clone()
             } else {
-                // `from_stage == "apply"` has no separate listing-stage output; driver must
-                // inherit the exact ordered targets and prior outcomes recorded for `apply`.
-                ForEachTargetSource::Missing
+                // Simulate real `DaemonExecutor` behavior: `apply` persisted its last provider
+                // turn's free-form output under stage id `apply`, which parses as non-matching
+                // prose/list instead of `find`'s original target list.
+                ForEachTargetSource::Targets(vec!["Provider turn summary for apply".into()])
             }
         }
 

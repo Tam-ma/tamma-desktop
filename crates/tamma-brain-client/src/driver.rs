@@ -569,9 +569,14 @@ struct ForEachStageHistory {
     original_count: usize,
     /// Length-prefixed SHA-256 of the exact ordered original target list.
     targets_digest: String,
-    /// Original ordered targets, used when a later `for_each` stage names an earlier `for_each`
-    /// stage itself as `from_stage`.
-    original_targets: Vec<String>,
+    /// Listing stage that originally produced `original_targets`.
+    source_listing_stage: String,
+    /// True when this history entry is keyed by an earlier `for_each` stage's own `stage_id`
+    /// (rather than the listing stage). `DaemonExecutor` persists each provider turn's output
+    /// under the `for_each` stage id, so referencing that stage as `from_stage` reads and
+    /// validates `source_listing_stage` directly rather than parsing the earlier `for_each`
+    /// stage's provider response as a target list.
+    is_for_each_stage_alias: bool,
     /// Per-target prior outcomes recorded by earlier `for_each` stages (`index -> [(stage_id, ItemOutcome)]`).
     prior_outcomes_by_index: Vec<Vec<(String, ItemOutcome)>>,
 }
@@ -1726,18 +1731,14 @@ impl RemoteRunDriver {
             };
             let source = if !is_wire_id(&spec.from_stage) {
                 ForEachTargetSource::Missing
+            } else if let Some(prev) = prior_history.as_ref().filter(|h| h.is_for_each_stage_alias)
+            {
+                // Referencing an earlier `for_each` stage itself: read and verify the originating
+                // listing stage directly (ignoring any provider-turn text persisted under the
+                // `for_each` stage's own id).
+                exec.for_each_targets(&run_id, &prev.source_listing_stage)
             } else {
-                match exec.for_each_targets(&run_id, &spec.from_stage) {
-                    // When an undo or follow-up `for_each` stage references an earlier `for_each`
-                    // stage itself as `from_stage` (which did not write a separate listing stage
-                    // output), reuse the exact original ordered target list recorded for it.
-                    ForEachTargetSource::Missing => prior_history
-                        .as_ref()
-                        .filter(|h| !h.original_targets.is_empty())
-                        .map(|h| ForEachTargetSource::Targets(h.original_targets.clone()))
-                        .unwrap_or(ForEachTargetSource::Missing),
-                    other => other,
-                }
+                exec.for_each_targets(&run_id, &spec.from_stage)
             };
 
             let empty_receipt = |status: ReceiptStatus, items: Vec<ItemOutcome>| StepReceipt {
@@ -1906,7 +1907,8 @@ impl RemoteRunDriver {
             let mut next_history = prior_history.unwrap_or_else(|| ForEachStageHistory {
                 original_count: total,
                 targets_digest: current_digest,
-                original_targets: targets.clone(),
+                source_listing_stage: spec.from_stage.clone(),
+                is_for_each_stage_alias: false,
                 prior_outcomes_by_index: vec![Vec::new(); total],
             });
             if next_history.prior_outcomes_by_index.len() < total {
@@ -2025,11 +2027,25 @@ impl RemoteRunDriver {
             .await
             .map_err(|_| BrainClientError::Local("for_each step executor task failed".into()))?;
         if let Some(h) = updated_history {
-            for_each_history.insert(from_stage_key, h.clone());
-            // Also index under this `for_each` stage's own id so a later undo stage whose
-            // `from_stage` names this `for_each` stage inherits the exact ordered target list
-            // and per-target prior outcomes.
-            for_each_history.insert(stage_id_key, h);
+            let listing_key = h.source_listing_stage.clone();
+            let mut listing_entry = h.clone();
+            listing_entry.is_for_each_stage_alias = false;
+            for_each_history.insert(listing_key.clone(), listing_entry);
+            // Also index under this `for_each` stage's own id (marked as an alias) so a later
+            // stage whose `from_stage` names this `for_each` stage validates the original listing
+            // stage rather than parsing this stage's persisted provider-turn output.
+            if stage_id_key != listing_key {
+                let mut alias_entry = h;
+                alias_entry.is_for_each_stage_alias = true;
+                for_each_history.insert(stage_id_key, alias_entry);
+            }
+            if from_stage_key != listing_key {
+                if let Some(existing) = for_each_history.get(&listing_key).cloned() {
+                    let mut prev_alias = existing;
+                    prev_alias.is_for_each_stage_alias = true;
+                    for_each_history.insert(from_stage_key, prev_alias);
+                }
+            }
         }
         if cancelled {
             return Err(BrainClientError::Cancelled);
