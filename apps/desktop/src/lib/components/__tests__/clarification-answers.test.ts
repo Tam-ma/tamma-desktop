@@ -127,4 +127,84 @@ describe("A clarity check's questions", () => {
     await vi.waitFor(() => expect(respondOp()).toBeDefined());
     expect(respondOp()!["answers"]).toEqual([{ questionId: "constructor", answer: "HTTP 429" }]);
   });
+
+  it("Open points in the requirements card exposes labelled textboxes, explains disabled Send answers when ack is unchecked, and keeps Reply/Reject/Escalate enabled", async () => {
+    const q1 =
+      'When moving "this and following" to another room, should all following meetings move to the selected room or retain their respective rooms?';
+    const q2 =
+      'After individual meetings have been moved, should "following" be determined by original series order or current scheduled start time?';
+    const ev: StoredEvent = {
+      seq: "2",
+      event_id: "ev-open-points",
+      type: "LAWH.DECISION.PUBLISHED",
+      schema_version: 1,
+      recorded_at: "2026-12-22T17:11:30Z",
+      correlation_id: "corr-open-points",
+      payload: {
+        decisionId: "task-open-points-1",
+        projectId: "default",
+        title: "Open points in the requirements",
+        summary: "2 point(s) in the approved requirements are still open. Only you can settle them; Tamma will not guess. Answer them to start planning.",
+        url: "",
+        severity: "always_escalate",
+        options: [
+          { id: "accept", label: "Accept", votes: 0, recommended: true },
+          { id: "request_revision", label: "Reply in your own words", votes: 0, recommended: false },
+          { id: "reject", label: "Reject", votes: 0, recommended: false },
+          { id: "escalate", label: "Escalate", votes: 0, recommended: false },
+        ],
+        source: "task",
+        taskKind: "clarification",
+        revision: 1,
+        workflowId: "wf-roombook",
+        subject: {
+          kind: "requirements",
+          id: "requirements-req-1",
+          revision: "abc123",
+          questions: [
+            { questionId: "op-1", question: q1, impact: "high" },
+            { questionId: "op-2", question: q2, impact: "high" },
+          ],
+        },
+      },
+      tags: [],
+    };
+    applyStoredEvents(daemon.state, [ev], false, []);
+    const decision = daemon.state.decisions.find((d) => d.id === "task-open-points-1")!;
+    const request = vi.spyOn(daemon, "request").mockResolvedValue({ task: null });
+    render(DecisionCard, { props: { decision } });
+
+    // Both textareas are directly targetable by accessible textbox role + question name, while the
+    // duplicate static span is aria-hidden so assistive tools target the textbox rather than text.
+    const box1 = screen.getByRole("textbox", { name: q1 });
+    const box2 = screen.getByRole("textbox", { name: q2 });
+    expect(screen.getByText(q1)).toHaveAttribute("aria-hidden", "true");
+    expect(screen.getByText(q2)).toHaveAttribute("aria-hidden", "true");
+
+    // Before the acknowledgement box is checked (e.g. scrolled out of view in chat):
+    // Reject, Escalate, and Reply in your own words MUST stay enabled, and Send answers shows
+    // an inline hint explaining why it is still disabled.
+    expect(screen.getByTestId("decision-option-request_revision")).toBeEnabled();
+    expect(screen.getByTestId("decision-option-reject")).toBeEnabled();
+    expect(screen.getByTestId("decision-option-escalate")).toBeEnabled();
+    expect(screen.getByTestId("clarification-ack-hint")).toBeInTheDocument();
+
+    // Typing answers works immediately even before checking the acknowledgement box.
+    await fireEvent.input(box1, { target: { value: "Move all following meetings to the new room." } });
+    await fireEvent.input(box2, { target: { value: "Use current scheduled start time." } });
+    expect(screen.getByTestId("clarification-submit")).toBeDisabled();
+
+    // Checking the acknowledgement box clears the hint, enables Send answers, and sends both answers.
+    await fireEvent.click(screen.getByRole("checkbox"));
+    expect(screen.queryByTestId("clarification-ack-hint")).toBeNull();
+    expect(screen.getByTestId("clarification-submit")).toBeEnabled();
+    await fireEvent.click(screen.getByTestId("clarification-submit"));
+    const respondOp = () =>
+      request.mock.calls.map((c) => (c[1] as { op: Record<string, unknown> }).op).find((o) => o["op"] === "task_respond");
+    await vi.waitFor(() => expect(respondOp()).toBeDefined());
+    expect(respondOp()!["answers"]).toEqual([
+      { questionId: "op-1", answer: "Move all following meetings to the new room." },
+      { questionId: "op-2", answer: "Use current scheduled start time." },
+    ]);
+  });
 });

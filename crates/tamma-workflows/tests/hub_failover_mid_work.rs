@@ -126,6 +126,7 @@ fn coding_step(root: &Path) -> DevTurn {
         action: "green".into(),
         routing_role: "implementer".into(),
         brain_role: None,
+        continue_session: None,
         prompt: "Make the failing tests pass.".into(),
         approval_policy: Default::default(),
     }

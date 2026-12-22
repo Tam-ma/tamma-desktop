@@ -3740,6 +3740,25 @@ impl Workflows {
                 prompt.push_str(&note);
             }
         }
+        let routing_role = stages::routing_role(kind, &stage);
+        let stage_continues_round_session = kind == Kind::Coding
+            && matches!(
+                stage.as_str(),
+                coding::DESIGN | coding::RED | coding::GREEN | coding::REFACTOR | coding::SESSION
+            );
+        let continue_session = if stage_continues_round_session {
+            facts
+                .round_session
+                .as_ref()
+                .filter(|s| s.round == row.round && s.routing_role == routing_role)
+                .map(|s| stages::ContinueSession {
+                    account_id: s.account_id.clone(),
+                    model: s.model.clone(),
+                    native_thread_id: s.native_thread_id.clone(),
+                })
+        } else {
+            None
+        };
         let turn = DevTurn {
             op_id,
             workflow_id: work_id,
@@ -3754,9 +3773,10 @@ impl Workflows {
             stage: stage.clone(),
             role,
             action,
-            routing_role: stages::routing_role(kind, &stage).into(),
+            routing_role: routing_role.into(),
             brain_role,
             live_turn_id: Some(live_turn_id),
+            continue_session,
             prompt,
             approval_policy,
         };
@@ -3907,6 +3927,36 @@ impl Workflows {
             };
             if !facts.turn_authors.iter().any(|a| a.same(&author)) {
                 facts.turn_authors.push(author);
+            }
+        }
+        // Within one coding round, keep the active provider session for subsequent same-role,
+        // same-model non-review stages; clear it on failed/stopped turns so retries start fresh.
+        if stage_continues_round_session {
+            if !stopped && !reply.raw.trim().is_empty() {
+                if let (Some(account_id), Some(native_thread_id)) = (
+                    reply.provider_instance_id.clone(),
+                    reply
+                        .native_thread_id
+                        .clone()
+                        .filter(|s| !s.trim().is_empty()),
+                ) {
+                    let model = reply
+                        .models
+                        .resolved
+                        .clone()
+                        .or_else(|| reply.models.reported.clone())
+                        .or_else(|| reply.models.requested.clone())
+                        .unwrap_or_default();
+                    facts.round_session = Some(store::RoundCodingSession {
+                        round: row.round,
+                        routing_role: routing_role.into(),
+                        account_id,
+                        model,
+                        native_thread_id,
+                    });
+                }
+            } else {
+                facts.round_session = None;
             }
         }
         // The values the flows trust: measured here (a stopped turn left nothing to measure).
@@ -4947,9 +4997,10 @@ impl Workflows {
                         facts.proposed_red_change_reason = None;
                     }
                 }
-                // What green's or verify's edit of the red tests changed, for the decision on
-                // it (the other steps' edits have budgets of their own and no decision).
-                if matches!(stage, coding::GREEN | coding::VERIFY) {
+                // What session's, green's, or verify's edit of the red tests changed, for both
+                // the escalation decision card and the next rerun attempt's feedback note so the
+                // developer knows the exact file(s) and lines that differed.
+                if matches!(stage, coding::SESSION | coding::GREEN | coding::VERIFY) {
                     let held = facts
                         .held_red_sha256
                         .clone()
@@ -4962,6 +5013,28 @@ impl Workflows {
                         .and_then(|edited| {
                             red_edit_summary(git, root, facts, held.as_deref()?, &edited)
                         });
+                    if let Some(changes) = facts.red_edit_changes.as_ref() {
+                        let has_reason = receipt
+                            .coding
+                            .as_ref()
+                            .and_then(|c| c.red_change_reason.as_deref())
+                            .map(str::trim)
+                            .is_some_and(|r| !r.is_empty());
+                        let note_already_names = facts
+                            .notes
+                            .as_deref()
+                            .is_some_and(|n| n.contains("Refused edit to existing tracked"));
+                        if !has_reason && !note_already_names {
+                            let detail = format!(
+                                "Frozen test/helper hash mismatch detected in: {}. Restore those existing lines verbatim (adding new tests or purely additive imports is allowed), or provide `red_change_reason` citing the acceptance criterion that requires editing an existing test.",
+                                changes.text
+                            );
+                            facts.notes = Some(match facts.notes.take() {
+                                Some(n) if !n.trim().is_empty() => format!("{n}\n\n{detail}"),
+                                _ => detail,
+                            });
+                        }
+                    }
                 }
                 if run.as_ref().is_some_and(|o| !ran(o)) {
                     facts.tests_passed = None;

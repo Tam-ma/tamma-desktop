@@ -596,6 +596,7 @@ Return a JSON object with:
                 ..Default::default()
             },
             required_session: None,
+            resume_session_if_same: None,
             // A step's agent never puts itself to sleep, as the approvals below hold too.
             approval_policy: tamma_providers::approvals::ReadPolicy {
                 workflow_step: true,

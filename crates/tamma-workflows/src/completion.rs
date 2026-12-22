@@ -839,13 +839,15 @@ fn extract_decl_name(line: &str) -> Option<&str> {
         };
         return parse_leading_ident(after_recv);
     }
+    let is_indented = line.starts_with([' ', '\t']);
+    let has_export_or_pub =
+        line.trim_start().starts_with("pub") || line.trim_start().starts_with("export ");
     for kw in [
         "fn ",
         "struct ",
         "enum ",
         "trait ",
         "type ",
-        "const ",
         "static ",
         "mod ",
         "function* ",
@@ -853,11 +855,22 @@ fn extract_decl_name(line: &str) -> Option<&str> {
         "class ",
         "interface ",
         "def ",
-        "let ",
-        "var ",
     ] {
         if let Some(rest) = s.strip_prefix(kw) {
             return parse_leading_ident(rest);
+        }
+    }
+    // `const`/`let`/`var` inside indented function bodies are local variables (e.g.
+    // `const calendar = ...`, `const refresh = ...`); only record top-level/exported bindings
+    // or explicitly code-shaped identifiers (`camelCase` / `snake_case`) so ordinary English
+    // domain words in local variables do not falsely disqualify outside-only checks.
+    for kw in ["const ", "let ", "var "] {
+        if let Some(rest) = s.strip_prefix(kw) {
+            let ident = parse_leading_ident(rest)?;
+            if !is_indented || has_export_or_pub || is_code_shaped_ident(ident) {
+                return Some(ident);
+            }
+            return None;
         }
     }
     None
@@ -7549,6 +7562,60 @@ pub(crate) fn commit_decision(
             ask_overridden,
         },
     );
+    // Carry any uncheckable external checks recorded in the approved requirements document
+    // (`## Checks a person must run`) once into the final result, without requiring coding or
+    // retries.
+    if let Ok(Some(req_doc)) = crate::requirements::driver::approved_document(tx, wf) {
+        let recorded = crate::requirements::stages::person_checks(&req_doc);
+        if !recorded.is_empty() {
+            let mut entries = payload["cannot_check_here"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let mut added_texts = Vec::new();
+            for text in recorded {
+                let norm = text.trim().to_ascii_lowercase();
+                let already = entries.iter().any(|e| {
+                    e["text"]
+                        .as_str()
+                        .is_some_and(|t| t.trim().to_ascii_lowercase() == norm)
+                });
+                if !already {
+                    let clean = tamma_core::redact::sanitize(&text, MAX_CANNOT_CHECK_ITEM_BYTES);
+                    entries.push(json!({
+                        "text": clean,
+                        "reason": "Recorded in requirements: a person must check this.",
+                    }));
+                    added_texts.push(clean);
+                }
+            }
+            if !entries.is_empty() {
+                payload["cannot_check_here"] = json!(entries);
+                if payload["verdict"].as_str() == Some(VERDICT_ALL_DONE) {
+                    payload["verdict"] = json!(VERDICT_DONE_WITH_OUTSIDE_CHECKS);
+                }
+                if !added_texts.is_empty()
+                    && matches!(
+                        payload["verdict"].as_str(),
+                        Some(VERDICT_ALL_DONE | VERDICT_DONE_WITH_OUTSIDE_CHECKS)
+                    )
+                {
+                    let cur = payload["summary"].as_str().unwrap_or_default();
+                    let suffix = if cur.contains("Outside checks not run here:") {
+                        format!("{cur}; {}", added_texts.join("; "))
+                    } else if cur.is_empty() {
+                        format!("Outside checks not run here: {}", added_texts.join("; "))
+                    } else {
+                        format!(
+                            "{cur} — Outside checks not run here: {}",
+                            added_texts.join("; ")
+                        )
+                    };
+                    payload["summary"] = json!(tamma_core::redact::sanitize(&suffix, 1536));
+                }
+            }
+        }
+    }
     if !active_overrides.is_empty() {
         payload["overridden_checks"] = json!(overridden_ids);
         payload["overrides"] = json!(crate::done_gates::override_evidence(&active_overrides));
@@ -7658,10 +7725,31 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
     };
     // What the person asked for, item by item in their own words, when the requirements
     // built that list: each item is checked on its own, and a later document cannot have lost
-    // one. Without it, the request and the approved requirements.
+    // one. Purely person-only external checks recorded under `## Checks a person must run`
+    // (and not assigned to any coding criterion) are listed once in the final result rather
+    // than triggering coding or completion retries. Without a ledger, the request and the
+    // approved requirements.
+    let approved_doc = crate::requirements::driver::approved_document(c, wf)?;
     match crate::asked::load(c, &wf.workflow_id)?.filter(|l| !l.items.is_empty()) {
         Some(ledger) => {
+            let manual_only: HashSet<String> = approved_doc
+                .as_deref()
+                .map(|doc| {
+                    let manual = crate::asked::person_check_asks(doc);
+                    let in_criteria: HashSet<String> = crate::asked::criteria_asks(doc)
+                        .into_values()
+                        .flatten()
+                        .collect();
+                    manual
+                        .into_iter()
+                        .filter(|id| !in_criteria.contains(id))
+                        .collect()
+                })
+                .unwrap_or_default();
             for item in ledger.live() {
+                if manual_only.contains(&item.id) {
+                    continue;
+                }
                 push_unique(format!("Asked item {}{}", item.line(), item.exact_note()));
             }
         }
@@ -7670,7 +7758,7 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
                 push_unique(ask.to_owned());
             }
             // The approved requirements: the result is checked against them too.
-            if let Some(doc) = crate::requirements::driver::approved_document(c, wf)? {
+            if let Some(doc) = approved_doc {
                 push_unique(format!("Approved requirements:\n{doc}"));
             }
         }
@@ -12648,6 +12736,42 @@ mod tests {
             Some("PayPal credentials are missing from the local environment"),
             &stripe_scope,
         ));
+
+        // Reproduces Astra 0.1.69 `#44037`: indented local JS variables like `const calendar`
+        // and `const refresh` inside functions in `src/ics.js` / `public/app.js` MUST NOT falsely
+        // disqualify genuine third-party calendar client outside-only checks.
+        let roombook_diff = concat!(
+            "diff --git a/src/ics.js b/src/ics.js\n",
+            "+++ b/src/ics.js\n",
+            "@@ -10,3 +10,6 @@ export function renderRoomFeed(room, bookings) {\n",
+            "+  const calendar = [];\n",
+            "+  const refresh = Date.now();\n",
+            "+  return calendar.join('\\r\\n');\n",
+        );
+        let roombook_scope = LocalScope::from_diff_and_files(
+            roombook_diff,
+            &["src/ics.js".into(), "public/app.js".into()],
+        );
+        assert!(
+            pre_filter_cannot_check_here(
+                "Retain personal reminders and notes in a third-party calendar client",
+                Some("third-party calendar client"),
+                Some(Lim::NotInstalled),
+                Some("The local subscriber test retains both annotations. It cannot establish how an independent client reconciles two room subscriptions."),
+                &roombook_scope,
+            ),
+            "indented local `const calendar` must not block third-party calendar outside check"
+        );
+        assert!(
+            pre_filter_cannot_check_here(
+                "Update the existing event in a third-party calendar client after refresh",
+                Some("third-party calendar client"),
+                Some(Lim::NotInstalled),
+                Some("The feeds contain one stable UID. Actual refresh behavior across subscriptions depends on the client."),
+                &roombook_scope,
+            ),
+            "indented local `const refresh` must not block third-party calendar refresh check"
+        );
 
         // Unknown limitation string deserializes cleanly to None and fails closed.
         let parsed: Item = serde_json::from_value(json!({

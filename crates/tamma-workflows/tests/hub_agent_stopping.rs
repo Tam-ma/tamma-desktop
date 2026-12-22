@@ -105,6 +105,7 @@ fn dev_turn() -> DevTurn {
         action: "red".into(),
         routing_role: "implementer".into(),
         brain_role: None,
+        continue_session: None,
         prompt: "Write the failing tests.".into(),
         approval_policy: Default::default(),
     }

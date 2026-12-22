@@ -14962,3 +14962,147 @@ fn person_chat_reply_answers_devrun_wait_and_shell_stop_via_orchestrator() {
     assert_eq!(stop_res["result"]["message_id"], stop_msg_id, "{stop_res}");
     assert_eq!(get(&wf, &run_id)["status"], "cancelled");
 }
+
+#[test]
+fn coding_round_reuses_same_role_session_and_keeps_reviews_fresh() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let calls = f.agent.calls();
+    let call_for = |stage: &str| {
+        calls
+            .iter()
+            .find(|c| c.stage == stage)
+            .unwrap_or_else(|| panic!("expected call for stage {stage} in {calls:#?}"))
+    };
+    let design = call_for(coding::DESIGN);
+    let red = call_for(coding::RED);
+    let green = call_for(coding::GREEN);
+    let refactor = call_for(coding::REFACTOR);
+    let self_review = call_for(coding::SELF_REVIEW);
+
+    assert!(design.continue_session.is_none(), "design starts fresh");
+    assert!(
+        red.continue_session.is_none(),
+        "red uses implementer role (different from design's planner), so starts fresh"
+    );
+    let red_expected_session = format!("scripted-session-{}", red.op_id);
+    assert_eq!(
+        green
+            .continue_session
+            .as_ref()
+            .map(|s| s.native_thread_id.as_str()),
+        Some(red_expected_session.as_str()),
+        "green must continue red's session within the same coding round"
+    );
+    assert_eq!(
+        refactor
+            .continue_session
+            .as_ref()
+            .map(|s| s.native_thread_id.as_str()),
+        Some(red_expected_session.as_str()),
+        "refactor must continue the same coding-round session"
+    );
+    assert!(
+        self_review.continue_session.is_none(),
+        "self_review must always start a fresh session"
+    );
+    assert!(
+        self_review.prompt.contains("src/greet.rs"),
+        "fresh review must receive the changed file list and diff"
+    );
+}
+
+#[test]
+fn frozen_tracked_fixture_edit_rerun_prompt_names_exact_file_and_changed_lines() {
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("data")).unwrap();
+    std::fs::write(
+        f.repo.join("data/rooms.json"),
+        "{\n  \"rooms\": [\"Room A\"]\n}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(
+        f.repo.join("tests/rooms.test.js"),
+        "const fs = require('node:fs');\nconst assert = require('node:assert');\ntest('rooms', () => {\n  const raw = fs.readFileSync('data/rooms.json', 'utf8');\n  assert.ok(raw.includes('Room A'));\n});\n",
+    )
+    .unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "add rooms fixture"],
+    );
+
+    script_coding_design_red(&f.agent);
+    // First green attempt edits tracked fixture `data/rooms.json` without `red_change_reason`.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[
+            (
+                "src/greet.rs",
+                "pub fn greet() -> &'static str { \"hi\" }\n",
+            ),
+            (
+                "data/rooms.json",
+                "{\n  \"rooms\": [\"Room A\", \"Room B\"]\n}\n",
+            ),
+        ],
+    );
+    // Second green attempt succeeds cleanly after Tamma restores `data/rooms.json`.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on(Kind::Coding, coding::VERIFY, verify_reply());
+    f.agent
+        .on(Kind::Coding, coding::SELF_REVIEW, self_review_reply());
+
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let greens: Vec<_> = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .collect();
+    assert!(
+        greens.len() >= 2,
+        "expected green rerun after tracked fixture edit, got {} call(s)",
+        greens.len()
+    );
+    let retry_prompt = &greens[1].prompt;
+    assert!(
+        retry_prompt.contains("data/rooms.json"),
+        "rerun prompt must name the exact edited tracked file:\n{retry_prompt}"
+    );
+    assert!(
+        retry_prompt.contains("\"rooms\": [\"Room A\", \"Room B\"]")
+            || retry_prompt.contains("Refused edit to existing tracked"),
+        "rerun prompt must show changed lines and recovery instructions:\n{retry_prompt}"
+    );
+}

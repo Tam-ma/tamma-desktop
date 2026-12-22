@@ -558,6 +558,12 @@ pub struct TurnSpec {
     /// that made the edits. Never replay it against a fallback account.
     #[serde(skip)]
     pub required_session: Option<(String, String)>,
+    /// Best-effort native session continuation within one coding round: when this turn is NOT
+    /// a review and routing selects the exact `(account_id, launched_model)` whose driver
+    /// supports native resume, resume `native_thread_id` directly (without failing closed if
+    /// failover selects another account or model). Not settable over `provider.turn.run`.
+    #[serde(skip)]
+    pub resume_session_if_same: Option<(String, String, String)>,
     #[serde(skip)]
     pub approval_policy: crate::approvals::ReadPolicy,
     /// Canonical project or managed worktree root selected by the owning subsystem.
@@ -9436,6 +9442,21 @@ impl ProviderHub {
                     .effective_model(&selection.model)
                     .unwrap_or(&selection.model)
                     .to_owned();
+                let continued_native_thread = if !is_review(&spec)
+                    && handoff.target_native_thread_id.is_none()
+                    && caps.native_resume
+                {
+                    spec.resume_session_if_same
+                        .as_ref()
+                        .filter(|(acct, model, thread_id)| {
+                            !thread_id.is_empty()
+                                && acct == inst.instance_id.as_str()
+                                && model == launched_model.as_str()
+                        })
+                        .map(|(_, _, thread_id)| thread_id.clone())
+                } else {
+                    None
+                };
                 let request = TurnRequest {
                     workflow_id: spec.workflow_id.clone(),
                     attempt_id: fence.attempt_id.clone(),
@@ -9446,7 +9467,10 @@ impl ProviderHub {
                         local_server,
                         &spec.input,
                     ),
-                    native_thread_id: handoff.target_native_thread_id.clone(),
+                    native_thread_id: handoff
+                        .target_native_thread_id
+                        .clone()
+                        .or(continued_native_thread),
                     handoff: handoff.has_prompt().then_some(handoff),
                     max_output_tokens: spec.max_output_tokens,
                     mcp_servers: spec.mcp_servers.clone(),
