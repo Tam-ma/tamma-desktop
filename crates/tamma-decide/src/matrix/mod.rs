@@ -1031,7 +1031,7 @@ mod tests {
     fn shipped_matrix_loads_and_validates_cleanly() {
         let m = shipped_matrix();
         assert_eq!(m.schema, EXPECTED_SCHEMA);
-        assert_eq!(m.version, 4);
+        assert_eq!(m.version, 6);
         assert_eq!(m.dial.min, 0);
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
@@ -1040,17 +1040,21 @@ mod tests {
         // (#200) + the added-MCP-server tools (`mcp.servers.read`, `mcp.servers.call`,
         // `mcp.server.start`) + `orc.resolve.ambiguity`; 347 with the repository discovery
         // primitives `project.repos.find` and `project.repos.record`; 348 with the worktree
-        // flow's read `worktree.status`; 350 with the process stop primitives
-        // `project.processes.list` and `process.stop.recorded`; 351 with `machine.load.read`.
-        assert_eq!(m.actions.len(), 351);
+        // flow's read `worktree.status`; 369 with the 21 flow decision/action keys (including
+        // `git.history.rewrite`); 371 with the process stop primitives
+        // `project.processes.list` and `process.stop.recorded`; 372 with `machine.load.read`.
+        assert_eq!(m.actions.len(), 372);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
         // 61: #584's shell.invalid and shell.oversize, and #587's shell.run.elevated
         // (supervisor's ruling); 68 with the seven secret request and save actions; 69 with
-        // `orc.resolve.ambiguity` (level 101, min_level 100).
-        assert_eq!(always_ask_count, 69);
+        // `orc.resolve.ambiguity` (level 101, min_level 100); 76 with the seven always-ask
+        // flow keys (`cert.renew`, `dns.apply`, `git.history.rewrite`,
+        // `host.patch.production`, `infra.apply.production`, `runbook.step_gate`,
+        // `shift_handover.ack`).
+        assert_eq!(always_ask_count, 76);
 
         let locked: Vec<&str> = m
             .actions

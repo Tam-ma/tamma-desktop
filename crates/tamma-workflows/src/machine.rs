@@ -82,6 +82,7 @@ pub const READ: crate::shared_flows::Primitive = crate::shared_flows::Primitive 
     description: "Reads CPU load, free memory, free disk space on the requested volumes, and the busiest processes. Changes nothing.",
     outcomes: &[outcome::READ],
     after: &[],
+    needs_own_run: false,
 };
 
 /// `load.judge`: the reading against the flow's limits.
@@ -94,6 +95,7 @@ pub const JUDGE: crate::shared_flows::Primitive = crate::shared_flows::Primitive
     description: "Compares the machine reading and running heavy steps against the flow's limits and queue rules. Changes nothing.",
     outcomes: &[outcome::OK, outcome::BUSY, outcome::UNKNOWN],
     after: &["load.read"],
+    needs_own_run: false,
 };
 
 /// `load.leftovers`: counting, and on the flow's triggers stopping, what ended runs left.
@@ -112,6 +114,7 @@ pub const LEFTOVERS: crate::shared_flows::Primitive = crate::shared_flows::Primi
         outcome::UNAVAILABLE,
     ],
     after: &["load.read"],
+    needs_own_run: false,
 };
 
 /// `load.report`: the check's result in counts.
@@ -124,6 +127,7 @@ pub const REPORT: crate::shared_flows::Primitive = crate::shared_flows::Primitiv
     description: "Reports the machine load check result in counts and limit names without paths or process ids. Changes nothing.",
     outcomes: &[outcome::OK, outcome::BUSY, outcome::UNKNOWN],
     after: &["load.judge"],
+    needs_own_run: false,
 };
 
 const MB: u64 = 1024 * 1024;

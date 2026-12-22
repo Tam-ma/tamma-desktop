@@ -11,10 +11,13 @@ it("every trigger in the engine's catalog is accounted for by Desktop, the daemo
   const daemon = ["project-added"];
   // Engine triggers (`thread-checkout`, `run-ended`, `load-leftovers`), `stop_on` values
   // (`heavy-hold`), or triggers reserved for follow-up wiring (`workflow-checkout` waits for
-  // #954b; `status-request` waits for #966b).
+  // #954b; `chat-request` and `overview-request` wait for #967b; `status-request` waits for
+  // #966b).
   const engine = [
+    "chat-request",
     "heavy-hold",
     "load-leftovers",
+    "overview-request",
     "run-ended",
     "status-request",
     "thread-checkout",

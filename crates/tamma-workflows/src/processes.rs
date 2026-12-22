@@ -84,6 +84,7 @@ pub const LIST: crate::shared_flows::Primitive = crate::shared_flows::Primitive 
     description: "Lists the long-lived processes Tamma recorded for this project whose runs have ended. Reads Tamma's own registry and changes nothing.",
     outcomes: &[outcome::LISTED],
     after: &[],
+    needs_own_run: false,
 };
 
 /// `processes.stop`: stopping Tamma's own recorded processes (owner dial: never asks).
@@ -96,6 +97,7 @@ pub const STOP: crate::shared_flows::Primitive = crate::shared_flows::Primitive 
     description: "Asks each recorded leftover process to end, waits through the grace period, and ends any that remain after verifying process identity and boot.",
     outcomes: &[outcome::DONE],
     after: &["processes.list"],
+    needs_own_run: false,
 };
 
 /// `processes.report`: the run's result in counts.
@@ -108,6 +110,7 @@ pub const REPORT: crate::shared_flows::Primitive = crate::shared_flows::Primitiv
     description: "Reports counts of the leftover processes stopped, still running, or already gone. Changes nothing.",
     outcomes: &[outcome::STOPPED, outcome::PARTIAL, outcome::NOTHING],
     after: &["processes.stop"],
+    needs_own_run: false,
 };
 
 /// The code's caps. A flow may ask for less, never more.

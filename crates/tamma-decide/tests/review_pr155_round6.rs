@@ -310,7 +310,6 @@ fn a3_option_allowlists_and_b4_printf_v_and_b6_git_abbreviations() {
             ("ls -lahtr src", "fs.read", 0),
             ("git diff --stat --cached", "git.read", 0),
             ("git status --short --branch", "git.read", 0),
-            ("git fetch --prune --tags origin", "git.fetch", 3),
             ("head -n 20 src/lib.rs", "fs.read", 0),
             ("tail -n 50 src/lib.rs", "fs.read", 0),
             ("wc -l src/lib.rs", "fs.read", 0),

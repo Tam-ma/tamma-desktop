@@ -51,7 +51,9 @@ use crate::status_answer::{
 };
 use crate::Workflows;
 
-const STAGE_ID: &str = "fix-stale";
+/// The prefix of this primitive's effect keys and card ids (stable, whatever the flow names the
+/// step).
+const KEY_PREFIX: &str = "fix-stale";
 
 /// Longest description line this step reads or writes.
 const MAX_LINE: usize = 300;
@@ -273,10 +275,16 @@ fn fingerprint(item: &StaleSourceFinding, fix: &StaleFix) -> String {
 }
 
 /// The base payload every `STATUS.STALE.*` event carries. No field is ever null.
-fn base_payload(wf: &WorkflowRow, item: &StaleSourceFinding) -> Map<String, Value> {
+fn base_payload(
+    wf: &WorkflowRow,
+    item: &StaleSourceFinding,
+    stamp: &crate::shared_flows::FlowStamp,
+) -> Map<String, Value> {
     let mut p = Map::new();
     p.insert("projectId".into(), json!(wf.project_id));
     p.insert("workflowId".into(), json!(wf.workflow_id));
+    // The flow, and the full version a shared flow's run pinned.
+    stamp.add_to(&mut p);
     p.insert("entityKey".into(), json!(item.entity_key));
     p.insert("staleSourceId".into(), json!(item.stale_source_id));
     p.insert("staleLink".into(), json!(item.stale_link));
@@ -369,17 +377,21 @@ fn finished(record: Option<&Value>) -> bool {
 }
 
 impl Workflows {
-    pub(crate) fn status_fix_stale(&self, wf: &WorkflowRow) -> Result<Step> {
-        let stale_items: Vec<StaleSourceFinding> = wf
-            .outputs
-            .get("answer")
-            .and_then(|v| v.get("stale_items"))
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+    pub(crate) fn status_fix_stale(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        stamp: &crate::shared_flows::FlowStamp,
+    ) -> Result<Step> {
+        let stale_items: Vec<StaleSourceFinding> =
+            crate::status_answer::output_of(wf, "status.answer")
+                .and_then(|v| v.get("stale_items"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
         // Outcomes saved by an earlier pass of this step (an answered card, a restart).
         let mut items: Map<String, Value> = wf
             .outputs
-            .get(STAGE_ID)
+            .get(stage_id)
             .and_then(|v| v.get("items"))
             .and_then(Value::as_object)
             .cloned()
@@ -451,7 +463,7 @@ impl Workflows {
                 match &outcome {
                     Outcome::Waiting { .. } => {}
                     Outcome::Updated { gated, changed } => {
-                        let mut p = base_payload(wf, item);
+                        let mut p = base_payload(wf, item, stamp);
                         gated.insert_into(&mut p);
                         p.insert("changed".into(), json!(changed));
                         ev(STALE_UPDATED_EVENT, Value::Object(p))
@@ -460,7 +472,7 @@ impl Workflows {
                             .emit(tx)?;
                     }
                     Outcome::Flagged { reason, gated } | Outcome::Retry { reason, gated } => {
-                        let mut p = base_payload(wf, item);
+                        let mut p = base_payload(wf, item, stamp);
                         p.insert("reason".into(), json!(reason));
                         p.insert(
                             "final".into(),
@@ -478,7 +490,7 @@ impl Workflows {
                 }
                 let current = load_workflow(tx, &wf.workflow_id)?;
                 let mut outputs = current.outputs.clone();
-                outputs.insert(STAGE_ID.to_owned(), state.clone());
+                outputs.insert(stage_id.to_owned(), state.clone());
                 tx.execute(
                     "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
                     rusqlite::params![wf.workflow_id, serde_json::to_string(&outputs)?, now],
@@ -544,8 +556,8 @@ impl Workflows {
     ) -> Result<Outcome> {
         let req = StaleEditRequest {
             effect_key: match attempt {
-                0 => format!("{}:{STAGE_ID}:{fp}", wf.workflow_id),
-                n => format!("{}:{STAGE_ID}:{fp}:{n}", wf.workflow_id),
+                0 => format!("{}:{KEY_PREFIX}:{fp}", wf.workflow_id),
+                n => format!("{}:{KEY_PREFIX}:{fp}:{n}", wf.workflow_id),
             },
             project_id: wf.project_id.clone(),
             workflow_id: wf.workflow_id.clone(),
@@ -598,7 +610,7 @@ impl Workflows {
                 ),
             ),
         };
-        let stage = format!("{STAGE_ID}.{fp}");
+        let stage = format!("{KEY_PREFIX}.{fp}");
         let subject = json!({
             "kind": "action",
             "id": stage,
@@ -760,6 +772,15 @@ mod tests {
         f.wfs.read(|c| load_workflow(c, id)).unwrap()
     }
 
+    /// The step's direct call, as the built-in flow makes it.
+    fn fix_stale(f: &Fx, wf: &WorkflowRow) -> Result<Step> {
+        f.wfs.run_status_answer(
+            wf,
+            "fix-stale",
+            crate::repo_hygiene::LocalOp::StatusFixStale,
+        )
+    }
+
     /// `STATUS.STALE.*` payloads of this run, oldest first.
     fn events(f: &Fx, id: &str, ty: &str) -> Vec<Value> {
         f.wfs
@@ -815,10 +836,13 @@ mod tests {
         assert_eq!(updated[0]["actionId"], "forge.pr.edit");
         assert_eq!(updated[0]["decision"], "auto");
         assert_eq!(updated[0]["decidedBy"], "tamma");
+        // The built-in flow pins no version: the field is left out, never null.
+        assert_eq!(updated[0]["flowId"], DEFINITION_ID);
+        assert!(updated[0].get("flowVersion").is_none());
         assert_eq!(updated[0]["level"], 60);
         assert_eq!(updated[0]["changed"], true);
         assert!(events(&f, &id, STALE_FLAGGED_EVENT).is_empty());
-        let out = &row(&f, &id).outputs[STAGE_ID];
+        let out = &row(&f, &id).outputs["fix-stale"];
         assert_eq!(out["updated_count"], 1);
         assert_eq!(out["flagged_count"], 0);
         // The edit went to the forge once, with the run's stable key.
@@ -863,7 +887,7 @@ mod tests {
         assert_eq!(all.len(), 2, "each edit is recorded once");
         assert_eq!(all[1]["actionId"], "forge.pr.edit");
         assert_eq!(all[1]["decision"], "asked");
-        assert_eq!(row(&f, &id).outputs[STAGE_ID]["updated_count"], 2);
+        assert_eq!(row(&f, &id).outputs["fix-stale"]["updated_count"], 2);
     }
 
     #[test]
@@ -887,9 +911,9 @@ mod tests {
         assert_eq!(flagged[0]["reason"], "declined");
         assert_eq!(flagged[0]["decision"], "denied");
         assert_eq!(flagged[0]["actionId"], "forge.pr.edit");
-        assert_eq!(done.outputs[STAGE_ID]["flagged_count"], 1);
+        assert_eq!(done.outputs["fix-stale"]["flagged_count"], 1);
         assert_eq!(
-            done.outputs[STAGE_ID]["follow_ups"][0]["stale_source_id"],
+            done.outputs["fix-stale"]["follow_ups"][0]["stale_source_id"],
             "pr-894-body"
         );
     }
@@ -1035,17 +1059,14 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0]["reason"], "edit_uncertain");
         assert_eq!(first[0]["final"], false);
-        let out = &row(&f, &id).outputs[STAGE_ID];
+        let out = &row(&f, &id).outputs["fix-stale"];
         assert_eq!(out["uncertain_count"], 1);
         assert_eq!(out["flagged_count"], 0);
         assert!(body(&f).contains(PENDING_LINE));
 
         // The next pass checks again, with a new effect key, and makes the edit.
         let wf = row(&f, &id);
-        assert!(matches!(
-            f.wfs.status_fix_stale(&wf).unwrap(),
-            Step::Done { .. }
-        ));
+        assert!(matches!(fix_stale(&f, &wf).unwrap(), Step::Done { .. }));
         assert_eq!(body(&f), format!("Summary\n\n{DONE_LINE}\n"));
         let edits = f.forge.stale_edits();
         assert_eq!(edits.len(), 1);
@@ -1078,10 +1099,7 @@ mod tests {
         );
 
         let wf = row(&f, &id);
-        assert!(matches!(
-            f.wfs.status_fix_stale(&wf).unwrap(),
-            Step::Done { .. }
-        ));
+        assert!(matches!(fix_stale(&f, &wf).unwrap(), Step::Done { .. }));
         let flagged = events(&f, &id, STALE_FLAGGED_EVENT);
         assert_eq!(flagged.len(), 2);
         assert_eq!(
@@ -1091,15 +1109,12 @@ mod tests {
 
         // No third pass: the forge would now accept the edit, and it is never asked.
         let wf = row(&f, &id);
-        assert!(matches!(
-            f.wfs.status_fix_stale(&wf).unwrap(),
-            Step::Done { .. }
-        ));
+        assert!(matches!(fix_stale(&f, &wf).unwrap(), Step::Done { .. }));
         assert!(f.forge.stale_edits().is_empty());
         assert_eq!(labels(), before);
         assert_eq!(events(&f, &id, STALE_FLAGGED_EVENT).len(), 2);
         assert!(events(&f, &id, STALE_UPDATED_EVENT).is_empty());
-        let items = row(&f, &id).outputs[STAGE_ID]["items"].clone();
+        let items = row(&f, &id).outputs["fix-stale"]["items"].clone();
         let items = items.as_object().unwrap();
         assert_eq!(items.len(), 1);
         let item = items.values().next().unwrap();
@@ -1147,7 +1162,7 @@ mod tests {
         assert!(events(&f, &id, STALE_UPDATED_EVENT).is_empty());
         assert!(events(&f, &id, STALE_FLAGGED_EVENT).is_empty());
         assert!(tasks(&f, &id).is_empty());
-        let out = &row(&f, &id).outputs[STAGE_ID];
+        let out = &row(&f, &id).outputs["fix-stale"];
         assert_eq!(out["updated_count"], 0);
         assert_eq!(out["flagged_count"], 0);
     }
@@ -1166,10 +1181,7 @@ mod tests {
 
         // The step running again in the same run (a restart, an answered card) redoes nothing.
         let wf = row(&f, &id);
-        assert!(matches!(
-            f.wfs.status_fix_stale(&wf).unwrap(),
-            Step::Done { .. }
-        ));
+        assert!(matches!(fix_stale(&f, &wf).unwrap(), Step::Done { .. }));
         assert_eq!(f.forge.stale_edits().len(), 2);
         assert_eq!(events(&f, &id, STALE_UPDATED_EVENT).len(), 2);
 
@@ -1181,7 +1193,7 @@ mod tests {
         assert_eq!(again.len(), 2);
         assert!(again.iter().all(|e| e["changed"] == false));
         assert_eq!(
-            row(&f, &second).outputs[STAGE_ID]["already_current_count"],
+            row(&f, &second).outputs["fix-stale"]["already_current_count"],
             2
         );
         assert_eq!(body(&f).matches("[x]").count(), 1);

@@ -41,9 +41,9 @@ pub const MAX_INDEX_BYTES: usize = 1 << 20;
 
 const SCHEMA_TEXT: &str = include_str!("../flows/shared-flow.schema.json");
 
-/// The engine version that introduced each feature a definition can use: `kind:<stage kind>`
-/// and `action:<primitive>` here, `trigger:<name>` in [`TRIGGERS`]. A definition must declare at
-/// least the highest one it uses.
+/// The engine version that introduced each feature a definition can use: `kind:<stage kind>`,
+/// `action:<primitive>`, `field:<name>`, and `trigger_option:<name>` here, `trigger:<name>` in
+/// [`TRIGGERS`]. A definition must declare at least the highest one it uses.
 const FEATURES: &[(&str, u32)] = &[
     ("kind:action", 1),
     ("action:repos.find", 1),
@@ -59,6 +59,14 @@ const FEATURES: &[(&str, u32)] = &[
     ("action:worktree.status", 1),
     ("action:worktree.reuse", 1),
     ("action:worktree.create", 1),
+    ("action:status.classify", 2),
+    ("action:status.gather", 2),
+    ("action:status.reconcile", 2),
+    ("action:status.answer", 2),
+    ("action:status.fix_stale", 2),
+    ("field:deliverable", 2),
+    ("field:needs_project_folder", 2),
+    ("trigger_option:each_start_runs", 2),
 ];
 
 /// A code floor on one parameter: a flow may ask for at most `max`.
@@ -111,6 +119,44 @@ const PROCESSES_STOP_FLOORS: &[Floor] = &[
     },
 ];
 
+const GATHER_FLOORS: &[Floor] = &[
+    Floor {
+        param: "task_rows",
+        max: crate::status_answer::GatherParams::CEILINGS.task_rows as u64,
+    },
+    Floor {
+        param: "run_rows",
+        max: crate::status_answer::GatherParams::CEILINGS.run_rows as u64,
+    },
+    Floor {
+        param: "event_rows",
+        max: crate::status_answer::GatherParams::CEILINGS.event_rows as u64,
+    },
+    Floor {
+        param: "note_rows",
+        max: crate::status_answer::GatherParams::CEILINGS.note_rows as u64,
+    },
+    Floor {
+        param: "link_rows",
+        max: crate::status_answer::GatherParams::CEILINGS.link_rows as u64,
+    },
+];
+
+const ANSWER_FLOORS: &[Floor] = &[
+    Floor {
+        param: "max_gather_loops",
+        max: crate::status_answer::AnswerParams::CEILINGS.max_gather_loops as u64,
+    },
+    Floor {
+        param: "max_claims_per_section",
+        max: crate::status_answer::AnswerParams::CEILINGS.max_claims_per_section as u64,
+    },
+    Floor {
+        param: "max_claim_chars",
+        max: crate::status_answer::AnswerParams::CEILINGS.max_claim_chars as u64,
+    },
+];
+
 const LOAD_READ_FLOORS: &[Floor] = &[
     Floor {
         param: "top_processes",
@@ -147,6 +193,8 @@ pub fn floors(action: &str) -> &'static [Floor] {
         "repos.find" => FIND_FLOORS,
         "processes.list" => PROCESSES_LIST_FLOORS,
         "processes.stop" => PROCESSES_STOP_FLOORS,
+        "status.gather" => GATHER_FLOORS,
+        "status.answer" => ANSWER_FLOORS,
         "load.read" => LOAD_READ_FLOORS,
         "load.judge" => LOAD_JUDGE_FLOORS,
         _ => &[],
@@ -164,6 +212,11 @@ const INPUTS: &[(&str, Inputs)] = &[
     ("processes.list", processes_list_inputs),
     ("processes.stop", processes_stop_inputs),
     ("processes.report", processes_report_inputs),
+    ("status.classify", empty_inputs),
+    ("status.gather", gather_inputs),
+    ("status.reconcile", empty_inputs),
+    ("status.answer", answer_inputs),
+    ("status.fix_stale", empty_inputs),
     ("load.read", load_read_inputs),
     ("load.judge", load_judge_inputs),
     ("load.leftovers", load_leftovers_inputs),
@@ -172,6 +225,49 @@ const INPUTS: &[(&str, Inputs)] = &[
     ("worktree.reuse", reuse_inputs),
     ("worktree.create", create_inputs),
 ];
+
+fn empty_inputs() -> Value {
+    json!({"type": "object", "additionalProperties": false})
+}
+
+fn gather_inputs() -> Value {
+    let c = crate::status_answer::GatherParams::CEILINGS;
+    let min = crate::status_answer::MIN_ROWS;
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["task_rows", "run_rows", "event_rows", "note_rows", "link_rows"],
+        "properties": {
+            "task_rows": {"type": "integer", "minimum": min, "maximum": c.task_rows,
+                          "description": "Most task rows read from the project store, newest first."},
+            "run_rows": {"type": "integer", "minimum": min, "maximum": c.run_rows,
+                         "description": "Most workflow run rows read from the project store, newest first."},
+            "event_rows": {"type": "integer", "minimum": min, "maximum": c.event_rows,
+                           "description": "Most recent event rows read from the project store."},
+            "note_rows": {"type": "integer", "minimum": min, "maximum": c.note_rows,
+                          "description": "Most recent thread notes read for the project."},
+            "link_rows": {"type": "integer", "minimum": min, "maximum": c.link_rows,
+                          "description": "Most linked issue or pull request rows read for the project."},
+        },
+    })
+}
+
+fn answer_inputs() -> Value {
+    let c = crate::status_answer::AnswerParams::CEILINGS;
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["max_gather_loops", "max_claims_per_section", "max_claim_chars"],
+        "properties": {
+            "max_gather_loops": {"type": "integer", "minimum": 0, "maximum": c.max_gather_loops,
+                                 "description": "Most times the answer step may send the run back to gather more sources."},
+            "max_claims_per_section": {"type": "integer", "minimum": 1, "maximum": c.max_claims_per_section,
+                                       "description": "Most claims listed in each section of the reply."},
+            "max_claim_chars": {"type": "integer", "minimum": crate::status_answer::MIN_CLAIM_CHARS, "maximum": c.max_claim_chars,
+                                "description": "Longest single claim line in characters, after redaction."},
+        },
+    })
+}
 
 fn find_inputs() -> Value {
     let caps = tamma_git::repos::FLOORS;
@@ -533,6 +629,18 @@ pub fn features() -> BTreeMap<String, u32> {
 /// The lowest engine that has every feature `doc` uses, by the table `features`.
 pub fn min_engine_with(features: &BTreeMap<String, u32>, doc: &Value) -> u32 {
     let stages = doc["stages"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let top_fields = [
+        doc.get("deliverable")
+            .map(|_| "field:deliverable".to_owned()),
+        doc.get("needs_project_folder")
+            .map(|_| "field:needs_project_folder".to_owned()),
+    ];
+    let trigger_opts = doc["triggers"]
+        .as_object()
+        .into_iter()
+        .flat_map(|t| t.values())
+        .filter(|rule| rule.get("each_start_runs").is_some())
+        .map(|_| "trigger_option:each_start_runs".to_owned());
     stages
         .iter()
         .flat_map(|s| {
@@ -548,6 +656,8 @@ pub fn min_engine_with(features: &BTreeMap<String, u32>, doc: &Value) -> u32 {
                 .into_iter()
                 .flat_map(|t| t.keys().map(|name| format!("trigger:{name}"))),
         )
+        .chain(top_fields.into_iter().flatten())
+        .chain(trigger_opts)
         .filter_map(|f| features.get(&f).copied())
         .fold(1, u32::max)
 }
@@ -767,8 +877,10 @@ impl Bump {
 }
 
 /// The bump going from `old` to `new` needs. Major: a step id gone, a kept step's action
-/// changed, kept steps reordered, or a trigger gone. Minor: a step or trigger added, a higher
-/// engine, or a change to the flows it starts. Anything else: patch.
+/// changed, kept steps reordered, a trigger gone, `deliverable` changed or removed,
+/// `needs_project_folder` tightened (`false` -> `true`), or `each_start_runs` changed on a kept
+/// trigger. Minor: a step or trigger added, `deliverable` added, `needs_project_folder` relaxed
+/// (`true` -> `false`), a higher engine, or a change to the flows it starts. Anything else: patch.
 pub fn needed_bump(old: &SharedFlow, new: &SharedFlow) -> Bump {
     let steps = |f: &SharedFlow| -> Vec<(String, String)> {
         f.stages
@@ -793,11 +905,29 @@ pub fn needed_bump(old: &SharedFlow, new: &SharedFlow) -> Bump {
         .filter(|(id, _)| was_ids.contains(id.as_str()))
         .collect();
     let trigger_gone = old.triggers.keys().any(|t| !new.triggers.contains_key(t));
-    if kept_was.len() < was.len() || kept_was != kept_now || trigger_gone {
+    let deliverable_changed_or_removed =
+        old.deliverable.is_some() && old.deliverable != new.deliverable;
+    let folder_tightened = !old.needs_project_folder && new.needs_project_folder;
+    let each_start_runs_changed = old.triggers.iter().any(|(name, old_rule)| {
+        new.triggers
+            .get(name)
+            .is_some_and(|new_rule| old_rule.each_start_runs != new_rule.each_start_runs)
+    });
+    if kept_was.len() < was.len()
+        || kept_was != kept_now
+        || trigger_gone
+        || deliverable_changed_or_removed
+        || folder_tightened
+        || each_start_runs_changed
+    {
         return Bump::Major;
     }
     let added = now.len() > was.len() || new.triggers.len() > old.triggers.len();
+    let deliverable_added = old.deliverable.is_none() && new.deliverable.is_some();
+    let folder_relaxed = old.needs_project_folder && !new.needs_project_folder;
     if added
+        || deliverable_added
+        || folder_relaxed
         || new.requires.engine.0 > old.requires.engine.0
         || new.requires.flows != old.requires.flows
     {
@@ -1119,6 +1249,7 @@ impl std::fmt::Display for Problem {
             "more" => "there are more problems than these",
             "trigger" => "a trigger has a name that nothing fires",
             "step_twice" => "a step is named twice",
+            "deliverable" => "the deliverable is not a step",
             "outcome" => "a trigger counts an outcome the last step never gives",
             "flow_undeclared" => "a step starts a flow that requires.flows does not list",
             "flow_unused" => "requires.flows lists a flow no step starts",
@@ -1226,6 +1357,11 @@ pub fn read_definition_for_engine(
                 .difference(&floored)
                 .map(|at| problem("inputs", Some(format!("{base}{at}")), None)),
         );
+    }
+    if let Some(deliverable) = doc["deliverable"].as_str() {
+        if !step_ids.contains(&Some(deliverable)) {
+            out.push(problem("deliverable", Some("/deliverable".into()), None));
+        }
     }
     let need = min_engine_with(features, doc);
     if declared.is_some_and(|d| d.0 < need) {
@@ -1505,6 +1641,7 @@ mod tests {
             description: "A made-up step.",
             outcomes: &[],
             after: &[],
+            needs_own_run: false,
         });
     }
 }

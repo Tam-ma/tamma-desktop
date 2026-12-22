@@ -117,7 +117,7 @@
     busy = true;
     try {
       const out = await daemon.searchRepositories(id, FLOW_TRIGGER.personRequest);
-      const find = Object.values(obj(out?.["outputs"])).map(obj).find((o) => "limited" in o);
+      const find = Object.values(obj(out?.["steps"])).map(obj).find((o) => "limited" in o);
       limited = !!find && find["limited"] !== null && find["limited"] !== undefined;
       await load(id);
     } catch (e) {

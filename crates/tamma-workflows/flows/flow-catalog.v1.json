@@ -330,6 +330,204 @@
     },
     {
       "callable": true,
+      "description": "Reads the question text and decides which live sources and sections apply. Changes nothing.",
+      "floors": [],
+      "group": {
+        "id": "code-read",
+        "title": "Reading files, data, the web and connected tools"
+      },
+      "id": "status.classify",
+      "inputs": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "fs.read",
+      "mutating": false,
+      "outcomes": [],
+      "roles": [],
+      "title": "Classify the status question"
+    },
+    {
+      "callable": true,
+      "description": "Reads Tamma's own live records (tasks, runs, events, notes and linked issues) within the row limits given. Changes nothing.",
+      "floors": [
+        {
+          "max": 200,
+          "param": "task_rows"
+        },
+        {
+          "max": 200,
+          "param": "run_rows"
+        },
+        {
+          "max": 300,
+          "param": "event_rows"
+        },
+        {
+          "max": 50,
+          "param": "note_rows"
+        },
+        {
+          "max": 100,
+          "param": "link_rows"
+        }
+      ],
+      "group": {
+        "id": "code-read",
+        "title": "Reading files, data, the web and connected tools"
+      },
+      "id": "status.gather",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "event_rows": {
+            "description": "Most recent event rows read from the project store.",
+            "maximum": 300,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "link_rows": {
+            "description": "Most linked issue or pull request rows read for the project.",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "note_rows": {
+            "description": "Most recent thread notes read for the project.",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "run_rows": {
+            "description": "Most workflow run rows read from the project store, newest first.",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "task_rows": {
+            "description": "Most task rows read from the project store, newest first.",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_rows",
+          "run_rows",
+          "event_rows",
+          "note_rows",
+          "link_rows"
+        ],
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "fs.read",
+      "mutating": false,
+      "outcomes": [],
+      "roles": [],
+      "title": "Gather the live sources"
+    },
+    {
+      "callable": true,
+      "description": "Compares the gathered live records against older docs or labels so live runtime state wins. Changes nothing.",
+      "floors": [],
+      "group": {
+        "id": "code-read",
+        "title": "Reading files, data, the web and connected tools"
+      },
+      "id": "status.reconcile",
+      "inputs": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "fs.read",
+      "mutating": false,
+      "outcomes": [],
+      "roles": [],
+      "title": "Reconcile the sources"
+    },
+    {
+      "callable": true,
+      "description": "Builds the status reply from the reconciled sources, checking every claim against a source read in this run. Changes nothing.",
+      "floors": [
+        {
+          "max": 2,
+          "param": "max_gather_loops"
+        },
+        {
+          "max": 12,
+          "param": "max_claims_per_section"
+        },
+        {
+          "max": 300,
+          "param": "max_claim_chars"
+        }
+      ],
+      "group": {
+        "id": "code-read",
+        "title": "Reading files, data, the web and connected tools"
+      },
+      "id": "status.answer",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "max_claim_chars": {
+            "description": "Longest single claim line in characters, after redaction.",
+            "maximum": 300,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_claims_per_section": {
+            "description": "Most claims listed in each section of the reply.",
+            "maximum": 12,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_gather_loops": {
+            "description": "Most times the answer step may send the run back to gather more sources.",
+            "maximum": 2,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_gather_loops",
+          "max_claims_per_section",
+          "max_claim_chars"
+        ],
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "fs.read",
+      "mutating": false,
+      "outcomes": [],
+      "roles": [],
+      "title": "Answer from the sources"
+    },
+    {
+      "callable": true,
+      "description": "Flags stale status sources and proposes any needed updates through each edit's own approval gate.",
+      "floors": [],
+      "group": {
+        "id": "code-read",
+        "title": "Reading files, data, the web and connected tools"
+      },
+      "id": "status.fix_stale",
+      "inputs": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "fs.read",
+      "mutating": false,
+      "outcomes": [],
+      "roles": [],
+      "title": "Fix or flag the stale sources"
+    },
+    {
+      "callable": true,
       "description": "Reads CPU load, free memory, free disk space on the requested volumes, and the busiest processes. Changes nothing.",
       "floors": [
         {
@@ -889,18 +1087,6 @@
       "level": 0,
       "mutating": false,
       "title": "Start a tool server you added"
-    },
-    {
-      "callable": false,
-      "description": "Read or search files inside the project folder.",
-      "group": {
-        "id": "code-read",
-        "title": "Reading files, data, the web and connected tools"
-      },
-      "id": "fs.read",
-      "level": 0,
-      "mutating": false,
-      "title": "Read project files"
     },
     {
       "callable": false,
@@ -4957,6 +5143,258 @@
       "level": 101,
       "mutating": true,
       "title": "Accept a blocking screen-check problem"
+    },
+    {
+      "callable": false,
+      "description": "Render a diagram file locally.",
+      "group": {
+        "id": "docs",
+        "title": "Writing and publishing documents"
+      },
+      "id": "diagram.render",
+      "level": 40,
+      "mutating": true,
+      "title": "Render a diagram file"
+    },
+    {
+      "callable": false,
+      "description": "Approve the test coverage threshold CI will enforce.",
+      "group": {
+        "id": "review-and-acceptance",
+        "title": "Reviews and accepting documents"
+      },
+      "id": "coverage.approve_threshold",
+      "level": 80,
+      "mutating": true,
+      "title": "Approve a test coverage threshold"
+    },
+    {
+      "callable": false,
+      "description": "Confirm a set of design principles.",
+      "group": {
+        "id": "review-and-acceptance",
+        "title": "Reviews and accepting documents"
+      },
+      "id": "design_principles.confirm",
+      "level": 80,
+      "mutating": true,
+      "title": "Confirm design principles"
+    },
+    {
+      "callable": false,
+      "description": "Accept a project charter.",
+      "group": {
+        "id": "review-and-acceptance",
+        "title": "Reviews and accepting documents"
+      },
+      "id": "charter.accept",
+      "level": 80,
+      "mutating": true,
+      "title": "Accept a project charter"
+    },
+    {
+      "callable": false,
+      "description": "Accept each changed snapshot or golden file, one by one.",
+      "group": {
+        "id": "review-and-acceptance",
+        "title": "Reviews and accepting documents"
+      },
+      "id": "golden.approve_each_file",
+      "level": 85,
+      "mutating": true,
+      "title": "Approve a changed snapshot file"
+    },
+    {
+      "callable": false,
+      "description": "Drop a scratch database instance created by a scratch restore.",
+      "group": {
+        "id": "command-execution",
+        "title": "Commands, databases and other tools"
+      },
+      "id": "db.drop.scratch",
+      "level": 75,
+      "mutating": true,
+      "title": "Drop a scratch database instance"
+    },
+    {
+      "callable": false,
+      "description": "Restore a database backup into an isolated scratch instance.",
+      "group": {
+        "id": "command-execution",
+        "title": "Commands, databases and other tools"
+      },
+      "id": "db.restore.scratch",
+      "level": 75,
+      "mutating": true,
+      "title": "Restore a database backup into a scratch instance"
+    },
+    {
+      "callable": false,
+      "description": "Accept a project roadmap.",
+      "group": {
+        "id": "review-and-acceptance",
+        "title": "Reviews and accepting documents"
+      },
+      "id": "roadmap.accept",
+      "level": 80,
+      "mutating": true,
+      "title": "Accept a roadmap"
+    },
+    {
+      "callable": false,
+      "description": "Allow load or soak traffic against a target environment.",
+      "group": {
+        "id": "review-and-acceptance",
+        "title": "Reviews and accepting documents"
+      },
+      "id": "load_test.env_gate",
+      "level": 85,
+      "mutating": true,
+      "title": "Allow load testing against a target environment"
+    },
+    {
+      "callable": false,
+      "description": "Approve service reliability targets and an error-budget policy.",
+      "group": {
+        "id": "review-and-acceptance",
+        "title": "Reviews and accepting documents"
+      },
+      "id": "slo.approve_policy",
+      "level": 85,
+      "mutating": true,
+      "title": "Approve reliability targets and error-budget policy"
+    },
+    {
+      "callable": false,
+      "description": "Open or close a change-freeze window, recorded and announced.",
+      "group": {
+        "id": "review-and-acceptance",
+        "title": "Reviews and accepting documents"
+      },
+      "id": "change_freeze.toggle",
+      "level": 90,
+      "mutating": true,
+      "title": "Open or close a change-freeze window"
+    },
+    {
+      "callable": false,
+      "description": "Make a joint go or no-go decision for publishing several repositories in order.",
+      "group": {
+        "id": "review-and-acceptance",
+        "title": "Reviews and accepting documents"
+      },
+      "id": "release_train.go_no_go",
+      "level": 90,
+      "mutating": true,
+      "title": "Approve a multi-repository release go/no-go"
+    },
+    {
+      "callable": false,
+      "description": "Raise a feature flag rollout percentage.",
+      "group": {
+        "id": "deploy-control",
+        "title": "Deployments, clouds and environments"
+      },
+      "id": "flag.ramp",
+      "level": 95,
+      "mutating": true,
+      "title": "Increase a feature flag rollout"
+    },
+    {
+      "callable": false,
+      "description": "Approve an on-call schedule and paging escalation policy.",
+      "group": {
+        "id": "review-and-acceptance",
+        "title": "Reviews and accepting documents"
+      },
+      "id": "oncall.approve_rotation",
+      "level": 95,
+      "mutating": true,
+      "title": "Approve an on-call schedule and escalation policy"
+    },
+    {
+      "callable": false,
+      "description": "Renew a TLS certificate.",
+      "group": {
+        "id": "deploy-control",
+        "title": "Deployments, clouds and environments"
+      },
+      "id": "cert.renew",
+      "level": 101,
+      "mutating": true,
+      "title": "Renew a TLS certificate"
+    },
+    {
+      "callable": false,
+      "description": "Apply DNS record changes.",
+      "group": {
+        "id": "deploy-control",
+        "title": "Deployments, clouds and environments"
+      },
+      "id": "dns.apply",
+      "level": 101,
+      "mutating": true,
+      "title": "Apply DNS record changes"
+    },
+    {
+      "callable": false,
+      "description": "Rewrite shared Git history and force-push to purge a leaked secret.",
+      "group": {
+        "id": "source-control-write",
+        "title": "Git, pull requests and releases"
+      },
+      "id": "git.history.rewrite",
+      "level": 101,
+      "mutating": true,
+      "title": "Rewrite shared Git history to purge a leaked secret"
+    },
+    {
+      "callable": false,
+      "description": "Patch production hosts.",
+      "group": {
+        "id": "deploy-control",
+        "title": "Deployments, clouds and environments"
+      },
+      "id": "host.patch.production",
+      "level": 101,
+      "mutating": true,
+      "title": "Patch production servers"
+    },
+    {
+      "callable": false,
+      "description": "Apply infrastructure changes to production.",
+      "group": {
+        "id": "deploy-control",
+        "title": "Deployments, clouds and environments"
+      },
+      "id": "infra.apply.production",
+      "level": 101,
+      "mutating": true,
+      "title": "Apply infrastructure changes to production"
+    },
+    {
+      "callable": false,
+      "description": "Run one step of an operational runbook.",
+      "group": {
+        "id": "deploy-control",
+        "title": "Deployments, clouds and environments"
+      },
+      "id": "runbook.step_gate",
+      "level": 101,
+      "mutating": true,
+      "title": "Run an operational runbook step"
+    },
+    {
+      "callable": false,
+      "description": "Acknowledge an incoming on-call shift handover.",
+      "group": {
+        "id": "review-and-acceptance",
+        "title": "Reviews and accepting documents"
+      },
+      "id": "shift_handover.ack",
+      "level": 101,
+      "mutating": true,
+      "title": "Acknowledge an on-call shift handover"
     }
   ],
   "built_in": [
@@ -4999,19 +5437,29 @@
       "action:repos.find": 1,
       "action:repos.record": 1,
       "action:repos.report": 1,
+      "action:status.answer": 2,
+      "action:status.classify": 2,
+      "action:status.fix_stale": 2,
+      "action:status.gather": 2,
+      "action:status.reconcile": 2,
       "action:worktree.create": 1,
       "action:worktree.reuse": 1,
       "action:worktree.status": 1,
+      "field:deliverable": 2,
+      "field:needs_project_folder": 2,
       "kind:action": 1,
+      "trigger:chat-request": 2,
       "trigger:heavy-hold": 2,
       "trigger:load-leftovers": 2,
+      "trigger:overview-request": 2,
       "trigger:person-request": 1,
       "trigger:project-added": 1,
       "trigger:project-opened": 1,
       "trigger:run-ended": 2,
       "trigger:status-request": 2,
       "trigger:thread-checkout": 1,
-      "trigger:workflow-checkout": 1
+      "trigger:workflow-checkout": 1,
+      "trigger_option:each_start_runs": 2
     }
   },
   "flowFloors": [],
@@ -5062,6 +5510,14 @@
     {
       "id": "run-ended",
       "title": "A run ended"
+    },
+    {
+      "id": "chat-request",
+      "title": "A status question was asked in chat"
+    },
+    {
+      "id": "overview-request",
+      "title": "The project overview asked for status"
     },
     {
       "id": "load-leftovers",
