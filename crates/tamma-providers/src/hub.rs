@@ -3059,7 +3059,7 @@ impl HubState {
         let u = self.usage.get(&inst.instance_id.fold_key());
         if u.is_some_and(|u| u.cannot_run_at(now).is_some()) {
             "cannot_run"
-        } else if u.is_some_and(|u| u.hard_block.is_some()) {
+        } else if u.is_some_and(|u| u.hard_block.as_ref().is_some_and(|b| b.model.is_none())) {
             "exhausted"
         } else if u.is_some_and(|u| u.circuit_open_until(now).is_some()) {
             "cooldown"
@@ -6478,7 +6478,11 @@ impl ProviderHub {
             })),
             "windows": windows,
             "hard_block": u.hard_block,
-            "rejected_windows": u.rejected_windows.values().collect::<Vec<_>>(),
+            "rejected_windows": u
+                .rejected_windows
+                .values()
+                .filter(|r| r.resets_at_ms.is_none_or(|t| t > now))
+                .collect::<Vec<_>>(),
             "circuit_open_until_ms": u.circuit_open_until(now),
             "reset_credits": u.reset_credits,
             "zero_spend_cap": u.zero_spend_cap,

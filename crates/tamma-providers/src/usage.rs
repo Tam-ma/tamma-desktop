@@ -1367,10 +1367,25 @@ impl UsageState {
                 })
                 .unwrap_or_default()
         };
-        let mut live = top(self.upstream.values().collect(), self.last_success_ms);
-        if let Some(b) = &self.hard_block {
+        let mut live = top(
+            self.upstream
+                .values()
+                .filter(|w| w.model_scope.is_none())
+                .collect(),
+            self.last_success_ms,
+        );
+        if let Some(b) = self.hard_block.as_ref().filter(|b| b.model.is_none()) {
+            let pct = if b.source == "upstream_probe" {
+                Some(100.0)
+            } else {
+                b.window_id
+                    .as_ref()
+                    .and_then(|id| self.upstream.get(id))
+                    .map(|w| w.used_percent)
+                    .or(live.pct)
+            };
             live = Meter {
-                pct: Some(100.0),
+                pct,
                 resets_at: b.resets_at_ms.or(live.resets_at),
                 observed_at: Some(b.observed_at_ms),
             };
@@ -1951,11 +1966,40 @@ mod tests {
         );
         assert!(s.blocks(Some("claude-opus-4-6")).is_some());
         assert!(s.blocks(Some("claude-sonnet-4-6")).is_none());
-        // Account-wide limit status stays Ok when only Opus has a model-scoped block.
+        // Account-wide limit status and live meter stay unaffected by an Opus-only block.
         assert_eq!(
             crate::limits::status(&s, &[], 3_000).state,
             crate::limits::LimitState::Ok
         );
+        let (live, _, _) = s.meters(&[], 3_000);
+        assert_eq!(live.pct, Some(45.0));
+    }
+
+    #[test]
+    fn whole_account_rejection_plus_quota_error_without_utilization_never_invents_percent() {
+        let mut s = UsageState::new(1);
+        s.observe_rate_limits(
+            &[crate::driver::ObservedRateLimit {
+                status: "rejected".into(),
+                window_id: Some("weekly".into()),
+                resets_at_ms: Some(90_000),
+                utilization: None,
+            }],
+            1_000,
+        );
+        s.record_quota_error(
+            Some("weekly".into()),
+            Some(WindowKind::Weekly),
+            None,
+            Some(90_000),
+            1_000,
+        );
+        let st = crate::limits::status(&s, &[], 2_000);
+        assert_eq!(st.state, crate::limits::LimitState::Out);
+        assert_eq!(st.used_pct, None);
+        assert_eq!(st.resets_at_ms, Some(90_000));
+        let (live, _, _) = s.meters(&[], 2_000);
+        assert_eq!(live.pct, None);
     }
 
     #[test]

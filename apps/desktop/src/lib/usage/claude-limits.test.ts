@@ -123,16 +123,21 @@ describe("claude-limits", () => {
       resetsAt: null,
     });
 
-    // Model-scoped rejected event without a utilization percentage exhausts only Opus.
+    // Model-scoped rejected event without a utilization percentage exhausts only Opus, and
+    // expired rejections are ignored once their reset time passes.
     const rejectedOpus = claudeAccount({
       windows: [],
       rejectedWindows: [{ windowId: "weekly:opus", modelScope: "opus", resetsAt: 1_800_200_000_000 }],
     });
-    expect(selectedClaudeExhausted(rejectedOpus, "claude-opus-4-6", null)).toEqual({
+    expect(selectedClaudeExhausted(rejectedOpus, "claude-opus-4-6", null, 1_800_100_000_000)).toEqual({
       exhausted: true,
       resetsAt: 1_800_200_000_000,
     });
-    expect(selectedClaudeExhausted(rejectedOpus, "claude-sonnet-4-6", null)).toEqual({
+    expect(selectedClaudeExhausted(rejectedOpus, "claude-opus-4-6", null, 1_800_200_000_001)).toEqual({
+      exhausted: false,
+      resetsAt: null,
+    });
+    expect(selectedClaudeExhausted(rejectedOpus, "claude-sonnet-4-6", null, 1_800_100_000_000)).toEqual({
       exhausted: false,
       resetsAt: null,
     });

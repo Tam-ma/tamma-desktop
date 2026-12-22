@@ -769,9 +769,14 @@ pub fn status(u: &UsageState, limits: &[PlanLimit], now_ms: i64) -> LimitStatus 
         let seen = b.observed_at_ms.max(checked.unwrap_or(i64::MIN));
         let stale = u.stale || now_ms - seen > STALE_AFTER_MS;
         let passed = b.resets_at_ms.is_some_and(|r| r <= now_ms);
+        let used_pct = if b.source == "upstream_probe" {
+            Some(window.map_or(100.0, |w| w.used_percent))
+        } else {
+            window.map(|w| w.used_percent)
+        };
         return LimitStatus {
             state: LimitState::Out,
-            used_pct: Some(100.0),
+            used_pct,
             window: name,
             window_id: b.window_id.clone(),
             resets_at_ms: b.resets_at_ms,

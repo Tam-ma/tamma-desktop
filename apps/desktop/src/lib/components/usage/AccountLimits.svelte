@@ -33,7 +33,7 @@
         isClaudeProvider(account.provider) &&
         (account.limit?.state === "out" ||
           account.hardBlock != null ||
-          (account.rejectedWindows?.length ?? 0) > 0 ||
+          (account.rejectedWindows ?? []).some((r) => r.resetsAt === null || r.resetsAt > Date.now()) ||
           account.windows.some((w) => w.modelScope != null && w.usedPct !== null && w.usedPct >= 100)),
     ),
   );

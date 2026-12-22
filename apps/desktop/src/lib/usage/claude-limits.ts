@@ -83,6 +83,7 @@ export function selectedClaudeExhausted(
   account: LimitAccount | undefined,
   modelId: string | null | undefined,
   selectedWeekly: (LimitWindow & { usedPct: number }) | null,
+  nowMs: number = Date.now(),
 ): { exhausted: boolean; resetsAt: number | null } {
   if (!account || !isClaudeProvider(account.provider)) {
     return { exhausted: false, resetsAt: null };
@@ -91,6 +92,7 @@ export function selectedClaudeExhausted(
     return { exhausted: true, resetsAt: selectedWeekly.resetsAt };
   }
   for (const r of account.rejectedWindows ?? []) {
+    if (r.resetsAt !== null && r.resetsAt <= nowMs) continue;
     if (r.modelScope == null || claudeModelMatchesScope(modelId, r.modelScope)) {
       return { exhausted: true, resetsAt: r.resetsAt };
     }
