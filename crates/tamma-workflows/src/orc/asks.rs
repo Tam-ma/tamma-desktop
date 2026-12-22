@@ -781,8 +781,9 @@ pub(crate) fn verify_and_consume_person_reply(
                 "Cannot verify which open question this chat message answered. Ask the person to confirm on the card directly.",
             )
         })?;
-        let created_unambiguous =
-            created_waits.len() == 1 && created_waits[0].as_str() == Some(target_key.as_str());
+        let created_unambiguous = body["seen_waits_ambiguous"] != true
+            && created_waits.len() == 1
+            && created_waits[0].as_str() == Some(target_key.as_str());
         let current_waits = with_person(tx, project_id)?;
         let current_unambiguous =
             current_waits.len() == 1 && current_waits[0].as_str() == target_key.as_str();
@@ -1439,6 +1440,7 @@ mod resume_tests {
         let stale = Written {
             seen_seq: 0,
             waits: vec![],
+            ambiguous_when_written: false,
         };
         let mut n = 0;
         let mut refused = |escalation: Value| -> bool {

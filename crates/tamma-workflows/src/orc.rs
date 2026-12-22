@@ -3866,6 +3866,9 @@ impl Workflows {
                 body["seen_seq"] = json!(written.seen_seq);
                 if person {
                     body["seen_waits"] = json!(written.waits);
+                    if written.ambiguous_when_written {
+                        body["seen_waits_ambiguous"] = json!(true);
+                    }
                 }
                 (unseen, unseen_question) = tx.query_row(
                     "SELECT COUNT(*) > 0, COALESCE(MAX(json_extract(body, '$.asks') = 1), 0)

@@ -7360,4 +7360,82 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
         "ambiguous approve written while two waits were open must fail even after one closes: {ambig_res}"
     );
     assert_eq!(get(&wf, &run_b)["status"], "active");
+
+    // 10. Queued-edit ambiguity preservation: open Run C beside Run B, capture `seen` while BOTH
+    //     are visible, pause queue so an edit sits waiting, close Run C, save the queued edit
+    //     with that earlier `seen` (whose intersection with live waits is only `[Run B]`), then
+    //     deliver it -> MUST preserve original ambiguity and refuse to approve Run B!
+    model.push("write", write_with(&["Assumed C"]));
+    let w_c = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Run C",
+                "brief": "Task C", "input": {"original_request": "Task C"},
+                "requirements": {"origin": "chat", "request_id": "msg-c"}}),
+            "orc:proj:orc-test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run_c = run_of(&wf, &w_c)["run_id"].as_str().unwrap().to_owned();
+    wf.workflow_ask_person(&json!({"workflow_id": w_c}))
+        .unwrap();
+
+    // Capture `seen` and enqueue a waiting draft while BOTH Run B and Run C are visible.
+    let seen_both = seen_now(&wf);
+    let q_id = queue_message(&wf, "draft");
+
+    // Close Run C BEFORE saving the edit -> live waits now contain ONLY Run B!
+    respond(&wf, &run_c, "approve");
+    assert_eq!(get(&wf, &run_c)["status"], "completed");
+
+    // Save the edit to "approve" using `seen_both` (captured while BOTH Run B and Run C were open).
+    wf.orc_queue_edit(
+        json!({"project_id": "proj", "queue_id": q_id, "text": "approve", "seen": seen_both}),
+        true,
+    )
+    .unwrap();
+
+    // Drain the queue so the edited message is recorded in `orc_messages`.
+    tamma_says(&h, "Received queued approve.", vec![]);
+    wf.orc_queue_drain("proj").unwrap();
+
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let queued_approve_id: String = db
+        .query_row(
+            "SELECT message_id FROM orc_messages
+             WHERE project_id = 'proj' AND channel = 'chat' AND direction = 'inbound'
+               AND kind = 'user' AND json_extract(body, '$.text') = 'approve'
+             ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(db);
+
+    // Trying to approve Run B with that edited queued message MUST FAIL because both Run B and
+    // Run C were visible when the person began editing.
+    tamma_says(
+        &h,
+        "Trying edited queued approve on Run B.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({
+                "workflow_id": w_b,
+                "choice": "approve",
+                "person_message_id": queued_approve_id
+            }),
+        }],
+    );
+    tamma_says(&h, "Refused.", vec![]);
+    let queued_edit_res = person_says(&wf, "Please check Run B after queued edit");
+    assert_eq!(
+        queued_edit_res["tool_results"][0]["tool"], "workflow.answer",
+        "{queued_edit_res}"
+    );
+    assert_eq!(
+        queued_edit_res["tool_results"][0]["status"], "failed",
+        "queued edit whose original seen snapshot had two waits must NOT approve Run B: {queued_edit_res}"
+    );
+    assert_eq!(get(&wf, &run_b)["status"], "active");
 }
