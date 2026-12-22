@@ -401,9 +401,13 @@ impl DaemonExecutor {
                 input.push('\n');
             }
         }
+        let matrix_mutates_tree = permissions.allowed_matrix_actions.iter().any(|id| {
+            id != "test.run"
+                && tamma_workflows::brain_tools::lookup_matrix_action(id)
+                    .is_some_and(|info| !info.is_read_only)
+        });
         if permissions.write
-            || permissions.mutating_matrix_shell
-            || permissions.has_non_readonly_matrix_action
+            || matrix_mutates_tree
             || (role.canonical() == CanonicalRole::Developer && !is_review && !is_triage)
         {
             delivery.change = None;
@@ -1727,11 +1731,26 @@ fn brain_env_facts_note(
                     if !pred(info) {
                         return None;
                     }
-                    Some(
-                        matrix
-                            .action_by_id(id)
-                            .map_or(tamma_decide::decision::ALWAYS_HUMAN, |a| a.level),
-                    )
+                    let shipped = matrix
+                        .action_by_id(id)
+                        .map_or(tamma_decide::decision::ALWAYS_HUMAN, |a| a.level);
+                    // Reflect runtime matcher floors: package installs (`NETWORK_REACH`) are always
+                    // raised to `shell.run` (85), and `shell.run.local`/`process.server` are raised
+                    // to `shell.run` (85) before sandbox verification.
+                    let shell_floor = matrix.action_by_id("shell.run").map_or(85, |a| a.level);
+                    let effective = if matches!(
+                        id.as_str(),
+                        "deps.add"
+                            | "deps.install"
+                            | "deps.upgrade.major"
+                            | "shell.run.local"
+                            | "process.server"
+                    ) {
+                        shipped.max(shell_floor)
+                    } else {
+                        shipped
+                    };
+                    Some(effective)
                 })
                 .max()
         };

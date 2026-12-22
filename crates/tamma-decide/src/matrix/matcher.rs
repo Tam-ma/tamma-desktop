@@ -8341,9 +8341,14 @@ fn evaluate_env_assignments(
     let mut any_truncated = false;
     let mut consider = |c: Classification| {
         any_truncated |= c.target_actions_truncated;
-        for id in &c.target_action_ids {
+        for id in c
+            .target_action_ids
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(c.action_id.as_str()))
+        {
             if !all_target_ids.iter().any(|existing| existing == id) {
-                all_target_ids.push(id.clone());
+                all_target_ids.push(id.to_owned());
             }
         }
         if best.as_ref().is_none_or(|b| {
@@ -8392,6 +8397,18 @@ fn evaluate_env_assignments(
                 val_cls.traits.insert(ActionTrait::Elevated);
             }
             consider(val_cls);
+        }
+    }
+    if let Some(ref mut winner) = best {
+        winner.target_actions_truncated |= any_truncated;
+        for id in all_target_ids {
+            if !winner
+                .target_action_ids
+                .iter()
+                .any(|existing| existing == &id)
+            {
+                winner.target_action_ids.push(id);
+            }
         }
     }
     best
@@ -9277,9 +9294,14 @@ fn classify_bash_within(
     let mut any_truncated = false;
     let mut consider = |c: Classification| {
         any_truncated |= c.target_actions_truncated;
-        for id in &c.target_action_ids {
+        for id in c
+            .target_action_ids
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(c.action_id.as_str()))
+        {
             if !all_target_ids.iter().any(|existing| existing == id) {
-                all_target_ids.push(id.clone());
+                all_target_ids.push(id.to_owned());
             }
         }
         if best.as_ref().is_none_or(|b| {
@@ -16238,8 +16260,24 @@ fn classify_bash_segment_inner(
     // PHASE B: Strictly monotonic raise-only pass (NEVER lowers below Phase A).
     // =========================================================================
     let phase_a_form = phase_a_base.matched_form_id.clone();
+    let phase_a_action_id = phase_a_base.action_id.clone();
+    let phase_a_is_fallback = phase_a_base.matched_by == MatchedBy::Fallback;
+    let mut all_segment_action_ids: Vec<String> = phase_a_base.target_action_ids.clone();
+    let mut any_segment_truncated: bool = phase_a_base.target_actions_truncated;
+    let mut phase_b_command_matched = false;
     let mut best: Classification = phase_a_base;
     let mut consider = |mut c: Classification| {
+        any_segment_truncated |= c.target_actions_truncated;
+        for id in c
+            .target_action_ids
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(c.action_id.as_str()))
+        {
+            if !all_segment_action_ids.iter().any(|existing| existing == id) {
+                all_segment_action_ids.push(id.to_owned());
+            }
+        }
         let should_replace = crate::netscan::NET_REFUSED.contains(&c.action_id.as_str())
             || c.level > best.level
             || (c.level == best.level
@@ -17835,6 +17873,7 @@ fn classify_bash_segment_inner(
     }
 
     if let Some(winner) = select_winner(&candidates) {
+        phase_b_command_matched = true;
         consider(build_classification(
             matrix,
             winner,
@@ -17910,8 +17949,20 @@ fn classify_bash_segment_inner(
     if let Some((_, v)) = &net_verdict {
         best.net = Some(v.facts.clone());
     }
-    best.target_actions_truncated |= write_targets_truncated;
-    for id in write_target_action_ids {
+    best.target_actions_truncated |= any_segment_truncated || write_targets_truncated;
+    let omit_phase_a_base = (phase_a_is_fallback && phase_b_command_matched)
+        || (!phase_a_is_fallback && phase_a_action_id == "fs.write" && has_write_dests);
+    if !omit_phase_a_base
+        && !all_segment_action_ids
+            .iter()
+            .any(|existing| existing == &phase_a_action_id)
+    {
+        all_segment_action_ids.push(phase_a_action_id);
+    }
+    for id in all_segment_action_ids
+        .into_iter()
+        .chain(write_target_action_ids)
+    {
         if !best
             .target_action_ids
             .iter()
@@ -22672,10 +22723,25 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                 positional.push(arg.to_owned());
                 i += 1;
             }
-            if let Some(d) = target_dir {
-                dests.push(d);
+            if let Some(ref d) = target_dir {
+                dests.push(d.clone());
             } else if let Some(last) = positional.last() {
                 dests.push(last.clone());
+            }
+            // `mv` removes its source operand(s) from their original paths, so every source is
+            // also a changed path (e.g. `mv src/lib.rs .github/workflows/x.yml` mutates both
+            // `src/lib.rs` and `.github/workflows/x.yml`).
+            if cmd0 == "mv" {
+                let mv_sources: &[String] = if target_dir.is_some() {
+                    &positional
+                } else if positional.len() >= 2 {
+                    &positional[..positional.len() - 1]
+                } else {
+                    &[]
+                };
+                for src in mv_sources {
+                    dests.push(src.clone());
+                }
             }
             // A hard link (`ln` without `-s`/`--symbolic`) creates a writable alias to its source
             // file(s); treat source operands as write targets too so `ln ~/.zshrc h` is 101!

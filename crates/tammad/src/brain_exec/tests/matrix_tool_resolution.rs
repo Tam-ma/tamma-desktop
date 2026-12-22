@@ -768,6 +768,12 @@ async fn b4_codex_read_only_shell_reads_still_work_and_default_scope_fails_close
     });
     let exec = TurnExecutionContext::default().with_approvals(read_handler.clone());
     assert_eq!(
+        read_handler.decide(&bash_req("cat-bash", "cat sample.txt")),
+        ApprovalDecision::AllowOnce,
+        "B4: POSIX pure-read shell `cat` must remain allowed on a harness read-only step"
+    );
+    #[cfg(not(windows))]
+    assert_eq!(
         read_handler.decide(&codex_shell_req("cat", "cat sample.txt")),
         ApprovalDecision::AllowOnce,
         "B4: Codex pure-read shell `cat` must remain allowed on a harness read-only step"
@@ -1011,10 +1017,11 @@ async fn b6_every_supported_matrix_action_is_actually_allowed_at_high_dial() {
     let lock_file = repo_root.join("Cargo.lock");
     let pbx_file = repo_root.join("App.xcodeproj").join("project.pbxproj");
 
+    let current_uid = tamma_providers::local_service::current_effective_uid();
     let mk_proc = |pid: u32, ppid: u32, start: u64, cwd: Option<PathBuf>, exe: &str| ProcessInfo {
         pid,
         ppid,
-        uid: Some(501),
+        uid: current_uid,
         start_time: Some(ProcStartTime(start)),
         exe: Some(PathBuf::from(exe)),
         cwd,
@@ -1143,6 +1150,17 @@ async fn b6_every_supported_matrix_action_is_actually_allowed_at_high_dial() {
     let mut failures = Vec::new();
     for entry in all_matrix_action_tools() {
         if entry.support != ActionToolSupport::Supported {
+            continue;
+        }
+        // `RequiresSignalConfined` is macOS-only (`matcher.rs::signals_confined`).
+        #[cfg(not(target_os = "macos"))]
+        if entry.action_id == "process.stop.own" {
+            continue;
+        }
+        // `current_effective_uid()` is `None` on Windows, so same-UID project-server detection
+        // fails closed there.
+        #[cfg(windows)]
+        if entry.action_id == "net.request.local.project" {
             continue;
         }
         let perms = TurnPermissions::for_call(
@@ -1343,7 +1361,11 @@ async fn r2_multi_target_write_brace_edit_and_truncated_redirects_fail_closed() 
         },
         scope: Some(repo_root.clone()),
         cancel: tokio_util::sync::CancellationToken::new(),
-        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        confined_turn: {
+            let c = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
+            c.arm_for_tests();
+            c
+        },
         inherited_env: Arc::new(std::sync::Mutex::new(Some(
             tamma_decide::matrix::InheritedEnv::empty_known(),
         ))),
@@ -1353,6 +1375,18 @@ async fn r2_multi_target_write_brace_edit_and_truncated_redirects_fail_closed() 
     let allowed = Some(perms.tools.as_slice());
 
     let wf = [".github", "workflows"].join("/");
+    // Positive check: plain CI-only `tee` IS allowed on `["fs_write_ci", "tracker_read"]`.
+    assert_eq!(
+        tool_allowlist::decide(
+            &exec,
+            allowed,
+            Some(&repo_root),
+            &bash_req("tee-ci-only", &format!("tee {wf}/ci.yml")),
+        ),
+        ApprovalDecision::AllowOnce,
+        "R2 positive: plain CI-only tee must still be allowed on fs_write_ci step"
+    );
+
     // R2a: `tee <ci> src/lib.rs` must be DENIED (fs.write.ci must not hide fs.write).
     assert!(
         matches!(
@@ -1404,6 +1438,67 @@ async fn r2_multi_target_write_brace_edit_and_truncated_redirects_fail_closed() 
             ApprovalDecision::Deny { .. }
         ),
         "R2c: > 8 redirects must fail closed on matrix-scoped step"
+    );
+
+    // R2d: High-level CI redirect/destination must NEVER hide a different base action in the same
+    // shell part (`rm`, `curl`, `node`, `mv`).
+    std::fs::write(src_dir.join("x.js"), "console.log(1)\n").unwrap();
+    for (label, cmd) in [
+        ("rm-redir", format!("rm src/lib.rs > {wf}/x.yml")),
+        (
+            "curl-redir",
+            format!("curl -s https://example.com/x > {wf}/x.yml"),
+        ),
+        ("node-redir", format!("node src/x.js > {wf}/x.yml")),
+        ("mv-src", format!("mv src/lib.rs {wf}/x.yml")),
+    ] {
+        let dec = tool_allowlist::decide(&exec, allowed, Some(&repo_root), &bash_req(label, &cmd));
+        assert!(
+            matches!(dec, ApprovalDecision::Deny { .. }),
+            "R2d ({label}): '{cmd}' must be denied on fs_write_ci step, got {dec:?}"
+        );
+    }
+
+    // R2e: Env-assignment command (`GIT_PAGER='node x.js' git log`) must NOT hide inner `shell.run`
+    // behind `fs.write.git_hooks` on a `["fs_write_git_hooks", "git_read"]` step.
+    let hook_perms =
+        TurnPermissions::for_call(Role::Developer, &tools(&["fs_write_git_hooks", "git_read"]))
+            .expect("perms resolve");
+    let hook_handler = Arc::new(BrainStepApprovals {
+        step: "r2-env".into(),
+        role: Role::Developer,
+        in_worktree: true,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 95,
+            worktree_edits: hook_perms.write,
+            allowed_matrix_actions: hook_perms.allowed_matrix_actions.clone(),
+            matrix_write_only: hook_perms.write && !hook_perms.harness_write,
+            allow_mutating_matrix_shell: true,
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        },
+        scope: Some(repo_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
+        step_scope: StepToolScope::from_permissions(&hook_perms),
+    });
+    let hook_exec = TurnExecutionContext::default().with_approvals(hook_handler);
+    assert!(
+        matches!(
+            tool_allowlist::decide(
+                &hook_exec,
+                Some(hook_perms.tools.as_slice()),
+                Some(&repo_root),
+                &bash_req("git-pager", "GIT_PAGER='node x.js' git log"),
+            ),
+            ApprovalDecision::Deny { .. }
+        ),
+        "R2e: GIT_PAGER='node x.js' git log must be denied on fs_write_git_hooks + git_read step"
     );
 }
 
@@ -1533,5 +1628,20 @@ async fn r3_code_executing_matrix_shell_actions_require_managed_worktree_and_s1_
             .unwrap_or("")
             .contains("matrix-scoped file edits"),
         "S1: dial 65 env note must list fs.write.ci (70) under asks:\n{note}"
+    );
+    // S1b: `deps_add` is raised to `shell.run` (85) at runtime by `NETWORK_REACH`, so at dial 60
+    // the env note must NOT claim matrix-scoped shell commands run automatically.
+    let policy60 = tamma_workflows::governance::AutonomyPolicy {
+        global_dial: 60,
+        ..Default::default()
+    };
+    let deps_note = brain_env_facts_note(&deps_perms, false, false, true, &policy60);
+    assert!(
+        !deps_note
+            .lines()
+            .find(|l| l.starts_with("- Runs automatically:"))
+            .unwrap_or("")
+            .contains("matrix-scoped shell commands"),
+        "S1b: dial 60 env note must not say deps_add (raised to 85) runs automatically:\n{deps_note}"
     );
 }
