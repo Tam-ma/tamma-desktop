@@ -7196,6 +7196,11 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
         ("approve-other-plan", "Approve: the other plan"),
         ("approve-create-issue", "Approve: create the issue"),
         (
+            "approve-merge-pull-request",
+            "Approve: merge the pull request",
+        ),
+        ("approve-merge-pr-number", "Approve: merge PR #42."),
+        (
             "approve-with-reservations",
             "Approve with reservations, but wait",
         ),
@@ -7659,54 +7664,58 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
         "expected deferred calendar-client point to remain open: {remaining4:?}"
     );
 
-    // Case 5: Single open point with explicit deferral ("leave the export format undecided")
-    // MUST stay open rather than taking the single-point shortcut.
-    let h5 = Harness::new();
-    let model5 = Model::new();
-    let wf5 = open(&h5, &model5, None, 3);
-    set_dial(&wf5, 75);
-    wf5.set_waker(Arc::new(|_, _| {}));
-    model5.push(
-        "write",
-        json!({
-            "issueId": "local",
-            "summary": "Export report.",
-            "criteria": [
-                {"id": "AC-1", "form": "checklist", "statement": "Exports report.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}
-            ],
-            "outOfScope": [],
-            "assumptions": [],
-            "openPoints": ["Which export format should be used?"]
-        }),
-    );
-    let (work5, _run5) = start(&wf5, "Export the monthly report");
-    tamma_says(&h5, "Recording approval.", vec![]);
-    let single_defer_id = person_says(&wf5, "Approve: leave the export format undecided for now.")
-        ["message_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    tamma_says(
-        &h5,
-        "Approving with deferred single point.",
-        vec![ToolCall {
-            tool: "workflow.answer".into(),
-            args: json!({
-                "workflow_id": work5,
-                "choice": "approve",
-                "person_message_id": single_defer_id
+    // Case 5: Single open point with explicit deferral ("leave the export format undecided" or
+    // "keep the export format open") MUST stay open rather than taking the single-point shortcut.
+    for defer_phrase in [
+        "Approve: leave the export format undecided for now.",
+        "Approve: keep the export format open.",
+    ] {
+        let h5 = Harness::new();
+        let model5 = Model::new();
+        let wf5 = open(&h5, &model5, None, 3);
+        set_dial(&wf5, 75);
+        wf5.set_waker(Arc::new(|_, _| {}));
+        model5.push(
+            "write",
+            json!({
+                "issueId": "local",
+                "summary": "Export report.",
+                "criteria": [
+                    {"id": "AC-1", "form": "checklist", "statement": "Exports report.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}
+                ],
+                "outOfScope": [],
+                "assumptions": [],
+                "openPoints": ["Which export format should be used?"]
             }),
-        }],
-    );
-    tamma_says(&h5, "Approved.", vec![]);
-    let single_defer_res = person_says(&wf5, "Ok");
-    assert_eq!(
-        single_defer_res["tool_results"][0]["status"], "completed",
-        "{single_defer_res}"
-    );
-    let single_task = open_points_task(&wf5, &work5);
-    assert_eq!(
-        single_task["title"], "Open points in the requirements",
-        "deferred single open point must stay open: {single_task}"
-    );
+        );
+        let (work5, _run5) = start(&wf5, "Export the monthly report");
+        tamma_says(&h5, "Recording approval.", vec![]);
+        let single_defer_id = person_says(&wf5, defer_phrase)["message_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        tamma_says(
+            &h5,
+            "Approving with deferred single point.",
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({
+                    "workflow_id": work5,
+                    "choice": "approve",
+                    "person_message_id": single_defer_id
+                }),
+            }],
+        );
+        tamma_says(&h5, "Approved.", vec![]);
+        let single_defer_res = person_says(&wf5, "Ok");
+        assert_eq!(
+            single_defer_res["tool_results"][0]["status"], "completed",
+            "{defer_phrase}: {single_defer_res}"
+        );
+        let single_task = open_points_task(&wf5, &work5);
+        assert_eq!(
+            single_task["title"], "Open points in the requirements",
+            "deferred single open point ({defer_phrase:?}) must stay open: {single_task}"
+        );
+    }
 }

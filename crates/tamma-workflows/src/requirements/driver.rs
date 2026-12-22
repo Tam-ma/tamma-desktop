@@ -3823,11 +3823,13 @@ fn is_substantive_open_point_answer(text: &str) -> bool {
 
 /// Maps a substantive approval reply onto ONLY the open points it actually settles:
 /// Returns true when a clause expresses deferral or indecision rather than an affirmative
-/// resolution of an open point (e.g. `"Leave the calendar client undecided."`, `"TBD"`, `"decide
-/// later"`, `"not sure yet"`).
+/// resolution of an open point (e.g. `"Leave the calendar client undecided."`, `"Keep the export
+/// format open."`, `"TBD"`, `"decide later"`, `"not sure yet"`).
 fn is_deferred_clause(clause_lower: &str) -> bool {
     const DEFERRAL_PHRASES: &[&str] = &[
         "undecided",
+        "unsettled",
+        "unresolved",
         "not decided",
         "haven't decided",
         "havent decided",
@@ -3839,6 +3841,7 @@ fn is_deferred_clause(clause_lower: &str) -> bool {
         "decide later",
         "for later",
         "deferred",
+        "postponed",
         "not sure",
         "unsure",
         "don't know",
@@ -3853,14 +3856,26 @@ fn is_deferred_clause(clause_lower: &str) -> bool {
     if DEFERRAL_PHRASES.iter().any(|p| clause_lower.contains(p)) {
         return true;
     }
-    if clause_lower.contains("leave ")
-        && (clause_lower.contains(" open") || clause_lower.contains(" undecided"))
+    let words: std::collections::BTreeSet<&str> = clause_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words
+        .iter()
+        .any(|w| matches!(*w, "tbd" | "tbc" | "defer" | "postpone"))
     {
         return true;
     }
-    clause_lower
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|w| matches!(w, "tbd" | "tbc" | "defer"))
+    let has_defer_verb = words
+        .iter()
+        .any(|w| matches!(*w, "leave" | "keep" | "hold" | "revisit"));
+    let has_open_state = words.iter().any(|w| {
+        matches!(
+            *w,
+            "open" | "undecided" | "unsettled" | "unresolved" | "later" | "pending"
+        )
+    });
+    has_defer_verb && has_open_state
 }
 
 /// Splits an approval reply into clause segments so an explicit deferral on one point

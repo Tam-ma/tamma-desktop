@@ -571,34 +571,10 @@ fn matches_requirements_approve(norm: &str) -> bool {
         "old draft",
         "other draft",
         "other version",
-        "instead",
-        "file the issue",
-        "file an issue",
         "file it",
-        "create the issue",
-        "create an issue",
-        "create issue",
-        "open the issue",
-        "open an issue",
-        "merge the pr",
-        "merge it",
-        "push the branch",
-        "deploy",
-        "publish",
-        "skip",
-        "abort",
-        "cancel",
         "stop the run",
         "stop this run",
-        "reservation",
-        "reservations",
-        "but ",
-        "however",
-        "except",
-        "unless",
         "hold off",
-        "wait",
-        "reject",
     ];
     if DISQUALIFIERS.iter().any(|d| norm.contains(d)) {
         return false;
@@ -635,13 +611,45 @@ fn matches_requirements_approve(norm: &str) -> bool {
         "أوافق:",
         "اعتمد:",
     ];
+    const BLOCKED_SUFFIX_WORDS: &[&str] = &[
+        "merge",
+        "deploy",
+        "publish",
+        "push",
+        "rotate",
+        "abort",
+        "cancel",
+        "reject",
+        "skip",
+        "instead",
+        "wait",
+        "hold",
+        "reservation",
+        "reservations",
+        "however",
+        "except",
+        "unless",
+        "but",
+        "pr",
+        "pull",
+        "issue",
+        "ticket",
+    ];
     CLAUSE_PREFIXES.iter().any(|p| {
         norm.strip_prefix(p).is_some_and(|rest| {
             let rest = rest.trim();
-            !rest.is_empty()
-                && !rest.starts_with("the other ")
-                && !rest.starts_with("other ")
-                && !rest.starts_with("another ")
+            if rest.is_empty()
+                || rest.starts_with("the other ")
+                || rest.starts_with("other ")
+                || rest.starts_with("another ")
+            {
+                return false;
+            }
+            let words: Vec<&str> = rest
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect();
+            !words.iter().any(|w| BLOCKED_SUFFIX_WORDS.contains(w))
         })
     })
 }
