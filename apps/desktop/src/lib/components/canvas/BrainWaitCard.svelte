@@ -60,6 +60,12 @@
   {#if wait.question}
     <p class="mt-1.5 whitespace-pre-wrap break-words text-fg select-text" data-testid="brain-wait-question">{wait.question}</p>
   {/if}
+  {#if wait.planBody}
+    <pre class="mt-1.5 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-control bg-surface px-2 py-1.5 font-sans text-xs text-fg select-text" data-testid="brain-wait-plan">{wait.planBody}</pre>
+  {/if}
+  {#if wait.planTruncated}
+    <p class="mt-1 text-2xs text-warn" data-testid="brain-wait-plan-truncated">{i18n.t("tammaAi.wait.planTruncated")}</p>
+  {/if}
   <label class="mt-2 block text-2xs text-muted" for={noteId}>{i18n.t("tammaAi.wait.answerLabel")}</label>
   <textarea {...plainText}
     id={noteId}

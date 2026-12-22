@@ -433,6 +433,7 @@ pub fn sanitize_desktop_triage_receipt(stage_id: &str, receipt: &StepReceipt) ->
         acceptance: None,
         result: None,
         report: std::collections::BTreeMap::new(),
+        hashes: std::collections::BTreeMap::new(),
     }
 }
 
@@ -480,6 +481,7 @@ pub fn sanitize_desktop_triage_receipt_json(stage_id: &str, raw: &Value) -> Step
             acceptance: None,
             result: None,
             report: std::collections::BTreeMap::new(),
+            hashes: std::collections::BTreeMap::new(),
         },
     )
 }
@@ -541,6 +543,7 @@ pub fn build_desktop_triage_receipt(stage_id: &str, outcomes: Vec<CallOutcome>) 
         acceptance: None,
         result: None,
         report: std::collections::BTreeMap::new(),
+        hashes: std::collections::BTreeMap::new(),
     };
     sanitize_desktop_triage_receipt(stage_id, &candidate)
 }
@@ -717,6 +720,7 @@ mod tests {
             acceptance: None,
             result: None,
             report: std::collections::BTreeMap::new(),
+            hashes: std::collections::BTreeMap::new(),
         };
         let wire = serde_json::to_value(&receipt).unwrap();
         assert_eq!(wire, json!({"status": "succeeded"}));

@@ -146,6 +146,12 @@ fn run_pending_attaches_root_run_id_for_child_waits_and_omits_it_for_root_waits(
         action_key: None,
         expires_at_ms: 0,
         requires_user_answer: false,
+        binds: None,
+        plan_stage_id: None,
+        plan_body: None,
+        plan_sha256: None,
+        plan_truncated: false,
+        plan_invalid: false,
     };
     let _rx_root = svc.waits.register(wait("root-run", "w-root"));
     let _rx_child = svc.waits.register(wait("child-run", "w-child"));

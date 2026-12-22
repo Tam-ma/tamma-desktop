@@ -98,3 +98,40 @@ it("also treats a raw expiresAtMs: 0 prop as no deadline inside BrainWaitCard", 
   });
   expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
 });
+
+it("preserves and displays the full untruncated plan body and truncation notice", () => {
+  const longPlan = `## Full Plan\n${"step detail line\n".repeat(650)}PLAN_END_MARKER_4491`;
+  expect(longPlan.length).toBeGreaterThan(10_000);
+  const sha = "a".repeat(64);
+  const [wait] = normalizeBrainWaits({
+    count: 1,
+    pending: [
+      {
+        run_id: "run-plan",
+        wait_id: "wait-plan",
+        stage_id: "plan",
+        kind: "plan_decision",
+        question: "Approve this plan?",
+        options: [{ id: "approve", label: "Approve" }],
+        expires_at_ms: 0,
+        binds: "plan",
+        plan_stage_id: "plan",
+        plan_body: longPlan,
+        plan_sha256: sha,
+        plan_truncated: true,
+      },
+    ],
+  });
+  expect(wait).toBeDefined();
+  expect(wait!.binds).toBe("plan");
+  expect(wait!.planStageId).toBe("plan");
+  expect(wait!.planSha256).toBe(sha);
+  expect(wait!.planBody).toBe(longPlan);
+  expect(wait!.planTruncated).toBe(true);
+
+  render(BrainWaitCard, { props: { wait: wait!, now: 0, onRespond: vi.fn(async () => true) } });
+  const planEl = screen.getByTestId("brain-wait-plan");
+  expect(planEl.textContent).toBe(longPlan);
+  expect(planEl.textContent).toContain("PLAN_END_MARKER_4491");
+  expect(screen.getByTestId("brain-wait-plan-truncated")).toBeVisible();
+});

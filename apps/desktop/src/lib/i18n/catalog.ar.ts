@@ -1418,6 +1418,7 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.wait.pillCount": "{count} بالانتظار",
   "tammaAi.wait.expires": "الوقت المتبقي للإجابة: {time}",
   "tammaAi.wait.noDeadline": "بانتظار إجابتك.",
+  "tammaAi.wait.planTruncated": "تم اختصار هذه الخطة عند حفظها، لذا فإن الموافقة هنا ستظل تطلب تأكيدك قبل التنفيذ.",
   "tammaAi.pill.free": "هذا الحاسوب",
   "tammaAi.pill.paid": "Tamma AI",
   "tammaAi.pill.label": "يخطط Tamma على: {mode}. افتح إعدادات Tamma AI",

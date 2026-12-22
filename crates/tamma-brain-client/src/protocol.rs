@@ -1454,6 +1454,15 @@ pub struct StepReceipt {
         serialize_with = "serialize_valid_report_map"
     )]
     pub report: std::collections::BTreeMap<String, ReportValue>,
+    /// Closed map of named SHA-256 hashes (at most 4 entries; keys match
+    /// [`is_valid_receipt_result`], values are lowercase 64-hex SHA-256). Invalid entries are
+    /// stripped at serialization time so free text never crosses the wire.
+    #[serde(
+        default,
+        skip_serializing_if = "omit_receipt_hashes",
+        serialize_with = "serialize_valid_hashes"
+    )]
+    pub hashes: std::collections::BTreeMap<String, String>,
 }
 
 /// Maximum number of entries serialized in [`StepReceipt::report`] or [`StartRunRequest::inputs`].
@@ -1504,7 +1513,7 @@ pub fn is_closed_report_token(s: &str) -> bool {
 
 /// Validates a lowercase 64-hex SHA-256 digest token.
 pub fn is_valid_sha256_hex_token(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    is_valid_sha256_hex(s)
 }
 
 fn omit_report_map(map: &std::collections::BTreeMap<String, ReportValue>) -> bool {
@@ -1529,8 +1538,38 @@ fn serialize_valid_report_map<S: serde::Serializer>(
     ser.end()
 }
 
+/// Maximum number of named SHA-256 digests carried on [`StepReceipt::hashes`].
+pub const MAX_RECEIPT_HASHES: usize = 4;
+
 fn omit_receipt_result(r: &Option<String>) -> bool {
     r.as_deref().is_none_or(|s| !is_valid_receipt_result(s))
+}
+
+fn omit_receipt_hashes(h: &std::collections::BTreeMap<String, String>) -> bool {
+    !h.iter()
+        .any(|(k, v)| is_valid_receipt_result(k) && is_valid_sha256_hex(v))
+}
+
+fn serialize_valid_hashes<S: serde::Serializer>(
+    h: &std::collections::BTreeMap<String, String>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let valid: Vec<(&String, &String)> = h
+        .iter()
+        .filter(|(k, v)| is_valid_receipt_result(k) && is_valid_sha256_hex(v))
+        .take(MAX_RECEIPT_HASHES)
+        .collect();
+    let mut map = s.serialize_map(Some(valid.len()))?;
+    for (k, v) in valid {
+        map.serialize_entry(k, v)?;
+    }
+    map.end()
+}
+
+/// Validates a lowercase 64-hex SHA-256 digest string.
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Validates a closed-vocabulary [`StepReceipt::result`] key (`^[a-z][a-z0-9_-]{0,31}$`).
@@ -1699,6 +1738,14 @@ pub struct AwaitHumanDirective {
     /// `AnsweredBy::User` may end a `timeout: "none"` wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<String>,
+    /// Optional local binding key (e.g. `"plan"` or a stage id) whose SHA-256 this approval
+    /// binds to; if the bound local plan changes before execution, Desktop re-asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binds: Option<String>,
+    /// Optional explicit earlier stage id whose local output should be displayed as the plan or
+    /// proposal body for the person to review before answering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_stage_id: Option<String>,
 }
 
 impl AwaitHumanDirective {
@@ -3004,5 +3051,76 @@ mod tests {
             assert_eq!(encoded, json!(wire_str));
             assert_eq!(serde_json::from_value::<ErrorCode>(encoded).unwrap(), code);
         }
+    }
+
+    #[test]
+    fn step_receipt_hashes_and_await_human_binds_enforce_closed_formats() {
+        let h1 = "a".repeat(64);
+        let h2 = "0123456789abcdef".repeat(4);
+        let mut receipt = crate::driver::build_receipt(vec![]);
+        receipt.hashes.insert("plan".into(), h1.clone());
+        receipt.hashes.insert("patch".into(), h2.clone());
+        // Invalid values/keys must be stripped at serialization time, never sent on the wire.
+        receipt.hashes.insert("bad_upper".into(), "A".repeat(64));
+        receipt
+            .hashes
+            .insert("free_text".into(), "secret user text".into());
+        receipt
+            .hashes
+            .insert("bad key with space".into(), h1.clone());
+        let wire = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(
+            wire["hashes"],
+            json!({
+                "patch": h2,
+                "plan": h1,
+            })
+        );
+
+        // At most MAX_RECEIPT_HASHES (4) valid entries serialize.
+        let mut many = crate::driver::build_receipt(vec![]);
+        for idx in 0..6 {
+            many.hashes.insert(format!("h{idx}"), format!("{idx:064x}"));
+        }
+        let many_wire = serde_json::to_value(&many).unwrap();
+        assert_eq!(
+            many_wire["hashes"].as_object().unwrap().len(),
+            MAX_RECEIPT_HASHES
+        );
+
+        // Empty or all-invalid hashes are omitted completely.
+        let mut only_bad = crate::driver::build_receipt(vec![]);
+        only_bad.hashes.insert("plan".into(), "not-64-hex".into());
+        let bad_wire = serde_json::to_value(&only_bad).unwrap();
+        assert!(bad_wire.get("hashes").is_none(), "{bad_wire}");
+
+        // AwaitHumanDirective deserializes with or without binds / evidence_stage_id.
+        let with_binds: AwaitHumanDirective = serde_json::from_value(json!({
+            "wait_id": "w-bind",
+            "step_seq": 4,
+            "stage_id": "plan",
+            "kind": "plan_decision",
+            "question": "Approve?",
+            "options": [{"id": "approve", "label": "Approve"}],
+            "expires_at_ms": 0,
+            "binds": "plan",
+            "evidence_stage_id": "plan.draft"
+        }))
+        .unwrap();
+        assert_eq!(with_binds.binds.as_deref(), Some("plan"));
+        assert_eq!(with_binds.evidence_stage_id.as_deref(), Some("plan.draft"));
+
+        let legacy_wait: AwaitHumanDirective = serde_json::from_value(json!({
+            "wait_id": "w-old",
+            "step_seq": 1,
+            "stage_id": "plan",
+            "kind": "plan_decision",
+            "question": "Approve?",
+            "options": [],
+            "expires_at_ms": 0
+        }))
+        .unwrap();
+        assert_eq!(legacy_wait.binds, None);
+        assert_eq!(legacy_wait.evidence_stage_id, None);
     }
 }

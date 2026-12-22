@@ -46,6 +46,47 @@ pub struct KeptStep {
     /// True when the original step output exceeded [`MAX_TEXT`] and was truncated when stored.
     #[serde(default)]
     pub truncated: bool,
+    /// Exact lowercase 64-hex SHA-256 digest of the original (untruncated) step output text.
+    /// Empty on legacy rows written before plan-hash binding; use [`KeptStep::effective_sha256`].
+    #[serde(default)]
+    pub sha256: String,
+}
+
+impl KeptStep {
+    /// True when the stored step output was truncated (either recorded explicitly or carrying
+    /// the legacy truncation marker).
+    pub fn is_truncated(&self) -> bool {
+        self.truncated || self.text.ends_with(CUT_MARKER)
+    }
+
+    /// Returns the stored SHA-256 of the original output when present, or computes it from
+    /// `self.text` for legacy rows written before `sha256` was recorded.
+    pub fn effective_sha256(&self) -> String {
+        if self.sha256.len() == 64
+            && self
+                .sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            self.sha256.clone()
+        } else {
+            crate::requirements::stages::sha256_hex(self.text.as_bytes())
+        }
+    }
+
+    /// Recomputes the SHA-256 of `self.text` for an untruncated row and verifies any stored
+    /// `sha256` matches it. Fails closed (`None`) if the row is truncated or if the stored
+    /// digest disagrees with the live text.
+    pub fn verified_untruncated_sha256(&self) -> Option<String> {
+        if self.is_truncated() {
+            return None;
+        }
+        let live = crate::requirements::stages::sha256_hex(self.text.as_bytes());
+        if !self.sha256.is_empty() && self.sha256 != live {
+            return None;
+        }
+        Some(live)
+    }
 }
 
 /// What a step runs as, and what only the executor holds right now: the change and Tamma's
@@ -167,6 +208,7 @@ impl Workflows {
                     && s.role == role)
             });
             let truncated = text.len() > MAX_TEXT;
+            let sha256 = crate::requirements::stages::sha256_hex(text.as_bytes());
             steps.push(KeptStep {
                 run_id: run_id.to_owned(),
                 role: role.to_owned(),
@@ -174,6 +216,7 @@ impl Workflows {
                 step_seq,
                 text: cut(text, MAX_TEXT),
                 truncated,
+                sha256,
             });
             let evicted = evict_excess(&mut steps);
             let mut tombstones: std::collections::BTreeMap<String, Vec<String>> =
@@ -276,7 +319,7 @@ impl Workflows {
             }) {
                 None => set.mark_missing_stage(req_stage),
                 Some(s) if s.text.trim().is_empty() => set.mark_missing_stage(req_stage),
-                Some(s) if s.truncated || s.text.ends_with(CUT_MARKER) => {
+                Some(s) if s.is_truncated() => {
                     set.add(InputKind::StageResult, &id_of(s));
                     set.mark_truncated_stage(req_stage);
                 }
@@ -311,6 +354,77 @@ impl Workflows {
             .read(|c| inputs::kept(c, SCOPE, workflow_id))?
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default())
+    }
+
+    /// Returns the latest completed local step output for `(run_id, stage_id)` on this workflow.
+    /// Strictly scoped to `run_id` so outputs from an earlier run/continuation never match.
+    pub fn cloud_step_output_by_stage(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        stage_id: &str,
+    ) -> Result<Option<KeptStep>> {
+        if run_id.is_empty() || stage_id.is_empty() {
+            return Ok(None);
+        }
+        let kept = self.cloud_outputs(workflow_id)?;
+        Ok(kept
+            .into_iter()
+            .rev()
+            .find(|s| s.run_id == run_id && s.stage_id == stage_id))
+    }
+
+    /// Resolves the local step output to show to the person (and hash-bind) for a human wait in
+    /// `run_id`. Strictly scoped to `run_id` so a plan from an earlier run/continuation is never
+    /// shown or bound.
+    ///
+    /// Resolution order:
+    /// 1. Explicit `evidence_stage_id` -> exact stage in `run_id` (returns `None` if absent).
+    /// 2. Explicit `binds` -> exact stage matching `binds` in `run_id`, or if `binds == "plan"`,
+    ///    the latest planner step (`is_plan`) in `run_id` (returns `None` if absent).
+    /// 3. Fallback when `allow_latest_fallback` is true -> latest step in `run_id` matching
+    ///    `wait_stage_id`, else latest `is_plan` step in `run_id`, else latest step in `run_id`.
+    pub fn latest_cloud_step_for_wait(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        evidence_stage_id: Option<&str>,
+        binds: Option<&str>,
+        wait_stage_id: &str,
+        allow_latest_fallback: bool,
+    ) -> Result<Option<KeptStep>> {
+        if run_id.is_empty() {
+            return Ok(None);
+        }
+        let kept: Vec<KeptStep> = self
+            .cloud_outputs(workflow_id)?
+            .into_iter()
+            .filter(|s| s.run_id == run_id)
+            .collect();
+        if let Some(ev) = evidence_stage_id.filter(|s| !s.is_empty()) {
+            return Ok(kept.into_iter().rev().find(|s| s.stage_id == ev));
+        }
+        if let Some(bind_key) = binds.filter(|s| !s.is_empty()) {
+            if let Some(exact) = kept.iter().rev().find(|s| s.stage_id == bind_key) {
+                return Ok(Some(exact.clone()));
+            }
+            if bind_key == "plan" {
+                return Ok(kept.into_iter().rev().find(is_plan));
+            }
+            return Ok(None);
+        }
+        if !allow_latest_fallback {
+            return Ok(None);
+        }
+        if !wait_stage_id.is_empty() {
+            if let Some(same_stage) = kept.iter().rev().find(|s| s.stage_id == wait_stage_id) {
+                return Ok(Some(same_stage.clone()));
+            }
+        }
+        if let Some(plan) = kept.iter().rev().find(|s| is_plan(s)) {
+            return Ok(Some(plan.clone()));
+        }
+        Ok(kept.into_iter().last())
     }
 
     /// The text every issue-cycle step this computer runs adds to the server's brief: the
@@ -427,7 +541,7 @@ impl Workflows {
                             "NOT AVAILABLE (this stage produced no output).",
                         );
                     }
-                    Some(s) if s.truncated || s.text.ends_with(CUT_MARKER) => {
+                    Some(s) if s.is_truncated() => {
                         available.insert(InputKind::StageResult);
                         set.add(InputKind::StageResult, &id_of(s));
                         set.mark_truncated_stage(req_stage);
@@ -647,4 +761,135 @@ pub fn validate_reads_stages(current_stage: &str, reads_stages: &[String]) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod plan_binding_tests {
+    use super::*;
+    use crate::{Workflows, WorkflowsConfig};
+    use std::sync::Arc;
+
+    fn test_workflows() -> (tempfile::TempDir, Workflows, WorkflowRow) {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Workflows::open(
+            WorkflowsConfig::new(
+                dir.path().into(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            Arc::new(|_| Ok(())),
+        )
+        .unwrap();
+        let wf = WorkflowRow {
+            workflow_id: "wf-plan-test".into(),
+            definition_id: DEFINITION.into(),
+            definition_version: 1,
+            issue_id: "#1".into(),
+            project_id: "proj-1".into(),
+            correlation_id: "corr-1".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: serde_json::json!({}),
+            graph: Vec::new(),
+            accepted: std::collections::BTreeMap::new(),
+            outputs: serde_json::Map::new(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+        (dir, w, wf)
+    }
+
+    #[test]
+    fn keep_cloud_output_records_exact_untruncated_sha256_and_scopes_lookup_by_run_id() {
+        let (_dir, w, wf) = test_workflows();
+        let plan_r1 = "Plan for run 1\n".repeat(400);
+        let plan_r2 = "Plan for run 2\n".repeat(400);
+        w.keep_cloud_output(&wf, "run-1", "planner", "plan", 1, &plan_r1)
+            .unwrap();
+        w.keep_cloud_output(&wf, "run-2", "planner", "plan", 1, &plan_r2)
+            .unwrap();
+
+        let step_r1 = w
+            .cloud_step_output_by_stage(&wf.workflow_id, "run-1", "plan")
+            .unwrap()
+            .expect("run-1 plan");
+        assert!(!step_r1.is_truncated());
+        assert_eq!(
+            step_r1.effective_sha256(),
+            crate::requirements::stages::sha256_hex(plan_r1.as_bytes())
+        );
+
+        // Run-id isolation: run-3 never sees run-1 or run-2 plans.
+        assert!(w
+            .latest_cloud_step_for_wait(&wf.workflow_id, "run-3", None, Some("plan"), "plan", true)
+            .unwrap()
+            .is_none());
+
+        // Explicit evidence_stage_id or binds fails closed when absent (never falls back).
+        assert!(w
+            .latest_cloud_step_for_wait(
+                &wf.workflow_id,
+                "run-1",
+                Some("missing_stage"),
+                None,
+                "plan",
+                true
+            )
+            .unwrap()
+            .is_none());
+        assert!(w
+            .latest_cloud_step_for_wait(
+                &wf.workflow_id,
+                "run-1",
+                None,
+                Some("missing_bind"),
+                "plan",
+                true
+            )
+            .unwrap()
+            .is_none());
+
+        // Oversized output records truncated=true and hashes the FULL original text.
+        let huge = "X".repeat(MAX_TEXT + 512);
+        w.keep_cloud_output(&wf, "run-1", "planner", "huge_plan", 2, &huge)
+            .unwrap();
+        let step_huge = w
+            .cloud_step_output_by_stage(&wf.workflow_id, "run-1", "huge_plan")
+            .unwrap()
+            .expect("huge_plan");
+        assert!(step_huge.is_truncated());
+        assert_eq!(
+            step_huge.effective_sha256(),
+            crate::requirements::stages::sha256_hex(huge.as_bytes())
+        );
+
+        // Legacy row carrying CUT_MARKER without truncated=true is still flagged truncated.
+        let legacy = KeptStep {
+            run_id: "run-1".into(),
+            role: "planner".into(),
+            stage_id: "legacy".into(),
+            step_seq: 1,
+            text: format!("cut body{CUT_MARKER}"),
+            truncated: false,
+            sha256: String::new(),
+        };
+        assert!(legacy.is_truncated());
+        assert_eq!(
+            legacy.effective_sha256(),
+            crate::requirements::stages::sha256_hex(legacy.text.as_bytes())
+        );
+        assert!(legacy.verified_untruncated_sha256().is_none());
+
+        // Untruncated row whose text was altered without updating `sha256` fails closed.
+        let mut tampered = step_r1.clone();
+        tampered.text.push_str("\nTAMPERED");
+        assert!(tampered.verified_untruncated_sha256().is_none());
+        assert_eq!(
+            step_r1.verified_untruncated_sha256().as_deref(),
+            Some(step_r1.sha256.as_str())
+        );
+    }
 }
