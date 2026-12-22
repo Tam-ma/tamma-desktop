@@ -3914,6 +3914,9 @@ impl Workflows {
             },
             brain_role: meta.role.clone(),
             live_turn_id: Some(live_turn_id),
+            // A flow-declared stage starts its own session: only the built-in coding stages
+            // carry a round's session on.
+            continue_session: None,
             prompt,
             approval_policy,
         };
