@@ -1639,11 +1639,12 @@ mod tests {
         let (first_look, looked) = std::sync::mpsc::channel::<()>();
         let done = std::sync::atomic::AtomicBool::new(false);
         let waited = std::thread::scope(|s| {
-            s.spawn(|| {
+            let (agent_ref, done_ref) = (&agent, &done);
+            s.spawn(move || {
                 // Wake the waiter again and again without any activity, until it returns.
                 looked.recv().unwrap();
-                while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                    agent.activity_changed.notify_all();
+                while !done_ref.load(std::sync::atomic::Ordering::SeqCst) {
+                    agent_ref.activity_changed.notify_all();
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             });
