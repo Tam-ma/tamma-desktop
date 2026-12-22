@@ -250,13 +250,50 @@ mod tests {
     use crate::ports::{AgentRequest, ImplementPhase, ImplementRequest};
     use crate::requirements::{policy, stages as req};
 
-    /// A pinned prompt-store file, as the host's built-in layer holds it.
+    /// Synthetic sample prompt cell used in unit tests (real prompts come from the R2 store or
+    /// Engine 13 `prompt.parts`, never vendored files).
     fn pinned(role: &str, action: &str) -> String {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tamma-threads/prompts/roles")
-            .join(role)
-            .join(format!("{action}.md"));
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        match (role, action) {
+            ("senior_developer", "code-review") => "\
+Review the change carefully.\n\
+[conventions]\n\
+{{conventions}}\n\
+[/conventions]\n\
+\n\
+Reply with one JSON object:\n\
+```json\n\
+{\n\
+  \"decision\": \"APPROVE\",\n\
+  \"issues\": []\n\
+}\n\
+```\n\
+Decision: `REQUEST_CHANGES` when any blocking or major defect exists. When you find nothing, return `\"issues\": []`.\n"
+                .to_owned(),
+            ("developer", "plan-implementation") => "\
+Plan the implementation clearly.\n\
+If blocked, emit a single task with `\"id\": \"BLOCKED\"`.\n\
+\n\
+Reply with one JSON object:\n\
+```json\n\
+{\n\
+  \"tasks\": []\n\
+}\n\
+```\n\
+Keep every task atomic and testable.\n"
+                .to_owned(),
+            _ => format!(
+                "Sample guidance for {role}/{action}.\n\
+\n\
+Reply with one JSON object:\n\
+```json\n\
+{{\n\
+  \"ok\": true,\n\
+  \"issues\": []\n\
+}}\n\
+```\n\
+Follow the field rules for {role}/{action}.\n"
+            ),
+        }
     }
 
     /// What reaches the model ahead of the contract.

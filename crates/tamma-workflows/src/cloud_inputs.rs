@@ -17,6 +17,7 @@ use crate::Workflows;
 
 const SCOPE: &str = "cloud.steps";
 const EVICTED_SCOPE: &str = "cloud.steps.evicted";
+const FILED_ISSUES_SCOPE: &str = "cloud.filed_issues";
 const CUT_MARKER: &str = "\n…[cut]";
 /// The definition the issue-cycle steps are checked and recorded against.
 pub const DEFINITION: &str = "desktop-issue-cycle";
@@ -352,6 +353,49 @@ impl Workflows {
     pub fn cloud_outputs(&self, workflow_id: &str) -> Result<Vec<KeptStep>> {
         Ok(self
             .read(|c| inputs::kept(c, SCOPE, workflow_id))?
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default())
+    }
+
+    /// Returns the most recently saved local step output for `run_id`, if any.
+    pub fn latest_cloud_output_for_run(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+    ) -> Result<Option<KeptStep>> {
+        Ok(self
+            .cloud_outputs(workflow_id)?
+            .into_iter()
+            .rev()
+            .find(|s| !run_id.is_empty() && s.run_id == run_id))
+    }
+
+    /// Appends one successfully filed issue (`{number, url, reused, doc_location}`) to the
+    /// workflow's ordered `filed_issues` list.
+    pub fn record_cloud_filed_issue(
+        &self,
+        wf: &WorkflowRow,
+        filed: serde_json::Value,
+    ) -> Result<()> {
+        self.tx(|tx| {
+            let mut list: Vec<serde_json::Value> =
+                inputs::kept(tx, FILED_ISSUES_SCOPE, &wf.workflow_id)?
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+            list.push(filed);
+            inputs::keep(
+                tx,
+                FILED_ISSUES_SCOPE,
+                &wf.workflow_id,
+                &serde_json::Value::Array(list),
+            )
+        })
+    }
+
+    /// Returns all issues filed during this workflow run, in the order filed.
+    pub fn cloud_filed_issues(&self, workflow_id: &str) -> Result<Vec<serde_json::Value>> {
+        Ok(self
+            .read(|c| inputs::kept(c, FILED_ISSUES_SCOPE, workflow_id))?
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default())
     }

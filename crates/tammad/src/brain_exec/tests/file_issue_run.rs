@@ -60,6 +60,7 @@ fn directive() -> StepDirective {
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        prompt: None,
     }
 }
 

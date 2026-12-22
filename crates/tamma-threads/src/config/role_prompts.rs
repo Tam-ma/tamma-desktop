@@ -1,5 +1,5 @@
-//! The SaaS role+action prompt store (vendored from Tam-ma/tamma, pinned by
-//! `prompts/saas-prompts.lock`) and its resolution.
+//! The role+action prompt store (fetched from the signed R2 flow/prompt store, never vendored
+//! into the app binary) and its local override resolution.
 //!
 //! Each entry is keyed `roles/<wire role>/<action>`, plus `roles/<wire role>/_system`. Role
 //! prompts are agent instructions, so they resolve **only from Tamma-owned layers**; a file a
@@ -8,9 +8,10 @@
 //! 1. the project layer: Tamma's own per-project override (runtime config rows in Tamma's
 //!    state, keyed by project, written by Desktop);
 //! 2. the user layer (`~/.tamma/templates/prompts/roles/<role>/<action>.md`);
-//! 3. the built-in role+action file;
+//! 3. the cached R2 store prompt (`prompts/<role>/<action>.md`, verified by sha256);
 //! 4. the role's `_system` prompt (through the same three layers);
-//! 5. otherwise an error. The generic `roles/<desktop role>` prompt never answers.
+//! 5. otherwise a loud error (no built-in vendored fallback; if offline with no cached store,
+//!    tells the person to connect to the internet once).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,10 +21,28 @@ use serde_json::{json, Map, Value};
 
 use super::Layer;
 
-include!(concat!(env!("OUT_DIR"), "/saas_prompts.rs"));
-
 /// The action name of a role's system prompt.
 pub const SYSTEM_ACTION: &str = "_system";
+
+/// Canonical SaaS wire roles supported by Desktop and Brain.
+pub const KNOWN_WIRE_ROLES: &[&str] = &[
+    "architect",
+    "dba",
+    "developer",
+    "devops",
+    "pentester",
+    "product_owner",
+    "project_manager",
+    "researcher",
+    "scrum_master",
+    "security",
+    "senior_developer",
+    "sre",
+    "support",
+    "tech_writer",
+    "tester",
+    "ux_designer",
+];
 
 /// Desktop role names → SaaS wire roles. The alias table ([`super::builtin::ALIASES`]) maps
 /// wire roles onto Desktop roles many-to-one; this is the reverse pick. A wire role maps to
@@ -45,30 +64,36 @@ pub const WIRE_ROLES: &[(&str, &str)] = &[
     ("researcher", "product_owner"),
 ];
 
-/// The wire roles that have a vendored prompt folder.
+/// The canonical SaaS wire roles.
 pub fn wire_roles() -> Vec<&'static str> {
-    let mut out: Vec<&str> = SAAS_PROMPTS.iter().map(|(r, _, _)| *r).collect();
-    out.dedup();
-    out
+    KNOWN_WIRE_ROLES.to_vec()
 }
 
 /// The SaaS wire role for a Desktop role name (or a wire role itself).
 pub fn wire_role(role: &str) -> Option<&'static str> {
     let role = role.trim();
-    let roles = wire_roles();
-    if let Some(r) = roles.iter().find(|r| **r == role) {
+    if let Some(r) = KNOWN_WIRE_ROLES.iter().find(|r| **r == role) {
         return Some(r);
     }
     WIRE_ROLES
         .iter()
         .find(|(from, _)| *from == role)
         .map(|(_, to)| *to)
-        .filter(|to| roles.contains(to))
+        .filter(|to| KNOWN_WIRE_ROLES.contains(to))
 }
 
 /// The `prompts` key of a role+action entry.
 pub fn key(role: &str, action: &str) -> String {
     format!("roles/{role}/{action}")
+}
+
+/// Parses a `roles/<role>/<action>` key back into `(role, action)`.
+pub fn parse_key(k: &str) -> Option<(&str, &str)> {
+    let mut parts = k.split('/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("roles"), Some(r), Some(a), None) if valid_name(r) && valid_name(a) => Some((r, a)),
+        _ => None,
+    }
 }
 
 /// Whether `s` is a valid wire role or action name (keeps keys and file paths plain).
@@ -78,13 +103,6 @@ pub fn valid_name(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
         && !s.starts_with('-')
-}
-
-/// Built-in `prompts` section entries for the vendored store.
-pub(crate) fn builtin_entries() -> impl Iterator<Item = (String, &'static str)> {
-    SAAS_PROMPTS
-        .iter()
-        .map(|(role, action, body)| (key(role, action), *body))
 }
 
 /// Where a resolved prompt came from, in Settings terms.
@@ -108,6 +126,7 @@ pub struct Layers {
     pub project: BTreeMap<String, String>,
     /// `~/.tamma/templates/prompts/roles/…`.
     pub user: BTreeMap<String, String>,
+    /// Verified prompts downloaded from the R2 store (empty until downloaded; no vendored fallback).
     pub builtin: BTreeMap<String, String>,
 }
 
@@ -120,20 +139,21 @@ fn body_of(v: &Value) -> Option<String> {
 
 /// Role prompt keys only (`roles/<role>/<action>`, not the generic `roles/<role>`).
 fn is_role_action_key(k: &str) -> bool {
-    let mut parts = k.split('/');
-    matches!(
-        (parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some("roles"), Some(r), Some(a), None) if valid_name(r) && valid_name(a)
-    )
+    parse_key(k).is_some()
 }
 
 impl Layers {
-    /// Loads the user layer from `global_dir` and the project layer from the project's runtime
-    /// rows (`runtime`, Tamma's own state). Pass no runtime rows when there is no project.
-    pub fn load(global_dir: Option<&Path>, runtime: &[(String, Value)]) -> Self {
-        let builtin = SAAS_PROMPTS
-            .iter()
-            .map(|(r, a, body)| (key(r, a), (*body).to_owned()))
+    /// Loads the user layer from `global_dir`, the project layer from the project's runtime rows
+    /// (`runtime`, Tamma's own state), and the base layer from `store_prompts` (verified prompts
+    /// downloaded from the R2 store). Pass no runtime rows when there is no project.
+    pub fn load(
+        global_dir: Option<&Path>,
+        runtime: &[(String, Value)],
+        store_prompts: BTreeMap<String, String>,
+    ) -> Self {
+        let builtin = store_prompts
+            .into_iter()
+            .filter(|(k, _)| is_role_action_key(k))
             .collect();
         let user = global_dir
             .map(|dir| super::load_dir(Layer::Global, dir).doc["prompts"].clone())
@@ -175,9 +195,17 @@ impl Layers {
         .into_iter()
         .find_map(|(source, layer)| layer.get(key).map(|b| (source, b.clone())))
     }
+
+    /// The highest local override (project → user only, excluding the R2 store base) for `key`.
+    pub fn winning_override(&self, key: &str) -> Option<String> {
+        self.project
+            .get(key)
+            .or_else(|| self.user.get(key))
+            .cloned()
+    }
 }
 
-/// Front matter fields the SaaS store uses.
+/// Front matter fields the prompt store uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct FrontMatter {
     pub variables: Vec<String>,
@@ -252,7 +280,11 @@ impl RolePrompt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptError {
     /// No layer has the action, and none has the role's `_system` prompt.
-    NotFound { role: String, action: String },
+    NotFound {
+        role: String,
+        action: String,
+        store_empty: bool,
+    },
     /// The prompt that answered does not render (malformed `{{…}}`).
     Template { key: String, message: String },
 }
@@ -260,9 +292,21 @@ pub enum PromptError {
 impl std::fmt::Display for PromptError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PromptError::NotFound { role, action } => write!(
+            PromptError::NotFound {
+                role,
+                action,
+                store_empty: true,
+            } => write!(
                 f,
-                "no prompt for role `{role}` action `{action}`: neither this project's override, your prompts, the built-in action nor the role's _system prompt has one"
+                "no prompt for role `{role}` action `{action}`: Tamma's prompt store has not been downloaded yet; go online once so Tamma can download its prompts"
+            ),
+            PromptError::NotFound {
+                role,
+                action,
+                store_empty: false,
+            } => write!(
+                f,
+                "no prompt for role `{role}` action `{action}`: neither this project's override, your prompts, the prompt store action nor the role's _system prompt has one"
             ),
             PromptError::Template { key, message } => {
                 write!(f, "prompt `{key}` does not render: {message}")
@@ -275,9 +319,11 @@ impl std::error::Error for PromptError {}
 
 /// Resolves a role+action prompt through the Tamma-owned layers. `role` may be a Desktop role.
 pub fn resolve(l: &Layers, role: &str, action: &str) -> Result<RolePrompt, PromptError> {
+    let store_empty = l.builtin.is_empty();
     let not_found = || PromptError::NotFound {
         role: role.to_owned(),
         action: action.to_owned(),
+        store_empty,
     };
     let wire = wire_role(role).ok_or_else(not_found)?;
     if !valid_name(action) {
@@ -307,43 +353,18 @@ pub fn resolve(l: &Layers, role: &str, action: &str) -> Result<RolePrompt, Promp
 }
 
 /// What an input Desktop carries in its own step contract renders as.
-pub const IN_CONTRACT: &str = "(provided in Tamma's step contract below)";
+pub const IN_CONTRACT: &str = tamma_workflows::stage_prompts::IN_CONTRACT;
 
-/// Inputs the SaaS cells declare that no Desktop step contract carries (Desktop runs in the
-/// checkout and does not number its attempts in the prompt). They are not sent, so they render
-/// as empty text, which the role's `_system` prompt reads as "not supplied".
-pub const NOT_IN_CONTRACT: &[&str] = &[
-    "repository",
-    "branch",
-    "branchName",
-    "attemptNumber",
-    "contextIds",
-];
+/// Inputs the stored cells declare that no Desktop step contract carries.
+pub const NOT_IN_CONTRACT: &[&str] = tamma_workflows::stage_prompts::NOT_IN_CONTRACT;
 
 /// Renders one template (front matter stripped) with what Desktop knows: the role and a
-/// conventions line. Inputs Desktop passes in its own contract (plan, issue, diff, …) render as
-/// a pointer to that contract; the inputs in [`NOT_IN_CONTRACT`] are not sent and render empty.
-/// Malformed placeholders are an error.
+/// conventions line. Malformed placeholders are an error.
 pub fn render_template(raw: &str, wire_role: &str) -> Result<String, String> {
-    let template = split_front_matter(raw).1;
-    let mut sent = Map::new();
-    sent.insert("role".into(), json!(wire_role.replace('_', " ")));
-    sent.insert(
-        "conventions".into(),
-        json!("Follow the repository's own conventions (AGENTS.md, CLAUDE.md and existing code)."),
-    );
-    for name in super::placeholders(template)? {
-        if !NOT_IN_CONTRACT.contains(&name.as_str()) {
-            sent.entry(name).or_insert_with(|| json!(IN_CONTRACT));
-        }
-    }
-    render_sent(template, &sent)
+    tamma_workflows::stage_prompts::render_prompt_template(raw, wire_role)
 }
 
-/// Renders `{{name}}` placeholders the way the SaaS prompt store does since its December 2026
-/// audit: a variable that was sent renders its value, and one that was not sent renders as
-/// empty text, never as a literal `{{name}}`. Inputs sit in `[name] … [/name]` blocks, so a
-/// value cannot close a block early: any `[/name]` inside it is written `[\/name]`.
+/// Renders `{{name}}` placeholders with block-closer neutralization.
 pub fn render_sent(template: &str, sent: &Map<String, Value>) -> Result<String, String> {
     let mut vars = Map::new();
     for name in super::placeholders(template)? {
@@ -357,63 +378,18 @@ pub fn render_sent(template: &str, sent: &Map<String, Value>) -> Result<String, 
     super::render(template, &vars)
 }
 
-/// A block closer — `[`, `/`, a name (letters, digits, `_` or `-`) and `]`, with optional
-/// spaces or tabs around the `/` and the name, as in `[/name]`, `[ /name]`, `[/ name]` or
-/// `[/name ]` — gets a `\` before its `/`, so `[/name]` becomes `[\/name]`. Every other
-/// character is kept: `[/]`, `[/a b]` and `a[/b` are not closers.
+/// Neutralises `[ /name ]` block closers.
 pub fn neutralise_block_closers(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut last = 0;
-    for (at, _) in value.match_indices('[') {
-        if at < last {
-            continue;
-        }
-        if let Some((slash, end)) = block_closer_at(value.as_bytes(), at) {
-            out.push_str(&value[last..slash]);
-            out.push('\\');
-            out.push_str(&value[slash..end]);
-            last = end;
-        }
-    }
-    out.push_str(&value[last..]);
-    out
-}
-
-/// For a block closer starting at the `[` at `at`: the index of its `/` and the index just
-/// past its `]`.
-fn block_closer_at(b: &[u8], at: usize) -> Option<(usize, usize)> {
-    let blank = |i: usize| {
-        let mut i = i;
-        while matches!(b.get(i), Some(b' ' | b'\t')) {
-            i += 1;
-        }
-        i
-    };
-    let slash = blank(at + 1);
-    if b.get(slash) != Some(&b'/') {
-        return None;
-    }
-    let name = blank(slash + 1);
-    let mut name_end = name;
-    while b
-        .get(name_end)
-        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
-    {
-        name_end += 1;
-    }
-    if name_end == name {
-        return None;
-    }
-    let close = blank(name_end);
-    (b.get(close) == Some(&b']')).then_some((slash, close + 1))
+    tamma_workflows::stage_prompts::neutralise_block_closers(value)
 }
 
 /// The text a Desktop turn receives: the role's `_system` prompt, then the action template,
-/// both rendered the same way.
+/// both rendered the same way (with any `## Standalone input and reply` section cut).
 pub fn render(l: &Layers, role: &str, action: &str) -> Result<String, PromptError> {
     let p = resolve(l, role, action)?;
     let rendered = |key: &str, raw: &str| {
-        render_template(raw, &p.role).map_err(|message| PromptError::Template {
+        let cut = tamma_workflows::stage_prompts::cut_standalone_section(raw);
+        render_template(&cut, &p.role).map_err(|message| PromptError::Template {
             key: key.to_owned(),
             message,
         })
@@ -455,11 +431,15 @@ pub fn entry(l: &Layers, role: &str, action: &str) -> Option<Value> {
     }))
 }
 
-/// Every vendored role+action, resolved.
+/// Every role+action currently present in the R2 prompt store or local override layers, resolved.
 pub fn list(l: &Layers) -> Vec<Value> {
-    SAAS_PROMPTS
-        .iter()
-        .filter_map(|(role, action, _)| entry(l, role, action))
+    let mut keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for k in l.builtin.keys().chain(l.user.keys()).chain(l.project.keys()) {
+        keys.insert(k.as_str());
+    }
+    keys.into_iter()
+        .filter_map(parse_key)
+        .filter_map(|(role, action)| entry(l, role, action))
         .collect()
 }
 

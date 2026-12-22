@@ -64,6 +64,7 @@ fn make_directive(stage_id: &str, step_seq: u32, for_each: Option<ForEachSpec>) 
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        prompt: None,
     }
 }
 

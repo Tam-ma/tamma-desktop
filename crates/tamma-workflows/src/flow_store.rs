@@ -52,6 +52,8 @@ pub const CHANNELS: [&str; 2] = ["production", "staging"];
 const MAX_SIGNATURES: usize = 8;
 /// The longest ETag kept.
 const MAX_ETAG_BYTES: usize = 256;
+/// The largest prompt file downloaded from the R2 store (256 KiB).
+pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
 
 /// A public key whose signature makes an index trusted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,12 +132,72 @@ struct Entry {
     versions: BTreeMap<FlowVersion, Listed>,
 }
 
+/// One published prompt as the index lists it (`prompts["<role>/<action>"]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListedPrompt {
+    role: String,
+    action: String,
+    path: String,
+    sha256: String,
+    size: u64,
+    version: Option<u64>,
+    variables: Vec<String>,
+}
+
+/// One downloaded and verified prompt from the R2 store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPrompt {
+    pub key: String,
+    pub role: String,
+    pub action: String,
+    pub sha256: String,
+    pub version: Option<u64>,
+    pub variables: Vec<String>,
+    pub raw: String,
+}
+
+/// All verified prompts currently available from the R2 store.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedPrompts {
+    /// Keyed by `<role>/<action>`.
+    pub prompts: BTreeMap<String, StoredPrompt>,
+    /// Keys listed in the index whose verified bytes are not downloaded yet.
+    pub downloading: BTreeSet<String>,
+    /// True when no signed index has been downloaded yet.
+    pub no_index: bool,
+    /// The index `seq` these prompts came from (for pinning per run).
+    pub seq: Option<u64>,
+}
+
+impl LoadedPrompts {
+    /// Converts the loaded store prompts into the `roles/<role>/<action> -> raw` map used as the
+    /// base prompt layer by Settings and local stage prompt resolution.
+    pub fn to_role_map(&self) -> BTreeMap<String, String> {
+        self.prompts
+            .values()
+            .map(|p| (format!("roles/{}/{}", p.role, p.action), p.raw.clone()))
+            .collect()
+    }
+}
+
+/// A prompt file the chosen set lacks and needs to download.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WantedPrompt {
+    pub key: String,
+    pub role: String,
+    pub action: String,
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
 /// A verified index. A flow whose entry is not usable is `None`: only that flow is off.
 #[derive(Debug, Clone, PartialEq)]
 struct Index {
     seq: u64,
     payload_sha256: String,
     flows: BTreeMap<String, Option<Entry>>,
+    prompts: BTreeMap<String, ListedPrompt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,10 +247,28 @@ pub struct Chosen {
     pub skipped: Vec<Skipped>,
     /// The files the choice read.
     used: BTreeSet<(String, String)>,
+    /// Verified prompts loaded from the R2 store.
+    pub prompts: LoadedPrompts,
+    /// Prompt files still needing download.
+    pub wanted_prompts: Vec<WantedPrompt>,
+    /// Relative paths of prompt files in use (protected from pruning).
+    used_prompts: BTreeSet<String>,
 }
 
 fn version_path(id: &str, version: FlowVersion) -> String {
     format!("flows/{id}/{version}.json")
+}
+
+fn prompt_path(role: &str, action: &str) -> String {
+    format!("prompts/{role}/{action}.md")
+}
+
+fn is_valid_prompt_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && !s.starts_with('-')
 }
 
 /// The saved store of one address.
@@ -312,14 +392,31 @@ impl FlowStore {
         Ok(())
     }
 
+    /// Takes the bytes fetched for `wanted` prompt, if they match the index's size and sha256.
+    pub fn take_prompt(&self, wanted: &WantedPrompt, bytes: &[u8]) -> Result<(), Refused> {
+        if bytes.len() > MAX_PROMPT_BYTES {
+            return Err(Refused::TooLarge(MAX_PROMPT_BYTES));
+        }
+        if bytes.len() as u64 != wanted.size || hex_sha256(bytes) != wanted.sha256 {
+            return Err(Refused::WrongBytes);
+        }
+        if std::str::from_utf8(bytes).is_err() {
+            return Err(Refused::WrongBytes);
+        }
+        write(&self.dir.join(&wanted.path), bytes)?;
+        Ok(())
+    }
+
     /// The version of each flow a new run uses: the newest not above `active` whose every
-    /// requirement this app meets and that loads.
+    /// requirement this app meets and that loads. Also loads all verified R2 store prompts.
     pub fn choose(&self) -> Chosen {
         let mut out = Chosen::default();
         let Some(index) = &self.index else {
             out.loaded.no_index = true;
+            out.prompts.no_index = true;
             return out;
         };
+        out.prompts.seq = Some(index.seq);
         for (id, entry) in &index.flows {
             match entry {
                 Some(entry) => self.choose_one(id, entry, &mut out),
@@ -328,6 +425,36 @@ impl FlowStore {
                     version: None,
                     reason: "its entry in the flow index is not usable".into(),
                 }),
+            }
+        }
+        for (key, listed) in &index.prompts {
+            match self.read_prompt(listed) {
+                Some(raw) => {
+                    out.used_prompts.insert(listed.path.clone());
+                    out.prompts.prompts.insert(
+                        key.clone(),
+                        StoredPrompt {
+                            key: key.clone(),
+                            role: listed.role.clone(),
+                            action: listed.action.clone(),
+                            sha256: listed.sha256.clone(),
+                            version: listed.version,
+                            variables: listed.variables.clone(),
+                            raw,
+                        },
+                    );
+                }
+                None => {
+                    out.prompts.downloading.insert(key.clone());
+                    out.wanted_prompts.push(WantedPrompt {
+                        key: key.clone(),
+                        role: listed.role.clone(),
+                        action: listed.action.clone(),
+                        path: listed.path.clone(),
+                        sha256: listed.sha256.clone(),
+                        size: listed.size,
+                    });
+                }
             }
         }
         crate::shared_flows::refuse_cycles(&mut out.loaded);
@@ -379,7 +506,14 @@ impl FlowStore {
             .filter(|b| b.len() as u64 == listed.size && hex_sha256(b) == listed.sha256)
     }
 
-    /// Deletes every version file that neither the choice read nor an unfinished run
+    /// A saved prompt, when its bytes match the index's size, sha256, and UTF-8 validity.
+    fn read_prompt(&self, listed: &ListedPrompt) -> Option<String> {
+        let bytes = read_capped(&self.dir.join(&listed.path), MAX_PROMPT_BYTES)
+            .filter(|b| b.len() as u64 == listed.size && hex_sha256(b) == listed.sha256)?;
+        String::from_utf8(bytes).ok()
+    }
+
+    /// Deletes every version and prompt file that neither the choice read nor an unfinished run
     /// (`running`, as `(id, version)`) uses. One skipped because it does not load stays too, or
     /// each refresh would fetch it again.
     pub fn prune(&self, chosen: &Chosen, running: &BTreeSet<(String, String)>) {
@@ -394,6 +528,19 @@ impl FlowStore {
                 }
                 if let Err(e) = remove(&file.path()) {
                     tracing::warn!(flow = %key.0, version = %key.1, error = %e.kind(), "an unused flow version was not deleted");
+                }
+            }
+        }
+        for role_dir in entries(&self.dir.join("prompts")) {
+            let role = role_dir.file_name().to_string_lossy().into_owned();
+            for file in entries(&role_dir.path()) {
+                let name = file.file_name().to_string_lossy().into_owned();
+                let rel = format!("prompts/{role}/{name}");
+                if chosen.used_prompts.contains(&rel) {
+                    continue;
+                }
+                if let Err(e) = remove(&file.path()) {
+                    tracing::warn!(prompt = %rel, error = %e.kind(), "an unused prompt file was not deleted");
                 }
             }
         }
@@ -440,6 +587,14 @@ impl FlowStore {
         let (Some(seq), Some(flows)) = (doc["seq"].as_u64(), doc["flows"].as_object()) else {
             return Err(Refused::NotAnIndex);
         };
+        let mut prompts = BTreeMap::new();
+        if let Some(raw_prompts) = doc.get("prompts").and_then(Value::as_object) {
+            for (key, p) in raw_prompts {
+                if let Some(listed) = prompt_entry(key, p) {
+                    prompts.insert(key.clone(), listed);
+                }
+            }
+        }
         Ok(Index {
             seq,
             payload_sha256: hex_sha256(&payload),
@@ -447,6 +602,7 @@ impl FlowStore {
                 .iter()
                 .map(|(id, e)| (id.clone(), entry(id, e)))
                 .collect(),
+            prompts,
         })
     }
 }
@@ -595,6 +751,51 @@ fn entry(id: &str, e: &Value) -> Option<Entry> {
     versions
         .contains_key(&active)
         .then_some(Entry { active, versions })
+}
+
+/// One prompt's entry in the signed index (`prompts["<role>/<action>"]`), or `None` if malformed.
+fn prompt_entry(key: &str, p: &Value) -> Option<ListedPrompt> {
+    let (role, action) = key.split_once('/')?;
+    if action.contains('/') || !is_valid_prompt_ident(role) || !is_valid_prompt_ident(action) {
+        return None;
+    }
+    let expected_path = prompt_path(role, action);
+    let path = p["path"].as_str()?;
+    if path != expected_path {
+        return None;
+    }
+    let sha256 = p["sha256"].as_str()?;
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let size = p["size"].as_u64()?;
+    if size == 0 || size > MAX_PROMPT_BYTES as u64 {
+        return None;
+    }
+    let version = p.get("version").and_then(Value::as_u64);
+    let variables = p
+        .get("variables")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ListedPrompt {
+        role: role.to_owned(),
+        action: action.to_owned(),
+        path: expected_path,
+        sha256: sha256.to_owned(),
+        size,
+        version,
+        variables,
+    })
 }
 
 /// What `requires` asks that this app does not meet. A key it does not know counts as that.
