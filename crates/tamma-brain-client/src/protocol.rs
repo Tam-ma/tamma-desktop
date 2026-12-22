@@ -1033,7 +1033,9 @@ impl StagePrompt {
                         return Err("stage prompt step text out of byte bounds");
                     }
                     if text.as_bytes() != compiled_brief.as_bytes() {
-                        return Err("stage prompt step part does not match directive brief byte-for-byte");
+                        return Err(
+                            "stage prompt step part does not match directive brief byte-for-byte",
+                        );
                     }
                     total_bytes = total_bytes.saturating_add(text.len());
                 }
@@ -3497,6 +3499,7 @@ mod tests {
                 CAPABILITY_FOR_EACH.to_owned(),
                 CAPABILITY_CALLS_AND_FILL.to_owned(),
                 CAPABILITY_SEATS.to_owned(),
+                CAPABILITY_STAGE_PROMPTS.to_owned(),
             ])
         );
         assert_eq!(capabilities_for(Some("v1")), None);

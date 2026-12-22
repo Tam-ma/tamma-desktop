@@ -434,7 +434,12 @@ pub fn entry(l: &Layers, role: &str, action: &str) -> Option<Value> {
 /// Every role+action currently present in the R2 prompt store or local override layers, resolved.
 pub fn list(l: &Layers) -> Vec<Value> {
     let mut keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    for k in l.builtin.keys().chain(l.user.keys()).chain(l.project.keys()) {
+    for k in l
+        .builtin
+        .keys()
+        .chain(l.user.keys())
+        .chain(l.project.keys())
+    {
         keys.insert(k.as_str());
     }
     keys.into_iter()

@@ -117,7 +117,14 @@ pub(super) fn persist_local_filing(
             "files": [],
         }),
     };
-    let _ = w.keep_cloud_output(wf, run_id, "tracker", stage_id, step_seq, &payload.to_string());
+    let _ = w.keep_cloud_output(
+        wf,
+        run_id,
+        "tracker",
+        stage_id,
+        step_seq,
+        &payload.to_string(),
+    );
 }
 
 impl DaemonExecutor {

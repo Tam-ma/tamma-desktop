@@ -224,11 +224,9 @@ impl StepResult {
                                     format!("{}\n…[remaining bytes in {}]", &text[..end], f.path)
                                 }
                             }
-                            Err(_) => format!(
-                                "[Binary file ({} bytes) at {}]",
-                                bytes.len(),
-                                f.path
-                            ),
+                            Err(_) => {
+                                format!("[Binary file ({} bytes) at {}]", bytes.len(), f.path)
+                            }
                         };
                         pasted_bytes = pasted_bytes.saturating_add(body.len());
                         out.push_str(&format!("\n\n### File: {}\n```\n{}\n```", f.name, body));
@@ -254,10 +252,7 @@ pub enum StepResultError {
     #[error("missing required field `{0}`")]
     MissingField(&'static str),
     #[error("invalid field `{field}`: {reason}")]
-    InvalidField {
-        field: &'static str,
-        reason: String,
-    },
+    InvalidField { field: &'static str, reason: String },
     #[error("file `{name}` exceeds the 10 MiB limit ({bytes} bytes)")]
     FileTooLarge { name: String, bytes: u64 },
     #[error("invalid file path `{path}`: {reason}")]
@@ -520,11 +515,8 @@ pub fn parse_and_materialize(
                 bytes: Some(meta.len()),
             });
         } else if let Some(content) = rf.content {
-            let rel_name = sanitize_rel_file_name(
-                rf.name
-                    .as_deref()
-                    .unwrap_or(&format!("file-{idx}.txt")),
-            )?;
+            let rel_name =
+                sanitize_rel_file_name(rf.name.as_deref().unwrap_or(&format!("file-{idx}.txt")))?;
             let len = content.len();
             total_inline_bytes = total_inline_bytes.saturating_add(len);
             if len > MAX_FILE_BYTES || total_inline_bytes > MAX_FILE_BYTES {
@@ -822,7 +814,9 @@ mod tests {
             files: Vec::new(),
             full_json_path: None,
         };
-        let serialized = res.serialize_preserving_full(dir.path(), "plan", 1).unwrap();
+        let serialized = res
+            .serialize_preserving_full(dir.path(), "plan", 1)
+            .unwrap();
         assert!(serialized.len() < MAX_INLINE_JSON_BYTES);
         let path = res.full_json_path.as_ref().expect("full_json_path set");
         let full_disk: Value =

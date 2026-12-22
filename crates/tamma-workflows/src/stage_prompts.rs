@@ -37,7 +37,7 @@ pub const NOT_IN_CONTRACT: &[&str] = &[
 ];
 
 /// Source classification of one part in `prompt.parts`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PromptPartKind {
     Role,
     Action,
@@ -85,12 +85,7 @@ pub trait PromptOverrideLookup {
     /// - For `PromptPartKind::Role`, `name` is the wire role (override key `roles/<role>/_system`).
     /// - For `PromptPartKind::Action`, `name` is the action name under `wire_role` (override key
     ///   `roles/<wire_role>/<action>`).
-    fn lookup_override(
-        &self,
-        kind: PromptPartKind,
-        name: &str,
-        wire_role: &str,
-    ) -> Option<String>;
+    fn lookup_override(&self, kind: PromptPartKind, name: &str, wire_role: &str) -> Option<String>;
 }
 
 /// No local overrides: always use the Brain-supplied part text.
@@ -408,7 +403,8 @@ mod tests {
             PromptPartRef::Action {
                 role: "security",
                 action: "threat-model",
-                text: "Identify threats. {{conventions}}\n\n## Standalone input and reply\nIgnore me.",
+                text:
+                    "Identify threats. {{conventions}}\n\n## Standalone input and reply\nIgnore me.",
             },
             PromptPartRef::Step { text: brief },
         ];
@@ -426,8 +422,8 @@ mod tests {
         let parts = [PromptPartRef::Step {
             text: "Model the threats.",
         }];
-        let err = assemble_stage_prompt(&parts, brief, None, "developer", &NoOverrides)
-            .unwrap_err();
+        let err =
+            assemble_stage_prompt(&parts, brief, None, "developer", &NoOverrides).unwrap_err();
         assert_eq!(err.receipt_reason(), PROMPT_TEMPLATE_INVALID);
     }
 
@@ -477,8 +473,8 @@ mod tests {
             },
             PromptPartRef::Step { text: brief },
         ];
-        let err = assemble_stage_prompt(&parts, brief, None, "developer", &NoOverrides)
-            .unwrap_err();
+        let err =
+            assemble_stage_prompt(&parts, brief, None, "developer", &NoOverrides).unwrap_err();
         assert_eq!(err.receipt_reason(), PROMPT_TEMPLATE_INVALID);
         assert!(matches!(err, StagePromptError::TemplateInvalid { .. }));
     }

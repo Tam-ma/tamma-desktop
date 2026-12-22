@@ -86,7 +86,10 @@ fn flow_store_downloads_verifies_and_prunes_r2_prompts() {
     assert_eq!(chosen.wanted_prompts.len(), 1);
     let wanted = &chosen.wanted_prompts[0];
     assert_eq!(wanted.key, "developer/implement-feature");
-    assert!(chosen.prompts.downloading.contains("developer/implement-feature"));
+    assert!(chosen
+        .prompts
+        .downloading
+        .contains("developer/implement-feature"));
 
     // Wrong bytes are refused loudly.
     assert_eq!(
@@ -146,7 +149,8 @@ fn assert_three_step_result_cases_for_driver(driver_name: &str, reader_has_file_
     }
 
     // 2. Broken JSON fails with `InvalidJson` and yields a clear repair prompt.
-    let broken = format!("Here is my result for {driver_name}:\n{{\"status\": \"done\", \"summary\": ");
+    let broken =
+        format!("Here is my result for {driver_name}:\n{{\"status\": \"done\", \"summary\": ");
     let err = parse_and_materialize(&broken, &ctx).unwrap_err();
     assert!(
         matches!(err, StepResultError::InvalidJson(_)),

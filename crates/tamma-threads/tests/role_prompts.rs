@@ -440,7 +440,10 @@ fn every_stage_resolves_a_role_action_prompt() {
         assert!(!p.system_fallback, "{stage}: {role}/{action}");
         let text = role_prompts::render(&l, entry.role, entry.action).unwrap();
         assert!(!text.contains("{{"), "{stage}: every placeholder is filled");
-        assert!(!text.starts_with("---"), "{stage}: front matter is stripped");
+        assert!(
+            !text.starts_with("---"),
+            "{stage}: front matter is stripped"
+        );
     }
     for entry in STAGE_PROMPTS {
         assert!(role_prompts::resolve(&l, entry.role, entry.action).is_ok());

@@ -192,14 +192,16 @@ impl Threads {
     /// with no backing R2 store entry.
     fn prompt_entry(&self, repo: Option<&Path>, role: &str, action: &str) -> Result<Value> {
         let layers = self.prompt_layers(repo)?;
-        Ok(role_prompts::entry(&layers, role, action).unwrap_or_else(|| {
-            json!({
-                "role": role,
-                "action": action,
-                "key": role_prompts::key(role, action),
-                "reset": true,
-            })
-        }))
+        Ok(
+            role_prompts::entry(&layers, role, action).unwrap_or_else(|| {
+                json!({
+                    "role": role,
+                    "action": action,
+                    "key": role_prompts::key(role, action),
+                    "reset": true,
+                })
+            }),
+        )
     }
 
     pub(crate) fn config_prompts(&self, raw: Value) -> Result<Value> {

@@ -315,10 +315,7 @@ impl Threads {
 
     /// Updates the verified R2 prompt store snapshot backing Settings and local prompt resolution.
     pub fn set_store_prompts(&self, loaded: tamma_workflows::flow_store::LoadedPrompts) {
-        *self
-            .store_prompts
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Arc::new(loaded);
+        *self.store_prompts.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(loaded);
     }
 
     /// Current verified R2 prompt store snapshot.

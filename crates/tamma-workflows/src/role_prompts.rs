@@ -250,6 +250,11 @@ mod tests {
     use crate::ports::{AgentRequest, ImplementPhase, ImplementRequest};
     use crate::requirements::{policy, stages as req};
 
+    /// A sample cell in the surveyed form: guidance, the intro, one fenced reply example, rules.
+    fn sample(guidance: &str, example: &str, rules: &str) -> String {
+        format!("{guidance}\nReply with one JSON object:\n```json\n{example}\n```\n{rules}")
+    }
+
     /// Synthetic sample prompt cell used in unit tests (real prompts come from the R2 store or
     /// Engine 13 `prompt.parts`, never vendored files).
     fn pinned(role: &str, action: &str) -> String {
@@ -267,7 +272,7 @@ Reply with one JSON object:\n\
   \"issues\": []\n\
 }\n\
 ```\n\
-Decision: `REQUEST_CHANGES` when any blocking or major defect exists. When you find nothing, return `\"issues\": []`.\n"
+Decision: `REQUEST_CHANGES` when any blocking or major defect exists. When you find nothing, return `\"issues\": []` and say in `summary.text` what you checked.\n"
                 .to_owned(),
             ("developer", "plan-implementation") => "\
 Plan the implementation clearly.\n\
@@ -281,6 +286,76 @@ Reply with one JSON object:\n\
 ```\n\
 Keep every task atomic and testable.\n"
                 .to_owned(),
+            // The cells below carry the upstream sentences and layouts their tests check, so
+            // composition is tested against the same forms the store's prompts take.
+            ("senior_developer", "plan-review") => sample(
+                "Review the plan.\nWhen you find nothing, return `\"issues\": []` with `approve`.\n",
+                "{\"decision\": \"approve\", \"issues\": []}",
+                "",
+            ),
+            ("developer", "self-review") => sample(
+                "Review your own change.\nWhen you find nothing, return `\"issues\": []`.\n",
+                "{\"issues\": []}",
+                "",
+            ),
+            ("architect", "plan-system-design") => sample(
+                "Plan the work as tasks. Each task has a `kind` and a `testing` note.\n- `code`: a change to behaviour.\n- `investigation`: a research spike that ends in findings, not code.\n",
+                "{\"tasks\": [{\"id\": \"T1\", \"kind\": \"code\", \"description\": \"x\", \"testing\": \"y\"}]}",
+                "",
+            ),
+            ("product_owner", "triage-intake") => sample(
+                "Triage the intake and pick its `automation` level.\n",
+                "{\"kind\": \"feature\", \"split\": false, \"splitReason\": \"\"}",
+                "`split` is `true` only when the work has two or more parts that ship apart.\n",
+            ),
+            ("tester", "write-tests") => sample(
+                "Write tests for the task before the code.\n",
+                "{\"testCases\": [{\"id\": \"TC-1\", \"taskId\": \"T1\", \"behavior\": \"x\", \"testCode\": \"\"}]}",
+                "Each of `testCases` names its `taskId`, and its `testCode` is the full test.\n",
+            ),
+            ("devops", "collect-telemetry") => sample(
+                "Collect the telemetry around the symptom.\n",
+                "{\"telemetry\": \"available\", \"evidence\": []}",
+                "`telemetry` is `available`, `missing` or `unredacted`.\n",
+            ),
+            ("tester", "verify-acceptance") => sample(
+                "Judge each criterion.\nThe reply uses the review verdict JSON with these meanings:\n- one `issues` entry per criterion;\n- `severity` is `met`, `unmet` or `untested`;\n- `summary.decision` is `APPROVE` only when every criterion is `met`.\n",
+                "{\"issues\": [], \"summary\": {\"decision\": \"APPROVE\", \"text\": \"\"}}",
+                "",
+            ),
+            ("tester", "write-regression-test") => "\
+Write a regression test that reproduces the defect. Do not fix the defect.\n\
+\n\
+Write the test with your file-editing tools and run it. When you work in a checkout, also write `.tamma/report.json` as JSON and nothing else:\n\
+```json\n\
+{\"reproduced\": true, \"how\": \"the test and its command\"}\n\
+```\n\
+`reproduced` is a boolean, and it is `true` only when the test ran and failed.\n"
+                .to_owned(),
+            ("developer", "resolve-conflicts") => "\
+Finish the merge. Mark a file you are not sure about `unsure`.\n\
+\n\
+Write your report to `.tamma/conflicts.json`, with one entry for every conflicted file:\n\
+\n\
+```json\n\
+{\"files\": [{\"path\": \"src/a.cs\", \"status\": \"resolved\"}]}\n\
+```\n\
+\n\
+`status` is `resolved` or `unsure`.\n"
+                .to_owned(),
+            ("product_owner", "analyze-assessment-response") => "\
+Evaluate the developer's answers.\n\
+\n\
+Reply with one JSON object of this shape:\n\
+{\"status\":\"Correct|Partial|Incorrect\",\"confidence\":0.0}\n\
+\n\
+`confidence` is a decimal from 0.0 to 1.0.\n"
+                .to_owned(),
+            ("product_owner", "define-acceptance-criteria") => sample(
+                "Write the acceptance criteria. Every criterion carries `\"verifiable\": true`.\n",
+                "{\"criteria\": [{\"id\": \"AC-1\", \"verifiable\": true}]}",
+                "",
+            ),
             _ => format!(
                 "Sample guidance for {role}/{action}.\n\
 \n\

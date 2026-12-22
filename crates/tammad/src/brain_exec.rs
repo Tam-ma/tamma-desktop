@@ -635,7 +635,7 @@ Return a JSON object with:
                 workflow_step: true,
                 ..permissions.turn_policy(access.scratch_dir.clone())
             },
-            cwd: Some(cwd),
+            cwd: Some(cwd.clone()),
             workflow_id,
             input: input.to_string(),
             project_id: self.workflow.as_ref().map(|wf| wf.project_id.clone()),
@@ -2398,7 +2398,14 @@ impl ExactCallExecutor for DaemonExecutor {
             })
             .to_string()
         };
-        let _ = w.keep_cloud_output(wf, parent_run_id, "subworkflow", stage_id, step_seq, &payload);
+        let _ = w.keep_cloud_output(
+            wf,
+            parent_run_id,
+            "subworkflow",
+            stage_id,
+            step_seq,
+            &payload,
+        );
     }
 }
 
@@ -2474,9 +2481,11 @@ impl DaemonExecutor {
         let Ok(obj_val) = tamma_workflows::step_result::extract_json_object(raw_text) else {
             return Ok(None);
         };
-        let is_envelope = obj_val.get("status").and_then(Value::as_str).is_some_and(|s| {
-            matches!(s, "done" | "needs_revision" | "blocked" | "failed")
-        }) && obj_val.get("summary").and_then(Value::as_str).is_some();
+        let is_envelope = obj_val
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "done" | "needs_revision" | "blocked" | "failed"))
+            && obj_val.get("summary").and_then(Value::as_str).is_some();
         if !is_envelope {
             return Ok(None);
         }
@@ -7356,8 +7365,8 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
-        },
-        prompt: None,
+            prompt: None,
+        }
     }
 
     /// What failed before delivery shows only under the Brain's `done_checks_failed` question.

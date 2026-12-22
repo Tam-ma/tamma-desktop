@@ -198,6 +198,9 @@ impl Faults {
     }
 }
 
+/// Called with the prompts each time [`Workflows::set_store_prompts`] replaces the cache.
+pub type StorePromptsHook = Arc<dyn Fn(crate::flow_store::LoadedPrompts) + Send + Sync>;
+
 /// Construction parameters.
 #[derive(Debug, Clone)]
 pub struct WorkflowsConfig {
@@ -475,8 +478,7 @@ pub struct WorkflowState {
     /// Verified prompts loaded from the R2 flow/prompt store ([`Self::set_store_prompts`]).
     pub(crate) store_prompts: Mutex<Arc<crate::flow_store::LoadedPrompts>>,
     /// Listener notified whenever [`Self::set_store_prompts`] updates the R2 prompt cache.
-    pub(crate) store_prompts_hook:
-        Mutex<Option<Arc<dyn Fn(crate::flow_store::LoadedPrompts) + Send + Sync>>>,
+    pub(crate) store_prompts_hook: Mutex<Option<StorePromptsHook>>,
     /// The shared flows (id, version) already reported off by this process: said once each.
     pub(crate) shared_flows_reported_off:
         Mutex<std::collections::BTreeSet<(String, Option<String>)>>,
@@ -767,10 +769,7 @@ impl Workflows {
 
     /// Registers a listener invoked whenever [`Self::set_store_prompts`] updates the prompt cache
     /// (also immediately invoked with the current snapshot).
-    pub fn on_store_prompts(
-        &self,
-        hook: Arc<dyn Fn(crate::flow_store::LoadedPrompts) + Send + Sync>,
-    ) {
+    pub fn on_store_prompts(&self, hook: StorePromptsHook) {
         let current = (*lock(&self.store_prompts)).as_ref().clone();
         *lock(&self.store_prompts_hook) = Some(hook.clone());
         hook(current);
