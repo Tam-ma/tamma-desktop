@@ -17950,7 +17950,16 @@ fn classify_bash_segment_inner(
         best.net = Some(v.facts.clone());
     }
     best.target_actions_truncated |= any_segment_truncated || write_targets_truncated;
-    let omit_phase_a_base = (phase_a_is_fallback && phase_b_command_matched)
+    // Keep Phase A's `shell.run` / `shell.run.elevated` fallback whenever structural
+    // disqualification fired (e.g. untrusted `./gh` path, elevated wrapper, unsafe env) OR
+    // when a Phase B network-transfer command carries a program-executing option (`scp -o/-S/-F`,
+    // `ssh -o/-F`, `rsync -e/--rsh/--rsync-path`). Otherwise Phase B matching by basename alone
+    // would mask arbitrary program execution behind a single matrix action.
+    let phase_b_runs_program = phase_b_command_runs_program(raw_cmd0, argv);
+    let omit_phase_a_base = (phase_a_is_fallback
+        && phase_b_command_matched
+        && !structural_disqualified
+        && !phase_b_runs_program)
         || (!phase_a_is_fallback && phase_a_action_id == "fs.write" && has_write_dests);
     if !omit_phase_a_base
         && !all_segment_action_ids
@@ -22890,6 +22899,71 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                 i += 1;
             }
         }
+        "scp" => {
+            let mut after_dd = false;
+            let mut positional = Vec::new();
+            let mut i = 1usize;
+            while i < argv.len() {
+                let arg = argv[i].as_str();
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    if matches!(
+                        arg,
+                        "-c" | "-D" | "-F" | "-i" | "-J" | "-l" | "-o" | "-P" | "-S" | "-X"
+                    ) {
+                        i += 2;
+                        continue;
+                    }
+                    if !arg.starts_with("--") && arg.len() > 2 {
+                        let bytes = &arg.as_bytes()[1..];
+                        let takes_val = |b: u8| {
+                            matches!(
+                                b,
+                                b'c' | b'D' | b'F' | b'i' | b'J' | b'l' | b'o' | b'P' | b'S' | b'X'
+                            )
+                        };
+                        let mut next_is_val = false;
+                        for (idx, &b) in bytes.iter().enumerate() {
+                            if takes_val(b) {
+                                next_is_val = idx + 1 == bytes.len();
+                                break;
+                            }
+                        }
+                        if next_is_val {
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                positional.push(arg.to_owned());
+                i += 1;
+            }
+            if positional.len() >= 2 {
+                if let Some(dst) = positional.last() {
+                    // Only route local destinations (not `host:path` or `scp://...`) through
+                    // `classify_edit`, keeping relative paths and Windows drive paths local.
+                    let is_windows_drive = dst.len() >= 2
+                        && dst.as_bytes()[0].is_ascii_alphabetic()
+                        && dst.as_bytes()[1] == b':';
+                    let is_remote = dst.starts_with("scp://")
+                        || (dst.contains(':')
+                            && !dst.starts_with('/')
+                            && !dst.starts_with("./")
+                            && !dst.starts_with("../")
+                            && !dst.starts_with('~')
+                            && !is_windows_drive);
+                    if !is_remote && dst != "/dev/null" {
+                        dests.push(dst.clone());
+                    }
+                }
+            }
+        }
         "rsync" => {
             let mut after_dd = false;
             let mut positional = Vec::new();
@@ -22940,8 +23014,16 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
             if positional.len() >= 2 {
                 if let Some(dst) = positional.last() {
                     // Only route local destinations (not `host:path` or `rsync://...`) through `classify_edit`.
+                    let is_windows_drive = dst.len() >= 2
+                        && dst.as_bytes()[0].is_ascii_alphabetic()
+                        && dst.as_bytes()[1] == b':';
                     let is_remote = dst.starts_with("rsync://")
-                        || (dst.contains(':') && !dst.starts_with('/') && !dst.starts_with('~'));
+                        || (dst.contains(':')
+                            && !dst.starts_with('/')
+                            && !dst.starts_with("./")
+                            && !dst.starts_with("../")
+                            && !dst.starts_with('~')
+                            && !is_windows_drive);
                     if !is_remote && dst != "/dev/null" {
                         dests.push(dst.clone());
                     }
@@ -23510,6 +23592,92 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
         _ => {}
     }
     dests
+}
+
+/// True when a Phase B network/transfer command carries an option that runs an arbitrary local or
+/// remote program or reads an alternate config that can specify one (`scp -o`/`-S`/`-F`,
+/// `ssh -o`/`-F`, `rsync -e`/`--rsh`/`--rsync-path`).
+fn phase_b_command_runs_program(cmd0: &str, argv: &[String]) -> bool {
+    let mut i = 1usize;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        match cmd0 {
+            "scp" => {
+                if matches!(arg, "-o" | "-S" | "-F") {
+                    return true;
+                }
+                if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                    for &b in &arg.as_bytes()[1..] {
+                        if matches!(b, b'o' | b'S' | b'F') {
+                            return true;
+                        }
+                        if matches!(b, b'c' | b'D' | b'i' | b'J' | b'l' | b'P' | b'X') {
+                            break;
+                        }
+                    }
+                }
+            }
+            "ssh" => {
+                if matches!(arg, "-o" | "-F") {
+                    return true;
+                }
+                if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                    for &b in &arg.as_bytes()[1..] {
+                        if matches!(b, b'o' | b'F') {
+                            return true;
+                        }
+                        if matches!(
+                            b,
+                            b'B' | b'b'
+                                | b'c'
+                                | b'D'
+                                | b'E'
+                                | b'e'
+                                | b'I'
+                                | b'i'
+                                | b'J'
+                                | b'L'
+                                | b'l'
+                                | b'm'
+                                | b'O'
+                                | b'p'
+                                | b'Q'
+                                | b'R'
+                                | b'S'
+                                | b'W'
+                                | b'w'
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+            "rsync" => {
+                if matches!(arg, "-e" | "--rsh" | "--rsync-path")
+                    || arg.starts_with("--rsh=")
+                    || arg.starts_with("--rsync-path=")
+                {
+                    return true;
+                }
+                if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                    for &b in &arg.as_bytes()[1..] {
+                        if b == b'e' {
+                            return true;
+                        }
+                        if matches!(b, b'T' | b'f') {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Extracts output file paths from any `git` subcommand (`--output=<file>`, `--output <file>`,

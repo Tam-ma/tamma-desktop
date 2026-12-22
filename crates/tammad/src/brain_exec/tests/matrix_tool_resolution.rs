@@ -1500,6 +1500,104 @@ async fn r2_multi_target_write_brace_edit_and_truncated_redirects_fail_closed() 
         ),
         "R2e: GIT_PAGER='node x.js' git log must be denied on fs_write_git_hooks + git_read step"
     );
+
+    // R2f: Untrusted local path (`./gh release create v1`) must NOT drop Phase A's `shell.run`
+    // fallback when Phase B matches on basename (`git.release.publish`).
+    let rel_perms = TurnPermissions::for_call(
+        Role::Developer,
+        &tools(&["fs_write", "git_release_publish"]),
+    )
+    .expect("perms resolve");
+    let rel_handler = Arc::new(BrainStepApprovals {
+        step: "r2-untrusted-path".into(),
+        role: Role::Developer,
+        in_worktree: true,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 95,
+            worktree_edits: rel_perms.write,
+            allowed_matrix_actions: rel_perms.allowed_matrix_actions.clone(),
+            matrix_write_only: rel_perms.write && !rel_perms.harness_write,
+            allow_mutating_matrix_shell: true,
+            sandbox_verified: true,
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        },
+        scope: Some(repo_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: {
+            let c = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
+            c.arm_for_tests();
+            c
+        },
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
+        step_scope: StepToolScope::from_permissions(&rel_perms),
+    });
+    let rel_exec = TurnExecutionContext::default().with_approvals(rel_handler);
+    assert!(
+        matches!(
+            tool_allowlist::decide(
+                &rel_exec,
+                Some(rel_perms.tools.as_slice()),
+                Some(&repo_root),
+                &bash_req("local-gh", "./gh release create v1"),
+            ),
+            ApprovalDecision::Deny { .. }
+        ),
+        "R2f: ./gh release create v1 must be denied on fs_write + git_release_publish step"
+    );
+
+    // R2g: `scp` local write (`scp host:x src/lib.rs`) and program-executing options
+    // (`scp -o ProxyCommand=...`, `rsync -e ...`) must be denied on `["net_request_send"]`.
+    let net_perms =
+        TurnPermissions::for_call(Role::Developer, &tools(&["net_request_send"])).expect("net");
+    let net_handler = Arc::new(BrainStepApprovals {
+        step: "r2-scp-rsync".into(),
+        role: Role::Developer,
+        in_worktree: true,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 95,
+            worktree_edits: false,
+            allowed_matrix_actions: net_perms.allowed_matrix_actions.clone(),
+            allow_mutating_matrix_shell: true,
+            sandbox_verified: true,
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        },
+        scope: Some(repo_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: {
+            let c = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
+            c.arm_for_tests();
+            c
+        },
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
+        step_scope: StepToolScope::from_permissions(&net_perms),
+    });
+    let net_exec = TurnExecutionContext::default().with_approvals(net_handler);
+    for (label, cmd) in [
+        ("scp-local-dst", "scp host:x src/lib.rs"),
+        ("scp-proxy-cmd", "scp -o ProxyCommand='sh -c id' a h:"),
+        ("rsync-rsh", "rsync -e 'sh -c id' a h:b"),
+    ] {
+        let dec = tool_allowlist::decide(
+            &net_exec,
+            Some(net_perms.tools.as_slice()),
+            Some(&repo_root),
+            &bash_req(label, cmd),
+        );
+        assert!(
+            matches!(dec, ApprovalDecision::Deny { .. }),
+            "R2g ({label}): '{cmd}' must be denied on net_request_send step, got {dec:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1644,4 +1742,70 @@ async fn r3_code_executing_matrix_shell_actions_require_managed_worktree_and_s1_
             .contains("matrix-scoped shell commands"),
         "S1b: dial 60 env note must not say deps_add (raised to 85) runs automatically:\n{deps_note}"
     );
+
+    // S2: A reviewer step with `test_run` must NOT clear `delivery.verified` (it only runs tests,
+    // without mutating the worktree), whereas a non-developer step with a tree-mutating matrix
+    // action like `git_commit` MUST clear `delivery.verified` and `delivery.approved`.
+    {
+        let (exec, _checkout) = w.executor_without_worktree();
+        {
+            let mut delivery = exec.delivery.lock().unwrap();
+            delivery.verified = true;
+            delivery.approved = true;
+        }
+        w.account
+            .next_turn_from(|_| reply(r#"{"verdict":"approve","issues":[]}"#.to_owned()));
+        let review_test_dir = step_directive(
+            "s2-review-test",
+            1,
+            "review",
+            Role::Reviewer,
+            &["read", "test_run"],
+            "## review\nCheck tests.",
+        );
+        let out = tokio::task::block_in_place(|| {
+            exec.execute(
+                &StepContext {
+                    run_id: "run-s2-review",
+                    depth: 0,
+                    directive: &review_test_dir,
+                    cancel: &cancel,
+                },
+                &review_test_dir.exact_calls[0],
+            )
+        });
+        assert_eq!(out.status, CallStatus::Succeeded, "note: {:?}", out.note);
+        assert!(
+            exec.delivery.lock().unwrap().verified,
+            "S2: reviewer step with test_run must preserve delivery.verified"
+        );
+
+        w.account
+            .next_turn_from(|_| reply("Mutated tree in non-dev step.".to_owned()));
+        let mutating_dir = step_directive(
+            "s2-mutating-commit",
+            2,
+            "clarify",
+            Role::Architect,
+            &["read", "git_commit"],
+            "## clarify\nCommit.",
+        );
+        let out2 = tokio::task::block_in_place(|| {
+            exec.execute(
+                &StepContext {
+                    run_id: "run-s2-review",
+                    depth: 0,
+                    directive: &mutating_dir,
+                    cancel: &cancel,
+                },
+                &mutating_dir.exact_calls[0],
+            )
+        });
+        assert_eq!(out2.status, CallStatus::Succeeded, "note: {:?}", out2.note);
+        let d = exec.delivery.lock().unwrap();
+        assert!(
+            !d.verified && !d.approved,
+            "S2: step with mutating git_commit must clear delivery.verified and delivery.approved"
+        );
+    }
 }
