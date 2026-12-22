@@ -24,6 +24,10 @@ use crate::events::ev;
 
 /// Stable code of a turn that would run without a needed input.
 pub const INPUT_MISSING: &str = "WORKFLOW.INPUT.MISSING";
+/// Stable code when the Brain gateway holds back a workflow (`WORKFLOW.NOT_AVAILABLE`).
+pub const WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
+/// Plain message shown when a requested workflow is held back (`WORKFLOW.NOT_AVAILABLE`).
+pub const WORKFLOW_NOT_AVAILABLE_MESSAGE: &str = "This flow is not available yet.";
 /// The event that describes one turn's input set.
 pub const EVENT: &str = "WORKFLOW.INPUTS.RECORDED";
 

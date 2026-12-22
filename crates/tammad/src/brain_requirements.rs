@@ -36,6 +36,10 @@ pub(crate) fn remote_error(e: BrainClientError) -> WorkflowError {
         BrainClientError::KeychainUnavailable => {
             "Unlock the keychain: Tamma AI keeps its sign-in and device key there."
         }
+        BrainClientError::Api {
+            code: Some(ErrorCode::WorkflowNotAvailable),
+            ..
+        } => tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE,
         _ => "Tamma AI could not take this step. Tamma tries again.",
     };
     WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, message)
@@ -583,6 +587,18 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(decision(d), ReqDecision::Halt { code, .. } if code == "cancelled"));
+    }
+
+    #[test]
+    fn remote_error_maps_workflow_not_available_to_plain_copy() {
+        let err = remote_error(BrainClientError::Api {
+            status: 409,
+            code: Some(ErrorCode::WorkflowNotAvailable),
+            message: "internal hold reason must not leak".into(),
+            retry_after_ms: None,
+        });
+        assert_eq!(err.stable_code(), Some("WORKFLOW.NOT_AVAILABLE"));
+        assert_eq!(err.message, "This flow is not available yet.");
     }
     #[tokio::test]
     async fn a_failed_backend_task_propagates_its_error_and_leaves_the_runtime_usable() {

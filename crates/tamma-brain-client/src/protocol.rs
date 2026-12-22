@@ -1722,6 +1722,8 @@ pub enum ErrorCode {
     EntitlementTammaAiRequired,
     #[serde(rename = "WORKFLOW.VERSION_RETIRED")]
     WorkflowVersionRetired,
+    #[serde(rename = "WORKFLOW.NOT_AVAILABLE")]
+    WorkflowNotAvailable,
     #[serde(rename = "CELL.POOL_MISMATCH")]
     CellPoolMismatch,
     #[serde(rename = "CELL.UNAVAILABLE")]
@@ -1752,6 +1754,7 @@ impl ErrorCode {
             ErrorCode::Unavailable => "unavailable",
             ErrorCode::EntitlementTammaAiRequired => "ENTITLEMENT.TAMMA_AI_REQUIRED",
             ErrorCode::WorkflowVersionRetired => "WORKFLOW.VERSION_RETIRED",
+            ErrorCode::WorkflowNotAvailable => "WORKFLOW.NOT_AVAILABLE",
             ErrorCode::CellPoolMismatch => "CELL.POOL_MISMATCH",
             ErrorCode::CellUnavailable => "CELL.UNAVAILABLE",
             ErrorCode::CellUpstreamError => "CELL.UPSTREAM_ERROR",
@@ -1893,6 +1896,7 @@ mod tests {
         for code in [
             ErrorCode::EntitlementTammaAiRequired,
             ErrorCode::WorkflowVersionRetired,
+            ErrorCode::WorkflowNotAvailable,
             ErrorCode::CellPoolMismatch,
             ErrorCode::CellUnavailable,
             ErrorCode::CellUpstreamError,

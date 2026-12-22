@@ -2255,7 +2255,13 @@ fn head_oid(root: &std::path::Path) -> Option<String> {
 pub(crate) fn workflow_error(
     e: tamma_brain_client::BrainClientError,
 ) -> tamma_workflows::WorkflowError {
-    workflow_error_with_message(&e.stable_code(), &e.to_string())
+    let message = match e.code() {
+        Some(tamma_brain_client::protocol::ErrorCode::WorkflowNotAvailable) => {
+            tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE.to_owned()
+        }
+        _ => e.to_string(),
+    };
+    workflow_error_with_message(&e.stable_code(), &message)
 }
 
 fn workflow_error_code(code: &str) -> tamma_workflows::WorkflowError {
@@ -2264,6 +2270,9 @@ fn workflow_error_code(code: &str) -> tamma_workflows::WorkflowError {
             tamma_brain_client::BrainClientError::RestrictionsUnenforced.to_string()
         }
         "BRAIN.NO_WORKSPACE" => tamma_brain_client::BrainClientError::NoWorkspace.to_string(),
+        tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE => {
+            tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE.to_owned()
+        }
         _ => "Tamma AI".to_owned(),
     };
     workflow_error_with_message(code, &message)

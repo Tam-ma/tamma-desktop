@@ -319,6 +319,33 @@ async fn structured_brain_errors_map_to_run_states() {
     assert_eq!(e.stable_code(), "ENTITLEMENT.TAMMA_AI_REQUIRED");
     assert_eq!(e.http_status(), Some(403));
 
+    // Held-back workflow: refused on start with WORKFLOW.NOT_AVAILABLE, never falls back.
+    let starts_before = mock
+        .requests()
+        .iter()
+        .filter(|(p, _)| p == "/v1/workflows/start")
+        .count();
+    mock.inject("/v1/workflows/start", 409, ErrorCode::WorkflowNotAvailable);
+    let e = svc
+        .run_start(start_params("simple.v1", true))
+        .await
+        .unwrap_err();
+    assert_eq!(e.stable_code(), "WORKFLOW.NOT_AVAILABLE");
+    assert_eq!(e.http_status(), Some(409));
+    assert_eq!(e.code(), Some(ErrorCode::WorkflowNotAvailable));
+    assert!(!e.is_transient());
+    // MockBrain returns the injected error before recording in `requests()`, so a fallback
+    // retry or second workflow start would have incremented `starts_after`.
+    let starts_after = mock
+        .requests()
+        .iter()
+        .filter(|(p, _)| p == "/v1/workflows/start")
+        .count();
+    assert_eq!(
+        starts_after, starts_before,
+        "held-back workflow must fail without falling back to another flow"
+    );
+
     // 410: the pinned workflow version was retired mid-run.
     mock.inject(
         "/v1/workflows/next-step",
