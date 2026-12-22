@@ -235,7 +235,7 @@ const SAMPLE_CHECK: &str = r#"{
      "params": {"top_processes": 1, "volumes": ["tamma_home"], "read_timeout_ms": 1000,
                 "cpu_window_ms": 60000}},
     {"kind": "action", "stage_id": "judge", "action": "load.judge",
-     "params": {"max_load_per_cpu": 4, "max_cpu_percent": 90, "min_free_memory_mb": 1024, "min_free_disk_mb": 1,
+     "params": {"max_load_per_cpu": 4, "max_cpu_percent": 90, "min_free_memory_mb": 1024, "min_free_disk_mb": 1024,
                 "max_heavy_steps": 4,
                 "heavy": {"test_run": {"max": 4}, "build": {"max": 4},
                           "mutation_run": {"max": 4}, "browser": {"max": 4}},
