@@ -534,6 +534,10 @@ pub struct Facts {
     /// The newest [`StepResult`] of each stage that wrote no document, by stage id.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub step_results: std::collections::BTreeMap<String, StepResult>,
+    /// Every issue this run filed or reused, in the order filed (the run result's
+    /// `filed_issues`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filed_issues: Vec<super::receipt::FiledIssue>,
     /// The tail of Desktop's last test run (local; the next prompt and a debug hand-off read it).
     #[serde(default)]
     pub last_test_output: Option<String>,

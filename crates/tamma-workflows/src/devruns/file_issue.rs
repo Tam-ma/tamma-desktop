@@ -92,6 +92,48 @@ pub fn receipt_of(filing: Filing) -> StepReceipt {
     }
 }
 
+/// A filing that names where it went: a positive issue number or a document location.
+pub fn is_filed(f: &FiledIssue) -> bool {
+    f.number > 0 || f.doc_location != "none"
+}
+
+/// The result a filing keeps for later steps, as the issue cycle keeps it:
+/// `{status, summary, data: {filed_issue}}`. Never `done` without a number or a document
+/// location.
+pub fn stage_result(r: &StepReceipt) -> serde_json::Value {
+    match r.filed_issue.as_ref() {
+        Some(f) if is_filed(f) => serde_json::json!({
+            "status": "done",
+            "summary": if f.reused {
+                format!("Reused existing issue #{}.", f.number)
+            } else {
+                format!("Filed issue #{}.", f.number)
+            },
+            "data": {"filed_issue": f},
+            "files": [],
+        }),
+        Some(_) => serde_json::json!({
+            "status": "failed",
+            "summary": "Issue filing returned neither an issue number nor a document location.",
+            "data": {},
+            "files": [],
+        }),
+        None => serde_json::json!({
+            "status": match r.action_outcome {
+                Some(ActionOutcome::NeedsApproval) => "needs_approval",
+                _ => match r.status {
+                    Status::Succeeded => "succeeded",
+                    Status::Blocked => "blocked",
+                    _ => "failed",
+                },
+            },
+            "summary": r.notes.clone().unwrap_or_default(),
+            "data": {},
+            "files": [],
+        }),
+    }
+}
+
 impl Workflows {
     pub(super) fn devrun_file_issue(&self, row: &DevRunRow) -> Result<StepReceipt> {
         let Some(issue) = lock(&self.dev_file_issues).get(&row.run_id).cloned() else {

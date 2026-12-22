@@ -85,7 +85,7 @@ pub(super) fn persist_local_filing(
                 "reused": reused,
                 "doc_location": doc_location,
             });
-            let _ = w.record_cloud_filed_issue(wf, entry.clone());
+            let _ = w.record_cloud_filed_issue(wf, run_id, entry.clone());
             let summary = if *reused {
                 format!("Reused existing issue #{number}.")
             } else {

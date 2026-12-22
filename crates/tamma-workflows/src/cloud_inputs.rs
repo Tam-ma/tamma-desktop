@@ -17,7 +17,6 @@ use crate::Workflows;
 
 const SCOPE: &str = "cloud.steps";
 const EVICTED_SCOPE: &str = "cloud.steps.evicted";
-const FILED_ISSUES_SCOPE: &str = "cloud.filed_issues";
 const CUT_MARKER: &str = "\n…[cut]";
 /// The definition the issue-cycle steps are checked and recorded against.
 pub const DEFINITION: &str = "desktop-issue-cycle";
@@ -371,33 +370,45 @@ impl Workflows {
     }
 
     /// Appends one successfully filed issue (`{number, url, reused, doc_location}`) to the
-    /// workflow's ordered `filed_issues` list.
+    /// run's result: `outputs.cloud_runs[run_id].filed_issues`, in the order filed.
     pub fn record_cloud_filed_issue(
         &self,
         wf: &WorkflowRow,
+        run_id: &str,
         filed: serde_json::Value,
     ) -> Result<()> {
+        let now = self.now();
         self.tx(|tx| {
-            let mut list: Vec<serde_json::Value> =
-                inputs::kept(tx, FILED_ISSUES_SCOPE, &wf.workflow_id)?
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-            list.push(filed);
-            inputs::keep(
-                tx,
-                FILED_ISSUES_SCOPE,
-                &wf.workflow_id,
-                &serde_json::Value::Array(list),
-            )
+            let mut outputs = crate::engine::load_workflow(tx, &wf.workflow_id)?.outputs;
+            let runs = outputs
+                .entry("cloud_runs".to_owned())
+                .or_insert_with(|| serde_json::json!({}));
+            if !runs.is_object() {
+                *runs = serde_json::json!({});
+            }
+            let run = runs
+                .as_object_mut()
+                .expect("object")
+                .entry(run_id.to_owned())
+                .or_insert_with(|| serde_json::json!({}));
+            if !run.is_object() {
+                *run = serde_json::json!({});
+            }
+            let list = run
+                .as_object_mut()
+                .expect("object")
+                .entry("filed_issues".to_owned())
+                .or_insert_with(|| serde_json::json!([]));
+            if !list.is_array() {
+                *list = serde_json::json!([]);
+            }
+            list.as_array_mut().expect("array").push(filed);
+            tx.execute(
+                "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
+                rusqlite::params![wf.workflow_id, serde_json::to_string(&outputs)?, now],
+            )?;
+            Ok(())
         })
-    }
-
-    /// Returns all issues filed during this workflow run, in the order filed.
-    pub fn cloud_filed_issues(&self, workflow_id: &str) -> Result<Vec<serde_json::Value>> {
-        Ok(self
-            .read(|c| inputs::kept(c, FILED_ISSUES_SCOPE, workflow_id))?
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default())
     }
 
     /// Returns the latest completed local step output for `(run_id, stage_id)` on this workflow.

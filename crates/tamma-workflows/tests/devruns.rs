@@ -13063,6 +13063,15 @@ fn a_file_issue_step_files_once_and_reports_the_issue_without_touching_the_workt
     assert_eq!(fi_step["executor"], "tamma", "{fi_step}");
     assert!(fi_step.get("role").is_none(), "{fi_step}");
     assert!(fi_step.get("brainRole").is_none(), "{fi_step}");
+    // The run's result lists the issue it filed.
+    let run = child_run(&wf, "run-1-coding-fi");
+    let id = run["run_id"].as_str().unwrap();
+    let full = get(&wf, id);
+    assert_eq!(full["summary"]["filed_issues"][0]["number"], n, "{full}");
+    assert_eq!(
+        full["summary"]["filed_issues"][0]["reused"], false,
+        "{full}"
+    );
 }
 
 /// The server's approval wait for a filing (Tam-ma/tamma #745's `ApprovalWait`).
@@ -15425,6 +15434,7 @@ fn coding_sent_back(
     runs: &[(i32, &str)],
     verifies: Vec<Value>,
     reviews: Vec<Value>,
+    first_verify_edits: bool,
 ) -> (Value, Vec<String>) {
     let f = fx();
     let (brains, _) = FakeBrain::pair();
@@ -15436,8 +15446,19 @@ fn coding_sent_back(
     script_coding_design_red(&f.agent);
     agent_green_refactor(&f.agent);
     agent_green_refactor(&f.agent);
-    for v in verifies {
-        f.agent.on(Kind::Coding, coding::VERIFY, v);
+    for (i, v) in verifies.into_iter().enumerate() {
+        if i == 0 && first_verify_edits {
+            // A file the first verify writes changes the code it checks, so it runs the tests
+            // itself instead of reusing green's run.
+            f.agent.on_with_files(
+                Kind::Coding,
+                coding::VERIFY,
+                v,
+                &[("verify-note.txt", "verify ran the tests itself\n")],
+            );
+        } else {
+            f.agent.on(Kind::Coding, coding::VERIFY, v);
+        }
     }
     for r in reviews {
         f.agent.on(Kind::Coding, coding::SELF_REVIEW, r);
@@ -15478,6 +15499,7 @@ fn a_self_review_that_sends_coding_back_reaches_the_next_green_prompt() {
             &[(0, PASS4), (101, RED2)],
             vec![coding_verify_ok(), coding_verify_ok()],
             vec![reject, approve],
+            false,
         );
         assert_eq!(run["status"], "completed", "brain={brain}: {run}");
         assert_eq!(greens.len(), 2, "brain={brain}");
@@ -15496,18 +15518,13 @@ fn a_failed_check_that_sends_coding_back_reaches_the_next_green_prompt() {
     for brain in [false, true] {
         let approve = json!({"status": "succeeded", "review_approved": true,
             "document": "Diff summary: greet added.", "checks": ok_checks_coding(coding::SELF_REVIEW)});
-        // Before red, after red, green, refactor, then verify's run fails.
+        // Before red, after red, green (refactor reuses its run), then verify's own run fails.
         let (run, greens) = coding_sent_back(
             brain,
-            &[
-                (0, PASS4),
-                (101, RED2),
-                (0, PASS4),
-                (0, PASS4),
-                (101, GREEN_FAIL),
-            ],
+            &[(0, PASS4), (101, RED2), (0, PASS4), (101, GREEN_FAIL)],
             vec![coding_verify_ok(), coding_verify_ok()],
             vec![approve],
+            true,
         );
         assert_eq!(run["status"], "completed", "brain={brain}: {run}");
         assert_eq!(greens.len(), 2, "brain={brain}");

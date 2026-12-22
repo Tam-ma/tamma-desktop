@@ -1889,9 +1889,9 @@ impl DaemonExecutor {
     }
 }
 
-/// The local result of a step the app runs itself, kept for later steps' `reads_stages`: a
-/// check gate's outcome with Tamma's own check output, or the issue filed. `None` for a call
-/// whose result is kept elsewhere (a provider turn keeps its reply) or has none to read.
+/// The local result of a check gate, kept for later steps' `reads_stages`: its outcome with
+/// Tamma's own check output. `None` for a call whose result is kept elsewhere (a provider
+/// turn keeps its reply, `file_issue` its filing) or has none to read.
 fn app_step_result(call: &ExactCall, outcome: &CallOutcome, check_output: &str) -> Option<String> {
     let status = match outcome.status {
         CallStatus::Succeeded => "succeeded",
@@ -1907,11 +1907,7 @@ fn app_step_result(call: &ExactCall, outcome: &CallOutcome, check_output: &str) 
             "lint_passed": outcome.lint_passed,
             "checks": check_output,
         }),
-        ExactCall::FileIssue(_) => serde_json::json!({
-            "status": status,
-            "note": outcome.note,
-            "filed_issue": outcome.filed_issue,
-        }),
+        // `file_issue` keeps its own result (`persist_local_filing`).
         _ => return None,
     };
     serde_json::to_string_pretty(&value).ok()

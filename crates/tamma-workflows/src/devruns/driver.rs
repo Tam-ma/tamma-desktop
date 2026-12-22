@@ -1323,6 +1323,9 @@ fn view(conn: &Connection, row: &DevRunRow) -> Result<Value> {
     }
     let children = store::children(conn, &row.run_id)?;
     v["summary"] = summary(row, &facts, &children);
+    if !facts.filed_issues.is_empty() {
+        v["summary"]["filed_issues"] = json!(facts.filed_issues);
+    }
     if let Some(work) = row.work_workflow_id.as_deref() {
         if let Ok(wf) = load_workflow(conn, work) {
             v["work_definition_id"] = json!(wf.definition_id);
@@ -3415,10 +3418,26 @@ impl Workflows {
         // No model turn and no worktree change: the deferred findings are filed.
         if row.stage == super::file_issue::STAGE {
             let receipt = self.devrun_file_issue(row)?;
-            // The filing's result is kept like a turn's, for a later step that reads it.
+            // The filing's result is kept like a turn's, for a later step that reads it, and
+            // an issue filed joins the run's `filed_issues`.
             self.tx(|tx| {
                 let mut facts = store::data(tx, &row.run_id)?.facts;
-                keep_step_result(&mut facts, &row.stage, row.step_seq, &receipt, None);
+                facts.step_results.insert(
+                    row.stage.clone(),
+                    store::StepResult {
+                        step_seq: row.step_seq,
+                        body: super::file_issue::stage_result(&receipt).to_string(),
+                    },
+                );
+                if let Some(f) = receipt
+                    .filed_issue
+                    .as_ref()
+                    .filter(|f| super::file_issue::is_filed(f))
+                {
+                    if !facts.filed_issues.contains(f) {
+                        facts.filed_issues.push(f.clone());
+                    }
+                }
                 store::save_facts(tx, &row.run_id, &facts)
             })?;
             return Ok(Some(receipt));

@@ -63,6 +63,21 @@ impl Home {
         home
     }
 
+    /// Gives every role a `_system` prompt in the person's own prompt layer, as a home that has
+    /// downloaded the prompt store has one for each. Steps whose stage takes a role prompt fail
+    /// without it (no prompts are built into the app).
+    pub fn seed_role_prompts(&self) {
+        for role in tamma_threads::config::role_prompts::KNOWN_WIRE_ROLES {
+            let dir = self.root.path().join("templates/prompts/roles").join(role);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("_system.md"),
+                format!("You are the {role}. Do the step you are given and answer as it asks.\n"),
+            )
+            .unwrap();
+        }
+    }
+
     /// A home whose person has not finished the automation tutorial yet.
     pub fn before_tutorial() -> Self {
         let dir = tempfile::Builder::new().prefix("td").tempdir().unwrap();

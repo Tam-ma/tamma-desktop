@@ -124,4 +124,38 @@ async fn a_file_issue_step_files_in_the_runs_repository_scrubbed_and_reuses_its_
     let other = other.filed_issue.unwrap();
     assert!(!other.reused);
     assert_ne!(other.number, filed.number);
+
+    // Each run's result lists the issues it filed or reused, in order, and the step's local
+    // result carries `data.filed_issue` for a later step that reads it.
+    let wf_id = exec.workflow.as_ref().unwrap().workflow_id.clone();
+    let row = w.wf.workflow_status(json!({"workflow_id": wf_id})).unwrap();
+    let runs = &row["outputs"]["cloud_runs"];
+    let numbers = |run: &str| -> Vec<(u64, bool)> {
+        runs[run]["filed_issues"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{run}: {runs}"))
+            .iter()
+            .map(|f| {
+                (
+                    f["number"].as_u64().unwrap(),
+                    f["reused"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(numbers("run-file-1"), [(filed.number, false)]);
+    assert_eq!(
+        numbers("run-file-2"),
+        [(filed.number, true), (other.number, false)]
+    );
+    let kept =
+        w.wf.cloud_step_output_by_stage(&wf_id, "run-file-1", &directive.stage_id)
+            .unwrap()
+            .unwrap();
+    let kept: serde_json::Value = serde_json::from_str(&kept.text).unwrap();
+    assert_eq!(kept["status"], "done", "{kept}");
+    assert_eq!(
+        kept["data"]["filed_issue"]["number"], filed.number,
+        "{kept}"
+    );
 }
