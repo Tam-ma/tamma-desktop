@@ -24,6 +24,13 @@ use crate::events::ev;
 
 /// Stable code of a turn that would run without a needed input.
 pub const INPUT_MISSING: &str = "WORKFLOW.INPUT.MISSING";
+/// Stable code when a mutating step declared `reads_stages` and an earlier stage has no output.
+pub const STAGE_OUTPUT_MISSING: &str = "WORKFLOW.STAGE_OUTPUT.MISSING";
+/// Stable code when a mutating step declared `reads_stages` and an earlier stage's output was
+/// truncated at the local storage cap.
+pub const STAGE_OUTPUT_TRUNCATED: &str = "WORKFLOW.STAGE_OUTPUT.TRUNCATED";
+/// Stable code when `reads_stages` is malformed (too many entries, duplicate, or self-reference).
+pub const INVALID_READS_STAGES: &str = "WORKFLOW.INPUT.INVALID_READS_STAGES";
 /// Stable code when the Brain gateway holds back a workflow (`WORKFLOW.NOT_AVAILABLE`).
 pub const WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
 /// Plain message shown when a requested workflow is held back (`WORKFLOW.NOT_AVAILABLE`).
@@ -496,6 +503,33 @@ pub struct InputSet {
     /// The Brain step's raw original role (for debugging), when a Brain step drove the turn.
     pub brain_role: Option<String>,
     items: Vec<InputRef>,
+    /// Stage ids declared in `reads_stages` that had no completed local output yet.
+    missing_stages: Vec<String>,
+    /// Stage ids declared in `reads_stages` whose stored local output was truncated at the cap.
+    truncated_stages: Vec<String>,
+    /// True when the step was stopped before running a turn because its required inputs were
+    /// missing, truncated, or malformed.
+    blocked: bool,
+    /// True when `reads_stages` failed validation.
+    invalid_reads_stages: bool,
+}
+
+/// A validated stage id safe to record in `WORKFLOW.INPUTS.RECORDED` (`missing_stages` /
+/// `truncated_stages`). Allows `.` inside stage ids like `triage.mark` while refusing leading/
+/// trailing dots, `..`, slashes, and any non-id character (falling back to [`safe_id`]).
+pub fn safe_stage_id(raw: &str) -> String {
+    let plain = !raw.is_empty()
+        && raw.len() <= 96
+        && !raw.starts_with('.')
+        && !raw.ends_with('.')
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'@' | b'.'));
+    if plain {
+        return raw.to_owned();
+    }
+    safe_id(raw)
 }
 
 /// An input id from a fixed alphabet. An id made only of `[A-Za-z0-9_:@-]` (at most 96
@@ -525,6 +559,10 @@ impl InputSet {
             role: tamma_providers::roles::recorded_role(Some(role)),
             brain_role: None,
             items: Vec::new(),
+            missing_stages: Vec::new(),
+            truncated_stages: Vec::new(),
+            blocked: false,
+            invalid_reads_stages: false,
         }
     }
 
@@ -564,6 +602,45 @@ impl InputSet {
         if present {
             self.add(kind, id);
         }
+    }
+
+    /// Records a `reads_stages` stage id that has no completed local output yet.
+    pub fn mark_missing_stage(&mut self, stage_id: &str) {
+        let id = safe_stage_id(stage_id);
+        if !self.missing_stages.contains(&id) {
+            self.missing_stages.push(id);
+        }
+    }
+
+    /// Records a `reads_stages` stage id whose stored local output was truncated at the cap.
+    pub fn mark_truncated_stage(&mut self, stage_id: &str) {
+        let id = safe_stage_id(stage_id);
+        if !self.truncated_stages.contains(&id) {
+            self.truncated_stages.push(id);
+        }
+    }
+
+    /// Marks this input set as blocked (the step was stopped before running a turn).
+    pub fn mark_blocked(&mut self) {
+        self.blocked = true;
+    }
+
+    /// Marks `reads_stages` as malformed.
+    pub fn mark_invalid_reads_stages(&mut self) {
+        self.invalid_reads_stages = true;
+        self.blocked = true;
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.blocked
+    }
+
+    pub fn missing_stages(&self) -> &[String] {
+        &self.missing_stages
+    }
+
+    pub fn truncated_stages(&self) -> &[String] {
+        &self.truncated_stages
     }
 
     pub fn items(&self) -> &[InputRef] {
@@ -623,6 +700,15 @@ impl InputSet {
         if let Some(brain_role) = self.brain_role.as_deref() {
             payload["brainRole"] = json!(safe_id(brain_role));
         }
+        if !self.missing_stages.is_empty() {
+            payload["missing_stages"] = json!(self.missing_stages);
+        }
+        if !self.truncated_stages.is_empty() {
+            payload["truncated_stages"] = json!(self.truncated_stages);
+        }
+        if self.invalid_reads_stages {
+            payload["invalid_reads_stages"] = json!(true);
+        }
         payload
     }
 }
@@ -646,7 +732,11 @@ pub struct TurnOf<'a> {
 pub fn record(conn: &Connection, turn: TurnOf<'_>, set: &InputSet) -> Result<()> {
     let mut payload = set.payload();
     payload["workflow_id"] = json!(turn.workflow_id);
-    payload["status"] = json!("recorded");
+    payload["status"] = json!(if set.is_blocked() {
+        "blocked"
+    } else {
+        "recorded"
+    });
     payload["definition_id"] = json!(set.workflow);
     payload["turn_id"] = json!(safe_id(turn.turn_id));
     if let Some(ltid) = turn.live_turn_id.filter(|s| !s.is_empty()) {

@@ -240,6 +240,77 @@ async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
     assert_eq!(kids["count"], 2);
 }
 
+/// Runs each call; a verify gate says Tamma is stopping (the machine-load gate closed, #966).
+struct Stopping;
+
+impl ExactCallExecutor for Stopping {
+    fn execute(&self, _ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+        match call {
+            ExactCall::VerifyGate { .. } => CallOutcome::failed(tamma_brain_client::STOPPING),
+            _ => CallOutcome::default(),
+        }
+    }
+}
+
+/// Runs the parent's calls; every call of a sub-workflow says Tamma is stopping.
+struct StoppingInChildren;
+
+impl ExactCallExecutor for StoppingInChildren {
+    fn execute(&self, ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+        if ctx.depth > 0 {
+            CallOutcome::failed(tamma_brain_client::STOPPING)
+        } else {
+            CallOutcome::default()
+        }
+    }
+}
+
+/// The STOPPING ruling: a sub-workflow Tamma stopping turned away leaves its parent
+/// `interrupted` too, with no fan-in sent; no run reads as a person's cancel.
+#[tokio::test]
+async fn a_sub_workflow_tamma_stopping_turned_away_leaves_its_parent_interrupted() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    svc.set_executor(Arc::new(StoppingInChildren));
+    let _ = svc.run_start(start_params("feature.v1", true)).await;
+    let listed = svc.run_list(RunListParams::default()).unwrap();
+    let runs = listed["runs"].as_array().unwrap();
+    let parent = runs.iter().find(|r| r["depth"] == 0).unwrap();
+    assert_eq!(parent["status"], "interrupted", "{listed}");
+    assert!(runs.iter().all(|r| r["status"] != "cancelled"), "{listed}");
+    assert!(
+        mock.receipts()
+            .iter()
+            .all(|r| r.get("child_summaries").is_none()),
+        "a fan-in was sent: {:?}",
+        mock.receipts()
+    );
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+/// #966 review, item 5, and the STOPPING ruling: a check that did not run because Tamma is
+/// stopping is no failed step and no person's cancel: no receipt reaches the Brain, and the
+/// run is left `interrupted`, as a hard stop leaves it.
+#[tokio::test]
+async fn a_call_that_did_not_run_because_tamma_is_stopping_sends_no_receipt() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    svc.set_executor(Arc::new(Stopping));
+    let _ = svc.run_start(start_params("feature.v1", true)).await;
+    assert!(mock.receipts().is_empty(), "{:?}", mock.receipts());
+    let listed = svc.run_list(RunListParams::default()).unwrap();
+    assert_eq!(listed["runs"][0]["status"], "interrupted", "{listed}");
+    assert_eq!(
+        listed["runs"][0]["last_error_code"], "BRAIN.STOPPING",
+        "{listed}"
+    );
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
 /// Disk forensics: the compiled brief (and everything else from the directive) never lands in
 /// `TAMMA_HOME/brain`, raw bytes included (DB, WAL, SHM, device and session files).
 #[tokio::test]

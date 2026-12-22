@@ -51,6 +51,7 @@ fn directive() -> StepDirective {
         poll_interval_ms: None,
         retry_policy: None,
         approval_policy: None,
+        reads_stages: Vec::new(),
     }
 }
 

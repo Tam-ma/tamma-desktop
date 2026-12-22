@@ -72,7 +72,12 @@ pub fn start_request(
         client_request_id: Some(client_request_id.to_owned()),
         protocol_version: Some(PROTOCOL_VERSION_V2.to_owned()),
         run_context: Some(context),
-        capabilities: crate::protocol::capabilities_for(Some(PROTOCOL_VERSION_V2)),
+        // Debug and coding runs drive their own fixed stages and do not implement
+        // `reads_stages`, so they omit `CAPABILITY_READS_STAGES`.
+        capabilities: Some(vec![
+            crate::protocol::CAPABILITY_FILE_ISSUE.to_owned(),
+            crate::protocol::CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
+        ]),
         follow_up_of: None,
         client_facts: None,
     }

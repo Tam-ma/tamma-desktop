@@ -552,6 +552,7 @@ fn step_with(
         poll_interval_ms: None,
         retry_policy: None,
         approval_policy: None,
+        reads_stages: Vec::new(),
     };
     let cancel = tokio_util::sync::CancellationToken::new();
     let ctx = StepContext {
@@ -653,6 +654,7 @@ async fn ct3_three_to_one_majority_approve_writes_brain_labels_without_dropping_
         poll_interval_ms: None,
         retry_policy: None,
         approval_policy: None,
+        reads_stages: Vec::new(),
     };
 
     w.mock.set_playbook_directives(
@@ -1339,6 +1341,7 @@ async fn tracker_action_on_triage_bookkeeping_stages_never_executes_triage_write
             review_vote: None,
             output_schema: None,
             labels: vec!["tamma:p1".into()],
+            reads_stages: Vec::new(),
             step_kind: None,
             narration: None,
             timeout_ms: None,

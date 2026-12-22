@@ -97,10 +97,6 @@ fn every_step_example_optional_fields_round_trip_on_step_directive() {
         let mut projected = raw_step.clone();
         let obj = projected.as_object_mut().unwrap();
         let brief = obj.remove("brief").expect("step has brief");
-        // `reads_stages` lands in #1056; strip only if not yet present on this branch's
-        // StepDirective (once #1056 merges into main, this line is removed and reads_stages is
-        // round-tripped too).
-        obj.remove("reads_stages");
         obj.insert("compiled_brief".into(), brief);
         obj.insert("step_id".into(), json!(format!("step-{idx}")));
         obj.insert("step_seq".into(), json!((idx as u32) + 1));

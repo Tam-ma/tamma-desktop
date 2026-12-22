@@ -35,6 +35,7 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         poll_interval_ms: None,
         retry_policy: None,
         approval_policy: None,
+        reads_stages: Vec::new(),
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -272,6 +273,7 @@ fn coding_child(stage: &str) -> tamma_brain_client::protocol::SubWorkflowSpawn {
         poll_interval_ms: None,
         retry_policy: None,
         approval_policy: None,
+        reads_stages: Vec::new(),
     };
     tamma_brain_client::protocol::SubWorkflowSpawn {
         child_run_id: "coding".into(),

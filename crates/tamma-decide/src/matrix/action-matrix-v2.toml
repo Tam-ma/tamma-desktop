@@ -1440,6 +1440,20 @@ aliases  = ["effect:process.stop.recorded"]
 note     = "New. Tamma's own recorded processes only (owner dial on #958: stopping them never asks, so level 0). The id and start time must both match the record right before each signal, so a reused id is never touched; a process Tamma did not record has no way to be named. Not process.stop.own (an agent's KillShell/TaskStop, 25) nor process.kill.other (85)."
 
 [[action]]
+id       = "machine.load.read"
+level    = 0
+about    = "Read how busy this computer is: CPU load, memory, free disk on Tamma's volume and the project's, and the busiest processes, each tied to the Tamma run that started it or marked not Tamma's."
+examples = ["the machine.load.check flow reads the load before Tamma starts a test run"]
+match    = []
+judged   = true                 # picked by the shared flow machine.load.check and the Orchestrator's heavy-step gate
+traits   = { group = "platform-automation", scope = "machine", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["out"]
+aliases  = ["platform-task:machine.load.read"]
+note     = "New (#959). A read: level 0. Sizes, counts and run ids leave the step; never a process id, a process name or a path."
+
+[[action]]
 id       = "watch.cancel"
 level    = 25
 about    = "Cancel one of the project's watchers or wake-ups."

@@ -58,7 +58,7 @@ pub use device::{DeviceIdentity, SeatSession, SessionStore};
 pub use driver::{
     build_receipt, derive_action_outcome, Artifact, CallOutcome, CallStatus, ChildRun,
     ExactCallExecutor, HumanAnswer, HumanWaits, PendingHuman, RemoteRunDriver, RetryPolicy,
-    RunOutcome, StepContext,
+    RunOutcome, StepContext, STOPPING,
 };
 pub use engine::{token_engine, Engine, Route};
 pub use error::{

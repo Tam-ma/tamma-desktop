@@ -82,6 +82,10 @@ pub struct DaemonConfig {
     /// call is refused (`LAWH.SIGNED_OUT`). On by default; [`DaemonConfig::new`] turns it off in
     /// test binaries so suites that drive Lawh directly need no seat.
     pub lawh_sign_in_required: bool,
+    /// The Orchestrator's gate before heavy steps (`machine.load.check`'s limits). On by
+    /// default; [`DaemonConfig::new`] turns it off in test binaries, whose runners' load and
+    /// free disk are not the person's.
+    pub load_gate: bool,
     /// Hosted Lawh app origin (`TAMMA_LAWH_URL`, https; loopback http for tests). `None`: no
     /// hosted mirror, signed-in people use this computer's Lawh only.
     pub lawh_hosted_origin: Option<String>,
@@ -348,6 +352,7 @@ impl DaemonConfig {
                 lawh
             },
             lawh_sign_in_required: !test_harness,
+            load_gate: !test_harness,
             lawh_hosted_origin: crate::ipc::lawh_hosted::configured_origin(),
             flow_store: (!test_harness).then(|| {
                 crate::flow_store::FlowStoreConfig::from_env(
@@ -627,6 +632,15 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     // unattended origin. Computed once here, never re-read per request.
     server_state.unattended_origin = config.user_session_secret.is_none()
         && tamma_core::unattended::origin(config.state_root.path());
+    // A registered agent process keeps its start time, so a later process reusing its id is
+    // never tied to its turn (machine.load.read).
+    server_state.agent_pids.set_start_probe(|pid| {
+        use tamma_workflows::processes::{OsProcesses, ProcessControl, Seen};
+        match OsProcesses.seen(pid) {
+            Seen::Alive(start) => Some(start),
+            Seen::Gone | Seen::Unknown => None,
+        }
+    });
     if unattended {
         // Setup is over before anything runs: the first agent process, terminal or provider
         // turn seals the folder first, and does not start when sealing fails.
@@ -834,6 +848,14 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
                 .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
         }));
         wf.set_repo_registry(threads.clone());
+        // A program a thread still shows (its preview) is the thread's while the thread goes on.
+        wf.set_thread_states(threads.clone());
+        // A busy agent process is tied to the project its turn is for.
+        wf.set_turn_owners(turn_owners(server_state.turns.clone()));
+        // The Orchestrator's gate before heavy steps, with machine.load.check's limits.
+        if config.load_gate {
+            wf.set_load_gate(tamma_workflows::machine::OsLoad::shared());
+        }
         wf.set_thread_switch_source(threads.clone());
         wf.set_project_host(Arc::new(crate::handoff_host::ThreadsHost {
             threads: threads.clone(),
@@ -1091,6 +1113,10 @@ async fn cleanup_failed_start(
 ) {
     shutdown.cancel();
     state.turns.cancel_all();
+    // Heavy steps queued at the load gate leave the queue now.
+    if let Some(wf) = &state.workflows {
+        wf.close_load_gate();
+    }
     if let Some(g) = state.github.clone() {
         g.shutdown(drain_timeout).await;
     }
@@ -1611,6 +1637,20 @@ async fn open_workflows(
             None
         }
     }
+}
+
+/// A busy agent process is tied to the workflow and project of the running turn it is for.
+fn turn_owners(
+    turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+) -> tamma_workflows::machine::TurnOwners {
+    Arc::new(move |turn| {
+        turns
+            .running_identity(turn)
+            .map(|t| tamma_workflows::machine::TurnOwner {
+                workflow_id: t.workflow_id,
+                project_id: t.project_id,
+            })
+    })
 }
 
 fn delayed_kicker(wf: &Arc<tamma_workflows::Workflows>) -> tamma_workflows::service::DelayedKicker {
@@ -2157,6 +2197,10 @@ async fn serve(
     tracker.close();
     // Live provider turns end now: pending approvals deny (fail closed), workers wind down.
     state.turns.cancel_all();
+    // Heavy steps queued at the load gate leave the queue now.
+    if let Some(wf) = &state.workflows {
+        wf.close_load_gate();
+    }
     // A storage measurement still walking folders stops at its next check.
     state.storage.cancel();
     if tokio::time::timeout(config.drain_timeout, tracker.wait())
@@ -2384,5 +2428,20 @@ mod tests {
                 .map(String::as_str),
             Some("1")
         );
+    }
+
+    #[test]
+    fn a_running_turn_is_owned_by_its_workflow_and_project() {
+        let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(
+            tamma_providers::events::null_sink(),
+        ));
+        let turn = turns
+            .register_running_for_tests("wf-owner", Some("proj-owner"))
+            .unwrap();
+        let owners = turn_owners(turns);
+        let owner = owners(&turn).unwrap();
+        assert_eq!(owner.workflow_id, "wf-owner");
+        assert_eq!(owner.project_id.as_deref(), Some("proj-owner"));
+        assert!(owners("no-such-turn").is_none());
     }
 }

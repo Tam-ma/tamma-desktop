@@ -2417,6 +2417,17 @@
       "tools": []
     },
     {
+      "action_id": "machine.load.read",
+      "aliases": [
+        "platform-task:machine.load.read",
+        "platform-task:machine_load_read"
+      ],
+      "name": "machine_load_read",
+      "reason": "no_executable_tool",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
       "action_id": "mcp.destructive.unverified",
       "aliases": [],
       "name": "mcp_destructive_unverified",
@@ -4733,6 +4744,8 @@
     "lawh_publish_own",
     "load_test.env_gate",
     "load_test_env_gate",
+    "machine.load.read",
+    "machine_load_read",
     "mcp.destructive.unverified",
     "mcp.read.unverified",
     "mcp.server.start",
@@ -4813,6 +4826,8 @@
     "pkg_publish_public",
     "platform-task:governance.policy.update",
     "platform-task:governance_policy_update",
+    "platform-task:machine.load.read",
+    "platform-task:machine_load_read",
     "platform-task:project.processes.list",
     "platform-task:project.repos.find",
     "platform-task:project_processes_list",

@@ -611,6 +611,33 @@ export function formatAccountDisplayName(
   return `${p} ${a}`;
 }
 
+/** How a held heavy step leaves the load gate: each ends the wait the run shows. */
+const MACHINE_GATE_ENDS = new Set(["released", "waited_out", "failed", "cancelled", "closed"]);
+
+/** The limits a held heavy step waits on, as the gate names them. */
+export const MACHINE_LIMITS = [
+  "cpu",
+  "memory",
+  "disk",
+  "heavy_steps",
+  "heavy_steps.test_run",
+  "heavy_steps.build",
+  "heavy_steps.mutation_run",
+  "heavy_steps.browser",
+] as const;
+
+/** One limit the load gate holds a step on, in words; a limit this build does not know is "other work". */
+export function machineLimitText(limit: string): string {
+  const key = `machine.limit.${limit}`;
+  return i18n.t((key in en ? key : "machine.limit.other") as MessageKey);
+}
+
+/** "Waiting: this computer is busy (memory, builds)", for a step the load gate holds. */
+export function machineWaitText(w: { limits: string[] }): string {
+  const limits = [...new Set(w.limits.map(machineLimitText))].join(i18n.t("machine.limitSeparator"));
+  return i18n.t("machine.waiting", { limits });
+}
+
 /** "Waiting for GLM Work — resumes at Tue 23:39" (local time). */
 export function limitsWaitText(w: { accounts: string[]; resumesAt: number | null; canAutoCheck?: boolean }): string {
   const account = w.accounts.length ? w.accounts.join(", ") : i18n.t("limits.anAccount");
@@ -655,7 +682,18 @@ export function runChipText(run: WorkflowRunState, approvals: number): string {
     return i18n.t(run.codingStalled.kind === "debug" ? "devruns.work.debugStalled" : "devruns.work.codingStalled");
   }
   if (run.status === "waiting" && run.waitingForLimits) return formatStatusLabel("waiting_for_limits");
+  if (run.status === "running" && run.waitingForMachine) return machineWaitText(run.waitingForMachine);
   return formatStatusLabel(run.status);
+}
+
+/** Ends the run's hold at the load gate. The project's line goes with it only while it still
+ *  says that hold (a run with a step gets its step back on the next sync). */
+function endMachineWait(state: DaemonState, run: WorkflowRunState): void {
+  const was = run.waitingForMachine;
+  if (!was) return;
+  delete run.waitingForMachine;
+  const proj = ensureProject(state, run.projectId);
+  if (was.shown !== undefined && proj.currentTask === was.shown) proj.currentTask = "";
 }
 
 /** Forgets what the run's coding run was doing (the run went on, or ended). */
@@ -823,7 +861,12 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   }
 
   const activeRun = waitingRun ?? runningRun;
-  if (activeRun?.currentStageId) {
+  if (activeRun?.status === "running" && activeRun.waitingForMachine) {
+    // Held at the load gate: said whether or not the run has named its step yet, and kept so
+    // the hold's end clears it in the language it was shown in.
+    proj.currentTask = machineWaitText(activeRun.waitingForMachine);
+    activeRun.waitingForMachine.shown = proj.currentTask;
+  } else if (activeRun?.currentStageId) {
     const stageTitle = workflowStageMeta(activeRun.currentStageId).title;
     proj.currentTask = activeRun.status === "escalated"
       ? `Needs you · ${stageTitle}`
@@ -2569,6 +2612,24 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (isEscalated) effects.push({ type: "attention", tab: "lawh" });
       return;
     }
+    case "MACHINE.LOAD.HELD": {
+      // A heavy step at the load gate. Only a run already known shows it; a step of no run
+      // (Tamma's own) has nowhere to show.
+      const workflowId = str(p, "workflowId") ?? tag(ev, "workflowId");
+      const run = workflowId ? state.workflowRuns[workflowId] : undefined;
+      if (!run) return;
+      const outcome = str(p, "outcome");
+      if (outcome === "held") {
+        const over = Array.isArray(p["over"]) ? p["over"].filter((l): l is string => typeof l === "string") : [];
+        run.waitingForMachine = { limits: over };
+      } else if (outcome && MACHINE_GATE_ENDS.has(outcome)) {
+        endMachineWait(state, run);
+      } else {
+        return;
+      }
+      syncProjectWorkflowStatus(state, run.projectId);
+      return;
+    }
     case "WORKFLOW.RUN.RESUMED": {
       const run = ensureWorkflowRun(state, ev, p, "running");
       if (!run) return;
@@ -2647,6 +2708,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!run) return;
       run.status = "failed";
       clearCodingRun(run);
+      endMachineWait(state, run);
       const failure = parseFailure(p["failure"]) ?? (str(p, "message") ? { code: str(p, "error_code") ?? "", message: str(p, "message")!, details: undefined } : undefined);
       if (failure) run.failure = failure;
       const stageId = str(p, "stage_id") ?? run.currentStageId;
@@ -2675,6 +2737,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!run) return;
       run.status = "failed";
       clearCodingRun(run);
+      endMachineWait(state, run);
       const failure =
         parseFailure(p["failure"]) ??
         (str(p, "message") ? { code: str(p, "error_code") ?? "", message: str(p, "message")!, details: undefined } : undefined);
@@ -2715,6 +2778,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       markCompletionClosed(state, run.workflowId);
       run.currentStageId = null;
       clearCodingRun(run);
+      endMachineWait(state, run);
       const reason = str(p, "reason");
       if (reason) run.reason = reason;
       for (const st of Object.values(run.stages)) {

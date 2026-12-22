@@ -389,7 +389,8 @@ pub fn sanitize_desktop_triage_issue(issue: &IssueContext) -> IssueContext {
 /// existing [`StepReceipt`].
 ///
 /// Only `status`, `review_approved` (on vote stages), `executed_role` (on AI turns; omitted on
-/// bookkeeping and unknown stages), and the stage's allowlisted `triage` fields survive.
+/// bookkeeping and unknown stages), permitted `action_outcome` (`done` / `denied`), and the
+/// stage's allowlisted `triage` fields survive.
 /// Documents, notes, tests/lint flags, child summaries, unknown fields and un-allowlisted label
 /// values are dropped.
 pub fn sanitize_desktop_triage_receipt(stage_id: &str, receipt: &StepReceipt) -> StepReceipt {

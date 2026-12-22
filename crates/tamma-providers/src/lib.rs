@@ -94,6 +94,8 @@ pub mod tool_allowlist;
 pub mod turn_usage;
 pub mod turns;
 pub mod usage;
+#[cfg(windows)]
+pub mod volume_space;
 pub mod widget_snapshot;
 #[cfg(windows)]
 mod win_elevation;

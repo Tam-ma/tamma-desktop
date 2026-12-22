@@ -114,6 +114,8 @@ fn a_resumed_planner_reads_legacy_question_ids_and_knows_which_decisions_are_set
         live_turn_id: None,
         diff: None,
         checks: None,
+        reads_stages: &[],
+        mutating: false,
     };
     let inputs = wf.cloud_turn_inputs(&row, &step).unwrap();
     assert!(inputs.contains("Question currency: Which currency is used?\nAnswer: Use euros."));

@@ -65,13 +65,13 @@ async fn invalid_header_fields_and_methods_are_reported_before_a_request() -> Br
         ),
         (
             client
-                .post_once::<Value>("/unused", b"{}", &invalid, None)
+                .post_once::<Value>("/unused", b"{}", &invalid, None, None)
                 .await,
             "seat sign-in value",
         ),
         (
             client
-                .post_once::<Value>("/unused", b"{}", &valid, Some("fixture\n"))
+                .post_once::<Value>("/unused", b"{}", &valid, Some("fixture\n"), None)
                 .await,
             "authorizer proof",
         ),

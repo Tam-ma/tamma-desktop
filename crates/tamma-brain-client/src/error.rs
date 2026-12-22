@@ -68,6 +68,10 @@ pub enum BrainClientError {
     WaitExpired,
     #[error("cancelled")]
     Cancelled,
+    /// A step did not run because Tamma is stopping (the machine-load gate closed): the run
+    /// is left `interrupted`, as at a hard stop, never as a person's cancel.
+    #[error("Tamma is stopping")]
+    Stopping,
     /// This app runs on a copy of another computer's sign-in (`TAMMA_BORROWED_SEAT=1`):
     /// actions that would change that computer's sign-in or device are refused before any
     /// network I/O or local change.
@@ -106,6 +110,7 @@ impl BrainClientError {
             BrainClientError::NoWorkspace => "BRAIN.NO_WORKSPACE".to_owned(),
             BrainClientError::WaitExpired => "BRAIN.WAIT_EXPIRED".to_owned(),
             BrainClientError::Cancelled => "BRAIN.CANCELLED".to_owned(),
+            BrainClientError::Stopping => "BRAIN.STOPPING".to_owned(),
             BrainClientError::BorrowedSeat => BORROWED_SEAT.to_owned(),
             BrainClientError::KeychainUnavailable => KEYCHAIN_UNAVAILABLE.to_owned(),
         }

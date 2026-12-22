@@ -370,6 +370,7 @@ impl DaemonExecutor {
         // The request, the person's answers, the approved requirements and the earlier steps'
         // outputs never went to the server (it has hashes only): the step reads them here,
         // with the change and Tamma's own check output its role needs.
+        let directive_mutating = directive_is_mutating(d);
         let live_turn_id = uuid::Uuid::now_v7().to_string();
         let local = match (self.workflows.upgrade(), self.workflow.as_ref()) {
             (Some(w), Some(wf)) => {
@@ -386,11 +387,29 @@ impl DaemonExecutor {
                         .then_some(checks)
                         .flatten(),
                     live_turn_id: Some(live_turn_id.as_str()),
+                    reads_stages: &d.reads_stages,
+                    mutating: directive_mutating || permissions.is_mutating(),
                 };
                 match w.cloud_turn_inputs(wf, &step) {
                     Ok(text) => Some(Zeroizing::new(text)),
-                    Err(_) => return CallOutcome::blocked("inputs.missing"),
+                    Err(e) => return CallOutcome::blocked(reads_stages_error_reason(&e)),
                 }
+            }
+            _ if !d.reads_stages.is_empty() => {
+                if tamma_workflows::cloud_inputs::validate_reads_stages(
+                    &d.stage_id,
+                    &d.reads_stages,
+                )
+                .is_err()
+                {
+                    return CallOutcome::blocked("inputs.invalid_reads_stages");
+                }
+                if directive_mutating || permissions.is_mutating() {
+                    return CallOutcome::blocked("inputs.stage_missing");
+                }
+                Some(Zeroizing::new(
+                    tamma_workflows::cloud_inputs::format_unavailable_reads_stages(&d.reads_stages),
+                ))
             }
             _ => None,
         };
@@ -642,20 +661,37 @@ Return a JSON object with:
                         .map(|(_, open)| open)
                         .unwrap_or_default();
                     delivery.approved = verdict == Some(Some(true));
-                    // A plan this computer could not save would leave the run's tasks unverified
-                    // at its completion check: the planning step fails instead of passing.
+                    // A plan or step output this computer could not save would leave later steps
+                    // or completion checks reading stale or missing state: fail closed instead of
+                    // reporting `Succeeded`. Skip saving incomplete reviews with no verdict.
+                    let mut output_unsaved = false;
                     let mut plan_unsaved = false;
                     if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref())
                     {
-                        // Kept on this computer for the later steps (the server gets a hash).
-                        let _ = w.keep_cloud_output(
-                            wf,
-                            role.as_str(),
-                            &d.stage_id,
-                            d.step_seq,
-                            &String::from_utf8_lossy(&output),
-                        );
-                        if is_review && !is_triage {
+                        if verdict != Some(None) {
+                            // Kept on this computer for later steps (the server gets a hash).
+                            if let Err(e) = w.keep_cloud_output(
+                                wf,
+                                ctx.run_id,
+                                role.as_str(),
+                                &d.stage_id,
+                                d.step_seq,
+                                &String::from_utf8_lossy(&output),
+                            ) {
+                                tracing::warn!(
+                                    error = %e,
+                                    stage = %d.stage_id,
+                                    "could not save the cloud step's local output"
+                                );
+                                output_unsaved = true;
+                            }
+                        }
+                        if output_unsaved {
+                            delivery.approved = false;
+                            if is_review && !is_triage {
+                                let _ = w.record_cloud_review(wf, false, &open_issues);
+                            }
+                        } else if is_review && !is_triage {
                             let _ = w.record_cloud_review(wf, delivery.approved, &open_issues);
                         } else if role == Role::Repairer {
                             // Items the repairer found already met, with why: the next pre-merge
@@ -689,7 +725,7 @@ Return a JSON object with:
                             }
                         }
                     }
-                    let (status, review_approved, note) = if plan_unsaved {
+                    let (status, review_approved, note) = if plan_unsaved || output_unsaved {
                         (CallStatus::Failed, None, Some("step.failed".into()))
                     } else if is_review_vote {
                         // D15-2: on review-vote stages, a valid reject vote reports `succeeded`
@@ -757,14 +793,23 @@ Return a JSON object with:
         }
     }
 
-    /// Runs `f` with every long-lived program it starts recorded for this step's run, so a
-    /// check left running after the run ends is stopped with the rest (#958).
-    fn for_run<T>(&self, f: impl FnOnce() -> T) -> T {
+    /// Runs `f` as a heavy step of this step's run (#959), a check of `family`: it waits in the machine-load line
+    /// as the flow says, and every long-lived program it starts is recorded for the run, so a
+    /// check left running after the run ends is stopped with the rest (#958). Without a run
+    /// there is nothing to wait for or record against.
+    fn for_run<T>(
+        &self,
+        family: &str,
+        f: impl FnOnce() -> T,
+    ) -> Result<T, tamma_workflows::WorkflowError> {
         match (self.workflows.upgrade(), &self.workflow) {
             (Some(w), Some(wf)) => {
-                tamma_core::long_lived::recording(w.run_recorder(&wf.workflow_id), f)
+                let step = tamma_workflows::machine::HeavyStep::Check(family);
+                w.heavy_step(Some(&wf.workflow_id), step, || {
+                    tamma_core::long_lived::recording(w.run_recorder(&wf.workflow_id), f)
+                })
             }
-            _ => f(),
+            _ => Ok(f()),
         }
     }
 
@@ -921,7 +966,7 @@ Return a JSON object with:
                 ran = true;
                 match (confinement, &sandbox, &scratch) {
                     (CheckConfinement::Sandboxed, Some(sandbox), Some(scratch)) => {
-                        match self.for_run(|| {
+                        let started = self.for_run(family, || {
                             run_check_confined(
                                 sandbox,
                                 scratch,
@@ -931,7 +976,12 @@ Return a JSON object with:
                                 ctx,
                                 &self.agent_pids,
                             )
-                        }) {
+                        });
+                        let started = match started {
+                            Ok(started) => started,
+                            Err(e) => return held_out(&e),
+                        };
+                        match started {
                             Ok(output) => break output,
                             // It never started: asked again as the same command unconfirmed
                             // (`shell.run.local`), and run only if that is allowed. Never run
@@ -947,7 +997,14 @@ Return a JSON object with:
                     }
                     // No sandbox on this host (gated as above), or the sandbox failed and the
                     // check was allowed as an unconfirmed command.
-                    _ => break self.for_run(|| run_bounded(root, &argv, ctx, &self.agent_pids)),
+                    _ => {
+                        match self
+                            .for_run(family, || run_bounded(root, &argv, ctx, &self.agent_pids))
+                        {
+                            Ok(output) => break output,
+                            Err(e) => return held_out(&e),
+                        }
+                    }
                 }
             };
             let passed = output.passed();
@@ -1401,6 +1458,11 @@ impl DaemonExecutor {
     ) -> tamma_brain_client::BrainResult<tamma_brain_client::ChildRun> {
         use tamma_brain_client::protocol::ChildOutcome;
         use tamma_brain_client::BrainClientError;
+        if !child.directive.reads_stages.is_empty() {
+            return Err(BrainClientError::Protocol(
+                "coding child does not support reads_stages".into(),
+            ));
+        }
         let (Some(w), Some(work)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
             return Err(BrainClientError::NoWorkspace);
         };
@@ -1483,6 +1545,100 @@ impl DaemonExecutor {
             completion_proof: token,
         })
     }
+
+    /// Validates `StepDirective.reads_stages` and enforces the mutating-step stop BEFORE any
+    /// approval prompt, worktree creation, `expect_cloud_plan`, or non-provider exact call
+    /// (`GitAction`, `FileIssue`, `sync`, triage writes). Returns `Some(CallOutcome::blocked)`
+    /// when the directive must not run; `None` when execution may proceed.
+    fn preflight_reads_stages(&self, ctx: &StepContext<'_>) -> Option<CallOutcome> {
+        let d = ctx.directive;
+        if d.reads_stages.is_empty() {
+            return None;
+        }
+        let mutating = directive_is_mutating(d);
+        match (self.workflows.upgrade(), self.workflow.as_ref()) {
+            (Some(w), Some(wf)) => {
+                let step = tamma_workflows::cloud_inputs::CloudStep {
+                    role: d.role.as_str(),
+                    stage_id: &d.stage_id,
+                    step_seq: d.step_seq,
+                    run_id: ctx.run_id,
+                    diff: None,
+                    checks: None,
+                    live_turn_id: None,
+                    reads_stages: &d.reads_stages,
+                    mutating,
+                };
+                match w.check_cloud_reads_stages(wf, &step) {
+                    Ok(()) => None,
+                    Err(e) => Some(CallOutcome::blocked(reads_stages_error_reason(&e))),
+                }
+            }
+            _ => {
+                if tamma_workflows::cloud_inputs::validate_reads_stages(
+                    &d.stage_id,
+                    &d.reads_stages,
+                )
+                .is_err()
+                {
+                    return Some(CallOutcome::blocked("inputs.invalid_reads_stages"));
+                }
+                if mutating {
+                    return Some(CallOutcome::blocked("inputs.stage_missing"));
+                }
+                None
+            }
+        }
+    }
+}
+
+fn reads_stages_error_reason(e: &tamma_workflows::WorkflowError) -> &'static str {
+    match e.stable_code() {
+        Some(tamma_workflows::inputs::STAGE_OUTPUT_MISSING) => "inputs.stage_missing",
+        Some(tamma_workflows::inputs::STAGE_OUTPUT_TRUNCATED) => "inputs.stage_truncated",
+        Some(tamma_workflows::inputs::INVALID_READS_STAGES) => "inputs.invalid_reads_stages",
+        _ => "inputs.missing",
+    }
+}
+
+/// True when any call on `directive` may modify files, repositories, trackers, or external
+/// state (not read-only). Evaluated across the whole directive so a read-only turn paired with
+/// a mutating `GitAction` / `FileIssue` / triage write stops closed before any call runs.
+fn directive_is_mutating(directive: &tamma_brain_client::protocol::StepDirective) -> bool {
+    if directive.stage_id == "sync" {
+        return true;
+    }
+    if tamma_brain_client::triage::is_desktop_triage_bookkeeping_stage(&directive.stage_id) {
+        return true;
+    }
+    let default_call;
+    let calls: &[ExactCall] = if directive.exact_calls.is_empty() {
+        default_call = [tamma_brain_client::driver::default_turn(directive)];
+        &default_call
+    } else {
+        &directive.exact_calls
+    };
+    calls.iter().any(|call| match call {
+        ExactCall::ProviderTurn {
+            role,
+            allowed_tools,
+            ..
+        } => match TurnPermissions::for_call(*role, allowed_tools) {
+            Ok(p) => p.is_mutating(),
+            Err(_) => true,
+        },
+        ExactCall::GitAction { action_key, .. } => {
+            !matches!(action_key.as_str(), "status" | "diff_stat")
+        }
+        ExactCall::FileIssue(_)
+        | ExactCall::TrackerAction { .. }
+        | ExactCall::HygieneAction { .. } => true,
+        ExactCall::ProjectProbe { .. } | ExactCall::DoneFacts { .. } => false,
+        ExactCall::McpTool { server, tool, .. } => {
+            !(server == "github" && tool == "get_pull_request_diff")
+        }
+        ExactCall::VerifyGate { .. } => true,
+    })
 }
 
 /// Resolves a `tracker_action` key (canonical matrix id, underscore form, or matrix alias) to
@@ -1542,6 +1698,9 @@ impl ExactCallExecutor for DaemonExecutor {
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
         if ctx.cancel.is_cancelled() {
             return CallOutcome::failed("cancelled");
+        }
+        if let Some(blocked) = self.preflight_reads_stages(ctx) {
+            return blocked;
         }
         let mut delivery = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         let outcome = match call {
@@ -1658,6 +1817,12 @@ struct TurnPermissions {
 }
 
 impl TurnPermissions {
+    /// True when this step may modify files or external state (not read-only).
+    /// Includes `shell` (`bash`, `run_tests`, `run_lint`) because every shell tool invokes the
+    /// harness `Bash` tool.
+    fn is_mutating(&self) -> bool {
+        self.write || self.shell || self.has_non_readonly_matrix_action
+    }
     /// The policy the hub routes the turn by: it may edit the worktree exactly when its
     /// tools may (as the approvals that check each call say), so a step that may write is
     /// never taken for a read-only review and handed to another account mid-change.
@@ -2008,6 +2173,22 @@ fn sanitize_id(s: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || "-_.:".contains(*c))
         .take(64)
         .collect()
+}
+
+/// A check the machine-load gate did not let run (#959). It did not run, so it did not fail:
+/// the step is blocked (no turn to fix tests that never ran), and the log says why (the gate's
+/// own event already did). Turned away because Tamma is stopping, it says so, and the driver
+/// sends no receipt: the step runs again after the restart.
+fn held_out(e: &tamma_workflows::WorkflowError) -> CallOutcome {
+    tracing::warn!(
+        code = e.stable_code(),
+        "a project check was not let run: {}",
+        e.message
+    );
+    if e.stable_code() == Some(tamma_workflows::ports::DAEMON_STOPPING) {
+        return CallOutcome::failed(tamma_brain_client::STOPPING);
+    }
+    CallOutcome::blocked("verify_gate.load_gate")
 }
 
 /// Fixed check table. Returns the check family (`tests` | `lint`) and argv.
@@ -5534,6 +5715,7 @@ mod tests {
             poll_interval_ms: None,
             retry_policy: None,
             approval_policy: None,
+            reads_stages: Vec::new(),
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -5617,6 +5799,7 @@ mod tests {
             poll_interval_ms: None,
             retry_policy: None,
             approval_policy: None,
+            reads_stages: Vec::new(),
         }
     }
 
@@ -5885,6 +6068,7 @@ mod tests {
             poll_interval_ms: None,
             retry_policy: None,
             approval_policy: None,
+            reads_stages: Vec::new(),
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -6607,6 +6791,7 @@ mod tests {
     mod matrix_tool_resolution;
     mod out_of_time;
     mod probe816;
+    mod reads_stages;
     mod role_floor;
     mod sec816_gap;
     mod shell_approvals;
