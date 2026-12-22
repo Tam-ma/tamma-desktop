@@ -640,7 +640,27 @@ async fn specialized_drivers_and_coding_child_reject_reads_stages_and_omit_capab
         tokio::task::block_in_place(|| exec.run_child("parent-1", spawn, &cancel)).unwrap_err();
     assert!(
         matches!(err, tamma_brain_client::BrainClientError::Protocol(ref m) if m.contains("reads_stages")),
-        "coding child must reject reads_stages: {err:?}"
+        "coding child must reject directive.reads_stages: {err:?}"
+    );
+
+    // Also fail closed when only the outer `SubWorkflowSpawn.reads_stages` is populated.
+    let d_without_reads = directive_for(1, "implement", Role::Developer, &["read"], &[]);
+    let spawn_outer = SubWorkflowSpawn {
+        child_run_id: "child-2".into(),
+        child_run_token: "tok".into(),
+        workflow_id: tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID.into(),
+        role: Role::Developer,
+        depth: 1,
+        directive: d_without_reads,
+        inputs: None,
+        reads_stages: vec!["understand".into()],
+    };
+    let err_outer =
+        tokio::task::block_in_place(|| exec.run_child("parent-1", spawn_outer, &cancel))
+            .unwrap_err();
+    assert!(
+        matches!(err_outer, tamma_brain_client::BrainClientError::Protocol(ref m) if m.contains("reads_stages")),
+        "coding child must reject outer spawn.reads_stages: {err_outer:?}"
     );
 }
 

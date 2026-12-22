@@ -1458,7 +1458,7 @@ impl DaemonExecutor {
     ) -> tamma_brain_client::BrainResult<tamma_brain_client::ChildRun> {
         use tamma_brain_client::protocol::ChildOutcome;
         use tamma_brain_client::BrainClientError;
-        if !child.directive.reads_stages.is_empty() {
+        if !child.directive.reads_stages.is_empty() || !child.reads_stages.is_empty() {
             return Err(BrainClientError::Protocol(
                 "coding child does not support reads_stages".into(),
             ));
