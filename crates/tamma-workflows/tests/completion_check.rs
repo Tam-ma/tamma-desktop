@@ -2986,7 +2986,7 @@ fn a_repair_round_that_left_the_same_work_open_is_not_started_again() {
     assert_eq!(after_repair["status"], "escalated", "{after_repair}");
     assert_eq!(
         after_repair["escalation"]["message"],
-        "Not done: tasks (the same work is still open after the last repair round)"
+        "Not done: plan tasks not finished — P2 Backoff (the same work is still open after the last repair round)"
     );
     let card = common::pending_task(&wf, &id);
     let summary = card["summary"].as_str().unwrap();

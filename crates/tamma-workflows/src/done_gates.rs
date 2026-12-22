@@ -2672,9 +2672,13 @@ pub(crate) fn not_done_message(failed: &[String]) -> String {
     }
 }
 
-/// "Not done: <item(s)>" when `ask_completed` is the sole failing check and missing/open
-/// requested items are named (including Arabic or mixed-language items), instead of showing
-/// the internal check id `ask_completed`. Falls back to [`not_done_message`] otherwise.
+/// Human-readable "Not done: <details>" for a completion check failure:
+/// - when `ask_completed` is the sole failing check and missing/open requested items are named,
+///   lists those items instead of the internal id `ask_completed`;
+/// - when `tasks` is the sole failing check and unfinished plan tasks (or a reason) are present,
+///   names the unfinished plan task(s) instead of raw `"Not done: tasks"`.
+///
+/// Falls back to [`not_done_message`] otherwise.
 pub(crate) fn not_done_message_for_check(failed: &[String], check: &Value) -> String {
     if failed.len() == 1 && failed[0] == DoneGate::AskCompleted.id() {
         let mut items: Vec<String> = check["missing_items"]
@@ -2710,6 +2714,42 @@ pub(crate) fn not_done_message_for_check(failed: &[String], check: &Value) -> St
                 format!("{}; {} (+{} more)", items[0], items[1], items.len() - 2)
             };
             return format!("Not done: {shown}");
+        }
+    }
+    if failed.len() == 1 && failed[0] == DoneGate::Tasks.id() {
+        let task_check = failing_checks(check)
+            .into_iter()
+            .find(|c| c["id"] == DoneGate::Tasks.id());
+        if let Some(tc) = task_check {
+            let open_tasks: Vec<String> = tc["open"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| tamma_core::redact::sanitize(s, 140))
+                .collect();
+            if !open_tasks.is_empty() {
+                let shown = if open_tasks.len() <= 2 {
+                    open_tasks.join("; ")
+                } else {
+                    format!(
+                        "{}; {} (+{} more)",
+                        open_tasks[0],
+                        open_tasks[1],
+                        open_tasks.len() - 2
+                    )
+                };
+                return format!("Not done: plan tasks not finished — {shown}");
+            }
+            if let Some(reason) = tc["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return format!("Not done: {}", tamma_core::redact::sanitize(reason, 220));
+            }
         }
     }
     not_done_message(failed)
@@ -6607,5 +6647,30 @@ mod tests {
             .unwrap(),
             "withheld verification confirmation card must not count as repeated failure"
         );
+    }
+
+    /// Reproduces Astra 0.1.69 `#46767`: when `tasks` is the sole failing check, the person must
+    /// see the unfinished plan task title(s) rather than the unreadable `"Not done: tasks"`.
+    #[test]
+    fn not_done_message_for_tasks_failure_names_unfinished_plan_tasks_not_raw_id() {
+        let check = json!({
+            "checks": [
+                {"id": "end_state", "ok": true},
+                {
+                    "id": "tasks",
+                    "ok": false,
+                    "open": ["T2 Commit scoped moves as one durable booking mutation"],
+                    "reason": "Plan tasks not finished: T2 Commit scoped moves as one durable booking mutation."
+                },
+                {"id": "ask_completed", "ok": true}
+            ]
+        });
+        let msg = not_done_message_for_check(&["tasks".into()], &check);
+        assert_ne!(msg, "Not done: tasks");
+        assert!(
+            msg.contains("T2 Commit scoped moves as one durable booking mutation"),
+            "must name the unfinished plan task clearly: {msg}"
+        );
+        assert!(msg.starts_with("Not done: "), "{msg}");
     }
 }

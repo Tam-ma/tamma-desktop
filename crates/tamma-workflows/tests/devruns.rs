@@ -4302,33 +4302,53 @@ fn a_second_verify_is_not_shown_the_first_verifys_stale_lint_failure() {
     let f = fx();
     let wf = f.open();
     script_coding_design_red(&f.agent);
-    script_coding_rest(&f.agent, 3);
+    for (i, body) in [
+        "pub fn greet() -> &'static str { \"hi\" }\n",
+        "pub fn greet() -> &'static str { \"hi2\" }\n",
+        "pub fn greet() -> &'static str { \"hi3\" }\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let _ = i;
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+            &[("src/greet.rs", body)],
+        );
+    }
     f.agent.on(
         Kind::Coding,
         coding::REFACTOR,
         json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
     );
+    for _ in 0..2 {
+        f.agent.on(
+            Kind::Coding,
+            coding::VERIFY,
+            json!({"status": "succeeded", "checks": [
+                {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+                {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+                {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
+                {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+                {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+                {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+                {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
+            ]}),
+        );
+    }
     f.agent.on(
         Kind::Coding,
-        coding::VERIFY,
-        json!({"status": "succeeded", "checks": [
-            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
-            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
-            {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
-            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
-            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
-            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
-            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
-        ]}),
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Diff summary: greet added.", "checks": ok_checks_coding(coding::SELF_REVIEW)}),
     );
     f.runner.push(0, PASS4); // baseline before red
     f.runner.push(101, RED2); // red
-    f.runner.push(0, PASS6); // green
-    f.runner.push(0, PASS6); // refactor
-    f.runner.push(0, PASS6); // verify #1: tests
+    f.runner.push(0, PASS6); // green #1 (refactor and verify #1 reuse this on unchanged code)
     f.runner.push(1, LINT_FAIL); // verify #1: lint
     f.runner.push(101, RED2); // green #2: the tests fail
-    f.runner.push(0, PASS6); // green #3
+    f.runner.push(0, PASS6); // green #3 (verify #2 reuses tests; verify #2 lint defaults to 0)
     let mut spec = coding_spec(&f);
     spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
     let id = wf.devrun_start(&spec).unwrap();
@@ -4380,28 +4400,47 @@ fn a_lint_run_that_cannot_start_clears_the_last_lint_failure() {
     let f = fx();
     let wf = f.open();
     script_coding_design_red(&f.agent);
-    script_coding_rest(&f.agent, 2);
+    for body in [
+        "pub fn greet() -> &'static str { \"hi\" }\n",
+        "pub fn greet() -> &'static str { \"hi2\" }\n",
+    ] {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+            &[("src/greet.rs", body)],
+        );
+    }
     f.agent.on(
         Kind::Coding,
-        coding::VERIFY,
-        json!({"status": "succeeded", "checks": [
-            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
-            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
-            {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
-            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
-            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
-            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
-            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
-        ]}),
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    for _ in 0..2 {
+        f.agent.on(
+            Kind::Coding,
+            coding::VERIFY,
+            json!({"status": "succeeded", "checks": [
+                {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+                {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+                {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
+                {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+                {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+                {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+                {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
+            ]}),
+        );
+    }
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Diff summary: greet added.", "checks": ok_checks_coding(coding::SELF_REVIEW)}),
     );
     f.runner.push(0, PASS4); // baseline before red
     f.runner.push(101, RED2); // red
-    f.runner.push(0, PASS6); // green
-    f.runner.push(0, PASS6); // refactor
-    f.runner.push(0, PASS6); // verify #1: tests
+    f.runner.push(0, PASS6); // green #1 (refactor and verify #1 reuse tests)
     f.runner.push(1, LINT_FAIL); // verify #1: lint
-    f.runner.push(0, PASS6); // green #2
-    f.runner.push(0, PASS6); // verify #2: tests
+    f.runner.push(0, PASS6); // green #2 (verify #2 reuses tests)
     f.runner.push_unstarted("clippy: command not found"); // verify #2: lint
     let mut spec = coding_spec(&f);
     spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
@@ -4776,14 +4815,68 @@ fn tests_that_could_not_run_at_verify_are_not_called_an_edit_of_the_red_tests() 
     let f = fx();
     let wf = f.open();
     script_coding_design_red(&f.agent);
-    script_coding_rest(&f.agent, 1);
-    script_coding_rest(&f.agent, 1);
-    f.runner.push(0, PASS4);
-    f.runner.push(101, RED2);
-    f.runner.push(0, PASS4);
-    f.runner.push(0, PASS4);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi2\" }\n",
+        )],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    // Touch a non-test file on verify #1 so verify genuinely re-runs tests (cache miss) and
+    // hits the unstarted test runner.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+            {"id": "lint", "status": "n/a", "evidence": "the project declares no linter"},
+            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
+        ]}),
+        &[("verify-note.txt", "changed before verify test run\n")],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+            {"id": "lint", "status": "n/a", "evidence": "the project declares no linter"},
+            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
+        ]}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Diff summary: greet added.", "checks": ok_checks_coding(coding::SELF_REVIEW)}),
+    );
+    f.runner.push(0, PASS4); // baseline
+    f.runner.push(101, RED2); // red
+    f.runner.push(0, PASS4); // green #1 (refactor reuses)
     f.runner
-        .push_unstarted("spawn failed: operation not permitted");
+        .push_unstarted("spawn failed: operation not permitted"); // verify #1 (cache miss)
     let id = wf.devrun_start(&coding_spec(&f)).unwrap();
     wf.devrun_drive(&id).unwrap();
     let greens: Vec<String> = f
@@ -6478,9 +6571,8 @@ fn a_revision_with_no_test_file_to_keep_is_sent_back_to_red() {
         &[("tests/greet_test.rs", RED_TEST)],
     );
     script_coding_rest(&f.agent, 1);
-    f.runner.push(0, PASS4);
-    f.runner.push(0, PASS4);
-    f.runner.push(101, RED2);
+    f.runner.push(0, PASS4); // baseline (red #1 makes no edits and reuses baseline pass)
+    f.runner.push(101, RED2); // red #2 adds tests/greet_test.rs
     let mut spec = coding_spec(&f);
     spec.labels = vec![coding::REVISION_LABEL.into()];
     let id = wf.devrun_start(&spec).unwrap();
@@ -6628,7 +6720,10 @@ fn a_refused_red_keeps_the_note_it_was_given_and_nothing_leaves_the_run_data() {
         coding::RED,
         json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet.",
             "checks": ok_checks_coding(coding::RED)}),
-        &[("tests/greet_test.rs", RED_TEST)],
+        &[(
+            "tests/greet_test.rs",
+            &format!("{RED_TEST}// retry with failing assertion\n"),
+        )],
     );
     script_coding_rest(&f.agent, 1);
     f.runner.push(0, PASS4);
@@ -6703,7 +6798,10 @@ fn red_is_told_which_new_tests_already_pass_and_the_refusal_is_kept() {
         coding::RED,
         json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet.",
             "checks": ok_checks_coding(coding::RED)}),
-        &[("tests/greet_test.rs", RED_TEST)],
+        &[(
+            "tests/greet_test.rs",
+            &format!("{RED_TEST}// retry with failing assertion\n"),
+        )],
     );
     script_coding_rest(&f.agent, 1);
     f.runner.push(0, PASS4);
@@ -7767,10 +7865,7 @@ fn diff_review_sendback_skips_design_and_red_and_preserves_findings_and_design_n
     script_coding_rest(&f.agent, 1);
     f.runner.push(0, PASS4); // baseline before red
     f.runner.push(101, RED2); // after red
-    f.runner.push(0, PASS4); // round 0 green
-    f.runner.push(0, PASS4); // round 0 refactor
-    f.runner.push(0, PASS4); // round 0 verify
-    f.runner.push(0, PASS4); // round 0 self_review
+    f.runner.push(0, PASS4); // round 0 green (refactor, verify, self_review reuse on unchanged code)
 
     // Round 1 (diff_review send-back): NO design, NO red! Starts directly at green.
     // Green edits both product code and tests (allowed in direct-fix mode).
@@ -7794,12 +7889,16 @@ fn diff_review_sendback_skips_design_and_red_and_preserves_findings_and_design_n
         coding::REFACTOR,
         json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
     );
-    // Verify fails once to prove verify is NOT weakened on direct-fix rounds; green retries and
-    // verify then succeeds.
-    f.agent.on(
+    // Verify #1 touches a non-test file so verify genuinely re-runs tests and fails once to prove
+    // verify is NOT weakened on direct-fix rounds; green retries and verify then succeeds.
+    f.agent.on_with_files(
         Kind::Coding,
         coding::VERIFY,
         json!({"status": "succeeded", "checks": ok_checks_coding(coding::VERIFY)}),
+        &[(
+            "verify-note.txt",
+            "invalidate cache for verify failure check\n",
+        )],
     );
     f.agent.on_with_files(
         Kind::Coding,
@@ -7825,12 +7924,9 @@ fn diff_review_sendback_skips_design_and_red_and_preserves_findings_and_design_n
             "checks": ok_checks_coding(coding::SELF_REVIEW),
         }),
     );
-    f.runner.push(0, PASS4); // round 1 green #1
-    f.runner.push(0, PASS4); // round 1 refactor
+    f.runner.push(0, PASS4); // round 1 green #1 (refactor reuses)
     f.runner.push(101, GREEN_FAIL); // round 1 verify #1 fails -> sends back to green!
-    f.runner.push(0, PASS4); // round 1 green #2 (retry after verify failure)
-    f.runner.push(0, PASS4); // round 1 verify #2 passes
-    f.runner.push(0, PASS4); // round 1 self_review
+    f.runner.push(0, PASS4); // round 1 green #2 (verify #2 & self_review reuse)
 
     let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
     let st = status(&wf, &work);
@@ -8165,10 +8261,7 @@ fn automatic_premerge_run_fixing_stays_full_test_first() {
     script_coding_rest(&f.agent, 1);
     f.runner.push(0, PASS4); // round 0 baseline before red
     f.runner.push(101, RED2); // round 0 after red
-    f.runner.push(0, PASS4); // round 0 green
-    f.runner.push(0, PASS4); // round 0 refactor
-    f.runner.push(0, PASS4); // round 0 verify
-    f.runner.push(0, PASS4); // round 0 self_review
+    f.runner.push(0, PASS4); // round 0 green (refactor, verify, self_review reuse on unchanged code)
                              // Pre-merge gate fails tests on head -> triggers WORKFLOW.RUN.FIXING!
     f.runner.push(101, GREEN_FAIL);
 
@@ -8246,10 +8339,7 @@ fn not_done_completion_remediation_stays_full_test_first() {
     script_coding_rest(&f.agent, 1);
     f.runner.push(0, PASS4); // round 0 baseline
     f.runner.push(101, RED2); // round 0 red
-    f.runner.push(0, PASS4); // round 0 green
-    f.runner.push(0, PASS4); // round 0 refactor
-    f.runner.push(0, PASS4); // round 0 verify
-    f.runner.push(0, PASS4); // round 0 self_review
+    f.runner.push(0, PASS4); // round 0 green (refactor, verify, self_review reuse on unchanged code)
                              // Pre-merge #1 fails -> automatic RUN.FIXING (round 1).
     f.runner.push(101, GREEN_FAIL);
 
@@ -8265,12 +8355,7 @@ fn not_done_completion_remediation_stays_full_test_first() {
         json!({"status": "succeeded", "document": "Keep existing tests.", "checks": ok_checks_coding(coding::RED)}),
     );
     script_coding_rest(&f.agent, 1);
-    f.runner.push(0, PASS4); // round 1 baseline
-    f.runner.push(0, PASS4); // round 1 red
-    f.runner.push(0, PASS4); // round 1 green
-    f.runner.push(0, PASS4); // round 1 refactor
-    f.runner.push(0, PASS4); // round 1 verify
-    f.runner.push(0, PASS4); // round 1 self_review
+    f.runner.push(0, PASS4); // round 1 baseline (red, green, refactor, verify, self_review reuse on unchanged code)
                              // Pre-merge #2 fails -> holds as "Not done" for the person!
     f.runner.push(101, GREEN_FAIL);
 
@@ -8600,17 +8685,11 @@ fn diff_review_direct_fix_followed_by_premerge_run_fixing_stays_full_test_first(
     script_coding_rest(&f.agent, 1);
     f.runner.push(0, PASS4); // round 0 baseline
     f.runner.push(101, RED2); // round 0 red
-    f.runner.push(0, PASS4); // round 0 green
-    f.runner.push(0, PASS4); // round 0 refactor
-    f.runner.push(0, PASS4); // round 0 verify
-    f.runner.push(0, PASS4); // round 0 self_review
+    f.runner.push(0, PASS4); // round 0 green (refactor, verify, self_review reuse on unchanged code)
 
     // Round 1 (diff_review send-back): direct-fix (green -> refactor -> verify -> self_review).
     script_coding_rest(&f.agent, 1);
-    f.runner.push(0, PASS4); // round 1 green
-    f.runner.push(0, PASS4); // round 1 refactor
-    f.runner.push(0, PASS4); // round 1 verify
-    f.runner.push(0, PASS4); // round 1 self_review
+    f.runner.push(0, PASS4); // round 1 green (refactor, verify, self_review reuse on unchanged code)
                              // Pre-merge gate after round 1 fails tests -> triggers WORKFLOW.RUN.FIXING!
     f.runner.push(101, GREEN_FAIL);
 
@@ -14966,6 +15045,368 @@ fn person_chat_reply_answers_devrun_wait_and_shell_stop_via_orchestrator() {
     assert_eq!(stop_res["result"]["answered_by"], "person", "{stop_res}");
     assert_eq!(stop_res["result"]["message_id"], stop_msg_id, "{stop_res}");
     assert_eq!(get(&wf, &run_id)["status"], "cancelled");
+}
+
+/// Item #2: When the worktree code has not changed since Tamma ran tests and lint, later stages
+/// (`refactor`, `verify`, `self_review`) reuse the recorded passing results without spawning the
+/// commands again; when a later stage edits code, the fingerprint changes and tests re-run.
+#[test]
+fn unchanged_worktree_reuses_recorded_test_and_lint_results_and_reruns_after_edit() {
+    const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    // Refactor makes NO edits -> reuses GREEN's test pass.
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    // Verify #1 makes NO edits -> reuses GREEN's test pass, runs lint ONCE, then replies blocked
+    // so VERIFY #2 runs on the exact same unchanged worktree and MUST hit the lint cache!
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "blocked", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+            {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
+            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
+        ]}),
+    );
+    // Verify #1b on the exact same unchanged worktree -> reuses BOTH test pass AND lint pass!
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+            {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
+            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
+        ]}),
+    );
+    // Self-review #1 rejects with a blocking finding -> sends back to GREEN #2.
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({
+            "status": "succeeded",
+            "review_approved": false,
+            "review_issues": [{"id": "AC-1-trim", "severity": "major", "category": "acceptance", "summary": "Trim greeting output"}],
+            "checks": ok_checks_coding(coding::SELF_REVIEW),
+        }),
+    );
+    // GREEN #2 edits src/greet.rs -> fingerprint changes, so tests AND lint MUST re-run!
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\".trim() }\n",
+        )],
+    );
+    // Verify #2 makes NO edits -> reuses GREEN #2's test pass, runs lint ONCE for the new code.
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+            {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
+            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
+        ]}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({
+            "status": "succeeded",
+            "review_approved": true,
+            "review_issues": [],
+            "document": "Diff summary: greet trimmed.",
+            "checks": ok_checks_coding(coding::SELF_REVIEW),
+        }),
+    );
+
+    f.runner.push(0, PASS4); // #1 baseline
+    f.runner.push(101, RED2); // #2 red
+    f.runner.push(0, PASS6); // #3 green #1 (refactor, verify #1, self_review #1 reuse!)
+    f.runner.push(0, "clippy ok #1"); // #4 verify #1 lint
+    f.runner.push(0, PASS6); // #5 green #2 (changed code -> re-runs tests; verify #2 & self_review #2 reuse!)
+    f.runner.push(0, "clippy ok #2"); // #6 verify #2 lint (changed code -> re-runs lint)
+
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+
+    let ran = f.runner.calls.lock().unwrap().clone();
+    let test_runs = ran
+        .iter()
+        .filter(|c| {
+            c.first().map(String::as_str) == Some("cargo")
+                && c.get(1).map(String::as_str) == Some("test")
+        })
+        .count();
+    let lint_runs = ran
+        .iter()
+        .filter(|c| {
+            c.first().map(String::as_str) == Some("cargo")
+                && c.get(1).map(String::as_str) == Some("clippy")
+        })
+        .count();
+    assert_eq!(
+        test_runs, 4,
+        "expected exactly 4 test runs (baseline, red, green #1, green #2) with zero redundant refactor/verify/self_review reruns; got {ran:?}"
+    );
+    let verify_calls = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::VERIFY)
+        .count();
+    assert_eq!(
+        verify_calls, 3,
+        "expected 3 verify turns (verify #1 blocked, verify #1b lint cache hit, verify #2 after edit)"
+    );
+    assert_eq!(
+        lint_runs, 2,
+        "expected exactly 2 lint runs across 3 verify turns (verify #1b must hit the lint cache); got {ran:?}"
+    );
+}
+
+#[test]
+fn coding_round_reuses_same_role_session_and_keeps_reviews_fresh() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let calls = f.agent.calls();
+    let call_for = |stage: &str| {
+        calls
+            .iter()
+            .find(|c| c.stage == stage)
+            .unwrap_or_else(|| panic!("expected call for stage {stage} in {calls:#?}"))
+    };
+    let design = call_for(coding::DESIGN);
+    let red = call_for(coding::RED);
+    let green = call_for(coding::GREEN);
+    let refactor = call_for(coding::REFACTOR);
+    let self_review = call_for(coding::SELF_REVIEW);
+
+    assert!(design.continue_session.is_none(), "design starts fresh");
+    assert!(
+        red.continue_session.is_none(),
+        "red uses implementer role (different from design's planner), so starts fresh"
+    );
+    let red_expected_session = format!("scripted-session-{}", red.op_id);
+    assert_eq!(
+        green
+            .continue_session
+            .as_ref()
+            .map(|s| s.native_thread_id.as_str()),
+        Some(red_expected_session.as_str()),
+        "green must continue red's session within the same coding round"
+    );
+    assert_eq!(
+        refactor
+            .continue_session
+            .as_ref()
+            .map(|s| s.native_thread_id.as_str()),
+        Some(red_expected_session.as_str()),
+        "refactor must continue the same coding-round session"
+    );
+    assert!(
+        self_review.continue_session.is_none(),
+        "self_review must always start a fresh session"
+    );
+    assert!(
+        self_review.prompt.contains("src/greet.rs"),
+        "fresh review must receive the changed file list and diff"
+    );
+}
+
+#[test]
+fn frozen_tracked_fixture_edit_rerun_prompt_names_exact_file_and_changed_lines() {
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("data")).unwrap();
+    std::fs::write(
+        f.repo.join("data/rooms.json"),
+        "{\n  \"rooms\": [\"Room A\"]\n}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(
+        f.repo.join("tests/rooms.test.js"),
+        "const fs = require('node:fs');\nconst assert = require('node:assert');\ntest('rooms', () => {\n  const raw = fs.readFileSync('data/rooms.json', 'utf8');\n  assert.ok(raw.includes('Room A'));\n});\n",
+    )
+    .unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "add rooms fixture"],
+    );
+
+    script_coding_design_red(&f.agent);
+    // First green attempt edits tracked fixture `data/rooms.json` without `red_change_reason`.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[
+            (
+                "src/greet.rs",
+                "pub fn greet() -> &'static str { \"hi\" }\n",
+            ),
+            (
+                "data/rooms.json",
+                "{\n  \"rooms\": [\"Room A\", \"Room B\"]\n}\n",
+            ),
+        ],
+    );
+    // Second green attempt succeeds cleanly after Tamma restores `data/rooms.json`.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on(Kind::Coding, coding::VERIFY, verify_reply());
+    f.agent
+        .on(Kind::Coding, coding::SELF_REVIEW, self_review_reply());
+
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let greens: Vec<_> = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .collect();
+    assert!(
+        greens.len() >= 2,
+        "expected green rerun after tracked fixture edit, got {} call(s)",
+        greens.len()
+    );
+    let retry_prompt = &greens[1].prompt;
+    assert!(
+        retry_prompt.contains("data/rooms.json"),
+        "rerun prompt must name the exact edited tracked file:\n{retry_prompt}"
+    );
+    assert!(
+        retry_prompt.contains("\"rooms\": [\"Room A\", \"Room B\"]")
+            || retry_prompt.contains("Refused edit to existing tracked"),
+        "rerun prompt must show changed lines and recovery instructions:\n{retry_prompt}"
+    );
+}
+
+#[test]
+fn interrupted_and_malformed_coding_turns_clear_round_session_before_retry() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    // 1. First GREEN turn is interrupted (`TURN_CANCELLED`) below the retry cap: must clear the
+    //    saved `red` round_session so the retry starts fresh instead of resuming an interrupted
+    //    session.
+    f.agent.fail(
+        Kind::Coding,
+        coding::GREEN,
+        tamma_workflows::ports::PortError {
+            reason: Some(tamma_workflows::ports::TURN_CANCELLED.into()),
+            ..tamma_workflows::ports::PortError::fatal("turn interrupted")
+        },
+    );
+    // 2. Second GREEN turn returns a malformed non-JSON reply: must ALSO clear `round_session`
+    //    so the third GREEN attempt starts fresh.
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!("not-a-json-object-reply"),
+    );
+    // 3. Third GREEN turn succeeds cleanly and completes the run.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on(Kind::Coding, coding::VERIFY, verify_reply());
+    f.agent
+        .on(Kind::Coding, coding::SELF_REVIEW, self_review_reply());
+
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let greens: Vec<_> = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .collect();
+    assert_eq!(greens.len(), 3, "expected 3 green turns: {greens:#?}");
+    assert!(
+        greens[0].continue_session.is_some(),
+        "initial green turn continues red's session"
+    );
+    assert!(
+        greens[1].continue_session.is_none(),
+        "retry after TURN_CANCELLED interruption must start a fresh session"
+    );
+    assert!(
+        greens[2].continue_session.is_none(),
+        "retry after malformed non-JSON reply must start a fresh session"
+    );
 }
 
 // ---------------------------------------------------------------------------------------

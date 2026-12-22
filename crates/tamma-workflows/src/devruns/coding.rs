@@ -1338,10 +1338,15 @@ impl State {
         if stage == SELF_REVIEW && Self::is_listed_rejection(receipt) {
             return next.judge_self_review(self, receipt);
         }
+        // An approved self-review is judged by its JSON `review_approved` + `review_issues` and
+        // Tamma's own recorded check results (and still enforces the frozen-test hash guard
+        // below): it must never be rerun with `evidence_missing` because its prose checklist
+        // lacks words or marks a non-blocking item failed (v0.1.69 benchmark turns 46–51).
         if !(stage == SESSION
             && self.direct_fix_reason.is_none()
             && receipt.tests_passed == Some(false))
             && !(self.single_session && stage == VERIFY && receipt.tests_passed.is_none())
+            && !(stage == SELF_REVIEW && receipt.review_approved == Some(true))
         {
             let gaps = evidence_gaps_for_mode(
                 &stage,
@@ -2003,11 +2008,7 @@ impl State {
         if !tests_failed {
             match &receipt.review_issues {
                 None if receipt.review_approved == Some(true) => {
-                    return self.terminal(
-                        COMPLETE,
-                        "completed",
-                        "The change is tested and reviewed.",
-                    );
+                    return self.complete_self_review(receipt, Vec::new());
                 }
                 Some(list) if !list.iter().any(ReviewIssue::is_blocking) => {
                     return self.complete_self_review(receipt, list.clone());
@@ -5243,7 +5244,9 @@ mod tests {
     }
 
     /// A checklist item the review marks failed is not a missing-evidence gap when the finding
-    /// list says what failed (the cell's `failedIsGap: false`).
+    /// list says what failed (the cell's `failedIsGap: false`), and an approved self-review is
+    /// judged by its JSON `review_approved` + `review_issues` and Tamma's own recorded checks
+    /// rather than re-running for `evidence_missing` when prose or a non-blocking check fails.
     #[test]
     fn a_failed_checklist_item_explained_by_the_findings_is_not_a_gap() {
         let mut r = self_review(false, vec![issue("nan", "major", "edge_case")]);
@@ -5251,11 +5254,68 @@ mod tests {
         checks[0].status = "failed".into();
         let s = at_self_review().advance(Some(&r), 0);
         assert_eq!(s.stage, COMPLETE, "{:?}", s.last_notes);
-        // An approving review must still have every item done.
+        // An approving review with only non-blocking notes completes instead of looping on
+        // `evidence_missing` even when a checklist item is marked failed or omitted.
         r.review_approved = Some(true);
         let s = at_self_review().advance(Some(&r), 0);
-        assert_eq!(s.stage, SELF_REVIEW);
-        assert_eq!(rerun(&s).0, Some("evidence_missing"));
+        assert_eq!(s.stage, COMPLETE, "{:?}", s.last_notes);
+        assert!(s.rerun.is_none(), "{:?}", s.rerun);
+    }
+
+    /// Reproduces v0.1.69 Astra benchmark turns 46–51: `self_review` returned
+    /// `review_approved: true` with 3 minor issues and `"docs": "failed"` / `"tests": "failed"`
+    /// in its prose checklist (or omitted checks altogether) while Tamma's own recorded test run
+    /// passed (`tests_passed: Some(true)`). It must complete immediately without looping on
+    /// `evidence_missing`, while blocking issues or failing recorded tests still send back.
+    #[test]
+    fn approved_self_review_turns_46_to_51_completes_without_evidence_missing_loop() {
+        // Turn 46: review_approved = true, 3 minor non-blocking issues, "docs": "failed"
+        let mut turn_46 = self_review(
+            true,
+            vec![
+                issue("series-move-comment", "minor", "style"),
+                issue("error-wording", "minor", "style"),
+                issue("doc-note", "minor", "style"),
+            ],
+        );
+        if let Some(checks) = turn_46.coding.as_mut().and_then(|c| c.checks.as_mut()) {
+            for chk in checks.iter_mut() {
+                if chk.id == "docs" || chk.id == "tests" {
+                    chk.status = "failed".into();
+                }
+            }
+        }
+        let s = at_self_review().advance(Some(&turn_46), 0);
+        assert_eq!(
+            s.stage, COMPLETE,
+            "approved self_review with minor issues and failed prose checks must complete: {:?}",
+            s.last_notes
+        );
+        assert!(s.rerun.is_none(), "{:?}", s.rerun);
+        assert_eq!(s.review_notes.len(), 3);
+
+        // Approved self_review with no prose checklist items at all (checks: None) also completes
+        // when Tamma's recorded tests passed.
+        let mut no_checks = self_review(true, vec![]);
+        if let Some(c) = no_checks.coding.as_mut() {
+            c.checks = None;
+        }
+        let s_no_checks = at_self_review().advance(Some(&no_checks), 0);
+        assert_eq!(
+            s_no_checks.stage, COMPLETE,
+            "approved self_review without prose checks must complete: {:?}",
+            s_no_checks.last_notes
+        );
+
+        // Guardrails remain intact: a blocking issue or failing recorded tests still route to GREEN.
+        let blocking = self_review(true, vec![issue("ac-1", "major", "acceptance")]);
+        let s_block = at_self_review().advance(Some(&blocking), 0);
+        assert_eq!(s_block.stage, GREEN);
+
+        let mut failed_tests = self_review(true, vec![]);
+        failed_tests.tests_passed = Some(false);
+        let s_fail = at_self_review().advance(Some(&failed_tests), 0);
+        assert_eq!(s_fail.stage, GREEN);
     }
 
     // ── Progress-based self-review (Tamma PR #743's rule) ────────────────

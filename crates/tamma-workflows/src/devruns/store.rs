@@ -480,6 +480,20 @@ pub struct StepResult {
 /// The most of one [`StepResult`] kept.
 pub const MAX_STEP_RESULT: usize = 16 * 1024;
 
+/// A deterministic test or lint run recorded against a specific worktree code fingerprint so
+/// subsequent stages (`VERIFY`, `SELF_REVIEW`, etc.) reuse the verified result instead of
+/// re-running the same command when the code has not changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedCommandRun {
+    pub worktree_sha256: String,
+    pub command: Vec<String>,
+    pub outcome: crate::ports::CommandOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<super::runner_report::RunnerReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_source: Option<String>,
+}
+
 /// What a run keeps on this computer besides its documents: the closed values the UI shows
 /// and the local text the next stages need. Never sent, never in events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -527,6 +541,12 @@ pub struct Facts {
     /// machine-readable report) or `heuristic` (its printed output).
     #[serde(default)]
     pub last_test_source: Option<String>,
+    /// Last executed test run keyed by worktree code fingerprint and exact command argv.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_test_run: Option<CachedCommandRun>,
+    /// Last executed lint run keyed by worktree code fingerprint and exact command argv.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_lint_run: Option<CachedCommandRun>,
     // --- debug ---
     #[serde(default)]
     pub environment: Option<String>,
@@ -770,6 +790,21 @@ pub struct Facts {
     /// cleared on recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_data: Option<serde_json::Value>,
+    /// Active provider session for the current coding round + routing role so same-role,
+    /// same-model stages within one coding round continue the same session without re-reading
+    /// files. Always ignored by reviews and cleared when a new round begins or a turn fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_session: Option<RoundCodingSession>,
+}
+
+/// Provider session kept across non-review coding stages of the same round and routing role.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundCodingSession {
+    pub round: u32,
+    pub routing_role: String,
+    pub account_id: String,
+    pub model: String,
+    pub native_thread_id: String,
 }
 
 /// Persistent restore journal for in-place base verification. Every entry stores the pre-swap

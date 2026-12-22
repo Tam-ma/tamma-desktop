@@ -2669,6 +2669,20 @@ impl Workflows {
         let Some(c) = facts.test_command.clone().filter(|c| !c.is_empty()) else {
             return Ok(None);
         };
+        let git = self.cfg.ports.workspace.as_ref().map(|w| w.git());
+        let fp = git.and_then(|g| trusted::worktree_code_fingerprint(g, root));
+        if let (Some(fp), Some(cached)) = (fp.as_deref(), facts.cached_test_run.as_ref()) {
+            if cached.worktree_sha256 == fp && cached.command == c && cached.outcome.passed() {
+                if let Some(src) = &cached.test_source {
+                    facts.last_test_source = Some(src.clone());
+                }
+                let mut outcome = cached.outcome.clone();
+                if outcome.report.is_none() {
+                    outcome.report = cached.report.clone().map(std::sync::Arc::new);
+                }
+                return Ok(Some(outcome));
+            }
+        }
         self.gate_devrun_deps(work, root)?;
         let out = self.heavy_step(
             work.map(|w| w.workflow_id.as_str()),
@@ -2682,10 +2696,34 @@ impl Workflows {
                 )
             },
         )?;
-        facts.last_test_source = Some(match runner_report::source_of(&out) {
+        let source = match runner_report::source_of(&out) {
             (source, Some(runner)) => format!("{source}:{runner}"),
             (source, None) => source.to_owned(),
-        });
+        };
+        facts.last_test_source = Some(source.clone());
+        // Cache only when:
+        // 1. The command passed;
+        // 2. Both pre-run and post-run worktree fingerprints succeeded and are identical (so a
+        //    command that mutated files during execution never stamps the post-mutation tree as
+        //    tested, and a failed recomputation never falls back to a stale fingerprint); and
+        // 3. Complete measurement data survives persistence (no truncated heuristic `full_output`
+        //    without a structured `RunnerReport`).
+        let lossless = out.full_output.is_none() || out.report.is_some();
+        if out.passed() && lossless {
+            let after_fp = git.and_then(|g| trusted::worktree_code_fingerprint(g, root));
+            facts.cached_test_run = match (fp, after_fp) {
+                (Some(before), Some(after)) if before == after => Some(store::CachedCommandRun {
+                    worktree_sha256: after,
+                    command: c,
+                    outcome: out.clone(),
+                    report: out.report.as_deref().cloned(),
+                    test_source: Some(source),
+                }),
+                _ => None,
+            };
+        } else {
+            facts.cached_test_run = None;
+        }
         Ok(Some(out))
     }
 
@@ -3868,6 +3906,25 @@ impl Workflows {
                 prompt.push_str(&note);
             }
         }
+        let routing_role = stages::routing_role(kind, &stage);
+        let stage_continues_round_session = kind == Kind::Coding
+            && matches!(
+                stage.as_str(),
+                coding::DESIGN | coding::RED | coding::GREEN | coding::REFACTOR | coding::SESSION
+            );
+        let continue_session = if stage_continues_round_session {
+            facts
+                .round_session
+                .as_ref()
+                .filter(|s| s.round == row.round && s.routing_role == routing_role)
+                .map(|s| stages::ContinueSession {
+                    account_id: s.account_id.clone(),
+                    model: s.model.clone(),
+                    native_thread_id: s.native_thread_id.clone(),
+                })
+        } else {
+            None
+        };
         let turn = DevTurn {
             op_id,
             workflow_id: work_id,
@@ -3882,9 +3939,10 @@ impl Workflows {
             stage: stage.clone(),
             role,
             action,
-            routing_role: stages::routing_role(kind, &stage).into(),
+            routing_role: routing_role.into(),
             brain_role,
             live_turn_id: Some(live_turn_id),
+            continue_session,
             prompt,
             approval_policy,
         };
@@ -4035,6 +4093,40 @@ impl Workflows {
             };
             if !facts.turn_authors.iter().any(|a| a.same(&author)) {
                 facts.turn_authors.push(author);
+            }
+        }
+        // Within one coding round, keep the active provider session for subsequent same-role,
+        // same-model non-review stages ONLY when this turn produced a valid non-failed reply with
+        // provider metadata; clear it on failed/malformed/stopped turns or missing metadata so
+        // retries never carry a stale or broken session.
+        if stage_continues_round_session {
+            if !stopped && receipt.status != Status::Failed && !reply.raw.trim().is_empty() {
+                if let (Some(account_id), Some(native_thread_id)) = (
+                    reply.provider_instance_id.clone(),
+                    reply
+                        .native_thread_id
+                        .clone()
+                        .filter(|s| !s.trim().is_empty()),
+                ) {
+                    let model = reply
+                        .models
+                        .resolved
+                        .clone()
+                        .or_else(|| reply.models.reported.clone())
+                        .or_else(|| reply.models.requested.clone())
+                        .unwrap_or_default();
+                    facts.round_session = Some(store::RoundCodingSession {
+                        round: row.round,
+                        routing_role: routing_role.into(),
+                        account_id,
+                        model,
+                        native_thread_id,
+                    });
+                } else {
+                    facts.round_session = None;
+                }
+            } else {
+                facts.round_session = None;
             }
         }
         // The values the flows trust: measured here (a stopped turn left nothing to measure).
@@ -4317,6 +4409,7 @@ impl Workflows {
                 return Ok(false);
             }
             facts.interrupted_turns += 1;
+            facts.round_session = None;
             store::save_facts(tx, &row.run_id, &facts)?;
             // The same step runs again because its turn was stopped before it finished.
             let mut extra = json!({
@@ -4460,6 +4553,8 @@ impl Workflows {
                 ) {
                     Ok(v) => v,
                     Err(why) => {
+                        facts.cached_test_run = None;
+                        facts.cached_lint_run = None;
                         facts.base_verify_escalation = Some(format!(
                             "Could not read baseline test data from git during `red` ({why})."
                         ));
@@ -4496,6 +4591,8 @@ impl Workflows {
                     ) {
                         Ok(edits) => edits,
                         Err(why) => {
+                            facts.cached_test_run = None;
+                            facts.cached_lint_run = None;
                             facts.base_verify_escalation = Some(format!(
                                 "Could not verify pre-existing tracked tests against baseline in `red` ({why})."
                             ));
@@ -4529,6 +4626,8 @@ impl Workflows {
                     c.red_tests_sha256 = None;
                     c.tests_written = None;
                     c.tests_failed = None;
+                    facts.cached_test_run = None;
+                    facts.cached_lint_run = None;
                     facts.proposed_red_tests_sha256 = None;
                     facts.proposed_red_change_reason = None;
                     facts.red_refused = Some(trusted::RedRefusal::TestError);
@@ -4741,6 +4840,8 @@ impl Workflows {
                     !(revision && coding::revision_accepts(r, c.red_tests_sha256.is_some()))
                 });
                 if let Some(refused) = &facts.red_refused {
+                    facts.cached_test_run = None;
+                    facts.cached_lint_run = None;
                     // The note the next attempt gets: the state machine's, on this receipt,
                     // and Tamma's note on the run (shown to it as the last attempt's notes).
                     let reported = docs
@@ -4906,6 +5007,8 @@ impl Workflows {
                         ) {
                             Ok(v) => v,
                             Err(why) => {
+                                facts.cached_test_run = None;
+                                facts.cached_lint_run = None;
                                 c.red_change_reason = None;
                                 facts.proposed_red_tests_sha256 = None;
                                 facts.proposed_red_change_reason = None;
@@ -4952,6 +5055,8 @@ impl Workflows {
                                     validated_edits = validated;
                                 }
                                 Err(tracked_guard::TrackedGuardError::Unavailable(why)) => {
+                                    facts.cached_test_run = None;
+                                    facts.cached_lint_run = None;
                                     let _ = tracked_guard::restore_paths_from_baseline(
                                         git,
                                         root,
@@ -5053,6 +5158,12 @@ impl Workflows {
                             }
                         }
                     }
+                    // Never retain a cached pass that ran against an unapproved or refused edit
+                    // to the frozen/tracked test suite.
+                    if tracked_refused || (hash_changed && !already_approved) {
+                        facts.cached_test_run = None;
+                        facts.cached_lint_run = None;
+                    }
                     facts.red_edit_approvable = c.red_tests_sha256.clone().filter(|_| {
                         !tracked_refused && facts.changed_tracked_test_files.is_empty()
                     });
@@ -5078,9 +5189,10 @@ impl Workflows {
                         facts.proposed_red_change_reason = None;
                     }
                 }
-                // What green's or verify's edit of the red tests changed, for the decision on
-                // it (the other steps' edits have budgets of their own and no decision).
-                if matches!(stage, coding::GREEN | coding::VERIFY) {
+                // What session's, green's, or verify's edit of the red tests changed, for both
+                // the escalation decision card and the next rerun attempt's feedback note so the
+                // developer knows the exact file(s) and lines that differed.
+                if matches!(stage, coding::SESSION | coding::GREEN | coding::VERIFY) {
                     let held = facts
                         .held_red_sha256
                         .clone()
@@ -5093,6 +5205,28 @@ impl Workflows {
                         .and_then(|edited| {
                             red_edit_summary(git, root, facts, held.as_deref()?, &edited)
                         });
+                    if let Some(changes) = facts.red_edit_changes.as_ref() {
+                        let has_reason = receipt
+                            .coding
+                            .as_ref()
+                            .and_then(|c| c.red_change_reason.as_deref())
+                            .map(str::trim)
+                            .is_some_and(|r| !r.is_empty());
+                        let note_already_names = facts
+                            .notes
+                            .as_deref()
+                            .is_some_and(|n| n.contains("Refused edit to existing tracked"));
+                        if !has_reason && !note_already_names {
+                            let detail = format!(
+                                "Frozen test/helper hash mismatch detected in: {}. Restore those existing lines verbatim (adding new tests or purely additive imports is allowed), or provide `red_change_reason` citing the acceptance criterion that requires editing an existing test.",
+                                changes.text
+                            );
+                            facts.notes = Some(match facts.notes.take() {
+                                Some(n) if !n.trim().is_empty() => format!("{n}\n\n{detail}"),
+                                _ => detail,
+                            });
+                        }
+                    }
                 }
                 if run.as_ref().is_some_and(|o| !ran(o)) {
                     facts.tests_passed = None;
@@ -5117,6 +5251,8 @@ impl Workflows {
                         ) {
                             BaseVerify::Confirmed => {}
                             BaseVerify::Refused(refusal) => {
+                                facts.cached_test_run = None;
+                                facts.cached_lint_run = None;
                                 let c = receipt.coding.get_or_insert_with(Default::default);
                                 c.red_change_reason = None;
                                 facts.proposed_red_tests_sha256 = None;
@@ -5141,9 +5277,13 @@ impl Workflows {
                                 }
                             }
                             BaseVerify::ShuttingDown => {
+                                facts.cached_test_run = None;
+                                facts.cached_lint_run = None;
                                 return Err(crate::machine::shutting_down());
                             }
                             BaseVerify::Unavailable(why) => {
+                                facts.cached_test_run = None;
+                                facts.cached_lint_run = None;
                                 let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
                                 let _ = tracked_guard::restore_paths_from_baseline(
                                     git,
@@ -5262,10 +5402,59 @@ impl Workflows {
                         stages::set_check(receipt, facts, stage, "tests", passed, tests_evidence);
                         let before_lint = red_hash(facts);
                         // This verify's lint run replaces the last one, including when it
-                        // cannot start: an earlier verify's output never stands in for it.
+                        // cannot start: an earlier verify's output never stands in for it
+                        // unless the exact worktree code fingerprint and lint command match.
                         facts.last_lint_output = None;
-                        let lint_run =
-                            self.run_tests(work, root, facts.lint_command.as_ref(), "lint")?;
+                        let lint_fp = git.and_then(|g| trusted::worktree_code_fingerprint(g, root));
+                        let lint_run = match (
+                            lint_fp.as_deref(),
+                            facts.lint_command.as_ref(),
+                            facts.cached_lint_run.as_ref(),
+                        ) {
+                            (Some(fp), Some(cmd), Some(cached))
+                                if !cmd.is_empty()
+                                    && cached.worktree_sha256 == fp
+                                    && cached.command == *cmd
+                                    && cached.outcome.passed() =>
+                            {
+                                Some(cached.outcome.clone())
+                            }
+                            _ => {
+                                let out = self.run_tests(
+                                    work,
+                                    root,
+                                    facts.lint_command.as_ref(),
+                                    "lint",
+                                )?;
+                                if let (Some(cmd), Some(o)) =
+                                    (facts.lint_command.as_ref(), out.as_ref())
+                                {
+                                    let lossless = o.full_output.is_none();
+                                    if !cmd.is_empty() && o.passed() && lossless {
+                                        let after_fp = git.and_then(|g| {
+                                            trusted::worktree_code_fingerprint(g, root)
+                                        });
+                                        facts.cached_lint_run = match (lint_fp, after_fp) {
+                                            (Some(before), Some(after)) if before == after => {
+                                                Some(store::CachedCommandRun {
+                                                    worktree_sha256: after,
+                                                    command: cmd.clone(),
+                                                    outcome: o.clone(),
+                                                    report: None,
+                                                    test_source: None,
+                                                })
+                                            }
+                                            _ => None,
+                                        };
+                                    } else {
+                                        facts.cached_lint_run = None;
+                                    }
+                                } else {
+                                    facts.cached_lint_run = None;
+                                }
+                                out
+                            }
+                        };
                         // A fixing lint command (`eslint --fix`, prettier) may rewrite the
                         // guarded tests; that is Tamma's run, not the agent's edit.
                         let linted = red_hash(facts);
@@ -5455,6 +5644,8 @@ impl Workflows {
                 &guarded,
                 facts,
             ) {
+                facts.cached_test_run = None;
+                facts.cached_lint_run = None;
                 facts.base_verify_escalation = Some(format!(
                     "Could not read baseline test data from git ({why})."
                 ));
@@ -5633,6 +5824,8 @@ impl Workflows {
             // Shutting down: nothing is recorded; the step runs after the restart.
             Err((SHUTTING_DOWN, _)) => return Err(crate::machine::shutting_down()),
             Err((reason, detail)) => {
+                facts.cached_test_run = None;
+                facts.cached_lint_run = None;
                 facts.red_refused = None;
                 facts.notes = Some(clip(
                     &format!("Tamma could not measure the red tests ({reason}): {detail}"),
@@ -5660,6 +5853,8 @@ impl Workflows {
             &inspected.guarded,
             facts,
         ) {
+            facts.cached_test_run = None;
+            facts.cached_lint_run = None;
             facts.base_verify_escalation = Some(format!(
                 "Could not read baseline test data from git ({why})."
             ));
@@ -5892,6 +6087,8 @@ impl Workflows {
         // When red is refused, return right away so advance_inner falls back to RED with the
         // red refusal note and red test output intact.
         if facts.red_refused.is_some() {
+            facts.cached_test_run = None;
+            facts.cached_lint_run = None;
             return Ok(());
         }
 
@@ -5955,6 +6152,8 @@ impl Workflows {
                     session_validated = validated;
                 }
                 Err(tracked_guard::TrackedGuardError::Unavailable(why)) => {
+                    facts.cached_test_run = None;
+                    facts.cached_lint_run = None;
                     let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
                     let _ = tracked_guard::restore_paths_from_baseline(
                         git,
@@ -6050,6 +6249,12 @@ impl Workflows {
                 }
             }
         }
+        // Never retain a cached pass that ran against an unapproved or refused edit to the
+        // frozen/tracked test suite.
+        if tracked_refused || (hash_changed && !already_approved) {
+            facts.cached_test_run = None;
+            facts.cached_lint_run = None;
+        }
         facts.red_edit_approvable = c
             .head_red_tests_sha256
             .clone()
@@ -6108,6 +6313,8 @@ impl Workflows {
             ) {
                 BaseVerify::Confirmed => {}
                 BaseVerify::Refused(refusal) => {
+                    facts.cached_test_run = None;
+                    facts.cached_lint_run = None;
                     let c = receipt.coding.get_or_insert_with(Default::default);
                     c.red_change_reason = None;
                     facts.proposed_red_tests_sha256 = None;
@@ -6130,8 +6337,14 @@ impl Workflows {
                         c.head_red_tests_sha256 = None;
                     }
                 }
-                BaseVerify::ShuttingDown => return Err(crate::machine::shutting_down()),
+                BaseVerify::ShuttingDown => {
+                    facts.cached_test_run = None;
+                    facts.cached_lint_run = None;
+                    return Err(crate::machine::shutting_down());
+                }
                 BaseVerify::Unavailable(why) => {
+                    facts.cached_test_run = None;
+                    facts.cached_lint_run = None;
                     let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
                     let _ = tracked_guard::restore_paths_from_baseline(
                         git,
