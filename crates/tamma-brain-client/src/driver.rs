@@ -1878,12 +1878,19 @@ impl RemoteRunDriver {
                 ForEachTargetSource::Targets(list) => match u32::try_from(list.len()) {
                     Ok(count) if count <= MAX_TARGETS => {
                         targets_count = Some(count);
+                        let digest = hash_target_list(&list);
+                        let _ = self.store.save_for_each_binding(
+                            parent_id,
+                            &stage_id,
+                            list.len(),
+                            &digest,
+                        );
                         for_each_history.insert(
                             stage_id.clone(),
                             ForEachStageHistory {
                                 source_listing_stage: stage_id.clone(),
                                 original_count: list.len(),
-                                targets_digest: hash_target_list(&list),
+                                targets_digest: digest,
                                 prior_outcomes_by_index: vec![Vec::new(); list.len()],
                                 is_for_each_stage_alias: false,
                             },
@@ -2040,10 +2047,17 @@ impl RemoteRunDriver {
     ) -> BrainResult<StepReceipt> {
         /// RAII guard that cleans up every prepared child worktree/branch on early error,
         /// cancellation, or future drop.
+        ///
+        /// Cancellation-safety invariants:
+        /// - `aborted` (`Arc<AtomicBool>`) is shared with `prepare_for_each_child` blocking tasks
+        ///   so a preparation that finishes AFTER `Drop` immediately cleans up its own worktree.
+        /// - `cleanup_all()` removes each child from `pending` ONLY AFTER its cleanup completes,
+        ///   so dropping mid-cleanup still leaves remaining children tracked for `Drop::drop`.
         struct ForEachCleanupGuard {
             exec: Arc<dyn ExactCallExecutor>,
             parent_id: String,
             pending: Vec<String>,
+            aborted: Arc<std::sync::atomic::AtomicBool>,
         }
         impl ForEachCleanupGuard {
             fn track(&mut self, child_id: String) {
@@ -2055,19 +2069,23 @@ impl RemoteRunDriver {
                 self.pending.retain(|id| id != child_id);
             }
             async fn cleanup_all(&mut self) {
-                let ids = std::mem::take(&mut self.pending);
-                for c_id in ids {
+                self.aborted
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                while let Some(c_id) = self.pending.last().cloned() {
                     let exec = self.exec.clone();
                     let p_id = self.parent_id.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         exec.cleanup_for_each_child(&p_id, &c_id);
                     })
                     .await;
+                    self.pending.pop();
                 }
             }
         }
         impl Drop for ForEachCleanupGuard {
             fn drop(&mut self) {
+                self.aborted
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 for c_id in self.pending.drain(..) {
                     self.exec.cleanup_for_each_child(&self.parent_id, &c_id);
                 }
@@ -2148,13 +2166,42 @@ impl RemoteRunDriver {
             }
         };
         let current_digest = hash_target_list(&local_targets);
+        let durable_binding = self.store.for_each_binding(parent_id, &spec.from_stage)?;
         if let Some(prev) = for_each_history.get(&spec.from_stage) {
             if local_targets.len() != prev.original_count || current_digest != prev.targets_digest {
                 return Ok(self
                     .fail_for_each_flows_upfront(&indexed, "plan_changed")
                     .await);
             }
+        } else if let Some((bound_count, bound_digest)) = durable_binding {
+            if local_targets.len() != bound_count || current_digest != bound_digest {
+                return Ok(self
+                    .fail_for_each_flows_upfront(&indexed, "plan_changed")
+                    .await);
+            }
+            for_each_history.insert(
+                spec.from_stage.clone(),
+                ForEachStageHistory {
+                    source_listing_stage: spec.from_stage.clone(),
+                    original_count: bound_count,
+                    targets_digest: bound_digest,
+                    prior_outcomes_by_index: vec![Vec::new(); bound_count],
+                    is_for_each_stage_alias: false,
+                },
+            );
+        } else if !ended_children.is_empty() {
+            // Resumed fan-out with already-ended children but no persisted target binding:
+            // fail closed rather than blindly trusting a potentially reordered target list.
+            return Ok(self
+                .fail_for_each_flows_upfront(&indexed, "plan_changed")
+                .await);
         } else {
+            self.store.save_for_each_binding(
+                parent_id,
+                &spec.from_stage,
+                local_targets.len(),
+                &current_digest,
+            )?;
             for_each_history.insert(
                 spec.from_stage.clone(),
                 ForEachStageHistory {
@@ -2195,6 +2242,7 @@ impl RemoteRunDriver {
             exec: self.exec.clone(),
             parent_id: parent_id.to_owned(),
             pending: Vec::new(),
+            aborted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let mut summaries = Vec::with_capacity(indexed.len());
         let mut items = Vec::with_capacity(indexed.len());
@@ -2252,8 +2300,23 @@ impl RemoteRunDriver {
                     let st_id = stage_id.clone();
                     let c_id = child_id.clone();
                     let t_id = target_id.clone();
+                    let aborted = cleanup_guard.aborted.clone();
                     let prep = match tokio::task::spawn_blocking(move || {
-                        exec_prep.prepare_for_each_child(&p_id, &st_id, &c_id, &t_id, &target_text)
+                        if aborted.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err("cancelled");
+                        }
+                        let res = exec_prep.prepare_for_each_child(
+                            &p_id,
+                            &st_id,
+                            &c_id,
+                            &t_id,
+                            &target_text,
+                        );
+                        if res.is_ok() && aborted.load(std::sync::atomic::Ordering::SeqCst) {
+                            exec_prep.cleanup_for_each_child(&p_id, &c_id);
+                            return Err("cancelled");
+                        }
+                        res
                     })
                     .await
                     {
@@ -2428,8 +2491,23 @@ impl RemoteRunDriver {
                     let st_id = stage_id.clone();
                     let c_id = child_id.clone();
                     let t_id = target_id.clone();
+                    let aborted = cleanup_guard.aborted.clone();
                     let prep = match tokio::task::spawn_blocking(move || {
-                        exec_prep.prepare_for_each_child(&p_id, &st_id, &c_id, &t_id, &target_text)
+                        if aborted.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err("cancelled");
+                        }
+                        let res = exec_prep.prepare_for_each_child(
+                            &p_id,
+                            &st_id,
+                            &c_id,
+                            &t_id,
+                            &target_text,
+                        );
+                        if res.is_ok() && aborted.load(std::sync::atomic::Ordering::SeqCst) {
+                            exec_prep.cleanup_for_each_child(&p_id, &c_id);
+                            return Err("cancelled");
+                        }
+                        res
                     })
                     .await
                     {
@@ -2896,6 +2974,7 @@ impl RemoteRunDriver {
         }
         let exec = self.exec.clone();
         let cancel = self.cancel.clone();
+        let run_id_ref = run_id;
         let run_id = run_id.to_owned();
         let workflow_id = workflow_id.to_owned();
         let run_inputs = self.inputs_for(&run_id);
@@ -3164,6 +3243,12 @@ impl RemoteRunDriver {
             task.await
                 .map_err(|_| BrainClientError::Local("step executor task failed".into()))?;
         if let Some(entry) = counted_targets_history {
+            self.store.save_for_each_binding(
+                run_id_ref,
+                &entry.source_listing_stage,
+                entry.original_count,
+                &entry.targets_digest,
+            )?;
             for_each_history.insert(entry.source_listing_stage.clone(), entry);
         }
         if cancelled {

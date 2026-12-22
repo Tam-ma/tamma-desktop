@@ -60,6 +60,13 @@ CREATE TABLE IF NOT EXISTS workflow_catalog (
     catalog_json TEXT NOT NULL,
     updated_at   TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS for_each_target_bindings (
+    run_id         TEXT NOT NULL,
+    stage_id       TEXT NOT NULL,
+    target_count   INTEGER NOT NULL,
+    targets_digest TEXT NOT NULL,
+    PRIMARY KEY (run_id, stage_id)
+);
 CREATE INDEX IF NOT EXISTS brain_runs_parent ON brain_runs(parent_run_id);
 CREATE INDEX IF NOT EXISTS brain_runs_created ON brain_runs(created_at);
 DROP TABLE IF EXISTS github_app;
@@ -551,6 +558,43 @@ impl BrainStore {
     pub fn clear_catalog(&self) -> BrainResult<()> {
         self.lock()?.execute("DELETE FROM workflow_catalog", [])?;
         Ok(())
+    }
+
+    /// Persists the immutable first-seen `(target_count, targets_digest)` binding for
+    /// `(run_id, stage_id)` so target identity survives daemon restarts (`ON CONFLICT DO NOTHING`).
+    pub fn save_for_each_binding(
+        &self,
+        run_id: &str,
+        stage_id: &str,
+        target_count: usize,
+        targets_digest: &str,
+    ) -> BrainResult<()> {
+        let count = i64::try_from(target_count).unwrap_or(i64::MAX);
+        self.lock()?.execute(
+            "INSERT INTO for_each_target_bindings (run_id, stage_id, target_count, targets_digest)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(run_id, stage_id) DO NOTHING",
+            params![run_id, stage_id, count, targets_digest],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the persisted `(target_count, targets_digest)` binding for `(run_id, stage_id)`.
+    pub fn for_each_binding(
+        &self,
+        run_id: &str,
+        stage_id: &str,
+    ) -> BrainResult<Option<(usize, String)>> {
+        let row: Option<(i64, String)> = self
+            .lock()?
+            .query_row(
+                "SELECT target_count, targets_digest FROM for_each_target_bindings
+                 WHERE run_id = ?1 AND stage_id = ?2",
+                params![run_id, stage_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(c, d)| usize::try_from(c).ok().map(|n| (n, d))))
     }
 }
 

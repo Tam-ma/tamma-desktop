@@ -1407,6 +1407,9 @@ Return a JSON object with:
     }
 
     fn sync_branch(&self, ctx: &StepContext<'_>, delivery: &mut Delivery) -> CallOutcome {
+        if self.is_for_each_child(ctx.run_id) {
+            return CallOutcome::blocked("for_each.unsupported_call");
+        }
         if !self.allowed(
             ctx,
             "agent-action:implement-task",
@@ -1498,6 +1501,9 @@ Return a JSON object with:
         key: &str,
         delivery: &mut Delivery,
     ) -> CallOutcome {
+        if self.is_for_each_child(ctx.run_id) {
+            return CallOutcome::blocked("for_each.unsupported_call");
+        }
         let denied = |note: &str| CallOutcome {
             action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
             ..CallOutcome::blocked(note)
@@ -2639,6 +2645,11 @@ impl ExactCallExecutor for DaemonExecutor {
             return MergeChildResult::Merged;
         }
 
+        let Some(parent_head_before_merge) = for_each_git_head_oid(parent_root) else {
+            remove_child_worktree(parent_root, wt_path, branch);
+            return MergeChildResult::Failed("failed");
+        };
+
         // Merge child branch into parent in ascending target order.
         let merge_ok = for_each_git(parent_root)
             .args([
@@ -2665,7 +2676,8 @@ impl ExactCallExecutor for DaemonExecutor {
         }
 
         // Distinguish real merge conflict from other git errors, abort, and verify the parent
-        // worktree actually returned to a clean non-merging state before reporting `Conflict`.
+        // worktree returned to a completely clean non-merging state at its pre-merge HEAD before
+        // reporting `Conflict`.
         let has_unmerged = for_each_git(parent_root)
             .args(["diff", "--name-only", "--diff-filter=U"])
             .output()
@@ -2679,19 +2691,46 @@ impl ExactCallExecutor for DaemonExecutor {
             .args(["-c", FOR_EACH_HOOKS_OFF, "merge", "--abort"])
             .status()
             .is_ok_and(|s| s.success());
-        let still_unmerged = match for_each_git(parent_root)
-            .args(["diff", "--name-only", "--diff-filter=U"])
+        // Fail-closed MERGE_HEAD check via `git rev-parse --git-path MERGE_HEAD` (works in both
+        // regular repos and linked worktrees, and distinguishes probe failure from absent ref).
+        let merge_head_absent = match for_each_git(parent_root)
+            .args(["rev-parse", "--git-path", "MERGE_HEAD"])
             .output()
         {
-            Ok(o) if o.status.success() => !o.stdout.is_empty(),
-            _ => true,
+            Ok(o) if o.status.success() => {
+                let raw = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                if raw.is_empty() {
+                    false
+                } else {
+                    let p = PathBuf::from(&raw);
+                    let resolved = if p.is_absolute() {
+                        p
+                    } else {
+                        parent_root.join(p)
+                    };
+                    !resolved.exists()
+                }
+            }
+            _ => false,
         };
-        let still_merge_head = for_each_git(parent_root)
-            .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-            .status()
-            .is_ok_and(|s| s.success());
+        // Require a completely clean working tree & index (no unmerged, staged, or unstaged
+        // leftovers) and unchanged pre-merge HEAD.
+        let parent_clean = match for_each_git(parent_root)
+            .args(["status", "--porcelain"])
+            .output()
+        {
+            Ok(o) if o.status.success() => o.stdout.is_empty(),
+            _ => false,
+        };
+        let head_unchanged = for_each_git_head_oid(parent_root).as_deref()
+            == Some(parent_head_before_merge.as_str());
         remove_child_worktree(parent_root, wt_path, branch);
-        if (has_unmerged || has_merge_head) && abort_ok && !still_unmerged && !still_merge_head {
+        if (has_unmerged || has_merge_head)
+            && abort_ok
+            && merge_head_absent
+            && parent_clean
+            && head_unchanged
+        {
             MergeChildResult::Conflict
         } else {
             if let Ok(mut d) = self.delivery.lock() {

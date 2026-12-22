@@ -364,6 +364,30 @@ async fn for_each_child_preparation_and_merge_fail_closed_and_enforce_secret_and
         );
         assert_eq!(out.note.as_deref(), Some("for_each.unsupported_call"));
     }
+    // A `ProviderTurn` on stage_id == "sync" MUST ALSO be blocked for a for_each child!
+    let mut sync_dir = dir_stub.clone();
+    sync_dir.stage_id = "sync".into();
+    let sync_ctx = tamma_brain_client::driver::StepContext {
+        run_id: "c-iso",
+        depth: 1,
+        directive: &sync_dir,
+        cancel: &cancel,
+    };
+    let sync_turn_out = exec.execute(
+        &sync_ctx,
+        &tamma_brain_client::protocol::ExactCall::ProviderTurn {
+            role: tamma_brain_client::protocol::Role::Developer,
+            tier: tamma_brain_client::protocol::ModelTier::Fast,
+            allowed_tools: Vec::new(),
+            max_turns: None,
+            timeout_ms: None,
+            skill: None,
+        },
+    );
+    assert_eq!(
+        sync_turn_out.note.as_deref(),
+        Some("for_each.unsupported_call")
+    );
 
     // Child commit writes to child worktree only; parent repo stays at base commit.
     let wt_iso = exec.root_for("c-iso").unwrap();
@@ -428,4 +452,21 @@ async fn for_each_child_preparation_and_merge_fail_closed_and_enforce_secret_and
         MergeChildResult::Failed("failed")
     );
     assert!(!repo.join("work.txt").exists());
+
+    // Post-abort cleanliness check: if the parent checkout has dirty/untracked leftovers after a
+    // merge conflict abort, `merge_for_each_child` MUST fail closed (`Failed("failed")`) instead
+    // of claiming a cleanly aborted `Conflict`.
+    exec.prepare_for_each_child("parent-g", "each", "c-dirty-parent", "target-3", "dirty")
+        .unwrap();
+    let wt_dirty = exec.root_for("c-dirty-parent").unwrap();
+    std::fs::write(wt_dirty.join("base.txt"), "child edits base\n").unwrap();
+    // Advance parent on `base.txt` and leave an untracked dirty file in parent.
+    std::fs::write(repo.join("base.txt"), "parent edits base\n").unwrap();
+    git(&repo, &["add", "base.txt"]);
+    git(&repo, &["commit", "-m", "parent diverge"]);
+    std::fs::write(repo.join("dirty_leftover.txt"), "dirty\n").unwrap();
+    assert_eq!(
+        exec.merge_for_each_child("parent-g", "each", "c-dirty-parent", "target-3"),
+        MergeChildResult::Failed("failed")
+    );
 }

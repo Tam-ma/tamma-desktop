@@ -426,7 +426,7 @@ async fn sequential_stop_partial_retry_and_ended_child_states_work() {
             "pack_version": "sample@1.0.0",
             "workflow_version": "1.0.0",
             "run_token": "tok-0",
-            "directive": plain_directive("prep", 1, None),
+            "directive": plain_directive("find", 1, Some(true)),
             "delivers_changes": false
         }),
         // Partial retry spawn (`target-1` already ended, `target-3` escalates, `target-4` skipped).
@@ -835,7 +835,7 @@ async fn cancelled_child_emits_valid_unknown_cancelled_receipt_and_restart_requi
             "pack_version": "sample@1.0.0",
             "workflow_version": "1.0.0",
             "run_token": "tok-cr-0",
-            "directive": plain_directive("prep", 1, None)
+            "directive": plain_directive("find", 1, Some(true))
         }),
         json!({
             "protocol_version": "v2",
@@ -1135,4 +1135,249 @@ async fn dropping_for_each_flows_future_mid_flight_cleans_up_all_prepared_childr
     cleaned.sort();
     cleaned.dedup();
     assert_eq!(cleaned, vec!["c-drop-0", "c-drop-1"]);
+}
+
+#[tokio::test]
+async fn restart_enforces_durable_target_binding_and_mid_prepare_drop_cleans_up_late_worktree() {
+    let part_step = plain_directive("work", 1, None);
+
+    // Part A: Drive 1 persists target binding via `count_targets`, then Drive 2 (fresh driver on
+    // the SAME BrainStore, simulating restart) sees reordered targets and fails closed `plan_changed`.
+    let brain1 = ScriptedBrain::start(vec![
+        json!({
+            "protocol_version": "v2",
+            "run_id": "run-restart-bind",
+            "pack_version": "sample@1.0.0",
+            "workflow_version": "1.0.0",
+            "run_token": "tok-rb-0",
+            "directive": plain_directive("find", 1, Some(true))
+        }),
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-rb-1",
+            "decision": {
+                "kind": "complete",
+                "body": {"run_id": "run-restart-bind", "steps_executed": 1, "receipt_chain_hash": "a".repeat(64)}
+            }
+        }),
+    ])
+    .await;
+    let store = Arc::new(BrainStore::open_in_memory().unwrap());
+    let (_d1, client1) = new_client(&brain1.url, store.clone());
+    let exec1 = Arc::new(ForEachFlowsMockExec {
+        targets: vec!["alpha".into(), "beta".into()],
+        conflict_targets: Vec::new(),
+        merge_order: Arc::new(Mutex::new(Vec::new())),
+        cleaned_up: Arc::new(Mutex::new(Vec::new())),
+        executed_runs: Arc::new(Mutex::new(Vec::new())),
+    });
+    let driver1 = RemoteRunDriver::new(client1, store.clone(), exec1, CancellationToken::new());
+    let (started1, _) = driver1.start(&start_request("req-rb-1")).await.unwrap();
+    let _ = driver1
+        .drive(started1.run_id, started1.run_token, started1.directive, 0)
+        .await;
+    assert!(store
+        .for_each_binding("run-restart-bind", "find")
+        .unwrap()
+        .is_some());
+
+    // Drive 2 (fresh in-memory driver sharing `store`) resumes `run-restart-bind` with reordered targets.
+    let brain2 = ScriptedBrain::start(vec![
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-rb-2",
+            "decision": {
+                "kind": "spawn_sub_workflows",
+                "body": {
+                    "stage_id": "each_part",
+                    "step_seq": 2,
+                    "await_all": true,
+                    "children": [
+                        {
+                            "child_run_id": "c-rb-0",
+                            "child_run_token": "tok-crb0",
+                            "workflow_id": "sample-part",
+                            "role": "developer",
+                            "depth": 1,
+                            "directive": part_step,
+                            "target": "target-0"
+                        }
+                    ],
+                    "child_states": [
+                        {"child_run_id": "c-rb-0", "state": "ended", "target": "target-0"}
+                    ],
+                    "for_each": {
+                        "from_stage": "find",
+                        "max": 4,
+                        "mode": "sequential",
+                        "on_error": "continue"
+                    }
+                }
+            }
+        }),
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-crb0-cancel",
+            "decision": {"kind": "halt", "body": {"code": "cancelled", "message": "plan changed"}}
+        }),
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-rb-end",
+            "decision": {
+                "kind": "complete",
+                "body": {"run_id": "run-restart-bind", "steps_executed": 2, "receipt_chain_hash": "b".repeat(64)}
+            }
+        }),
+    ])
+    .await;
+    let (_d2, client2) = new_client(&brain2.url, store.clone());
+    let exec2 = Arc::new(ForEachFlowsMockExec {
+        // Reordered relative to Drive 1's durable binding!
+        targets: vec!["beta".into(), "alpha".into()],
+        conflict_targets: Vec::new(),
+        merge_order: Arc::new(Mutex::new(Vec::new())),
+        cleaned_up: Arc::new(Mutex::new(Vec::new())),
+        executed_runs: Arc::new(Mutex::new(Vec::new())),
+    });
+    let driver2 = RemoteRunDriver::new(client2, store.clone(), exec2, CancellationToken::new());
+    let outcome2 = driver2
+        .drive(
+            "run-restart-bind".into(),
+            "tok-rb-1".into(),
+            plain_directive("noop", 1, None),
+            0,
+        )
+        .await;
+    assert!(matches!(outcome2, RunOutcome::Completed { .. }));
+    let reqs2 = brain2.take_requests();
+    let fan_in2 = reqs2
+        .iter()
+        .find(|(p, b)| p == "/v1/workflows/next-step" && b["stage_id"] == "each_part")
+        .unwrap();
+    assert_eq!(fan_in2.1["receipt"]["reason_code"], "plan_changed");
+
+    // Part B: Dropping the future WHILE `prepare_for_each_child` is running on a blocking thread
+    // still triggers immediate cleanup when `prepare_for_each_child` finishes.
+    let brain3 = ScriptedBrain::start(vec![
+        json!({
+            "protocol_version": "v2",
+            "run_id": "run-midprep-drop",
+            "pack_version": "sample@1.0.0",
+            "workflow_version": "1.0.0",
+            "run_token": "tok-mp-0",
+            "directive": plain_directive("prep", 1, None)
+        }),
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-mp-1",
+            "decision": {
+                "kind": "spawn_sub_workflows",
+                "body": {
+                    "stage_id": "each_part",
+                    "step_seq": 2,
+                    "await_all": true,
+                    "children": [
+                        {
+                            "child_run_id": "c-midprep-0",
+                            "child_run_token": "tok-cmp0",
+                            "workflow_id": "sample-part",
+                            "role": "developer",
+                            "depth": 1,
+                            "directive": part_step,
+                            "target": "target-0"
+                        }
+                    ],
+                    "for_each": {
+                        "from_stage": "find",
+                        "max": 4,
+                        "mode": "sequential",
+                        "on_error": "continue"
+                    }
+                }
+            }
+        }),
+    ])
+    .await;
+
+    struct SlowPrepExec {
+        entered_prep: Arc<tokio::sync::Notify>,
+        release_prep: Arc<std::sync::Barrier>,
+        cleaned_up: Arc<Mutex<Vec<String>>>,
+        cleanup_done: Arc<tokio::sync::Notify>,
+    }
+    impl ExactCallExecutor for SlowPrepExec {
+        fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            CallOutcome::default()
+        }
+        fn for_each_targets(&self, _run_id: &str, _stage_id: &str) -> ForEachTargetSource {
+            ForEachTargetSource::Targets(vec!["alpha".into()])
+        }
+        fn prepare_for_each_child(
+            &self,
+            _parent_run_id: &str,
+            _stage_id: &str,
+            _child_run_id: &str,
+            _target_id: &str,
+            _target_text: &str,
+        ) -> Result<(), &'static str> {
+            self.entered_prep.notify_one();
+            self.release_prep.wait();
+            Ok(())
+        }
+        fn cleanup_for_each_child(&self, _parent_run_id: &str, child_run_id: &str) {
+            self.cleaned_up
+                .lock()
+                .unwrap()
+                .push(child_run_id.to_owned());
+            self.cleanup_done.notify_one();
+        }
+    }
+
+    let entered_prep = Arc::new(tokio::sync::Notify::new());
+    let release_prep = Arc::new(std::sync::Barrier::new(2));
+    let cleaned_up = Arc::new(Mutex::new(Vec::new()));
+    let cleanup_done = Arc::new(tokio::sync::Notify::new());
+    let store3 = Arc::new(BrainStore::open_in_memory().unwrap());
+    let (_d3, client3) = new_client(&brain3.url, store3.clone());
+    let driver3 = RemoteRunDriver::new(
+        client3,
+        store3,
+        Arc::new(SlowPrepExec {
+            entered_prep: entered_prep.clone(),
+            release_prep: release_prep.clone(),
+            cleaned_up: cleaned_up.clone(),
+            cleanup_done: cleanup_done.clone(),
+        }),
+        CancellationToken::new(),
+    );
+    let (started3, _) = driver3.start(&start_request("req-mp")).await.unwrap();
+    let handle3 = tokio::spawn(async move {
+        let _ = driver3
+            .drive(started3.run_id, started3.run_token, started3.directive, 0)
+            .await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_prep.notified())
+        .await
+        .expect("entered prepare_for_each_child");
+    // Abort future BEFORE `prepare_for_each_child` completes!
+    handle3.abort();
+    let _ = handle3.await;
+    // Now release the blocking thread so `prepare_for_each_child` finishes AFTER Drop.
+    release_prep.wait();
+    // Blocking thread must detect `aborted == true` and immediately clean up `c-midprep-0`.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if cleaned_up
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|id| id == "c-midprep-0")
+            {
+                break;
+            }
+            cleanup_done.notified().await;
+        }
+    })
+    .await
+    .expect("late-completing prepare_for_each_child cleaned up");
 }
