@@ -2533,6 +2533,7 @@ Return a JSON object with:
             start_at: None,
             ephemeral: true,
             fresh_session: true,
+            resume_session_if_same: false,
             mcp_servers: Vec::new(),
             allowed_tools: Some(permissions.tools),
             max_turns: *max_turns,

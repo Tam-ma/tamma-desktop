@@ -1398,16 +1398,12 @@ pub(crate) fn is_pure_external_ask_quote(quote: &str, dependency: &str) -> bool 
     }
     let q_lower = normalize_whitespace(q).to_lowercase();
     let d_lower = normalize_whitespace(d).to_lowercase();
-    if q_lower.contains('`')
+    !(q_lower.contains('`')
         || EXPLICIT_PATH_MARKERS
             .iter()
             .any(|m| contains_term(&q_lower, m))
         || has_local_work_intent(&q_lower)
-        || !is_single_clause_scoped_to_dependency(&q_lower, &d_lower)
-    {
-        return false;
-    }
-    true
+        || !is_single_clause_scoped_to_dependency(&q_lower, &d_lower))
 }
 
 /// Independent judge prompt evaluated in a separate session (never the session that produced
