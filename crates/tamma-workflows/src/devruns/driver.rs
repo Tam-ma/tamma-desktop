@@ -2550,21 +2550,29 @@ impl Workflows {
         }
     }
 
+    /// Runs `cmd` (a lint or build command) in `root` as a heavy step: a check of `family`
+    /// (`lint`, `build`).
     fn run_tests(
         &self,
         work: Option<&crate::engine::WorkflowRow>,
         root: &Path,
         cmd: Option<&Vec<String>>,
+        family: &'static str,
     ) -> Result<Option<crate::ports::CommandOutcome>> {
         let Some(c) = cmd.filter(|c| !c.is_empty()) else {
             return Ok(None);
         };
         self.gate_devrun_deps(work, root)?;
-        Ok(Some(self.cfg.ports.runner.run(
-            root,
-            c,
-            self.cfg.limits.test_timeout,
-        )))
+        Ok(Some(self.heavy_step(
+            work.map(|w| w.workflow_id.as_str()),
+            crate::machine::HeavyStep::Check(family),
+            || {
+                self.cfg
+                    .ports
+                    .runner
+                    .run(root, c, self.cfg.limits.test_timeout)
+            },
+        )?))
     }
 
     /// Runs the confirmed test command with its runner's machine-readable reporter where the
@@ -2580,12 +2588,18 @@ impl Workflows {
             return Ok(None);
         };
         self.gate_devrun_deps(work, root)?;
-        let out = runner_report::run_with_report(
-            self.cfg.ports.runner.as_ref(),
-            root,
-            &c,
-            self.cfg.limits.test_timeout,
-        );
+        let out = self.heavy_step(
+            work.map(|w| w.workflow_id.as_str()),
+            crate::machine::HeavyStep::Check("tests"),
+            || {
+                runner_report::run_with_report(
+                    self.cfg.ports.runner.as_ref(),
+                    root,
+                    &c,
+                    self.cfg.limits.test_timeout,
+                )
+            },
+        )?;
         facts.last_test_source = Some(match runner_report::source_of(&out) {
             (source, Some(runner)) => format!("{source}:{runner}"),
             (source, None) => source.to_owned(),
@@ -2694,13 +2708,21 @@ impl Workflows {
                 .map_err(|e| ("dependencies_not_linked", e))?;
             let inspected = inspect(scratch.path(), &overlaid);
             let cancel_flag = self.devrun_test_cancel_flag(run_id);
-            let out = runner_report::run_with_report_cancellable(
-                self.cfg.ports.runner.as_ref(),
-                scratch.path(),
-                cmd,
-                self.cfg.limits.test_timeout,
-                &move || cancel_flag.load(std::sync::atomic::Ordering::Acquire),
-            );
+            let out = self
+                .heavy_step(
+                    Some(run_id),
+                    crate::machine::HeavyStep::Check("tests"),
+                    || {
+                        runner_report::run_with_report_cancellable(
+                            self.cfg.ports.runner.as_ref(),
+                            scratch.path(),
+                            cmd,
+                            self.cfg.limits.test_timeout,
+                            &move || cancel_flag.load(std::sync::atomic::Ordering::Acquire),
+                        )
+                    },
+                )
+                .map_err(|e| (gate_refusal(&e), e.to_string()))?;
             if !ran(&out) {
                 return Err((
                     "did_not_start",
@@ -2938,19 +2960,34 @@ impl Workflows {
             saved_blobs: saved_blobs.clone(),
         };
 
+        // Set when the load gate turned a run away because Tamma is shutting down.
+        let shutting_down = std::cell::Cell::new(false);
         let run_one =
             |work_path: &Path| -> std::result::Result<crate::ports::CommandOutcome, String> {
                 if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
                     return Err("run cancelled".into());
                 }
                 let flag = cancel_flag.clone();
-                let out = runner_report::run_with_report_cancellable(
-                    self.cfg.ports.runner.as_ref(),
-                    work_path,
-                    cmd,
-                    self.cfg.limits.test_timeout,
-                    &move || flag.load(std::sync::atomic::Ordering::Acquire),
-                );
+                let out = self
+                    .heavy_step(
+                        Some(run_id),
+                        crate::machine::HeavyStep::Check("tests"),
+                        || {
+                            runner_report::run_with_report_cancellable(
+                                self.cfg.ports.runner.as_ref(),
+                                work_path,
+                                cmd,
+                                self.cfg.limits.test_timeout,
+                                &move || flag.load(std::sync::atomic::Ordering::Acquire),
+                            )
+                        },
+                    )
+                    .map_err(|e| {
+                        if gate_refusal(&e) == SHUTTING_DOWN {
+                            shutting_down.set(true);
+                        }
+                        e.to_string()
+                    })?;
                 if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
                     return Err("run cancelled".into());
                 }
@@ -3090,6 +3127,10 @@ impl Workflows {
             }
         }
 
+        // A run the shutdown turned away decides nothing: the step runs after the restart.
+        if shutting_down.get() {
+            return BaseVerify::ShuttingDown;
+        }
         res
     }
 
@@ -3105,10 +3146,12 @@ impl Workflows {
         git: Option<&tamma_git::Git>,
         base: &str,
         cmd: Option<&Vec<String>>,
-    ) -> trusted::BaselineRerun {
+    ) -> Result<trusted::BaselineRerun> {
         match self.run_at(root, run_id, step_seq, git, base, None, cmd, |_, _| ()) {
-            Ok((out, _, ())) => trusted::BaselineRerun::from_outcome(&out),
-            Err((reason, detail)) => trusted::BaselineRerun::Skipped { reason, detail },
+            Ok((out, _, ())) => Ok(trusted::BaselineRerun::from_outcome(&out)),
+            // Shutting down: the step is left for the restart, not judged without the run.
+            Err((SHUTTING_DOWN, _)) => Err(crate::machine::shutting_down()),
+            Err((reason, detail)) => Ok(trusted::BaselineRerun::Skipped { reason, detail }),
         }
     }
 
@@ -4447,12 +4490,13 @@ impl Workflows {
                             facts.test_command.as_ref(),
                         )
                     } else {
-                        trusted::BaselineRerun::Skipped {
+                        Ok(trusted::BaselineRerun::Skipped {
                             reason: "changed_before_red",
                             detail: "the worktree had changes before red that the base commit does not hold".into(),
-                        }
+                        })
                     }
-                });
+                })
+                .transpose()?;
                 let red_input = trusted::RedInput {
                     baseline_rerun: rerun.as_ref(),
                     ..red_input
@@ -4939,6 +4983,9 @@ impl Workflows {
                                     c.red_tests_sha256 = None;
                                 }
                             }
+                            BaseVerify::ShuttingDown => {
+                                return Err(crate::machine::shutting_down());
+                            }
                             BaseVerify::Unavailable(why) => {
                                 let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
                                 let _ = tracked_guard::restore_paths_from_baseline(
@@ -5060,7 +5107,8 @@ impl Workflows {
                         // This verify's lint run replaces the last one, including when it
                         // cannot start: an earlier verify's output never stands in for it.
                         facts.last_lint_output = None;
-                        let lint_run = self.run_tests(work, root, facts.lint_command.as_ref())?;
+                        let lint_run =
+                            self.run_tests(work, root, facts.lint_command.as_ref(), "lint")?;
                         // A fixing lint command (`eslint --fix`, prettier) may rewrite the
                         // guarded tests; that is Tamma's run, not the agent's edit.
                         let linted = red_hash(facts);
@@ -5115,7 +5163,8 @@ impl Workflows {
                         }
                         if deterministic_verify {
                             if let Some(build_cmd) = confirmed_build_command(work, facts) {
-                                let build_run = self.run_tests(work, root, Some(&build_cmd))?;
+                                let build_run =
+                                    self.run_tests(work, root, Some(&build_cmd), "build")?;
                                 if let Some(b) = build_run.as_ref().filter(|o| ran(o)) {
                                     let ok = b.passed();
                                     let ev = if b.full_text().trim().is_empty() {
@@ -5424,6 +5473,8 @@ impl Workflows {
 
         let (red_out, inspected) = match run_result {
             Ok((out, _, inspected)) => (out, inspected),
+            // Shutting down: nothing is recorded; the step runs after the restart.
+            Err((SHUTTING_DOWN, _)) => return Err(crate::machine::shutting_down()),
             Err((reason, detail)) => {
                 facts.red_refused = None;
                 facts.notes = Some(clip(
@@ -5505,25 +5556,27 @@ impl Workflows {
             trusted::RedCounts::RerunNeeded { old_failing, .. } => old_failing.clone(),
             _ => Vec::new(),
         };
-        let rerun = matches!(rc, trusted::RedCounts::RerunNeeded { .. }).then(|| {
-            if facts.dirty_before.is_empty() {
-                self.baseline_rerun(
-                    root,
-                    run_id,
-                    step_seq,
-                    git,
-                    &base,
-                    facts.test_command.as_ref(),
-                )
-            } else {
-                trusted::BaselineRerun::Skipped {
-                    reason: "changed_before_red",
-                    detail:
-                        "the worktree had changes before red that the base commit does not hold"
-                            .into(),
+        let rerun = matches!(rc, trusted::RedCounts::RerunNeeded { .. })
+            .then(|| {
+                if facts.dirty_before.is_empty() {
+                    self.baseline_rerun(
+                        root,
+                        run_id,
+                        step_seq,
+                        git,
+                        &base,
+                        facts.test_command.as_ref(),
+                    )
+                } else {
+                    Ok(trusted::BaselineRerun::Skipped {
+                        reason: "changed_before_red",
+                        detail:
+                            "the worktree had changes before red that the base commit does not hold"
+                                .into(),
+                    })
                 }
-            }
-        });
+            })
+            .transpose()?;
         let red_input = trusted::RedInput {
             baseline_rerun: rerun.as_ref(),
             ..red_input
@@ -5920,6 +5973,7 @@ impl Workflows {
                         c.head_red_tests_sha256 = None;
                     }
                 }
+                BaseVerify::ShuttingDown => return Err(crate::machine::shutting_down()),
                 BaseVerify::Unavailable(why) => {
                     let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
                     let _ = tracked_guard::restore_paths_from_baseline(
@@ -6064,7 +6118,7 @@ impl Workflows {
                 docs.push((DocKind::Patch, diff));
             }
         } else {
-            let lint_run = self.run_tests(work, root, facts.lint_command.as_ref())?;
+            let lint_run = self.run_tests(work, root, facts.lint_command.as_ref(), "lint")?;
             facts.lint_ran = Some(lint_run.as_ref().is_some_and(ran));
             if let Some(lint) = lint_run.filter(ran) {
                 facts.lint_passed = Some(lint.passed());
@@ -7207,6 +7261,8 @@ impl Workflows {
             };
             Ok((remote, wake_after, children, Some(turns)))
         })?;
+        // A heavy step of this run waiting at the load gate leaves the queue now.
+        self.wake_load_gate();
         // Stop both the run's model turn AND any in-flight local test / base-verification command.
         if let Some(flag) = lock(&self.devrun_test_cancels).get(run_id).cloned() {
             flag.store(true, std::sync::atomic::Ordering::Release);
@@ -8644,6 +8700,23 @@ enum BaseVerify {
     Confirmed,
     Refused(String),
     Unavailable(String),
+    /// The load gate turned the run away because Tamma is shutting down: nothing is judged;
+    /// the step runs after the restart.
+    ShuttingDown,
+}
+
+/// How a run the load gate turned away is told apart in [`Workflows::run_at`]'s reasons: Tamma
+/// is shutting down, and the step is left for the restart.
+const SHUTTING_DOWN: &str = "shutting_down";
+
+/// The reason a heavy step the load gate did not let run gives: [`SHUTTING_DOWN`] for one the
+/// shutdown turned away, `load_gate` otherwise.
+fn gate_refusal(e: &WorkflowError) -> &'static str {
+    if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) {
+        SHUTTING_DOWN
+    } else {
+        "load_gate"
+    }
 }
 
 /// Overlays modified guarded test/helper files from `root` onto a scratch checkout of `base`.

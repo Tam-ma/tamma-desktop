@@ -469,6 +469,7 @@ fn a_flow_asking_for_more_than_the_ceilings_is_refused_and_clamped_at_runtime() 
     let list = tamma_workflows::processes::ListParams {
         kinds: vec![ProcessKind::Preview],
         max_processes: 100_000,
+        kept_by_thread: Vec::new(),
     }
     .clamped();
     assert_eq!(list.max_processes, CEILINGS.max_processes);

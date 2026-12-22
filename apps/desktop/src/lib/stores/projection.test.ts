@@ -3,7 +3,7 @@ import { ar } from "../i18n/catalog.ar";
 import { en } from "../i18n/catalog.en";
 import { i18n } from "../i18n/i18n.svelte";
 import type { StoredEvent } from "../ipc/types";
-import { applyStoredEvents, codingStatusLines, codingWaitText, formatAccountDisplayName, MAX_DCB_LOG, providerHealthText, runApprovalCount, runChipText, seqGreater, subThreadWaitsOnApproval } from "./projection";
+import { applyStoredEvents, codingStatusLines, codingWaitText, formatAccountDisplayName, MACHINE_LIMITS, machineLimitText, MAX_DCB_LOG, providerHealthText, runApprovalCount, runChipText, seqGreater, subThreadWaitsOnApproval } from "./projection";
 import { initialDaemonState, type Effect } from "./reducer";
 
 // Every reset time below is shown relative to "now" (`Tue 23:39` inside six days, `Fri 18 Dec
@@ -268,6 +268,103 @@ describe("live projection", () => {
     applyStoredEvents(s, [ev("WORKFLOW.RUN.RESUMED", { workflow_id: "wf-1", project_id: "shop", status: "running", stage_id: "plan", resumed_by: "limits" })], false, fx);
     expect(s.workflowRuns["wf-1"]!.waitingForLimits).toBeUndefined();
     expect(s.workflowRuns["wf-1"]!.status).toBe("running");
+  });
+
+  it("shows a step the load gate holds as this computer being busy, in words, until it leaves the gate", () => {
+    for (const end of ["released", "waited_out", "failed", "cancelled", "closed"]) {
+      const s = live();
+      const fx: Effect[] = [];
+      applyStoredEvents(s, [ev("WORKFLOW.RUN.STARTED", { workflow_id: "wf-1", project_id: "shop", status: "running", stage_id: "implement" })], false, fx);
+      const gate = (outcome: string, over: string[]) =>
+        applyStoredEvents(s, [ev("MACHINE.LOAD.HELD", { flowId: "machine.load.check", projectId: "shop", workflowId: "wf-1", step: "build", outcome, over, unknown: [], unreadable: [], waitedMs: 0 })], false, fx);
+      gate("queued", []);
+      expect(s.workflowRuns["wf-1"]!.waitingForMachine).toBeUndefined();
+      gate("held", ["memory", "heavy_steps.build"]);
+      const run = s.workflowRuns["wf-1"]!;
+      expect(run.waitingForMachine?.limits).toEqual(["memory", "heavy_steps.build"]);
+      // The limit in words, never the gate's name for it.
+      expect(runChipText(run, 0)).toBe("Waiting: this computer is busy (memory, builds)");
+      expect(s.projects.find((p) => p.id === "shop")?.currentTask).toBe("Waiting: this computer is busy (memory, builds)");
+      gate(end, ["memory"]);
+      expect(s.workflowRuns["wf-1"]!.waitingForMachine, end).toBeUndefined();
+      expect(runChipText(s.workflowRuns["wf-1"]!, 0), end).not.toMatch(/busy/);
+      expect(s.projects.find((p) => p.id === "shop")?.currentTask, end).not.toMatch(/busy/);
+    }
+  });
+
+  it("clears the project's line at the end of a hold only when the line still says that hold", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const line = () => s.projects.find((p) => p.id === "shop")?.currentTask;
+    const gate = (outcome: string, over: string[] = []) =>
+      applyStoredEvents(s, [ev("MACHINE.LOAD.HELD", { workflowId: "wf-1", projectId: "shop", step: "build", outcome, over })], false, fx);
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.STARTED", { workflow_id: "wf-1", project_id: "shop", status: "running" })], false, fx);
+    // An end with no hold before it leaves the line alone.
+    applyStoredEvents(s, [ev("PROJECT.REGISTRATION.RECORDED", { projectId: "shop", currentTask: "Sorting the rows" })], false, fx);
+    gate("queued");
+    gate("released");
+    expect(line()).toBe("Sorting the rows");
+    // A line something else wrote during the hold survives its end.
+    gate("held", ["memory"]);
+    expect(line()).toBe("Waiting: this computer is busy (memory)");
+    applyStoredEvents(s, [ev("PROJECT.REGISTRATION.RECORDED", { projectId: "shop", currentTask: "Sorting the rows" })], false, fx);
+    gate("released");
+    expect(line()).toBe("Sorting the rows");
+  });
+
+  it("clears the hold's line in whatever language it was shown in", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.STARTED", { workflow_id: "wf-1", project_id: "shop", status: "running" })], false, fx);
+    applyStoredEvents(s, [ev("MACHINE.LOAD.HELD", { workflowId: "wf-1", projectId: "shop", outcome: "held", over: ["disk"] })], false, fx);
+    expect(s.projects.find((p) => p.id === "shop")?.currentTask).toMatch(/busy/);
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    try {
+      applyStoredEvents(s, [ev("MACHINE.LOAD.HELD", { workflowId: "wf-1", projectId: "shop", outcome: "released", over: [] })], false, fx);
+      expect(s.projects.find((p) => p.id === "shop")?.currentTask).toBe("");
+    } finally {
+      i18n.setLocale("en");
+      i18n.setExperimental([]);
+    }
+  });
+
+  it("forgets the hold when the run ends", () => {
+    for (const end of ["WORKFLOW.RUN.COMPLETED", "WORKFLOW.RUN.FAILED", "WORKFLOW.RUN.CANCELLED"]) {
+      const s = live();
+      const fx: Effect[] = [];
+      applyStoredEvents(s, [ev("WORKFLOW.RUN.STARTED", { workflow_id: "wf-1", project_id: "shop", status: "running" })], false, fx);
+      applyStoredEvents(s, [ev("MACHINE.LOAD.HELD", { workflowId: "wf-1", projectId: "shop", outcome: "held", over: ["cpu"] })], false, fx);
+      applyStoredEvents(s, [ev(end, { workflow_id: "wf-1", project_id: "shop" })], false, fx);
+      expect(s.workflowRuns["wf-1"]!.waitingForMachine, end).toBeUndefined();
+      expect(s.projects.find((p) => p.id === "shop")?.currentTask, end).not.toMatch(/busy/);
+    }
+  });
+
+  it("says the held step in Arabic too", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.STARTED", { workflow_id: "wf-1", project_id: "shop", status: "running" })], false, fx);
+    applyStoredEvents(s, [ev("MACHINE.LOAD.HELD", { workflowId: "wf-1", projectId: "shop", outcome: "held", over: ["disk", "cpu"] })], false, fx);
+    // Arabic is behind its experimental flag.
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    try {
+      expect(runChipText(s.workflowRuns["wf-1"]!, 0)).toBe("بانتظار: هذا الحاسوب مشغول (مساحة القرص، المعالج)");
+    } finally {
+      i18n.setLocale("en");
+      i18n.setExperimental([]);
+    }
+  });
+
+  it("has every load gate limit in words in both catalogs, and a word for one it does not know", () => {
+    for (const limit of MACHINE_LIMITS) {
+      const key = `machine.limit.${limit}`;
+      expect(key in en, key).toBe(true);
+      expect(key in ar, key).toBe(true);
+      expect(machineLimitText(limit)).not.toContain("_");
+    }
+    expect(machineLimitText("heavy_steps.something_new")).toBe("other work");
   });
 
   it("shows a run waiting on its own coding run as coding, not as waiting on you", () => {

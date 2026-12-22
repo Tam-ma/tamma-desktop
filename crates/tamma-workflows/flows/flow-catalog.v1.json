@@ -172,6 +172,17 @@
       "inputs": {
         "additionalProperties": false,
         "properties": {
+          "kept_by_thread": {
+            "description": "The kinds of processes a thread keeps while it remains open after its run ends.",
+            "items": {
+              "enum": [
+                "preview",
+                "browser",
+                "test_runner"
+              ]
+            },
+            "type": "array"
+          },
           "kinds": {
             "description": "The kinds of recorded long-lived processes to include.",
             "items": {
@@ -192,7 +203,8 @@
         },
         "required": [
           "kinds",
-          "max_processes"
+          "max_processes",
+          "kept_by_thread"
         ],
         "type": "object"
       },
@@ -513,6 +525,409 @@
       "outcomes": [],
       "roles": [],
       "title": "Fix or flag the stale sources"
+    },
+    {
+      "callable": true,
+      "description": "Reads CPU load, free memory, free disk space on the requested volumes, and the busiest processes. Changes nothing.",
+      "floors": [
+        {
+          "max": 50,
+          "param": "top_processes"
+        },
+        {
+          "max": 10000,
+          "param": "read_timeout_ms"
+        },
+        {
+          "max": 600000,
+          "param": "cpu_window_ms"
+        }
+      ],
+      "group": {
+        "id": "platform-automation",
+        "title": "Tamma's own work and settings"
+      },
+      "id": "load.read",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "cpu_window_ms": {
+            "description": "The longest window a CPU share measurement may span, in milliseconds.",
+            "maximum": 600000,
+            "minimum": 200,
+            "type": "integer"
+          },
+          "read_timeout_ms": {
+            "description": "How long one machine reading may take before timing out, in milliseconds.",
+            "maximum": 10000,
+            "minimum": 1000,
+            "type": "integer"
+          },
+          "top_processes": {
+            "description": "How many of the busiest processes to include in the reading.",
+            "maximum": 50,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "volumes": {
+            "description": "Which storage volumes to check for free disk space.",
+            "items": {
+              "enum": [
+                "tamma_home",
+                "project"
+              ]
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "top_processes",
+          "volumes",
+          "read_timeout_ms",
+          "cpu_window_ms"
+        ],
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "machine.load.read",
+      "mutating": false,
+      "outcomes": [
+        "read"
+      ],
+      "roles": [],
+      "title": "Read how busy this computer is"
+    },
+    {
+      "callable": true,
+      "description": "Compares the machine reading and running heavy steps against the flow's limits and queue rules. Changes nothing.",
+      "floors": [
+        {
+          "max": 16,
+          "param": "max_heavy_steps"
+        },
+        {
+          "max": 3600000,
+          "param": "queue_wait_ms"
+        },
+        {
+          "max": 60000,
+          "param": "recheck_ms"
+        }
+      ],
+      "group": {
+        "id": "platform-automation",
+        "title": "Tamma's own work and settings"
+      },
+      "id": "load.judge",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "checks": {
+            "additionalProperties": false,
+            "description": "Maps each project check family to the heavy-step kind it counts as.",
+            "properties": {
+              "build": {
+                "enum": [
+                  "test_run",
+                  "build",
+                  "mutation_run",
+                  "browser"
+                ]
+              },
+              "lint": {
+                "enum": [
+                  "test_run",
+                  "build",
+                  "mutation_run",
+                  "browser"
+                ]
+              },
+              "tests": {
+                "enum": [
+                  "test_run",
+                  "build",
+                  "mutation_run",
+                  "browser"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "heavy": {
+            "additionalProperties": false,
+            "description": "Per-kind concurrency limits for heavy steps.",
+            "properties": {
+              "browser": {
+                "additionalProperties": false,
+                "properties": {
+                  "max": {
+                    "description": "The most heavy steps of this kind allowed at once.",
+                    "maximum": 16,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "max"
+                ],
+                "type": "object"
+              },
+              "build": {
+                "additionalProperties": false,
+                "properties": {
+                  "max": {
+                    "description": "The most heavy steps of this kind allowed at once.",
+                    "maximum": 16,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "max"
+                ],
+                "type": "object"
+              },
+              "mutation_run": {
+                "additionalProperties": false,
+                "properties": {
+                  "max": {
+                    "description": "The most heavy steps of this kind allowed at once.",
+                    "maximum": 16,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "max"
+                ],
+                "type": "object"
+              },
+              "test_run": {
+                "additionalProperties": false,
+                "properties": {
+                  "max": {
+                    "description": "The most heavy steps of this kind allowed at once.",
+                    "maximum": 16,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "max"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "test_run",
+              "build",
+              "mutation_run",
+              "browser"
+            ],
+            "type": "object"
+          },
+          "max_cpu_percent": {
+            "description": "The highest measured CPU usage percentage allowed where load average is unavailable.",
+            "maximum": 100.0,
+            "minimum": 10.0,
+            "type": "number"
+          },
+          "max_heavy_steps": {
+            "description": "The most heavy steps of all kinds allowed to run at once.",
+            "maximum": 16,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_load_per_cpu": {
+            "description": "The highest one-minute load average per CPU core allowed before holding heavy steps.",
+            "maximum": 8.0,
+            "minimum": 0.1,
+            "type": "number"
+          },
+          "min_free_disk_mb": {
+            "description": "The minimum free disk space in megabytes required to start a heavy step.",
+            "minimum": 1024,
+            "type": "integer"
+          },
+          "min_free_memory_mb": {
+            "description": "The minimum free memory in megabytes required to start a heavy step.",
+            "minimum": 256,
+            "type": "integer"
+          },
+          "on_timeout": {
+            "additionalProperties": false,
+            "description": "Whether a step proceeds or fails when the queue wait expires with a limit still crossed.",
+            "properties": {
+              "cpu": {
+                "enum": [
+                  "proceed",
+                  "fail"
+                ]
+              },
+              "disk": {
+                "enum": [
+                  "proceed",
+                  "fail"
+                ]
+              },
+              "heavy_steps": {
+                "enum": [
+                  "proceed",
+                  "fail"
+                ]
+              },
+              "memory": {
+                "enum": [
+                  "proceed",
+                  "fail"
+                ]
+              }
+            },
+            "required": [
+              "cpu",
+              "memory",
+              "disk",
+              "heavy_steps"
+            ],
+            "type": "object"
+          },
+          "on_unknown": {
+            "additionalProperties": false,
+            "description": "Whether an unreadable CPU, memory, or disk reading lets a step proceed or holds it.",
+            "properties": {
+              "cpu": {
+                "enum": [
+                  "proceed",
+                  "hold"
+                ]
+              },
+              "disk": {
+                "enum": [
+                  "proceed",
+                  "hold"
+                ]
+              },
+              "memory": {
+                "enum": [
+                  "proceed",
+                  "hold"
+                ]
+              }
+            },
+            "required": [
+              "cpu",
+              "memory",
+              "disk"
+            ],
+            "type": "object"
+          },
+          "queue_wait_ms": {
+            "description": "The longest a heavy step waits in the load queue before timing out, in milliseconds.",
+            "maximum": 3600000,
+            "minimum": 1000,
+            "type": "integer"
+          },
+          "recheck_ms": {
+            "description": "How often the load gate re-reads machine load while holding a step, in milliseconds.",
+            "maximum": 60000,
+            "minimum": 250,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_load_per_cpu",
+          "max_cpu_percent",
+          "min_free_memory_mb",
+          "min_free_disk_mb",
+          "max_heavy_steps",
+          "heavy",
+          "checks",
+          "queue_wait_ms",
+          "recheck_ms",
+          "on_unknown",
+          "on_timeout"
+        ],
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "machine.load.read",
+      "mutating": false,
+      "outcomes": [
+        "ok",
+        "busy",
+        "unknown"
+      ],
+      "roles": [],
+      "title": "Judge the reading against the flow's limits"
+    },
+    {
+      "callable": true,
+      "description": "Counts recorded processes left behind by ended runs and starts the configured stop flow when the trigger allows it.",
+      "floors": [],
+      "group": {
+        "id": "platform-automation",
+        "title": "Tamma's own work and settings"
+      },
+      "id": "load.leftovers",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "flow": {
+            "description": "The id of the shared flow that stops recorded leftover processes.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "stop_on": {
+            "description": "The triggers on which leftovers start the stop flow rather than only being counted.",
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "flow",
+          "stop_on"
+        ],
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "process.stop.recorded",
+      "mutating": true,
+      "outcomes": [
+        "none",
+        "reported",
+        "stop_started",
+        "stop_not_started",
+        "unavailable"
+      ],
+      "roles": [],
+      "title": "Stop the processes Tamma's ended runs left behind"
+    },
+    {
+      "callable": true,
+      "description": "Reports the machine load check result in counts and limit names without paths or process ids. Changes nothing.",
+      "floors": [],
+      "group": {
+        "id": "platform-automation",
+        "title": "Tamma's own work and settings"
+      },
+      "id": "load.report",
+      "inputs": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "machine.load.read",
+      "mutating": false,
+      "outcomes": [
+        "ok",
+        "busy",
+        "unknown"
+      ],
+      "roles": [],
+      "title": "Report how busy this computer is"
     },
     {
       "callable": true,
@@ -5012,6 +5427,10 @@
     "baseline": 1,
     "current": 2,
     "features": {
+      "action:load.judge": 2,
+      "action:load.leftovers": 2,
+      "action:load.read": 2,
+      "action:load.report": 2,
       "action:processes.list": 2,
       "action:processes.report": 2,
       "action:processes.stop": 2,
@@ -5030,11 +5449,14 @@
       "field:needs_project_folder": 2,
       "kind:action": 1,
       "trigger:chat-request": 2,
+      "trigger:heavy-hold": 2,
+      "trigger:load-leftovers": 2,
       "trigger:overview-request": 2,
       "trigger:person-request": 1,
       "trigger:project-added": 1,
       "trigger:project-opened": 1,
       "trigger:run-ended": 2,
+      "trigger:status-request": 2,
       "trigger:thread-checkout": 1,
       "trigger:workflow-checkout": 1,
       "trigger_option:each_start_runs": 2
@@ -5096,6 +5518,18 @@
     {
       "id": "overview-request",
       "title": "The project overview asked for status"
+    },
+    {
+      "id": "load-leftovers",
+      "title": "A machine load check found leftover processes"
+    },
+    {
+      "id": "heavy-hold",
+      "title": "A heavy step was held by the load gate"
+    },
+    {
+      "id": "status-request",
+      "title": "The person asked for machine status"
     }
   ],
   "version": 1

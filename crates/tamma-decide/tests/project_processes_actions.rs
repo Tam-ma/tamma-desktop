@@ -42,3 +42,15 @@ fn stopping_anything_else_stays_where_it_was() {
     assert_eq!(m.action_by_id("process.stop.own").unwrap().level, 25);
     assert_eq!(m.action_by_id("process.kill.other").unwrap().level, 85);
 }
+
+#[test]
+fn reading_the_machines_load_is_a_read_at_level_0() {
+    let m = shipped_matrix();
+    let action = m.action_by_id("machine.load.read").unwrap();
+    assert_eq!(action.level, 0);
+    assert!(action.traits.flags.contains(&MatrixFlag::ReadOnly));
+    assert_eq!(
+        m.canonical_action_id("platform-task:machine.load.read"),
+        Some("machine.load.read")
+    );
+}

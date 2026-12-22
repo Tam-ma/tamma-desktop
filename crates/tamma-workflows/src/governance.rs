@@ -1094,6 +1094,7 @@ mod tests {
             [
                 "fs.read",
                 "git.read",
+                "machine.load.read",
                 "mcp.server.start",
                 "mcp.servers.call",
                 "mcp.servers.read",

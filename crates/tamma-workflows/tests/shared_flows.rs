@@ -917,7 +917,7 @@ fn only_triggers_the_flow_declares_start_it_with_their_rules() {
                 "kind": "action",
                 "stage_id": "list",
                 "action": "processes.list",
-                "params": {"kinds": ["preview"], "max_processes": 1},
+                "params": {"kinds": ["preview"], "max_processes": 1, "kept_by_thread": []},
             }],
         })
         .to_string(),

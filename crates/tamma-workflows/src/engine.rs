@@ -3815,6 +3815,10 @@ impl Workflows {
             cancel_guard.id = Some(wf.workflow_id.clone());
             Ok((response, true))
         })?;
+        if performed {
+            // A heavy step of this run waiting at the load gate leaves the queue now.
+            self.wake_load_gate();
+        }
         if !performed {
             // Only clean up leftover temp state on an idempotent replay once no cancel teardown is
             // active; `cleanup_or_defer_run_temp` also defers if a local driver is still exiting.
@@ -13642,7 +13646,7 @@ mod tests {
         let row = service.read(|c| load_workflow(c, id)).unwrap();
         let plan = format!("FIRST_TASK {} LAST_TASK", "p".repeat(40 * 1024));
         service
-            .keep_cloud_output(&row, "planner", "plan", 1, &plan)
+            .keep_cloud_output(&row, "run-1", "planner", "plan", 1, &plan)
             .unwrap();
         let inputs = service.work_inputs(&row, None).unwrap();
         let (_, _, _, text) = inputs

@@ -2135,3 +2135,22 @@ fn v5_migration_moves_selected_model_to_requested_and_failed_attempt_starts_empt
 
 #[path = "unit/panel_receipts.rs"]
 mod panel_receipts;
+
+/// #959: a recorded program whose run ended is its thread's while the thread goes on. The
+/// thread runtime answers for its own threads: open, closed once cancelled, none if unknown.
+#[test]
+fn a_thread_says_whether_it_goes_on_for_the_programs_it_owns() {
+    use tamma_workflows::processes::ThreadStates;
+    let fx = Fx::new();
+    let t = fx.threads();
+    let id = root(&fx, &t, true);
+    assert_eq!(ThreadStates::is_open(&t, &id), Ok(Some(true)));
+    assert_eq!(ThreadStates::is_open(&t, "no-such-thread"), Ok(None));
+    ok(
+        &t,
+        "thread.cancel",
+        json!({"thread_id": id, "reason": "done"}),
+    );
+    assert_eq!(state(&t, &id), "cancelled");
+    assert_eq!(ThreadStates::is_open(&t, &id), Ok(Some(false)));
+}

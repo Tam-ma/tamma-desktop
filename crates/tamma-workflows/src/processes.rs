@@ -150,6 +150,9 @@ pub const MIN_UNVERIFIABLE_AGE_MS: u64 = 3_600_000;
 pub struct ListParams {
     pub kinds: Vec<ProcessKind>,
     pub max_processes: u32,
+    /// The kinds a thread keeps after its run ended, while the thread goes on (a preview it
+    /// still shows). A program of any other kind is left once its run ends.
+    pub kept_by_thread: Vec<ProcessKind>,
 }
 
 impl ListParams {
@@ -239,6 +242,14 @@ pub enum Signal {
 pub struct Target {
     pub pid: u32,
     pub group: bool,
+}
+
+/// The thread runtime's threads, as a recorded program's owner: a program whose run ended but
+/// whose thread goes on (a preview the thread still shows) is the thread's, not a leftover.
+pub trait ThreadStates: Send + Sync + std::fmt::Debug {
+    /// `Some(true)` while thread `thread_id` goes on, `Some(false)` once it is closed, `None`
+    /// when there is no such thread.
+    fn is_open(&self, thread_id: &str) -> std::result::Result<Option<bool>, String>;
 }
 
 /// The OS calls the primitives make. The floors are in the primitives, not here: this only
@@ -1158,7 +1169,10 @@ impl Workflows {
     }
 
     /// The project and thread of a run, whichever engine runs it; `None` for no such run.
-    fn owner_of_run(&self, workflow_id: &str) -> Result<Option<(String, Option<String>)>> {
+    pub(crate) fn owner_of_run(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
         self.read(|c| {
             let workflow = c
                 .query_row(
@@ -1298,7 +1312,7 @@ impl Workflows {
     fn open_records(&self, project_id: &str, sweep: bool) -> Result<Vec<(RecordedRow, bool)>> {
         self.read(|c| {
             let mut stmt = c.prepare(&format!(
-                "SELECT {ROW_COLUMNS}, {} FROM recorded_processes p
+                "SELECT {ROW_COLUMNS}, {} AS held FROM recorded_processes p
                  WHERE p.project_id = :project AND p.ended_at IS NULL ORDER BY p.id",
                 held()
             ))?;
@@ -1309,7 +1323,7 @@ impl Workflows {
                         ":sweep": sweep,
                         ":instance": self.instance_id,
                     },
-                    |r| Ok((row_of(r)?, r.get::<_, bool>(10)?)),
+                    |r| Ok((row_of(r)?, r.get::<_, bool>("held")?)),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows
@@ -1317,6 +1331,65 @@ impl Workflows {
                 .filter_map(|(row, live)| Some((row?, live)))
                 .collect())
         })
+    }
+
+    /// The open records, newest first, at most `cap` of each project's, so one project's
+    /// many records never push another's out; whether any project had more.
+    pub(crate) fn recorded_open(&self, cap: usize) -> Result<(Vec<RecordedRow>, bool)> {
+        let cap = i64::try_from(cap).unwrap_or(i64::MAX);
+        self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {ROW_COLUMNS}, ranked.n AS rank FROM recorded_processes p
+                 JOIN (SELECT id, ROW_NUMBER() OVER
+                         (PARTITION BY project_id ORDER BY id DESC) AS n
+                       FROM recorded_processes WHERE ended_at IS NULL) ranked
+                   ON ranked.id = p.id
+                 WHERE ranked.n <= ?1 + 1 ORDER BY p.id DESC"
+            ))?;
+            let rows = stmt
+                // By name: the row's columns grow.
+                .query_map([cap], |r| Ok((row_of(r)?, r.get::<_, i64>("rank")?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let limited = rows.iter().any(|(_, n)| *n > cap);
+            Ok((
+                rows.into_iter()
+                    .filter(|(_, n)| *n <= cap)
+                    .filter_map(|(row, _)| row)
+                    .collect(),
+                limited,
+            ))
+        })
+    }
+
+    /// Installs the thread runtime's threads (see [`ThreadStates`]).
+    pub fn set_thread_states(&self, threads: Arc<dyn ThreadStates>) {
+        *crate::service::lock(&self.thread_states) = Some(threads);
+    }
+
+    /// Whether an open record still has an owner that goes on: its run is live, or it is of a
+    /// kind the flow lets a thread keep (`kept_by_thread`) and its thread goes on. A thread that cannot be looked up (no thread runtime, or
+    /// an error) counts as going on: nothing is stopped on a guess.
+    fn still_owned(&self, row: &RecordedRow, run_live: bool, ask: &ListParams) -> bool {
+        if run_live {
+            return true;
+        }
+        if !ask.kept_by_thread.contains(&row.kind) {
+            return false;
+        }
+        let Some(thread) = row.thread_id.as_deref() else {
+            return false;
+        };
+        let Some(threads) = crate::service::lock(&self.thread_states).clone() else {
+            return true;
+        };
+        match threads.is_open(thread) {
+            Ok(Some(open)) => open,
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "whether a recorded program's thread goes on was not read");
+                true
+            }
+        }
     }
 
     /// One open record of `project_id`, by its id, with whether its run holds it ([`HELD`]),
@@ -1330,7 +1403,7 @@ impl Workflows {
         self.read(|c| {
             Ok(c.query_row(
                 &format!(
-                    "SELECT {ROW_COLUMNS}, {} FROM recorded_processes p
+                    "SELECT {ROW_COLUMNS}, {} AS held FROM recorded_processes p
                      WHERE p.id = :id AND p.project_id = :project AND p.ended_at IS NULL",
                     held()
                 ),
@@ -1341,7 +1414,7 @@ impl Workflows {
                     ":instance": self.instance_id,
                 },
                 |r| {
-                    let live: bool = r.get(10)?;
+                    let live: bool = r.get("held")?;
                     Ok(row_of(r)?.map(|row| (row, live)))
                 },
             )
@@ -1375,8 +1448,8 @@ impl Workflows {
         crate::service::lock(&self.start_sweeps).contains(&wf.project_id)
     }
 
-    /// The open records of `project_id` the flow asks for, whose run has ended, leaving out
-    /// `skip`.
+    /// The open records of `project_id` the flow asks for whose owner has ended (the run, and
+    /// the thread for a kind it keeps), leaving out `skip`.
     fn pick(
         &self,
         project_id: &str,
@@ -1394,7 +1467,7 @@ impl Workflows {
             if !ask.kinds.contains(&row.kind) || skip.contains(&row.id) {
                 continue;
             }
-            if live {
+            if self.still_owned(&row, live, &ask) {
                 picked.kept.insert(row.id);
             } else if picked.ids.len() >= ask.max_processes as usize {
                 picked.limited = true;
@@ -1403,6 +1476,21 @@ impl Workflows {
             }
         }
         Ok(picked)
+    }
+
+    /// How many records a stop listing with `ask` can act on now: the ones it would pick whose
+    /// process can be verified. A record it would leave open unsignalled is not one.
+    pub(crate) fn stoppable(&self, project_id: &str, ask: &ListParams) -> Result<usize> {
+        let control = self.process_control();
+        let boot = control.boot_id();
+        let mut n = 0;
+        for id in self.pick(project_id, ask, &BTreeSet::new(), false)?.ids {
+            if let Some((row, _)) = self.open_record(project_id, id, false)? {
+                let check = check(&*control, &row, boot.as_deref());
+                n += usize::from(!matches!(check, Check::Done(Stopped::Unverifiable)));
+            }
+        }
+        Ok(n)
     }
 
     /// `processes.list`: the project's open records the flow asks for. A read: nothing changes.
@@ -1458,9 +1546,16 @@ impl Workflows {
         loop {
             passes += 1;
             tried.extend(ids.iter().copied());
-            for (id, how) in
-                self.stop_records(wf, stage_id, stamp, &ids, &ask, &*control, &mut budget)?
-            {
+            for (id, how) in self.stop_records(
+                wf,
+                stage_id,
+                stamp,
+                &ids,
+                &list,
+                &ask,
+                &*control,
+                &mut budget,
+            )? {
                 if how == Stopped::KeptLive {
                     kept.insert(id);
                 }
@@ -1504,6 +1599,7 @@ impl Workflows {
         stage_id: &str,
         stamp: &FlowStamp,
         ids: &[i64],
+        list: &ListParams,
         ask: &StopParams,
         control: &dyn ProcessControl,
         budget: &mut StopBudget,
@@ -1515,7 +1611,7 @@ impl Workflows {
             // Read again: the record must still be open, the run's own project's, and its run
             // still ended.
             if let Some((row, live)) = self.open_record(&wf.project_id, *id, sweep)? {
-                let check = if live {
+                let check = if self.still_owned(&row, live, list) {
                     Check::Done(Stopped::KeptLive)
                 } else {
                     check(control, &row, boot.as_deref())
@@ -1566,8 +1662,12 @@ impl Workflows {
             }
             written.is_ok()
         };
-        // Asked again right before each signal; a read that fails counts as live.
-        let run_ended = |row: &RecordedRow| matches!(self.record_held(row.id, sweep), Ok(false));
+        // Asked again right before each signal; a read that fails counts as live, and so does
+        // a thread that keeps the record.
+        let run_ended = |row: &RecordedRow| {
+            matches!(self.record_held(row.id, sweep), Ok(false))
+                && !self.still_owned(row, false, list)
+        };
         let mut signalled =
             stop_batch(control, &batch, ask, budget, &run_ended, &mut intend).into_iter();
         let outcomes: Vec<(&RecordedRow, Stopped)> = rows
@@ -1797,7 +1897,7 @@ impl Workflows {
         let driven = started.and_then(|reply| {
             match (reply["workflow_id"].as_str(), reply["reason"].as_str()) {
                 (_, Some(reason)) if crate::shared_flows::is_absent_reason(reason) => {
-                    self.say_flow_unavailable(STOP_FLOW, project, trigger::RUN_ENDED, reason)
+                    self.say_flow_unavailable(STOP_FLOW, Some(project), trigger::RUN_ENDED, reason)
                 }
                 (Some(id), _) if reply["skipped"] == false => {
                     // The start asked the host's driver to run it. Without one it runs on a thread
@@ -2527,6 +2627,7 @@ mod tests {
         let list = ListParams {
             kinds: vec![ProcessKind::Preview],
             max_processes: u32::MAX,
+            kept_by_thread: Vec::new(),
         }
         .clamped();
         assert_eq!(list.max_processes, CEILINGS.max_processes);

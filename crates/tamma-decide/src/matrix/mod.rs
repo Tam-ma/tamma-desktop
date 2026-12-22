@@ -1042,8 +1042,8 @@ mod tests {
         // primitives `project.repos.find` and `project.repos.record`; 348 with the worktree
         // flow's read `worktree.status`; 369 with the 21 flow decision/action keys (including
         // `git.history.rewrite`); 371 with the process stop primitives
-        // `project.processes.list` and `process.stop.recorded`.
-        assert_eq!(m.actions.len(), 371);
+        // `project.processes.list` and `process.stop.recorded`; 372 with `machine.load.read`.
+        assert_eq!(m.actions.len(), 372);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 

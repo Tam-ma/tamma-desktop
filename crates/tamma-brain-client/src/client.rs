@@ -29,8 +29,8 @@ use crate::protocol::{
     EvaluateRequest, EvaluateResponse, NextStepRequest, NextStepResponse, RegisterDeviceRequest,
     RegisterDeviceResponse, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
     RunEventsRequest, RunEventsResponse, StartRunRequest, StartRunResponse,
-    WorkflowCatalogResponse, CAPABILITY_OPTIONAL_MAX_TURNS, CLIENT_CAPABILITIES_HEADER,
-    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    WorkflowCatalogResponse, CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
+    HEADER_CLIENT_CAPABILITIES, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 
 /// Result of fetching the server's playbook catalog.
@@ -381,6 +381,7 @@ impl RemoteWorkflowBrain {
         req: &StartRunRequest,
     ) -> BrainResult<StartRunResponse> {
         let path = route.start_path();
+        let start_caps = req.capabilities.as_ref().map(|caps| caps.join(","));
         if req.workflow_id == crate::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
             let safe = StartRunRequest {
                 workflow_id: req.workflow_id.clone(),
@@ -393,10 +394,13 @@ impl RemoteWorkflowBrain {
                 client_facts: req.client_facts.clone(),
             };
             validate_start(&safe)?;
-            return self.post(path, &safe, None).await;
+            return self
+                .post_with_caps(path, &safe, None, start_caps.as_deref())
+                .await;
         }
         validate_start(req)?;
-        self.post(path, req, None).await
+        self.post_with_caps(path, req, None, start_caps.as_deref())
+            .await
     }
 
     /// `POST /v1/workflows/next-step`.
@@ -510,7 +514,7 @@ impl RemoteWorkflowBrain {
             .header(DPOP_HEADER, dpop)
             .header(ACCEPT, HeaderValue::from_static("application/json"))
             .header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2)
-            .header(CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS);
+            .header(CLIENT_CAPABILITIES_HEADER, HEADER_CLIENT_CAPABILITIES);
         if let Some(tag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(v) = HeaderValue::from_str(tag) {
                 req = req.header(IF_NONE_MATCH, v);
@@ -561,6 +565,16 @@ impl RemoteWorkflowBrain {
         body: &Req,
         authorizer: Option<String>,
     ) -> BrainResult<Resp> {
+        self.post_with_caps(path, body, authorizer, None).await
+    }
+
+    async fn post_with_caps<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &'static str,
+        body: &Req,
+        authorizer: Option<String>,
+        explicit_start_caps: Option<&str>,
+    ) -> BrainResult<Resp> {
         self.require_consent()?;
         let bearer = self.bearer().await?;
         let payload =
@@ -572,7 +586,13 @@ impl RemoteWorkflowBrain {
             )));
         }
         match self
-            .post_once(path, &payload, &bearer, authorizer.as_deref())
+            .post_once(
+                path,
+                &payload,
+                &bearer,
+                authorizer.as_deref(),
+                explicit_start_caps,
+            )
             .await
         {
             Err(e) if e.is_unauthorized() => {
@@ -592,8 +612,14 @@ impl RemoteWorkflowBrain {
                         Err(e)
                     }
                     Ok(Some(fresh)) => {
-                        self.post_once(path, &payload, &fresh, authorizer.as_deref())
-                            .await
+                        self.post_once(
+                            path,
+                            &payload,
+                            &fresh,
+                            authorizer.as_deref(),
+                            explicit_start_caps,
+                        )
+                        .await
                     }
                     Ok(None) => Err(e),
                     Err(re) => {
@@ -612,6 +638,7 @@ impl RemoteWorkflowBrain {
         payload: &[u8],
         bearer: &Zeroizing<String>,
         authorizer: Option<&str>,
+        explicit_start_caps: Option<&str>,
     ) -> BrainResult<Resp> {
         let proof = self
             .device
@@ -637,12 +664,15 @@ impl RemoteWorkflowBrain {
             req = req.header(DPOP_AUTHORIZER_HEADER, v);
         }
         if path == paths::START || path == paths::LITE_START {
-            // Ask for protocol v2 and advertise `optional_max_turns` in headers only: a v1-only
+            // Ask for protocol v2 and advertise client capabilities in headers: a v1-only
             // server ignores unknown headers whereas it rejects unknown start-body fields
-            // (Lite serves v2 only).
+            // (Lite serves v2 only). When the start body already lists explicit capabilities
+            // (such as devruns or requirements, which intentionally omit `reads_stages`),
+            // mirror that exact list so the header never advertises an unsupported capability.
+            let caps = explicit_start_caps.unwrap_or(HEADER_CLIENT_CAPABILITIES);
             req = req
                 .header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2)
-                .header(CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS);
+                .header(CLIENT_CAPABILITIES_HEADER, caps);
         }
         let resp = req
             .send()

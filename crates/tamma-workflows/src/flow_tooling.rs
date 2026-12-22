@@ -52,6 +52,10 @@ const FEATURES: &[(&str, u32)] = &[
     ("action:processes.list", 2),
     ("action:processes.stop", 2),
     ("action:processes.report", 2),
+    ("action:load.read", 2),
+    ("action:load.judge", 2),
+    ("action:load.leftovers", 2),
+    ("action:load.report", 2),
     ("action:worktree.status", 1),
     ("action:worktree.reuse", 1),
     ("action:worktree.create", 1),
@@ -153,6 +157,36 @@ const ANSWER_FLOORS: &[Floor] = &[
     },
 ];
 
+const LOAD_READ_FLOORS: &[Floor] = &[
+    Floor {
+        param: "top_processes",
+        max: crate::machine::CEILINGS.top_processes as u64,
+    },
+    Floor {
+        param: "read_timeout_ms",
+        max: crate::machine::CEILINGS.read_timeout_ms,
+    },
+    Floor {
+        param: "cpu_window_ms",
+        max: crate::machine::CEILINGS.cpu_window_ms,
+    },
+];
+
+const LOAD_JUDGE_FLOORS: &[Floor] = &[
+    Floor {
+        param: "max_heavy_steps",
+        max: crate::machine::CEILINGS.max_heavy_steps as u64,
+    },
+    Floor {
+        param: "queue_wait_ms",
+        max: crate::machine::CEILINGS.queue_wait_ms,
+    },
+    Floor {
+        param: "recheck_ms",
+        max: crate::machine::CEILINGS.recheck_ms,
+    },
+];
+
 /// The floors of the primitive `action`.
 pub fn floors(action: &str) -> &'static [Floor] {
     match action {
@@ -161,6 +195,8 @@ pub fn floors(action: &str) -> &'static [Floor] {
         "processes.stop" => PROCESSES_STOP_FLOORS,
         "status.gather" => GATHER_FLOORS,
         "status.answer" => ANSWER_FLOORS,
+        "load.read" => LOAD_READ_FLOORS,
+        "load.judge" => LOAD_JUDGE_FLOORS,
         _ => &[],
     }
 }
@@ -181,6 +217,10 @@ const INPUTS: &[(&str, Inputs)] = &[
     ("status.reconcile", empty_inputs),
     ("status.answer", answer_inputs),
     ("status.fix_stale", empty_inputs),
+    ("load.read", load_read_inputs),
+    ("load.judge", load_judge_inputs),
+    ("load.leftovers", load_leftovers_inputs),
+    ("load.report", load_report_inputs),
     ("worktree.status", status_inputs),
     ("worktree.reuse", reuse_inputs),
     ("worktree.create", create_inputs),
@@ -276,7 +316,7 @@ fn processes_list_inputs() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["kinds", "max_processes"],
+        "required": ["kinds", "max_processes", "kept_by_thread"],
         "properties": {
             "kinds": {
                 "type": "array",
@@ -288,6 +328,11 @@ fn processes_list_inputs() -> Value {
                 "minimum": 0,
                 "maximum": caps.max_processes,
                 "description": "The most recorded processes to list in one pass.",
+            },
+            "kept_by_thread": {
+                "type": "array",
+                "description": "The kinds of processes a thread keeps while it remains open after its run ends.",
+                "items": {"enum": ["preview", "browser", "test_runner"]},
             },
         },
     })
@@ -346,6 +391,190 @@ fn processes_stop_inputs() -> Value {
 }
 
 fn processes_report_inputs() -> Value {
+    json!({"type": "object", "additionalProperties": false})
+}
+
+fn load_read_inputs() -> Value {
+    let caps = crate::machine::CEILINGS;
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["top_processes", "volumes", "read_timeout_ms", "cpu_window_ms"],
+        "properties": {
+            "top_processes": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": caps.top_processes,
+                "description": "How many of the busiest processes to include in the reading.",
+            },
+            "volumes": {
+                "type": "array",
+                "description": "Which storage volumes to check for free disk space.",
+                "items": {"enum": ["tamma_home", "project"]},
+            },
+            "read_timeout_ms": {
+                "type": "integer",
+                "minimum": caps.min_read_timeout_ms,
+                "maximum": caps.read_timeout_ms,
+                "description": "How long one machine reading may take before timing out, in milliseconds.",
+            },
+            "cpu_window_ms": {
+                "type": "integer",
+                "minimum": crate::machine::MIN_CPU_WINDOW_MS,
+                "maximum": caps.cpu_window_ms,
+                "description": "The longest window a CPU share measurement may span, in milliseconds.",
+            },
+        },
+    })
+}
+
+fn load_judge_inputs() -> Value {
+    let caps = crate::machine::CEILINGS;
+    let kind_limit = || {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["max"],
+            "properties": {
+                "max": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": caps.max_heavy_of_kind,
+                    "description": "The most heavy steps of this kind allowed at once.",
+                },
+            },
+        })
+    };
+    let heavy_kind = || json!({"enum": ["test_run", "build", "mutation_run", "browser"]});
+    let on_unknown_rule = || json!({"enum": ["proceed", "hold"]});
+    let on_timeout_rule = || json!({"enum": ["proceed", "fail"]});
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "max_load_per_cpu",
+            "max_cpu_percent",
+            "min_free_memory_mb",
+            "min_free_disk_mb",
+            "max_heavy_steps",
+            "heavy",
+            "checks",
+            "queue_wait_ms",
+            "recheck_ms",
+            "on_unknown",
+            "on_timeout"
+        ],
+        "properties": {
+            "max_load_per_cpu": {
+                "type": "number",
+                "minimum": caps.min_load_per_cpu,
+                "maximum": caps.max_load_per_cpu,
+                "description": "The highest one-minute load average per CPU core allowed before holding heavy steps.",
+            },
+            "max_cpu_percent": {
+                "type": "number",
+                "minimum": caps.min_cpu_percent,
+                "maximum": caps.max_cpu_percent,
+                "description": "The highest measured CPU usage percentage allowed where load average is unavailable.",
+            },
+            "min_free_memory_mb": {
+                "type": "integer",
+                "minimum": caps.min_free_memory_mb,
+                "description": "The minimum free memory in megabytes required to start a heavy step.",
+            },
+            "min_free_disk_mb": {
+                "type": "integer",
+                "minimum": caps.min_free_disk_mb,
+                "description": "The minimum free disk space in megabytes required to start a heavy step.",
+            },
+            "max_heavy_steps": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": caps.max_heavy_steps,
+                "description": "The most heavy steps of all kinds allowed to run at once.",
+            },
+            "heavy": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["test_run", "build", "mutation_run", "browser"],
+                "description": "Per-kind concurrency limits for heavy steps.",
+                "properties": {
+                    "test_run": kind_limit(),
+                    "build": kind_limit(),
+                    "mutation_run": kind_limit(),
+                    "browser": kind_limit(),
+                },
+            },
+            "checks": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Maps each project check family to the heavy-step kind it counts as.",
+                "properties": {
+                    "tests": heavy_kind(),
+                    "lint": heavy_kind(),
+                    "build": heavy_kind(),
+                },
+            },
+            "queue_wait_ms": {
+                "type": "integer",
+                "minimum": caps.min_queue_wait_ms,
+                "maximum": caps.queue_wait_ms,
+                "description": "The longest a heavy step waits in the load queue before timing out, in milliseconds.",
+            },
+            "recheck_ms": {
+                "type": "integer",
+                "minimum": caps.min_recheck_ms,
+                "maximum": caps.recheck_ms,
+                "description": "How often the load gate re-reads machine load while holding a step, in milliseconds.",
+            },
+            "on_unknown": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["cpu", "memory", "disk"],
+                "description": "Whether an unreadable CPU, memory, or disk reading lets a step proceed or holds it.",
+                "properties": {
+                    "cpu": on_unknown_rule(),
+                    "memory": on_unknown_rule(),
+                    "disk": on_unknown_rule(),
+                },
+            },
+            "on_timeout": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["cpu", "memory", "disk", "heavy_steps"],
+                "description": "Whether a step proceeds or fails when the queue wait expires with a limit still crossed.",
+                "properties": {
+                    "cpu": on_timeout_rule(),
+                    "memory": on_timeout_rule(),
+                    "disk": on_timeout_rule(),
+                    "heavy_steps": on_timeout_rule(),
+                },
+            },
+        },
+    })
+}
+
+fn load_leftovers_inputs() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["flow", "stop_on"],
+        "properties": {
+            "flow": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The id of the shared flow that stops recorded leftover processes.",
+            },
+            "stop_on": {
+                "type": "array",
+                "description": "The triggers on which leftovers start the stop flow rather than only being counted.",
+                "items": {"type": "string", "minLength": 1},
+            },
+        },
+    })
+}
+
+fn load_report_inputs() -> Value {
     json!({"type": "object", "additionalProperties": false})
 }
 

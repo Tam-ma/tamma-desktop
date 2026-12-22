@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{Harness, LocalMergeForge};
+use common::{ClosingMachine, Harness, LocalMergeForge};
 use serde_json::{json, Value};
 use tamma_workflows::devruns::stages::{DevAgent, DevReply, DevTurn};
 use tamma_workflows::devruns::{coding, DevStart, Kind};
@@ -262,6 +262,22 @@ fn start_session(
     base_oid: &str,
     lint_command: Option<Vec<String>>,
 ) -> String {
+    start_session_for(
+        wf,
+        repo,
+        base_oid,
+        lint_command,
+        "Add greet() returning hi.",
+    )
+}
+
+fn start_session_for(
+    wf: &Workflows,
+    repo: &Path,
+    base_oid: &str,
+    lint_command: Option<Vec<String>>,
+    request: &str,
+) -> String {
     wf.devrun_start(&DevStart {
         kind: Kind::Coding,
         project_id: "proj".into(),
@@ -269,7 +285,7 @@ fn start_session(
         work_workflow_id: "wf-single".into(),
         work_stage: "implement/devrun".into(),
         parent_run_id: None,
-        request: "Add greet() returning hi.".into(),
+        request: request.into(),
         labels: vec!["tamma:feature".into()],
         worktree: repo.to_path_buf(),
         origin: "chat".into(),
@@ -2359,4 +2375,101 @@ fn a_session_edit_tamma_s_guard_refused_cannot_be_approved() {
         .map(|o| o["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["restore_red_tests", "abort"], "{run}");
+}
+
+/// A session turn that writes and commits red's tests (commit A), then greet() (commit B),
+/// then makes `edit` to a tracked file with `reason`.
+fn session_with(
+    agent: &ActionAgent,
+    edit: Option<(&'static str, &'static str)>,
+    reason: Option<&'static str>,
+) {
+    agent.push(move |turn| {
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/greet_test.rs"), RED_TEST).unwrap();
+        git_commit(root, "test: add failing greet tests");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+        git_commit(root, "feat: implement greet");
+        if let Some((path, content)) = edit {
+            std::fs::write(root.join(path), content).unwrap();
+        }
+        let mut reply = json!({"status": "succeeded", "fail_reason": "assertion", "checks": ok_checks(coding::SESSION)});
+        if let Some(reason) = reason {
+            reply["red_change_reason"] = json!(reason);
+        }
+        Ok(reply)
+    });
+}
+
+/// The session run stopped by the shutdown inside a test run the gate turned away: `active`,
+/// no test run after the one the gate closed on, and nothing measured or noted.
+fn left_for_the_restart(
+    wf: &Workflows,
+    runner: &InspectRunner,
+    id: &str,
+    machine: &ClosingMachine,
+    ran: usize,
+) {
+    assert_eq!(wf.devrun_drive(id).unwrap(), "active");
+    machine.disarm();
+    assert_eq!(machine.reads(), ran + 1, "the gate read for one more step");
+    assert_eq!(runner.runs().len(), ran, "a test run went on");
+    let run = wf.devruns_get(json!({"run_id": id})).unwrap();
+    assert_eq!(run["status"], "active", "{run}");
+    assert!(!run.to_string().contains("could not measure"), "{run}");
+    assert!(!run.to_string().contains("shutting"), "{run}");
+}
+
+/// #966 review: red's run on commit A that the gate turned away at shutdown is not a red that
+/// could not be measured: nothing is recorded, and red is measured after the restart.
+#[test]
+fn a_red_run_the_gate_turned_away_at_shutdown_is_not_recorded() {
+    let (h, repo, agent, runner, wf, base_oid) = setup(false);
+    session_with(&agent, None, None);
+    // The run before the session, then red's on commit A: the gate closes on the second.
+    let machine = ClosingMachine::install(&wf, 2);
+    let id = start_session(&wf, &repo, &base_oid, None);
+    left_for_the_restart(&wf, &runner, &id, &machine, 1);
+    assert!(h.events_of("DEVRUN.TESTS.MEASURED").is_empty());
+}
+
+const OLD_ICS_TEST: &str = "#[test]\nfn ics_title() { assert_eq!(ics(), \"a;b\"); }\n";
+const UPDATED_ICS_TEST: &str = "#[test]\nfn ics_title() { assert_eq!(ics(), \"a\\\\;b\"); }\n";
+
+/// #966 review: the session's base verification the gate turned away at shutdown is not one
+/// that could not run: the updated tracked test is kept, and the check runs after the restart.
+#[test]
+fn a_session_base_verification_the_gate_turned_away_at_shutdown_keeps_the_change() {
+    let (_h, repo, agent, runner, wf, _) = setup(false);
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(repo.join("tests/ics_test.rs"), OLD_ICS_TEST).unwrap();
+    git_commit(&repo, "an existing ics test");
+    let base_oid = git_run(&repo, &["rev-parse", "HEAD"]);
+    session_with(
+        &agent,
+        Some(("tests/ics_test.rs", UPDATED_ICS_TEST)),
+        Some("Requirement AC-5 explicitly requires escaping semicolons with \\; in ICS summaries, superseding tests/ics_test.rs."),
+    );
+    // Before the session, red on commit A, green at HEAD, then the base verification: the
+    // gate closes on the fourth.
+    let machine = ClosingMachine::install(&wf, 4);
+    let id = start_session_for(
+        &wf,
+        &repo,
+        &base_oid,
+        None,
+        "AC-5: Escape semicolons with \\; in ICS summaries. Add greet() returning hi.",
+    );
+    left_for_the_restart(&wf, &runner, &id, &machine, 3);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tests/ics_test.rs")).unwrap(),
+        UPDATED_ICS_TEST,
+        "the updated test was put back to base"
+    );
 }
