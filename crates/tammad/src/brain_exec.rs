@@ -362,11 +362,30 @@ impl DaemonExecutor {
                         .then_some(checks)
                         .flatten(),
                     live_turn_id: Some(live_turn_id.as_str()),
+                    reads_stages: &d.reads_stages,
+                    mutating: permissions.is_mutating(),
                 };
                 match w.cloud_turn_inputs(wf, &step) {
                     Ok(text) => Some(Zeroizing::new(text)),
-                    Err(_) => return CallOutcome::blocked("inputs.missing"),
+                    Err(e) => {
+                        let reason = match e.stable_code() {
+                            Some(tamma_workflows::inputs::STAGE_OUTPUT_MISSING) => {
+                                "inputs.stage_missing"
+                            }
+                            Some(tamma_workflows::inputs::STAGE_OUTPUT_TRUNCATED) => {
+                                "inputs.stage_truncated"
+                            }
+                            Some(tamma_workflows::inputs::INVALID_READS_STAGES) => {
+                                "inputs.invalid_reads_stages"
+                            }
+                            _ => "inputs.missing",
+                        };
+                        return CallOutcome::blocked(reason);
+                    }
                 }
+            }
+            _ if !d.reads_stages.is_empty() && permissions.is_mutating() => {
+                return CallOutcome::blocked("inputs.stage_missing");
             }
             _ => None,
         };
@@ -1506,11 +1525,16 @@ struct TurnPermissions {
     tools: Vec<String>,
     write: bool,
     shell: bool,
+    bash: bool,
     tests: bool,
     lint: bool,
 }
 
 impl TurnPermissions {
+    /// True when this step may modify files or external state (not read-only).
+    fn is_mutating(&self) -> bool {
+        self.write || self.bash
+    }
     /// The policy the hub routes the turn by: it may edit the worktree exactly when its
     /// tools may (as the approvals that check each call say), so a step that may write is
     /// never taken for a read-only review and handed to another account mid-change.
@@ -1591,6 +1615,7 @@ impl TurnPermissions {
                 "MultiEdit" => p.write_tools(&["MultiEdit"]),
                 "bash" | "Bash" | "run_tests" | "run_lint" => {
                     p.shell = true;
+                    p.bash |= matches!(name.as_str(), "bash" | "Bash");
                     p.tests |= name != "run_lint";
                     p.lint |= name != "run_tests";
                     // Each command the step runs is decided at its own level when it asks
@@ -5012,6 +5037,7 @@ mod tests {
             review_vote: None,
             output_schema: None,
             labels: Vec::new(),
+            reads_stages: Vec::new(),
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -5083,6 +5109,7 @@ mod tests {
             review_vote: None,
             output_schema: None,
             labels: Vec::new(),
+            reads_stages: Vec::new(),
         }
     }
 
@@ -5342,6 +5369,7 @@ mod tests {
             review_vote: None,
             output_schema: None,
             labels: Vec::new(),
+            reads_stages: Vec::new(),
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -5872,6 +5900,7 @@ mod tests {
     mod held_secret_write;
     mod out_of_time;
     mod probe816;
+    mod reads_stages;
     mod role_floor;
     mod sec816_gap;
     mod shell_approvals;

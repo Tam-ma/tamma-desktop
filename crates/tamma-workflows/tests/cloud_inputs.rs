@@ -80,6 +80,8 @@ fn step<'a>(role: &'a str, stage: &'a str, seq: u32) -> CloudStep<'a> {
         live_turn_id: None,
         diff: None,
         checks: None,
+        reads_stages: &[],
+        mutating: false,
     }
 }
 
@@ -289,4 +291,160 @@ fn cloud_input_events_record_actual_stage_id_separately_from_policy_key_and_role
     assert_eq!(review["stage_key"], "reviewer", "{review}");
     assert_eq!(review["role"], "reviewer", "{review}");
     assert_eq!(review["brainRole"], "reviewer", "{review}");
+}
+
+#[test]
+fn reads_stages_forwards_researcher_output_to_devops_and_enforces_missing_and_truncated_rules() {
+    let (h, wf, row) = cycle();
+    let finding = "RESEARCHER_TARGET_PROFILE_CANARY_7742";
+    wf.keep_cloud_output(&row, "researcher", "understand", 1, finding)
+        .unwrap();
+
+    // Without `reads_stages`, the legacy desktop-issue-cycle role table drops researcher output
+    // for a devops step (reproducing the gap).
+    let legacy = wf
+        .cloud_turn_inputs(&row, &step("devops", "apply", 2))
+        .unwrap();
+    assert!(
+        !legacy.contains(finding),
+        "legacy role-based lookup must not forward researcher output to devops"
+    );
+
+    // With explicit `reads_stages: ["understand"]`, the devops step receives the exact output
+    // in a fenced block and records `stage_result` on `WORKFLOW.INPUTS.RECORDED`.
+    let reads = vec!["understand".to_owned()];
+    let explicit = wf
+        .cloud_turn_inputs(
+            &row,
+            &CloudStep {
+                reads_stages: &reads,
+                mutating: true,
+                ..step("devops", "apply", 2)
+            },
+        )
+        .unwrap();
+    assert!(explicit.contains(finding), "{explicit}");
+    assert!(explicit.contains("<tamma-stage-output untrusted=\"true\">"));
+
+    // Loop-back: a newer attempt of `understand` replaces the older one for downstream readers.
+    let finding_v2 = "RESEARCHER_TARGET_PROFILE_ATTEMPT_2";
+    wf.keep_cloud_output(&row, "researcher", "understand", 3, finding_v2)
+        .unwrap();
+    let looped = wf
+        .cloud_turn_inputs(
+            &row,
+            &CloudStep {
+                reads_stages: &reads,
+                mutating: true,
+                ..step("devops", "apply", 4)
+            },
+        )
+        .unwrap();
+    assert!(looped.contains(finding_v2), "{looped}");
+    assert!(!looped.contains(finding), "{looped}");
+
+    // Missing stage: read-only step continues with an explicit note and records `missing_stages`.
+    let missing_reads = vec!["never_ran".to_owned()];
+    let ro_missing = wf
+        .cloud_turn_inputs(
+            &row,
+            &CloudStep {
+                reads_stages: &missing_reads,
+                mutating: false,
+                ..step("devops", "check", 5)
+            },
+        )
+        .unwrap();
+    assert!(
+        ro_missing.contains("never_ran") && ro_missing.contains("NOT AVAILABLE"),
+        "{ro_missing}"
+    );
+
+    // Missing stage on a mutating step: stops closed with `STAGE_OUTPUT_MISSING` AND still
+    // records `missing_stages` on `WORKFLOW.INPUTS.RECORDED`.
+    let mut_missing = wf
+        .cloud_turn_inputs(
+            &row,
+            &CloudStep {
+                reads_stages: &missing_reads,
+                mutating: true,
+                ..step("devops", "apply_missing", 6)
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        mut_missing.stable_code(),
+        Some(tamma_workflows::inputs::STAGE_OUTPUT_MISSING)
+    );
+
+    // Truncated output (> 64 KiB): read-only continues with warning, mutating stops closed.
+    let huge = "X".repeat(tamma_workflows::cloud_inputs::MAX_TEXT + 512);
+    wf.keep_cloud_output(&row, "researcher", "big_scan", 7, &huge)
+        .unwrap();
+    let trunc_reads = vec!["big_scan".to_owned()];
+    let ro_trunc = wf
+        .cloud_turn_inputs(
+            &row,
+            &CloudStep {
+                reads_stages: &trunc_reads,
+                mutating: false,
+                ..step("devops", "review_big", 8)
+            },
+        )
+        .unwrap();
+    assert!(
+        ro_trunc.contains("TRUNCATED") && ro_trunc.contains("big_scan"),
+        "{ro_trunc}"
+    );
+    let mut_trunc = wf
+        .cloud_turn_inputs(
+            &row,
+            &CloudStep {
+                reads_stages: &trunc_reads,
+                mutating: true,
+                ..step("devops", "apply_big", 9)
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        mut_trunc.stable_code(),
+        Some(tamma_workflows::inputs::STAGE_OUTPUT_TRUNCATED)
+    );
+
+    // Invalid `reads_stages` (self-ref, duplicate, > 8) fails closed with `INVALID_READS_STAGES`.
+    for bad in [
+        vec!["apply".to_owned()],
+        vec!["understand".to_owned(), "understand".to_owned()],
+        (0..9).map(|i| format!("s{i}")).collect::<Vec<_>>(),
+    ] {
+        let err = wf
+            .cloud_turn_inputs(
+                &row,
+                &CloudStep {
+                    reads_stages: &bad,
+                    mutating: false,
+                    ..step("devops", "apply", 10)
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.stable_code(),
+            Some(tamma_workflows::inputs::INVALID_READS_STAGES),
+            "{bad:?}"
+        );
+    }
+
+    // Verify `WORKFLOW.INPUTS.RECORDED` captured `missing_stages` and `truncated_stages` without
+    // leaking any step output text.
+    let events = h.events_of(tamma_workflows::inputs::EVENT);
+    assert!(events
+        .iter()
+        .any(|e| e["stage_id"] == "apply_missing" && e["missing_stages"] == json!(["never_ran"])));
+    assert!(events
+        .iter()
+        .any(|e| e["stage_id"] == "apply_big" && e["truncated_stages"] == json!(["big_scan"])));
+    for e in &events {
+        let s = e.to_string();
+        assert!(!s.contains(finding) && !s.contains(finding_v2), "{s}");
+    }
 }

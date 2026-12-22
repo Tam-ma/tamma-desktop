@@ -101,7 +101,7 @@ fn requirements_starts_preserve_origin_ids_and_retry_key_on_the_wire() {
         assert_eq!(
             body,
             json!({"workflow_id":"desktop-requirements","protocol_version":"v2",
-            "capabilities":["optional_max_turns"],
+            "capabilities":["optional_max_turns","reads_stages"],
             "client_request_id":"retry","run_context":context,"issue":{"title":"Desktop request","summary":"","labels":[]}})
         );
     }

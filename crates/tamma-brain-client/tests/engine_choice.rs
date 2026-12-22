@@ -787,7 +787,7 @@ async fn approving_requirements_hands_the_same_document_to_the_next_workflow() {
 #[tokio::test]
 async fn plain_full_and_lite_starts_including_chat_advertise_optional_max_turns_on_wire() {
     use tamma_brain_client::protocol::{
-        CAPABILITY_OPTIONAL_MAX_TURNS, CLIENT_CAPABILITIES_HEADER, PROTOCOL_VERSION_HEADER,
+        CLIENT_CAPABILITIES_HEADER, HEADER_CLIENT_CAPABILITIES, PROTOCOL_VERSION_HEADER,
         PROTOCOL_VERSION_V2,
     };
 
@@ -846,8 +846,8 @@ async fn plain_full_and_lite_starts_including_chat_advertise_optional_max_turns_
             );
             assert_eq!(
                 headers.get(CLIENT_CAPABILITIES_HEADER).map(String::as_str),
-                Some(CAPABILITY_OPTIONAL_MAX_TURNS),
-                "plain start #{idx} on {start_path} must advertise optional_max_turns on wire"
+                Some(HEADER_CLIENT_CAPABILITIES),
+                "plain start #{idx} on {start_path} must advertise optional_max_turns and reads_stages on wire"
             );
         }
     }
