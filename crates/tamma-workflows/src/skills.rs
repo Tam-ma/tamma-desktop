@@ -95,6 +95,28 @@ const INCIDENT_DIAGNOSE_ROLES: &[CanonicalRole] = &[
     CanonicalRole::Dba,
     CanonicalRole::Support,
 ];
+const PROJECT_MANAGEMENT_ROLES: &[CanonicalRole] = &[
+    CanonicalRole::ProductOwner,
+    CanonicalRole::Architect,
+    CanonicalRole::Researcher,
+    CanonicalRole::TechWriter,
+    CanonicalRole::ScrumMaster,
+    CanonicalRole::Orchestrator,
+    CanonicalRole::Reviewer,
+];
+const UX_ACCESSIBILITY_ROLES: &[CanonicalRole] = &[
+    CanonicalRole::UxDesigner,
+    CanonicalRole::Tester,
+    CanonicalRole::Reviewer,
+    CanonicalRole::Developer,
+    CanonicalRole::Architect,
+];
+const UX_DESIGN_ROLES: &[CanonicalRole] = &[
+    CanonicalRole::UxDesigner,
+    CanonicalRole::ProductOwner,
+    CanonicalRole::Reviewer,
+    CanonicalRole::Architect,
+];
 
 /// Registered built-in skills (`prompts/skills/<id>.md`).
 pub const REGISTERED_SKILLS: &[SkillSpec] = &[
@@ -218,6 +240,40 @@ pub const REGISTERED_SKILLS: &[SkillSpec] = &[
             "summary",
             "hypotheses",
             "mitigation_options",
+            "verification",
+        ],
+    },
+    // Project management & UX skills
+    SkillSpec {
+        id: "project-management",
+        allowed_roles: PROJECT_MANAGEMENT_ROLES,
+        prompt: include_str!("../prompts/skills/project-management.md"),
+        output_schema_id: "skill.project-management.v1",
+        required_output_fields: &[
+            "summary",
+            "milestones",
+            "risks",
+            "dependencies",
+            "next_actions",
+        ],
+    },
+    SkillSpec {
+        id: "ux-accessibility",
+        allowed_roles: UX_ACCESSIBILITY_ROLES,
+        prompt: include_str!("../prompts/skills/ux-accessibility.md"),
+        output_schema_id: "skill.ux-accessibility.v1",
+        required_output_fields: &["summary", "standard", "findings", "verification"],
+    },
+    SkillSpec {
+        id: "ux-design",
+        allowed_roles: UX_DESIGN_ROLES,
+        prompt: include_str!("../prompts/skills/ux-design.md"),
+        output_schema_id: "skill.ux-design.v1",
+        required_output_fields: &[
+            "summary",
+            "user_flows",
+            "states",
+            "tokens_and_components",
             "verification",
         ],
     },
@@ -390,5 +446,36 @@ mod tests {
                 allowed: "architect".into(),
             })
         );
+    }
+
+    #[test]
+    fn project_management_and_ux_skills_resolve_for_their_roles_and_reject_incompatible_ones() {
+        let pm = resolve(CanonicalRole::ProductOwner, "project-management").unwrap();
+        assert_eq!(pm.output_schema_id, "skill.project-management.v1");
+        assert!(resolve(CanonicalRole::Architect, "project-management").is_ok());
+        assert!(resolve(CanonicalRole::Researcher, "project-management").is_ok());
+        assert!(resolve(CanonicalRole::TechWriter, "project-management").is_ok());
+        assert!(matches!(
+            resolve(CanonicalRole::Pentester, "project-management"),
+            Err(SkillError::IncompatibleRole { .. })
+        ));
+
+        let a11y = resolve(CanonicalRole::Tester, "ux-accessibility").unwrap();
+        assert_eq!(a11y.output_schema_id, "skill.ux-accessibility.v1");
+        assert!(resolve(CanonicalRole::UxDesigner, "ux-accessibility").is_ok());
+        assert!(resolve(CanonicalRole::Developer, "ux-accessibility").is_ok());
+        assert!(matches!(
+            resolve(CanonicalRole::Dba, "ux-accessibility"),
+            Err(SkillError::IncompatibleRole { .. })
+        ));
+
+        let ux = resolve(CanonicalRole::UxDesigner, "ux-design").unwrap();
+        assert_eq!(ux.output_schema_id, "skill.ux-design.v1");
+        assert!(resolve(CanonicalRole::ProductOwner, "ux-design").is_ok());
+        assert!(resolve(CanonicalRole::Reviewer, "ux-design").is_ok());
+        assert!(matches!(
+            resolve(CanonicalRole::Sre, "ux-design"),
+            Err(SkillError::IncompatibleRole { .. })
+        ));
     }
 }
