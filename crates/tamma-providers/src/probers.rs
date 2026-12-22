@@ -226,16 +226,12 @@ const CLAUDE_NON_MODEL_WEEKLY_KEYS: &[&str] = &["seven_day_oauth_apps", "seven_d
 /// Returns `true` when `scope` is a valid Claude per-model weekly scope token (e.g. `"opus"`,
 /// `"sonnet"`, `"haiku"`), rejecting empty strings, non-model buckets, and arbitrary text.
 pub(crate) fn is_valid_claude_model_scope(scope: &str) -> bool {
-    if scope.is_empty()
-        || scope.len() > 48
-        || matches!(scope, "oauth_apps" | "cowork")
-        || !scope
+    !scope.is_empty()
+        && scope.len() <= 48
+        && !matches!(scope, "oauth_apps" | "cowork")
+        && scope
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
-    {
-        return false;
-    }
-    true
 }
 
 /// Extracts the model suffix from a Claude Code per-model weekly limit key (e.g.
