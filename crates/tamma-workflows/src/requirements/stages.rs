@@ -1919,7 +1919,7 @@ mod open_point_regression {
         let repo_ledger = crate::asked::build(&[crate::asked::Source {
             id: "msg-2".into(),
             kind: crate::asked::SourceKind::Message,
-            text: "- Add the POST /move endpoint.\n- Keep UIDs stable in room feeds and retain personal reminders in a third-party calendar client.\n- Maintain stable UIDs and retain personal reminders in a third-party calendar client.\n- Maintain stable UIDs and retain reminders in a third-party calendar client.\n".into(),
+            text: "- Add the POST /move endpoint.\n- Keep UIDs stable in room feeds and retain personal reminders in a third-party calendar client.\n- Maintain stable UIDs and retain personal reminders in a third-party calendar client.\n- Maintain stable UIDs and retain reminders in a third-party calendar client.\n- Deduplicate events in our third-party calendar client adapter and retain reminders in a third-party calendar client.\n".into(),
         }]);
         let bad_reply = json!({
             "issueId": "local",
@@ -1949,7 +1949,7 @@ mod open_point_regression {
                     "dependency": "third-party calendar client",
                     "limitation": "not_installed",
                     "reason": "No third-party calendar client is installed here.",
-                    "asks": ["ASK-2", "ASK-3", "ASK-4"]
+                    "asks": ["ASK-2", "ASK-3", "ASK-4", "ASK-5"]
                 }
             ]
         });
@@ -1984,6 +1984,10 @@ mod open_point_regression {
         assert!(
             retry_note.contains("ASK-4"),
             "mixed ask with shorter two-word verb predicate must stay uncovered: {retry_note}"
+        );
+        assert!(
+            retry_note.contains("ASK-5"),
+            "multi-predicate ask repeating the dependency on both sides of `and` must stay uncovered: {retry_note}"
         );
     }
 }

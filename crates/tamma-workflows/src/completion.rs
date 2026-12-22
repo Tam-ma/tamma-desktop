@@ -1209,6 +1209,8 @@ const LOCAL_WORK_INTENT_TERMS: &[&str] = &[
     "maintain",
     "uid",
     "uids",
+    "adapter",
+    "deduplicate",
 ];
 
 fn has_local_work_intent(lower: &str) -> bool {
@@ -1318,44 +1320,31 @@ fn is_single_clause_scoped_to_dependency(q_lower: &str, d_lower: &str) -> bool {
     if let [left, right] = parts.as_slice() {
         let left_has_dep = dependency_appears_in_item(d_lower, left);
         let right_has_dep = dependency_appears_in_item(d_lower, right);
-        if left_has_dep && right_has_dep {
-            return is_single_clause_scoped_to_dependency(left, d_lower)
-                && is_single_clause_scoped_to_dependency(right, d_lower);
-        }
-        if !left_has_dep && !right_has_dep {
+        // If `left` already mentions `dependency`, `" and "` introduces a second clause/predicate
+        // (e.g. `"Deduplicate events in our third-party calendar client adapter and retain
+        // reminders in a third-party calendar client"`), never a single coordinated noun pair.
+        if left_has_dep || !right_has_dep {
             return false;
         }
-        if right_has_dep {
-            // Left side must NOT introduce a separate scope target (e.g. `in room feeds`).
-            if SCOPE_PREPOSITIONS.iter().any(|p| left.contains(p)) {
-                return false;
-            }
-            // Right side before the preposition introducing `dependency` must be a SINGLE
-            // external/user-data noun paired with a matching noun at the end of `left`
-            // (e.g. `reminders` and `notes`), never a verb predicate like `retain reminders`.
-            let before_dep_prep = SCOPE_PREPOSITIONS
-                .iter()
-                .filter_map(|p| right.find(p).map(|idx| &right[..idx]))
-                .min_by_key(|s| s.len())
-                .unwrap_or(right);
-            let right_words: Vec<&str> = before_dep_prep.split_whitespace().collect();
-            let left_tail = left.split_whitespace().last().unwrap_or("");
-            if right_words.len() != 1
-                || !is_external_coordinated_noun(right_words[0])
-                || !is_external_coordinated_noun(left_tail)
-            {
-                return false;
-            }
-        } else {
-            // Left side names `dependency`; right side must be a single external/user-data noun
-            // with no independent scope preposition.
-            let right_words: Vec<&str> = right.split_whitespace().collect();
-            if SCOPE_PREPOSITIONS.iter().any(|p| right.contains(p))
-                || right_words.len() != 1
-                || !is_external_coordinated_noun(right_words[0])
-            {
-                return false;
-            }
+        // Left side must NOT introduce a separate scope target (e.g. `in room feeds`).
+        if SCOPE_PREPOSITIONS.iter().any(|p| left.contains(p)) {
+            return false;
+        }
+        // Right side before the preposition introducing `dependency` must be a SINGLE
+        // external/user-data noun paired with a matching noun at the end of `left`
+        // (e.g. `reminders` and `notes`), never a verb predicate like `retain reminders`.
+        let before_dep_prep = SCOPE_PREPOSITIONS
+            .iter()
+            .filter_map(|p| right.find(p).map(|idx| &right[..idx]))
+            .min_by_key(|s| s.len())
+            .unwrap_or(right);
+        let right_words: Vec<&str> = before_dep_prep.split_whitespace().collect();
+        let left_tail = left.split_whitespace().last().unwrap_or("");
+        if right_words.len() != 1
+            || !is_external_coordinated_noun(right_words[0])
+            || !is_external_coordinated_noun(left_tail)
+        {
+            return false;
         }
     }
     true
@@ -12847,6 +12836,7 @@ mod tests {
                 "- Keep UIDs stable in room feeds and retain personal reminders in a third-party calendar client.\n",
                 "- Maintain stable UIDs and retain reminders in a third-party calendar client.\n",
                 "- Maintain stable UIDs and notes in a third-party calendar client.\n",
+                "- Deduplicate events in our third-party calendar client adapter and retain reminders in a third-party calendar client.\n",
             )
             .into(),
         }]);
@@ -12856,7 +12846,7 @@ mod tests {
             "- Retain personal reminders and notes in a third-party calendar client. ",
             "[external dependency=third-party calendar client | limitation=not_installed | ",
             "reason=No third-party calendar client is installed here.] ",
-            "[asks ASK-1, ASK-2, ASK-3, ASK-4, ASK-5]\n",
+            "[asks ASK-1, ASK-2, ASK-3, ASK-4, ASK-5, ASK-6]\n",
         );
 
         let exempted = crate::asked::eligible_person_check_asks(&ledger, doc);
@@ -12868,14 +12858,14 @@ mod tests {
             exempted.contains("ASK-2"),
             "genuine single-clause external ask must be exempted: {exempted:?}"
         );
-        for mixed in ["ASK-3", "ASK-4", "ASK-5"] {
+        for mixed in ["ASK-3", "ASK-4", "ASK-5", "ASK-6"] {
             assert!(
                 !exempted.contains(mixed),
                 "mixed local+external ask {mixed} must NEVER be exempted from completion coverage: {exempted:?}"
             );
         }
 
-        // Verify the exact completion filter logic keeps ASK-3, ASK-4, and ASK-5 in the
+        // Verify the exact completion filter logic keeps ASK-3..ASK-6 in the
         // required completion check list while skipping only pure external checks ASK-1 & ASK-2.
         let required_ids: Vec<&str> = ledger
             .live()
@@ -12883,7 +12873,7 @@ mod tests {
             .filter(|item| !exempted.contains(&item.id))
             .map(|item| item.id.as_str())
             .collect();
-        assert_eq!(required_ids, vec!["ASK-3", "ASK-4", "ASK-5"]);
+        assert_eq!(required_ids, vec!["ASK-3", "ASK-4", "ASK-5", "ASK-6"]);
     }
 
     #[test]
