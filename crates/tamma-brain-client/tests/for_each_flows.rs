@@ -1302,7 +1302,8 @@ async fn restart_enforces_durable_target_binding_and_mid_prepare_drop_cleans_up_
     struct SlowPrepExec {
         entered_prep: Arc<tokio::sync::Notify>,
         release_prep: Arc<std::sync::Barrier>,
-        cleaned_up: Arc<Mutex<Vec<String>>>,
+        live_worktrees: Arc<Mutex<Vec<String>>>,
+        cleaned_after_create: Arc<Mutex<Vec<String>>>,
         cleanup_done: Arc<tokio::sync::Notify>,
     }
     impl ExactCallExecutor for SlowPrepExec {
@@ -1316,26 +1317,36 @@ async fn restart_enforces_durable_target_binding_and_mid_prepare_drop_cleans_up_
             &self,
             _parent_run_id: &str,
             _stage_id: &str,
-            _child_run_id: &str,
+            child_run_id: &str,
             _target_id: &str,
             _target_text: &str,
         ) -> Result<(), &'static str> {
             self.entered_prep.notify_one();
             self.release_prep.wait();
-            Ok(())
-        }
-        fn cleanup_for_each_child(&self, _parent_run_id: &str, child_run_id: &str) {
-            self.cleaned_up
+            // Simulate worktree registration completing AFTER `ForEachCleanupGuard::drop` ran.
+            self.live_worktrees
                 .lock()
                 .unwrap()
                 .push(child_run_id.to_owned());
-            self.cleanup_done.notify_one();
+            Ok(())
+        }
+        fn cleanup_for_each_child(&self, _parent_run_id: &str, child_run_id: &str) {
+            let mut live = self.live_worktrees.lock().unwrap();
+            if let Some(pos) = live.iter().position(|id| id == child_run_id) {
+                live.remove(pos);
+                self.cleaned_after_create
+                    .lock()
+                    .unwrap()
+                    .push(child_run_id.to_owned());
+                self.cleanup_done.notify_one();
+            }
         }
     }
 
     let entered_prep = Arc::new(tokio::sync::Notify::new());
     let release_prep = Arc::new(std::sync::Barrier::new(2));
-    let cleaned_up = Arc::new(Mutex::new(Vec::new()));
+    let live_worktrees = Arc::new(Mutex::new(Vec::new()));
+    let cleaned_after_create = Arc::new(Mutex::new(Vec::new()));
     let cleanup_done = Arc::new(tokio::sync::Notify::new());
     let store3 = Arc::new(BrainStore::open_in_memory().unwrap());
     let (_d3, client3) = new_client(&brain3.url, store3.clone());
@@ -1345,7 +1356,8 @@ async fn restart_enforces_durable_target_binding_and_mid_prepare_drop_cleans_up_
         Arc::new(SlowPrepExec {
             entered_prep: entered_prep.clone(),
             release_prep: release_prep.clone(),
-            cleaned_up: cleaned_up.clone(),
+            live_worktrees: live_worktrees.clone(),
+            cleaned_after_create: cleaned_after_create.clone(),
             cleanup_done: cleanup_done.clone(),
         }),
         CancellationToken::new(),
@@ -1362,12 +1374,14 @@ async fn restart_enforces_durable_target_binding_and_mid_prepare_drop_cleans_up_
     // Abort future BEFORE `prepare_for_each_child` completes!
     handle3.abort();
     let _ = handle3.await;
-    // Now release the blocking thread so `prepare_for_each_child` finishes AFTER Drop.
+    // Synchronous Drop ran before worktree creation, so nothing was cleaned after create yet.
+    assert!(cleaned_after_create.lock().unwrap().is_empty());
+    // Now release the blocking thread so `prepare_for_each_child` registers the worktree AFTER Drop.
     release_prep.wait();
-    // Blocking thread must detect `aborted == true` and immediately clean up `c-midprep-0`.
+    // Blocking thread must detect `aborted == true` and immediately clean up the late worktree.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if cleaned_up
+            if cleaned_after_create
                 .lock()
                 .unwrap()
                 .iter()
@@ -1380,4 +1394,5 @@ async fn restart_enforces_durable_target_binding_and_mid_prepare_drop_cleans_up_
     })
     .await
     .expect("late-completing prepare_for_each_child cleaned up");
+    assert!(live_worktrees.lock().unwrap().is_empty());
 }

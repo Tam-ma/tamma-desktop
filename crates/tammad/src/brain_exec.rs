@@ -2708,7 +2708,7 @@ impl ExactCallExecutor for DaemonExecutor {
                     } else {
                         parent_root.join(p)
                     };
-                    !resolved.exists()
+                    matches!(resolved.try_exists(), Ok(false))
                 }
             }
             _ => false,

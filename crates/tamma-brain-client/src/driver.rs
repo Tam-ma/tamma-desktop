@@ -1879,22 +1879,21 @@ impl RemoteRunDriver {
                     Ok(count) if count <= MAX_TARGETS => {
                         targets_count = Some(count);
                         let digest = hash_target_list(&list);
-                        let _ = self.store.save_for_each_binding(
+                        self.store.save_for_each_binding(
                             parent_id,
                             &stage_id,
                             list.len(),
                             &digest,
-                        );
-                        for_each_history.insert(
-                            stage_id.clone(),
-                            ForEachStageHistory {
+                        )?;
+                        for_each_history
+                            .entry(stage_id.clone())
+                            .or_insert(ForEachStageHistory {
                                 source_listing_stage: stage_id.clone(),
                                 original_count: list.len(),
                                 targets_digest: digest,
                                 prior_outcomes_by_index: vec![Vec::new(); list.len()],
                                 is_for_each_stage_alias: false,
-                            },
-                        );
+                            });
                     }
                     _ => {
                         status = ReceiptStatus::Failed;
@@ -2167,6 +2166,15 @@ impl RemoteRunDriver {
         };
         let current_digest = hash_target_list(&local_targets);
         let durable_binding = self.store.for_each_binding(parent_id, &spec.from_stage)?;
+        // Always validate the durable binding independently of in-memory history so a later
+        // recount or restart can never bypass the immutable first-seen target digest.
+        if let Some((bound_count, bound_digest)) = &durable_binding {
+            if local_targets.len() != *bound_count || current_digest != *bound_digest {
+                return Ok(self
+                    .fail_for_each_flows_upfront(&indexed, "plan_changed")
+                    .await);
+            }
+        }
         if let Some(prev) = for_each_history.get(&spec.from_stage) {
             if local_targets.len() != prev.original_count || current_digest != prev.targets_digest {
                 return Ok(self
@@ -2174,11 +2182,6 @@ impl RemoteRunDriver {
                     .await);
             }
         } else if let Some((bound_count, bound_digest)) = durable_binding {
-            if local_targets.len() != bound_count || current_digest != bound_digest {
-                return Ok(self
-                    .fail_for_each_flows_upfront(&indexed, "plan_changed")
-                    .await);
-            }
             for_each_history.insert(
                 spec.from_stage.clone(),
                 ForEachStageHistory {
@@ -3249,7 +3252,9 @@ impl RemoteRunDriver {
                 entry.original_count,
                 &entry.targets_digest,
             )?;
-            for_each_history.insert(entry.source_listing_stage.clone(), entry);
+            for_each_history
+                .entry(entry.source_listing_stage.clone())
+                .or_insert(entry);
         }
         if cancelled {
             return Err(BrainClientError::Cancelled);
