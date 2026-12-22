@@ -3513,6 +3513,15 @@ impl Workflows {
                 if !take_held(&mut data, message_id) {
                     return Err(held_gone());
                 }
+                crate::orc::asks::consume_person_message_if_chat(
+                    tx,
+                    crate::orc::asks::REQUIREMENTS,
+                    &row.run_id,
+                    "busy",
+                    "answer",
+                    &row.project_id,
+                    message_id,
+                )?;
                 // The document is written (on its way to approval, or waiting at approval while
                 // held for the orchestrator): mark it unwritten so the document is rewritten or
                 // goes to the person rather than being approved without this message.

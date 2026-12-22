@@ -3864,6 +3864,9 @@ impl Workflows {
             let (mut unseen, mut unseen_question) = (false, false);
             if let Some(written) = written {
                 body["seen_seq"] = json!(written.seen_seq);
+                if person {
+                    body["seen_waits"] = json!(written.waits);
+                }
                 (unseen, unseen_question) = tx.query_row(
                     "SELECT COUNT(*) > 0, COALESCE(MAX(json_extract(body, '$.asks') = 1), 0)
                      FROM orc_messages
@@ -3872,6 +3875,8 @@ impl Workflows {
                     params![project, written.seen_seq],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
+            } else if person {
+                body["seen_waits"] = json!(asks::with_person(tx, &project)?);
             }
             let id = record_message(
                 tx,

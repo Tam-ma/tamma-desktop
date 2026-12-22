@@ -6934,22 +6934,24 @@ impl Workflows {
             }
             let red_edit_decision = coding::is_red_edit_decision(wait.reason_code.as_deref());
             if review_decision || red_edit_decision {
-                // The Orchestrator decides a stuck review or edited red tests only within its
-                // authority (the cell's settle rules); forwarding a chat message via
-                // `person_message_id` cannot unlock person-only review/red-edit settlements
-                // (`known_issue*`, `tech_debt*`, `approve_red_edit`, extra directions), which
-                // stay on the card — only an explicit `abort` may come from chat.
+                // Stuck-review and red-test edit settlements (`known_issue*`, `tech_debt*`,
+                // `approve_red_edit`, directions) must be decided on the card (or by the
+                // Orchestrator within its own limits without citing a chat message); only an
+                // explicit `abort` may be forwarded from chat via `person_message_id`.
+                if person_message_id.is_some() && choice != coding::CHOICE_ABORT {
+                    return Err(WorkflowError::invalid(
+                        "Stuck-review and edited-test decisions must be chosen on the card (or by the Orchestrator within policy); only an explicit stop can be forwarded from chat.",
+                    ));
+                }
                 let Some(mut state) = local_coding_state(&row) else {
                     return Err(WorkflowError::invalid("This decision is not this computer's to answer."));
                 };
-                let check_orc_limits = by_orchestrator
-                    || (person_message_id.is_some() && choice != coding::CHOICE_ABORT);
-                if check_orc_limits && review_decision {
+                if by_orchestrator && review_decision {
                     state
                         .orchestrator_may_decide(&choice, p.note.as_deref())
                         .map_err(WorkflowError::invalid)?;
                 }
-                if check_orc_limits && red_edit_decision {
+                if by_orchestrator && red_edit_decision {
                     state
                         .orchestrator_may_decide_red_edit(&choice, p.note.as_deref())
                         .map_err(WorkflowError::invalid)?;

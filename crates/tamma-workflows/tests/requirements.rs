@@ -7289,4 +7289,75 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
 
     let final_state = get(&wf, &run);
     assert_eq!(final_state["status"], "completed", "{final_state}");
+
+    // 9. Creation-time ambiguity check: if TWO waits are open when the person writes "approve",
+    //    closing the first wait MUST NOT let that ambiguous message approve the second wait!
+    model.push("write", write_with(&["Assumed A"]));
+    let w_a = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Run A",
+                "brief": "Task A", "input": {"original_request": "Task A"},
+                "requirements": {"origin": "chat", "request_id": "msg-a"}}),
+            "orc:proj:orc-test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run_a = run_of(&wf, &w_a)["run_id"].as_str().unwrap().to_owned();
+    wf.workflow_ask_person(&json!({"workflow_id": w_a}))
+        .unwrap();
+
+    model.push("write", write_with(&["Assumed B"]));
+    let w_b = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Run B",
+                "brief": "Task B", "input": {"original_request": "Task B"},
+                "requirements": {"origin": "chat", "request_id": "msg-b"}}),
+            "orc:proj:orc-test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run_b = run_of(&wf, &w_b)["run_id"].as_str().unwrap().to_owned();
+    wf.workflow_ask_person(&json!({"workflow_id": w_b}))
+        .unwrap();
+
+    // Person says "approve" while BOTH Run A and Run B are open!
+    tamma_says(&h, "Noted.", vec![]);
+    let ambiguous_msg_id = person_says(&wf, "approve")["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Close Run A directly on its card so only Run B remains open now.
+    respond(&wf, &run_a, "approve");
+    assert_eq!(get(&wf, &run_a)["status"], "completed");
+
+    // Trying to apply `ambiguous_msg_id` to Run B MUST STILL FAIL because both were open when
+    // the person wrote "approve".
+    tamma_says(
+        &h,
+        "Trying ambiguous approve on Run B.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({
+                "workflow_id": w_b,
+                "choice": "approve",
+                "person_message_id": ambiguous_msg_id
+            }),
+        }],
+    );
+    tamma_says(&h, "Refused.", vec![]);
+    let ambig_res = person_says(&wf, "Please check Run B");
+    assert_eq!(
+        ambig_res["tool_results"][0]["tool"], "workflow.answer",
+        "{ambig_res}"
+    );
+    assert_eq!(
+        ambig_res["tool_results"][0]["status"], "failed",
+        "ambiguous approve written while two waits were open must fail even after one closes: {ambig_res}"
+    );
+    assert_eq!(get(&wf, &run_b)["status"], "active");
 }

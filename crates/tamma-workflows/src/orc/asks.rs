@@ -628,33 +628,6 @@ fn matches_person_reply_intent(text: &str, intent: PersonReplyIntent) -> bool {
     }
 }
 
-/// How many active waits in `project_id` are currently shown to the person (not held).
-fn open_shown_waits_in_project(conn: &Connection, project_id: &str) -> Result<usize> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT '{DEVRUN}', run_id, json_extract(wait, '$.wait_id') FROM dev_runs
-         WHERE project_id = ?1 AND status = 'active' AND phase = 'human' AND waiting_for = 'human' AND wait IS NOT NULL
-         UNION ALL
-         SELECT '{REQUIREMENTS}', run_id, json_extract(wait, '$.wait_id') FROM requirements_runs
-         WHERE project_id = ?1 AND status = 'active' AND phase = 'human' AND wait IS NOT NULL"
-    ))?;
-    let rows = stmt
-        .query_map([project_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut count = 0usize;
-    for (kind, id, wait_id) in rows {
-        if !held(conn, &kind, &id, &wait_id)? {
-            count += 1;
-        }
-    }
-    Ok(count)
-}
-
 /// Marks a person's inbound chat message as consumed when applied through direct
 /// `requirements_chat` or `route_held_answer`, so the same chat message cannot be reused on a
 /// concurrent wait via `workflow.answer`.
@@ -797,10 +770,27 @@ pub(crate) fn verify_and_consume_person_reply(
             ));
         }
     }
-    if intent.requires_unambiguous_decision() && open_shown_waits_in_project(tx, project_id)? > 1 {
-        return Err(WorkflowError::invalid(
-            "More than one question or approval is open in this project, so a chat message cannot unambiguously authorize this decision. Ask the person to confirm on the card directly.",
-        ));
+    if intent.requires_unambiguous_decision() {
+        let target_key = wait_key(kind, id, wait_id);
+        // Check ambiguity BOTH at message creation time (`seen_waits`, which captures every wait
+        // visible to the person when they wrote — including held questions already asked in chat
+        // and any sibling wait that may have closed before consumption) AND at consumption time
+        // (`with_person`).
+        let created_waits = body["seen_waits"].as_array().ok_or_else(|| {
+            WorkflowError::invalid(
+                "Cannot verify which open question this chat message answered. Ask the person to confirm on the card directly.",
+            )
+        })?;
+        let created_unambiguous =
+            created_waits.len() == 1 && created_waits[0].as_str() == Some(target_key.as_str());
+        let current_waits = with_person(tx, project_id)?;
+        let current_unambiguous =
+            current_waits.len() == 1 && current_waits[0].as_str() == target_key.as_str();
+        if !created_unambiguous || !current_unambiguous {
+            return Err(WorkflowError::invalid(
+                "More than one question or approval was open in this project when the person wrote (or is open now), so a chat message cannot unambiguously authorize this decision. Ask the person to confirm on the card directly.",
+            ));
+        }
     }
     if !matches_person_reply_intent(person_text, intent) {
         return Err(WorkflowError::invalid(
