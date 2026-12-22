@@ -81,8 +81,13 @@ pub fn implemented_flows_with_catalog(
         };
         flows.push(ImplementedFlow::new(def.id.clone(), EVERY_TIER, roles));
     }
-    if let Some(catalog) = catalog {
-        for entry in catalog.workflows.iter().filter(|e| e.available) {
+    let available: Vec<&tamma_brain_client::WorkflowCatalogEntry> = catalog
+        .into_iter()
+        .flat_map(|c| c.workflows.iter())
+        .filter(|e| e.available)
+        .collect();
+    if !available.is_empty() {
+        for entry in available {
             let tiers = match entry.tier {
                 tamma_brain_client::WorkflowCatalogTier::Lite => TAMMA_AI,
                 tamma_brain_client::WorkflowCatalogTier::Full => FULL,
@@ -95,7 +100,8 @@ pub fn implemented_flows_with_catalog(
             ));
         }
     } else {
-        // Baseline Tamma AI routing roles before a playbook catalog has been fetched.
+        // Baseline Tamma AI routing roles before a non-empty playbook catalog has been fetched
+        // (including when the Full catalog endpoint returns an empty list before cells switch).
         flows.push(ImplementedFlow::new(
             "tamma-ai.catalog-baseline",
             TAMMA_AI,
