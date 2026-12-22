@@ -531,13 +531,18 @@ pub const CAPABILITY_OPTIONAL_MAX_TURNS: &str = "optional_max_turns";
 /// and noting them on read-only steps). Older clients without this capability receive HTTP 426
 /// for workflows that declare `reads_stages`.
 pub const CAPABILITY_READS_STAGES: &str = "reads_stages";
+/// Engine 7: the client runs `StepDirective.for_each` steps once per target from the referenced
+/// local stage output and reports every target in `StepReceipt.items` (including `"items": []`
+/// for an empty list). Declared in the start request's JSON `capabilities` array so the cell
+/// admits `for_each` flows instead of refusing with `422 client_update_required`.
+pub const CAPABILITY_FOR_EACH: &str = "for_each";
 /// Comma-separated client capabilities advertised in [`CLIENT_CAPABILITIES_HEADER`] on every
-/// start request.
-pub const HEADER_CLIENT_CAPABILITIES: &str = "optional_max_turns,reads_stages";
+/// start and catalog request.
+pub const HEADER_CLIENT_CAPABILITIES: &str = "optional_max_turns,reads_stages,for_each";
 
-/// The capabilities a v2 start body declares: `file_issue`, `optional_max_turns`, and
-/// `reads_stages` on v2 runs only (a v1 start body never sends the v2 `capabilities` field so
-/// strict v1-only servers still accept it; every start also advertises
+/// The capabilities a v2 start body declares: `file_issue`, `optional_max_turns`,
+/// `reads_stages`, and `for_each` on v2 runs only (a v1 start body never sends the v2
+/// `capabilities` field so strict v1-only servers still accept it; every start also advertises
 /// [`HEADER_CLIENT_CAPABILITIES`] via [`CLIENT_CAPABILITIES_HEADER`]).
 pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
     (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| {
@@ -545,6 +550,7 @@ pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
             CAPABILITY_FILE_ISSUE.to_owned(),
             CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
             CAPABILITY_READS_STAGES.to_owned(),
+            CAPABILITY_FOR_EACH.to_owned(),
         ]
     })
 }
@@ -748,6 +754,43 @@ pub enum HygieneActionKind {
     Apply,
 }
 
+/// Execution mode for `for_each` repetition (Engine 7 steps always use `sequential`; Engine 11
+/// child flows may use `sequential` or `parallel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForEachMode {
+    Sequential,
+    Parallel,
+}
+
+/// Failure handling policy for `for_each` repetition (Engine 7 steps always use `stop`; Engine 11
+/// child flows may use `stop` or `continue`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForEachOnError {
+    Stop,
+    Continue,
+}
+
+/// Repetition specification on a step (`StepDirective.for_each`) or child-flow fan-out
+/// (`SpawnSubWorkflows.for_each`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForEachSpec {
+    pub from_stage: String,
+    pub max: u32,
+    pub mode: ForEachMode,
+    pub on_error: ForEachOnError,
+}
+
+/// Voting pass rule for multi-seat review steps (Engine 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewPassRule {
+    Majority,
+    All,
+}
+
 /// A single, disposable, task-specific work order.
 ///
 /// **RAM only.** `compiled_brief`, `acceptance_checks`, `exact_calls` and `watermark_id` are
@@ -812,6 +855,24 @@ pub struct StepDirective {
     /// Engine 8: hash-lock or hash-match rule declared by the flow (`lock` | `match`; left out when absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<serde_json::Value>,
+    /// Engine 7: repeat this step once per target read locally from `from_stage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_each: Option<ForEachSpec>,
+    /// Engine 9: client-side brief template (`{"fill": "..."}`) populated from local stage outputs/inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_fill: Option<serde_json::Value>,
+    /// Engine 9: number of trailing calls executed after the main turn and reported in `StepReceipt.calls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_calls: Option<u32>,
+    /// Engine 10: distinct canonical roles for a multi-seat review step (1..=6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seats: Vec<CanonicalRole>,
+    /// Engine 10: pass threshold (`majority` or `all`) for a multi-seat review step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<ReviewPassRule>,
+    /// Engine 11: when `true`, the client counts targets produced locally and reports `StepReceipt.targets`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_targets: Option<bool>,
 }
 
 impl StepDirective {
@@ -1463,6 +1524,114 @@ pub struct StepReceipt {
         serialize_with = "serialize_valid_hashes"
     )]
     pub hashes: std::collections::BTreeMap<String, String>,
+    /// Engine 7/11: per-target outcomes for a `for_each` step or child-flow fan-out.
+    /// `Some(vec![])` serializes explicitly as `"items": []`; `None` omits the key (non-`for_each`
+    /// steps must omit `items` or the cell returns `400 unexpected_items`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<ItemOutcome>>,
+    /// Engine 9: per-call outcomes (`call-0..N`) for steps with `after_calls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<Vec<CallResult>>,
+    /// Engine 9: closed step-level failure reason code (e.g. `fill_too_long`, `missing_stage_output`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    /// Engine 10: seat vote tally (`approved + rejected + undecided == seats.len()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub votes: Option<ReviewVotes>,
+    /// Engine 11: local target count (0..=1_000_000) reported when `count_targets` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<u32>,
+}
+
+/// Per-target execution status in [`StepReceipt::items`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    Succeeded,
+    Failed,
+    Skipped,
+    Unknown,
+}
+
+/// One target's outcome in [`StepReceipt::items`] (`target-0..N`, no gaps or repeats).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemOutcome {
+    pub id: String,
+    pub status: ItemStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+}
+
+/// Reason codes that ALWAYS classify a `for_each` item as [`ItemStatus::Unknown`].
+pub const FOR_EACH_UNKNOWN_REASONS: [&str; 5] = [
+    "cancelled",
+    "interrupted",
+    "timed_out",
+    "unreachable",
+    "unknown_state",
+];
+
+impl ItemOutcome {
+    /// Builds a succeeded target outcome (`reason_code` is always omitted on `succeeded`).
+    pub fn succeeded(index: usize) -> Self {
+        Self {
+            id: format!("target-{index}"),
+            status: ItemStatus::Succeeded,
+            reason_code: None,
+        }
+    }
+
+    /// Builds a non-succeeded target outcome, enforcing the Engine 7 wire invariants:
+    /// - `reason_code` is always present for non-succeeded statuses and omitted for `succeeded`;
+    /// - `cancelled`, `interrupted`, `timed_out`, `unreachable`, and `unknown_state` always emit
+    ///   [`ItemStatus::Unknown`].
+    pub fn with_reason(index: usize, status: ItemStatus, reason_code: &str) -> Self {
+        if status == ItemStatus::Succeeded {
+            return Self::succeeded(index);
+        }
+        let code = if is_valid_receipt_result(reason_code) {
+            reason_code
+        } else {
+            "failed"
+        };
+        let normalized_status = if FOR_EACH_UNKNOWN_REASONS.contains(&code) {
+            ItemStatus::Unknown
+        } else {
+            status
+        };
+        Self {
+            id: format!("target-{index}"),
+            status: normalized_status,
+            reason_code: Some(code.to_owned()),
+        }
+    }
+}
+
+/// Outcome of one trailing call in [`StepReceipt::calls`] (Engine 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterCallStatus {
+    Done,
+    NeedsApproval,
+    Denied,
+    Skipped,
+    Failed,
+    Unknown,
+}
+
+/// One call entry in [`StepReceipt::calls`] (`call-0..N`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallResult {
+    pub id: String,
+    pub status: AfterCallStatus,
+}
+
+/// Multi-seat review vote tally in [`StepReceipt::votes`] (Engine 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReviewVotes {
+    pub approved: u32,
+    pub rejected: u32,
+    pub undecided: u32,
 }
 
 /// Maximum number of entries serialized in [`StepReceipt::report`] or [`StartRunRequest::inputs`].
@@ -1681,17 +1850,174 @@ pub struct NextStepResponse {
     pub decision: Decision,
 }
 
+/// Optional body of a `not_delivered` decision (`{"reason_code": "undo_failed"}`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NotDeliveredBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+}
+
 /// What the client must do next.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "body", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Execute(StepDirective),
     Complete(RunSummary),
+    /// Engine 9: terminal non-delivery decision; `body` is omitted unless carrying a closed
+    /// `reason_code` (such as `"undo_failed"`).
+    NotDelivered(Option<NotDeliveredBody>),
     Escalate(EscalationDirective),
     Halt(HaltReason),
     SpawnSubWorkflows(SpawnSubWorkflows),
     /// v2, non-terminal: the run waits for the person's answer via `POST /v1/workflows/respond`.
     AwaitHuman(AwaitHumanDirective),
+}
+
+impl Serialize for Decision {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Decision::Execute(body) => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("kind", "execute")?;
+                m.serialize_entry("body", body)?;
+                m.end()
+            }
+            Decision::Complete(body) => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("kind", "complete")?;
+                m.serialize_entry("body", body)?;
+                m.end()
+            }
+            Decision::NotDelivered(None) => {
+                let mut m = serializer.serialize_map(Some(1))?;
+                m.serialize_entry("kind", "not_delivered")?;
+                m.end()
+            }
+            Decision::NotDelivered(Some(body)) => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("kind", "not_delivered")?;
+                m.serialize_entry("body", body)?;
+                m.end()
+            }
+            Decision::Escalate(body) => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("kind", "escalate")?;
+                m.serialize_entry("body", body)?;
+                m.end()
+            }
+            Decision::Halt(body) => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("kind", "halt")?;
+                m.serialize_entry("body", body)?;
+                m.end()
+            }
+            Decision::SpawnSubWorkflows(body) => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("kind", "spawn_sub_workflows")?;
+                m.serialize_entry("body", body)?;
+                m.end()
+            }
+            Decision::AwaitHuman(body) => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("kind", "await_human")?;
+                m.serialize_entry("body", body)?;
+                m.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Decision {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawDecision {
+            kind: String,
+            #[serde(default)]
+            body: Option<serde_json::Value>,
+        }
+        let raw = RawDecision::deserialize(deserializer)?;
+        let require_body =
+            |body: Option<serde_json::Value>| -> Result<serde_json::Value, D::Error> {
+                body.ok_or_else(|| serde::de::Error::missing_field("body"))
+            };
+        match raw.kind.as_str() {
+            "execute" => serde_json::from_value(require_body(raw.body)?)
+                .map(Decision::Execute)
+                .map_err(serde::de::Error::custom),
+            "complete" => serde_json::from_value(require_body(raw.body)?)
+                .map(Decision::Complete)
+                .map_err(serde::de::Error::custom),
+            "not_delivered" => match raw.body {
+                None | Some(serde_json::Value::Null) => Ok(Decision::NotDelivered(None)),
+                Some(v) => serde_json::from_value(v)
+                    .map(|b| Decision::NotDelivered(Some(b)))
+                    .map_err(serde::de::Error::custom),
+            },
+            "escalate" => serde_json::from_value(require_body(raw.body)?)
+                .map(Decision::Escalate)
+                .map_err(serde::de::Error::custom),
+            "halt" => serde_json::from_value(require_body(raw.body)?)
+                .map(Decision::Halt)
+                .map_err(serde::de::Error::custom),
+            "spawn_sub_workflows" => serde_json::from_value(require_body(raw.body)?)
+                .map(Decision::SpawnSubWorkflows)
+                .map_err(serde::de::Error::custom),
+            "await_human" => serde_json::from_value(require_body(raw.body)?)
+                .map(Decision::AwaitHuman)
+                .map_err(serde::de::Error::custom),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &[
+                    "execute",
+                    "complete",
+                    "not_delivered",
+                    "escalate",
+                    "halt",
+                    "spawn_sub_workflows",
+                    "await_human",
+                ],
+            )),
+        }
+    }
+}
+
+/// Local plan/document binding declared on [`AwaitHumanDirective::binds`].
+/// Accepts the finalized contract object `{"name": "draft", "sha256": "<64-hex>"}` as well as
+/// legacy bare stage/bind strings (`"plan"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WaitBinds {
+    Structured { name: String, sha256: String },
+    Legacy(String),
+}
+
+impl WaitBinds {
+    /// Binding key / stage name (`"draft"`, `"plan"`, etc.).
+    pub fn name(&self) -> &str {
+        match self {
+            WaitBinds::Structured { name, .. } => name.as_str(),
+            WaitBinds::Legacy(name) => name.as_str(),
+        }
+    }
+
+    /// Expected lowercase 64-hex SHA-256 locked by the cell, when provided.
+    pub fn expected_sha256(&self) -> Option<&str> {
+        match self {
+            WaitBinds::Structured { sha256, .. } => Some(sha256.as_str()),
+            WaitBinds::Legacy(_) => None,
+        }
+    }
+
+    /// True iff `name` is a valid wire id and any structured `sha256` is lowercase 64-hex.
+    pub fn is_valid(&self) -> bool {
+        let name = self.name();
+        let name_ok = !name.is_empty()
+            && name.len() <= limits::MAX_ID_CHARS
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+        name_ok && self.expected_sha256().is_none_or(is_valid_sha256_hex)
+    }
 }
 
 /// Kind of answer a paused run waits for.
@@ -1738,14 +2064,26 @@ pub struct AwaitHumanDirective {
     /// `AnsweredBy::User` may end a `timeout: "none"` wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<String>,
-    /// Optional local binding key (e.g. `"plan"` or a stage id) whose SHA-256 this approval
-    /// binds to; if the bound local plan changes before execution, Desktop re-asks.
+    /// Optional local binding (`{"name", "sha256"}` or legacy `"plan"`) whose SHA-256 this
+    /// approval binds to; if the bound local plan changes before execution, Desktop re-asks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binds: Option<String>,
+    pub binds: Option<WaitBinds>,
     /// Optional explicit earlier stage id whose local output should be displayed as the plan or
     /// proposal body for the person to review before answering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_stage_id: Option<String>,
+    /// Engine 9: client-side question template (`{"fill": "..."}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_fill: Option<serde_json::Value>,
+    /// Engine 9: local stage field supplying follow-up questions (`{"stage", "field", "dedupe"}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions_from: Option<serde_json::Value>,
+    /// Engine 9: earlier stage ids whose local outputs this wait reads to fill its prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads_stages: Vec<String>,
+    /// Engine 9: when `true`, the person's free-text answer stays local on the device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_stays_local: Option<bool>,
 }
 
 impl AwaitHumanDirective {
@@ -1791,6 +2129,10 @@ pub struct RespondRequest {
     pub answer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<AnsweredBy>,
+    /// Engine 9: closed reason code sent instead of `choice` when a wait could not be shown
+    /// (e.g. `"missing_stage_output"` with `answered_by: "auto"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_state: Option<ResumeState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1878,13 +2220,17 @@ pub struct RunEventsResponse {
 pub enum ChildRunState {
     Running,
     WaitingForPerson,
+    /// Engine 11: child already reached a terminal state in a `for_each_flows` round.
+    Ended,
 }
 
-/// One child's live state entry inside [`SpawnSubWorkflows`].
+/// One child's live state entry inside [`SpawnSubWorkflows`] or [`ActiveRun`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildState {
     pub child_run_id: String,
     pub state: ChildRunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1895,6 +2241,15 @@ pub struct SpawnSubWorkflows {
     pub children: Vec<SubWorkflowSpawn>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_states: Vec<ChildState>,
+    /// Engine 11: `for_each` repetition spec for child flows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_each: Option<ForEachSpec>,
+    /// Engine 11: local-only summary/output shaping for child flows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<serde_json::Value>,
+    /// Engine 11: when `true`, count local targets produced by this child flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_targets: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1909,6 +2264,17 @@ pub struct SubWorkflowSpawn {
     pub inputs: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads_stages: Vec<String>,
+    /// Engine 11: target identifier (`target-0..N`) for a `for_each_flows` child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// Engine 10: suggested follow-on workflow offered to the person when a run completes (never
+/// started automatically by the client).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextFlowOffer {
+    pub workflow_id: String,
+    pub version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1952,6 +2318,9 @@ pub struct RunSummary {
     /// Review findings its child runs deferred, carried up at fan-in (follow-ups on the root).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_deferrals: Vec<Deferral>,
+    /// Engine 10: suggested next workflow offered to the person (never auto-started).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_flow: Option<NextFlowOffer>,
 }
 
 impl RunSummary {
@@ -2072,6 +2441,8 @@ pub struct ActiveWait {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveRun {
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elsa_instance_id: Option<String>,
     pub workflow_id: String,
     #[serde(default)]
     pub workflow_version: String,
@@ -2083,8 +2454,14 @@ pub struct ActiveRun {
     pub wait: Option<ActiveWait>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<ActiveRun>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_instance_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_states: Vec<ChildState>,
     #[serde(default)]
     pub round: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bookmark_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,
     #[serde(default)]
@@ -2189,10 +2566,64 @@ pub enum ErrorCode {
     StaleBookmark,
     /// Cell 400: start request omitted one or more declared flow inputs (`tamma#800`).
     MissingInputs,
+    /// Cell 400: start request supplied invalid flow input values (`tamma#800`).
+    InvalidInputs,
+    /// Cell 400: start request supplied undeclared flow inputs (`tamma#800`).
+    UnexpectedInputs,
+    /// Cell 400: malformed `StepReceipt.report` (`tamma#800`).
+    InvalidReport,
+    /// Cell 400: `StepReceipt.report` sent when undeclared (`tamma#800`).
+    UnexpectedReport,
+    /// Cell 400: malformed `StepReceipt.hashes` (`tamma#800`).
+    InvalidHashes,
+    /// Cell 400: `StepReceipt.hashes` sent when undeclared (`tamma#800`).
+    UnexpectedHashes,
+    /// Cell 400: `StepReceipt.calls` sent when undeclared (`tamma#803`).
+    UnexpectedCalls,
+    /// Cell 400: malformed `StepReceipt.calls` (`tamma#803`).
+    InvalidCalls,
+    /// Cell 400: malformed receipt/respond `reason_code` (`tamma#803`).
+    InvalidReasonCode,
+    /// Cell 400: unexpected receipt/respond `reason_code` (`tamma#803`).
+    UnexpectedReasonCode,
+    /// Cell 400: `StepReceipt.votes` sent on a non-seat step (`tamma#805`).
+    UnexpectedVotes,
+    /// Cell 400: malformed `StepReceipt.votes` (`tamma#805`).
+    InvalidVotes,
+    /// Cell 400: `StepReceipt.targets` sent when undeclared (`tamma#806`).
+    UnexpectedTargets,
+    /// Cell 400: malformed `StepReceipt.targets` (`tamma#806`).
+    InvalidTargets,
     /// Cell 400: `items` sent on a step without `for_each` (`tamma#799`).
     UnexpectedItems,
     /// Cell 400: malformed `for_each` `items` list (`tamma#799`).
     InvalidItems,
+    /// Cell 409: run is awaiting child sub-workflows (`tamma-brain#85`).
+    AwaitingChildren,
+    /// Cell 409: run is awaiting human response (`tamma-brain#85`).
+    AwaitingHuman,
+    /// Cell 409: bookmark already claimed (`tamma-brain#85`).
+    BookmarkClaimed,
+    /// Cell 409: child workflow has not finished yet (`tamma-brain#85`).
+    ChildNotFinished,
+    /// Cell 409: fan-in receipt disagreed with active children (`tamma-brain#85`).
+    FanInMismatch,
+    /// Cell 409: instance state not yet ready (`tamma-brain#85`).
+    InstanceStateNotReady,
+    /// Cell 409: flow requires a newer cell image (`tamma-brain#85`).
+    NeedsNewerCell,
+    /// Cell 409: no pending step on instance (`tamma-brain#85`).
+    NoPendingStep,
+    /// Cell 409: respond sent when instance is not awaiting human (`tamma-brain#85`).
+    NotAwaitingHuman,
+    /// Cell 409: instance is not in a resumable state (`tamma-brain#85`).
+    NotResumable,
+    /// Cell 409: run id already exists with conflicting request (`tamma-brain#85`).
+    RunIdConflict,
+    /// Cell 409: receipt stage id disagreed with pending stage (`tamma-brain#85`).
+    StageMismatch,
+    /// Cell 409: respond wait id disagreed with active wait (`tamma-brain#85`).
+    WaitIdMismatch,
     /// Cell 422: client lacks a required flow capability (`tamma#799`).
     ClientUpdateRequired,
     PayloadTooLarge,
@@ -2236,8 +2667,35 @@ impl ErrorCode {
             ErrorCode::ChildOutcomeMismatch => "child_outcome_mismatch",
             ErrorCode::StaleBookmark => "stale_bookmark",
             ErrorCode::MissingInputs => "missing_inputs",
+            ErrorCode::InvalidInputs => "invalid_inputs",
+            ErrorCode::UnexpectedInputs => "unexpected_inputs",
+            ErrorCode::InvalidReport => "invalid_report",
+            ErrorCode::UnexpectedReport => "unexpected_report",
+            ErrorCode::InvalidHashes => "invalid_hashes",
+            ErrorCode::UnexpectedHashes => "unexpected_hashes",
+            ErrorCode::UnexpectedCalls => "unexpected_calls",
+            ErrorCode::InvalidCalls => "invalid_calls",
+            ErrorCode::InvalidReasonCode => "invalid_reason_code",
+            ErrorCode::UnexpectedReasonCode => "unexpected_reason_code",
+            ErrorCode::UnexpectedVotes => "unexpected_votes",
+            ErrorCode::InvalidVotes => "invalid_votes",
+            ErrorCode::UnexpectedTargets => "unexpected_targets",
+            ErrorCode::InvalidTargets => "invalid_targets",
             ErrorCode::UnexpectedItems => "unexpected_items",
             ErrorCode::InvalidItems => "invalid_items",
+            ErrorCode::AwaitingChildren => "awaiting_children",
+            ErrorCode::AwaitingHuman => "awaiting_human",
+            ErrorCode::BookmarkClaimed => "bookmark_claimed",
+            ErrorCode::ChildNotFinished => "child_not_finished",
+            ErrorCode::FanInMismatch => "fan_in_mismatch",
+            ErrorCode::InstanceStateNotReady => "instance_state_not_ready",
+            ErrorCode::NeedsNewerCell => "needs_newer_cell",
+            ErrorCode::NoPendingStep => "no_pending_step",
+            ErrorCode::NotAwaitingHuman => "not_awaiting_human",
+            ErrorCode::NotResumable => "not_resumable",
+            ErrorCode::RunIdConflict => "run_id_conflict",
+            ErrorCode::StageMismatch => "stage_mismatch",
+            ErrorCode::WaitIdMismatch => "wait_id_mismatch",
             ErrorCode::ClientUpdateRequired => "client_update_required",
             ErrorCode::PayloadTooLarge => "payload_too_large",
             ErrorCode::RateLimited => "rate_limited",
@@ -2501,6 +2959,7 @@ mod tests {
             choice: Some("approve".into()),
             answer: Some("ANSWER-MARKER".into()),
             answered_by: Some(AnsweredBy::User),
+            reason_code: None,
             resume_state: None,
             client_request_id: None,
         };
@@ -2558,6 +3017,12 @@ mod tests {
             reads_stages: Vec::new(),
             output: None,
             hash: None,
+            for_each: None,
+            brief_fill: None,
+            after_calls: None,
+            seats: Vec::new(),
+            pass: None,
+            count_targets: None,
         };
         let shown = format!("{d:?}");
         assert!(!shown.contains("MARKER"), "{shown}");
@@ -2666,6 +3131,7 @@ mod tests {
                 "file_issue".to_owned(),
                 CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
                 CAPABILITY_READS_STAGES.to_owned(),
+                CAPABILITY_FOR_EACH.to_owned(),
             ])
         );
         assert_eq!(capabilities_for(Some("v1")), None);
@@ -3107,8 +3573,41 @@ mod tests {
             "evidence_stage_id": "plan.draft"
         }))
         .unwrap();
-        assert_eq!(with_binds.binds.as_deref(), Some("plan"));
+        assert_eq!(with_binds.binds.as_ref().map(WaitBinds::name), Some("plan"));
+        assert_eq!(
+            with_binds
+                .binds
+                .as_ref()
+                .and_then(WaitBinds::expected_sha256),
+            None
+        );
         assert_eq!(with_binds.evidence_stage_id.as_deref(), Some("plan.draft"));
+
+        let structured_binds: AwaitHumanDirective = serde_json::from_value(json!({
+            "wait_id": "w-bind-obj",
+            "step_seq": 4,
+            "stage_id": "confirm",
+            "kind": "plan_decision",
+            "question": "Approve?",
+            "options": [{"id": "yes", "label": "Yes"}],
+            "expires_at_ms": 0,
+            "binds": {
+                "name": "draft",
+                "sha256": h1
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            structured_binds.binds.as_ref().map(WaitBinds::name),
+            Some("draft")
+        );
+        assert_eq!(
+            structured_binds
+                .binds
+                .as_ref()
+                .and_then(WaitBinds::expected_sha256),
+            Some(h1.as_str())
+        );
 
         let legacy_wait: AwaitHumanDirective = serde_json::from_value(json!({
             "wait_id": "w-old",

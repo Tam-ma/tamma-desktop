@@ -431,6 +431,7 @@ fn kind_of(d: &Decision) -> &'static str {
         Decision::Execute(_) => "execute",
         Decision::AwaitHuman(_) => "await_human",
         Decision::Complete(_) => "complete",
+        Decision::NotDelivered(_) => "not_delivered",
         Decision::Escalate(_) => "escalate",
         Decision::Halt(_) => "halt",
         Decision::SpawnSubWorkflows(_) => "spawn",

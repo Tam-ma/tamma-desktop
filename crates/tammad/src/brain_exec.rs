@@ -1894,11 +1894,19 @@ impl ExactCallExecutor for DaemonExecutor {
         run_id: &str,
         wait: &tamma_brain_client::protocol::AwaitHumanDirective,
     ) -> Option<tamma_brain_client::WaitPlanEvidence> {
+        let bind_name = wait
+            .binds
+            .as_ref()
+            .map(tamma_brain_client::protocol::WaitBinds::name);
+        let expected_sha = wait
+            .binds
+            .as_ref()
+            .and_then(tamma_brain_client::protocol::WaitBinds::expected_sha256);
         let has_explicit = wait
             .evidence_stage_id
             .as_deref()
             .is_some_and(|s| !s.is_empty())
-            || wait.binds.as_deref().is_some_and(|s| !s.is_empty());
+            || bind_name.is_some_and(|s| !s.is_empty());
         let allow_latest_fallback = matches!(
             wait.kind,
             tamma_brain_client::protocol::HumanWaitKind::PlanDecision
@@ -1915,14 +1923,16 @@ impl ExactCallExecutor for DaemonExecutor {
                 &wf.workflow_id,
                 run_id,
                 wait.evidence_stage_id.as_deref(),
-                wait.binds.as_deref(),
+                bind_name,
                 &wait.stage_id,
                 allow_latest_fallback,
             )
             .ok()??;
         let truncated = step.is_truncated();
         if truncated {
-            if step.text.trim().is_empty() {
+            let eff_sha = step.effective_sha256();
+            let sha_mismatch = expected_sha.is_some_and(|exp| exp != eff_sha);
+            if step.text.trim().is_empty() || sha_mismatch {
                 return Some(tamma_brain_client::WaitPlanEvidence {
                     stage_id: step.stage_id.clone(),
                     body: String::new(),
@@ -1934,12 +1944,23 @@ impl ExactCallExecutor for DaemonExecutor {
             return Some(tamma_brain_client::WaitPlanEvidence {
                 stage_id: step.stage_id.clone(),
                 body: step.text.clone(),
-                sha256: step.effective_sha256(),
+                sha256: eff_sha,
                 truncated: true,
                 invalid: false,
             });
         }
         match step.verified_untruncated_sha256() {
+            Some(sha256) if expected_sha.is_some_and(|exp| exp != sha256) => {
+                // Cell locked a different SHA-256 in `binds.sha256` than our live local output:
+                // fail closed so approval never binds to mismatched content.
+                Some(tamma_brain_client::WaitPlanEvidence {
+                    stage_id: step.stage_id.clone(),
+                    body: String::new(),
+                    sha256: String::new(),
+                    truncated: false,
+                    invalid: true,
+                })
+            }
             Some(sha256) if !step.text.trim().is_empty() => {
                 Some(tamma_brain_client::WaitPlanEvidence {
                     stage_id: step.stage_id.clone(),
@@ -2051,9 +2072,49 @@ impl ExactCallExecutor for DaemonExecutor {
         self.run_coding_child(child, cancel)
     }
 
+    fn for_each_targets(
+        &self,
+        run_id: &str,
+        from_stage: &str,
+    ) -> tamma_brain_client::ForEachTargetSource {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return tamma_brain_client::ForEachTargetSource::Missing;
+        };
+        let Ok(Some(step)) = w.cloud_step_output_by_stage(&wf.workflow_id, run_id, from_stage)
+        else {
+            return tamma_brain_client::ForEachTargetSource::Missing;
+        };
+        if step.is_truncated() || step.verified_untruncated_sha256().is_none() {
+            return tamma_brain_client::ForEachTargetSource::Truncated;
+        }
+        tamma_brain_client::ForEachTargetSource::Targets(
+            tamma_brain_client::parse_for_each_targets(&step.text),
+        )
+    }
+
+    fn execute_for_target(
+        &self,
+        ctx: &StepContext<'_>,
+        call: &ExactCall,
+        target: &tamma_brain_client::ForEachTarget<'_>,
+    ) -> CallOutcome {
+        self.execute_inner(ctx, call, Some(target))
+    }
+
     // Every Tamma AI step names a role, never an account. Each role turn routes locally
     // through that role's ranking on this computer (Settings → AI accounts → Roles).
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+        self.execute_inner(ctx, call, None)
+    }
+}
+
+impl DaemonExecutor {
+    fn execute_inner(
+        &self,
+        ctx: &StepContext<'_>,
+        call: &ExactCall,
+        target: Option<&tamma_brain_client::ForEachTarget<'_>>,
+    ) -> CallOutcome {
         if ctx.cancel.is_cancelled() {
             return CallOutcome::failed("cancelled");
         }
@@ -2096,15 +2157,29 @@ impl ExactCallExecutor for DaemonExecutor {
                         CallOutcome::blocked("provider_turn.unknown_skill")
                     }
                     Ok(skill_spec) => {
-                        let skill_section =
-                            skill_spec.map(tamma_workflows::skills::format_skill_section);
+                        let mut extra = String::new();
+                        if let Some(spec) = skill_spec {
+                            extra.push_str(&tamma_workflows::skills::format_skill_section(spec));
+                        }
+                        if let Some(t) = target {
+                            if !extra.is_empty() {
+                                extra.push_str("\n\n");
+                            }
+                            extra.push_str(&format!(
+                                "Current target ({} of {}, id {}):\n{}",
+                                t.index + 1,
+                                t.total,
+                                t.id,
+                                t.value
+                            ));
+                        }
                         self.provider_turn(
                             ctx,
                             *role,
                             allowed_tools,
                             *max_turns,
                             &mut delivery,
-                            skill_section.as_deref(),
+                            (!extra.is_empty()).then_some(extra.as_str()),
                         )
                     }
                 },
@@ -6213,6 +6288,12 @@ mod tests {
             reads_stages: Vec::new(),
             output: None,
             hash: None,
+            for_each: None,
+            brief_fill: None,
+            after_calls: None,
+            seats: Vec::new(),
+            pass: None,
+            count_targets: None,
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -6299,6 +6380,12 @@ mod tests {
             reads_stages: Vec::new(),
             output: None,
             hash: None,
+            for_each: None,
+            brief_fill: None,
+            after_calls: None,
+            seats: Vec::new(),
+            pass: None,
+            count_targets: None,
         }
     }
 
@@ -6331,6 +6418,10 @@ mod tests {
             timeout: None,
             binds: None,
             evidence_stage_id: None,
+            question_fill: None,
+            questions_from: None,
+            reads_stages: Vec::new(),
+            answer_stays_local: None,
         };
         let cancel = tokio_util::sync::CancellationToken::new();
         for key in ["push", "merge", "open_pull_request"] {
@@ -6573,6 +6664,12 @@ mod tests {
             reads_stages: Vec::new(),
             output: None,
             hash: None,
+            for_each: None,
+            brief_fill: None,
+            after_calls: None,
+            seats: Vec::new(),
+            pass: None,
+            count_targets: None,
         };
         let ctx = StepContext {
             run_id: "run-1",

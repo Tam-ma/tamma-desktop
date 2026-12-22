@@ -12,17 +12,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tamma_brain_client::driver::{format_escalation_message, PendingHuman};
 use tamma_brain_client::protocol::{
-    is_valid_receipt_result, AwaitHumanDirective, ErrorCode, EscalationDirective, ExactCall,
-    RespondRequest, RunContext, StartRunResponse, StepDirective, StepReceipt,
-    WorkflowCatalogResponse,
+    is_valid_receipt_result, ActiveRun, AwaitHumanDirective, Decision, ErrorCode,
+    EscalationDirective, ExactCall, RespondRequest, RunContext, StartRunRequest, StartRunResponse,
+    StepDirective, StepReceipt, WorkflowCatalogResponse,
 };
 
 const CONTRACT_JSON: &str = include_str!("fixtures/brain-protocol-contract.v1.json");
 const CONTRACT_SHA: &str = include_str!("fixtures/brain-protocol-contract.v1.sha");
 
-/// Root envelope deliberately does NOT use `deny_unknown_fields` so additive top-level sections
-/// (such as `active_runs`, `start_requests`, `cell_errors`, or future sections) never break
-/// Desktop's contract test.
+/// Root envelope deliberately does NOT use `deny_unknown_fields` so future additive top-level
+/// sections never break Desktop's contract test.
 #[derive(Debug, Deserialize)]
 struct ContractFixture {
     format: String,
@@ -33,8 +32,18 @@ struct ContractFixture {
     receipts: Vec<Value>,
     malformed_receipt_results: Vec<String>,
     waits: WaitsSection,
+    decisions: Vec<Value>,
     run_contexts: Vec<Value>,
+    active_runs: Vec<Value>,
+    cell_errors: Vec<CellErrorExample>,
+    start_requests: Vec<Value>,
     lite: LiteSection,
+}
+
+#[derive(Debug, Deserialize)]
+struct CellErrorExample {
+    status: u16,
+    error: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,7 +62,9 @@ struct UnknownCallExample {
 struct WaitsSection {
     await_human: Value,
     answer: Value,
+    answer_without_answered_by: Value,
     kinds: Vec<Value>,
+    answer_not_shown: Value,
 }
 
 fn load_fixture() -> ContractFixture {
@@ -268,6 +279,148 @@ fn waits_preserve_up_to_six_custom_options_and_all_kinds() {
     ans["run_token"] = json!("v1.sample-token");
     let parsed_ans: RespondRequest = serde_json::from_value(ans.clone()).unwrap();
     assert_eq!(serde_json::to_value(&parsed_ans).unwrap(), ans);
+
+    let mut ans_no_by = f.waits.answer_without_answered_by.clone();
+    ans_no_by["run_token"] = json!("v1.sample-token");
+    let parsed_no_by: RespondRequest = serde_json::from_value(ans_no_by.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed_no_by).unwrap(), ans_no_by);
+
+    let mut ans_not_shown = f.waits.answer_not_shown.clone();
+    ans_not_shown["run_token"] = json!("v1.sample-token");
+    let parsed_not_shown: RespondRequest = serde_json::from_value(ans_not_shown.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&parsed_not_shown).unwrap(),
+        ans_not_shown
+    );
+}
+
+#[test]
+fn all_decisions_round_trip_verbatim() {
+    let f = load_fixture();
+    assert!(
+        f.decisions.len() >= 18,
+        "expected Engine 6-11 decision examples"
+    );
+
+    let project_step = |raw_step: &Value, idx: usize| -> Value {
+        let mut projected = raw_step.clone();
+        let obj = projected.as_object_mut().unwrap();
+        let brief = obj.remove("brief").expect("step has brief");
+        obj.insert("compiled_brief".into(), brief);
+        obj.insert("step_id".into(), json!(format!("step-{idx}")));
+        obj.insert("step_seq".into(), json!((idx as u32) + 1));
+        obj.insert("pack_version".into(), json!("sample@1.0.0"));
+        obj.insert("workflow_version".into(), json!("1.0.0"));
+        obj.insert(
+            "directive_hash".into(),
+            json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        );
+        obj.insert("expires_at_ms".into(), json!(1_800_000_000_000_u64));
+        obj.insert("watermark_id".into(), json!("wm-sample"));
+        projected
+    };
+
+    for (idx, raw) in f.decisions.iter().enumerate() {
+        let kind = raw["kind"].as_str().expect("decision.kind");
+        let mut projected = raw.clone();
+        match kind {
+            "execute" => {
+                projected["body"] = project_step(&raw["body"], idx);
+            }
+            "complete" => {
+                let body = projected["body"].as_object_mut().unwrap();
+                body.insert("run_id".into(), json!(format!("run-{idx}")));
+                body.insert("steps_executed".into(), json!(3));
+                body.insert(
+                    "receipt_chain_hash".into(),
+                    json!("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+                );
+            }
+            "await_human" => {
+                let body = projected["body"].as_object_mut().unwrap();
+                body.entry("step_seq".to_owned())
+                    .or_insert_with(|| json!(1));
+                body.entry("expires_at_ms".to_owned())
+                    .or_insert_with(|| json!(0));
+            }
+            "spawn_sub_workflows" => {
+                let body = projected["body"].as_object_mut().unwrap();
+                body.entry("step_seq".to_owned())
+                    .or_insert_with(|| json!(2));
+                if let Some(children) = body.get_mut("children").and_then(Value::as_array_mut) {
+                    for (cidx, child) in children.iter_mut().enumerate() {
+                        let cobj = child.as_object_mut().unwrap();
+                        let id = cobj.remove("elsa_instance_id").expect("elsa_instance_id");
+                        let tok = cobj.remove("bookmark_token").expect("bookmark_token");
+                        let step = cobj.remove("step").expect("child step");
+                        cobj.insert("child_run_id".into(), id);
+                        cobj.insert("child_run_token".into(), tok);
+                        cobj.insert("depth".into(), json!(1));
+                        cobj.insert("directive".into(), project_step(&step, cidx));
+                    }
+                }
+            }
+            "not_delivered" | "escalate" | "halt" => {}
+            other => panic!("unexpected decision kind in fixture: {other}"),
+        }
+
+        let parsed: Decision = serde_json::from_value(projected.clone()).unwrap_or_else(|e| {
+            panic!("decisions[{idx}] ({kind}) failed to parse: {e}\n{projected}")
+        });
+        let mut expected = projected.clone();
+        if kind == "complete" {
+            // `DocumentSummary`'s outbound serializer intentionally omits unallowlisted free-text
+            // `summary` values (`"Sample plan."`, etc.).
+            if let Some(body) = expected.get_mut("body").and_then(Value::as_object_mut) {
+                for field in ["document", "fix", "regression_test"] {
+                    if let Some(dobj) = body.get_mut(field).and_then(Value::as_object_mut) {
+                        if dobj
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.starts_with("Sample "))
+                        {
+                            dobj.remove("summary");
+                        }
+                    }
+                }
+            }
+        }
+        let back = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            back, expected,
+            "decisions[{idx}] ({kind}) did not round-trip verbatim"
+        );
+    }
+}
+
+#[test]
+fn active_runs_cell_errors_and_start_requests_round_trip_verbatim() {
+    let f = load_fixture();
+    assert!(!f.active_runs.is_empty());
+    for (idx, raw) in f.active_runs.iter().enumerate() {
+        let parsed: ActiveRun = serde_json::from_value(raw.clone())
+            .unwrap_or_else(|e| panic!("active_runs[{idx}] failed: {e}\n{raw}"));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), *raw);
+    }
+
+    assert!(f.cell_errors.len() >= 30);
+    for (idx, ce) in f.cell_errors.iter().enumerate() {
+        assert!(matches!(ce.status, 400 | 409 | 422), "cell_errors[{idx}]");
+        let parsed: ErrorCode = serde_json::from_value(Value::String(ce.error.clone()))
+            .unwrap_or_else(|e| panic!("cell_errors[{idx}] ({}) failed: {e}", ce.error));
+        assert_eq!(parsed.as_str(), ce.error);
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            Value::String(ce.error.clone())
+        );
+    }
+
+    assert!(!f.start_requests.is_empty());
+    for (idx, raw) in f.start_requests.iter().enumerate() {
+        let parsed: StartRunRequest = serde_json::from_value(raw.clone())
+            .unwrap_or_else(|e| panic!("start_requests[{idx}] failed: {e}\n{raw}"));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), *raw);
+    }
 }
 
 #[test]

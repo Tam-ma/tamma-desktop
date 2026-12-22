@@ -555,6 +555,12 @@ fn step_with(
         reads_stages: Vec::new(),
         output: None,
         hash: None,
+        for_each: None,
+        brief_fill: None,
+        after_calls: None,
+        seats: Vec::new(),
+        pass: None,
+        count_targets: None,
     };
     let cancel = tokio_util::sync::CancellationToken::new();
     let ctx = StepContext {
@@ -659,6 +665,12 @@ async fn ct3_three_to_one_majority_approve_writes_brain_labels_without_dropping_
         reads_stages: Vec::new(),
         output: None,
         hash: None,
+        for_each: None,
+        brief_fill: None,
+        after_calls: None,
+        seats: Vec::new(),
+        pass: None,
+        count_targets: None,
     };
 
     w.mock.set_playbook_directives(
@@ -1354,6 +1366,12 @@ async fn tracker_action_on_triage_bookkeeping_stages_never_executes_triage_write
             approval_policy: None,
             output: None,
             hash: None,
+            for_each: None,
+            brief_fill: None,
+            after_calls: None,
+            seats: Vec::new(),
+            pass: None,
+            count_targets: None,
         };
         let ctx = StepContext {
             run_id: "triage-run-32",

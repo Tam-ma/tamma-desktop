@@ -1227,6 +1227,12 @@ fn directive(
         reads_stages: Vec::new(),
         output: None,
         hash: None,
+        for_each: None,
+        brief_fill: None,
+        after_calls: None,
+        seats: Vec::new(),
+        pass: None,
+        count_targets: None,
     }
 }
 
@@ -1570,6 +1576,10 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         timeout: None,
                         binds: None,
                         evidence_stage_id: None,
+                        question_fill: None,
+                        questions_from: None,
+                        reads_stages: Vec::new(),
+                        answer_stays_local: None,
                     });
                     return (
                         200,
@@ -1623,6 +1633,10 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         timeout: None,
                         binds: None,
                         evidence_stage_id: None,
+                        question_fill: None,
+                        questions_from: None,
+                        reads_stages: Vec::new(),
+                        answer_stays_local: None,
                     });
                     return (
                         200,
@@ -1675,6 +1689,10 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 timeout: None,
                 binds: None,
                 evidence_stage_id: None,
+                question_fill: None,
+                questions_from: None,
+                reads_stages: Vec::new(),
+                answer_stays_local: None,
             });
             return (
                 200,
@@ -1712,6 +1730,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             fix: None,
             regression_test: None,
             coding: None,
+            next_flow: None,
         });
         if let Some(r) = st.runs.get_mut(run_id) {
             r.ended = serde_json::to_value(&d).ok();
@@ -1878,8 +1897,12 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 directive: child_directive,
                 inputs: None,
                 reads_stages: Vec::new(),
+                target: None,
             }],
             child_states: Vec::new(),
+            for_each: None,
+            output: None,
+            count_targets: None,
         });
         return (
             200,
@@ -1944,6 +1967,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                     ),
                     inputs: None,
                     reads_stages: Vec::new(),
+                    target: None,
                 });
                 if let Some(r) = st.runs.get_mut(&run_id) {
                     r.children.push(child_id);
@@ -1959,6 +1983,9 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 await_all: true,
                 children,
                 child_states: Vec::new(),
+                for_each: None,
+                output: None,
+                count_targets: None,
             });
             (
                 200,
@@ -2472,6 +2499,7 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
                 fix: None,
                 regression_test: None,
                 coding: None,
+                next_flow: None,
             });
             r.ended = Some(json!(d));
             req_ok(token, json!(d))

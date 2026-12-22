@@ -157,6 +157,26 @@ impl BrainClientError {
         matches!(self.http_status(), Some(401))
     }
 
+    /// True when the gateway/cell rejected a stale bookmark token (either typed
+    /// `ErrorCode::StaleBookmark` or `ErrorCode::Conflict` with message containing
+    /// `"stale_bookmark"` per `tamma-brain` #85).
+    pub fn is_stale_bookmark(&self) -> bool {
+        matches!(
+            self,
+            BrainClientError::Api {
+                code: Some(ErrorCode::StaleBookmark),
+                ..
+            }
+        ) || matches!(
+            self,
+            BrainClientError::Api {
+                code: Some(ErrorCode::Conflict),
+                message,
+                ..
+            } if message.contains("stale_bookmark")
+        )
+    }
+
     /// The Brain cell explicitly reported the run is missing (purged under retention or unknown).
     ///
     /// Requires structured `ErrorCode::NotFound` so proxy/undeployed-route 404s never drop
