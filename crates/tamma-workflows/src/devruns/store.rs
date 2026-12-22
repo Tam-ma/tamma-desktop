@@ -678,6 +678,16 @@ pub struct Facts {
     /// Every red result Tamma did not accept, oldest first.
     #[serde(default)]
     pub red_refusals: Vec<RedRefusalRecord>,
+    /// Pinned engine >=3 local flow definition for this run, so store refreshes mid-run never
+    /// change the flow steps, bounds, or routing of an active run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declarative_flow: Option<crate::shared_flows::SharedFlow>,
+    /// Step metadata of the currently active declarative/Brain 2.0.0 step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_meta: Option<super::StepMeta>,
+    /// Cached passing `verify_gate` result bound to a worktree fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_cache: Option<super::worktree_floors::VerifyCache>,
     /// What Tamma read from its own test runs at red, green and verify, newest last.
     #[serde(default)]
     pub measured: Vec<MeasuredRecord>,

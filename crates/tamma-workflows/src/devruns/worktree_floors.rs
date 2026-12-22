@@ -1,0 +1,521 @@
+//! Shared worktree safety floors enforced identically for BOTH local declarative flows (engine >=3)
+//! and Brain flows (`desktop-coding`, Full/Lite orchestrator steps).
+//!
+//! Safety floors trigger whenever a step **actually changed the worktree** (determined by pre/post
+//! worktree fingerprint), NEVER from a stage name, role name, or flow flag:
+//! 1. **Read-only mutation = failure:** a read-only or review step that changes any file in the
+//!    worktree fails immediately.
+//! 2. **Existing-test guard:** modifying or deleting a pre-existing tracked test or helper fails
+//!    closed; adding new tests (and safe additive imports) is allowed.
+//! 3. **New-tests-fail-on-base proof:** whenever a step added new tests, Tamma verifies they fail
+//!    on the base commit without needing an extra model turn. Changes with zero new tests (docs,
+//!    pure refactor) pass this proof (review judges whether tests were needed).
+//! 4. **Verify reuse:** a passing `verify_gate` result is cached by `(worktree_fingerprint, checks)`
+//!    so an unchanged worktree never runs verify twice, and any worktree mutation invalidates it.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::tracked_guard;
+use super::trusted;
+
+/// Validates a stage identifier structurally: 1..=64 ASCII characters in `[A-Za-z0-9._:-]`,
+/// starting with an ASCII alphanumeric character (no slashes, spaces, or path traversal).
+pub fn is_valid_stage_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+        && !id.contains("..")
+}
+
+/// Deterministic content fingerprint of a checkout (`HEAD` OID + git status + content and
+/// executable mode of every dirty/untracked file). Returns `None` if git status cannot be read
+/// or any modified file cannot be read cleanly, so callers fail closed instead of reusing stale
+/// check results.
+pub fn worktree_fingerprint(git: Option<&tamma_git::Git>, root: &Path) -> Option<String> {
+    let git = git?;
+    let head = git
+        .cmd(root)
+        .args(["rev-parse", "HEAD"])
+        .run()
+        .ok()
+        .filter(|o| o.code == Some(0))
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())?;
+    let status = git
+        .cmd(root)
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .run()
+        .ok()
+        .filter(|o| o.code == Some(0))?;
+    let mut h = Sha256::new();
+    h.update(b"head\0");
+    h.update(head.as_bytes());
+    h.update(b"\0status\0");
+    h.update(&status.stdout);
+    h.update(b"\0files\0");
+
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    let mut entries = status.stdout.split(|&b| b == 0).peekable();
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        paths.push(entry[3..].to_vec());
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            if let Some(orig) = entries.next() {
+                paths.push(orig.to_vec());
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+
+    for raw in paths {
+        let rel = bytes_to_path(&raw)?;
+        h.update(&raw);
+        h.update(b"\0");
+        let full = root.join(&rel);
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&full).ok()?;
+                h.update(b"L\0");
+                h.update(target.as_os_str().as_encoded_bytes());
+            }
+            Ok(meta) if meta.is_file() => {
+                let bytes = std::fs::read(&full).ok()?;
+                h.update(b"F\0");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let exec = if (meta.permissions().mode() & 0o111) != 0 {
+                        b'1'
+                    } else {
+                        b'0'
+                    };
+                    h.update([exec, 0]);
+                }
+                h.update((bytes.len() as u64).to_le_bytes());
+                h.update(&bytes);
+            }
+            Ok(_) => {
+                h.update(b"D\0");
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                h.update(b"X\0");
+            }
+            Err(_) => return None,
+        }
+        h.update(b"\0");
+    }
+    Some(hex::encode(h.finalize()))
+}
+
+#[cfg(unix)]
+fn bytes_to_path(raw: &[u8]) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(raw)))
+}
+
+#[cfg(not(unix))]
+fn bytes_to_path(raw: &[u8]) -> Option<std::path::PathBuf> {
+    std::str::from_utf8(raw).ok().map(std::path::PathBuf::from)
+}
+
+/// Cached passing `verify_gate` result bound to an exact worktree fingerprint and check list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyCache {
+    pub fingerprint: String,
+    pub checks: BTreeSet<String>,
+    pub output: String,
+}
+
+impl VerifyCache {
+    pub fn new(fingerprint: String, checks: &[String], output: String) -> Self {
+        Self {
+            fingerprint,
+            checks: normalize_check_names(checks),
+            output,
+        }
+    }
+
+    /// True iff the worktree fingerprint is identical AND every requested check was covered by
+    /// the cached passing run.
+    pub fn covers(&self, fingerprint: &str, requested_checks: &[String]) -> bool {
+        if self.fingerprint != fingerprint {
+            return false;
+        }
+        let wanted = normalize_check_names(requested_checks);
+        !wanted.is_empty() && wanted.is_subset(&self.checks)
+    }
+}
+
+pub fn normalize_check_names(checks: &[String]) -> BTreeSet<String> {
+    checks
+        .iter()
+        .map(|c| match c.trim().to_ascii_lowercase().as_str() {
+            "test" | "tests" => "tests".to_owned(),
+            other => other.to_owned(),
+        })
+        .filter(|c| !c.is_empty())
+        .collect()
+}
+
+/// Outcome of running the shared post-turn worktree safety floors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FloorOutcome {
+    /// No worktree mutation occurred, or all mutations satisfied every safety floor.
+    Clean {
+        worktree_changed: bool,
+        changed_files: Vec<String>,
+        new_test_files: Vec<String>,
+    },
+    /// A read-only / review step mutated files in the worktree (always a failure).
+    ReadOnlyMutated { changed_files: Vec<String> },
+    /// A step modified or removed pre-existing tracked tests or tracked test helpers.
+    ExistingTestsEdited { detail: String, files: Vec<String> },
+    /// A step added new tests, and those new tests already pass on the base commit.
+    NewTestsPassOnBase { files: Vec<String>, detail: String },
+    /// Baseline inspection could not run safely (fail closed).
+    Unavailable { reason: String },
+}
+
+/// Parameters for [`enforce_post_turn_floors`].
+#[derive(Debug)]
+pub struct FloorCheck<'a> {
+    pub git: Option<&'a tamma_git::Git>,
+    pub root: &'a Path,
+    pub base_ref: &'a str,
+    pub dirty_before: &'a [(String, String)],
+    pub before_fp: Option<&'a str>,
+    pub after_fp: Option<&'a str>,
+    pub read_only: bool,
+    pub tracked_test_files: &'a [String],
+    pub base_tracked_snapshot: &'a [(String, Option<String>)],
+    pub base_tracked_snapshot_incomplete: bool,
+}
+
+/// Enforces the shared worktree safety floors after any model turn (local engine-3 OR Brain).
+///
+/// `verify_new_tests_fail_on_base` is called ONLY when the turn mutated the worktree AND added
+/// new test markers relative to `base_ref`: it receives the list of changed test files with new
+/// tests and returns `Ok(true)` if the new tests failed on base (expected) or `Ok(false)` if
+/// they already passed on base (refused!). Returning `Err(msg)` fails closed as `Unavailable`.
+pub fn enforce_post_turn_floors<F>(
+    check: &FloorCheck<'_>,
+    verify_new_tests_fail_on_base: Option<F>,
+) -> FloorOutcome
+where
+    F: FnOnce(&[String]) -> std::result::Result<bool, String>,
+{
+    let dirty_after = check
+        .git
+        .map(|g| trusted::dirty_files(g, check.root))
+        .unwrap_or_default();
+    let changed_since_start = trusted::changed_between(check.dirty_before, &dirty_after);
+    let worktree_changed = match (check.before_fp, check.after_fp) {
+        (Some(before), Some(after)) => before != after,
+        // If either fingerprint couldn't be computed, fall back to dirty file presence so we
+        // never miss a mutation on a read-only step.
+        _ => !changed_since_start.is_empty(),
+    };
+
+    if !worktree_changed {
+        return FloorOutcome::Clean {
+            worktree_changed: false,
+            changed_files: Vec::new(),
+            new_test_files: Vec::new(),
+        };
+    }
+
+    // Floor 1: A read-only or review step that mutated the worktree ALWAYS fails.
+    if check.read_only {
+        let files = if !changed_since_start.is_empty() {
+            changed_since_start
+        } else {
+            dirty_after.into_iter().map(|(p, _)| p).collect()
+        };
+        return FloorOutcome::ReadOnlyMutated {
+            changed_files: files,
+        };
+    }
+
+    // Floor 2: Existing-test guard (additive new tests + safe imports are allowed; modifying or
+    // deleting pre-existing tracked tests or tracked helpers fails closed).
+    if !check.tracked_test_files.is_empty() {
+        match tracked_guard::find_base_tracked_edits(
+            check.git,
+            check.root,
+            check.base_ref,
+            check.base_tracked_snapshot,
+            check.base_tracked_snapshot_incomplete,
+            check.tracked_test_files,
+        ) {
+            Ok(edits) if !edits.is_empty() => {
+                let files: Vec<String> = edits.iter().map(|e| e.path.clone()).collect();
+                let detail = edits
+                    .iter()
+                    .map(tracked_guard::TrackedFileChange::summary)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return FloorOutcome::ExistingTestsEdited { detail, files };
+            }
+            Ok(_) => {}
+            Err(why) => {
+                return FloorOutcome::Unavailable {
+                    reason: format!("could not inspect pre-existing tracked tests: {why}"),
+                };
+            }
+        }
+    }
+
+    // Floor 3: Unconditional new-tests-fail-on-base proof whenever new tests were added.
+    // A change with zero new tests (docs, pure refactor) passes this proof; review judges
+    // whether tests were needed.
+    let new_test_files =
+        files_with_added_tests(check.git, check.root, check.base_ref, &changed_since_start);
+    if !new_test_files.is_empty() {
+        if let Some(prove) = verify_new_tests_fail_on_base {
+            match prove(&new_test_files) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return FloorOutcome::NewTestsPassOnBase {
+                        detail: format!(
+                            "New tests in {} already pass on base commit `{}` (new tests must fail on the old code and pass on the new).",
+                            new_test_files.join(", "),
+                            check.base_ref,
+                        ),
+                        files: new_test_files,
+                    };
+                }
+                Err(reason) => return FloorOutcome::Unavailable { reason },
+            }
+        }
+    }
+
+    FloorOutcome::Clean {
+        worktree_changed: true,
+        changed_files: changed_since_start,
+        new_test_files,
+    }
+}
+
+/// Returns the subset of `changed_files` that contain newly added test markers relative to
+/// `base_ref`.
+pub fn files_with_added_tests(
+    git: Option<&tamma_git::Git>,
+    root: &Path,
+    base_ref: &str,
+    changed_files: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for rel in changed_files {
+        let Some(full) = trusted::contained_file(root, rel) else {
+            continue;
+        };
+        if trusted::is_symlink(&full) {
+            continue;
+        }
+        let Ok(now) = std::fs::read_to_string(&full) else {
+            continue;
+        };
+        let before = git
+            .and_then(|g| {
+                g.cmd(root)
+                    .args(["show", &format!("{base_ref}:{rel}")])
+                    .run()
+                    .ok()
+                    .filter(|o| o.code == Some(0))
+            })
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        if trusted::test_markers(&now) > trusted::test_markers(&before) {
+            out.push(rel.clone());
+        }
+    }
+    out
+}
+
+/// Returns true if any changed path looks like a UI/frontend file (used to drive `ui_changed`
+/// conditions in declarative flows so `ui_check` runs only when the UI changed).
+pub fn has_ui_changes(changed_files: &[String]) -> bool {
+    changed_files.iter().any(|p| {
+        let lower = p.to_ascii_lowercase();
+        lower.ends_with(".svelte")
+            || lower.ends_with(".tsx")
+            || lower.ends_with(".jsx")
+            || lower.ends_with(".vue")
+            || lower.ends_with(".css")
+            || lower.ends_with(".scss")
+            || lower.ends_with(".html")
+            || lower.contains("/components/")
+            || lower.contains("/views/")
+            || lower.contains("/pages/")
+    })
+}
+
+/// Returns `(changed_files, unified_diff)` against `base_ref` so review steps always receive
+/// both the list of changed files and the diff.
+pub fn review_diff_context(
+    git: &tamma_git::Git,
+    root: &Path,
+    base_ref: &str,
+) -> (Vec<String>, String) {
+    let changed: Vec<String> = trusted::dirty_files(git, root)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    let diff = trusted::diff_against(git, root, base_ref).unwrap_or_default();
+    (changed, diff)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_id_validation_accepts_declarative_ids_and_rejects_paths() {
+        for valid in ["build", "code_review", "ui_check", "verify", "step-1:v2.0"] {
+            assert!(is_valid_stage_id(valid), "should accept {valid}");
+        }
+        for invalid in [
+            "",
+            "/home/dev/shop/secret.rs",
+            "../escape",
+            "bad/stage",
+            "has space",
+            "-leading-dash",
+            &"a".repeat(65),
+        ] {
+            assert!(!is_valid_stage_id(invalid), "should reject {invalid}");
+        }
+    }
+
+    #[test]
+    fn verify_cache_reuses_same_fingerprint_and_invalidates_on_change() {
+        let cache = VerifyCache::new(
+            "fp-1".into(),
+            &["test".into(), "lint".into()],
+            "all ok".into(),
+        );
+        assert!(cache.covers("fp-1", &["tests".into()]));
+        assert!(cache.covers("fp-1", &["test".into(), "lint".into()]));
+        assert!(!cache.covers("fp-1", &["test".into(), "build".into()]));
+        assert!(!cache.covers("fp-2", &["test".into()]));
+    }
+
+    #[test]
+    fn read_only_step_that_mutates_worktree_fails_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = enforce_post_turn_floors(
+            &FloorCheck {
+                git: None,
+                root: dir.path(),
+                base_ref: "HEAD",
+                dirty_before: &[],
+                before_fp: Some("fp-before"),
+                after_fp: Some("fp-after"),
+                read_only: true,
+                tracked_test_files: &[],
+                base_tracked_snapshot: &[],
+                base_tracked_snapshot_incomplete: false,
+            },
+            None::<fn(&[String]) -> std::result::Result<bool, String>>,
+        );
+        assert!(matches!(outcome, FloorOutcome::ReadOnlyMutated { .. }));
+    }
+
+    #[test]
+    fn new_tests_that_already_pass_on_base_fail_proof_while_zero_new_tests_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        git.cmd(dir.path()).args(["init"]).run().unwrap();
+        git.cmd(dir.path())
+            .args(["config", "user.email", "t@example.com"])
+            .run()
+            .unwrap();
+        git.cmd(dir.path())
+            .args(["config", "user.name", "Test"])
+            .run()
+            .unwrap();
+        std::fs::write(dir.path().join("README.md"), "hello\n").unwrap();
+        git.cmd(dir.path()).args(["add", "."]).run().unwrap();
+        git.cmd(dir.path())
+            .args(["commit", "-m", "init"])
+            .run()
+            .unwrap();
+
+        let fp0 = worktree_fingerprint(Some(&git), dir.path()).unwrap();
+
+        // Docs-only edit (0 new tests): passes proof without failing.
+        std::fs::write(dir.path().join("README.md"), "hello updated\n").unwrap();
+        let fp1 = worktree_fingerprint(Some(&git), dir.path()).unwrap();
+        let mut called = false;
+        let docs_only = enforce_post_turn_floors(
+            &FloorCheck {
+                git: Some(&git),
+                root: dir.path(),
+                base_ref: "HEAD",
+                dirty_before: &[],
+                before_fp: Some(&fp0),
+                after_fp: Some(&fp1),
+                read_only: false,
+                tracked_test_files: &[],
+                base_tracked_snapshot: &[],
+                base_tracked_snapshot_incomplete: false,
+            },
+            Some(|_: &[String]| {
+                called = true;
+                Ok(false)
+            }),
+        );
+        assert!(matches!(
+            docs_only,
+            FloorOutcome::Clean {
+                worktree_changed: true,
+                ..
+            }
+        ));
+        assert!(
+            !called,
+            "docs-only change with 0 new tests must not fail base proof"
+        );
+
+        // Adding a new test that already passes on base: refused!
+        std::fs::write(
+            dir.path().join("feature.test.js"),
+            "test('always passes', () => { expect(1).toBe(1); });\n",
+        )
+        .unwrap();
+        let fp2 = worktree_fingerprint(Some(&git), dir.path()).unwrap();
+        let bad_new_test = enforce_post_turn_floors(
+            &FloorCheck {
+                git: Some(&git),
+                root: dir.path(),
+                base_ref: "HEAD",
+                dirty_before: &[],
+                before_fp: Some(&fp1),
+                after_fp: Some(&fp2),
+                read_only: false,
+                tracked_test_files: &[],
+                base_tracked_snapshot: &[],
+                base_tracked_snapshot_incomplete: false,
+            },
+            Some(|files: &[String]| {
+                assert_eq!(files, &["feature.test.js".to_owned()]);
+                Ok(false) // passed on base -> violation!
+            }),
+        );
+        assert!(matches!(
+            bad_new_test,
+            FloorOutcome::NewTestsPassOnBase { .. }
+        ));
+    }
+}

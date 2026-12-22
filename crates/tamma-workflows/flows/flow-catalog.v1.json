@@ -931,6 +931,45 @@
     },
     {
       "callable": true,
+      "description": "Runs the project's confirmed checks (tests, lint, build) without a model turn and reuses cached passing results when the worktree has not changed.",
+      "floors": [],
+      "group": {
+        "id": "ci-and-test",
+        "title": "Tests and local services"
+      },
+      "id": "verify_gate",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "checks": {
+            "description": "Which confirmed project checks to run (defaults to test + lint when omitted).",
+            "items": {
+              "enum": [
+                "test",
+                "tests",
+                "lint",
+                "build"
+              ]
+            },
+            "maxItems": 16,
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "level": 30,
+      "matrix_action": "test.run",
+      "mutating": true,
+      "outcomes": [
+        "passed",
+        "failed",
+        "blocked"
+      ],
+      "roles": [],
+      "title": "Run the project checks"
+    },
+    {
+      "callable": true,
       "description": "Looks up the checkout already registered for this run or thread, and says which of the project's repositories a child thread may work in. Changes nothing.",
       "floors": [],
       "group": {
@@ -1843,18 +1882,6 @@
       "level": 30,
       "mutating": true,
       "title": "Delete a schedule"
-    },
-    {
-      "callable": false,
-      "description": "Run the project's confirmed test or lint command.",
-      "group": {
-        "id": "ci-and-test",
-        "title": "Tests and local services"
-      },
-      "id": "test.run",
-      "level": 30,
-      "mutating": true,
-      "title": "Run the project's tests or lint checks"
     },
     {
       "callable": false,
@@ -5425,7 +5452,7 @@
   "definitionFormat": 1,
   "engine": {
     "baseline": 1,
-    "current": 2,
+    "current": 3,
     "features": {
       "action:load.judge": 2,
       "action:load.leftovers": 2,
@@ -5442,13 +5469,19 @@
       "action:status.fix_stale": 2,
       "action:status.gather": 2,
       "action:status.reconcile": 2,
+      "action:verify_gate": 3,
       "action:worktree.create": 1,
       "action:worktree.reuse": 1,
       "action:worktree.status": 1,
+      "field:bounds": 3,
       "field:deliverable": 2,
       "field:needs_project_folder": 2,
+      "field:stage.on": 3,
+      "field:stage.when": 3,
       "kind:action": 1,
+      "kind:model": 3,
       "trigger:chat-request": 2,
+      "trigger:coding-task": 3,
       "trigger:heavy-hold": 2,
       "trigger:load-leftovers": 2,
       "trigger:overview-request": 2,
@@ -5530,6 +5563,10 @@
     {
       "id": "status-request",
       "title": "The person asked for machine status"
+    },
+    {
+      "id": "coding-task",
+      "title": "A coding task started"
     }
   ],
   "version": 1

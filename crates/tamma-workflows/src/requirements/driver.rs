@@ -1317,6 +1317,21 @@ impl Workflows {
                     self.stop_work_run(&row, &e)?;
                     return Ok(status::HALTED.into());
                 }
+                Err(e) if crate::inputs::is_update_required_code(e.stable_code()) => {
+                    self.requirements_apply(
+                        run_id,
+                        Advance {
+                            token,
+                            decision: ReqDecision::Halt {
+                                code: "client_update_required".into(),
+                                message: crate::inputs::CLIENT_UPDATE_REQUIRED_MESSAGE.into(),
+                            },
+                            remote_run_id: None,
+                        },
+                    )?;
+                    self.stop_work_run(&row, &e)?;
+                    return Ok(status::HALTED.into());
+                }
                 Err(e) => {
                     self.requirements_error(&row, &e)?;
                     return Ok(row.status);
@@ -2184,7 +2199,12 @@ impl Workflows {
                             after = WorkAfter::Cancel(work, "The requirements run was cancelled.");
                         }
                         event(tx, "REQUIREMENTS.RUN.CANCELLED", &row, json!({"code": code}))?;
-                    } else if row.engine != "local" && code != "workflow_not_available" {
+                    } else if row.engine != "local"
+                        && !matches!(
+                            code.as_str(),
+                            "workflow_not_available" | "client_update_required"
+                        )
+                    {
                         // A remote step/wait halt never cancels parent work: continue locally.
                         row.engine = "local".into();
                         row.remote_run_id = None;
@@ -2203,6 +2223,9 @@ impl Workflows {
                         row.outcome_code = Some(code.clone());
                         if code == "workflow_not_available" {
                             row.last_error = Some(crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE.into());
+                        } else if code == "client_update_required" {
+                            row.last_error =
+                                Some(crate::inputs::CLIENT_UPDATE_REQUIRED_MESSAGE.into());
                         }
                         event(tx, "REQUIREMENTS.RUN.HALTED", &row, json!({"code": code}))?;
                     }
@@ -3152,7 +3175,7 @@ impl Workflows {
                          AND w.status IN ('waiting', 'running', 'escalated')
                          AND json_extract(w.params, '$.requirements.state') = 'gathering')
                      OR (r.status = 'halted'
-                         AND r.outcome_code = 'workflow_not_available'
+                         AND r.outcome_code IN ('workflow_not_available', 'client_update_required')
                          AND w.status IN ('waiting', 'running', 'escalated')
                          AND json_extract(w.params, '$.requirements.state') = 'gathering'))",
             )?;
@@ -3181,14 +3204,26 @@ impl Workflows {
                     tracing::warn!(run_id, error = %e, "requirements cancel failed");
                 }
             } else if run_status == status::HALTED
-                && outcome_code.as_deref() == Some("workflow_not_available")
+                && matches!(
+                    outcome_code.as_deref(),
+                    Some("workflow_not_available" | "client_update_required")
+                )
             {
                 if let Ok(row) = self.read(|c| store::load(c, &run_id)) {
-                    let err = WorkflowError::coded(
-                        tamma_core::ErrorCode::InvalidRequest,
-                        crate::inputs::WORKFLOW_NOT_AVAILABLE,
-                        crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE,
-                    );
+                    let (code, message) =
+                        if outcome_code.as_deref() == Some("client_update_required") {
+                            (
+                                crate::inputs::CLIENT_UPDATE_REQUIRED,
+                                crate::inputs::CLIENT_UPDATE_REQUIRED_MESSAGE,
+                            )
+                        } else {
+                            (
+                                crate::inputs::WORKFLOW_NOT_AVAILABLE,
+                                crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE,
+                            )
+                        };
+                    let err =
+                        WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, code, message);
                     if let Err(e) = self.stop_work_run(&row, &err) {
                         tracing::warn!(run_id, work, error = %e, "failed to stop parent work for held requirements run");
                     }

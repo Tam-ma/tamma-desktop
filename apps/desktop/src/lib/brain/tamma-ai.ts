@@ -143,6 +143,7 @@ export type BrainGuidance =
   | "entitlement"
   | "retired"
   | "notAvailable"
+  | "updateRequired"
   | "cell"
   | "signin"
   | "device"
@@ -332,6 +333,11 @@ export function guidanceFor(code: string | null | undefined): BrainGuidance {
       return "retired";
     case "WORKFLOW.NOT_AVAILABLE":
       return "notAvailable";
+    case "client_update_required":
+    case "BRAIN.CLIENT_UPDATE_REQUIRED":
+    case "TAMMA_AI.CLIENT_UPDATE_REQUIRED":
+    case "PROTOCOL.UPDATE_REQUIRED":
+      return "updateRequired";
     case "CELL.UNAVAILABLE":
     case "CELL.UPSTREAM_ERROR":
     case "BRAIN.UNAVAILABLE":

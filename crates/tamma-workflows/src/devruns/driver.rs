@@ -1285,6 +1285,32 @@ impl Workflows {
             })
     }
 
+    fn dev_backend_for_row(&self, row: &DevRunRow, kind: Kind) -> Result<Arc<dyn DevBackend>> {
+        if row.engine == "local" {
+            if let Some(flow) = self
+                .read(|c| store::data(c, &row.run_id))
+                .ok()
+                .and_then(|d| d.facts.declarative_flow)
+            {
+                let wait_secs = match kind {
+                    Kind::Debug => self.cfg.devruns.debug_wait_secs,
+                    Kind::Coding => self.cfg.devruns.coding_wait_secs,
+                };
+                return Ok(Arc::new(super::flow_backend::DeclarativeFlowBackend::new(
+                    flow, kind, wait_secs,
+                )));
+            }
+        }
+        self.dev_backend(kind, &row.engine)
+    }
+
+    fn local_declarative_coding_flow(&self) -> Option<crate::shared_flows::SharedFlow> {
+        lock(&self.shared_flows)
+            .startable(coding::LOCAL_WORKFLOW_ID)
+            .filter(|f| f.has_model_stages())
+            .cloned()
+    }
+
     fn dev_backend_for_new(&self, kind: Kind) -> Arc<dyn DevBackend> {
         match lock(&self.dev_brain).iter().find(|b| b.kind() == kind) {
             Some(b) if b.available() => b.clone(),
@@ -1331,9 +1357,9 @@ impl Workflows {
         child: DevChild,
         stopped: &dyn Fn() -> bool,
     ) -> Result<(String, String)> {
-        // The spawned step names a coding stage, or nothing is recorded (its id would reach
-        // the run row and `DEVRUN.RUN.STARTED`).
-        if !coding::STAGE_IDS.contains(&child.stage_id.as_str())
+        // The spawned step names a valid stage id, or nothing is recorded (its id would reach
+        // the run row and `DEVRUN.RUN.STARTED`). Any valid declarative/2.0.0 stage id is accepted.
+        if !super::worktree_floors::is_valid_stage_id(&child.stage_id)
             || !is_wait_id(&child.remote_run_id)
         {
             return Err(WorkflowError::coded(
@@ -1398,6 +1424,7 @@ impl Workflows {
                         | "run_token_rejected"
                         | "protocol_error"
                         | "workflow_not_available"
+                        | "client_update_required"
                 )
             )
         {
@@ -1459,6 +1486,9 @@ impl Workflows {
             && start.single_session
             && backend.engine() == "local"
             && (start.direct_fix_reason.is_none() || direct_fix_reason.is_some());
+        let declarative_flow = (kind == Kind::Coding && backend.engine() == "local")
+            .then(|| self.local_declarative_coding_flow())
+            .flatten();
         let facts = Facts {
             test_command: start.test_command.clone(),
             lint_command: start.lint_command.clone(),
@@ -1466,6 +1496,7 @@ impl Workflows {
             is_bug: kind == Kind::Debug || coding::is_bug_task(&start.labels),
             direct_fix_reason: direct_fix_reason.clone(),
             base_oid: start.base_oid.clone(),
+            declarative_flow,
             ..Facts::default()
         };
         let worktree = start.worktree.to_string_lossy().into_owned();
@@ -1670,7 +1701,7 @@ impl Workflows {
                 continue;
             }
             let kind = kind_of(&row);
-            let backend = match self.dev_backend(kind, &row.engine) {
+            let backend = match self.dev_backend_for_row(&row, kind) {
                 Ok(b) => b,
                 Err(e) => {
                     self.devrun_error(&row, &e)?;
@@ -1710,13 +1741,33 @@ impl Workflows {
                     let receipt: StepReceipt = match &row.pending_receipt {
                         Some(sent) => serde_json::from_str(sent)?,
                         None => {
-                            let deterministic_verify = kind == Kind::Coding
-                                && row.stage == coding::VERIFY
-                                && local_coding_state(&row).is_some_and(|s| s.single_session);
-                            let step = if deterministic_verify {
-                                self.devrun_verify_deterministic(&row)
+                            let step_data = self.read(|c| store::data(c, &row.run_id)).ok();
+                            let step_meta =
+                                step_data.as_ref().and_then(|d| d.facts.step_meta.clone());
+                            let is_declarative_flow = step_data
+                                .as_ref()
+                                .is_some_and(|d| d.facts.declarative_flow.is_some());
+                            let is_generic_stage = kind == Kind::Coding
+                                && !coding::STAGE_IDS.contains(&row.stage.as_str())
+                                && row.stage != coding::SESSION
+                                && row.stage != super::file_issue::STAGE;
+                            let step = if let Some(checks) =
+                                step_meta.as_ref().and_then(|m| m.verify_checks.as_deref())
+                            {
+                                self.devrun_verify_gate_step(&row, checks)
+                            } else if let Some(meta) =
+                                step_meta.filter(|_| is_declarative_flow || is_generic_stage)
+                            {
+                                self.devrun_declarative_model_stage(&row, &meta)
                             } else {
-                                self.devrun_run_stage(&row)
+                                let deterministic_verify = kind == Kind::Coding
+                                    && row.stage == coding::VERIFY
+                                    && local_coding_state(&row).is_some_and(|s| s.single_session);
+                                if deterministic_verify {
+                                    self.devrun_verify_deterministic(&row)
+                                } else {
+                                    self.devrun_run_stage(&row)
+                                }
                             };
                             match step {
                                 Ok(Some(r)) => r,
@@ -1811,6 +1862,21 @@ impl Workflows {
                             decision: DevDecision::Halt {
                                 code: "workflow_not_available".into(),
                                 message: crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE.into(),
+                            },
+                            remote_run_id: None,
+                            stale: false,
+                        },
+                    )?;
+                    return Ok(status::HALTED.into());
+                }
+                Err(e) if crate::inputs::is_update_required_code(e.stable_code()) => {
+                    self.devrun_apply(
+                        run_id,
+                        DevAdvance {
+                            token,
+                            decision: DevDecision::Halt {
+                                code: "client_update_required".into(),
+                                message: crate::inputs::CLIENT_UPDATE_REQUIRED_MESSAGE.into(),
                             },
                             remote_run_id: None,
                             stale: false,
@@ -2005,7 +2071,7 @@ impl Workflows {
             };
             // What the person answered about missing programs holds in the debug run too.
             let answered = self
-                .dev_backend(Kind::Coding, &row.engine)?
+                .dev_backend_for_row(row, Kind::Coding)?
                 .answered_tools(row.bookmark_token.as_deref().unwrap_or_default());
             let child_id = match self.devrun_start(&start) {
                 Ok(id) => id,
@@ -2062,9 +2128,9 @@ impl Workflows {
         };
         // And what the debug run was answered holds in the coding run once it goes on.
         let answered = self
-            .dev_backend(Kind::Debug, &child.engine)?
+            .dev_backend_for_row(&child, Kind::Debug)?
             .answered_tools(child.bookmark_token.as_deref().unwrap_or_default());
-        let parent_backend = self.dev_backend(Kind::Coding, &row.engine)?;
+        let parent_backend = self.dev_backend_for_row(row, Kind::Coding)?;
         self.tx(|tx| {
             let mut r = store::load(tx, &row.run_id)?;
             if r.phase != phase::HUMAN || r.wait.as_ref().map(|w| w.wait_id.as_str()) != Some(wait.wait_id.as_str()) {
@@ -2645,6 +2711,41 @@ impl Workflows {
     /// unsafe paths or symlinks are refused). `inspect` runs on the prepared scratch checkout
     /// before it is removed.
     #[allow(clippy::too_many_arguments)]
+    /// Proves that newly added tests in `new_test_files` fail when overlaid onto `base_ref`.
+    /// Returns `Ok(true)` if the test command ran and failed (expected), `Ok(false)` if it
+    /// already passed on base (must be refused), or `Err` if verification could not run safely.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_new_tests_fail_on_base(
+        &self,
+        root: &Path,
+        run_id: &str,
+        step_seq: u32,
+        git: Option<&tamma_git::Git>,
+        base_ref: &str,
+        new_test_files: &[String],
+        cmd: &[String],
+    ) -> std::result::Result<bool, String> {
+        let cmd_vec = cmd.to_vec();
+        match self.run_at(
+            root,
+            run_id,
+            step_seq,
+            git,
+            base_ref,
+            Some(new_test_files),
+            Some(&cmd_vec),
+            |_, _| (),
+        ) {
+            Ok((out, _, _)) if ran(&out) => Ok(!out.passed()),
+            Ok((out, _, _)) => Err(format!(
+                "base test command did not complete cleanly (timed_out={}, exit_code={:?})",
+                out.timed_out, out.exit_code
+            )),
+            Err((reason, detail)) => Err(format!("{reason}: {detail}")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_at<T>(
         &self,
         root: &Path,
@@ -3198,6 +3299,652 @@ impl Workflows {
             let row = store::load(tx, run_id)?;
             devrun_event(tx, "DEVRUN.TESTS.MEASURED", &row, payload.clone())
         })
+    }
+
+    /// Runs a declarative / Brain 2.0.0 `verify_gate` call with ZERO model turns.
+    /// Reuses cached passing check results whenever the worktree fingerprint is unchanged.
+    fn devrun_verify_gate_step(
+        &self,
+        row: &DevRunRow,
+        checks: &[String],
+    ) -> Result<Option<StepReceipt>> {
+        let data = self.read(|c| store::data(c, &row.run_id))?;
+        let root = data
+            .worktree
+            .clone()
+            .map(PathBuf::from)
+            .ok_or_else(|| WorkflowError::internal("the run has no worktree"))?;
+        if let Some(ws) = &self.cfg.ports.workspace {
+            if let Some(wt) = ws.worktree_containing(&root) {
+                ws.recheck_deps(&wt.worktree_id).map_err(|e| {
+                    WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.FAILED",
+                        e.to_string(),
+                    )
+                })?;
+            }
+        }
+        let work = match row.work_workflow_id.as_deref() {
+            Some(id) => self.read(|c| load_workflow(c, id)).ok(),
+            None => None,
+        };
+        let mut facts = data.facts.clone();
+        let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
+        if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
+            return Ok(None);
+        }
+        let started_ms = self.now_ms();
+        let requested: Vec<String> = if checks.is_empty() {
+            vec!["test".into(), "lint".into()]
+        } else {
+            checks.to_vec()
+        };
+        let fp_before = super::worktree_floors::worktree_fingerprint(git.as_ref(), &root);
+
+        // Reuse cached passing verify_gate result if the worktree fingerprint is unchanged.
+        if let (Some(fp), Some(cache)) = (fp_before.as_deref(), facts.verify_cache.as_ref()) {
+            if cache.covers(fp, &requested) {
+                let mut receipt = StepReceipt::succeeded();
+                let tests_req = requested
+                    .iter()
+                    .any(|c| matches!(c.trim().to_ascii_lowercase().as_str(), "test" | "tests"));
+                let lint_req = requested
+                    .iter()
+                    .any(|c| c.trim().eq_ignore_ascii_case("lint"));
+                receipt.tests_passed = tests_req.then_some(true);
+                receipt.lint_passed = lint_req.then_some(true);
+                let now_ms = self.now_ms();
+                return self.tx(|tx| {
+                    let mut r = store::load(tx, &row.run_id)?;
+                    if r.status != status::ACTIVE
+                        || r.phase != phase::STEP
+                        || r.step_seq != row.step_seq
+                    {
+                        return Ok(None);
+                    }
+                    r.pending_receipt = Some(serde_json::to_string(&receipt)?);
+                    r.updated_at_ms = now_ms;
+                    store::save(tx, &r)?;
+                    facts.pending_work_ms = now_ms.saturating_sub(started_ms).max(0);
+                    store::save_facts(tx, &row.run_id, &facts)?;
+                    Ok(Some(receipt))
+                });
+            }
+        }
+
+        let mut tests_ok: Option<bool> = None;
+        let mut lint_ok: Option<bool> = None;
+        let mut build_ok = true;
+        let mut report = String::new();
+        let mut ran_any = false;
+        let mut check_families: Vec<String> = Vec::new();
+        for check in &requested {
+            let norm = check.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "test" | "tests" => {
+                    if let Some(out) = self.run_test_command(work.as_ref(), &root, &mut facts)? {
+                        ran_any = true;
+                        check_families.push("tests".into());
+                        let passed = out.passed();
+                        tests_ok = Some(tests_ok.unwrap_or(true) && passed);
+                        report.push_str(&format!(
+                            "tests: {}\n{}\n",
+                            if passed { "pass" } else { "fail" },
+                            out.full_text()
+                        ));
+                    } else {
+                        check_families.push("tests".into());
+                        tests_ok = Some(true);
+                        report.push_str("tests: not configured\n");
+                    }
+                }
+                "lint" => {
+                    if let Some(cmd) = facts.lint_command.clone().filter(|c| !c.is_empty()) {
+                        ran_any = true;
+                        check_families.push("lint".into());
+                        let out = self.heavy_step(
+                            work.as_ref().map(|w| w.workflow_id.as_str()),
+                            crate::machine::HeavyStep::Check("lint"),
+                            || {
+                                self.cfg
+                                    .ports
+                                    .runner
+                                    .run(&root, &cmd, self.cfg.limits.test_timeout)
+                            },
+                        )?;
+                        let passed = out.passed();
+                        lint_ok = Some(lint_ok.unwrap_or(true) && passed);
+                        report.push_str(&format!(
+                            "lint: {}\n{}\n",
+                            if passed { "pass" } else { "fail" },
+                            out.full_text()
+                        ));
+                    } else {
+                        check_families.push("lint".into());
+                        lint_ok = Some(true);
+                        report.push_str("lint: not configured\n");
+                    }
+                }
+                "build" => {
+                    if let Some(cmd) = facts.build_command.clone().filter(|c| !c.is_empty()) {
+                        ran_any = true;
+                        check_families.push("build".into());
+                        let out = self.heavy_step(
+                            work.as_ref().map(|w| w.workflow_id.as_str()),
+                            crate::machine::HeavyStep::Check("build"),
+                            || {
+                                self.cfg
+                                    .ports
+                                    .runner
+                                    .run(&root, &cmd, self.cfg.limits.test_timeout)
+                            },
+                        )?;
+                        let passed = out.passed();
+                        build_ok &= passed;
+                        report.push_str(&format!(
+                            "build: {}\n{}\n",
+                            if passed { "pass" } else { "fail" },
+                            out.full_text()
+                        ));
+                    } else {
+                        check_families.push("build".into());
+                        report.push_str("build: not configured\n");
+                    }
+                }
+                other => {
+                    build_ok = false;
+                    report.push_str(&format!("unknown check `{other}`: refused\n"));
+                }
+            }
+        }
+
+        let fp_after = super::worktree_floors::worktree_fingerprint(git.as_ref(), &root);
+        let unchanged_during_verify = match (&fp_before, &fp_after) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        let all_passed = build_ok && tests_ok.unwrap_or(true) && lint_ok.unwrap_or(true);
+        facts.last_test_output = (!report.trim().is_empty()).then_some(report.clone());
+        if all_passed && unchanged_during_verify {
+            if let Some(fp) = fp_after {
+                facts.verify_cache = Some(super::worktree_floors::VerifyCache::new(
+                    fp,
+                    &check_families,
+                    report.clone(),
+                ));
+            }
+        } else {
+            facts.verify_cache = None;
+        }
+        let mut receipt = StepReceipt::with_status(if all_passed {
+            Status::Succeeded
+        } else {
+            Status::Failed
+        });
+        receipt.tests_passed = Some(tests_ok.unwrap_or(true) && build_ok);
+        receipt.lint_passed = lint_ok;
+        if !all_passed {
+            facts.notes = Some(clip(&report, coding::MAX_NOTES_CHARS));
+        }
+        if !ran_any && report.is_empty() {
+            report = "verify_gate: no checks configured\n".into();
+        }
+        let now_ms = self.now_ms();
+        self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            if r.status != status::ACTIVE || r.phase != phase::STEP || r.step_seq != row.step_seq {
+                return Ok(None);
+            }
+            if !report.trim().is_empty() {
+                let summary = DocSummary::of(DocKind::TestReport, &report);
+                store::add_doc(
+                    tx,
+                    &row.run_id,
+                    &store::LocalDoc {
+                        stage: row.stage.clone(),
+                        step_seq: row.step_seq,
+                        kind: DocKind::TestReport.as_str().into(),
+                        sha256: summary.sha256.clone(),
+                        byte_len: summary.byte_len,
+                        body: report.clone(),
+                    },
+                    now_ms,
+                )?;
+                receipt.documents.push(summary);
+            }
+            r.pending_receipt = Some(serde_json::to_string(&receipt)?);
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)?;
+            facts.pending_work_ms = now_ms.saturating_sub(started_ms).max(0);
+            store::save_facts(tx, &row.run_id, &facts)?;
+            Ok(Some(receipt))
+        })
+    }
+
+    /// Runs any declarative local (engine >=3) or Brain 2.0.0 model stage without hardcoding
+    /// stage names. Applies the shared worktree safety floors whenever the step actually changed
+    /// the worktree (read-only mutation = fail, existing-test guard, unconditional
+    /// new-tests-fail-on-base proof, verify-cache invalidation).
+    fn devrun_declarative_model_stage(
+        &self,
+        row: &DevRunRow,
+        meta: &super::StepMeta,
+    ) -> Result<Option<StepReceipt>> {
+        let kind = kind_of(row);
+        let stage = row.stage.clone();
+        let data = self.read(|c| store::data(c, &row.run_id))?;
+        let root = data
+            .worktree
+            .clone()
+            .map(PathBuf::from)
+            .ok_or_else(|| WorkflowError::internal("the run has no worktree"))?;
+        if let Some(ws) = &self.cfg.ports.workspace {
+            if let Some(wt) = ws.worktree_containing(&root) {
+                ws.recheck_deps(&wt.worktree_id).map_err(|e| {
+                    WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.FAILED",
+                        e.to_string(),
+                    )
+                })?;
+            }
+        }
+        let work = match row.work_workflow_id.as_deref() {
+            Some(id) => self.read(|c| load_workflow(c, id)).ok(),
+            None => None,
+        };
+        let mut facts = data.facts.clone();
+        let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
+        if facts.base_oid.is_none() {
+            facts.base_oid = git.as_ref().and_then(|g| {
+                g.cmd(&root)
+                    .args(["rev-parse", "HEAD"])
+                    .run()
+                    .ok()
+                    .filter(|o| o.code == Some(0))
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            });
+        }
+        let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+        let before_fp = super::worktree_floors::worktree_fingerprint(git.as_ref(), &root);
+
+        let raw_brief = if !facts.brief.is_empty() {
+            facts.brief.clone()
+        } else {
+            lock(&self.dev_briefs)
+                .get(&row.run_id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let role = meta
+            .role
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .unwrap_or("developer")
+            .to_owned();
+        let prompt_role = meta
+            .prompt_role
+            .as_deref()
+            .unwrap_or(role.as_str())
+            .to_owned();
+        let prompt_action = meta
+            .prompt_action
+            .as_deref()
+            .unwrap_or(stage.as_str())
+            .to_owned();
+        let repo = work
+            .as_ref()
+            .and_then(|w| w.params["repo_path"].as_str())
+            .map(PathBuf::from);
+        let source = lock(&self.role_prompts).clone();
+        let role_prompt = match source {
+            Some(src) => src(repo.as_deref(), &prompt_role, &prompt_action).ok(),
+            None => None,
+        };
+
+        let mut prompt = String::new();
+        if let Some(rp) = role_prompt {
+            prompt.push_str(&rp);
+            prompt.push_str("\n\n");
+        }
+        prompt.push_str(&raw_brief);
+        if !data.request.trim().is_empty() {
+            prompt.push_str("\n\nTask:\n");
+            prompt.push_str(&data.request);
+        }
+        if let Some(notes) = facts.notes.as_deref().filter(|n| !n.trim().is_empty()) {
+            prompt.push_str("\n\nNotes from previous step:\n");
+            prompt.push_str(notes);
+        }
+        if let Some(test_out) = facts
+            .last_test_output
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+        {
+            prompt.push_str("\n\nLatest project checks output:\n");
+            prompt.push_str(&head(test_out, 12_000));
+        }
+
+        // Attach prior stage documents requested via `reads_stages`.
+        if !meta.reads_stages.is_empty() {
+            let docs = self.read(|c| store::docs(c, &row.run_id))?;
+            for needed in &meta.reads_stages {
+                if let Some(doc) = docs.iter().rev().find(|d| d.stage == *needed) {
+                    prompt.push_str(&format!("\n\nEarlier stage `{needed}` output:\n"));
+                    prompt.push_str(&head(&doc.body, 16_000));
+                }
+            }
+        }
+
+        // Review steps always receive the list of changed files and the diff against base.
+        if meta.is_review {
+            if let Some(g) = git.as_ref() {
+                let (changed, diff) =
+                    super::worktree_floors::review_diff_context(g, &root, &base_ref);
+                if !changed.is_empty() {
+                    prompt.push_str("\n\nChanged files:\n- ");
+                    prompt.push_str(&changed.join("\n- "));
+                }
+                if !diff.trim().is_empty() {
+                    prompt.push_str("\n\nDiff against base:\n");
+                    prompt.push_str(&head(&diff, MAX_DIFF));
+                }
+            }
+            prompt.push_str(
+                "\n\nReturn a JSON object with:\n\
+                 - \"approved\": true, false, or null\n\
+                 - \"summary\": short summary string\n\
+                 - \"issues\": array of required changes (empty [] when approved), each with {\"id\", \"severity\", \"category\", \"description\"}.",
+            );
+        }
+
+        let approval_policy = tamma_providers::approvals::ReadPolicy {
+            worktree_edits: !meta.read_only,
+            workflow_step: true,
+            ..Default::default()
+        };
+        let live_turn_id = format!("turn-{}", new_id());
+        let turn = stages::DevTurn {
+            op_id: format!("devrun:{}:{}:{}", row.run_id, stage, row.step_seq),
+            workflow_id: row
+                .work_workflow_id
+                .clone()
+                .unwrap_or_else(|| row.run_id.clone()),
+            work_stage: row.work_stage.clone(),
+            project_id: row.project_id.clone(),
+            cwd: Some(root.clone()),
+            kind,
+            stage: stage.clone(),
+            role: prompt_role,
+            action: prompt_action,
+            routing_role: if meta.is_review {
+                "reviewer".into()
+            } else {
+                role.clone()
+            },
+            brain_role: meta.role.clone(),
+            live_turn_id: Some(live_turn_id),
+            prompt,
+            approval_policy,
+        };
+        let agent = self.cfg.ports.dev_agent.clone().ok_or_else(|| {
+            WorkflowError::invalid("No agent can run debugging and coding steps.")
+        })?;
+        if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
+            return Ok(None);
+        }
+        let cancelled = || {
+            self.read(|c| store::load(c, &row.run_id))
+                .is_ok_and(|r| r.status != status::ACTIVE)
+        };
+        let started_ms = self.now_ms();
+        let reply = match agent.turn_unless(&turn, &cancelled) {
+            Ok(reply) => reply,
+            Err(e) if e.reason.as_deref() == Some(crate::ports::DAEMON_STOPPING) => {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    crate::ports::DAEMON_STOPPING,
+                    "Tamma is stopping; the step runs again after the restart.",
+                ));
+            }
+            Err(e) if e.reason.as_deref() == Some(crate::ports::WAITING_FOR_LIMITS) => {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    crate::ports::WAITING_FOR_LIMITS,
+                    e.message,
+                ));
+            }
+            Err(e) => {
+                let mut receipt = StepReceipt::with_status(Status::Failed);
+                receipt.notes = Some(clip(&e.message, coding::MAX_NOTES_CHARS));
+                return Ok(Some(receipt));
+            }
+        };
+        if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
+            return Ok(None);
+        }
+
+        // Record authoring provider/model so subsequent review stages pick a different model/vendor.
+        if !meta.is_review {
+            if let Some(pid) = &reply.provider_instance_id {
+                let author = crate::ports::TurnAuthor {
+                    provider_instance_id: pid.clone(),
+                    models: reply.models.clone(),
+                };
+                if !facts.turn_authors.iter().any(|a| a.same(&author)) {
+                    facts.turn_authors.push(author);
+                }
+            }
+        }
+
+        // Ensure baseline tracked-test discovery has run before checking post-turn floors.
+        let dirty_now = git
+            .as_ref()
+            .map(|g| trusted::dirty_files(g, &root))
+            .unwrap_or_default();
+        let changed_since_start = trusted::changed_between(&facts.dirty_before, &dirty_now);
+        let mut guarded = git
+            .as_ref()
+            .map(|g| trusted::tracked_test_files(g, &root))
+            .unwrap_or_default();
+        guarded.sort();
+        guarded.dedup();
+        let discovery_err = ensure_base_discovery_if_needed(
+            git.as_ref(),
+            &root,
+            &base_ref,
+            &changed_since_start,
+            &guarded,
+            &mut facts,
+        )
+        .err();
+
+        let after_fp = super::worktree_floors::worktree_fingerprint(git.as_ref(), &root);
+        let floor_check = super::worktree_floors::FloorCheck {
+            git: git.as_ref(),
+            root: &root,
+            base_ref: &base_ref,
+            dirty_before: &facts.dirty_before,
+            before_fp: before_fp.as_deref(),
+            after_fp: after_fp.as_deref(),
+            read_only: meta.read_only,
+            tracked_test_files: &facts.tracked_test_files,
+            base_tracked_snapshot: &facts.base_tracked_snapshot,
+            base_tracked_snapshot_incomplete: facts.base_tracked_snapshot_incomplete,
+        };
+        let test_cmd = facts.test_command.clone();
+        let prove_new_tests_fail_on_base =
+            |new_test_files: &[String]| -> std::result::Result<bool, String> {
+                let Some(cmd) = test_cmd.as_ref().filter(|c| !c.is_empty()) else {
+                    return Ok(true);
+                };
+                self.prove_new_tests_fail_on_base(
+                    &root,
+                    &row.run_id,
+                    row.step_seq,
+                    git.as_ref(),
+                    &base_ref,
+                    new_test_files,
+                    cmd,
+                )
+            };
+        let floor_outcome = if let Some(reason) = discovery_err {
+            super::worktree_floors::FloorOutcome::Unavailable { reason }
+        } else {
+            super::worktree_floors::enforce_post_turn_floors(
+                &floor_check,
+                Some(prove_new_tests_fail_on_base),
+            )
+        };
+
+        let mut receipt = StepReceipt::succeeded();
+        match floor_outcome {
+            super::worktree_floors::FloorOutcome::ReadOnlyMutated { changed_files } => {
+                facts.verify_cache = None;
+                let msg = format!(
+                    "Read-only stage `{stage}` modified worktree files: {}",
+                    changed_files.join(", ")
+                );
+                facts.notes = Some(clip(&msg, coding::MAX_NOTES_CHARS));
+                receipt.status = Status::Failed;
+                receipt.notes = Some("read_only_mutated_worktree".into());
+                receipt.worktree_changed = true;
+            }
+            super::worktree_floors::FloorOutcome::ExistingTestsEdited { detail, .. } => {
+                facts.verify_cache = None;
+                facts.notes = Some(clip(&detail, coding::MAX_NOTES_CHARS));
+                receipt.status = Status::NeedsRevision;
+                receipt.notes = Some("existing_tests_edited".into());
+                receipt.worktree_changed = true;
+            }
+            super::worktree_floors::FloorOutcome::NewTestsPassOnBase { detail, .. } => {
+                facts.verify_cache = None;
+                facts.notes = Some(clip(&detail, coding::MAX_NOTES_CHARS));
+                receipt.status = Status::NeedsRevision;
+                receipt.notes = Some("new_tests_pass_on_base".into());
+                receipt.worktree_changed = true;
+            }
+            super::worktree_floors::FloorOutcome::Unavailable { reason } => {
+                facts.verify_cache = None;
+                facts.notes = Some(clip(&reason, coding::MAX_NOTES_CHARS));
+                receipt.status = Status::Failed;
+                receipt.notes = Some("floor_unavailable".into());
+            }
+            super::worktree_floors::FloorOutcome::Clean {
+                worktree_changed,
+                changed_files,
+                ..
+            } => {
+                if worktree_changed {
+                    facts.verify_cache = None;
+                    receipt.worktree_changed = true;
+                    receipt.ui_changed = super::worktree_floors::has_ui_changes(&changed_files);
+                }
+                if meta.is_review {
+                    let parsed = Self::extract_json_object(&reply.raw);
+                    if let Some(obj) = parsed {
+                        let approved = obj.get("approved").and_then(Value::as_bool).or_else(|| {
+                            obj.get("verdict").and_then(Value::as_str).map(|v| {
+                                v.eq_ignore_ascii_case("approve")
+                                    || v.eq_ignore_ascii_case("approved")
+                            })
+                        });
+                        let issues = obj
+                            .get("issues")
+                            .or_else(|| obj.get("review_issues"))
+                            .and_then(super::receipt::read_review_issues);
+                        let has_blocking = issues
+                            .as_ref()
+                            .is_some_and(|list| list.iter().any(|i| i.is_blocking()));
+                        receipt.review_approved = approved;
+                        receipt.review_issues = issues;
+                        if approved == Some(true) && !has_blocking {
+                            receipt.status = Status::Succeeded;
+                        } else {
+                            receipt.status = Status::NeedsRevision;
+                        }
+                    } else {
+                        receipt.status = Status::NeedsRevision;
+                        receipt.review_approved = Some(false);
+                        facts.notes =
+                            Some("Review reply did not contain a valid JSON object.".into());
+                    }
+                } else {
+                    // Check if a non-review model stage reported blocked/failed/needs_revision in JSON.
+                    if let Some(obj) = Self::extract_json_object(&reply.raw) {
+                        match obj.get("status").and_then(Value::as_str) {
+                            Some("blocked") => receipt.status = Status::Blocked,
+                            Some("failed") => receipt.status = Status::Failed,
+                            Some("needs_revision") => receipt.status = Status::NeedsRevision,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let now_ms = self.now_ms();
+        self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            if r.status != status::ACTIVE || r.phase != phase::STEP || r.step_seq != row.step_seq {
+                return Ok(None);
+            }
+            if !reply.raw.trim().is_empty() {
+                let doc_kind = if meta.is_review {
+                    DocKind::Review
+                } else {
+                    DocKind::Summary
+                };
+                let summary = DocSummary::of(doc_kind, &reply.raw);
+                store::add_doc(
+                    tx,
+                    &row.run_id,
+                    &store::LocalDoc {
+                        stage: stage.clone(),
+                        step_seq: row.step_seq,
+                        kind: doc_kind.as_str().into(),
+                        sha256: summary.sha256.clone(),
+                        byte_len: summary.byte_len,
+                        body: reply.raw.clone(),
+                    },
+                    now_ms,
+                )?;
+                receipt.documents.push(summary);
+            }
+            r.pending_receipt = Some(serde_json::to_string(&receipt)?);
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)?;
+            facts.pending_work_ms = now_ms.saturating_sub(started_ms).max(0);
+            store::save_facts(tx, &row.run_id, &facts)?;
+            Ok(Some(receipt))
+        })
+    }
+
+    /// Extracts the first valid JSON object from a model reply (handling direct JSON, fenced
+    /// ```json blocks, or prose wrapping a JSON object).
+    fn extract_json_object(raw: &str) -> Option<Value> {
+        let trimmed = raw.trim();
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            return Some(Value::Object(map));
+        }
+        if let Some(start) = trimmed.find("```json") {
+            let after = &trimmed[start + 7..];
+            if let Some(end) = after.find("```") {
+                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(after[..end].trim()) {
+                    return Some(Value::Object(map));
+                }
+            }
+        }
+        if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+            if start < end {
+                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&trimmed[start..=end])
+                {
+                    return Some(Value::Object(map));
+                }
+            }
+        }
+        None
     }
 
     /// Deterministic `VERIFY` for a one-session coding run: runs Tamma's own confirmed test,
@@ -6260,7 +7007,9 @@ impl Workflows {
                     round,
                     brain_role,
                     file_issue,
+                    step_meta,
                 } => {
+                    data.facts.step_meta = step_meta;
                     // A `file_issue` step's call stays in memory, like a server brief,
                     // scrubbed for posting: the card's question and the post use the same text.
                     match file_issue {
@@ -6666,11 +7415,20 @@ impl Workflows {
                                 Some(crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE.into());
                             data.facts.last_error_code =
                                 Some(crate::inputs::WORKFLOW_NOT_AVAILABLE.into());
+                        } else if code == "client_update_required" {
+                            row.last_error =
+                                Some(crate::inputs::CLIENT_UPDATE_REQUIRED_MESSAGE.into());
+                            data.facts.last_error_code =
+                                Some(crate::inputs::CLIENT_UPDATE_REQUIRED.into());
                         }
                         let ty = if cancelled { "DEVRUN.RUN.CANCELLED" } else { "DEVRUN.RUN.HALTED" };
                         devrun_event(tx, ty, &row, json!({"code": code}))?;
                         if !cancelled {
-                            let parent_will_stop = code == "workflow_not_available"
+                            let terminal_start_refusal = matches!(
+                                code.as_str(),
+                                "workflow_not_available" | "client_update_required"
+                            );
+                            let parent_will_stop = terminal_start_refusal
                                 && row.parent_run_id.is_none()
                                 && !row
                                     .work_stage
@@ -6681,10 +7439,14 @@ impl Workflows {
                                         .is_ok_and(|w| crate::orc::orc_run(&w))
                                 });
                             if !parent_will_stop {
-                                let note = if code == "workflow_not_available" {
-                                    crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE
-                                } else {
-                                    "The run stopped before it finished."
+                                let note = match code.as_str() {
+                                    "workflow_not_available" => {
+                                        crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE
+                                    }
+                                    "client_update_required" => {
+                                        crate::inputs::CLIENT_UPDATE_REQUIRED_MESSAGE
+                                    }
+                                    _ => "The run stopped before it finished.",
                                 };
                                 thread_note(tx, &row, note, &now)?;
                             }
@@ -10279,6 +11041,7 @@ mod tests {
                 round: 0,
                 brain_role: None,
                 file_issue: None,
+                step_meta: None,
             },
         ] {
             assert!(

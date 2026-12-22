@@ -113,18 +113,37 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
             code: "unsupported_reads_stages".into(),
             message: "Tamma AI asked for reads_stages in a debug or coding run.".into(),
         },
-        Decision::Execute(step) => DevDecision::Execute {
-            stage_id: step.stage_id.clone(),
-            step_seq: step.step_seq,
-            brief: step.compiled_brief.clone(),
-            round: 0,
-            brain_role: Some(step.role.as_str().to_owned()),
-            // The `file_issue` step's exact call: what to file, kept in memory like the brief.
-            file_issue: step.exact_calls.iter().find_map(|c| match c {
-                ExactCall::FileIssue(f) => Some(crate::brain_exec::deferred_issue(f)),
+        Decision::Execute(step) => {
+            let is_review_vote = step.is_review_vote();
+            let verify_checks = step.exact_calls.iter().find_map(|c| match c {
+                ExactCall::VerifyGate {
+                    required_checks, ..
+                } => Some(required_checks.clone()),
                 _ => None,
-            }),
-        },
+            });
+            DevDecision::Execute {
+                stage_id: step.stage_id.clone(),
+                step_seq: step.step_seq,
+                brief: step.compiled_brief.clone(),
+                round: 0,
+                brain_role: Some(step.role.as_str().to_owned()),
+                // The `file_issue` step's exact call: what to file, kept in memory like the brief.
+                file_issue: step.exact_calls.iter().find_map(|c| match c {
+                    ExactCall::FileIssue(f) => Some(crate::brain_exec::deferred_issue(f)),
+                    _ => None,
+                }),
+                step_meta: Some(tamma_workflows::devruns::StepMeta {
+                    role: Some(step.role.canonical().as_str().to_owned()),
+                    prompt_role: None,
+                    prompt_action: None,
+                    reads_stages: step.reads_stages.clone(),
+                    is_review: is_review_vote,
+                    read_only: is_review_vote || verify_checks.is_some(),
+                    reuse_session: !is_review_vote && verify_checks.is_none(),
+                    verify_checks,
+                }),
+            }
+        }
         Decision::AwaitHuman(a) => DevDecision::Await(wait(&a)),
         Decision::Complete(s) => DevDecision::Complete {
             body: serde_json::to_value(&s).unwrap_or_default(),
@@ -549,6 +568,8 @@ mod tests {
                     tool: "wrangler".into(),
                     why: "offline".into(),
                 }),
+                worktree_changed: true,
+                ui_changed: true,
             };
             let wire = wire_receipt(&r);
             assert!(serde_json::to_value(&wire)
@@ -559,6 +580,8 @@ mod tests {
             let wire_json = serde_json::to_value(&wire).unwrap().to_string();
             assert!(!wire_json.contains("already_passing"), "{wire_json}");
             assert!(!wire_json.contains("head_red_tests_sha256"), "{wire_json}");
+            assert!(!wire_json.contains("worktree_changed"), "{wire_json}");
+            assert!(!wire_json.contains("ui_changed"), "{wire_json}");
             assert!(!wire_json.contains("ac3 sorts"), "{wire_json}");
             // The risk assessment stays on this computer; the progress measures go to the cell.
             assert!(!wire_json.contains("RISK_REASON_STAYS_HERE"), "{wire_json}");

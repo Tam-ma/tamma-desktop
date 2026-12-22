@@ -1639,6 +1639,7 @@ impl FakeBrain {
                 brief,
                 brain_role,
                 file_issue,
+                step_meta,
                 ..
             } => DevDecision::Execute {
                 stage_id,
@@ -1647,6 +1648,7 @@ impl FakeBrain {
                 round: 0,
                 brain_role,
                 file_issue,
+                step_meta,
             },
             d => d,
         };
@@ -2547,6 +2549,7 @@ fn a_cancel_answer_that_is_not_an_end_keeps_the_token_for_the_next_resume() {
         round: 0,
         brain_role: None,
         file_issue: None,
+        step_meta: None,
     });
     wf.devrun_stop_child("wf-none", "run-1-coding-2").unwrap();
     assert_eq!(brains[1].cancels.lock().unwrap().len(), 1);
@@ -2646,6 +2649,7 @@ fn codes_and_ids_from_tamma_ai_reach_events_only_when_they_are_closed_values() {
             round: 0,
             brain_role: None,
             file_issue: None,
+            step_meta: None,
         }),
     )
     .unwrap_err();
@@ -12897,6 +12901,7 @@ fn file_issue_step_with(
             when: "fix_next".into(),
             finding_ids: vec!["sum_order".into()],
         }),
+        step_meta: None,
     }
 }
 

@@ -20,6 +20,17 @@ pub const WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
 /// Plain message shown when a requested workflow is held back (`WORKFLOW.NOT_AVAILABLE`).
 pub const WORKFLOW_NOT_AVAILABLE_MESSAGE: &str = "This flow is not available yet.";
 
+/// Stable code when a Brain cell refuses a start because this Desktop lacks a required capability
+/// (matches [`ErrorCode::ClientUpdateRequired::stable`]).
+pub const CLIENT_UPDATE_REQUIRED: &str = "BRAIN.CLIENT_UPDATE_REQUIRED";
+
+/// Stable code when the Brain gateway refuses a start with HTTP 426 (`PROTOCOL.UPDATE_REQUIRED`).
+pub const PROTOCOL_UPDATE_REQUIRED: &str = "PROTOCOL.UPDATE_REQUIRED";
+
+/// Plain message shown when a workflow needs a newer version of Tamma Desktop.
+pub const CLIENT_UPDATE_REQUIRED_MESSAGE: &str =
+    "Tamma needs an update to run this workflow. Update Tamma and try again.";
+
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum BrainClientError {
     /// Tamma AI is OFF locally: refused before any network I/O.
@@ -96,6 +107,7 @@ impl BrainClientError {
             BrainClientError::Api { status, .. } => match status {
                 401 => "BRAIN.UNAUTHORIZED".to_owned(),
                 403 => "BRAIN.FORBIDDEN".to_owned(),
+                426 => PROTOCOL_UPDATE_REQUIRED.to_owned(),
                 429 => "BRAIN.RATE_LIMITED".to_owned(),
                 _ => "BRAIN.HTTP_ERROR".to_owned(),
             },
@@ -114,6 +126,18 @@ impl BrainClientError {
             BrainClientError::BorrowedSeat => BORROWED_SEAT.to_owned(),
             BrainClientError::KeychainUnavailable => KEYCHAIN_UNAVAILABLE.to_owned(),
         }
+    }
+
+    /// Whether the Brain refused the request because this app needs updating (HTTP 426
+    /// `PROTOCOL.UPDATE_REQUIRED`, or cell HTTP 422 `client_update_required`).
+    pub fn is_update_required(&self) -> bool {
+        matches!(
+            self,
+            BrainClientError::Api {
+                code: Some(ErrorCode::ClientUpdateRequired | ErrorCode::ProtocolUpdateRequired),
+                ..
+            } | BrainClientError::Api { status: 426, .. }
+        )
     }
 
     /// The server's `ErrorCode`, when the Brain answered with one (Free mode maps to the
@@ -207,3 +231,47 @@ impl From<std::io::Error> for BrainClientError {
 }
 
 pub type BrainResult<T> = Result<T, BrainClientError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_required_codes_match_protocol_and_426() {
+        assert_eq!(
+            ErrorCode::ClientUpdateRequired.stable(),
+            CLIENT_UPDATE_REQUIRED
+        );
+        assert_eq!(
+            ErrorCode::ProtocolUpdateRequired.stable(),
+            PROTOCOL_UPDATE_REQUIRED
+        );
+
+        let cell_422 = BrainClientError::Api {
+            status: 422,
+            code: Some(ErrorCode::ClientUpdateRequired),
+            message: "raw server detail".into(),
+            retry_after_ms: None,
+        };
+        assert!(cell_422.is_update_required());
+        assert_eq!(cell_422.stable_code(), CLIENT_UPDATE_REQUIRED);
+
+        let gw_426_typed = BrainClientError::Api {
+            status: 426,
+            code: Some(ErrorCode::ProtocolUpdateRequired),
+            message: "raw server detail".into(),
+            retry_after_ms: None,
+        };
+        assert!(gw_426_typed.is_update_required());
+        assert_eq!(gw_426_typed.stable_code(), PROTOCOL_UPDATE_REQUIRED);
+
+        let gw_426_untyped = BrainClientError::Api {
+            status: 426,
+            code: None,
+            message: "Upgrade Required".into(),
+            retry_after_ms: None,
+        };
+        assert!(gw_426_untyped.is_update_required());
+        assert_eq!(gw_426_untyped.stable_code(), PROTOCOL_UPDATE_REQUIRED);
+    }
+}

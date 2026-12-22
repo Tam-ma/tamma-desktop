@@ -13,6 +13,10 @@
 mod act_sink;
 mod brain_devruns;
 mod brain_exec;
+pub use brain_exec::{
+    brain_call_keys_manifest, SUPPORTED_CALL_TYPES, SUPPORTED_GIT_ACTION_KEYS, SUPPORTED_MCP_TOOLS,
+    SUPPORTED_VERIFY_GATE_CHECKS, UNSUPPORTED_CALL_TYPES,
+};
 mod brain_keychain;
 mod brain_requirements;
 pub mod client;

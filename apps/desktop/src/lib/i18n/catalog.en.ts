@@ -1305,6 +1305,8 @@ export const en = {
   "tammaAi.guide.entitlement": "This needs Tamma AI. Turn Tamma AI on (with a plan that includes it). Without it, Tamma keeps running everything on this computer.",
   "tammaAi.guide.retired": "This workflow version was retired. Retry the request to use the current version.",
   "tammaAi.guide.notAvailable": "This flow is not available yet.",
+  "tammaAi.guide.updateRequired": "Tamma needs an update to run this workflow. Update Tamma and try again.",
+  "tammaAi.guide.updateButton": "Update Tamma",
   "tammaAi.guide.cell": "Tamma AI is temporarily unavailable. Work can continue once it’s available again.",
   "tammaAi.guide.signin": "Sign in again (Tamma AI → Sign in, or tamma ai login), then retry.",
   "tammaAi.guide.device": "Link this computer before starting a Tamma AI workflow.",
