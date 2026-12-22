@@ -5,12 +5,19 @@ import { FLOW_TRIGGER } from "./flow-triggers";
 
 // What fires each one is tested where it happens: `project-repos.test.ts` (opening a project and
 // "Scan again") and tammad's `adding_a_project_fires_the_project_added_trigger`.
-it("every trigger in the engine's catalog is fired by Desktop or the daemon, and no other is", () => {
+it("every trigger in the engine's catalog is accounted for by Desktop, the daemon, or the engine", () => {
   const path = resolve(process.cwd(), "../../crates/tamma-workflows/flows/flow-catalog.v1.json");
   const catalog = JSON.parse(readFileSync(path, "utf8")) as { triggers: { id: string }[] };
   const daemon = ["project-added"];
-  // Triggers fired by the engine directly (checkouts, and stopping leftovers when a run ends).
-  const engine = ["run-ended", "thread-checkout", "workflow-checkout"];
+  // Fired by the engine (`run-ended`, `thread-checkout`), or reserved for follow-up wiring
+  // (`workflow-checkout` waits for #954b; `chat-request` and `overview-request` wait for #967b).
+  const engine = [
+    "chat-request",
+    "overview-request",
+    "run-ended",
+    "thread-checkout",
+    "workflow-checkout",
+  ];
   expect(catalog.triggers.map((t) => t.id).sort()).toEqual(
     [...daemon, ...engine, ...Object.values(FLOW_TRIGGER)].sort(),
   );

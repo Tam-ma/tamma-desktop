@@ -351,7 +351,8 @@ export function recordRepoDiscovery(state: DaemonState, projectId: string, raw: 
   const workflowId = raw["workflow_id"];
   const status = raw["status"];
   if (typeof workflowId !== "string" || typeof status !== "string") return;
-  const failed = Object.values(obj(raw["outputs"])).some((step) => obj(step)["outcome"] === "failed");
+  // Each step's counts (`steps`): the answer never carries a step's own output.
+  const failed = Object.values(obj(raw["steps"])).some((step) => obj(step)["outcome"] === "failed");
   state.repoDiscovery[projectId] = { workflowId, status, failed };
 }
 
