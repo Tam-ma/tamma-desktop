@@ -16,7 +16,7 @@ use tamma_git::repos::FoundRepo;
 use tamma_workflows::engine::StageDef;
 use tamma_workflows::shared_flows::{
     load, load_dir, outcome, primitive, FlowStamp, FlowVersion, Loaded, OnGone, RecordSummary,
-    RepoRegistry, DISABLED_EVENT, FOUND_EVENT, REPOS_EVENT,
+    RepoRegistry, DISABLED_EVENT, ENGINE_API_VERSION, FOUND_EVENT, REPOS_EVENT,
 };
 
 /// One `record_found` call: project, relative folders, gone rule, stamp.
@@ -121,6 +121,73 @@ fn start(wf: &tamma_workflows::Workflows, trigger: &str, wait: bool) -> serde_js
         "local:test",
     )
     .unwrap()
+}
+
+/// What the caller asks a flow is taken only where each start is its own run: a trigger that
+/// shares one run between starts takes the trigger and the version, never the caller's input.
+#[test]
+fn input_is_taken_only_where_each_start_is_its_own_run() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, _registry) = open(&h, &root, true);
+    let out = wf
+        .shared_flow_run(
+            json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "project-added",
+                   "input": {"question": "Is the login fix done?"}, "wait": true}),
+            "local:test",
+        )
+        .unwrap();
+    let id = out["workflow_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let input: String = db
+        .query_row(
+            "SELECT json_extract(params, '$.input') FROM workflows WHERE workflow_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let input: serde_json::Value = serde_json::from_str(&input).unwrap();
+    assert!(input.get("question").is_none(), "{input}");
+    assert_eq!(input["trigger"], "project-added", "{input}");
+    assert_eq!(input["own_run"], false, "{input}");
+}
+
+/// #967 review, item 8: a run's step names one primitive the code knows, every one by name; a
+/// stored step naming any other action fails the run, never runs another primitive.
+#[test]
+fn a_step_naming_an_action_the_code_does_not_know_fails_its_run() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, registry) = open(&h, &root, true);
+    let started = start(&wf, "project-added", false);
+    let id = started["workflow_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE workflows SET graph = json_set(graph, '$[0].action', 'repos.vanish')
+             WHERE workflow_id = ?1",
+            [id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let said = match wf.shared_flow_run(
+        json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "project-added", "wait": true}),
+        "local:test",
+    ) {
+        Ok(out) => {
+            assert_ne!(out["status"], "completed", "{out}");
+            common::status(&wf, id).to_string()
+        }
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        said.contains("no primitive action named repos.vanish"),
+        "{said}"
+    );
+    assert!(
+        registry.calls.lock().unwrap().is_empty(),
+        "another primitive ran"
+    );
 }
 
 /// The sample flow's definition, to change for one test.
@@ -233,7 +300,7 @@ fn before_the_tutorial_a_first_project_is_recorded_without_a_question() {
     let (wf, registry) = open(&h, &root, true);
     let out = run(&wf, "project-added");
     assert_eq!(out["status"], "completed", "{out}");
-    assert_eq!(out["outputs"]["find"]["found"], 2, "{out}");
+    assert_eq!(out["steps"]["find"]["found"], 2, "{out}");
     assert_eq!(registry.calls.lock().unwrap().len(), 1);
     assert!(
         !h.event_types().iter().any(|t| t == "WORKFLOW.RUN.WAITING"),
@@ -369,7 +436,8 @@ fn a_version_this_engine_cannot_run_turns_the_flow_off_and_says_which() {
     let mut newer = sample_value();
     let sample = newer.to_string();
     newer["version"] = json!("2.0.0");
-    newer["requires"]["engine"] = json!(">=2");
+    let newer_engine = ENGINE_API_VERSION + 1;
+    newer["requires"]["engine"] = json!(format!(">={newer_engine}"));
     let newer = newer.to_string();
     let flows = load(&[(SAMPLE, &sample), (SAMPLE, &newer)]);
     let refused = wf
@@ -386,7 +454,10 @@ fn a_version_this_engine_cannot_run_turns_the_flow_off_and_says_which() {
     assert_eq!(off[0]["flowVersion"], "2.0.0");
     assert_eq!(
         off[0]["reason"],
-        "sample.repos.scan 2.0.0 needs engine >=2; this engine is 1"
+        format!(
+            "sample.repos.scan 2.0.0 needs engine >={newer_engine}; this engine is \
+             {ENGINE_API_VERSION}"
+        )
     );
 }
 
@@ -584,7 +655,7 @@ fn every_outcome_a_step_gives_is_one_its_primitive_lists() {
     let mut check = |out: &serde_json::Value| {
         assert_eq!(out["status"], "completed", "{out}");
         for (stage_id, p) in &steps {
-            let said = out["outputs"][stage_id]["outcome"].as_str().unwrap();
+            let said = out["steps"][stage_id]["outcome"].as_str().unwrap();
             assert!(p.outcomes.contains(&said), "{} gave {said}: {out}", p.id);
             given.insert((p.id, said.to_owned()));
         }
@@ -631,8 +702,8 @@ fn a_search_that_stops_at_a_limit_says_which_and_never_counts_as_recent() {
         wf.set_shared_flows(load(&[(SAMPLE, &sample_searching(limit, 0))]));
         let first = run(&wf, "project-opened");
         assert_eq!(first["status"], "completed", "{first}");
-        assert_eq!(first["outputs"]["find"]["limited"], said, "{first}");
-        assert_eq!(first["outputs"]["report"]["outcome"], outcome::LIMITED);
+        assert_eq!(first["steps"]["find"]["limited"], said, "{first}");
+        assert_eq!(first["steps"]["report"]["outcome"], outcome::LIMITED);
         assert_eq!(h.events_of(REPOS_EVENT)[0]["outcome"], outcome::LIMITED);
         assert_eq!(h.events_of(REPOS_EVENT)[0]["limited"], said);
         // The next open searches again at once, though the flow skips after a recent run.
@@ -764,11 +835,11 @@ fn a_run_finishes_on_the_version_it_started_with_when_the_flows_are_swapped() {
     let done = run(&wf, "person-request");
     assert_eq!(done["workflow_id"], first["workflow_id"]);
     assert_eq!(done["status"], "completed", "{done}");
-    assert!(done["outputs"]["report"].is_object(), "{done}");
+    assert!(done["steps"]["report"].is_object(), "{done}");
     // The next run is the new version's.
     let after = run(&wf, "person-request");
     assert_ne!(after["workflow_id"], first["workflow_id"]);
-    assert!(after["outputs"]["tell"].is_object(), "{after}");
+    assert!(after["steps"]["tell"].is_object(), "{after}");
     let calls = registry.calls.lock().unwrap();
     let seen: Vec<_> = calls
         .iter()
@@ -824,7 +895,7 @@ fn only_triggers_the_flow_declares_start_it_with_their_rules() {
         (&*provided, "no.such.flow"),
         (&off, "broken.flow"),
     ] {
-        for name in [json!("chat-request"), json!("project-opend")] {
+        for name in [json!("future-trigger"), json!("project-opend")] {
             let refused = start_in(flows, flow_id, name.clone()).unwrap_err();
             assert_eq!(
                 refused.message, "nothing fires that trigger",
@@ -889,7 +960,7 @@ fn without_a_registry_the_run_says_it_recorded_nothing() {
     let wf = plain(&h);
     wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
     let out = run(&wf, "project-added");
-    assert_eq!(out["outputs"]["report"]["reason"], "no_registry", "{out}");
+    assert_eq!(out["steps"]["report"]["reason"], "no_registry", "{out}");
     let report = &h.events_of(REPOS_EVENT)[0];
     assert_eq!(report["outcome"], "failed");
     assert_eq!(report["reason"], "no_registry");
@@ -915,8 +986,8 @@ fn reason_when(h: &Harness, later: Option<PathBuf>) -> serde_json::Value {
     let event = h.events_of(REPOS_EVENT).pop().unwrap();
     assert_eq!(event["outcome"], "failed", "{event}");
     assert_eq!(event["found"], 0);
-    assert_eq!(out["outputs"]["report"]["outcome"], "failed", "{out}");
-    assert_eq!(out["outputs"]["report"]["reason"], event["reason"]);
+    assert_eq!(out["steps"]["report"]["outcome"], "failed", "{out}");
+    assert_eq!(out["steps"]["report"]["reason"], event["reason"]);
     event["reason"].clone()
 }
 

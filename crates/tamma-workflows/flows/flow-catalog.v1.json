@@ -157,6 +157,204 @@
     },
     {
       "callable": true,
+      "description": "Reads the question text and decides which live sources and sections apply. Changes nothing.",
+      "floors": [],
+      "group": {
+        "id": "code-read",
+        "title": "Reading files, data, the web and connected tools"
+      },
+      "id": "status.classify",
+      "inputs": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "fs.read",
+      "mutating": false,
+      "outcomes": [],
+      "roles": [],
+      "title": "Classify the status question"
+    },
+    {
+      "callable": true,
+      "description": "Reads Tamma's own live records (tasks, runs, events, notes and linked issues) within the row limits given. Changes nothing.",
+      "floors": [
+        {
+          "max": 200,
+          "param": "task_rows"
+        },
+        {
+          "max": 200,
+          "param": "run_rows"
+        },
+        {
+          "max": 300,
+          "param": "event_rows"
+        },
+        {
+          "max": 50,
+          "param": "note_rows"
+        },
+        {
+          "max": 100,
+          "param": "link_rows"
+        }
+      ],
+      "group": {
+        "id": "code-read",
+        "title": "Reading files, data, the web and connected tools"
+      },
+      "id": "status.gather",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "event_rows": {
+            "description": "Most recent event rows read from the project store.",
+            "maximum": 300,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "link_rows": {
+            "description": "Most linked issue or pull request rows read for the project.",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "note_rows": {
+            "description": "Most recent thread notes read for the project.",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "run_rows": {
+            "description": "Most workflow run rows read from the project store, newest first.",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "task_rows": {
+            "description": "Most task rows read from the project store, newest first.",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_rows",
+          "run_rows",
+          "event_rows",
+          "note_rows",
+          "link_rows"
+        ],
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "fs.read",
+      "mutating": false,
+      "outcomes": [],
+      "roles": [],
+      "title": "Gather the live sources"
+    },
+    {
+      "callable": true,
+      "description": "Compares the gathered live records against older docs or labels so live runtime state wins. Changes nothing.",
+      "floors": [],
+      "group": {
+        "id": "code-read",
+        "title": "Reading files, data, the web and connected tools"
+      },
+      "id": "status.reconcile",
+      "inputs": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "fs.read",
+      "mutating": false,
+      "outcomes": [],
+      "roles": [],
+      "title": "Reconcile the sources"
+    },
+    {
+      "callable": true,
+      "description": "Builds the status reply from the reconciled sources, checking every claim against a source read in this run. Changes nothing.",
+      "floors": [
+        {
+          "max": 2,
+          "param": "max_gather_loops"
+        },
+        {
+          "max": 12,
+          "param": "max_claims_per_section"
+        },
+        {
+          "max": 300,
+          "param": "max_claim_chars"
+        }
+      ],
+      "group": {
+        "id": "code-read",
+        "title": "Reading files, data, the web and connected tools"
+      },
+      "id": "status.answer",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "max_claim_chars": {
+            "description": "Longest single claim line in characters, after redaction.",
+            "maximum": 300,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_claims_per_section": {
+            "description": "Most claims listed in each section of the reply.",
+            "maximum": 12,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_gather_loops": {
+            "description": "Most times the answer step may send the run back to gather more sources.",
+            "maximum": 2,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_gather_loops",
+          "max_claims_per_section",
+          "max_claim_chars"
+        ],
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "fs.read",
+      "mutating": false,
+      "outcomes": [],
+      "roles": [],
+      "title": "Answer from the sources"
+    },
+    {
+      "callable": true,
+      "description": "Flags stale status sources and proposes any needed updates through each edit's own approval gate.",
+      "floors": [],
+      "group": {
+        "id": "code-read",
+        "title": "Reading files, data, the web and connected tools"
+      },
+      "id": "status.fix_stale",
+      "inputs": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "level": 0,
+      "matrix_action": "fs.read",
+      "mutating": false,
+      "outcomes": [],
+      "roles": [],
+      "title": "Fix or flag the stale sources"
+    },
+    {
+      "callable": true,
       "description": "Looks up the checkout already registered for this run or thread, and says which of the project's repositories a child thread may work in. Changes nothing.",
       "floors": [],
       "group": {
@@ -313,18 +511,6 @@
       "level": 0,
       "mutating": false,
       "title": "Start a tool server you added"
-    },
-    {
-      "callable": false,
-      "description": "Read or search files inside the project folder.",
-      "group": {
-        "id": "code-read",
-        "title": "Reading files, data, the web and connected tools"
-      },
-      "id": "fs.read",
-      "level": 0,
-      "mutating": false,
-      "title": "Read project files"
     },
     {
       "callable": false,
@@ -4663,20 +4849,30 @@
   "definitionFormat": 1,
   "engine": {
     "baseline": 1,
-    "current": 1,
+    "current": 2,
     "features": {
       "action:repos.find": 1,
       "action:repos.record": 1,
       "action:repos.report": 1,
+      "action:status.answer": 2,
+      "action:status.classify": 2,
+      "action:status.fix_stale": 2,
+      "action:status.gather": 2,
+      "action:status.reconcile": 2,
       "action:worktree.create": 1,
       "action:worktree.reuse": 1,
       "action:worktree.status": 1,
+      "field:deliverable": 2,
+      "field:needs_project_folder": 2,
       "kind:action": 1,
+      "trigger:chat-request": 2,
+      "trigger:overview-request": 2,
       "trigger:person-request": 1,
       "trigger:project-added": 1,
       "trigger:project-opened": 1,
       "trigger:thread-checkout": 1,
-      "trigger:workflow-checkout": 1
+      "trigger:workflow-checkout": 1,
+      "trigger_option:each_start_runs": 2
     }
   },
   "flowFloors": [],
@@ -4723,6 +4919,14 @@
     {
       "id": "thread-checkout",
       "title": "A thread's checkout is made"
+    },
+    {
+      "id": "chat-request",
+      "title": "A status question was asked in chat"
+    },
+    {
+      "id": "overview-request",
+      "title": "The project overview asked for status"
     }
   ],
   "version": 1

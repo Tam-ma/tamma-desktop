@@ -648,9 +648,9 @@ fn an_unknown_triggers_outcomes_are_not_looked_at_so_its_name_is_never_shown() {
 
 #[test]
 fn a_well_formed_trigger_nothing_fires_is_refused_by_both() {
-    let known =
-        "one of project-added, project-opened, person-request, workflow-checkout, thread-checkout";
-    for name in ["project-opend", "chat-request"] {
+    let known = "one of project-added, project-opened, person-request, workflow-checkout, \
+                 thread-checkout, chat-request, overview-request";
+    for name in ["project-opend", "future-trigger"] {
         let mut bad = sample("sample.one", "1.0.0");
         bad["triggers"] = json!({"person-request": {}, name: {}});
         let dir = tempfile::tempdir().unwrap();
@@ -680,7 +680,9 @@ fn a_well_formed_trigger_nothing_fires_is_refused_by_both() {
             "project-opened",
             "person-request",
             "workflow-checkout",
-            "thread-checkout"
+            "thread-checkout",
+            "chat-request",
+            "overview-request"
         ]
     );
 }
@@ -1013,6 +1015,54 @@ fn the_bump_a_change_needs() {
             &with(&|d| d["requires"]["flows"] = json!({"sample.two": "^1.0"}))
         ),
         Bump::Minor
+    );
+
+    // Engine-2 contract fields: deliverable, needs_project_folder, each_start_runs.
+    let with_deliv = with(&|d| {
+        d["requires"]["engine"] = json!(">=2");
+        d["deliverable"] = json!("report");
+    });
+    assert_eq!(needed_bump(&o, &with_deliv), Bump::Minor);
+    // Changing or removing deliverable alters the run's output shape -> Major.
+    let deliv_changed = with(&|d| {
+        d["requires"]["engine"] = json!(">=2");
+        d["deliverable"] = json!("find");
+    });
+    assert_eq!(needed_bump(&with_deliv, &deliv_changed), Bump::Major);
+    let deliv_removed = with(&|d| {
+        d["requires"]["engine"] = json!(">=2");
+    });
+    assert_eq!(needed_bump(&with_deliv, &deliv_removed), Bump::Major);
+
+    // Relaxing needs_project_folder (true -> false) is Minor; tightening (false -> true) is Major.
+    let no_folder = with(&|d| {
+        d["requires"]["engine"] = json!(">=2");
+        d["needs_project_folder"] = json!(false);
+    });
+    assert_eq!(needed_bump(&o, &no_folder), Bump::Minor);
+    assert_eq!(needed_bump(&no_folder, &deliv_removed), Bump::Major);
+
+    // Changing each_start_runs on a kept trigger alters concurrency semantics -> Major.
+    let each_start = with(&|d| {
+        d["requires"]["engine"] = json!(">=2");
+        d["triggers"]["person-request"] = json!({"each_start_runs": true});
+    });
+    assert_eq!(needed_bump(&deliv_removed, &each_start), Bump::Major);
+    assert_eq!(needed_bump(&each_start, &deliv_removed), Bump::Major);
+}
+
+#[test]
+fn each_start_runs_false_still_requires_engine_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = sample("sample.one", "1.0.0");
+    doc["requires"]["engine"] = json!(">=1");
+    doc["triggers"]["person-request"] = json!({"each_start_runs": false});
+    write(dir.path(), "sample.one", "1.0.0", &doc);
+    let report = run(&[dir.path()], &[]);
+    let f = only(&report);
+    assert_eq!(
+        (f.code, f.needs.as_deref()),
+        ("engine_too_low", Some(">=2"))
     );
 }
 
