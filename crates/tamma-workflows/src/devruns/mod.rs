@@ -202,6 +202,11 @@ pub struct StepMeta {
     /// When `Some`, this step is a `git_action` call (e.g. `"commit"` / `"commit_work_in_progress"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_action: Option<String>,
+    /// True when this step is a `file_issue` / `tracker_action("file_issue")` call (persisted so
+    /// a restart on a custom stage name like `file_debt` never falls through to model execution
+    /// and approval waits remain bound to the filing).
+    #[serde(default)]
+    pub is_file_issue: bool,
 }
 
 /// What the client does next.

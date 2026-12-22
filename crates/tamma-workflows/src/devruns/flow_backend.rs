@@ -150,6 +150,7 @@ impl DeclarativeFlowBackend {
                         reuse_session: *reuse_session && !*review,
                         verify_checks: None,
                         git_action: None,
+                        is_file_issue: false,
                     }),
                 })
             }
@@ -183,6 +184,7 @@ impl DeclarativeFlowBackend {
                         reuse_session: false,
                         verify_checks: Some(checks),
                         git_action: None,
+                        is_file_issue: false,
                     }),
                 })
             }

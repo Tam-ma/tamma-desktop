@@ -1748,6 +1748,7 @@ impl Workflows {
                             let step_meta =
                                 step_data.as_ref().and_then(|d| d.facts.step_meta.clone());
                             let has_file_issue = row.stage == super::file_issue::STAGE
+                                || step_meta.as_ref().is_some_and(|m| m.is_file_issue)
                                 || lock(&self.dev_file_issues).contains_key(&row.run_id);
                             let step = if has_file_issue {
                                 self.devrun_file_issue(&row).map(Some)
@@ -4084,7 +4085,7 @@ impl Workflows {
                 if worktree_changed {
                     facts.verify_cache = None;
                     receipt.worktree_changed = true;
-                    receipt.ui_changed = super::worktree_floors::has_ui_changes(&changed_files);
+                    receipt.ui_changed |= super::worktree_floors::has_ui_changes(&changed_files);
                 }
                 if let Some(err) = turn_err {
                     receipt.status = Status::Failed;
@@ -7429,7 +7430,13 @@ impl Workflows {
                     }
                     // The person approves the filing this computer holds: the question names
                     // that call, not the server's text.
-                    if super::file_issue::is_approval_wait(&w) {
+                    let step_is_file_issue = data
+                        .facts
+                        .step_meta
+                        .as_ref()
+                        .is_some_and(|m| m.is_file_issue)
+                        || data.facts.file_issue_asked.is_some();
+                    if super::file_issue::is_approval_wait_for(&w, step_is_file_issue) {
                         if let Some(call) = lock(&self.dev_file_issues).get(&row.run_id) {
                             w.question = call.approval_question();
                         }
@@ -7526,9 +7533,18 @@ impl Workflows {
                                 );
                                 let shown_msg_id = thread_note(tx, &row, &chat_note, &now)?;
                                 if let Some(mid) = shown_msg_id.as_deref() {
-                                    let approval_key = super::file_issue::is_approval_wait(wait_ref)
-                                        .then_some(data.facts.file_issue_asked.as_deref())
-                                        .flatten();
+                                    let step_is_file_issue = data
+                                        .facts
+                                        .step_meta
+                                        .as_ref()
+                                        .is_some_and(|m| m.is_file_issue)
+                                        || data.facts.file_issue_asked.is_some();
+                                    let approval_key = super::file_issue::is_approval_wait_for(
+                                        wait_ref,
+                                        step_is_file_issue,
+                                    )
+                                    .then_some(data.facts.file_issue_asked.as_deref())
+                                    .flatten();
                                     crate::orc::asks::record_wait_shown(
                                         tx,
                                         crate::orc::asks::DEVRUN,
@@ -7985,13 +8001,22 @@ impl Workflows {
                     serde_json::to_string(&state).map_err(|e| WorkflowError::invalid(e.to_string()))?,
                 );
             }
-            if super::file_issue::is_approval_wait(&wait) && choice == super::file_issue::CHOICE_APPROVE {
+            let run_facts = store::data(tx, &p.run_id)?;
+            let step_is_file_issue = run_facts
+                .facts
+                .step_meta
+                .as_ref()
+                .is_some_and(|m| m.is_file_issue)
+                || run_facts.facts.file_issue_asked.is_some();
+            if super::file_issue::is_approval_wait_for(&wait, step_is_file_issue)
+                && choice == super::file_issue::CHOICE_APPROVE
+            {
                 // The person's approval of a filing is recorded here, on this computer: it is
                 // what lets the step the server sends again file the issue.
                 if by_orchestrator {
                     return Err(WorkflowError::invalid("Only the person can approve filing this issue: give it to them with workflow.ask_person."));
                 }
-                let mut d = store::data(tx, &p.run_id)?;
+                let mut d = run_facts;
                 d.facts.file_issue_approved = d.facts.file_issue_asked.clone();
                 store::save_facts(tx, &p.run_id, &d.facts)?;
             }
@@ -8020,8 +8045,10 @@ impl Workflows {
             }
             let mut person_words = None;
             if let Some(msg_id) = person_message_id {
-                let (intent, required_key) = if super::file_issue::is_approval_wait(&wait)
-                    && choice == super::file_issue::CHOICE_APPROVE
+                let (intent, required_key) = if super::file_issue::is_approval_wait_for(
+                    &wait,
+                    step_is_file_issue,
+                ) && choice == super::file_issue::CHOICE_APPROVE
                 {
                     let key = store::data(tx, &p.run_id)?
                         .facts
@@ -8033,7 +8060,7 @@ impl Workflows {
                             )
                         })?;
                     (crate::orc::asks::PersonReplyIntent::FileIssueApprove, Some(key))
-                } else if super::file_issue::is_approval_wait(&wait)
+                } else if super::file_issue::is_approval_wait_for(&wait, step_is_file_issue)
                     && choice == super::file_issue::CHOICE_SKIP
                 {
                     (crate::orc::asks::PersonReplyIntent::FileIssueSkip, None)
@@ -8290,13 +8317,14 @@ impl Workflows {
         let chat_note = crate::orc::asks::format_wait_chat_note(note, wait, include_body);
         let shown_msg_id = thread_note(tx, &row, &chat_note, now)?;
         if let Some(mid) = shown_msg_id.as_deref() {
-            let approval_key = super::file_issue::is_approval_wait(wait)
-                .then(|| {
-                    store::data(tx, run_id)
-                        .ok()
-                        .and_then(|d| d.facts.file_issue_asked)
-                })
-                .flatten();
+            let approval_key = store::data(tx, run_id).ok().and_then(|d| {
+                let step_is_file_issue =
+                    d.facts.step_meta.as_ref().is_some_and(|m| m.is_file_issue)
+                        || d.facts.file_issue_asked.is_some();
+                super::file_issue::is_approval_wait_for(wait, step_is_file_issue)
+                    .then_some(d.facts.file_issue_asked)
+                    .flatten()
+            });
             crate::orc::asks::record_wait_shown(
                 tx,
                 crate::orc::asks::DEVRUN,

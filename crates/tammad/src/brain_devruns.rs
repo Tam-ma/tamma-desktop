@@ -284,13 +284,16 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
                     _ => {}
                 }
             }
+            let is_file_issue = file_issue.is_some();
             let declarative = verify_checks.is_some()
                 || git_action.is_some()
+                || is_file_issue
                 || has_provider_turn
                 || is_review_vote
                 || is_semver_v2_or_higher(&step.workflow_version);
             let read_only = is_review_vote
                 || verify_checks.is_some()
+                || is_file_issue
                 || (has_provider_turn && !provider_turn_allows_write);
             DevDecision::Execute {
                 stage_id: step.stage_id.clone(),
@@ -308,9 +311,10 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
                     reads_stages: step.reads_stages.clone(),
                     is_review: is_review_vote,
                     read_only,
-                    reuse_session: !is_review_vote && verify_checks.is_none(),
+                    reuse_session: !is_review_vote && verify_checks.is_none() && !is_file_issue,
                     verify_checks,
                     git_action,
+                    is_file_issue,
                 }),
             }
         }
@@ -1377,12 +1381,19 @@ mod tests {
         match file_step {
             DevDecision::Execute {
                 file_issue: Some(issue),
+                step_meta: Some(meta),
                 ..
             } => {
                 assert_eq!(issue.title, "Follow-up cleanup");
                 assert_eq!(issue.kind, "tech-debt");
+                assert!(
+                    meta.is_file_issue,
+                    "custom tracker_action file_issue stage must persist is_file_issue=true"
+                );
             }
-            other => panic!("expected tracker_action file_issue, got {other:?}"),
+            other => panic!(
+                "expected tracker_action file_issue with is_file_issue StepMeta, got {other:?}"
+            ),
         }
         let bad_tracker = decision(make_decision(
             "other_tracker",
