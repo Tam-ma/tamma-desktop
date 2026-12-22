@@ -1098,8 +1098,8 @@ pub enum AiRunAction {
         /// Read the answer text from stdin.
         #[arg(long)]
         answer_stdin: bool,
-        /// Record the answer as given by an automation (`auto`) instead of a person (`user`).
-        #[arg(long, value_enum, default_value_t = AnsweredByArg::User)]
+        /// Record who answered: `user` (a person) or `auto` (an automation). Required.
+        #[arg(long, value_enum)]
         answered_by: AnsweredByArg,
     },
     /// Every Fast-decisions (Jev) call of a run: point, mode, answer (ids and probabilities

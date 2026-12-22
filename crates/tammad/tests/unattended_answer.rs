@@ -15,7 +15,7 @@ use tamma_core::{CommandId, StateRoot};
 use tammad::{Client, CODE_AGENT_FORBIDDEN, CODE_USER_SESSION_REQUIRED};
 
 fn answer() -> Value {
-    json!({"run_id": "run-1", "wait_id": "wait-1", "choice": "approve"})
+    json!({"run_id": "run-1", "wait_id": "wait-1", "choice": "approve", "answered_by": "user"})
 }
 
 /// A tool approval, a workflow gate and a start proposal that do not exist: the gate decides

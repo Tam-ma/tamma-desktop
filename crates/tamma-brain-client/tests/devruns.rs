@@ -336,7 +336,13 @@ async fn the_needs_debug_retry_answers_with_a_root_cause_hash_only() {
         "root cause document sha256:abc",
     ] {
         let err = svc
-            .devrun_respond(&waiting.run_token, &wait.wait_id, "retry", Some(bad), true)
+            .devrun_respond(
+                &waiting.run_token,
+                &wait.wait_id,
+                "retry",
+                Some(bad),
+                tamma_brain_client::protocol::AnsweredBy::Auto,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, BrainClientError::Invalid(_)), "{err:?}");
@@ -349,7 +355,7 @@ async fn the_needs_debug_retry_answers_with_a_root_cause_hash_only() {
             &wait.wait_id,
             "retry",
             Some(&answer),
-            true,
+            tamma_brain_client::protocol::AnsweredBy::Auto,
         )
         .await
         .unwrap();

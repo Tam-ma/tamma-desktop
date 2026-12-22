@@ -140,7 +140,7 @@ impl DevPolicy for CodingPolicy {
         now_ms: u64,
     ) -> (String, Value) {
         let a = local_coding()
-            .respond(state, wait_id, choice, answer, now_ms as i64)
+            .respond(state, wait_id, choice, answer, None, now_ms as i64)
             .unwrap();
         (a.token, wire(a.decision))
     }

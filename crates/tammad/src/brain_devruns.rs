@@ -284,15 +284,14 @@ impl DevBackend for BrainDev {
         wait_id: &str,
         choice: &str,
         answer: Option<&str>,
+        answered_by: Option<&str>,
         _: i64,
     ) -> Result<DevAdvance> {
-        match self.block(self.service.devrun_respond(
-            token,
-            wait_id,
-            choice,
-            answer,
-            answer.is_some(),
-        )) {
+        let by = crate::brain_requirements::wire_answered_by(answered_by);
+        match self.block(
+            self.service
+                .devrun_respond(token, wait_id, choice, answer, by),
+        ) {
             Ok(r) => Ok(advance(r)),
             Err(e) => refused(token, e),
         }
@@ -944,7 +943,14 @@ mod tests {
                 .find(|option| option.id == choice)
                 .unwrap();
             let result = backend
-                .respond(&next.token, &wait.wait_id, &offered.id, None, 0)
+                .respond(
+                    &next.token,
+                    &wait.wait_id,
+                    &offered.id,
+                    None,
+                    Some("person"),
+                    0,
+                )
                 .unwrap();
             let active = backend.active(Some(&ctx.thread_id)).unwrap().unwrap();
             if choice == "approve" {
@@ -958,6 +964,59 @@ mod tests {
                 );
                 assert!(active.is_empty());
             }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn devrun_respond_sends_auto_for_orchestrator_without_note_and_user_for_person() {
+        use tamma_workflows::devruns::receipt::ActionOutcome;
+        let (_dir, exec, service) = connected(End::Cancel).await;
+        let backend = BrainDev {
+            kind: Kind::Coding,
+            service,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        for (idx, (local_by, expected_wire)) in [
+            (Some("orchestrator"), "auto"),
+            (Some("debug_handoff"), "auto"),
+            (None, "auto"),
+            (Some("person"), "user"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ctx = RunContext {
+                device_id: String::new(),
+                thread_id: format!("thread-by-{idx}"),
+                project_id: Some("billing".into()),
+                request_id: None,
+                origin: "chat".into(),
+            };
+            let run = backend
+                .start(&format!("run-by-{idx}"), &ctx, &StartSpec::default(), 0)
+                .unwrap();
+            let mut receipt = StepReceipt::succeeded();
+            receipt.action_outcome = Some(ActionOutcome::NeedsApproval);
+            let next = backend
+                .next_step(&run.token, 1, "design", &receipt, 0)
+                .unwrap();
+            let DevDecision::Await(wait) = next.decision else {
+                panic!("expected design approval")
+            };
+            backend
+                .respond(&next.token, &wait.wait_id, "approve", None, local_by, 0)
+                .unwrap();
+            let (_, body) = exec
+                .mock
+                .requests()
+                .into_iter()
+                .rfind(|(p, _)| p == "/v1/workflows/respond")
+                .unwrap();
+            assert!(body["answer"].is_null(), "{body}");
+            assert_eq!(
+                body["answered_by"], expected_wire,
+                "local answered_by={local_by:?} must send wire answered_by={expected_wire}: {body}"
+            );
         }
     }
 
