@@ -1250,7 +1250,7 @@ Return a JSON object with:
                 }
             }
             Ok((tamma_git::BranchSyncOutcome::Conflict { .. }, _)) => {
-                delivery.approved = false;
+                delivery.invalidate_verification();
                 CallOutcome {
                     status: CallStatus::Blocked,
                     changed: Some(false),
@@ -1259,7 +1259,9 @@ Return a JSON object with:
                 }
             }
             Err(e) => {
-                delivery.approved = false;
+                // `cloud_sync` may have moved HEAD before persistence failed, so fail closed and
+                // invalidate all verification state alongside approval.
+                delivery.invalidate_verification();
                 // The merge would bring in a secret file: stopped before it started.
                 if e.is_blocked_secret() {
                     return CallOutcome {
