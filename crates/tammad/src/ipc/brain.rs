@@ -485,27 +485,10 @@ fn cached_catalog_roles(brain: &BrainService, workflow_id: &str) -> Option<Vec<S
     (!roles.is_empty()).then_some(roles)
 }
 
-/// Derives the remote `client_request_id` for a `brain.run.start` attempt. Attempt 0 keeps the
-/// caller's exact value; retries after a gate-cancelled attempt append `:g{attempt}` (hashing
-/// the base if needed to stay within the 128-char wire limit) so an idempotent Brain server
-/// starts a fresh run instead of replaying the cancelled one.
-fn remote_client_request_id(
-    base: Option<&str>,
-    workflow_id: &str,
-    gate_attempts: u64,
-) -> Option<String> {
-    if gate_attempts == 0 {
-        return base.map(str::to_owned);
-    }
-    let seed = base.filter(|s| !s.is_empty()).unwrap_or(workflow_id);
-    let suffix = format!(":g{gate_attempts}");
-    if seed.len() + suffix.len() <= 128 {
-        Some(format!("{seed}{suffix}"))
-    } else {
-        let hash = tamma_brain_client::device::sha256_hex(seed.as_bytes());
-        Some(format!("{}{suffix}", &hash[..32]))
-    }
-}
+/// Reserved prefix for daemon-generated retry `client_request_id`s after a pre-drive gate
+/// cancels an earlier remote attempt. Caller-supplied ids may not use this prefix so a retry
+/// can never collide with an unrelated request on an idempotent Brain server.
+const RESERVED_GATE_RETRY_PREFIX: &str = "tamma-gate-";
 
 /// Starts a `brain.run.start` request as a real `tamma-ai.<playbook>` workflow row so every
 /// playbook run gets managed worktree isolation, local step outputs, and standard completion
@@ -525,6 +508,14 @@ async fn start_brain_workflow_run(
     if !tamma_workflows::engine::is_valid_cloud_playbook_id(&playbook) {
         return Err(BrainClientError::Invalid(
             "workflow_id must be a server-side playbook id (1-128 of A-Z a-z 0-9 - _ . :)".into(),
+        ));
+    }
+    if p.client_request_id
+        .as_deref()
+        .is_some_and(|cid| cid.starts_with(RESERVED_GATE_RETRY_PREFIX))
+    {
+        return Err(BrainClientError::Invalid(
+            "client_request_id cannot use the reserved `tamma-gate-` prefix".into(),
         ));
     }
     // Scrub and validate the issue request BEFORE creating any persistent workflow row so raw
@@ -576,23 +567,21 @@ async fn start_brain_workflow_run(
             repo_path: repo_path.as_deref(),
             brief: &brief,
             issue_title: scrubbed_title.trim(),
-            issue_summary: scrubbed_summary.trim(),
+            issue_summary: &scrubbed_summary,
             issue_labels: &scrubbed_labels,
             person,
             client_request_id: p.client_request_id.as_deref(),
             seat_scope: seat_scope.as_deref(),
         })
         .map_err(|e| BrainClientError::Local(e.message))?;
-    let gate_attempts = wf
+    if let Some(retry_cid) = wf
         .outputs
         .get("cloud_binding")
-        .and_then(|b| b["gate_attempts"].as_u64())
-        .unwrap_or(0);
-    p.client_request_id = remote_client_request_id(
-        p.client_request_id.as_deref(),
-        &wf.workflow_id,
-        gate_attempts,
-    );
+        .and_then(|b| b["retry_request_id"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        p.client_request_id = Some(retry_cid.to_owned());
+    }
     let exec = Arc::new(crate::brain_exec::DaemonExecutor::new(
         state.providers.clone(),
         repo_path,

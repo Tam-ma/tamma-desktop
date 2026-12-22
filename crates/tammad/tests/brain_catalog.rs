@@ -1495,9 +1495,75 @@ async fn confirmation_retry_avoids_cancelled_replay_structured_digest_and_reserv
         "reusing client_request_id with shifted title/summary boundary must fail: {shifted_boundary}"
     );
 
-    // Confirm the test command, then retry with the EXACT same `client_request_id`.
-    // Must send `req-gate-replay:g1` to the server, obtain a fresh run_id, and execute step 1!
+    // Whitespace-only difference in `issue.summary` must also conflict (service sends untrimmed summary).
+    let summary_ws = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "pinned-override",
+                "client_request_id": "req-gate-replay",
+                "issue": {
+                    "title": "alpha",
+                    "summary": "  beta  ",
+                    "labels": ["sec"],
+                },
+                "wait": true,
+                "person": false,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        summary_ws.to_string().contains("different")
+            || summary_ws.to_string().contains("conflict")
+            || summary_ws.to_string().contains("already"),
+        "reusing client_request_id with different summary whitespace must fail: {summary_ws}"
+    );
+
+    // Caller-supplied `req-gate-replay:g1` is an unrelated run on the idempotent server; the
+    // retry of `req-gate-replay` must use the reserved `tamma-gate-` namespace and never collide.
+    let reserved_prefix_err = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "pinned-override",
+                "client_request_id": "tamma-gate-caller-spoof",
+                "issue": {"title": "spoof"},
+                "wait": true,
+                "person": false,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        reserved_prefix_err.to_string().contains("reserved"),
+        "caller must not use reserved `tamma-gate-` prefix: {reserved_prefix_err}"
+    );
+
+    // Confirm the test command, seed an unrelated run under caller-supplied `req-gate-replay:g1`,
+    // then retry `req-gate-replay`. Must use `tamma-gate-…-g1` and start its own fresh run!
     common::confirm_test_command(&mut c, &repo, &["git", "diff", "--check"]).await;
+    factory
+        .account("ranked")
+        .next_interactive_turn(InteractiveTurn {
+            text_after: "Unrelated caller run under req-gate-replay:g1.".into(),
+            ..Default::default()
+        });
+    let unrelated = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "pinned-override",
+                "client_request_id": "req-gate-replay:g1",
+                "issue": {"title": "unrelated"},
+                "wait": true,
+                "person": false,
+            }),
+        )
+        .await
+        .unwrap();
+    let unrelated_run_id = unrelated["run_id"].as_str().unwrap().to_owned();
+
     factory
         .account("ranked")
         .next_interactive_turn(InteractiveTurn {
@@ -1521,6 +1587,11 @@ async fn confirmation_retry_avoids_cancelled_replay_structured_digest_and_reserv
         )
         .await
         .unwrap();
+    assert_ne!(
+        retried["run_id"].as_str().unwrap(),
+        unrelated_run_id,
+        "retry must never collide with unrelated caller id `req-gate-replay:g1`"
+    );
     assert_eq!(retried["delivers_changes"], true, "{retried}");
     // Executed directive 1 (and then failed completion because no git changes landed, NOT cancelled!).
     assert_eq!(retried["status"], "not_done", "{retried}");
@@ -1536,8 +1607,10 @@ async fn confirmation_retry_avoids_cancelled_replay_structured_digest_and_reserv
         .collect();
     assert!(
         sent_cids.iter().any(|id| id == "req-gate-replay")
-            && sent_cids.iter().any(|id| id == "req-gate-replay:g1"),
-        "retry must use fresh remote client_request_id `:g1`: {sent_cids:?}"
+            && sent_cids
+                .iter()
+                .any(|id| id.starts_with("tamma-gate-") && id.ends_with("-g1")),
+        "retry must use reserved remote client_request_id `tamma-gate-…-g1`: {sent_cids:?}"
     );
 
     // --- 3: Cancelling a reserved-name playbook (`tamma-ai.completion_check`) still cancels remote run. ---

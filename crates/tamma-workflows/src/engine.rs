@@ -10007,9 +10007,10 @@ impl Workflows {
         })
     }
 
-    /// Increments the persisted `outputs.cloud_binding.gate_attempts` counter after a pre-drive
-    /// gate cancels a remote start attempt, so subsequent retries derive a fresh remote
-    /// `client_request_id` while local idempotency stays bound to the original workflow row.
+    /// Increments `outputs.cloud_binding.gate_attempts` and records a fresh reserved-namespace
+    /// `retry_request_id` (`tamma-gate-<uuid>-g<n>`) after a pre-drive gate cancels a remote
+    /// start attempt, so subsequent retries never replay the cancelled run and can never
+    /// collide with any caller-supplied `client_request_id`.
     pub fn bump_cloud_gate_attempt(&self, workflow_id: &str) -> Result<u64> {
         let now = self.now();
         self.tx(|tx| {
@@ -10026,6 +10027,10 @@ impl Workflows {
                 .unwrap_or(0)
                 .saturating_add(1);
             binding.insert("gate_attempts".into(), json!(next));
+            binding.insert(
+                "retry_request_id".into(),
+                json!(format!("tamma-gate-{}-g{next}", new_id())),
+            );
             outputs.insert("cloud_binding".into(), Value::Object(binding));
             tx.execute(
                 "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
