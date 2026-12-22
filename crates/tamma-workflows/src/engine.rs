@@ -3753,6 +3753,16 @@ impl Workflows {
                 return Ok(v);
             }
             if released == 0 {
+                let open = crate::orc::asks::open_person_questions(tx, &id)?;
+                if !open.is_empty() {
+                    return Ok(json!({
+                        "workflow_id": id,
+                        "already_with_person": true,
+                        "questions_given_to_person": 0,
+                        "message": "This question is already with the person. Wait for their reply in chat or on the card; when they reply in chat, pass their message_id to workflow.answer as person_message_id.",
+                        "open_questions": open,
+                    }));
+                }
                 return Err(WorkflowError::invalid(
                     "This run is not waiting on the Orchestrator's decision.",
                 ));

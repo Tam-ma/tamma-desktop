@@ -124,7 +124,7 @@ describe("requirements store", () => {
     await requirements.resume("shop");
     await requirements.connected("store-1:100");
     const resumes = () => sent.filter((o) => o.op === "requirements_resume");
-    expect(resumes()).toEqual([{ op: "requirements_resume" }, { op: "requirements_resume", project_id: "shop", thread_id: "orc:shop" }]);
+    expect(resumes()).toEqual([{ op: "requirements_resume" }, { op: "requirements_resume", project_id: "shop" }]);
     expect(requirements.inProject("shop").map((r) => r.runId)).toEqual(["req-1"]);
     expect(requirements.inProject("other")).toEqual([]);
     // A restarted tammad (new pid) is a new instance.
@@ -155,6 +155,30 @@ describe("requirements store", () => {
     }) as never);
     await requirements.refresh();
     expect(requirements.inProject("shop").map((r) => r.runId)).toEqual(["req-1"]);
+  });
+
+  it("includes waiting runs on flow sub-threads (wf-...) in the project thread immediately", async () => {
+    const flowSubthread = {
+      ...waiting,
+      run_id: "req-flow",
+      project_id: "shop",
+      thread_id: "wf-01a29de0-1234",
+      work_workflow_id: "wf-01a29de0-1234",
+      waiting_for_you: true,
+    };
+    const foreignThread = {
+      ...waiting,
+      run_id: "req-foreign",
+      project_id: "shop",
+      thread_id: "orc:elsewhere",
+    };
+    vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) => {
+      if (args.op.op === "requirements_list") return { runs: [flowSubthread, foreignThread] };
+      return { ...flowSubthread, questions: [], answers: [], held_messages: [] };
+    }) as never);
+    await requirements.refresh();
+    expect(requirements.inProject("shop").map((r) => r.runId)).toEqual(["req-flow"]);
+    expect(requirements.inProject("other")).toEqual([]);
   });
 
   it("sends trimmed answers with a command id, and nothing empty", async () => {

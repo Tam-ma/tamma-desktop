@@ -53,6 +53,7 @@ export interface RequirementsRun {
   runId: string;
   projectId: string;
   threadId: string;
+  workWorkflowId: string | null;
   /** `active`, `completed`, `escalated`, `halted` or `cancelled`. */
   status: string;
   stage: RequirementsStage;
@@ -128,10 +129,12 @@ export function normalizeRun(v: unknown): RequirementsRun | null {
   if (!ID_RE.test(runId) || !projectId) return null;
   const stage = s(o["stage"]);
   const title = sOrNull(o["title"]);
+  const work = sOrNull(o["work_workflow_id"]);
   return {
     runId,
     projectId,
     threadId: s(o["thread_id"]),
+    workWorkflowId: work && ID_RE.test(work) ? work : null,
     status: s(o["status"], "active"),
     stage: (STAGES.has(stage) ? stage : "assess") as RequirementsStage,
     round: n(o["round"]),
@@ -232,10 +235,27 @@ class RequirementsStore {
     return daemon.request("daemon_call", { op });
   }
 
+  /**
+   * Whether `r` belongs to `projectId`'s main thread: legacy `orc:<project>` runs, or flow
+   * sub-thread runs (`wf-...` / its `workWorkflowId`), mirroring Rust's `narrates_to_project`.
+   */
+  private belongsToProjectThread(r: RequirementsRun, projectId: string): boolean {
+    return (
+      r.threadId === `orc:${projectId}` ||
+      (r.workWorkflowId !== null && r.threadId === r.workWorkflowId) ||
+      r.threadId.startsWith("wf-")
+    );
+  }
+
   /** The runs a project's thread shows: open ones, and ended ones still holding a message. */
   inProject(projectId: string | null): RequirementsRun[] {
     if (!projectId) return [];
-    return this.runs.filter((r) => r.projectId === projectId && r.threadId === `orc:${projectId}` && (r.status === "active" || r.heldCount > 0));
+    return this.runs.filter(
+      (r) =>
+        r.projectId === projectId &&
+        this.belongsToProjectThread(r, projectId) &&
+        (r.status === "active" || r.heldCount > 0),
+    );
   }
 
   /** Reloads the open runs and the details already shown. */
@@ -276,7 +296,7 @@ class RequirementsStore {
     this.resumed.add(key);
     try {
       const op: DaemonOp = projectId
-        ? { op: "requirements_resume", project_id: projectId, thread_id: `orc:${projectId}` }
+        ? { op: "requirements_resume", project_id: projectId }
         : { op: "requirements_resume" };
       await this.call(op);
     } catch {
