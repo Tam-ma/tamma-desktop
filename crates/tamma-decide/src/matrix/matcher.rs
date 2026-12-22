@@ -16929,6 +16929,17 @@ fn classify_bash_segment_inner(
                     file_opt = Some(fp);
                     continue;
                 }
+                if !a.starts_with("--") {
+                    if let Some(pos) = a[1..].find('f') {
+                        let tail = &a[1 + pos + 1..];
+                        if tail.is_empty() {
+                            next_is_file = true;
+                        } else {
+                            file_opt = Some(tail);
+                        }
+                        continue;
+                    }
+                }
                 if matches!(
                     a,
                     "--blob" | "--default" | "--type" | "--comment" | "--url" | "--get-urlmatch"
@@ -16987,13 +16998,22 @@ fn classify_bash_segment_inner(
             }
         }
         if let Some(fp) = file_opt {
-            let mut rcls = classify_read(matrix, eff_ctx, fp, resolver);
-            if rcls.level > 1 {
+            if !is_read_query {
+                let mut ecls = classify_edit(matrix, eff_ctx, fp, resolver);
                 if stripped.elevated {
-                    rcls.elevated = true;
-                    rcls.traits.insert(ActionTrait::Elevated);
+                    ecls.elevated = true;
+                    ecls.traits.insert(ActionTrait::Elevated);
                 }
-                consider(rcls);
+                consider(ecls);
+            } else {
+                let mut rcls = classify_read(matrix, eff_ctx, fp, resolver);
+                if rcls.level > 1 {
+                    if stripped.elevated {
+                        rcls.elevated = true;
+                        rcls.traits.insert(ActionTrait::Elevated);
+                    }
+                    consider(rcls);
+                }
             }
         }
     }
@@ -17950,16 +17970,20 @@ fn classify_bash_segment_inner(
         best.net = Some(v.facts.clone());
     }
     best.target_actions_truncated |= any_segment_truncated || write_targets_truncated;
-    // Keep Phase A's `shell.run` / `shell.run.elevated` fallback whenever structural
-    // disqualification fired (e.g. untrusted `./gh` path, elevated wrapper, unsafe env) OR
-    // when a Phase B network-transfer command carries a program-executing option (`scp -o/-S/-F`,
-    // `ssh -o/-F`, `rsync -e/--rsh/--rsync-path`). Otherwise Phase B matching by basename alone
-    // would mask arbitrary program execution behind a single matrix action.
-    let phase_b_runs_program = phase_b_command_runs_program(raw_cmd0, argv);
+    // Keep Phase A's `shell.run` / `shell.run.elevated` fallback unless Phase B matched a known
+    // command without structural disqualification AND every option/word passes that command's
+    // fail-closed safe allowlist (`phase_b_command_is_option_safe`). Unknown commands, unknown
+    // options, `--`, and unquoted brace/dynamic expansions keep `shell.run`.
+    let phase_b_option_safe = phase_b_command_is_option_safe(
+        raw_cmd0,
+        argv,
+        stripped_unquoted,
+        stripped_unquoted_expands,
+    );
     let omit_phase_a_base = (phase_a_is_fallback
         && phase_b_command_matched
         && !structural_disqualified
-        && !phase_b_runs_program)
+        && phase_b_option_safe)
         || (!phase_a_is_fallback && phase_a_action_id == "fs.write" && has_write_dests);
     if !omit_phase_a_base
         && !all_segment_action_ids
@@ -21467,10 +21491,16 @@ fn infer_bash_facts(
                         .iter()
                         .skip(2)
                         .any(|a| is_git_config_global_or_system_flag(a.as_str()));
-                    let has_file_flag = argv
-                        .iter()
-                        .skip(2)
-                        .any(|a| matches!(a.as_str(), "-f" | "--file") || a.starts_with("--file="));
+                    let has_file_flag =
+                        argv.iter()
+                            .skip(2)
+                            .take_while(|a| a.as_str() != "--")
+                            .any(|a| {
+                                matches!(a.as_str(), "-f" | "--file")
+                                    || a.starts_with("--file=")
+                                    || (a.starts_with("-f") && a.len() > 2)
+                                    || (!a.starts_with("--") && short_flag_contains(a, 'f'))
+                            });
                     // Options only before `--`: after it `--local` is a value.
                     let is_local = argv
                         .iter()
@@ -22947,8 +22977,9 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
             if positional.len() >= 2 {
                 if let Some(dst) = positional.last() {
                     // Only route local destinations (not `host:path` or `scp://...`) through
-                    // `classify_edit`, keeping relative paths and Windows drive paths local.
-                    let is_windows_drive = dst.len() >= 2
+                    // `classify_edit`, keeping relative paths and (on Windows) drive paths local.
+                    let is_windows_drive = cfg!(windows)
+                        && dst.len() >= 2
                         && dst.as_bytes()[0].is_ascii_alphabetic()
                         && dst.as_bytes()[1] == b':';
                     let is_remote = dst.starts_with("scp://")
@@ -23014,7 +23045,8 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
             if positional.len() >= 2 {
                 if let Some(dst) = positional.last() {
                     // Only route local destinations (not `host:path` or `rsync://...`) through `classify_edit`.
-                    let is_windows_drive = dst.len() >= 2
+                    let is_windows_drive = cfg!(windows)
+                        && dst.len() >= 2
                         && dst.as_bytes()[0].is_ascii_alphabetic()
                         && dst.as_bytes()[1] == b':';
                     let is_remote = dst.starts_with("rsync://")
@@ -23594,90 +23626,413 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
     dests
 }
 
-/// True when a Phase B network/transfer command carries an option that runs an arbitrary local or
-/// remote program or reads an alternate config that can specify one (`scp -o`/`-S`/`-F`,
-/// `ssh -o`/`-F`, `rsync -e`/`--rsh`/`--rsync-path`).
-fn phase_b_command_runs_program(cmd0: &str, argv: &[String]) -> bool {
+/// Fail-closed option allowlist for Phase B (`level >= 85`) commands: returns `true` ONLY when
+/// `cmd0` has an explicit safe-option list and every flag/word in `argv` belongs to it, with no
+/// `--` sentinel, no unquoted brace/tilde/leading-`=` expansion, and no unquoted dynamic expansion.
+/// Anything unknown (including commands with no allowlist, such as `nc`) returns `false` so Phase A's
+/// `shell.run` stays in `target_action_ids`.
+fn phase_b_command_is_option_safe(
+    cmd0: &str,
+    argv: &[String],
+    unquoted: &[(bool, bool)],
+    unquoted_expands: &[bool],
+) -> bool {
+    match cmd0 {
+        "curl" => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"sSiILfv46gN",
+            b"XHdFAemwu",
+            &[
+                "--silent",
+                "--show-error",
+                "--include",
+                "--head",
+                "--location",
+                "--fail",
+                "--fail-with-body",
+                "--verbose",
+                "--ipv4",
+                "--ipv6",
+                "--compressed",
+                "--globoff",
+                "--no-buffer",
+                "--http1.1",
+                "--http2",
+            ],
+            &[
+                "--request",
+                "--header",
+                "--data",
+                "--data-raw",
+                "--data-binary",
+                "--data-urlencode",
+                "--json",
+                "--form",
+                "--user-agent",
+                "--referer",
+                "--max-time",
+                "--connect-timeout",
+                "--retry",
+                "--retry-delay",
+                "--write-out",
+                "--user",
+                "--url",
+            ],
+        )
+        .is_some(),
+        "wget" => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"qvS46",
+            b"TtU",
+            &[
+                "--quiet",
+                "--verbose",
+                "--server-response",
+                "--spider",
+                "--inet4-only",
+                "--inet6-only",
+                "--no-verbose",
+            ],
+            &[
+                "--post-data",
+                "--method",
+                "--body-data",
+                "--header",
+                "--timeout",
+                "--tries",
+                "--user-agent",
+            ],
+        )
+        .is_some(),
+        "scp" => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"rpqvC46B3OsT",
+            b"Plc",
+            &[],
+            &[],
+        )
+        .is_some(),
+        "rsync" => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"arvzqnPhcutpl46",
+            b"",
+            &[
+                "--archive",
+                "--recursive",
+                "--verbose",
+                "--compress",
+                "--quiet",
+                "--dry-run",
+                "--progress",
+                "--stats",
+                "--human-readable",
+                "--checksum",
+                "--update",
+                "--times",
+                "--perms",
+                "--links",
+            ],
+            &["--bwlimit", "--port", "--timeout", "--exclude", "--include"],
+        )
+        .is_some(),
+        "ngrok" => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"",
+            b"",
+            &[],
+            &[
+                "--domain",
+                "--region",
+                "--host-header",
+                "--basic-auth",
+                "--scheme",
+            ],
+        )
+        .is_some(),
+        "cloudflared" => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"",
+            b"",
+            &[],
+            &["--url", "--protocol"],
+        )
+        .is_some(),
+        "tailscale" => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"",
+            b"",
+            &["--bg", "--yes"],
+            &["--https", "--set-path"],
+        )
+        .is_some(),
+        "gh" => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"y",
+            b"Rbtmd",
+            &[
+                "--approve",
+                "--private",
+                "--public",
+                "--internal",
+                "--squash",
+                "--merge",
+                "--rebase",
+                "--delete-branch",
+                "--auto",
+                "--admin",
+                "--draft",
+                "--prerelease",
+                "--latest",
+                "--generate-notes",
+                "--verify-tag",
+                "--add-readme",
+                "--clone",
+                "--confirm",
+                "--yes",
+                "--comment",
+                "--request-changes",
+                "--disable-auto",
+            ],
+            &[
+                "--repo",
+                "--body",
+                "--title",
+                "--subject",
+                "--target",
+                "--description",
+                "--notes",
+                "--license",
+                "--gitignore",
+                "--homepage",
+                "--match-head-commit",
+                "--author-email",
+                "--discussion-category",
+            ],
+        )
+        .is_some(),
+        "docker" | "podman" => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"dit",
+            b"vpewul",
+            &[
+                "--rm",
+                "--detach",
+                "--interactive",
+                "--tty",
+                "--privileged",
+                "--read-only",
+            ],
+            &[
+                "--volume",
+                "--publish",
+                "--env",
+                "--name",
+                "--network",
+                "--cap-add",
+                "--workdir",
+                "--entrypoint",
+                "--user",
+                "--mount",
+                "--platform",
+                "--pull",
+                "--add-host",
+                "--hostname",
+                "--label",
+                "--restart",
+                "--memory",
+                "--cpus",
+                "--pid",
+                "--ipc",
+                "--device",
+                "--gpus",
+                "--security-opt",
+            ],
+        )
+        .is_some(),
+        "npm" | "pnpm" | "yarn" => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"gqs",
+            b"",
+            &[
+                "--global",
+                "--no-audit",
+                "--no-fund",
+                "--prefer-offline",
+                "--quiet",
+                "--silent",
+                "--verbose",
+            ],
+            &[],
+        )
+        .is_some(),
+        "brew" => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"q",
+            b"",
+            &["--quiet", "--cask", "--formula"],
+            &[],
+        )
+        // Local formula paths (`brew install ./x.rb`) can run arbitrary Ruby; keep `shell.run`.
+        .is_some_and(|positionals| {
+            positionals
+                .iter()
+                .all(|p| !p.contains('/') && !p.contains('\\') && !p.starts_with('.'))
+        }),
+        "apt-get" | "apt" | "dnf" | "yum" | "pacman" | "apk" => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"yqS",
+            b"",
+            &[
+                "--yes",
+                "--quiet",
+                "--no-install-recommends",
+                "--needed",
+                "--noconfirm",
+                "--no-cache",
+            ],
+            &[],
+        )
+        .is_some(),
+        "git" if argv.get(1).map(String::as_str) == Some("config") => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"",
+            b"",
+            &[
+                "--local",
+                "--add",
+                "--replace-all",
+                "--unset",
+                "--unset-all",
+                "--bool",
+                "--int",
+                "--path",
+            ],
+            &[],
+        )
+        .is_some(),
+        "systemctl" | "launchctl" | "service" => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"qfwk",
+            b"",
+            &[
+                "--user",
+                "--system",
+                "--now",
+                "--no-block",
+                "--quiet",
+                "--no-pager",
+                "--runtime",
+                "--force",
+            ],
+            &[],
+        )
+        .is_some(),
+        _ => false,
+    }
+}
+
+/// Validates every argument of `argv[1..]` against a strict per-command option allowlist and
+/// returns the positional arguments on success, or `None` if any unknown option, `--`, unquoted
+/// brace/tilde/leading-`=` expansion, or unquoted dynamic expansion is present.
+fn check_safe_options<'a>(
+    argv: &'a [String],
+    unquoted: &[(bool, bool)],
+    unquoted_expands: &[bool],
+    bool_short: &[u8],
+    val_short: &[u8],
+    bool_long: &[&str],
+    val_long: &[&str],
+) -> Option<Vec<&'a str>> {
+    if unquoted_expands.iter().skip(1).any(|&b| b) || unquoted.iter().skip(1).any(|&(dyn_, _)| dyn_)
+    {
+        return None;
+    }
+    let mut positionals = Vec::new();
     let mut i = 1usize;
     while i < argv.len() {
         let arg = argv[i].as_str();
         if arg == "--" {
-            break;
+            return None;
         }
-        match cmd0 {
-            "scp" => {
-                if matches!(arg, "-o" | "-S" | "-F") {
-                    return true;
+        if let Some(rest) = arg.strip_prefix("--") {
+            if let Some((name, _val)) = rest.split_once('=') {
+                let flag = &arg[..2 + name.len()];
+                if !val_long.contains(&flag) {
+                    return None;
                 }
-                if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-                    for &b in &arg.as_bytes()[1..] {
-                        if matches!(b, b'o' | b'S' | b'F') {
-                            return true;
-                        }
-                        if matches!(b, b'c' | b'D' | b'i' | b'J' | b'l' | b'P' | b'X') {
-                            break;
-                        }
-                    }
-                }
+                i += 1;
+                continue;
             }
-            "ssh" => {
-                if matches!(arg, "-o" | "-F") {
-                    return true;
-                }
-                if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-                    for &b in &arg.as_bytes()[1..] {
-                        if matches!(b, b'o' | b'F') {
-                            return true;
-                        }
-                        if matches!(
-                            b,
-                            b'B' | b'b'
-                                | b'c'
-                                | b'D'
-                                | b'E'
-                                | b'e'
-                                | b'I'
-                                | b'i'
-                                | b'J'
-                                | b'L'
-                                | b'l'
-                                | b'm'
-                                | b'O'
-                                | b'p'
-                                | b'Q'
-                                | b'R'
-                                | b'S'
-                                | b'W'
-                                | b'w'
-                        ) {
-                            break;
-                        }
-                    }
-                }
+            if bool_long.contains(&arg) {
+                i += 1;
+                continue;
             }
-            "rsync" => {
-                if matches!(arg, "-e" | "--rsh" | "--rsync-path")
-                    || arg.starts_with("--rsh=")
-                    || arg.starts_with("--rsync-path=")
-                {
-                    return true;
+            if val_long.contains(&arg) {
+                let next = argv.get(i + 1)?;
+                if next == "--" {
+                    return None;
                 }
-                if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-                    for &b in &arg.as_bytes()[1..] {
-                        if b == b'e' {
-                            return true;
-                        }
-                        if matches!(b, b'T' | b'f') {
-                            break;
-                        }
-                    }
-                }
+                i += 2;
+                continue;
             }
-            _ => return false,
+            return None;
         }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let bytes = &arg.as_bytes()[1..];
+            let mut consumes_next = false;
+            for (idx, &b) in bytes.iter().enumerate() {
+                if bool_short.contains(&b) {
+                    continue;
+                }
+                if val_short.contains(&b) {
+                    consumes_next = idx + 1 == bytes.len();
+                    break;
+                }
+                return None;
+            }
+            if consumes_next {
+                let next = argv.get(i + 1)?;
+                if next == "--" {
+                    return None;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        positionals.push(arg);
         i += 1;
     }
-    false
+    Some(positionals)
 }
 
 /// Extracts output file paths from any `git` subcommand (`--output=<file>`, `--output <file>`,

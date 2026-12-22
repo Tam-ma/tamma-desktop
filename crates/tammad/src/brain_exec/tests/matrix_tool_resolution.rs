@@ -1550,8 +1550,9 @@ async fn r2_multi_target_write_brace_edit_and_truncated_redirects_fail_closed() 
         "R2f: ./gh release create v1 must be denied on fs_write + git_release_publish step"
     );
 
-    // R2g: `scp` local write (`scp host:x src/lib.rs`) and program-executing options
-    // (`scp -o ProxyCommand=...`, `rsync -e ...`) must be denied on `["net_request_send"]`.
+    // R2g: `net_request_send` allows plain `scp`/`rsync` uploads to a real host (`host:`),
+    // denies local writes (naming `fs.write`), and denies program-executing / unknown / `--` /
+    // brace-expanded / batch / delete options (naming `shell.run`).
     let net_perms =
         TurnPermissions::for_call(Role::Developer, &tools(&["net_request_send"])).expect("net");
     let net_handler = Arc::new(BrainStepApprovals {
@@ -1581,12 +1582,74 @@ async fn r2_multi_target_write_brace_edit_and_truncated_redirects_fail_closed() 
         ))),
         step_scope: StepToolScope::from_permissions(&net_perms),
     });
-    let net_exec = TurnExecutionContext::default().with_approvals(net_handler);
+    let net_exec = TurnExecutionContext::default().with_approvals(
+        Arc::clone(&net_handler) as Arc<dyn tamma_providers::driver::ApprovalHandler>
+    );
+    let classify_parts = |policy: &tamma_providers::approvals::ReadPolicy, cmd: &str| {
+        policy
+            .classify("", "", Some(&repo_root), &bash_req("cls", cmd))
+            .part_action_ids
+    };
     for (label, cmd) in [
-        ("scp-local-dst", "scp host:x src/lib.rs"),
-        ("scp-proxy-cmd", "scp -o ProxyCommand='sh -c id' a h:"),
-        ("rsync-rsh", "rsync -e 'sh -c id' a h:b"),
+        ("scp-control", "scp a host:"),
+        ("rsync-control", "rsync a host:b"),
+        ("rsync-safe-flags", "rsync -avz a host:b"),
     ] {
+        let parts = classify_parts(&net_handler.policy, cmd);
+        assert!(
+            !parts.iter().any(|p| p == "shell.run" || p == "fs.write"),
+            "R2g control ({label}): '{cmd}' must not carry shell.run/fs.write, got {parts:?}"
+        );
+        let dec = tool_allowlist::decide(
+            &net_exec,
+            Some(net_perms.tools.as_slice()),
+            Some(&repo_root),
+            &bash_req(label, cmd),
+        );
+        assert!(
+            matches!(dec, ApprovalDecision::AllowOnce),
+            "R2g control ({label}): '{cmd}' must be allowed on net_request_send step, got {dec:?}"
+        );
+    }
+    for (label, cmd, expected_action) in [
+        ("scp-local-dst", "scp host:x src/lib.rs", "fs.write"),
+        ("rsync-local-dst", "rsync host:x src/lib.rs", "fs.write"),
+        (
+            "scp-proxy-cmd",
+            "scp -o ProxyCommand='sh -c id' a host:",
+            "shell.run",
+        ),
+        ("scp-sftp-prog", "scp -D ./evil a host:", "shell.run"),
+        ("scp-dd-value", "scp -i -- -S ./evil a host:", "shell.run"),
+        ("scp-brace", "scp {-S,{./evil,a}} host:", "shell.run"),
+        ("nc-exec", "nc -e ./evil host 1", "shell.run"),
+        ("rsync-rsh", "rsync -e 'sh -c id' a host:b", "shell.run"),
+        (
+            "rsync-dd-value",
+            "rsync --exclude -- -e ./evil a host:b",
+            "shell.run",
+        ),
+        (
+            "rsync-log-file",
+            "rsync --log-file=src/x a host:b",
+            "shell.run",
+        ),
+        (
+            "rsync-remove-src",
+            "rsync --remove-source-files a host:b",
+            "shell.run",
+        ),
+        (
+            "rsync-usermap-trailing",
+            "rsync host:x src/lib.rs --usermap 0:0",
+            "shell.run",
+        ),
+    ] {
+        let parts = classify_parts(&net_handler.policy, cmd);
+        assert!(
+            parts.iter().any(|p| p == expected_action),
+            "R2g ({label}): '{cmd}' must classify with '{expected_action}', got parts={parts:?}"
+        );
         let dec = tool_allowlist::decide(
             &net_exec,
             Some(net_perms.tools.as_slice()),
@@ -1596,6 +1659,147 @@ async fn r2_multi_target_write_brace_edit_and_truncated_redirects_fail_closed() 
         assert!(
             matches!(dec, ApprovalDecision::Deny { .. }),
             "R2g ({label}): '{cmd}' must be denied on net_request_send step, got {dec:?}"
+        );
+    }
+
+    // R2h: `net_expose` allows plain `ssh -R ... -N host` (level 95) but denies `-I`, `-E`, and
+    // `--` tricks (naming `shell.run`); `git_config_local` allows `git config user.name demo` but
+    // denies attached `-fsrc/x` and spaced `-f src/x` writes.
+    w.wf.governance_dial_set(json!({"value": 95}), "desktop")
+        .unwrap();
+    let expose_perms =
+        TurnPermissions::for_call(Role::Developer, &tools(&["net_expose"])).expect("expose");
+    let expose_handler = Arc::new(BrainStepApprovals {
+        step: "r2-expose".into(),
+        role: Role::Developer,
+        in_worktree: true,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 95,
+            worktree_edits: false,
+            allowed_matrix_actions: expose_perms.allowed_matrix_actions.clone(),
+            allow_mutating_matrix_shell: true,
+            sandbox_verified: true,
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        },
+        scope: Some(repo_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: {
+            let c = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
+            c.arm_for_tests();
+            c
+        },
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
+        step_scope: StepToolScope::from_permissions(&expose_perms),
+    });
+    let expose_exec = TurnExecutionContext::default().with_approvals(
+        Arc::clone(&expose_handler) as Arc<dyn tamma_providers::driver::ApprovalHandler>
+    );
+    assert!(
+        matches!(
+            tool_allowlist::decide(
+                &expose_exec,
+                Some(expose_perms.tools.as_slice()),
+                Some(&repo_root),
+                &bash_req("ngrok-control", "ngrok http 3000"),
+            ),
+            ApprovalDecision::AllowOnce
+        ),
+        "R2h control: plain ngrok http 3000 must be allowed on net_expose step"
+    );
+    for (label, cmd) in [
+        ("ngrok-config", "ngrok http --config evil.yml 3000"),
+        ("cloudflared-config", "cloudflared tunnel --config evil.yml"),
+        ("ssh-pkcs11", "ssh -R 1:h:1 -I ./evil.so host"),
+        (
+            "ssh-dd-value",
+            "ssh -R 1:h:1 -i -- -o ProxyCommand=./evil host",
+        ),
+        ("ssh-log-file", "ssh -R 1:h:1 -E src/lib.rs host"),
+    ] {
+        let parts = classify_parts(&expose_handler.policy, cmd);
+        assert!(
+            parts.iter().any(|p| p == "shell.run"),
+            "R2h ({label}): '{cmd}' must classify with 'shell.run', got parts={parts:?}"
+        );
+        let dec = tool_allowlist::decide(
+            &expose_exec,
+            Some(expose_perms.tools.as_slice()),
+            Some(&repo_root),
+            &bash_req(label, cmd),
+        );
+        assert!(
+            matches!(dec, ApprovalDecision::Deny { .. }),
+            "R2h ({label}): '{cmd}' must be denied, got {dec:?}"
+        );
+    }
+
+    let gitcfg_perms =
+        TurnPermissions::for_call(Role::Developer, &tools(&["git_config_local"])).expect("gitcfg");
+    let gitcfg_handler = Arc::new(BrainStepApprovals {
+        step: "r2-gitcfg".into(),
+        role: Role::Developer,
+        in_worktree: true,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 95,
+            worktree_edits: false,
+            allowed_matrix_actions: gitcfg_perms.allowed_matrix_actions.clone(),
+            allow_mutating_matrix_shell: true,
+            sandbox_verified: true,
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        },
+        scope: Some(repo_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: {
+            let c = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
+            c.arm_for_tests();
+            c
+        },
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
+        step_scope: StepToolScope::from_permissions(&gitcfg_perms),
+    });
+    let gitcfg_exec = TurnExecutionContext::default().with_approvals(
+        Arc::clone(&gitcfg_handler) as Arc<dyn tamma_providers::driver::ApprovalHandler>
+    );
+    assert!(
+        matches!(
+            tool_allowlist::decide(
+                &gitcfg_exec,
+                Some(gitcfg_perms.tools.as_slice()),
+                Some(&repo_root),
+                &bash_req("gitcfg-control", "git config user.name demo"),
+            ),
+            ApprovalDecision::AllowOnce
+        ),
+        "R2h control: git config user.name demo must be allowed on git_config_local step"
+    );
+    for (label, cmd) in [
+        ("gitcfg-attached-f", "git config -fsrc/x user.name y"),
+        ("gitcfg-spaced-f", "git config -f src/x user.name y"),
+    ] {
+        let parts = classify_parts(&gitcfg_handler.policy, cmd);
+        assert!(
+            parts.iter().any(|p| p == "fs.write") && parts.iter().any(|p| p == "shell.run"),
+            "R2h ({label}): '{cmd}' must classify with fs.write + shell.run, got parts={parts:?}"
+        );
+        let dec = tool_allowlist::decide(
+            &gitcfg_exec,
+            Some(gitcfg_perms.tools.as_slice()),
+            Some(&repo_root),
+            &bash_req(label, cmd),
+        );
+        assert!(
+            matches!(dec, ApprovalDecision::Deny { .. }),
+            "R2h ({label}): '{cmd}' must be denied on git_config_local step, got {dec:?}"
         );
     }
 }
@@ -1775,10 +1979,13 @@ async fn r3_code_executing_matrix_shell_actions_require_managed_worktree_and_s1_
             )
         });
         assert_eq!(out.status, CallStatus::Succeeded, "note: {:?}", out.note);
-        assert!(
-            exec.delivery.lock().unwrap().verified,
-            "S2: reviewer step with test_run must preserve delivery.verified"
-        );
+        {
+            let d = exec.delivery.lock().unwrap();
+            assert!(
+                d.verified && d.approved,
+                "S2: reviewer step with test_run must preserve delivery.verified and approve"
+            );
+        }
 
         w.account
             .next_turn_from(|_| reply("Mutated tree in non-dev step.".to_owned()));
