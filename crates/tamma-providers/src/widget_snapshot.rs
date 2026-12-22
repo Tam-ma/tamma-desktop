@@ -220,10 +220,16 @@ fn parse_account_row(row: &Value, now_ms: i64) -> Option<WidgetAccount> {
         checked_at_ms.is_some_and(|t| now_ms.saturating_sub(t) > SNAPSHOT_STALE_AFTER_MS);
     let stale = limit_stale || row_stale || age_stale;
 
-    let hard_blocked = row.get("hard_block").is_some_and(|v| !v.is_null());
+    // Only a whole-account hard block marks the account exhausted in the widget; a model-scoped
+    // block (e.g. Opus weekly) leaves the rest of the account active.
+    let hard_blocked = row
+        .get("hard_block")
+        .is_some_and(|v| !v.is_null() && v.get("model").is_none_or(Value::is_null));
 
     let (state, remaining_percent) = if limit_state == "out" || hard_blocked {
-        (WidgetAccountState::Exhausted, Some(0))
+        // Never fabricate 0% when utilization was not reported.
+        let rem = used_percent.map(|used| (100.0 - used).round().clamp(0.0, 100.0) as u8);
+        (WidgetAccountState::Exhausted, rem)
     } else if let Some(used) = used_percent {
         let rem = (100.0 - used).round().clamp(0.0, 100.0) as u8;
         let state = if rem == 0 {
@@ -648,5 +654,65 @@ mod tests {
         // Non-Claude providers never project arbitrary model labels into the lock-screen snapshot.
         let acp = snap.accounts.iter().find(|a| a.id == "acp-other").unwrap();
         assert!(acp.model_weekly_limits.is_empty());
+    }
+
+    #[test]
+    fn opus_only_hard_block_stays_active_and_unknown_exhausted_keeps_none_remaining() {
+        let now = 1_000_000;
+        let claude_opus_blocked = json!({
+            "instance_id": "claude-max",
+            "projection": { "provider": "claude", "account": "Claude Max" },
+            "limits": {
+                "state": "ok",
+                "used_pct": 40.0,
+                "window": "weekly",
+                "resets_at_ms": now + 10_000,
+                "stale": false
+            },
+            "hard_block": {
+                "window_id": "weekly:opus",
+                "kind": "weekly",
+                "model": "opus",
+                "resets_at_ms": now + 20_000,
+                "observed_at_ms": now - 100,
+                "source": "turn_error"
+            },
+            "windows": [
+                { "id": "weekly:opus", "kind": "weekly", "label": "Opus weekly", "model_scope": "opus", "used_percent": 100.0, "resets_at_ms": now + 20_000 }
+            ]
+        });
+        let exhausted_no_pct = json!({
+            "instance_id": "claude-out",
+            "projection": { "provider": "claude", "account": "Claude Out" },
+            "limits": {
+                "state": "out",
+                "used_pct": null,
+                "window": "weekly",
+                "resets_at_ms": now + 30_000,
+                "stale": false
+            },
+            "hard_block": {
+                "window_id": "weekly",
+                "kind": "weekly",
+                "model": null,
+                "resets_at_ms": now + 30_000,
+                "observed_at_ms": now - 100,
+                "source": "turn_error"
+            }
+        });
+        let snap = build_widget_snapshot(
+            &[claude_opus_blocked, exhausted_no_pct],
+            &Totals::default(),
+            &Totals::default(),
+            now,
+        );
+        let max = snap.accounts.iter().find(|a| a.id == "claude-max").unwrap();
+        assert_eq!(max.state, WidgetAccountState::Active);
+        assert_eq!(max.remaining_percent, Some(60));
+        let out = snap.accounts.iter().find(|a| a.id == "claude-out").unwrap();
+        assert_eq!(out.state, WidgetAccountState::Exhausted);
+        assert_eq!(out.remaining_percent, None);
+        // Pooled remaining uses only reporting accounts (60%), never fabricating 0% for unknown.
+        assert_eq!(snap.pooled_remaining_percent, Some(60));
     }
 }

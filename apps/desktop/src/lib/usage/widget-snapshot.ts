@@ -4,6 +4,7 @@
  * and `docs/spec/USAGE-WIDGETS.md`.
  */
 import type { LimitAccount } from "./limits";
+import { isClaudeProvider } from "./claude-limits";
 
 export type WidgetFreshness = "live" | "stale" | "offline";
 export type WidgetAccountState = "active" | "low" | "exhausted" | "unknown";
@@ -153,29 +154,34 @@ export function normalizeWidgetSnapshot(raw: unknown): WidgetSnapshotV1 | null {
 export function buildFallbackWidgetSnapshot(accounts: readonly LimitAccount[], nowMs: number = Date.now()): WidgetSnapshotV1 {
   const mapped: WidgetAccount[] = accounts.map((a) => {
     const binding = a.limit;
-    const used = binding?.usedPct ?? a.windows.find((w) => w.usedPct !== null)?.usedPct ?? null;
-    const resetsAtMs = binding?.resetsAt ?? a.windows.find((w) => w.resetsAt !== null)?.resetsAt ?? null;
-    const windowLabel = binding?.window ?? a.windows[0]?.label ?? null;
+    // Exclude model-scoped windows from account-wide utilization and reset fallbacks.
+    const accountWindows = a.windows.filter((w) => w.modelScope == null);
+    const used = binding?.usedPct ?? accountWindows.find((w) => w.usedPct !== null)?.usedPct ?? null;
+    const resetsAtMs = binding?.resetsAt ?? accountWindows.find((w) => w.resetsAt !== null)?.resetsAt ?? null;
+    const windowLabel = binding?.window ?? accountWindows[0]?.label ?? null;
     let state: WidgetAccountState = "unknown";
     let remainingPercent: number | null = null;
     if (binding?.state === "out") {
       state = "exhausted";
-      remainingPercent = 0;
+      // Never fabricate 0% remaining when utilization was not reported.
+      remainingPercent = used !== null ? Math.max(0, Math.min(100, Math.round(100 - used))) : null;
     } else if (used !== null) {
       remainingPercent = Math.max(0, Math.min(100, Math.round(100 - used)));
       state = remainingPercent === 0 ? "exhausted" : binding?.state === "near" || remainingPercent <= 25 ? "low" : "active";
     }
-    const modelWeeklyLimits: WidgetModelLimit[] = a.windows
-      .filter((w): w is typeof w & { usedPct: number; modelScope: string } =>
-        w.modelScope != null && w.modelScope.trim().length > 0 && w.usedPct !== null,
-      )
-      .sort((x, y) => x.modelScope.localeCompare(y.modelScope))
-      .map((w) => ({
-        model: w.modelScope,
-        label: w.label,
-        usedPercent: w.usedPct,
-        resetsAtMs: w.resetsAt,
-      }));
+    const modelWeeklyLimits: WidgetModelLimit[] = isClaudeProvider(a.provider)
+      ? a.windows
+          .filter((w): w is typeof w & { usedPct: number; modelScope: string } =>
+            w.modelScope != null && w.modelScope.trim().length > 0 && w.usedPct !== null,
+          )
+          .sort((x, y) => x.modelScope.localeCompare(y.modelScope))
+          .map((w) => ({
+            model: w.modelScope,
+            label: w.label,
+            usedPercent: w.usedPct,
+            resetsAtMs: w.resetsAt,
+          }))
+      : [];
     return {
       id: a.id,
       provider: a.provider,

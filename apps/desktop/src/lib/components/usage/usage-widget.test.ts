@@ -174,5 +174,44 @@ describe("widget-snapshot normalization and formatting", () => {
       { model: "opus", label: "Opus weekly", usedPercent: 91, resetsAtMs: null },
       { model: "sonnet", label: "Sonnet weekly", usedPercent: 30, resetsAtMs: 1_798_000_000_000 },
     ]);
+    // Model-scoped windows never leak into account-wide utilization when no account-wide window exists.
+    expect(fallback.accounts[0]?.state).toBe("unknown");
+    expect(fallback.accounts[0]?.remainingPercent).toBeNull();
+    expect(fallback.pooledRemainingPercent).toBeNull();
+
+    // Exhausted account with unknown utilization preserves null remainingPercent (never fabricates 0%).
+    const outNoPct = buildFallbackWidgetSnapshot(
+      [
+        {
+          id: "claude-out",
+          provider: "claude",
+          label: "Claude Out",
+          plan: "Max",
+          authProfile: "default",
+          environment: "local",
+          status: "active",
+          limit: {
+            state: "out",
+            usedPct: null,
+            window: "weekly",
+            windowId: "weekly",
+            resetsAt: 1_798_000_000_000,
+            source: "exact",
+            checkedAt: 1_797_856_000_000,
+            stale: false,
+            canAutoCheck: true,
+          },
+          windows: [],
+          credits: [],
+          stale: false,
+          unavailable: false,
+          checkedAt: 1_797_856_000_000,
+        },
+      ],
+      1_797_856_000_000,
+    );
+    expect(outNoPct.accounts[0]?.state).toBe("exhausted");
+    expect(outNoPct.accounts[0]?.remainingPercent).toBeNull();
+    expect(outNoPct.pooledRemainingPercent).toBeNull();
   });
 });
