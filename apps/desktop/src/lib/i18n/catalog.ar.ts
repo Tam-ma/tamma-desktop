@@ -1409,7 +1409,7 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.run.status.halted": "متوقف مؤقتًا",
   "tammaAi.run.status.retired": "يحتاج إلى الإصدار الحالي من مسار العمل",
   "tammaAi.run.status.failed": "يحتاج إلى متابعة",
-  "tammaAi.run.status.cancelled": "ملغى",
+  "tammaAi.run.status.cancelled": "أوقفته أنت",
   "tammaAi.run.status.unknown": "غير معروف",
   "tammaAi.run.status.awaiting_human": "بانتظار إجابتك",
   "tammaAi.run.status.waiting": "في الانتظار",

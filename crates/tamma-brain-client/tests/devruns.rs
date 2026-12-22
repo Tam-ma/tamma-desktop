@@ -149,6 +149,7 @@ impl ExactCallExecutor for Exec {
         Ok(ChildRun {
             outcome: ChildOutcome::Completed,
             completion_proof: r.run_token,
+            cancelled: false,
         })
     }
 }
@@ -469,6 +470,7 @@ impl ExactCallExecutor for CancelExec {
         let halted = |proof: String| ChildRun {
             outcome: ChildOutcome::Halted,
             completion_proof: proof,
+            cancelled: true,
         };
         match self.end {
             EndChild::Cancel => {
@@ -490,6 +492,7 @@ impl ExactCallExecutor for CancelExec {
                 Ok(ChildRun {
                     outcome: ChildOutcome::Completed,
                     completion_proof: after.run_token,
+                    cancelled: false,
                 })
             }
             EndChild::CancelParent => {

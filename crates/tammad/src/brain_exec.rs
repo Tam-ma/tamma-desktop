@@ -1657,6 +1657,15 @@ impl DaemonExecutor {
                 ..CallOutcome::blocked("tracker_action.unknown_action")
             };
         };
+        let is_file_issue = action.trim() == tamma_brain_client::protocol::file_issue::ACTION_KEY;
+        let parsed_file_issue = if is_file_issue {
+            match file_issue::parse_tracker_file_issue_params(params) {
+                Ok(issue) => Some(issue),
+                Err(reason) => return CallOutcome::failed(reason),
+            }
+        } else {
+            None
+        };
         // A prior `action_approval` human wait in this same run counts ONCE for the exact
         // parameterless action key — and only when any bound plan hash still matches the
         // current untruncated local step output. If `params` are present or the plan changed,
@@ -1688,26 +1697,42 @@ impl DaemonExecutor {
                 false
             }
         };
+        let gate_action = if is_file_issue {
+            tamma_brain_client::protocol::file_issue::ACTION_KEY
+        } else {
+            matrix_id
+        };
+        let prompt = match &parsed_file_issue {
+            Some(issue) => issue.approval_question(),
+            None => format!("Allow tracker action `{matrix_id}`?"),
+        };
+        let forced_prompt = match &parsed_file_issue {
+            Some(issue) => format!("Plan changed — {}", issue.approval_question()),
+            None => format!("Plan changed — re-approve tracker action `{matrix_id}`?"),
+        };
         let authorized = if pre_approved {
             true
         } else if must_ask_human {
-            self.allowed_forced_human(
-                ctx,
-                matrix_id,
-                &format!("Plan changed — re-approve tracker action `{matrix_id}`?"),
-            )
+            self.allowed_forced_human(ctx, gate_action, &forced_prompt)
         } else {
-            self.allowed(
-                ctx,
-                matrix_id,
-                &format!("Allow tracker action `{matrix_id}`?"),
-            )
+            self.allowed(ctx, gate_action, &prompt)
         };
         if !authorized {
             return CallOutcome {
                 action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
                 ..CallOutcome::blocked("tracker_action.denied")
             };
+        }
+        if let Some(issue) = parsed_file_issue {
+            let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+                return CallOutcome::blocked(tamma_brain_client::protocol::file_issue::UNSUPPORTED);
+            };
+            return file_issue::outcome_of(w.file_tracker_issue(
+                &wf.project_id,
+                &issue,
+                &tamma_workflows::deferred_issue::command_id(ctx.run_id, &issue.title),
+                true,
+            ));
         }
         // Known matrix key, approved (or auto-allowed), but Desktop has no generic tracker
         // mutation executor for `tracker_action` yet: return blocked with a closed reason,
@@ -1813,6 +1838,7 @@ impl DaemonExecutor {
         Ok(tamma_brain_client::ChildRun {
             outcome,
             completion_proof: token,
+            cancelled: status == "cancelled",
         })
     }
 
@@ -8182,6 +8208,7 @@ mod tests {
     mod seats;
     mod sec816_gap;
     mod shell_approvals;
+    mod tracker_file_issue;
     mod triage_run;
     mod verify_optional_checks;
 }

@@ -47,8 +47,9 @@ pub enum CatalogFetch {
     NotSupported,
 }
 
-/// Largest response body accepted from the Brain.
-const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Largest response body accepted from the Brain (4 MiB so fan-out responses carrying full
+/// compiled prompts and JSON escaping fit comfortably while still bounding memory).
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// HTTP client settings.
 #[derive(Debug, Clone)]
@@ -1123,6 +1124,61 @@ mod tests {
         let e = api_error(401, b"not json");
         assert_eq!(e.stable_code(), "BRAIN.UNAUTHORIZED");
         assert!(e.is_unauthorized());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_accepts_up_to_4_mib_and_rejects_oversized_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn serve_bytes(len: usize) -> reqwest::Response {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                );
+                sock.write_all(header.as_bytes()).await.unwrap();
+                let chunk = vec![b'a'; 64 * 1024];
+                let mut left = len;
+                while left > 0 {
+                    let n = left.min(chunk.len());
+                    if sock.write_all(&chunk[..n]).await.is_err() {
+                        break;
+                    }
+                    left -= n;
+                }
+            });
+            reqwest::Client::new()
+                .get(format!("http://{addr}/"))
+                .send()
+                .await
+                .unwrap()
+        }
+
+        // Above the old 1 MiB cap and above 2 MiB (e.g., 8-child fan-out with compiled prompts).
+        let medium = 2 * 1024 * 1024 + 512 * 1024;
+        let ok = read_bounded(serve_bytes(medium).await, MAX_RESPONSE_BYTES)
+            .await
+            .expect("2.5 MiB Brain response must fit under 4 MiB limit");
+        assert_eq!(ok.len(), medium);
+
+        // Exact 4 MiB cap succeeds; 4 MiB + 1 byte fails closed as Protocol error.
+        let exact = read_bounded(serve_bytes(MAX_RESPONSE_BYTES).await, MAX_RESPONSE_BYTES)
+            .await
+            .expect("exact 4 MiB response must be accepted");
+        assert_eq!(exact.len(), MAX_RESPONSE_BYTES);
+
+        let err = read_bounded(
+            serve_bytes(MAX_RESPONSE_BYTES + 1).await,
+            MAX_RESPONSE_BYTES,
+        )
+        .await
+        .expect_err("response above 4 MiB must be rejected");
+        assert!(matches!(err, BrainClientError::Protocol(_)), "{err:?}");
     }
 }
 
