@@ -430,6 +430,10 @@ impl RemoteWorkflowBrain {
         if let Some(calls) = req.receipt.calls.as_deref() {
             crate::protocol::validate_outbound_calls(calls).map_err(BrainClientError::Invalid)?;
         }
+        if let Some(votes) = req.receipt.votes {
+            crate::protocol::validate_outbound_votes(votes, req.receipt.result.as_deref())
+                .map_err(BrainClientError::Invalid)?;
+        }
         if let Some(reason) = req.receipt.reason_code.as_deref() {
             if !crate::protocol::is_valid_receipt_result(reason) {
                 return Err(BrainClientError::Invalid(format!(

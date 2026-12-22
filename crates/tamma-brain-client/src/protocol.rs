@@ -541,15 +541,20 @@ pub const CAPABILITY_FOR_EACH: &str = "for_each";
 /// `answer_not_shown` when a wait cannot be filled, and reports `after_calls` in
 /// `StepReceipt.calls`.
 pub const CAPABILITY_CALLS_AND_FILL: &str = "calls_and_fill";
+/// Engine 10: the client runs multi-seat review steps (`StepDirective.seats` + `pass`) with
+/// strict cross-provider author exclusion (unfillable seats count as `undecided`), reports
+/// `StepReceipt.votes` + `result`, and offers `RunSummary.next_flow` to the person without
+/// auto-starting it.
+pub const CAPABILITY_SEATS: &str = "seats";
 /// Comma-separated client capabilities advertised in [`CLIENT_CAPABILITIES_HEADER`] on every
 /// start and catalog request.
 pub const HEADER_CLIENT_CAPABILITIES: &str =
-    "optional_max_turns,reads_stages,for_each,calls_and_fill";
+    "optional_max_turns,reads_stages,for_each,calls_and_fill,seats";
 
 /// The capabilities a v2 start body declares: `file_issue`, `optional_max_turns`,
-/// `reads_stages`, `for_each`, and `calls_and_fill` on v2 runs only (a v1 start body never sends
-/// the v2 `capabilities` field so strict v1-only servers still accept it; every start also
-/// advertises [`HEADER_CLIENT_CAPABILITIES`] via [`CLIENT_CAPABILITIES_HEADER`]).
+/// `reads_stages`, `for_each`, `calls_and_fill`, and `seats` on v2 runs only (a v1 start body
+/// never sends the v2 `capabilities` field so strict v1-only servers still accept it; every
+/// start also advertises [`HEADER_CLIENT_CAPABILITIES`] via [`CLIENT_CAPABILITIES_HEADER`]).
 pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
     (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| {
         vec![
@@ -558,6 +563,7 @@ pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
             CAPABILITY_READS_STAGES.to_owned(),
             CAPABILITY_FOR_EACH.to_owned(),
             CAPABILITY_CALLS_AND_FILL.to_owned(),
+            CAPABILITY_SEATS.to_owned(),
         ]
     })
 }
@@ -790,12 +796,32 @@ pub struct ForEachSpec {
     pub on_error: ForEachOnError,
 }
 
+/// Maximum number of distinct seats permitted on an Engine 10 multi-seat review step.
+pub const MAX_SEATS: usize = 6;
+
 /// Voting pass rule for multi-seat review steps (Engine 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewPassRule {
     Majority,
     All,
+}
+
+impl ReviewPassRule {
+    /// Evaluates whether `votes` passes this rule for a panel of `seat_count` seats.
+    /// Returns `false` if `seat_count == 0` or the vote total disagrees with `seat_count`.
+    pub fn passes(self, votes: ReviewVotes, seat_count: usize) -> bool {
+        let seats = seat_count as u64;
+        if seats == 0 || votes.total() != seats {
+            return false;
+        }
+        match self {
+            ReviewPassRule::All => {
+                u64::from(votes.approved) == seats && votes.rejected == 0 && votes.undecided == 0
+            }
+            ReviewPassRule::Majority => u64::from(votes.approved) * 2 > seats,
+        }
+    }
 }
 
 /// A single, disposable, task-specific work order.
@@ -890,10 +916,11 @@ impl StepDirective {
     }
 
     /// Whether this directive is a review operation whose turn output must be parsed for a
-    /// verdict: explicit `review_vote` / `output_schema`, legacy `Role::Reviewer`, or a
-    /// `desktop-triage` review stage.
+    /// verdict: explicit `review_vote` / `output_schema`, multi-seat `seats`, legacy
+    /// `Role::Reviewer`, or a `desktop-triage` review stage.
     pub fn is_review_operation(&self, turn_role: Role) -> bool {
         self.is_review_vote()
+            || !self.seats.is_empty()
             || self.output_schema.as_deref() == Some("review_findings")
             || self.expects_review_progress().is_some()
             || turn_role == Role::Reviewer
@@ -1768,6 +1795,36 @@ pub struct ReviewVotes {
     pub undecided: u32,
 }
 
+impl ReviewVotes {
+    /// Total seats accounted for across approved, rejected, and undecided votes.
+    pub const fn total(self) -> u64 {
+        (self.approved as u64) + (self.rejected as u64) + (self.undecided as u64)
+    }
+}
+
+/// Validates outbound `StepReceipt.votes` invariants before crossing the Brain wire.
+pub fn validate_outbound_votes(votes: ReviewVotes, result: Option<&str>) -> Result<(), String> {
+    let total = votes.total();
+    if total > MAX_SEATS as u64 {
+        return Err(format!(
+            "votes total ({total}) exceeds MAX_SEATS ({MAX_SEATS})"
+        ));
+    }
+    match result {
+        Some("approved") => {
+            if votes.approved == 0 {
+                return Err("votes result `approved` requires at least one approving vote".into());
+            }
+            Ok(())
+        }
+        Some("rejected") => Ok(()),
+        other => Err(format!(
+            "votes require result `approved` or `rejected` (got `{}`)",
+            other.unwrap_or("<none>")
+        )),
+    }
+}
+
 /// Maximum number of entries serialized in [`StepReceipt::report`] or [`StartRunRequest::inputs`].
 pub const MAX_REPORT_FIELDS: usize = 32;
 
@@ -2409,6 +2466,22 @@ pub struct SubWorkflowSpawn {
 pub struct NextFlowOffer {
     pub workflow_id: String,
     pub version: String,
+}
+
+impl NextFlowOffer {
+    /// True iff `workflow_id` and `version` are bounded, valid wire tokens safe to persist and
+    /// display to the person.
+    pub fn is_valid(&self) -> bool {
+        !self.workflow_id.is_empty()
+            && self.workflow_id.len() <= limits::MAX_ID_CHARS
+            && self
+                .workflow_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+            && !self.version.is_empty()
+            && self.version.len() <= 64
+            && self.version.bytes().all(|b| b.is_ascii_graphic())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3267,6 +3340,7 @@ mod tests {
                 CAPABILITY_READS_STAGES.to_owned(),
                 CAPABILITY_FOR_EACH.to_owned(),
                 CAPABILITY_CALLS_AND_FILL.to_owned(),
+                CAPABILITY_SEATS.to_owned(),
             ])
         );
         assert_eq!(capabilities_for(Some("v1")), None);
