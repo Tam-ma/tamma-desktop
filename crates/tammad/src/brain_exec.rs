@@ -120,6 +120,15 @@ struct Delivery {
     change: Option<Value>,
     /// Who wrote the delivery's steps: each account and its turn's models by kind.
     authors: Vec<tamma_providers::model_kinds::TurnAuthor>,
+    /// Immutable lowercase provider vendors captured at the moment each authoring turn ran,
+    /// keyed to the exact `ProviderInstance` that produced work so removing/reusing an account
+    /// ID later can never weaken Engine 10 cross-provider seat exclusion.
+    author_vendors: std::collections::BTreeSet<String>,
+    /// Lowercased author account IDs whose immutable vendor has already been captured into
+    /// `author_vendors`.
+    captured_author_ids: std::collections::BTreeSet<String>,
+    /// Set if an authoring turn completed without a resolvable provider vendor (fail closed).
+    unknown_author_vendor: bool,
     verified: bool,
     /// Outcome of the most recent `verify_gate` on the current unmutated revision (`None` before
     /// any verify gate runs or after verification is invalidated).
@@ -171,6 +180,22 @@ struct ApprovedPlanHash {
     sha256: String,
 }
 
+/// One seat's local output and open review issues buffered until all seats in the panel finish.
+struct SeatOutputRecord {
+    seat_role: CanonicalRole,
+    approved: Option<bool>,
+    open_issues: Vec<Value>,
+    output: Zeroizing<String>,
+}
+
+/// Buffered seat outputs for the currently executing Engine 10 multi-seat review panel.
+struct PendingSeatPanel {
+    run_id: String,
+    stage_id: String,
+    step_seq: u32,
+    seats: Vec<SeatOutputRecord>,
+}
+
 pub(crate) struct DaemonExecutor {
     hub: Option<Arc<ProviderHub>>,
     workspace_root: Option<PathBuf>,
@@ -189,6 +214,8 @@ pub(crate) struct DaemonExecutor {
     approved_actions: Mutex<std::collections::HashMap<(String, String), ApprovedActionGrant>>,
     /// Approved plan hashes keyed by `(run_id, bind_key)` from `AwaitHumanDirective.binds`.
     approved_plan_hashes: Mutex<std::collections::HashMap<(String, String), ApprovedPlanHash>>,
+    /// Buffered outputs of an in-flight Engine 10 multi-seat review panel.
+    pending_seat_outputs: Mutex<Option<PendingSeatPanel>>,
 }
 
 impl std::fmt::Debug for DaemonExecutor {
@@ -222,6 +249,7 @@ impl DaemonExecutor {
             triage_state: Mutex::default(),
             approved_actions: Mutex::default(),
             approved_plan_hashes: Mutex::default(),
+            pending_seat_outputs: Mutex::default(),
         }
     }
 
@@ -407,9 +435,11 @@ impl DaemonExecutor {
         let is_review_vote = d.is_review_vote()
             || tamma_brain_client::triage::is_desktop_triage_review_stage(&d.stage_id);
         let is_review = d.is_review_operation(role);
-        // A triage turn decides labels, not work: it never records a plan for the run.
-        let plans =
-            role.canonical() == CanonicalRole::Architect && d.stage_id != "clarify" && !is_triage;
+        // A triage or review turn never records a plan for the run.
+        let plans = role.canonical() == CanonicalRole::Architect
+            && d.stage_id != "clarify"
+            && !is_triage
+            && !is_review;
         // A planning step: the run's tasks are verified against the plan it saves. Recorded
         // before it runs, so a plan that is then missing is never taken for a playbook
         // without one.
@@ -711,6 +741,26 @@ Return a JSON object with:
                     // Every step that produced content (a plan, a spec, a change, a test) is an
                     // author: a later review must not be one of them, nor resume their session.
                     if !is_review && !is_triage {
+                        let vendor = v
+                            .get("vendor")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_ascii_lowercase)
+                            .or_else(|| provider.as_deref().and_then(|id| hub.account_vendor(id)));
+                        match vendor {
+                            Some(v_name) => {
+                                delivery.author_vendors.insert(v_name);
+                                if let Some(author) = &provider {
+                                    delivery
+                                        .captured_author_ids
+                                        .insert(author.to_ascii_lowercase());
+                                }
+                            }
+                            None => {
+                                delivery.unknown_author_vendor = true;
+                            }
+                        }
                         if let Some(author) = &provider {
                             record_author(
                                 &mut delivery.authors,
@@ -2154,6 +2204,25 @@ impl ExactCallExecutor for DaemonExecutor {
         self.execute_inner(ctx, call, Some(target))
     }
 
+    fn execute_seat_review(
+        &self,
+        ctx: &StepContext<'_>,
+        seat_role: CanonicalRole,
+        seat_index: usize,
+        call: &ExactCall,
+    ) -> tamma_brain_client::SeatReviewOutcome {
+        self.execute_seat_review_inner(ctx, seat_role, seat_index, call)
+    }
+
+    fn finish_seat_review(
+        &self,
+        ctx: &StepContext<'_>,
+        passed: bool,
+        votes: tamma_brain_client::protocol::ReviewVotes,
+    ) -> Result<(), &'static str> {
+        self.finish_seat_review_inner(ctx, passed, votes)
+    }
+
     // Every Tamma AI step names a role, never an account. Each role turn routes locally
     // through that role's ranking on this computer (Settings → AI accounts → Roles).
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
@@ -2162,6 +2231,565 @@ impl ExactCallExecutor for DaemonExecutor {
 }
 
 impl DaemonExecutor {
+    /// Runs one seat of an Engine 10 multi-seat review panel with strict cross-provider author
+    /// exclusion. Never sets `delivery.approved = true` or overwrites the stage output until
+    /// [`Self::finish_seat_review_inner`] evaluates the whole panel's pass rule.
+    fn execute_seat_review_inner(
+        &self,
+        ctx: &StepContext<'_>,
+        seat_role: CanonicalRole,
+        seat_index: usize,
+        call: &ExactCall,
+    ) -> tamma_brain_client::SeatReviewOutcome {
+        use tamma_brain_client::SeatReviewOutcome;
+
+        if ctx.cancel.is_cancelled() {
+            return SeatReviewOutcome::Aborted(CallOutcome::failed("cancelled"));
+        }
+        if let Some(blocked) = self.preflight_reads_stages(ctx) {
+            return SeatReviewOutcome::Aborted(blocked);
+        }
+        let ExactCall::ProviderTurn {
+            allowed_tools,
+            max_turns,
+            ..
+        } = call
+        else {
+            return SeatReviewOutcome::Aborted(CallOutcome::blocked("seats.invalid_directive"));
+        };
+        let permissions = match TurnPermissions::for_call(Role::Reviewer, allowed_tools) {
+            Ok(p) => p,
+            Err(err) => {
+                return SeatReviewOutcome::Aborted(CallOutcome::blocked_with_detail(
+                    err.receipt_reason(),
+                    err.to_string(),
+                ));
+            }
+        };
+        // A review seat must never mutate files or external state.
+        if permissions.write || permissions.mutating_matrix_shell {
+            return SeatReviewOutcome::Aborted(CallOutcome::blocked(
+                "provider_turn.invalid_tool_allowlist",
+            ));
+        }
+        let confirmed = self.commands();
+        let commands = permissions.commands(&confirmed, self.workflow.as_ref());
+        if permissions.harness_shell && commands.is_empty() {
+            return SeatReviewOutcome::Aborted(CallOutcome::blocked("verify_gate.unknown_check"));
+        }
+        if permissions
+            .actions
+            .iter()
+            .any(|(action, title)| !self.allowed(ctx, action, title))
+            || ctx.cancel.is_cancelled()
+        {
+            return SeatReviewOutcome::Aborted(CallOutcome::blocked("governance.denied"));
+        }
+        let Some(cwd) = self.root() else {
+            return SeatReviewOutcome::Aborted(CallOutcome::blocked("provider_turn.no_workspace"));
+        };
+        let Some(hub) = &self.hub else {
+            return SeatReviewOutcome::Undecided {
+                outcome: CallOutcome::blocked("provider_turn.no_provider_hub"),
+            };
+        };
+        if hub.is_closed() {
+            return SeatReviewOutcome::Aborted(CallOutcome::blocked(tamma_brain_client::STOPPING));
+        }
+
+        let d = ctx.directive;
+        // Reset the panel buffer on seat 0 (or whenever a new run/stage/step starts) and clear
+        // `delivery.approved` until the whole panel passes.
+        if let Ok(mut pending) = self.pending_seat_outputs.lock() {
+            let same_panel = seat_index > 0
+                && pending.as_ref().is_some_and(|p| {
+                    p.run_id == ctx.run_id && p.stage_id == d.stage_id && p.step_seq == d.step_seq
+                });
+            if !same_panel {
+                *pending = Some(PendingSeatPanel {
+                    run_id: ctx.run_id.to_owned(),
+                    stage_id: d.stage_id.clone(),
+                    step_seq: d.step_seq,
+                    seats: Vec::new(),
+                });
+            }
+        }
+        let (
+            review_authors,
+            recorded_author_vendors,
+            captured_author_ids,
+            unknown_author_vendor,
+            diff,
+            check_output,
+            change_snapshot,
+        ) = {
+            let Ok(mut delivery) = self.delivery.lock() else {
+                return SeatReviewOutcome::Aborted(CallOutcome::failed("step.failed"));
+            };
+            delivery.approved = false;
+            let authors = tamma_providers::model_kinds::author_lists(&delivery.authors);
+            let diff = if delivery.change.is_some() {
+                match self.review_diff(ctx, &delivery) {
+                    Ok(bytes) => Some(Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned())),
+                    Err(()) => {
+                        return SeatReviewOutcome::Aborted(CallOutcome::blocked(
+                            "git_action.failed",
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            (
+                authors,
+                delivery.author_vendors.clone(),
+                delivery.captured_author_ids.clone(),
+                delivery.unknown_author_vendor,
+                diff,
+                delivery.check_output.clone(),
+                delivery.change.clone(),
+            )
+        };
+
+        // Strict cross-provider author exclusion: use immutable vendors captured when each
+        // authoring turn ran, plus registry lookup for any uncaptured author IDs. If any author
+        // vendor is unknown, fail closed to undecided without launching any turn.
+        if unknown_author_vendor {
+            return SeatReviewOutcome::Undecided {
+                outcome: CallOutcome::blocked("seats.author_provider_unknown"),
+            };
+        }
+        let mut effective_author_vendors = recorded_author_vendors;
+        for author_id in &review_authors.0 {
+            if !captured_author_ids.contains(&author_id.to_ascii_lowercase()) {
+                let Some(vendor) = hub.account_vendor(author_id) else {
+                    return SeatReviewOutcome::Undecided {
+                        outcome: CallOutcome::blocked("seats.author_provider_unknown"),
+                    };
+                };
+                effective_author_vendors.insert(vendor);
+            }
+        }
+        let excluded_accounts = hub.accounts_for_vendors(&effective_author_vendors);
+
+        let seat_role_wire = Role::from(seat_role);
+        let routed = seat_role.as_str();
+        let mut input = Zeroizing::new(String::with_capacity(d.compiled_brief.len() + 256));
+        input.push_str(&d.compiled_brief);
+        input.push_str(&format!("\n\nReview seat role: {routed}."));
+        let live_turn_id = uuid::Uuid::now_v7().to_string();
+        let local = match (self.workflows.upgrade(), self.workflow.as_ref()) {
+            (Some(w), Some(wf)) => {
+                let run_id = ctx.run_id.to_string();
+                let checks = (!check_output.trim().is_empty()).then_some(check_output.as_str());
+                let step = tamma_workflows::cloud_inputs::CloudStep {
+                    role: routed,
+                    stage_id: &d.stage_id,
+                    step_seq: d.step_seq,
+                    run_id: &run_id,
+                    diff: diff.as_deref().map(String::as_str),
+                    checks,
+                    live_turn_id: Some(live_turn_id.as_str()),
+                    reads_stages: &d.reads_stages,
+                    mutating: false,
+                };
+                match w.cloud_turn_inputs(wf, &step) {
+                    Ok(text) => Some(Zeroizing::new(text)),
+                    Err(e) => {
+                        return SeatReviewOutcome::Aborted(CallOutcome::blocked(
+                            reads_stages_error_reason(&e),
+                        ));
+                    }
+                }
+            }
+            _ if !d.reads_stages.is_empty() => {
+                if tamma_workflows::cloud_inputs::validate_reads_stages(
+                    &d.stage_id,
+                    &d.reads_stages,
+                )
+                .is_err()
+                {
+                    return SeatReviewOutcome::Aborted(CallOutcome::blocked(
+                        "inputs.invalid_reads_stages",
+                    ));
+                }
+                Some(Zeroizing::new(
+                    tamma_workflows::cloud_inputs::format_unavailable_reads_stages(&d.reads_stages),
+                ))
+            }
+            _ => None,
+        };
+        if let Some(text) = &local {
+            input.push_str(text);
+        }
+        if !d.acceptance_checks.is_empty() {
+            input.push_str("\n\nAcceptance checks:\n");
+            for c in &d.acceptance_checks {
+                input.push_str("- ");
+                input.push_str(c);
+                input.push('\n');
+            }
+        }
+        if local.is_none() {
+            if let Some(diff) = &diff {
+                input.push_str("\nLocal diff to review:\n");
+                input.push_str(diff);
+            }
+        }
+        input.push_str(
+            r#"
+Return a JSON object with:
+- "verdict": "approve", "request_changes", or "reject"
+- "issues": array of every unaddressed issue or comment (empty array [] only when there are none), each with {"id": string, "severity": "blocking" | "major" | "minor", "description": string}."#,
+        );
+
+        let in_worktree = self.worktree.get().is_some();
+        let (evidence, original_checkout, revisions, scratch_dir) =
+            match (self.workflows.upgrade(), self.workflow.as_ref()) {
+                (Some(w), Some(wf)) => (
+                    w.run_evidence(&wf.workflow_id),
+                    in_worktree
+                        .then(|| w.run_original_checkout(&wf.workflow_id))
+                        .flatten(),
+                    w.run_revisions(&wf.workflow_id),
+                    w.run_scratch_dir(&wf.workflow_id),
+                ),
+                _ => (None, None, Vec::new(), None),
+            };
+        let mut access = read_access(
+            evidence,
+            original_checkout,
+            revisions,
+            change_snapshot.as_ref(),
+        );
+        access.scratch_dir = scratch_dir;
+        if let Some(note) = tamma_workflows::evidence::note(&access) {
+            input.push_str("\n\n");
+            input.push_str(&note);
+        }
+        if let Some(note) = tamma_workflows::evidence::temp_dir_note(&access) {
+            input.push_str("\n\n");
+            input.push_str(&note);
+        }
+        if let Some(w) = self.workflows.upgrade() {
+            if let Ok(autonomy_policy) = w.effective_autonomy_policy() {
+                let env_note = brain_env_facts_note(
+                    &permissions,
+                    !commands.is_empty(),
+                    !access.read_roots.is_empty(),
+                    self.workflow.is_some(),
+                    &autonomy_policy,
+                );
+                input.push_str("\n\n");
+                input.push_str(&env_note);
+            }
+        }
+
+        // Per-seat ephemeral workflow_id prevents any saved route or pending switch from
+        // carrying over across seats or from an authoring turn.
+        let mut workflow_id = format!("brain-{}-s{}-seat-{}", ctx.run_id, d.step_seq, seat_index);
+        workflow_id.truncate(128);
+        let step_scope = StepToolScope::from_permissions(&permissions);
+        let spec = TurnSpec {
+            stage_id: Some(d.stage_id.clone()),
+            place: tamma_providers::hub::TurnPlace {
+                step_id: Some(format!("{}-{}-seat-{}", d.stage_id, d.step_seq, seat_index)),
+                stage: Some(d.stage_id.clone()),
+                brain_role: Some(routed.to_owned()),
+                live_turn_id: Some(live_turn_id),
+                ..Default::default()
+            },
+            required_session: None,
+            approval_policy: tamma_providers::approvals::ReadPolicy {
+                workflow_step: true,
+                ..permissions.turn_policy(access.scratch_dir.clone())
+            },
+            cwd: Some(cwd),
+            workflow_id,
+            input: input.to_string(),
+            project_id: self.workflow.as_ref().map(|wf| wf.project_id.clone()),
+            role: Some(routed.to_owned()),
+            run_id: Some(
+                self.workflow
+                    .as_ref()
+                    .map(|wf| wf.workflow_id.clone())
+                    .unwrap_or_else(|| ctx.run_id.to_string()),
+            ),
+            agent_id: Some(format!("tamma-ai:{routed}")),
+            task_type: None,
+            phase: Some(d.stage_id.clone()),
+            task: Some(format!(
+                "tamma-ai {routed} seat {} step {}",
+                seat_index + 1,
+                d.step_seq
+            )),
+            estimated_input_tokens: None,
+            max_output_tokens: None,
+            checkpoint_id: None,
+            review_authors: review_authors.0.clone(),
+            review_author_models: review_authors.1,
+            review_author_reported_models: review_authors.2,
+            start_at: None,
+            ephemeral: true,
+            fresh_session: true,
+            mcp_servers: Vec::new(),
+            allowed_tools: Some(permissions.tools),
+            max_turns: *max_turns,
+            model: None,
+            options: None,
+            long_task: false,
+            strict_pin: false,
+            quota_switch: Default::default(),
+            exclude_accounts: excluded_accounts,
+        };
+        drop(input);
+
+        if !hub.has_eligible_account(&spec) {
+            return SeatReviewOutcome::Undecided {
+                outcome: CallOutcome::blocked("seats.no_independent_provider"),
+            };
+        }
+
+        let scope = spec.cwd.clone();
+        let policy = tamma_providers::approvals::ReadPolicy {
+            worktree_edits: false,
+            commands,
+            allowed_matrix_actions: permissions.allowed_matrix_actions.clone(),
+            matrix_write_only: false,
+            allow_mutating_matrix_shell: false,
+            project_checks: self.check_pin(),
+            workflow_step: true,
+            net: match (self.workflows.upgrade(), &self.workflow) {
+                (Some(wf), Some(row)) => wf.net_hosts_for(&row.project_id),
+                (Some(wf), None) => wf.net_hosts_for(""),
+                _ => access.net.clone(),
+            },
+            ..access
+        };
+        let turn_sandbox = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
+        let confined_turn = turn_sandbox.clone();
+        let inherited_env = tamma_providers::driver::InheritedEnvSlot::default();
+        let execution = tamma_providers::driver::TurnExecutionContext::default()
+            .with_sandbox_controller(turn_sandbox)
+            .with_inherited_env_slot(inherited_env.clone())
+            .with_approvals(Arc::new(BrainStepApprovals {
+                step: d.stage_id.clone(),
+                role: seat_role_wire,
+                in_worktree,
+                workflows: self.workflows.clone(),
+                workflow: self.workflow.clone(),
+                policy,
+                scope,
+                cancel: ctx.cancel.clone(),
+                confined_turn,
+                inherited_env,
+                step_scope,
+            }))
+            .with_control(tamma_providers::driver::TurnControl::from_token(
+                ctx.cancel.clone(),
+            ));
+
+        match hub.run_turn_streaming(spec, &execution) {
+            Ok(v) if v.get("status").and_then(Value::as_str) == Some("completed") => {
+                // Defense-in-depth: confirm the executed account's immutable vendor differs from
+                // every author vendor captured when work was produced; if not (or unresolvable),
+                // discard its vote as undecided.
+                if !effective_author_vendors.is_empty() {
+                    let executed_vendor = v
+                        .get("vendor")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_lowercase)
+                        .or_else(|| {
+                            v.pointer("/selected/instance_id")
+                                .and_then(Value::as_str)
+                                .and_then(|id| hub.account_vendor(id))
+                        });
+                    if !executed_vendor
+                        .as_deref()
+                        .is_some_and(|vendor| !effective_author_vendors.contains(vendor))
+                    {
+                        return SeatReviewOutcome::Undecided {
+                            outcome: CallOutcome::blocked("seats.author_provider_excluded"),
+                        };
+                    }
+                }
+                let output = Zeroizing::new(
+                    v.get("output")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .as_bytes()
+                        .to_vec(),
+                );
+                let executed_role = v
+                    .get("executed_role")
+                    .and_then(|r| serde_json::from_value::<CanonicalRole>(r.clone()).ok());
+                let details = reviewer_verdict_details(&output);
+                let verdict = details.as_ref().map(|(approved, _)| *approved);
+                let open_issues = details.map(|(_, open)| open).unwrap_or_default();
+                let output_text = Zeroizing::new(String::from_utf8_lossy(&output).into_owned());
+                if let Ok(mut pending) = self.pending_seat_outputs.lock() {
+                    if let Some(panel) = pending.as_mut() {
+                        panel.seats.push(SeatOutputRecord {
+                            seat_role,
+                            approved: verdict,
+                            open_issues,
+                            output: output_text,
+                        });
+                    }
+                }
+                let artifact = Artifact {
+                    kind: DocumentKind::Review,
+                    bytes: output,
+                    summary: format!("{} seat review output", routed),
+                };
+                match verdict {
+                    Some(approved) => SeatReviewOutcome::Voted {
+                        approved,
+                        outcome: CallOutcome {
+                            review_approved: Some(approved),
+                            status: CallStatus::Succeeded,
+                            artifacts: vec![artifact],
+                            executed_role,
+                            ..Default::default()
+                        },
+                    },
+                    None => SeatReviewOutcome::Undecided {
+                        outcome: CallOutcome {
+                            review_approved: None,
+                            status: CallStatus::NeedsRevision,
+                            note: Some("review.missing_verdict".into()),
+                            artifacts: vec![artifact],
+                            executed_role,
+                            ..Default::default()
+                        },
+                    },
+                }
+            }
+            Ok(_) => {
+                if ctx.cancel.is_cancelled() {
+                    SeatReviewOutcome::Aborted(CallOutcome::failed("cancelled"))
+                } else if hub.is_closed() {
+                    SeatReviewOutcome::Aborted(CallOutcome::blocked(tamma_brain_client::STOPPING))
+                } else {
+                    SeatReviewOutcome::Undecided {
+                        outcome: CallOutcome::failed("provider_turn.failed"),
+                    }
+                }
+            }
+            Err(e) => {
+                if ctx.cancel.is_cancelled() {
+                    return SeatReviewOutcome::Aborted(CallOutcome::failed("cancelled"));
+                }
+                if hub.is_closed() {
+                    return SeatReviewOutcome::Aborted(CallOutcome::blocked(
+                        tamma_brain_client::STOPPING,
+                    ));
+                }
+                if e.data
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(Value::as_str)
+                    == Some(RESTRICTIONS_UNENFORCED)
+                {
+                    return SeatReviewOutcome::Aborted(CallOutcome::blocked(
+                        RESTRICTIONS_UNENFORCED,
+                    ));
+                }
+                SeatReviewOutcome::Undecided {
+                    outcome: CallOutcome::blocked("seats.no_independent_provider"),
+                }
+            }
+        }
+    }
+
+    fn finish_seat_review_inner(
+        &self,
+        ctx: &StepContext<'_>,
+        passed: bool,
+        votes: tamma_brain_client::protocol::ReviewVotes,
+    ) -> Result<(), &'static str> {
+        let d = ctx.directive;
+        let panel = self
+            .pending_seat_outputs
+            .lock()
+            .ok()
+            .and_then(|mut p| p.take())
+            .filter(|p| {
+                p.run_id == ctx.run_id && p.stage_id == d.stage_id && p.step_seq == d.step_seq
+            });
+        let mut all_open_issues = Vec::new();
+        let mut combined = Zeroizing::new(format!(
+            "Review panel result: {} (approved: {}, rejected: {}, undecided: {})\n",
+            if passed { "approved" } else { "rejected" },
+            votes.approved,
+            votes.rejected,
+            votes.undecided
+        ));
+        if let Some(panel) = panel {
+            for seat in panel.seats {
+                let status_label = match seat.approved {
+                    Some(true) => "approved",
+                    Some(false) => "rejected",
+                    None => "undecided",
+                };
+                combined.push_str(&format!(
+                    "\n## Seat: {} ({status_label})\n{}\n",
+                    seat.seat_role.as_str(),
+                    seat.output.as_str()
+                ));
+                all_open_issues.extend(seat.open_issues);
+            }
+        }
+        let mut persistence_failed = false;
+        match (self.workflows.upgrade(), self.workflow.as_ref()) {
+            (Some(w), Some(wf)) => {
+                if let Err(e) = w.keep_cloud_output(
+                    wf,
+                    ctx.run_id,
+                    d.role.as_str(),
+                    &d.stage_id,
+                    d.step_seq,
+                    combined.as_str(),
+                ) {
+                    tracing::warn!(
+                        error = %e,
+                        stage = %d.stage_id,
+                        "could not save multi-seat review output"
+                    );
+                    persistence_failed = true;
+                }
+                let recorded_pass = passed && !persistence_failed;
+                if let Err(e) = w.record_cloud_review(wf, recorded_pass, &all_open_issues) {
+                    tracing::warn!(
+                        error = %e,
+                        stage = %d.stage_id,
+                        "could not record multi-seat review verdict"
+                    );
+                    persistence_failed = true;
+                }
+            }
+            _ => {
+                // Without durable workflow persistence, never grant delivery approval; fail
+                // closed if a workflow row was attached or the panel tried to approve.
+                if self.workflow.is_some() || passed {
+                    persistence_failed = true;
+                }
+            }
+        }
+        if let Ok(mut delivery) = self.delivery.lock() {
+            delivery.approved = passed && !persistence_failed;
+            if delivery.approved {
+                delivery.refused = false;
+            }
+        }
+        if persistence_failed {
+            return Err("step.failed");
+        }
+        Ok(())
+    }
+
     fn execute_inner(
         &self,
         ctx: &StepContext<'_>,
@@ -7549,6 +8177,7 @@ mod tests {
     mod reads_stages;
     mod review_progress;
     mod role_floor;
+    mod seats;
     mod sec816_gap;
     mod shell_approvals;
     mod triage_run;

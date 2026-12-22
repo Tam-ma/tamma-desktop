@@ -28,6 +28,8 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+use tamma_core::roles::CanonicalRole;
+
 use crate::client::RemoteWorkflowBrain;
 use crate::device::sha256_hex;
 use crate::error::{BrainClientError, BrainResult};
@@ -39,9 +41,10 @@ use crate::protocol::{
     event_kind, is_delivery_action, limits, ActionOutcome, AfterCallStatus, AnsweredBy,
     AwaitHumanDirective, CallResult, ChildOutcome, ChildRunSummary, Decision, DocumentKind,
     DocumentSummary, ErrorCode, ExactCall, ForEachOnError, ForEachSpec, HaltCode, HaltReason,
-    HumanWaitKind, ItemOutcome, ItemStatus, NextStepRequest, NextStepResponse, ReceiptStatus,
-    ReportValue, RespondRequest, RunEventsRequest, SpawnSubWorkflows, StartRunRequest,
-    StartRunResponse, StepDirective, StepReceipt, SubWorkflowSpawn, TriageReceipt, WaitOption,
+    HumanWaitKind, ItemOutcome, ItemStatus, NextFlowOffer, NextStepRequest, NextStepResponse,
+    ReceiptStatus, ReportValue, RespondRequest, ReviewVotes, Role, RunEventsRequest,
+    SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective, StepReceipt,
+    SubWorkflowSpawn, TriageReceipt, WaitOption, MAX_SEATS,
 };
 use crate::store::{status, BrainStore, NewRun, RunUpdate};
 use crate::triage::{
@@ -297,11 +300,79 @@ fn extract_fenced_json(text: &str) -> Option<&str> {
     None
 }
 
+/// Outcome of executing one seat in an Engine 10 multi-seat review step (`StepDirective.seats`).
+#[derive(Debug)]
+pub enum SeatReviewOutcome {
+    /// Seat ran on an independent (non-author) provider and cast a clear verdict.
+    Voted {
+        approved: bool,
+        outcome: CallOutcome,
+    },
+    /// Seat could not be filled by a non-author provider, failed/suspended without a verdict,
+    /// or returned a missing/malformed verdict: counts as `undecided`.
+    Undecided { outcome: CallOutcome },
+    /// Fatal local error that must abort the step instead of counting as `undecided` (e.g.,
+    /// `provider_turn.restrictions_unenforced`, `provider_turn.no_workspace`, `STOPPING`,
+    /// governance denial, or invalid `reads_stages`).
+    Aborted(CallOutcome),
+}
+
 /// Executes governed `ExactCall`s locally. Implementations are synchronous and run on a
 /// blocking thread; they must honour `ctx.cancel` cooperatively and must never persist or
 /// log `ctx.directive` content.
 pub trait ExactCallExecutor: Send + Sync + 'static {
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome;
+
+    /// Executes one seat of an Engine 10 multi-seat review step (`StepDirective.seats`) with
+    /// strict cross-provider author exclusion: no seat may use a provider that produced the
+    /// work in this run; a seat that cannot be filled that way returns
+    /// [`SeatReviewOutcome::Undecided`].
+    fn execute_seat_review(
+        &self,
+        ctx: &StepContext<'_>,
+        _seat_role: CanonicalRole,
+        _seat_index: usize,
+        call: &ExactCall,
+    ) -> SeatReviewOutcome {
+        let o = self.execute(ctx, call);
+        let note = o.note.as_deref();
+        if note == Some(STOPPING)
+            || matches!(
+                note.and_then(crate::protocol::receipt_reason),
+                Some(
+                    "provider_turn.restrictions_unenforced"
+                        | "provider_turn.no_workspace"
+                        | "governance.denied"
+                        | "inputs.invalid_reads_stages"
+                        | "inputs.stage_missing"
+                        | "inputs.stage_truncated"
+                )
+            )
+        {
+            return SeatReviewOutcome::Aborted(o);
+        }
+        if o.status == CallStatus::Succeeded {
+            if let Some(approved) = o.review_approved {
+                return SeatReviewOutcome::Voted {
+                    approved,
+                    outcome: o,
+                };
+            }
+        }
+        SeatReviewOutcome::Undecided { outcome: o }
+    }
+
+    /// Finalizes local review state after every seat in a multi-seat review panel has finished
+    /// and the panel pass rule has determined `passed`. Returning `Err(reason)` fails closed so
+    /// a panel whose local output could not be saved never approves delivery.
+    fn finish_seat_review(
+        &self,
+        _ctx: &StepContext<'_>,
+        _passed: bool,
+        _votes: ReviewVotes,
+    ) -> Result<(), &'static str> {
+        Ok(())
+    }
 
     /// Executes one call for a specific target during an Engine 7 `for_each` step.
     /// Defaults to [`ExactCallExecutor::execute`] for simple/mock executors.
@@ -1483,6 +1554,9 @@ impl RemoteRunDriver {
                     let not_delivered_message =
                         not_delivered_reason.map(|code| format_escalation_message(code, ""));
                     let escalation = not_delivered_reason.zip(not_delivered_message.as_deref());
+                    // Engine 10: persist a valid `next_flow` offer so the UI can present it to
+                    // the person, and NEVER start it automatically.
+                    let next_flow = summary.next_flow.filter(NextFlowOffer::is_valid);
                     self.store.update_run(
                         run_id,
                         &RunUpdate {
@@ -1491,6 +1565,7 @@ impl RemoteRunDriver {
                             receipt_chain_hash: Some(&summary.receipt_chain_hash),
                             escalation,
                             last_error_code: not_delivered_reason,
+                            next_flow: next_flow.as_ref(),
                             ..Default::default()
                         },
                     )?;
@@ -1723,6 +1798,11 @@ impl RemoteRunDriver {
         directive: StepDirective,
         for_each_history: &mut HashMap<String, ForEachStageHistory>,
     ) -> BrainResult<(StepReceipt, bool, bool)> {
+        if !directive.seats.is_empty() || directive.pass.is_some() {
+            return self
+                .execute_seats_step(run_id, depth, is_triage, directive)
+                .await;
+        }
         if let Some(spec) = directive.for_each.clone() {
             return self
                 .execute_for_each_step(run_id, depth, is_triage, directive, spec, for_each_history)
@@ -1955,6 +2035,204 @@ impl RemoteRunDriver {
             return Err(BrainClientError::Cancelled);
         }
         // No receipt, as at a cancel; but the run is left as a hard stop leaves it.
+        if stopping {
+            return Err(BrainClientError::Stopping);
+        }
+        Ok((receipt, unsupported, no_workspace))
+    }
+
+    /// Executes an Engine 10 multi-seat review step (`StepDirective.seats` + `pass`), running
+    /// each distinct canonical seat role independently with strict cross-provider author
+    /// exclusion and reporting `result` (`approved` | `rejected`) + `votes` summing to
+    /// `directive.seats.len()`.
+    async fn execute_seats_step(
+        &self,
+        run_id: &str,
+        depth: u8,
+        is_triage: bool,
+        directive: StepDirective,
+    ) -> BrainResult<(StepReceipt, bool, bool)> {
+        let exec = self.exec.clone();
+        let cancel = self.cancel.clone();
+        let run_id = run_id.to_owned();
+        let run_inputs = self.inputs_for(&run_id);
+        let task = tokio::task::spawn_blocking(move || {
+            let mut directive = directive;
+            let stage_id = directive.stage_id.clone();
+
+            // Validate multi-seat directive upfront BEFORE running any seat so invalid or
+            // unsupported combinations never execute partial turns or emit invalid votes.
+            let mut seen_roles = std::collections::BTreeSet::new();
+            let distinct_seats = directive.seats.iter().all(|r| seen_roles.insert(*r));
+            let single_provider_template = match directive.exact_calls.as_slice() {
+                [] => Some(default_turn(&directive)),
+                [call @ ExactCall::ProviderTurn { .. }] => Some(call.clone()),
+                _ => None,
+            };
+            let pass_rule = directive.pass;
+            if directive.seats.is_empty()
+                || directive.seats.len() > MAX_SEATS
+                || !distinct_seats
+                || pass_rule.is_none()
+                || directive.for_each.is_some()
+                || directive.after_calls.unwrap_or(0) > 0
+                || is_triage
+                || is_desktop_triage_stage(&stage_id)
+                || stage_id == "sync"
+                || single_provider_template.is_none()
+            {
+                let mut receipt = empty_failed_receipt(None, None);
+                receipt.notes = Some("seats.invalid_directive".into());
+                return (receipt, false, false, cancel.is_cancelled(), false);
+            }
+            let pass_rule = pass_rule.expect("checked Some above");
+            let mut template_calls = vec![single_provider_template.expect("checked Some above")];
+            if let Err(reason) = fill_step_brief_and_params(
+                exec.as_ref(),
+                &run_id,
+                &run_inputs,
+                &mut directive,
+                &mut template_calls,
+            ) {
+                return (
+                    empty_failed_receipt(Some(reason.into()), None),
+                    false,
+                    false,
+                    cancel.is_cancelled(),
+                    false,
+                );
+            }
+            let template_call = template_calls.remove(0);
+
+            let ctx = StepContext {
+                run_id: &run_id,
+                depth,
+                directive: &directive,
+                cancel: &cancel,
+            };
+            let mut votes = ReviewVotes::default();
+            let mut outcomes = Vec::with_capacity(directive.seats.len());
+            let mut aborted: Option<CallOutcome> = None;
+
+            for (seat_index, seat_role) in directive.seats.iter().copied().enumerate() {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let seat_call = match &template_call {
+                    ExactCall::ProviderTurn {
+                        tier,
+                        allowed_tools,
+                        max_turns,
+                        timeout_ms,
+                        skill,
+                        ..
+                    } => ExactCall::ProviderTurn {
+                        role: Role::from(seat_role),
+                        tier: *tier,
+                        allowed_tools: allowed_tools.clone(),
+                        max_turns: *max_turns,
+                        timeout_ms: *timeout_ms,
+                        skill: skill.clone(),
+                    },
+                    _ => unreachable!("validated ProviderTurn template above"),
+                };
+                match exec.execute_seat_review(&ctx, seat_role, seat_index, &seat_call) {
+                    SeatReviewOutcome::Voted { approved, outcome } => {
+                        if approved {
+                            votes.approved += 1;
+                        } else {
+                            votes.rejected += 1;
+                        }
+                        outcomes.push(outcome);
+                    }
+                    SeatReviewOutcome::Undecided { outcome } => {
+                        votes.undecided += 1;
+                        outcomes.push(outcome);
+                    }
+                    SeatReviewOutcome::Aborted(outcome) => {
+                        aborted = Some(outcome);
+                        break;
+                    }
+                }
+            }
+
+            if cancel.is_cancelled() {
+                let mut receipt = empty_failed_receipt(None, None);
+                receipt.notes = Some("cancelled".into());
+                return (receipt, false, false, true, false);
+            }
+
+            if let Some(outcome) = aborted {
+                let note = outcome.note.as_deref();
+                let stopping = note == Some(STOPPING);
+                let reason = note.and_then(crate::protocol::receipt_reason);
+                let unsupported = reason == Some("provider_turn.restrictions_unenforced");
+                let no_workspace = reason == Some("provider_turn.no_workspace");
+                let mut receipt = build_receipt(vec![outcome]);
+                receipt.votes = None;
+                receipt.result = None;
+                return (receipt, unsupported, no_workspace, false, stopping);
+            }
+
+            let passed = pass_rule.passes(votes, directive.seats.len());
+            if let Err(reason) = exec.finish_seat_review(&ctx, passed, votes) {
+                let mut receipt = empty_failed_receipt(None, None);
+                receipt.notes = Some(reason.into());
+                receipt.review_approved = Some(false);
+                return (receipt, false, false, false, false);
+            }
+
+            let mut documents = Vec::new();
+            for outcome in &outcomes {
+                for artifact in &outcome.artifacts {
+                    if documents.len() >= limits::MAX_DOCUMENTS {
+                        break;
+                    }
+                    documents.push(DocumentSummary {
+                        kind: artifact.kind,
+                        sha256: sha256_hex(&artifact.bytes),
+                        byte_len: artifact.bytes.len() as u64,
+                        summary: clip(&artifact.summary, limits::MAX_DOCUMENT_SUMMARY_CHARS),
+                    });
+                }
+            }
+            drop(directive);
+            let receipt = StepReceipt {
+                status: ReceiptStatus::Succeeded,
+                documents,
+                tests_passed: None,
+                lint_passed: None,
+                review_approved: Some(passed),
+                changed: None,
+                notes: None,
+                child_summaries: Vec::new(),
+                triage: None,
+                action_outcome: None,
+                action_key: None,
+                requirements: None,
+                debug: None,
+                coding: None,
+                review_issues: None,
+                filed_issue: None,
+                executed_role: None,
+                acceptance: None,
+                result: Some(if passed { "approved" } else { "rejected" }.to_owned()),
+                report: BTreeMap::new(),
+                hashes: BTreeMap::new(),
+                items: None,
+                calls: None,
+                reason_code: None,
+                votes: Some(votes),
+                targets: None,
+            };
+            (receipt, false, false, false, false)
+        });
+        let (receipt, unsupported, no_workspace, cancelled, stopping) = task
+            .await
+            .map_err(|_| BrainClientError::Local("seat step executor task failed".into()))?;
+        if cancelled {
+            return Err(BrainClientError::Cancelled);
+        }
         if stopping {
             return Err(BrainClientError::Stopping);
         }
