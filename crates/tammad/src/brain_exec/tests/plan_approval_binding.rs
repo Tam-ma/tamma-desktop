@@ -46,6 +46,7 @@ fn make_wait(
         assumption_reason: None,
         expires_at_ms: 0,
         questions: Vec::new(),
+        timeout: None,
         binds: binds.map(str::to_owned),
         evidence_stage_id: evidence_stage_id.map(str::to_owned),
     }

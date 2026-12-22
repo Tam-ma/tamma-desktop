@@ -237,6 +237,7 @@ fn ct5_task_signals_and_client_start_facts_are_closed_with_zero_free_text() {
                 cross_service: true,
             }),
         }),
+        inputs: std::collections::BTreeMap::new(),
     };
     let wire = serde_json::to_value(&req).unwrap();
     let round_tripped: StartRunRequest = serde_json::from_value(wire.clone()).unwrap();

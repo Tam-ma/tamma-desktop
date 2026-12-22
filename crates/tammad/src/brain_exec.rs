@@ -121,6 +121,9 @@ struct Delivery {
     /// Who wrote the delivery's steps: each account and its turn's models by kind.
     authors: Vec<tamma_providers::model_kinds::TurnAuthor>,
     verified: bool,
+    /// Outcome of the most recent `verify_gate` on the current unmutated revision (`None` before
+    /// any verify gate runs or after verification is invalidated).
+    last_verify_passed: Option<bool>,
     approved: bool,
     /// Set when the person (or governance) explicitly refused a delivery gate in this review
     /// cycle; prevents any later fallback `merge` stage from landing the refused change.
@@ -134,6 +137,17 @@ struct Delivery {
     /// `done_checks_failed` question (see [`DaemonExecutor::wait_note`]), which follows that
     /// failed attempt.
     done_checks: Option<Zeroizing<String>>,
+}
+
+impl Delivery {
+    /// Clears verification, approval, and cached check state whenever the revision changes or a
+    /// new verification gate begins so stale outcomes can never bleed into later review rounds.
+    fn invalidate_verification(&mut self) {
+        self.verified = false;
+        self.approved = false;
+        self.checked_tree = None;
+        self.last_verify_passed = None;
+    }
 }
 
 /// Single-use action approval recorded when the person explicitly approves an `action_approval`
@@ -490,8 +504,7 @@ impl DaemonExecutor {
             || (role.canonical() == CanonicalRole::Developer && !is_review && !is_triage)
         {
             delivery.change = None;
-            delivery.approved = false;
-            delivery.verified = false;
+            delivery.invalidate_verification();
             if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
                 let _ = w.record_cloud_review(wf, false, &[]);
             }
@@ -826,6 +839,59 @@ Return a JSON object with:
                             }
                         }
                     }
+                    let mut report = std::collections::BTreeMap::new();
+                    let mut result = None;
+                    if is_review && !is_triage && !output_unsaved && !plan_unsaved {
+                        if let (Some(Some(approved)), Some(field)) =
+                            (verdict, d.expects_review_progress())
+                        {
+                            if let (Some(w), Some(wf)) =
+                                (self.workflows.upgrade(), self.workflow.as_ref())
+                            {
+                                let blocking_ids =
+                                    tamma_workflows::review_progress::extract_blocking_finding_ids(
+                                        &output,
+                                    );
+                                let change_sha = delivery
+                                    .change
+                                    .as_ref()
+                                    .and_then(|c| c["head"].as_str())
+                                    .or_else(|| {
+                                        delivery
+                                            .verified
+                                            .then_some(delivery.checked_tree.as_deref())
+                                            .flatten()
+                                    });
+                                let tests_green = delivery.last_verify_passed.unwrap_or(true);
+                                match w.judge_catalog_review_round(
+                                    wf,
+                                    ctx.run_id,
+                                    &d.stage_id,
+                                    approved,
+                                    blocking_ids.as_deref(),
+                                    tests_green,
+                                    None,
+                                    change_sha,
+                                ) {
+                                    Ok(progress) => {
+                                        let code = progress.as_str().to_owned();
+                                        report.insert(
+                                            field,
+                                            tamma_brain_client::ReportValue::Text(code.clone()),
+                                        );
+                                        result = Some(code);
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            stage = %d.stage_id,
+                                            "could not evaluate catalog review progress"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     CallOutcome {
                         review_approved,
                         status,
@@ -840,6 +906,8 @@ Return a JSON object with:
                             summary: format!("{} turn output", role.as_str()),
                         }],
                         executed_role,
+                        result,
+                        report,
                         ..Default::default()
                     }
                 }
@@ -892,9 +960,7 @@ Return a JSON object with:
         checks: &[String],
         delivery: &mut Delivery,
     ) -> CallOutcome {
-        delivery.verified = false;
-        delivery.approved = false;
-        delivery.checked_tree = None;
+        delivery.invalidate_verification();
         // What an earlier check or a failed delivery said is stale from here, even when these
         // checks do not run: a later reviewer or repairer never reads it as this round's.
         delivery.check_output.clear();
@@ -1113,6 +1179,7 @@ Return a JSON object with:
             let _ = w.keep_live_evidence(&wf.workflow_id, "checks", &delivery.check_output);
         }
         let ok = build_ok && tests.unwrap_or(true) && lint.unwrap_or(true);
+        delivery.last_verify_passed = Some(ok);
         delivery.verified = ok
             && tests == Some(true)
             && (self
@@ -1126,6 +1193,8 @@ Return a JSON object with:
         // delivery refuses (`cloud_commit_tree`) instead of committing an unchecked tree.
         if delivery.verified && delivery.change.is_none() {
             delivery.checked_tree = tree_before;
+        } else if !delivery.verified {
+            delivery.checked_tree = None;
         }
         CallOutcome {
             status: if ok {
@@ -1205,8 +1274,7 @@ Return a JSON object with:
                     delivery.change = Some(change);
                 }
                 if changed {
-                    delivery.verified = false;
-                    delivery.approved = false;
+                    delivery.invalidate_verification();
                     let _ = w.record_cloud_review(wf, false, &[]);
                 }
                 CallOutcome {
@@ -1216,7 +1284,7 @@ Return a JSON object with:
                 }
             }
             Ok((tamma_git::BranchSyncOutcome::Conflict { .. }, _)) => {
-                delivery.approved = false;
+                delivery.invalidate_verification();
                 CallOutcome {
                     status: CallStatus::Blocked,
                     changed: Some(false),
@@ -1225,7 +1293,9 @@ Return a JSON object with:
                 }
             }
             Err(e) => {
-                delivery.approved = false;
+                // `cloud_sync` may have moved HEAD before persistence failed, so fail closed and
+                // invalidate all verification state alongside approval.
+                delivery.invalidate_verification();
                 // The merge would bring in a secret file: stopped before it started.
                 if e.is_blocked_secret() {
                     return CallOutcome {
@@ -1425,8 +1495,7 @@ Return a JSON object with:
                 "Commit the changes in this worktree?",
             ) && self.ensure_worktree(ctx)
             {
-                delivery.approved = false;
-                delivery.verified = false;
+                delivery.invalidate_verification();
                 let committed = w.cloud_commit(
                     wf,
                     &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),
@@ -2983,6 +3052,7 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 playbook,
             )),
             wait: false,
+            inputs: std::collections::BTreeMap::new(),
         };
         let root = workflow.params["repo_path"].as_str().map(PathBuf::from);
         let exec = Arc::new(DaemonExecutor::new(
@@ -6141,6 +6211,8 @@ mod tests {
             retry_policy: None,
             approval_policy: None,
             reads_stages: Vec::new(),
+            output: None,
+            hash: None,
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -6225,6 +6297,8 @@ mod tests {
             retry_policy: None,
             approval_policy: None,
             reads_stages: Vec::new(),
+            output: None,
+            hash: None,
         }
     }
 
@@ -6254,6 +6328,7 @@ mod tests {
             assumption_reason: None,
             expires_at_ms: 0,
             questions: vec![],
+            timeout: None,
             binds: None,
             evidence_stage_id: None,
         };
@@ -6496,6 +6571,8 @@ mod tests {
             retry_policy: None,
             approval_policy: None,
             reads_stages: Vec::new(),
+            output: None,
+            hash: None,
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -7296,6 +7373,7 @@ mod tests {
     mod plan_approval_binding;
     mod probe816;
     mod reads_stages;
+    mod review_progress;
     mod role_floor;
     mod sec816_gap;
     mod shell_approvals;

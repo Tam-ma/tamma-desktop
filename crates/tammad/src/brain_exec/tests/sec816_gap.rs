@@ -240,6 +240,8 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
         retry_policy: None,
         approval_policy: None,
         reads_stages: Vec::new(),
+        output: None,
+        hash: None,
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -957,6 +959,8 @@ print(json.dumps({
             retry_policy: None,
             approval_policy: None,
             reads_stages: Vec::new(),
+            output: None,
+            hash: None,
         };
         let mut delivery = Delivery::default();
         let (outcome, gated) = tokio::task::block_in_place(|| {

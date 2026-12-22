@@ -258,6 +258,9 @@ pub struct RunStartParams {
     pub client_request_id: Option<String>,
     #[serde(default)]
     pub wait: bool,
+    /// Engine 8: closed scalar inputs required by the flow (`{name: value}`, never free text).
+    #[serde(default)]
+    pub inputs: std::collections::BTreeMap<String, crate::protocol::ReportValue>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1691,6 +1694,7 @@ impl BrainService {
             capabilities: None,
             follow_up_of: None,
             client_facts: None,
+            inputs: p.inputs,
         };
         let req = StartRunRequest {
             capabilities: crate::protocol::capabilities_for(req.protocol_version.as_deref()),

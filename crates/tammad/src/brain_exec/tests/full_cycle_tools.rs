@@ -46,6 +46,8 @@ fn plan_directive() -> StepDirective {
         retry_policy: None,
         approval_policy: None,
         reads_stages: Vec::new(),
+        output: None,
+        hash: None,
     }
 }
 

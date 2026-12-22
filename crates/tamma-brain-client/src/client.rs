@@ -392,6 +392,7 @@ impl RemoteWorkflowBrain {
                 capabilities: req.capabilities.clone(),
                 follow_up_of: None,
                 client_facts: req.client_facts.clone(),
+                inputs: std::collections::BTreeMap::new(),
             };
             validate_start(&safe)?;
             return self
@@ -961,6 +962,17 @@ pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
                 "a follow-up starts with the run id its parent handed out".into(),
             ));
         }
+    }
+    if req.inputs.len() > crate::protocol::MAX_REPORT_FIELDS
+        || req
+            .inputs
+            .iter()
+            .any(|(k, v)| !crate::protocol::is_valid_report_key(k) || !v.is_valid())
+    {
+        return Err(BrainClientError::Invalid(format!(
+            "inputs may contain at most {} closed scalar entries (never free text)",
+            crate::protocol::MAX_REPORT_FIELDS
+        )));
     }
     let t = req.issue.title.trim();
     if t.is_empty() || t.chars().count() > limits::MAX_TITLE_CHARS {

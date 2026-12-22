@@ -54,6 +54,8 @@ fn directive_for(
         poll_interval_ms: None,
         retry_policy: None,
         approval_policy: None,
+        output: None,
+        hash: None,
     }
 }
 
