@@ -1206,6 +1206,9 @@ const LOCAL_WORK_INTENT_TERMS: &[&str] = &[
     "cancel",
     "delete",
     "remove",
+    "maintain",
+    "uid",
+    "uids",
 ];
 
 fn has_local_work_intent(lower: &str) -> bool {
@@ -1232,15 +1235,72 @@ const MULTI_CLAUSE_SEPARATORS: &[&str] = &[
 /// Prepositions introducing a scope/target phrase.
 const SCOPE_PREPOSITIONS: &[&str] = &[" in ", " on ", " across ", " via ", " from ", " into "];
 
+/// Positive allowlist of user-data / external-client nouns that may legitimately be coordinated
+/// with `" and "` inside a single outside-only ask (e.g. `"reminders and notes in a third-party
+/// calendar client"`). Requiring positive noun evidence on BOTH sides of `" and "` prevents a
+/// second verb predicate (like `"retain reminders"`) or repo-side object (like `"stable UIDs"`)
+/// from bypassing implementation and completion coverage.
+const EXTERNAL_COORDINATED_NOUNS: &[&str] = &[
+    "notes",
+    "reminders",
+    "alerts",
+    "alarms",
+    "notifications",
+    "bookmarks",
+    "attachments",
+    "annotations",
+    "comments",
+    "categories",
+    "colors",
+    "labels",
+    "tags",
+    "preferences",
+    "settings",
+    "invites",
+    "invitations",
+    "attendees",
+    "responses",
+    "events",
+    "entries",
+    "items",
+    "tasks",
+    "messages",
+    "emails",
+    "contacts",
+    "calendars",
+    "accounts",
+    "badges",
+    "widgets",
+    "permissions",
+    "shortcuts",
+    "previews",
+    "thumbnails",
+    "receipts",
+    "invoices",
+    "payments",
+    "subscriptions",
+    "orders",
+    "deliveries",
+];
+
+fn clean_token(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+}
+
+fn is_external_coordinated_noun(word: &str) -> bool {
+    let w = clean_token(word);
+    !w.is_empty() && EXTERNAL_COORDINATED_NOUNS.contains(&w)
+}
+
 /// Positive structural check that a quote expresses a SINGLE check scoped to `dependency` rather
 /// than a compound/mixed ask combining local repo obligations with an external check.
 ///
 /// - Rejects multi-clause separators (commas, `while`, `also`, `then`, `so that`, etc.).
-/// - Allows `" and "` ONLY for coordinating a short noun/adjective pair (at most 2 words on the
-///   non-dependency side before the scope preposition, with no independent scope preposition
-///   targeting anything other than `dependency`), e.g. `"Retain personal reminders and notes in
-///   a third-party calendar client"`, while rejecting mixed asks such as `"Keep UIDs stable in
-///   room feeds and retain personal reminders in a third-party calendar client"`.
+/// - Allows `" and "` ONLY when both coordinated terms have positive evidence of being single
+///   external/user-data nouns (e.g. `"Retain personal reminders and notes in a third-party
+///   calendar client"`), rejecting multi-predicate clauses such as `"Maintain stable UIDs and
+///   retain reminders in a third-party calendar client"` and `"Keep UIDs stable in room feeds
+///   and retain personal reminders in a third-party calendar client"`.
 fn is_single_clause_scoped_to_dependency(q_lower: &str, d_lower: &str) -> bool {
     if !dependency_appears_in_item(d_lower, q_lower) {
         return false;
@@ -1259,9 +1319,8 @@ fn is_single_clause_scoped_to_dependency(q_lower: &str, d_lower: &str) -> bool {
         let left_has_dep = dependency_appears_in_item(d_lower, left);
         let right_has_dep = dependency_appears_in_item(d_lower, right);
         if left_has_dep && right_has_dep {
-            // Two separate clauses each mentioning the dependency — ok only if neither carries
-            // an unrelated scope preposition.
-            return true;
+            return is_single_clause_scoped_to_dependency(left, d_lower)
+                && is_single_clause_scoped_to_dependency(right, d_lower);
         }
         if !left_has_dep && !right_has_dep {
             return false;
@@ -1271,22 +1330,29 @@ fn is_single_clause_scoped_to_dependency(q_lower: &str, d_lower: &str) -> bool {
             if SCOPE_PREPOSITIONS.iter().any(|p| left.contains(p)) {
                 return false;
             }
-            // Right side before the preposition introducing `dependency` must be a short
-            // coordinated noun (<= 2 words, e.g. `notes in a third-party calendar client`), not
-            // a second predicate clause (`retain personal reminders in a third-party ...`).
+            // Right side before the preposition introducing `dependency` must be a SINGLE
+            // external/user-data noun paired with a matching noun at the end of `left`
+            // (e.g. `reminders` and `notes`), never a verb predicate like `retain reminders`.
             let before_dep_prep = SCOPE_PREPOSITIONS
                 .iter()
                 .filter_map(|p| right.find(p).map(|idx| &right[..idx]))
                 .min_by_key(|s| s.len())
                 .unwrap_or(right);
-            if before_dep_prep.split_whitespace().count() > 2 {
+            let right_words: Vec<&str> = before_dep_prep.split_whitespace().collect();
+            let left_tail = left.split_whitespace().last().unwrap_or("");
+            if right_words.len() != 1
+                || !is_external_coordinated_noun(right_words[0])
+                || !is_external_coordinated_noun(left_tail)
+            {
                 return false;
             }
         } else {
-            // Left side names `dependency`; right side must be a short noun phrase (<= 2 words)
+            // Left side names `dependency`; right side must be a single external/user-data noun
             // with no independent scope preposition.
+            let right_words: Vec<&str> = right.split_whitespace().collect();
             if SCOPE_PREPOSITIONS.iter().any(|p| right.contains(p))
-                || right.split_whitespace().count() > 2
+                || right_words.len() != 1
+                || !is_external_coordinated_noun(right_words[0])
             {
                 return false;
             }
@@ -12768,6 +12834,56 @@ mod tests {
             "final summary must list each outside item, its dependency, and why: {summary}"
         );
         assert!(result.get("next_step").is_none(), "{result}");
+    }
+
+    #[test]
+    fn eligible_person_check_asks_never_exempt_mixed_local_and_external_asks_from_completion() {
+        let ledger = crate::asked::build(&[crate::asked::Source {
+            id: "msg-1".into(),
+            kind: crate::asked::SourceKind::Message,
+            text: concat!(
+                "- Retain personal reminders and notes in a third-party calendar client.\n",
+                "- Update the existing event in a third-party calendar client after refresh.\n",
+                "- Keep UIDs stable in room feeds and retain personal reminders in a third-party calendar client.\n",
+                "- Maintain stable UIDs and retain reminders in a third-party calendar client.\n",
+                "- Maintain stable UIDs and notes in a third-party calendar client.\n",
+            )
+            .into(),
+        }]);
+        let doc = concat!(
+            "# Requirements\n\n",
+            "## Checks a person must run\n\n",
+            "- Retain personal reminders and notes in a third-party calendar client. ",
+            "[external dependency=third-party calendar client | limitation=not_installed | ",
+            "reason=No third-party calendar client is installed here.] ",
+            "[asks ASK-1, ASK-2, ASK-3, ASK-4, ASK-5]\n",
+        );
+
+        let exempted = crate::asked::eligible_person_check_asks(&ledger, doc);
+        assert!(
+            exempted.contains("ASK-1"),
+            "genuine coordinated noun external ask must be exempted: {exempted:?}"
+        );
+        assert!(
+            exempted.contains("ASK-2"),
+            "genuine single-clause external ask must be exempted: {exempted:?}"
+        );
+        for mixed in ["ASK-3", "ASK-4", "ASK-5"] {
+            assert!(
+                !exempted.contains(mixed),
+                "mixed local+external ask {mixed} must NEVER be exempted from completion coverage: {exempted:?}"
+            );
+        }
+
+        // Verify the exact completion filter logic keeps ASK-3, ASK-4, and ASK-5 in the
+        // required completion check list while skipping only pure external checks ASK-1 & ASK-2.
+        let required_ids: Vec<&str> = ledger
+            .live()
+            .into_iter()
+            .filter(|item| !exempted.contains(&item.id))
+            .map(|item| item.id.as_str())
+            .collect();
+        assert_eq!(required_ids, vec!["ASK-3", "ASK-4", "ASK-5"]);
     }
 
     #[test]
