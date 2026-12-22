@@ -154,6 +154,17 @@
   const pendingChoice = $derived(decision.options.find((o) => o.id === pendingOption) ?? null);
   const requiresAck = $derived(decision.severity === "always_escalate" || offersOverride);
   const ackSatisfied = $derived(!requiresAck || ack);
+  const clarifyFieldPrefix = `${overrideWarningId}-clarify`;
+  function optionRequiresAck(o: DecisionOption): boolean {
+    if (!requiresAck) return false;
+    // Only explicit safe non-approving choices (Reject, Escalate, and clarification "Reply in
+    // your own words") bypass the acknowledgement box; destructive choices (delete, discard,
+    // abort, etc.) and approvals still require explicit acknowledgement.
+    const id = o.id.toLowerCase();
+    if (id === "reject" || id === "escalate") return false;
+    if (isClarification && id === "request_revision") return false;
+    return true;
+  }
   const blockedByCliDaemon = $derived(decision.taskKind === "governance_change" && daemon.needsDesktopRestart);
   const willSettle = $derived(
     isTask ? true : quorum <= 1 || (selectedOption !== null && selectedOption.votes + (selected === decision.myVote ? 0 : 1) >= quorum),
@@ -162,7 +173,7 @@
     !locked &&
       !blockedByCliDaemon &&
       selected !== null &&
-      ackSatisfied &&
+      (!selectedOption || !optionRequiresAck(selectedOption) || ack) &&
       (!needsFeedback || feedback.trim().length > 0) &&
       !busy &&
       !(decision.myVote !== null && selected === decision.myVote),
@@ -171,7 +182,7 @@
     !locked &&
       !blockedByCliDaemon &&
       pendingChoice !== null &&
-      ackSatisfied &&
+      (!optionRequiresAck(pendingChoice) || ack) &&
       (!needsFeedback || decision.notDone || feedback.trim().length > 0) &&
       !busy,
   );
@@ -292,7 +303,7 @@
   }
 
   function clickSingleOption(option: DecisionOption): void {
-    if (locked || busy || !ackSatisfied || blockedByCliDaemon) return;
+    if (locked || busy || (optionRequiresAck(option) && !ack) || blockedByCliDaemon) return;
     error = null;
     conflict = null;
     if (needsTwoStep(option)) {
@@ -743,9 +754,11 @@
           >
             <p class="text-2xs text-muted">{i18n.t("decision.clarifyIntro")}</p>
             {#each questions as q (q.id)}
-              <label class="flex flex-col gap-1 text-2xs text-muted">
-                <span class="text-xs text-fg">{q.text}</span>
+              <label for="{clarifyFieldPrefix}-{q.id}" class="flex flex-col gap-1 text-2xs text-muted">
+                <span class="text-xs text-fg" aria-hidden="true">{q.text}</span>
                 <textarea {...plainText}
+                  id="{clarifyFieldPrefix}-{q.id}"
+                  aria-label={q.text}
                   rows="2"
                   class="field h-auto w-full resize-y py-1.5 text-xs"
                   placeholder={i18n.t("decision.clarifyPlaceholder")}
@@ -755,7 +768,12 @@
                 ></textarea>
               </label>
             {/each}
-            <div class="flex justify-end">
+            <div class="flex flex-wrap items-center justify-end gap-2">
+              {#if requiresAck && !ack}
+                <p class="me-auto text-2xs text-warn" data-testid="clarification-ack-hint">
+                  {i18n.t("decision.ackHint")}
+                </p>
+              {/if}
               <button
                 type="submit"
                 class="btn btn-sm btn-primary"
@@ -853,7 +871,7 @@
               <button
                 type="button"
                 class="btn btn-sm {isPrimaryOption(o) ? 'btn-primary' : activePending ? 'border-accent bg-active' : ''}"
-                disabled={busy || !ackSatisfied || blockedByCliDaemon || testCommandLoading}
+                disabled={busy || (optionRequiresAck(o) && !ack) || blockedByCliDaemon || testCommandLoading}
                 title={blockedByCliDaemon ? "Restart Tamma to manage settings." : o.detail}
                 data-testid="decision-option-{o.id}"
                 onclick={() => clickSingleOption(o)}

@@ -25,6 +25,15 @@ use crate::ports::{extract_json_object, PortError};
 use crate::requirements::stages::sha256_hex;
 use crate::service::lock;
 
+/// Native provider session to continue across same-role, same-model coding stages within
+/// one coding round so later stages do not re-read files already in context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContinueSession {
+    pub account_id: String,
+    pub model: String,
+    pub native_thread_id: String,
+}
+
 /// One stage turn of a debug or coding run (it runs in the run's worktree).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DevTurn {
@@ -49,6 +58,10 @@ pub struct DevTurn {
     /// Live turn id shared between `WORKFLOW.INPUTS.RECORDED` and `COST.TURN.RECORDED`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_turn_id: Option<String>,
+    /// Active coding-round session to continue when routing selects the same account and model
+    /// on a non-review coding stage; always `None` for reviews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_session: Option<ContinueSession>,
     pub prompt: String,
     #[serde(default)]
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
@@ -59,6 +72,8 @@ pub struct DevTurn {
 pub struct DevReply {
     pub raw: String,
     pub provider_instance_id: Option<String>,
+    /// Provider native session/thread id returned for this turn (reused within one coding round).
+    pub native_thread_id: Option<String>,
     /// The turn's models by kind; only `models.reported` is the model that ran.
     pub models: crate::ports::TurnModels,
     /// The shell commands the turn ran (see [`super::shell`]).
@@ -384,9 +399,15 @@ impl DevAgent for ScriptedDevAgent {
         if let Some(e) = next.error {
             return Err(e);
         }
+        let native_thread_id = turn
+            .continue_session
+            .as_ref()
+            .map(|s| s.native_thread_id.clone())
+            .or_else(|| Some(format!("scripted-session-{}", turn.op_id)));
         Ok(DevReply {
             raw: next.reply.to_string(),
             provider_instance_id: Some("scripted-dev-agent".into()),
+            native_thread_id,
             models: Default::default(),
             shell: next.shell,
         })
@@ -1628,6 +1649,7 @@ mod tests {
             routing_role: String::new(),
             brain_role: None,
             live_turn_id: None,
+            continue_session: None,
             prompt: String::new(),
             approval_policy: Default::default(),
         }

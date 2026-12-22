@@ -1214,11 +1214,21 @@ impl crate::devruns::stages::DevAgent for HubAgent {
         spec.place.live_turn_id = turn.live_turn_id.clone();
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
+        if let Some(cs) = &turn.continue_session {
+            if !cs.model.is_empty() && !cs.native_thread_id.is_empty() {
+                spec.resume_session_if_same = Some((
+                    cs.account_id.clone(),
+                    cs.model.clone(),
+                    cs.native_thread_id.clone(),
+                ));
+            }
+        }
         let sub = format!("{}:{}", turn.workflow_id, turn.kind.as_str());
         let v = run_provider_turn(&self.hub, &self.turns, spec, Some(&sub), cancelled)?;
         Ok(crate::devruns::stages::DevReply {
             raw: v["output"].as_str().unwrap_or_default().to_owned(),
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
+            native_thread_id: v["native_thread_id"].as_str().map(str::to_owned),
             models: TurnModels::read(&v),
             shell: crate::devruns::shell::ShellTally::from_value(&v["shell"]),
         })
