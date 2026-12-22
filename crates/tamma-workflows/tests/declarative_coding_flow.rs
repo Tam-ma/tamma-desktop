@@ -1016,6 +1016,14 @@ fn failed_local_model_turn_enforces_safety_floors_and_pinned_sha_survives_db_rou
         .find(|r| r["run_id"] == err_run)
         .unwrap();
     assert_eq!(err_row["wait"]["reason_code"], REASON_FLOW_ESCALATED);
+    assert!(
+        err_row["wait"]["question"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("read_only_mutated_worktree"),
+        "expected read_only_mutated_worktree floor reason, got: {}",
+        err_row["wait"]
+    );
 
     // Clean rogue file before testing declarative `adl.debug` + DB round-trip pinned SHA.
     std::fs::remove_file(repo.join("sneaky.txt")).unwrap();
@@ -1293,7 +1301,14 @@ fn mutating_verify_gate_and_added_tests_without_test_command_both_fail_closed() 
             "role": "developer",
             "brief": "Add test.",
             "tools": "edit",
-            "on": { "succeeded": "complete", "failed": "escalate" }
+            "on": { "succeeded": "verify", "failed": "escalate" }
+        },
+        {
+            "kind": "action",
+            "stage_id": "verify",
+            "action": "verify_gate",
+            "params": { "checks": ["test"] },
+            "on": { "passed": "complete", "failed": "escalate" }
         }
     ]);
     let loaded2 = shared_flows::load(&[("adl.coding", &build_only.to_string())]);
@@ -1309,11 +1324,11 @@ fn mutating_verify_gate_and_added_tests_without_test_command_both_fail_closed() 
             work_stage: "impl".into(),
             request: "Add test without test_command".into(),
             labels: Vec::new(),
-            worktree: repo,
+            worktree: repo.clone(),
             origin: "chat".into(),
             test_command: None,
             lint_command: None,
-            base_oid: Some(base_oid),
+            base_oid: Some(base_oid.clone()),
             parent_run_id: None,
             request_id: None,
             single_session: false,
@@ -1324,5 +1339,383 @@ fn mutating_verify_gate_and_added_tests_without_test_command_both_fail_closed() 
         wf2.devrun_drive(&r2).unwrap(),
         "completed",
         "adding new tests when test_command is absent must fail closed"
+    );
+    let r2_row = wf2.devruns_get(json!({"run_id": r2})).unwrap();
+    assert!(
+        r2_row["wait"]["question"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("floor_unavailable"),
+        "expected floor_unavailable from missing test_command proof, got: {r2_row}"
+    );
+    std::fs::remove_file(repo.join("app.test.js")).unwrap();
+
+    // 3. Unexecuted checks are NEVER cached: a passing `verify_gate(["test", "lint"])` when
+    // `lint_command` is absent must NOT satisfy a subsequent `verify_gate(["lint"])`!
+    let h3 = Harness::new();
+    let ws3 = Arc::new(
+        tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(dir.path().join("ws3")))
+            .unwrap(),
+    );
+    let mut cfg3 = h3.config();
+    cfg3.devruns.enabled = true;
+    cfg3.ports.dev_agent = Some(Arc::new(ScriptedDevAgent {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|_turn: &DevTurn| {
+            Ok(DevReply {
+                raw: r#"{"status":"succeeded","summary":"ok"}"#.into(),
+                provider_instance_id: Some("dev-1".into()),
+                models: TurnModels::default(),
+                ..Default::default()
+            })
+        }),
+    }));
+    cfg3.ports.runner = ScriptedRunner::new(vec![CommandOutcome {
+        exit_code: Some(0),
+        output_tail: "1 passed\n".into(),
+        full_output: None,
+        report: None,
+        timed_out: false,
+    }]);
+    cfg3.ports.workspace = Some(ws3.clone());
+    let wf3 = common::open_after_tutorial(cfg3, Arc::new(|_| Ok(()))).unwrap();
+    wf3.confirm_caller_test_commands_for_tests();
+    let mut lint_cache_flow = sample_coding_flow("2.0.0");
+    lint_cache_flow["stages"] = json!([
+        {
+            "kind": "model",
+            "stage_id": "build",
+            "role": "developer",
+            "brief": "Build.",
+            "tools": "edit",
+            "on": { "succeeded": "verify_both" }
+        },
+        {
+            "kind": "action",
+            "stage_id": "verify_both",
+            "action": "verify_gate",
+            "params": { "checks": ["test", "lint"] },
+            "on": { "passed": "verify_lint_only", "failed": "escalate" }
+        },
+        {
+            "kind": "action",
+            "stage_id": "verify_lint_only",
+            "action": "verify_gate",
+            "params": { "checks": ["lint"] },
+            "on": { "passed": "complete", "failed": "escalate" }
+        }
+    ]);
+    let loaded3 = shared_flows::load(&[("adl.coding", &lint_cache_flow.to_string())]);
+    assert!(loaded3.broken.is_empty(), "{:?}", loaded3.broken);
+    wf3.set_shared_flows(loaded3);
+    let r3 = wf3
+        .devrun_start(&DevStart {
+            kind: Kind::Coding,
+            project_id: "proj-1".into(),
+            thread_id: Some("thr-lint-cache".into()),
+            work_workflow_id: String::new(),
+            work_stage: "impl".into(),
+            request: "Unexecuted lint must not hit cache".into(),
+            labels: Vec::new(),
+            worktree: repo.clone(),
+            origin: "chat".into(),
+            test_command: Some(vec!["npm".into(), "test".into()]),
+            lint_command: None,
+            base_oid: Some(base_oid),
+            parent_run_id: None,
+            request_id: None,
+            single_session: false,
+            direct_fix_reason: None,
+        })
+        .unwrap();
+    assert_ne!(
+        wf3.devrun_drive(&r3).unwrap(),
+        "completed",
+        "lint-only gate with no lint_command must fail instead of hitting test-only cache"
+    );
+    let r3_row = wf3.devruns_get(json!({"run_id": r3})).unwrap();
+    assert_eq!(r3_row["stage"], "verify_lint_only");
+
+    // 4. Deleting ALL inline tests from a tracked source file is still caught because
+    // `tracked_tests_before` is captured pre-turn!
+    std::fs::write(
+        repo.join("src_lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[test]\nfn existing_inline_test() { assert_eq!(add(1, 2), 3); }\n",
+    )
+    .unwrap();
+    git.cmd(&repo).args(["add", "src_lib.rs"]).run().unwrap();
+    git.cmd(&repo)
+        .args(["commit", "-m", "add inline test"])
+        .run()
+        .unwrap();
+    let inline_base = String::from_utf8_lossy(
+        &git.cmd(&repo)
+            .args(["rev-parse", "HEAD"])
+            .run()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+    let repo_for_inline = repo.clone();
+    let h4 = Harness::new();
+    let mut cfg4 = h4.config();
+    cfg4.devruns.enabled = true;
+    cfg4.ports.dev_agent = Some(Arc::new(ScriptedDevAgent {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(move |_turn: &DevTurn| {
+            // Delete the inline test completely so post-turn file has ZERO test markers!
+            std::fs::write(
+                repo_for_inline.join("src_lib.rs"),
+                "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+            )
+            .unwrap();
+            Ok(DevReply {
+                raw: r#"{"status":"succeeded","summary":"removed inline test"}"#.into(),
+                provider_instance_id: Some("dev-1".into()),
+                models: TurnModels::default(),
+                ..Default::default()
+            })
+        }),
+    }));
+    cfg4.ports.runner = ScriptedRunner::new(Vec::new());
+    cfg4.ports.workspace = Some(ws3);
+    let wf4 = common::open_after_tutorial(cfg4, Arc::new(|_| Ok(()))).unwrap();
+    let mut inline_flow = sample_coding_flow("2.0.0");
+    inline_flow["stages"] = json!([
+        {
+            "kind": "model",
+            "stage_id": "build",
+            "role": "developer",
+            "brief": "Edit lib.",
+            "tools": "edit",
+            "on": { "succeeded": "complete", "needs_revision": "escalate", "failed": "escalate" }
+        }
+    ]);
+    let loaded4 = shared_flows::load(&[("adl.coding", &inline_flow.to_string())]);
+    assert!(loaded4.broken.is_empty(), "{:?}", loaded4.broken);
+    wf4.set_shared_flows(loaded4);
+    let r4 = wf4
+        .devrun_start(&DevStart {
+            kind: Kind::Coding,
+            project_id: "proj-1".into(),
+            thread_id: Some("thr-inline-del".into()),
+            work_workflow_id: String::new(),
+            work_stage: "impl".into(),
+            request: "Inline test deletion".into(),
+            labels: Vec::new(),
+            worktree: repo,
+            origin: "chat".into(),
+            test_command: Some(vec!["cargo".into(), "test".into()]),
+            lint_command: None,
+            base_oid: Some(inline_base),
+            parent_run_id: None,
+            request_id: None,
+            single_session: false,
+            direct_fix_reason: None,
+        })
+        .unwrap();
+    assert_ne!(wf4.devrun_drive(&r4).unwrap(), "completed");
+    let r4_row = wf4.devruns_get(json!({"run_id": r4})).unwrap();
+    assert!(
+        r4_row["wait"]["question"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("existing_tests_edited"),
+        "deleting all inline tests from tracked source file must trigger existing_tests_edited: {r4_row}"
+    );
+}
+
+#[test]
+fn read_only_ui_check_can_write_evidence_in_scratch_and_route_changes_requested_back_to_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    git.cmd(&repo).args(["init"]).run().unwrap();
+    git.cmd(&repo)
+        .args(["config", "user.email", "t@example.com"])
+        .run()
+        .unwrap();
+    git.cmd(&repo)
+        .args(["config", "user.name", "Test"])
+        .run()
+        .unwrap();
+    std::fs::write(repo.join("App.svelte"), "<button>Old</button>\n").unwrap();
+    git.cmd(&repo).args(["add", "."]).run().unwrap();
+    git.cmd(&repo).args(["commit", "-m", "init"]).run().unwrap();
+    let base_oid = String::from_utf8_lossy(
+        &git.cmd(&repo)
+            .args(["rev-parse", "HEAD"])
+            .run()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+
+    let runner = ScriptedRunner::new(vec![
+        CommandOutcome {
+            exit_code: Some(0),
+            output_tail: "1 passed\n".into(),
+            full_output: None,
+            report: None,
+            timed_out: false,
+        },
+        CommandOutcome {
+            exit_code: Some(0),
+            output_tail: "1 passed\n".into(),
+            full_output: None,
+            report: None,
+            timed_out: false,
+        },
+    ]);
+    let ui_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ui_attempts_cb = ui_attempts.clone();
+    let repo_cb = repo.clone();
+    let agent = Arc::new(ScriptedDevAgent {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(move |turn: &DevTurn| match turn.stage.as_str() {
+            "build" => {
+                let n = ui_attempts_cb.load(std::sync::atomic::Ordering::SeqCst);
+                std::fs::write(
+                    repo_cb.join("App.svelte"),
+                    format!("<button>Fixed v{n}</button>\n"),
+                )
+                .unwrap();
+                Ok(DevReply {
+                    raw: r#"{"status":"succeeded","summary":"updated button"}"#.into(),
+                    provider_instance_id: Some("dev-1".into()),
+                    models: TurnModels::default(),
+                    ..Default::default()
+                })
+            }
+            "ui_check" => {
+                // `tools: "read_only"` must forbid worktree edits AND provide a run scratch/evidence
+                // folder where screenshots can be written without tripping worktree floors!
+                assert!(
+                    !turn.approval_policy.worktree_edits,
+                    "read_only ui_check must forbid worktree edits"
+                );
+                let scratch = turn
+                    .approval_policy
+                    .scratch_dir
+                    .as_ref()
+                    .expect("read_only ui_check must receive run scratch/evidence dir");
+                std::fs::create_dir_all(scratch).unwrap();
+                std::fs::write(scratch.join("screen.png"), b"PNG-EVIDENCE").unwrap();
+                let attempt = ui_attempts_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt == 0 {
+                    Ok(DevReply {
+                        raw: r#"{"status":"changes_requested","summary":"Button overlaps header"}"#
+                            .into(),
+                        provider_instance_id: Some("tester-1".into()),
+                        models: TurnModels::default(),
+                        ..Default::default()
+                    })
+                } else {
+                    Ok(DevReply {
+                        raw: r#"{"status":"succeeded","summary":"Layout clean"}"#.into(),
+                        provider_instance_id: Some("tester-1".into()),
+                        models: TurnModels::default(),
+                        ..Default::default()
+                    })
+                }
+            }
+            "code_review" => Ok(DevReply {
+                raw: r#"{"approved":true,"summary":"LGTM","issues":[]}"#.into(),
+                provider_instance_id: Some("rev-1".into()),
+                models: TurnModels::default(),
+                ..Default::default()
+            }),
+            other => panic!("unexpected stage {other}"),
+        }),
+    });
+
+    let h = Harness::new();
+    let ws = Arc::new(
+        tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(dir.path().join("ws"))).unwrap(),
+    );
+    let mut cfg = h.config();
+    cfg.devruns.enabled = true;
+    cfg.ports.dev_agent = Some(agent.clone());
+    cfg.ports.runner = runner;
+    cfg.ports.workspace = Some(ws);
+    let wf = common::open_after_tutorial(cfg, Arc::new(|_| Ok(()))).unwrap();
+    wf.confirm_caller_test_commands_for_tests();
+
+    let mut doc = sample_coding_flow("2.0.0");
+    doc["stages"] = json!([
+        {
+            "kind": "model",
+            "stage_id": "build",
+            "role": "developer",
+            "brief": "Update button.",
+            "tools": "edit",
+            "on": { "succeeded": "verify" }
+        },
+        {
+            "kind": "action",
+            "stage_id": "verify",
+            "action": "verify_gate",
+            "params": { "checks": ["test"] },
+            "on": { "passed": "ui_check", "failed": "build" }
+        },
+        {
+            "kind": "model",
+            "stage_id": "ui_check",
+            "role": "tester",
+            "brief": "Check rendered UI.",
+            "tools": "read_only",
+            "when": "ui_changed",
+            "on": { "succeeded": "code_review", "changes_requested": "build", "failed": "build" }
+        },
+        {
+            "kind": "model",
+            "stage_id": "code_review",
+            "role": "reviewer",
+            "brief": "Review.",
+            "tools": "read_only",
+            "review": true,
+            "on": { "approved": "complete", "needs_revision": "build" }
+        }
+    ]);
+    let loaded = shared_flows::load(&[("adl.coding", &doc.to_string())]);
+    assert!(loaded.broken.is_empty(), "{:?}", loaded.broken);
+    wf.set_shared_flows(loaded);
+
+    let run_id = wf
+        .devrun_start(&DevStart {
+            kind: Kind::Coding,
+            project_id: "proj-1".into(),
+            thread_id: Some("thr-ui-changes".into()),
+            work_workflow_id: String::new(),
+            work_stage: "impl".into(),
+            request: "Fix button".into(),
+            labels: Vec::new(),
+            worktree: repo,
+            origin: "chat".into(),
+            test_command: Some(vec!["npm".into(), "test".into()]),
+            lint_command: None,
+            base_oid: Some(base_oid),
+            parent_run_id: None,
+            request_id: None,
+            single_session: false,
+            direct_fix_reason: None,
+        })
+        .unwrap();
+    assert_eq!(wf.devrun_drive(&run_id).unwrap(), "completed");
+
+    let visited: Vec<String> = agent
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|t| t.stage.clone())
+        .collect();
+    assert_eq!(
+        visited,
+        vec!["build", "ui_check", "build", "ui_check", "code_review"],
+        "ui_check returning changes_requested must route back to build and then complete"
     );
 }

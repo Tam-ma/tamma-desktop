@@ -149,6 +149,7 @@ impl DeclarativeFlowBackend {
                         read_only,
                         reuse_session: *reuse_session && !*review,
                         verify_checks: None,
+                        git_action: None,
                     }),
                 })
             }
@@ -181,6 +182,7 @@ impl DeclarativeFlowBackend {
                         read_only: true,
                         reuse_session: false,
                         verify_checks: Some(checks),
+                        git_action: None,
                     }),
                 })
             }
@@ -408,6 +410,11 @@ impl DevBackend for DeclarativeFlowBackend {
 
         let explicit_target = on_map
             .get(outcome)
+            .or_else(|| {
+                (outcome == "needs_revision")
+                    .then(|| on_map.get("changes_requested"))
+                    .flatten()
+            })
             .or_else(|| on_map.get("default"))
             .map(String::as_str);
 
@@ -435,10 +442,16 @@ impl DevBackend for DeclarativeFlowBackend {
         // Orchestrator with what is still open rather than ending the work silently.
         let (max_steps, max_rounds, max_review_rounds) = self.bounds();
         if target == "escalate" {
+            let detail = receipt
+                .notes
+                .as_deref()
+                .filter(|n| !n.trim().is_empty())
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
             return Ok(self.orchestrator_wait(
                 &mut state,
                 REASON_FLOW_ESCALATED,
-                format!("Step `{stage_id}` ended with `{outcome}` and requested Orchestrator direction."),
+                format!("Step `{stage_id}` ended with `{outcome}`{detail} and requested Orchestrator direction."),
                 now_ms,
             ));
         }

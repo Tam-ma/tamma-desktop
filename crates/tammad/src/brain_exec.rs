@@ -38,6 +38,27 @@ pub const SUPPORTED_CALL_TYPES: &[&str] = &[
 /// `*.unsupported` reason codes).
 pub const UNSUPPORTED_CALL_TYPES: &[&str] = &["done_facts", "hygiene_action", "project_probe"];
 
+/// Supported `ExactCall` types executed by `brain_devruns` for coded `desktop-coding` and
+/// `desktop-debug` runs.
+pub const SUPPORTED_DEVRUN_CALL_TYPES: &[&str] = &[
+    "file_issue",
+    "git_action",
+    "provider_turn",
+    "tracker_action",
+    "verify_gate",
+];
+
+/// Supported `git_action.action_key` values executed by `brain_devruns` (`desktop-coding` /
+/// `desktop-debug`).
+pub const SUPPORTED_DEVRUN_GIT_ACTION_KEYS: &[&str] = &["commit", "commit_work_in_progress"];
+
+/// Supported `ExactCall` types executed by `brain_requirements` (`desktop-requirements`).
+pub const SUPPORTED_REQUIREMENTS_CALL_TYPES: &[&str] = &["provider_turn"];
+
+/// Supported `tracker_action.action` keys actually executed by Desktop today.
+/// Engine 14 `data_calls` keys land in 0.1.71.
+pub const SUPPORTED_TRACKER_ACTION_KEYS: &[&str] = &["file_issue"];
+
 /// Supported `git_action.action_key` values handled by [`DaemonExecutor::git_action`].
 /// Any other key returns `git_action.unsupported` (never `git_action.requires_approval`).
 pub const SUPPORTED_GIT_ACTION_KEYS: &[&str] = &[
@@ -59,13 +80,28 @@ pub const SUPPORTED_MCP_TOOLS: &[(&str, &str)] = &[("github", "get_pull_request_
 
 /// Generates the machine-readable manifest of every Brain call type and `git_action` key this
 /// Desktop release can run (`crates/tammad/contracts/brain-call-keys.v1.json`).
+/// Any flow not listed in `call_types_by_flow` / `git_action_keys_by_flow` uses the top-level
+/// `call_types` / `git_action_keys`.
 pub fn brain_call_keys_manifest() -> Value {
     json!({
         "schema": "tamma.brain-call-keys.v1",
         "source": "tamma-desktop",
         "call_types": SUPPORTED_CALL_TYPES,
+        "call_types_by_flow": {
+            "desktop-coding": SUPPORTED_DEVRUN_CALL_TYPES,
+            "desktop-debug": SUPPORTED_DEVRUN_CALL_TYPES,
+            "desktop-issue-cycle": SUPPORTED_CALL_TYPES,
+            "desktop-requirements": SUPPORTED_REQUIREMENTS_CALL_TYPES,
+            "desktop-subtask": SUPPORTED_CALL_TYPES,
+            "desktop-triage": SUPPORTED_CALL_TYPES,
+        },
         "unsupported_call_types": UNSUPPORTED_CALL_TYPES,
         "git_action_keys": SUPPORTED_GIT_ACTION_KEYS,
+        "git_action_keys_by_flow": {
+            "desktop-coding": SUPPORTED_DEVRUN_GIT_ACTION_KEYS,
+            "desktop-debug": SUPPORTED_DEVRUN_GIT_ACTION_KEYS,
+        },
+        "tracker_action_keys": SUPPORTED_TRACKER_ACTION_KEYS,
         "verify_gate_checks": SUPPORTED_VERIFY_GATE_CHECKS,
         "mcp_tools": SUPPORTED_MCP_TOOLS
             .iter()

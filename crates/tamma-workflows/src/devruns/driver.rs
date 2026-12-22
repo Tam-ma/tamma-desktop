@@ -1747,7 +1747,15 @@ impl Workflows {
                             let step_data = self.read(|c| store::data(c, &row.run_id)).ok();
                             let step_meta =
                                 step_data.as_ref().and_then(|d| d.facts.step_meta.clone());
-                            let step = if let Some(checks) =
+                            let has_file_issue = row.stage == super::file_issue::STAGE
+                                || lock(&self.dev_file_issues).contains_key(&row.run_id);
+                            let step = if has_file_issue {
+                                self.devrun_file_issue(&row).map(Some)
+                            } else if let Some(action_key) =
+                                step_meta.as_ref().and_then(|m| m.git_action.as_deref())
+                            {
+                                self.devrun_git_action_step(&row, action_key)
+                            } else if let Some(checks) =
                                 step_meta.as_ref().and_then(|m| m.verify_checks.as_deref())
                             {
                                 self.devrun_verify_gate_step(&row, checks)
@@ -3295,6 +3303,149 @@ impl Workflows {
         })
     }
 
+    /// Executes a `git_action` step (`commit` / `commit_work_in_progress`) for `desktop-coding`
+    /// and `desktop-debug` runs. An empty commit step (nothing changed) counts as `Succeeded`;
+    /// non-empty changes run through the staged-secret hygiene guard before committing.
+    fn devrun_git_action_step(
+        &self,
+        row: &DevRunRow,
+        action_key: &str,
+    ) -> Result<Option<StepReceipt>> {
+        let data = self.read(|c| store::data(c, &row.run_id))?;
+        let root = data
+            .worktree
+            .clone()
+            .map(PathBuf::from)
+            .ok_or_else(|| WorkflowError::internal("the run has no worktree"))?;
+        if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
+            return Ok(None);
+        }
+        let started_ms = self.now_ms();
+        let mut facts = data.facts.clone();
+        let receipt = if !matches!(action_key, "commit" | "commit_work_in_progress") {
+            let mut r = StepReceipt::with_status(Status::Failed);
+            r.notes = Some("git_action.unsupported".into());
+            r
+        } else {
+            let git = self
+                .cfg
+                .ports
+                .workspace
+                .as_ref()
+                .map(|ws| ws.git().clone())
+                .or_else(|| tamma_git::Git::system().ok());
+            let Some(git) = git else {
+                let mut r = StepReceipt::with_status(Status::Failed);
+                r.notes = Some("git_action.failed".into());
+                return Ok(Some(r));
+            };
+            let porcelain = git
+                .cmd(&root)
+                .args(["status", "--porcelain"])
+                .run()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+            match porcelain {
+                Ok(ref s) if s.is_empty() => {
+                    // Empty commit step (nothing changed): counts as done.
+                    StepReceipt::succeeded()
+                }
+                Ok(_) => {
+                    let candidates = tamma_git::hygiene::commit_candidates(&git, &root);
+                    let guarded = candidates.and_then(|set| {
+                        tamma_git::hygiene::guard(&set, tamma_git::hygiene::Guarded::Commit)
+                    });
+                    match guarded.map_err(WorkflowError::from_git) {
+                        Err(e) if e.is_blocked_secret() => {
+                            let mut r = StepReceipt::with_status(Status::Blocked);
+                            r.notes = Some("blocked-secret".into());
+                            r
+                        }
+                        Err(_) => {
+                            let mut r = StepReceipt::with_status(Status::Failed);
+                            r.notes = Some("git_action.failed".into());
+                            r
+                        }
+                        Ok(_) => {
+                            let staged_ok = git
+                                .cmd(&root)
+                                .args(["add", "-A"])
+                                .run()
+                                .is_ok_and(|o| o.code == Some(0));
+                            if !staged_ok {
+                                let mut r = StepReceipt::with_status(Status::Failed);
+                                r.notes = Some("git_action.failed".into());
+                                r
+                            } else {
+                                let staged_guard = tamma_git::hygiene::staged(&git, &root)
+                                    .and_then(|set| {
+                                        tamma_git::hygiene::guard(
+                                            &set,
+                                            tamma_git::hygiene::Guarded::Commit,
+                                        )
+                                    })
+                                    .map_err(WorkflowError::from_git);
+                                match staged_guard {
+                                    Err(e) if e.is_blocked_secret() => {
+                                        let _ = git.cmd(&root).args(["reset", "-q"]).run();
+                                        let mut r = StepReceipt::with_status(Status::Blocked);
+                                        r.notes = Some("blocked-secret".into());
+                                        r
+                                    }
+                                    Err(_) => {
+                                        let _ = git.cmd(&root).args(["reset", "-q"]).run();
+                                        let mut r = StepReceipt::with_status(Status::Failed);
+                                        r.notes = Some("git_action.failed".into());
+                                        r
+                                    }
+                                    Ok(_) => {
+                                        let msg = if action_key == "commit_work_in_progress" {
+                                            "Save work in progress"
+                                        } else {
+                                            "Implement the requested change"
+                                        };
+                                        let commit_cmd =
+                                            git.cmd(&root).repository_identity().unwrap_or_else(
+                                                |_| git.cmd(&root).checkpoint_identity(),
+                                            );
+                                        let committed = commit_cmd
+                                            .args(["commit", "-q", "--no-verify", "-m", msg])
+                                            .run()
+                                            .is_ok_and(|o| o.code == Some(0));
+                                        if committed {
+                                            StepReceipt::succeeded()
+                                        } else {
+                                            let mut r = StepReceipt::with_status(Status::Failed);
+                                            r.notes = Some("git_action.failed".into());
+                                            r
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    let mut r = StepReceipt::with_status(Status::Failed);
+                    r.notes = Some("git_action.failed".into());
+                    r
+                }
+            }
+        };
+        let now_ms = self.now_ms();
+        self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            if r.status != status::ACTIVE || r.phase != phase::STEP || r.step_seq != row.step_seq {
+                return Ok(None);
+            }
+            r.pending_receipt = Some(serde_json::to_string(&receipt)?);
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)?;
+            facts.pending_work_ms = now_ms.saturating_sub(started_ms).max(0);
+            store::save_facts(tx, &row.run_id, &facts)?;
+            Ok(Some(receipt))
+        })
+    }
+
     /// Runs a declarative / Brain 2.0.0 `verify_gate` call with ZERO model turns.
     /// Reuses cached passing check results whenever the worktree fingerprint is unchanged.
     fn devrun_verify_gate_step(
@@ -3336,34 +3487,51 @@ impl Workflows {
         };
         let fp_before = super::worktree_floors::worktree_fingerprint(git.as_ref(), &root);
 
-        // Reuse cached passing verify_gate result if the worktree fingerprint is unchanged.
-        if let (Some(fp), Some(cache)) = (fp_before.as_deref(), facts.verify_cache.as_ref()) {
-            if cache.covers(fp, &requested) {
-                let mut receipt = StepReceipt::succeeded();
-                let tests_req = requested
-                    .iter()
-                    .any(|c| matches!(c.trim().to_ascii_lowercase().as_str(), "test" | "tests"));
-                let lint_req = requested
-                    .iter()
-                    .any(|c| c.trim().eq_ignore_ascii_case("lint"));
-                receipt.tests_passed = tests_req.then_some(true);
-                receipt.lint_passed = lint_req.then_some(true);
-                let now_ms = self.now_ms();
-                return self.tx(|tx| {
-                    let mut r = store::load(tx, &row.run_id)?;
-                    if r.status != status::ACTIVE
-                        || r.phase != phase::STEP
-                        || r.step_seq != row.step_seq
-                    {
-                        return Ok(None);
-                    }
-                    r.pending_receipt = Some(serde_json::to_string(&receipt)?);
-                    r.updated_at_ms = now_ms;
-                    store::save(tx, &r)?;
-                    facts.pending_work_ms = now_ms.saturating_sub(started_ms).max(0);
-                    store::save_facts(tx, &row.run_id, &facts)?;
-                    Ok(Some(receipt))
-                });
+        // Reuse cached passing verify_gate result only for checks that are actually configured
+        // and were executed on this exact worktree fingerprint (never satisfy an unexecuted
+        // lint-only or build-only gate from a test-only cache).
+        let effective_requested: Vec<String> = requested
+            .iter()
+            .filter(|c| match c.trim().to_ascii_lowercase().as_str() {
+                "test" | "tests" => true,
+                "lint" => facts
+                    .lint_command
+                    .as_ref()
+                    .is_some_and(|cmd| !cmd.is_empty()),
+                "build" => confirmed_build_command(work.as_ref(), &facts).is_some(),
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        if !effective_requested.is_empty() {
+            if let (Some(fp), Some(cache)) = (fp_before.as_deref(), facts.verify_cache.as_ref()) {
+                if cache.covers(fp, &effective_requested) {
+                    let mut receipt = StepReceipt::succeeded();
+                    let tests_req = effective_requested.iter().any(|c| {
+                        matches!(c.trim().to_ascii_lowercase().as_str(), "test" | "tests")
+                    });
+                    let lint_req = effective_requested
+                        .iter()
+                        .any(|c| c.trim().eq_ignore_ascii_case("lint"));
+                    receipt.tests_passed = tests_req.then_some(true);
+                    receipt.lint_passed = lint_req.then_some(true);
+                    let now_ms = self.now_ms();
+                    return self.tx(|tx| {
+                        let mut r = store::load(tx, &row.run_id)?;
+                        if r.status != status::ACTIVE
+                            || r.phase != phase::STEP
+                            || r.step_seq != row.step_seq
+                        {
+                            return Ok(None);
+                        }
+                        r.pending_receipt = Some(serde_json::to_string(&receipt)?);
+                        r.updated_at_ms = now_ms;
+                        store::save(tx, &r)?;
+                        facts.pending_work_ms = now_ms.saturating_sub(started_ms).max(0);
+                        store::save_facts(tx, &row.run_id, &facts)?;
+                        Ok(Some(receipt))
+                    });
+                }
             }
         }
 
@@ -3414,7 +3582,6 @@ impl Workflows {
                             out.full_text()
                         ));
                     } else {
-                        check_families.push("lint".into());
                         report.push_str("lint: not configured\n");
                     }
                 }
@@ -3440,7 +3607,6 @@ impl Workflows {
                             out.full_text()
                         ));
                     } else {
-                        check_families.push("build".into());
                         report.push_str("build: not configured\n");
                     }
                 }
@@ -3524,6 +3690,8 @@ impl Workflows {
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
             facts.pending_work_ms = now_ms.saturating_sub(started_ms).max(0);
+            facts.pending_worktree_changed = false;
+            facts.pending_ui_changed = false;
             store::save_facts(tx, &row.run_id, &facts)?;
             Ok(Some(receipt))
         })
@@ -3674,11 +3842,19 @@ impl Workflows {
             );
         }
 
-        let approval_policy = tamma_providers::approvals::ReadPolicy {
-            worktree_edits: !meta.read_only,
-            workflow_step: true,
-            ..Default::default()
-        };
+        let mut approval_policy =
+            self.devrun_policy(work.as_ref(), &root, &row.run_id, kind, &stage)?;
+        approval_policy.worktree_edits = !meta.read_only;
+        approval_policy.workflow_step = true;
+        if meta.read_only {
+            if let Some(evidence_dir) = approval_policy.scratch_dir.as_ref() {
+                prompt.push_str(&format!(
+                    "\n\nRead-only worktree step: you may run commands and the app and save evidence \
+                     (such as screenshots) inside `{}` only. Do not edit any file in the worktree.",
+                    evidence_dir.display()
+                ));
+            }
+        }
         let live_turn_id = format!("turn-{}", new_id());
         let turn = stages::DevTurn {
             op_id: format!("devrun:{}:{}:{}", row.run_id, stage, row.step_seq),
@@ -3797,8 +3973,20 @@ impl Workflows {
                 ..
             }
         ) || floor_failed;
+        let turn_ui_changed = match &floor_outcome {
+            super::worktree_floors::FloorOutcome::Clean {
+                worktree_changed: true,
+                changed_files,
+                ..
+            } => super::worktree_floors::has_ui_changes(changed_files),
+            _ => false,
+        };
         if turn_mutated {
             facts.verify_cache = None;
+            facts.pending_worktree_changed = true;
+            if turn_ui_changed {
+                facts.pending_ui_changed = true;
+            }
         }
 
         let (reply_raw, turn_err) = match turn_result {
@@ -3823,7 +4011,7 @@ impl Workflows {
                 if !floor_failed && e.reason.as_deref() == Some(crate::ports::DAEMON_STOPPING) =>
             {
                 if turn_mutated {
-                    let _ = self.tx(|tx| store::save_facts(tx, &row.run_id, &facts));
+                    self.tx(|tx| store::save_facts(tx, &row.run_id, &facts))?;
                 }
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
@@ -3836,7 +4024,7 @@ impl Workflows {
                     && e.reason.as_deref() == Some(crate::ports::WAITING_FOR_LIMITS) =>
             {
                 if turn_mutated {
-                    let _ = self.tx(|tx| store::save_facts(tx, &row.run_id, &facts));
+                    self.tx(|tx| store::save_facts(tx, &row.run_id, &facts))?;
                 }
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
@@ -3853,6 +4041,8 @@ impl Workflows {
         };
 
         let mut receipt = StepReceipt::succeeded();
+        receipt.worktree_changed = facts.pending_worktree_changed;
+        receipt.ui_changed = facts.pending_ui_changed;
         match floor_outcome {
             super::worktree_floors::FloorOutcome::ReadOnlyMutated { changed_files } => {
                 facts.verify_cache = None;
@@ -3884,6 +4074,7 @@ impl Workflows {
                 facts.notes = Some(clip(&reason, coding::MAX_NOTES_CHARS));
                 receipt.status = Status::Failed;
                 receipt.notes = Some("floor_unavailable".into());
+                receipt.worktree_changed = true;
             }
             super::worktree_floors::FloorOutcome::Clean {
                 worktree_changed,
@@ -3931,10 +4122,17 @@ impl Workflows {
                                 Some("Review reply did not contain a valid JSON object.".into());
                         }
                     } else if let Some(obj) = Self::extract_json_object(raw) {
-                        match obj.get("status").and_then(Value::as_str) {
+                        let signal = obj
+                            .get("status")
+                            .or_else(|| obj.get("outcome"))
+                            .or_else(|| obj.get("verdict"))
+                            .and_then(Value::as_str);
+                        match signal {
                             Some("blocked") => receipt.status = Status::Blocked,
                             Some("failed") => receipt.status = Status::Failed,
-                            Some("needs_revision") => receipt.status = Status::NeedsRevision,
+                            Some("needs_revision" | "changes_requested") => {
+                                receipt.status = Status::NeedsRevision;
+                            }
                             _ => {}
                         }
                     }
@@ -3974,6 +4172,8 @@ impl Workflows {
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
             facts.pending_work_ms = now_ms.saturating_sub(started_ms).max(0);
+            facts.pending_worktree_changed = false;
+            facts.pending_ui_changed = false;
             store::save_facts(tx, &row.run_id, &facts)?;
             Ok(Some(receipt))
         })
@@ -4087,6 +4287,8 @@ impl Workflows {
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
             facts.pending_work_ms = now_ms.saturating_sub(started_ms).max(0);
+            facts.pending_worktree_changed = false;
+            facts.pending_ui_changed = false;
             store::save_facts(tx, &row.run_id, &facts)?;
             Ok(Some(receipt))
         })

@@ -692,6 +692,14 @@ pub struct Facts {
     /// Cached passing `verify_gate` result bound to a worktree fingerprint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_cache: Option<super::worktree_floors::VerifyCache>,
+    /// Carries forward worktree mutation signals from an interrupted turn (`DAEMON_STOPPING` /
+    /// `WAITING_FOR_LIMITS`) so the resumed turn still invalidates prior verification even if it
+    /// makes no further edits.
+    #[serde(default)]
+    pub pending_worktree_changed: bool,
+    /// Carries forward UI mutation signals from an interrupted turn.
+    #[serde(default)]
+    pub pending_ui_changed: bool,
     /// What Tamma read from its own test runs at red, green and verify, newest last.
     #[serde(default)]
     pub measured: Vec<MeasuredRecord>,

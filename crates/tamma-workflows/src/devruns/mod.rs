@@ -199,6 +199,9 @@ pub struct StepMeta {
     /// When `Some`, this step is a `verify_gate` call (Tamma runs checks directly, zero model turns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_checks: Option<Vec<String>>,
+    /// When `Some`, this step is a `git_action` call (e.g. `"commit"` / `"commit_work_in_progress"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_action: Option<String>,
 }
 
 /// What the client does next.
