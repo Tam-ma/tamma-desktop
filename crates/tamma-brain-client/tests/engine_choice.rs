@@ -854,6 +854,83 @@ async fn plain_full_and_lite_starts_including_chat_advertise_optional_max_turns_
 }
 
 #[tokio::test]
+async fn requirements_debug_and_coding_starts_omit_reads_stages_in_header_and_body() {
+    use tamma_brain_client::protocol::{
+        RunContext, RunOrigin, CAPABILITY_READS_STAGES, CLIENT_CAPABILITIES_HEADER,
+    };
+
+    let s = seat("pro", Engine::Full).await;
+    s.svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let ctx = RunContext {
+        device_id: "dev-1".into(),
+        thread_id: "thr-1".into(),
+        project_id: Some("proj-1".into()),
+        request_id: Some("req-1".into()),
+        origin: RunOrigin::Chat,
+    };
+
+    s.svc
+        .requirements_start(ctx.clone(), "req-cap-hdr-1")
+        .await
+        .unwrap();
+    for wf_id in [
+        tamma_brain_client::devruns::DESKTOP_DEBUG_WORKFLOW_ID,
+        tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID,
+    ] {
+        // MockBrain records every authenticated start request before checking playbooks.
+        let _ = s
+            .svc
+            .devrun_start(wf_id, ctx.clone(), &[], &format!("dev-cap-hdr-{wf_id}"))
+            .await;
+    }
+
+    let start_bodies: Vec<_> = s
+        .mock
+        .requests()
+        .into_iter()
+        .filter(|(path, _)| path == "/v1/workflows/start")
+        .collect();
+    let start_headers: Vec<_> = s
+        .mock
+        .request_headers()
+        .into_iter()
+        .filter(|(path, _)| path == "/v1/workflows/start")
+        .collect();
+    assert_eq!(
+        start_bodies.len(),
+        3,
+        "expected requirements + debug + coding starts"
+    );
+    assert_eq!(start_headers.len(), 3);
+    for (idx, ((_, body), (_, headers))) in
+        start_bodies.iter().zip(start_headers.iter()).enumerate()
+    {
+        let body_caps = body["capabilities"]
+            .as_array()
+            .expect("specialized start declares capabilities");
+        assert!(
+            !body_caps
+                .iter()
+                .any(|c| c.as_str() == Some(CAPABILITY_READS_STAGES)),
+            "specialized start #{idx} must omit reads_stages from body: {body}"
+        );
+        let caps_hdr = headers
+            .get(CLIENT_CAPABILITIES_HEADER)
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(
+            !caps_hdr
+                .split(',')
+                .any(|c| c.trim() == CAPABILITY_READS_STAGES),
+            "specialized start #{idx} must omit reads_stages from header: {caps_hdr}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn mock_brain_records_user_skipped_only_when_user_chooses_proceed() {
     use tamma_brain_client::protocol::{AnsweredBy, Decision, NextStepRequest};
     let s = seat("pro", Engine::Full).await;

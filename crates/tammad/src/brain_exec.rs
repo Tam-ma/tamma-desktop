@@ -651,7 +651,9 @@ Return a JSON object with:
                                 output_unsaved = true;
                             }
                         }
-                        if is_review && !is_triage {
+                        if output_unsaved {
+                            delivery.approved = false;
+                        } else if is_review && !is_triage {
                             let _ = w.record_cloud_review(wf, delivery.approved, &open_issues);
                         } else if role == Role::Repairer {
                             // Items the repairer found already met, with why: the next pre-merge
@@ -1484,12 +1486,7 @@ fn directive_is_mutating(directive: &tamma_brain_client::protocol::StepDirective
     if directive.stage_id == "sync" {
         return true;
     }
-    if tamma_brain_client::is_desktop_triage_stage(&directive.stage_id)
-        && matches!(
-            directive.stage_id.as_str(),
-            "triage.mark" | "labels.write" | "triage.unmark" | "sub_issues.file"
-        )
-    {
+    if tamma_brain_client::triage::is_desktop_triage_bookkeeping_stage(&directive.stage_id) {
         return true;
     }
     let default_call;
@@ -1512,7 +1509,7 @@ fn directive_is_mutating(directive: &tamma_brain_client::protocol::StepDirective
         ExactCall::McpTool { server, tool, .. } => {
             !(server == "github" && tool == "get_pull_request_diff")
         }
-        ExactCall::VerifyGate { .. } => false,
+        ExactCall::VerifyGate { .. } => true,
     })
 }
 
@@ -1638,7 +1635,6 @@ struct TurnPermissions {
     tools: Vec<String>,
     write: bool,
     shell: bool,
-    bash: bool,
     tests: bool,
     lint: bool,
 }
@@ -1730,7 +1726,6 @@ impl TurnPermissions {
                 "MultiEdit" => p.write_tools(&["MultiEdit"]),
                 "bash" | "Bash" | "run_tests" | "run_lint" => {
                     p.shell = true;
-                    p.bash |= matches!(name.as_str(), "bash" | "Bash");
                     p.tests |= name != "run_lint";
                     p.lint |= name != "run_tests";
                     // Each command the step runs is decided at its own level when it asks

@@ -424,6 +424,70 @@ async fn reads_stages_enforces_cross_run_isolation_non_provider_calls_mixed_dire
     assert_eq!(out_mixed.status, CallStatus::Blocked);
     assert_eq!(out_mixed.note.as_deref(), Some("inputs.stage_missing"));
 
+    // B4c: All four desktop-triage bookkeeping write stages (including `split.create`) must
+    // stop closed when a declared `reads_stages` output is missing, even with empty exact_calls
+    // or a read-only turn.
+    for (idx, stage_id) in [
+        "triage.mark",
+        "split.create",
+        "labels.write",
+        "triage.unmark",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut triage_dir = directive_for(
+            20 + idx as u32,
+            stage_id,
+            Role::Orchestrator,
+            &["read"],
+            &["split.decompose"],
+        );
+        triage_dir.exact_calls.clear();
+        let call = tamma_brain_client::driver::default_turn(&triage_dir);
+        let out_triage = tokio::task::block_in_place(|| {
+            exec.execute(
+                &StepContext {
+                    run_id: "run-A",
+                    depth: 0,
+                    directive: &triage_dir,
+                    cancel: &cancel,
+                },
+                &call,
+            )
+        });
+        assert_eq!(
+            out_triage.status,
+            CallStatus::Blocked,
+            "triage bookkeeping stage {stage_id} must block on missing reads_stages"
+        );
+        assert_eq!(
+            out_triage.note.as_deref(),
+            Some("inputs.stage_missing"),
+            "{stage_id}"
+        );
+    }
+
+    // B4d: A VerifyGate with missing reads_stages also stops closed instead of ignoring it silently.
+    let mut gate_dir = directive_for(30, "verify_step", Role::Tester, &["read"], &["never_ran"]);
+    gate_dir.exact_calls = vec![ExactCall::VerifyGate {
+        gate_id: "g1".into(),
+        required_checks: vec!["tests".into()],
+    }];
+    let out_gate = tokio::task::block_in_place(|| {
+        exec.execute(
+            &StepContext {
+                run_id: "run-A",
+                depth: 0,
+                directive: &gate_dir,
+                cancel: &cancel,
+            },
+            &gate_dir.exact_calls[0],
+        )
+    });
+    assert_eq!(out_gate.status, CallStatus::Blocked);
+    assert_eq!(out_gate.note.as_deref(), Some("inputs.stage_missing"));
+
     // B5: Workflow-less executor (standalone brain.run.start) validates malformed lists,
     // blocks mutating steps, and injects an explicit NOT AVAILABLE note on read-only steps.
     let standalone_dir = tempfile::tempdir().unwrap();
