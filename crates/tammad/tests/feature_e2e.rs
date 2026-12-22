@@ -1193,6 +1193,8 @@ fn sync_playbook(
     let sync_call = if use_git_action {
         ExactCall::GitAction {
             action_key: "sync".into(),
+            base_ref: None,
+            allow_detached: None,
         }
     } else {
         // Exact directive shape emitted by Tamma PR #610 (`DesktopCyclePolicy.StepFor(Sync)`).
@@ -1209,6 +1211,7 @@ fn sync_playbook(
             ],
             max_turns: Some(40),
             skill: None,
+            timeout_ms: None,
         }
     };
     vec![
@@ -1227,9 +1230,12 @@ fn sync_playbook(
                     ],
                     max_turns: Some(60),
                     skill: None,
+                    timeout_ms: None,
                 },
                 ExactCall::GitAction {
                     action_key: "commit".into(),
+                    base_ref: None,
+                    allow_detached: None,
                 },
             ],
         ),
@@ -1239,6 +1245,7 @@ fn sync_playbook(
             vec![ExactCall::VerifyGate {
                 gate_id: "verify".into(),
                 required_checks: vec!["tests".into()],
+                checks: vec![],
             }],
         ),
         ("sync", Role::Implementer, vec![sync_call]),
@@ -1251,6 +1258,7 @@ fn sync_playbook(
                 allowed_tools: vec!["read_file".into(), "search".into()],
                 max_turns: Some(30),
                 skill: None,
+                timeout_ms: None,
             }],
         ),
     ]

@@ -385,6 +385,7 @@ async fn a_tester_step_with_a_shell_starts_at_dial_75_without_a_gate() {
         allowed_tools: vec!["read_file".into(), "bash".into()],
         max_turns: Some(8),
         skill: None,
+        timeout_ms: None,
     };
     let (outcome, gated) = tokio::task::block_in_place(|| {
         watching_gates(&row.workflow_id, &cancel, || exec.execute(&ctx, &call))
@@ -415,6 +416,12 @@ fn directive(stage: &str, role: Role) -> StepDirective {
         review_vote: None,
         output_schema: None,
         labels: Vec::new(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
         reads_stages: Vec::new(),
     }
 }
@@ -473,6 +480,7 @@ async fn verify_at_75(change: impl Fn(&Path)) -> (CallOutcome, bool) {
     let call = ExactCall::VerifyGate {
         gate_id: "verify".into(),
         required_checks: vec!["test".into()],
+        checks: vec![],
     };
     tokio::task::block_in_place(|| {
         watching_gates_running_checks(&row.workflow_id, &cancel, || exec.execute(&ctx, &call))
@@ -574,6 +582,7 @@ async fn a_verify_gate_skips_the_missing_build_and_gates_and_runs_each_check_at_
     let call = ExactCall::VerifyGate {
         gate_id: "verify".into(),
         required_checks: vec!["build".into(), "test".into(), "lint".into()],
+        checks: vec![],
     };
     let (outcome, gated) = tokio::task::block_in_place(|| {
         watching_gates_running_checks(&row.workflow_id, &cancel, || exec.execute(&ctx, &call))
@@ -689,6 +698,7 @@ async fn an_editing_steps_confirmed_check_runs_through_execute_without_a_gate() 
         allowed_tools: vec!["read_file".into(), "edit_file".into(), "bash".into()],
         max_turns: Some(8),
         skill: None,
+        timeout_ms: None,
     };
     let (_, gated) = tokio::task::block_in_place(|| {
         watching_gates(&row.workflow_id, &cancel, || exec.execute(&ctx, &call))

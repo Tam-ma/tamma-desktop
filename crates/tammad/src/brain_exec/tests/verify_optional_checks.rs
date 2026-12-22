@@ -62,6 +62,12 @@ async fn verify_in(
         review_vote: None,
         output_schema: None,
         labels: Vec::new(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
         reads_stages: Vec::new(),
     };
     let cancel = CancellationToken::new();
@@ -74,6 +80,7 @@ async fn verify_in(
     let call = ExactCall::VerifyGate {
         gate_id: "verify".into(),
         required_checks: checks.iter().map(|s| (*s).to_owned()).collect(),
+        checks: vec![],
     };
     let outcome = tokio::task::block_in_place(|| exec.execute(&ctx, &call));
     let report = outcome

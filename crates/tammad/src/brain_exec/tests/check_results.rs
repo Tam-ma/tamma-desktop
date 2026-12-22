@@ -29,6 +29,12 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         review_vote: None,
         output_schema: None,
         labels: Vec::new(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
         reads_stages: Vec::new(),
     };
     let cancel = CancellationToken::new();
@@ -44,6 +50,7 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         allowed_tools: tools,
         max_turns,
         skill: None,
+        timeout_ms: None,
     };
     let mcp = |tool: &str| ExactCall::McpTool {
         server: "github".into(),
@@ -60,12 +67,15 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
             ExactCall::VerifyGate {
                 gate_id: "checks".into(),
                 required_checks: vec![],
+                checks: vec![],
             },
             "governance.denied",
         ),
         (
             ExactCall::GitAction {
                 action_key: "sync".into(),
+                base_ref: None,
+                allow_detached: None,
             },
             "governance.denied",
         ),
@@ -257,6 +267,12 @@ fn coding_child(stage: &str) -> tamma_brain_client::protocol::SubWorkflowSpawn {
         review_vote: None,
         output_schema: None,
         labels: Vec::new(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
         reads_stages: Vec::new(),
     };
     tamma_brain_client::protocol::SubWorkflowSpawn {
@@ -266,6 +282,8 @@ fn coding_child(stage: &str) -> tamma_brain_client::protocol::SubWorkflowSpawn {
         role: Role::Implementer,
         depth: 1,
         directive,
+        inputs: None,
+        reads_stages: vec![],
     }
 }
 

@@ -243,6 +243,12 @@ async fn a_steps_approvals_read_the_environment_the_agent_was_launched_with() {
         review_vote: None,
         output_schema: None,
         labels: vec![],
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
         reads_stages: Vec::new(),
     };
     let call = ExactCall::ProviderTurn {
@@ -251,6 +257,7 @@ async fn a_steps_approvals_read_the_environment_the_agent_was_launched_with() {
         allowed_tools: vec!["read_file".into(), "edit_file".into(), "bash".into()],
         max_turns: Some(8),
         skill: None,
+        timeout_ms: None,
     };
     let step = |run_id: &str, name: &str| {
         w.account

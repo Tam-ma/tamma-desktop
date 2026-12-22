@@ -233,6 +233,12 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
         review_vote: None,
         output_schema: None,
         labels: Vec::new(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
         reads_stages: Vec::new(),
     };
     let cancel = CancellationToken::new();
@@ -245,6 +251,7 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
     let call = ExactCall::VerifyGate {
         gate_id: "verify".into(),
         required_checks: vec!["test".into()],
+        checks: vec![],
     };
     tokio::task::block_in_place(|| {
         watching_gates_running_checks(&run.row.workflow_id, &cancel, || exec.execute(&ctx, &call))
@@ -943,6 +950,12 @@ print(json.dumps({
             review_vote: None,
             output_schema: None,
             labels: Vec::new(),
+            step_kind: None,
+            narration: None,
+            timeout_ms: None,
+            poll_interval_ms: None,
+            retry_policy: None,
+            approval_policy: None,
             reads_stages: Vec::new(),
         };
         let mut delivery = Delivery::default();

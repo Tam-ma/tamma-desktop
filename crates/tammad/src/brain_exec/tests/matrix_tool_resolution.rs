@@ -46,6 +46,7 @@ fn step_directive(
             allowed_tools: tools(allowed_tools),
             max_turns: Some(8),
             skill: None,
+            timeout_ms: None,
         }],
         max_retries: 1,
         directive_hash: "0".repeat(64),
@@ -54,6 +55,12 @@ fn step_directive(
         review_vote: None,
         output_schema: None,
         labels: Vec::new(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
         reads_stages: Vec::new(),
     }
 }

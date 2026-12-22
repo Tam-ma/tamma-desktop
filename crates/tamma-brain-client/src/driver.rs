@@ -162,6 +162,11 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         None
     }
 
+    /// Called once when the person explicitly approves an `action_approval` human wait in this
+    /// run (`answered_by == AnsweredBy::User`, `choice == "approve"`). Implementations may grant
+    /// a single-use approval for that exact action so the person is not asked twice.
+    fn on_action_approved(&self, _run_id: &str, _action_key: &str) {}
+
     /// Drives a child run it takes to its end (blocking) and returns how it ended with its
     /// final token as the completion proof. The directive is moved in and dropped there.
     fn run_child(
@@ -190,7 +195,31 @@ pub fn default_turn(d: &StepDirective) -> ExactCall {
         tier: d.recommended_tier,
         allowed_tools: Vec::new(),
         max_turns: None,
+        timeout_ms: None,
         skill: None,
+    }
+}
+
+/// Formats an escalation message for the person, giving plain-language headlines for undo
+/// outcomes (`failed_and_undone` and `undo_failed`) while preserving bounded state details.
+pub fn format_escalation_message(reason_code: &str, raw_message: &str) -> String {
+    let detail = clip(raw_message.trim(), 500);
+    let headline = match reason_code {
+        "failed_and_undone" => Some("It failed and was undone."),
+        "undo_failed" => Some("It failed, and the undo failed too."),
+        _ => None,
+    };
+    match headline {
+        Some(head) if detail.is_empty() || detail.eq_ignore_ascii_case(head) => head.to_owned(),
+        Some(head)
+            if detail
+                .to_ascii_lowercase()
+                .starts_with(&head.trim_end_matches('.').to_ascii_lowercase()) =>
+        {
+            detail
+        }
+        Some(head) => clip(&format!("{head} {detail}"), 500),
+        None => detail,
     }
 }
 
@@ -310,6 +339,8 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         review_issues: None,
         filed_issue,
         executed_role,
+        acceptance: None,
+        result: None,
     }
 }
 
@@ -458,7 +489,9 @@ impl PendingHuman {
                     id: o.id,
                 })
                 .collect(),
-            action_key: d.action_key.filter(|k| is_delivery_action(k)),
+            action_key: d
+                .action_key
+                .filter(|k| is_delivery_action(k) || is_wire_id(k)),
             expires_at_ms: d.expires_at_ms,
         }
     }
@@ -879,7 +912,7 @@ impl RemoteRunDriver {
                     });
                 }
                 Decision::Escalate(e) => {
-                    let message = clip(&e.message, 500);
+                    let message = format_escalation_message(&e.reason_code, &e.message);
                     self.store.update_run(
                         run_id,
                         &RunUpdate {
@@ -976,6 +1009,7 @@ impl RemoteRunDriver {
                     child_run_id: child_id,
                     outcome: ran.outcome,
                     completion_proof: ran.completion_proof,
+                    summary_id: None,
                 });
                 continue;
             }
@@ -1012,6 +1046,7 @@ impl RemoteRunDriver {
                 child_run_id: child_id,
                 outcome,
                 completion_proof: proof,
+                summary_id: None,
             });
         }
         let status = if summaries
@@ -1040,6 +1075,8 @@ impl RemoteRunDriver {
             review_issues: None,
             filed_issue: None,
             executed_role: None,
+            acceptance: None,
+            result: None,
         })
     }
 
@@ -1077,30 +1114,49 @@ impl RemoteRunDriver {
             };
             let mut outcomes = Vec::with_capacity(calls.len());
             let mut action: Option<(String, ActionOutcome)> = None;
+            let mut tracker_outcome: Option<ActionOutcome> = None;
             for call in &calls {
                 if cancel.is_cancelled() {
                     break;
                 }
                 let o = exec.execute(&ctx, call);
-                // One delivery action per stage: a `git_action` naming it, or an executor that
-                // reported an outcome on a stage named after it.
+                // One delivery action per stage: a `git_action` naming it, `file_issue`, or an
+                // executor that reported an outcome on a stage named after a delivery action.
+                // `tracker_action` is matched BEFORE the delivery-stage fallback so a tracker
+                // denial on a stage named `push`/`merge`/`open_pull_request` is never attributed
+                // to a delivery `action_key`, and takes precedence over an earlier delivery call
+                // in a mixed-call step.
                 let key = match call {
-                    ExactCall::GitAction { action_key } if is_delivery_action(action_key) => {
-                        Some(action_key.as_str())
+                    // `tracker_action` never returns `needs_approval` (the cell ends the run on
+                    // that); carry `denied` / `done` when reported while keeping `action_key`
+                    // restricted to delivery keys.
+                    ExactCall::TrackerAction { .. } => {
+                        if matches!(
+                            o.action_outcome,
+                            Some(ActionOutcome::Done | ActionOutcome::Denied)
+                        ) {
+                            tracker_outcome = o.action_outcome;
+                            action = None;
+                        }
+                        None
                     }
-                    _ if o.action_outcome.is_some() && is_delivery_action(&stage_id) => {
-                        Some(stage_id.as_str())
+                    ExactCall::GitAction { action_key, .. } if is_delivery_action(action_key) => {
+                        Some(action_key.as_str())
                     }
                     // `file_issue` reports its own outcome (done, needs_approval, denied); a
                     // client that cannot file says `blocked` with the note `unsupported`.
                     ExactCall::FileIssue(_) if o.action_outcome.is_some() => {
                         Some(crate::protocol::file_issue::ACTION_KEY)
                     }
+                    _ if o.action_outcome.is_some() && is_delivery_action(&stage_id) => {
+                        Some(stage_id.as_str())
+                    }
                     _ => None,
                 };
                 if let Some(key) = key {
                     if let Some(out) = derive_action_outcome(&o) {
                         action = Some((key.to_owned(), out));
+                        tracker_outcome = None;
                     }
                 }
                 let stop = o.status != CallStatus::Succeeded || o.review_approved == Some(false);
@@ -1124,10 +1180,18 @@ impl RemoteRunDriver {
                 || has_outcome_note("verify_gate.no_workspace")
                 || has_outcome_note("git_action.no_workspace");
             let mut receipt = if is_triage || is_desktop_triage_stage(&stage_id) {
-                build_desktop_triage_receipt(&stage_id, outcomes)
+                let mut r = build_desktop_triage_receipt(&stage_id, outcomes);
+                if let Some(out) = tracker_outcome {
+                    r.action_key = None;
+                    r.action_outcome = Some(out);
+                }
+                r
             } else {
                 let mut r = build_receipt(outcomes);
-                if let Some((key, out)) = action {
+                if let Some(out) = tracker_outcome {
+                    r.action_key = None;
+                    r.action_outcome = Some(out);
+                } else if let Some((key, out)) = action {
                     r.action_key = Some(key);
                     r.action_outcome = Some(out);
                 }
@@ -1177,6 +1241,8 @@ impl RemoteRunDriver {
         let note = self.exec.wait_note(&wait);
         let pending = PendingHuman::from_directive(run_id, wait).with_local_note(note.as_deref());
         let wait_id = pending.wait_id.clone();
+        let wait_kind = pending.kind;
+        let wait_action_key = pending.action_key.clone();
         // `expires_at_ms == 0` means no deadline; human waits never expire locally.
         let _has_deadline = pending.expires_at_ms > 0;
         let mut rx = self.waits.register(pending);
@@ -1195,7 +1261,17 @@ impl RemoteRunDriver {
                     let Ok((answer, delivered)) = got else {
                         return Err(BrainClientError::Local("the wait was closed".into()));
                     };
+                    let approved_action = (wait_kind == HumanWaitKind::ActionApproval
+                        && answer.answered_by == AnsweredBy::User
+                        && answer.choice == "approve")
+                        .then(|| wait_action_key.clone())
+                        .flatten();
                     let res = self.send_answer(run_id, run_token, answer).await;
+                    if res.is_ok() {
+                        if let Some(action_key) = approved_action {
+                            self.exec.on_action_approved(run_id, &action_key);
+                        }
+                    }
                     let _ = delivered.send(res.as_ref().map(|_| ()).map_err(Clone::clone));
                     return res.map(Some);
                 }
@@ -1639,5 +1715,73 @@ mod tests {
         assert_eq!(ordered[0].wait_id, "w-timed");
         assert_eq!(ordered[1].wait_id, "w-zero");
         assert_eq!(ordered[1].expires_at_ms, 0);
+    }
+
+    #[test]
+    fn format_escalation_message_renders_undone_and_undo_failed_plainly() {
+        assert_eq!(
+            format_escalation_message("failed_and_undone", ""),
+            "It failed and was undone."
+        );
+        assert_eq!(
+            format_escalation_message("failed_and_undone", "change reverted cleanly"),
+            "It failed and was undone. change reverted cleanly"
+        );
+        assert_eq!(
+            format_escalation_message("undo_failed", ""),
+            "It failed, and the undo failed too."
+        );
+        assert_eq!(
+            format_escalation_message("undo_failed", "apply failed; rollback failed"),
+            "It failed, and the undo failed too. apply failed; rollback failed"
+        );
+        assert_eq!(
+            format_escalation_message("other_reason", "raw details"),
+            "raw details"
+        );
+    }
+
+    #[test]
+    fn pending_human_preserves_matrix_action_keys_and_drops_unsafe_ones() {
+        let valid = PendingHuman::from_directive(
+            "run-tracker",
+            AwaitHumanDirective {
+                wait_id: "w-1".into(),
+                step_seq: 2,
+                stage_id: "bookkeep".into(),
+                kind: HumanWaitKind::ActionApproval,
+                reason_code: None,
+                question: "Allow tracker action?".into(),
+                options: vec![WaitOption {
+                    id: "approve".into(),
+                    label: "Approve".into(),
+                }],
+                action_key: Some("tracker.issue.label".into()),
+                assumed: None,
+                assumption_reason: None,
+                expires_at_ms: 0,
+                questions: Vec::new(),
+            },
+        );
+        assert_eq!(valid.action_key.as_deref(), Some("tracker.issue.label"));
+
+        let unsafe_key = PendingHuman::from_directive(
+            "run-tracker",
+            AwaitHumanDirective {
+                wait_id: "w-2".into(),
+                step_seq: 2,
+                stage_id: "bookkeep".into(),
+                kind: HumanWaitKind::ActionApproval,
+                reason_code: None,
+                question: "Allow?".into(),
+                options: vec![],
+                action_key: Some("../not/a/valid/action_key".into()),
+                assumed: None,
+                assumption_reason: None,
+                expires_at_ms: 0,
+                questions: Vec::new(),
+            },
+        );
+        assert_eq!(unsafe_key.action_key, None);
     }
 }
