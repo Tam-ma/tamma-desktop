@@ -105,10 +105,10 @@ impl UsageWindow {
         Ok(())
     }
 
-    /// Whether the window counts for the whole account: it has no model group, or its group's
-    /// models are unknown.
+    /// Whether the window counts for the whole account: it has no model scope and either no
+    /// model group or a group whose models are unknown.
     pub fn counts_for_every_model(&self) -> bool {
-        self.group.as_ref().is_none_or(|g| g.models.is_empty())
+        self.model_scope.is_none() && self.group.as_ref().is_none_or(|g| g.models.is_empty())
     }
 
     /// Whether the window constrains `model` (unscoped windows constrain every model).
@@ -293,6 +293,20 @@ pub enum Unavailability {
     Unsupported,
     AuthRequired,
     ProbeFailed { message: String },
+}
+
+/// A rejected rate-limit event reported by a tool without an explicit utilization percentage.
+/// Kept separately from [`UsageWindow`] so Tamma never invents a `100%` number when the CLI
+/// did not report one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedRejection {
+    pub window_id: String,
+    pub kind: WindowKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
+    pub observed_at_ms: i64,
 }
 
 /// A confirmed hard quota block (verified error or a probe showing 100%).
@@ -534,6 +548,10 @@ pub struct UsageState {
     pub zero_spend_cap: Option<bool>,
     #[serde(default)]
     pub hard_block: Option<HardBlock>,
+    /// Rejected rate-limit windows reported during a turn (keyed by window id) so exhaustion
+    /// and its reset time are preserved without fabricating a utilization percentage.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejected_windows: BTreeMap<String, ObservedRejection>,
     #[serde(default)]
     pub transient: TransientStreak,
     #[serde(default)]
@@ -659,8 +677,17 @@ impl UsageState {
             .collect();
         if snapshot.full {
             self.upstream.clear();
+            self.rejected_windows.retain(|id, _| {
+                snapshot
+                    .windows
+                    .iter()
+                    .any(|w| w.id == *id && w.used_percent >= 100.0)
+            });
         }
         for w in &snapshot.windows {
+            if w.used_percent < 100.0 {
+                self.rejected_windows.remove(&w.id);
+            }
             self.upstream.insert(w.id.clone(), w.clone());
         }
         self.prune_passive(snapshot.checked_at_ms);
@@ -1029,6 +1056,8 @@ impl UsageState {
     pub fn prune_passive(&mut self, now_ms: i64) {
         self.passive
             .retain(|_, w| w.resets_at_ms.is_none_or(|r| r > now_ms));
+        self.rejected_windows
+            .retain(|_, r| r.resets_at_ms.is_none_or(|t| t > now_ms));
         while self.passive.len() > MAX_PASSIVE {
             let Some(first) = self
                 .passive
@@ -1062,12 +1091,25 @@ impl UsageState {
     /// The used-up window (at 100%, reset still ahead) that binds longest, from what the
     /// provider reported: names the window of a limit error that did not say which.
     pub fn used_up_window(&self, now_ms: i64) -> Option<(String, WindowKind)> {
-        self.upstream
+        let from_windows = self
+            .upstream
             .values()
             .chain(self.passive.values())
-            .filter(|w| w.used_percent >= 100.0 && w.resets_at_ms.is_some_and(|r| r > now_ms))
-            .max_by_key(|w| w.resets_at_ms)
-            .map(|w| (w.id.clone(), w.kind))
+            .filter(|w| {
+                w.counts_for_every_model()
+                    && w.used_percent >= 100.0
+                    && w.resets_at_ms.is_some_and(|r| r > now_ms)
+            })
+            .map(|w| (w.resets_at_ms.unwrap_or(0), w.id.clone(), w.kind));
+        let from_rejections = self
+            .rejected_windows
+            .values()
+            .filter(|r| r.model_scope.is_none() && r.resets_at_ms.is_some_and(|t| t > now_ms))
+            .map(|r| (r.resets_at_ms.unwrap_or(0), r.window_id.clone(), r.kind));
+        from_windows
+            .chain(from_rejections)
+            .max_by_key(|(r, _, _)| *r)
+            .map(|(_, id, kind)| (id, kind))
     }
 
     pub fn stored_reset_for(
@@ -1095,15 +1137,35 @@ impl UsageState {
             if let Some(w) = windows.iter().find(|w| w.id == id) {
                 return exact(w);
             }
+            if let Some(r) = self
+                .rejected_windows
+                .get(id)
+                .and_then(|r| r.resets_at_ms)
+                .filter(|t| *t > now_ms)
+            {
+                return Some((r, ResetSource::Exact));
+            }
         }
         if let Some(k) = kind.filter(|k| !matches!(k, WindowKind::Other | WindowKind::Custom)) {
-            if let Some(w) = windows.iter().find(|w| w.kind == k) {
+            if let Some(w) = windows
+                .iter()
+                .find(|w| w.counts_for_every_model() && w.kind == k)
+            {
                 return exact(w);
+            }
+            if let Some(r) = self
+                .rejected_windows
+                .values()
+                .find(|r| r.model_scope.is_none() && r.kind == k)
+                .and_then(|r| r.resets_at_ms)
+                .filter(|t| *t > now_ms)
+            {
+                return Some((r, ResetSource::Exact));
             }
         }
         windows
             .into_iter()
-            .filter(|w| w.used_percent >= crate::limits::NEAR_PCT)
+            .filter(|w| w.counts_for_every_model() && w.used_percent >= crate::limits::NEAR_PCT)
             .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
             .and_then(|w| w.resets_at_ms)
             .map(|r| (r, ResetSource::Estimated))
@@ -1111,30 +1173,21 @@ impl UsageState {
 
     /// Rate-limit state a tool reported while a turn ran (Claude's `rate_limit_event`, Codex's
     /// rate-limit snapshots, ACP quota notes). A window the quiet usage read also reports is
-    /// refreshed in place; others are kept as observed windows.
+    /// refreshed in place; others are kept as observed windows. A rejected event without a
+    /// reported utilization is kept in [`Self::rejected_windows`] without inventing `100%`.
     pub fn observe_rate_limits(&mut self, seen: &[crate::driver::ObservedRateLimit], now_ms: i64) {
         for o in seen {
-            let used = if o.status.eq_ignore_ascii_case("rejected") {
-                Some(100.0)
-            } else {
-                o.utilization
-                    .filter(|u| u.is_finite())
-                    .map(|u| (u * 100.0).clamp(0.0, 100.0))
-            };
-            let Some(used) = used else { continue };
             let id = o.window_id.clone().unwrap_or_else(|| "observed".into());
             if id.is_empty() || id.len() > 64 || id.chars().any(char::is_control) {
                 continue;
             }
-            if let Some(w) = self.upstream.get_mut(&id) {
-                w.used_percent = used;
-                if o.resets_at_ms.is_some() {
-                    w.resets_at_ms = o.resets_at_ms;
-                }
-                continue;
-            }
+            let rejected = o.status.eq_ignore_ascii_case("rejected");
+            let model_scope =
+                crate::probers::claude_weekly_scope_from_window_id(&id).map(str::to_owned);
             let lc = id.to_ascii_lowercase();
-            let (kind, mins) = if lc.contains("five") || lc.contains("5h") || lc == "session" {
+            let (kind, mins) = if model_scope.is_some() {
+                (WindowKind::Weekly, Some(10_080))
+            } else if lc.contains("five") || lc.contains("5h") || lc == "session" {
                 (WindowKind::Session, Some(300))
             } else if lc.contains("week") || lc.contains("seven") {
                 (WindowKind::Weekly, Some(10_080))
@@ -1145,16 +1198,53 @@ impl UsageState {
             } else {
                 (WindowKind::Other, None)
             };
+            let used = o
+                .utilization
+                .filter(|u| u.is_finite())
+                .map(|u| (u * 100.0).clamp(0.0, 100.0));
+            if rejected {
+                self.rejected_windows.insert(
+                    id.clone(),
+                    ObservedRejection {
+                        window_id: id.clone(),
+                        kind,
+                        model_scope: model_scope.clone(),
+                        resets_at_ms: o.resets_at_ms,
+                        observed_at_ms: now_ms,
+                    },
+                );
+                if used.is_none() {
+                    // Never invent a 100% reading; only refresh reset time on an existing window.
+                    if let (Some(w), Some(resets)) = (self.upstream.get_mut(&id), o.resets_at_ms) {
+                        w.resets_at_ms = Some(resets);
+                    }
+                    continue;
+                }
+            } else if used.is_some_and(|u| u < 100.0) || o.status.eq_ignore_ascii_case("allowed") {
+                self.rejected_windows.remove(&id);
+            }
+            let Some(used) = used else { continue };
+            if let Some(w) = self.upstream.get_mut(&id) {
+                w.used_percent = used;
+                if o.resets_at_ms.is_some() {
+                    w.resets_at_ms = o.resets_at_ms;
+                }
+                continue;
+            }
+            let label = match model_scope.as_deref() {
+                Some(scope) => crate::probers::claude_weekly_label(scope),
+                None => format!("Observed ({id})"),
+            };
             self.passive.insert(
                 id.clone(),
                 UsageWindow {
-                    label: format!("Observed ({id})"),
+                    label,
                     id,
                     kind,
                     used_percent: used,
                     resets_at_ms: o.resets_at_ms,
                     window_duration_mins: mins,
-                    model_scope: None,
+                    model_scope,
                     group: None,
                     provenance: Provenance::PassiveTelemetry,
                 },
@@ -1256,7 +1346,7 @@ impl UsageState {
             .as_ref()
             .filter(|b| match (&b.model, model) {
                 (None, _) => true,
-                (Some(bm), Some(m)) => bm == m,
+                (Some(bm), Some(m)) => model_scope_matches(bm, m),
                 (Some(_), None) => true,
             })
     }
@@ -1828,5 +1918,83 @@ mod tests {
         assert_eq!(parse_reset("250ms", 0), Some(250));
         assert_eq!(parse_reset("2", 0), Some(2_000));
         assert_eq!(parse_reset("bogus", 0), None);
+    }
+
+    #[test]
+    fn opus_exhaustion_does_not_hard_block_account_or_sonnet() {
+        let mut s = UsageState::new(1);
+        let mut opus = w("weekly:opus", WindowKind::Weekly, 100.0);
+        opus.model_scope = Some("opus".into());
+        opus.resets_at_ms = Some(50_000);
+        let mut sonnet = w("weekly:sonnet", WindowKind::Weekly, 20.0);
+        sonnet.model_scope = Some("sonnet".into());
+        sonnet.resets_at_ms = Some(50_000);
+        let mut weekly = w("weekly", WindowKind::Weekly, 45.0);
+        weekly.resets_at_ms = Some(50_000);
+
+        let (_, fx) = s
+            .apply_probe(snap(1_000, false, vec![weekly, opus, sonnet]), 1)
+            .unwrap();
+        // Model-scoped Opus exhaustion must NEVER create a whole-account hard block.
+        assert!(s.hard_block.is_none());
+        assert!(!fx.newly_exhausted);
+        let st = crate::limits::status(&s, &[], 2_000);
+        assert_eq!(st.state, crate::limits::LimitState::Ok);
+
+        // Model-scoped hard block matches full Claude model IDs in its family, not other models.
+        s.record_quota_error(
+            Some("weekly:opus".into()),
+            Some(WindowKind::Weekly),
+            Some("opus".into()),
+            Some(60_000),
+            2_000,
+        );
+        assert!(s.blocks(Some("claude-opus-4-6")).is_some());
+        assert!(s.blocks(Some("claude-sonnet-4-6")).is_none());
+        // Account-wide limit status stays Ok when only Opus has a model-scoped block.
+        assert_eq!(
+            crate::limits::status(&s, &[], 3_000).state,
+            crate::limits::LimitState::Ok
+        );
+    }
+
+    #[test]
+    fn rejected_model_event_without_utilization_preserves_scope_and_never_invents_percent() {
+        let mut s = UsageState::new(1);
+        s.observe_rate_limits(
+            &[crate::driver::ObservedRateLimit {
+                status: "rejected".into(),
+                window_id: Some("weekly:opus".into()),
+                resets_at_ms: Some(90_000),
+                utilization: None,
+            }],
+            1_000,
+        );
+        // Never invent a 100% passive window when the CLI gave no utilization number.
+        assert!(!s.passive.contains_key("weekly:opus"));
+        let rej = s.rejected_windows.get("weekly:opus").unwrap();
+        assert_eq!(rej.model_scope.as_deref(), Some("opus"));
+        assert_eq!(rej.kind, WindowKind::Weekly);
+        assert_eq!(rej.resets_at_ms, Some(90_000));
+        // Whole-account status is NOT marked Out by an Opus-only rejection.
+        assert_eq!(
+            crate::limits::status(&s, &[], 2_000).state,
+            crate::limits::LimitState::Unknown
+        );
+
+        // An observed per-model event WITH utilization preserves `model_scope` and label.
+        s.observe_rate_limits(
+            &[crate::driver::ObservedRateLimit {
+                status: "allowed_warning".into(),
+                window_id: Some("weekly:sonnet".into()),
+                resets_at_ms: Some(95_000),
+                utilization: Some(0.84),
+            }],
+            2_000,
+        );
+        let sonnet = s.passive.get("weekly:sonnet").unwrap();
+        assert_eq!(sonnet.model_scope.as_deref(), Some("sonnet"));
+        assert_eq!(sonnet.label, "Sonnet weekly");
+        assert!((sonnet.used_percent - 84.0).abs() < 1e-6);
     }
 }

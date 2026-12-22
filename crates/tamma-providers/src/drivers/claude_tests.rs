@@ -1869,6 +1869,7 @@ fn stream_json_per_model_weekly_rejection_preserves_model_window_id() {
     assert_eq!(e.kind, ErrorKind::QuotaExhausted);
     assert_eq!(e.window_id.as_deref(), Some("weekly:opus"));
     assert_eq!(e.window_kind, Some(crate::usage::WindowKind::Weekly));
+    assert_eq!(e.model.as_deref(), Some("opus"));
     assert_eq!(e.resets_at_ms, Some(1_890_000_000_000));
     assert_eq!(e.reset_source, Some(crate::limits::ResetSource::Exact));
 }

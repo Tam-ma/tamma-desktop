@@ -738,6 +738,11 @@ pub(crate) fn with_rejection(
     if let Some(w) = r.window_id.as_deref().filter(|w| !w.is_empty()) {
         e.window_id = Some(w.to_owned());
         e.window_kind = Some(window_kind_of(w));
+        if e.model.is_none() {
+            if let Some(scope) = crate::probers::claude_weekly_scope_from_window_id(w) {
+                e.model = Some(scope.to_owned());
+            }
+        }
     }
     if let Some(at) = r.resets_at_ms {
         e.resets_at_ms = Some(at);

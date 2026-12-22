@@ -44,7 +44,9 @@ export function claudeModelMatchesScope(modelId: string | null | undefined, scop
  * Every Claude model-scoped weekly window with a real CLI-reported percentage, sorted by scope.
  * Returns `[]` for non-Claude accounts.
  */
-export function claudeModelWeeklyLimits(account: LimitAccount | undefined): LimitWindow[] {
+export function claudeModelWeeklyLimits(
+  account: LimitAccount | undefined,
+): (LimitWindow & { usedPct: number; modelScope: string })[] {
   if (!account || !isClaudeProvider(account.provider)) return [];
   return account.windows
     .filter((w): w is LimitWindow & { usedPct: number; modelScope: string } =>
@@ -57,35 +59,29 @@ export function claudeModelWeeklyLimits(account: LimitAccount | undefined): Limi
  * Returns the weekly limit window for the **currently selected** Claude model on `account`:
  * - `null` when `account` is missing or is NOT a Claude account (nothing about Claude when
  *   another provider is selected).
- * - Prefers a model-scoped weekly window matching `modelId`.
- * - Falls back to the account-wide weekly window (`kind === "weekly"`, no `modelScope`) only
- *   when `usedPct !== null`. Never invents or estimates a number.
+ * - Matches ONLY a model-scoped weekly window for `modelId` with a CLI-reported percentage.
+ * - Never substitutes account-wide weekly usage or invents/estimates a number when the CLI did
+ *   not report one for the selected model.
  */
 export function selectedClaudeWeeklyLimit(
   account: LimitAccount | undefined,
   modelId: string | null | undefined,
 ): (LimitWindow & { usedPct: number }) | null {
   if (!account || !isClaudeProvider(account.provider)) return null;
-  const modelScoped = claudeModelWeeklyLimits(account);
-  if (modelId && modelId.trim()) {
-    const matched = modelScoped.find((w) => claudeModelMatchesScope(modelId, w.modelScope));
-    if (matched && matched.usedPct !== null) {
-      return matched as LimitWindow & { usedPct: number };
-    }
-  }
-  const accountWeekly = account.windows.find(
-    (w): w is LimitWindow & { usedPct: number } =>
-      w.kind === "weekly" && w.modelScope == null && w.usedPct !== null,
+  if (!modelId || !modelId.trim()) return null;
+  const matched = claudeModelWeeklyLimits(account).find((w) =>
+    claudeModelMatchesScope(modelId, w.modelScope),
   );
-  return accountWeekly ?? null;
+  return matched ?? null;
 }
 
 /**
- * Whether the **selected** Claude account (or its selected model weekly window) is exhausted,
- * along with the CLI-reported reset instant (`null` when the CLI did not report one).
+ * Whether the **selected** Claude account (or its selected model) is exhausted, along with the
+ * CLI-reported exact reset instant (`null` when omitted or only estimated).
  */
 export function selectedClaudeExhausted(
   account: LimitAccount | undefined,
+  modelId: string | null | undefined,
   selectedWeekly: (LimitWindow & { usedPct: number }) | null,
 ): { exhausted: boolean; resetsAt: number | null } {
   if (!account || !isClaudeProvider(account.provider)) {
@@ -94,8 +90,23 @@ export function selectedClaudeExhausted(
   if (selectedWeekly && selectedWeekly.usedPct >= 100) {
     return { exhausted: true, resetsAt: selectedWeekly.resetsAt };
   }
+  for (const r of account.rejectedWindows ?? []) {
+    if (r.modelScope == null || claudeModelMatchesScope(modelId, r.modelScope)) {
+      return { exhausted: true, resetsAt: r.resetsAt };
+    }
+  }
+  const hb = account.hardBlock;
+  if (hb && (hb.model == null || claudeModelMatchesScope(modelId, hb.model))) {
+    return {
+      exhausted: true,
+      resetsAt: hb.source === "exact" ? hb.resetsAt : null,
+    };
+  }
   if (account.limit?.state === "out") {
-    return { exhausted: true, resetsAt: account.limit.resetsAt };
+    return {
+      exhausted: true,
+      resetsAt: account.limit.source === "exact" ? account.limit.resetsAt : null,
+    };
   }
   return { exhausted: false, resetsAt: null };
 }

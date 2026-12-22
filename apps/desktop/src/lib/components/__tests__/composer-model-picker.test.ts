@@ -523,5 +523,14 @@ describe("the message box model picker", () => {
     expect(screen.queryByTestId("claude-selected-weekly")).toBeNull();
     expect(screen.queryByTestId("claude-selected-out")).toBeNull();
     expect(screen.queryByTestId("claude-usage-link")).toBeNull();
+
+    // Reopen the picker while Codex is selected: unused Claude group shows NO limits or warnings.
+    picker = await openPicker();
+    const reopenedGroups = within(picker).getAllByTestId("model-picker-group");
+    expect(within(reopenedGroups[0]!).queryByTestId("model-picker-limits")).toBeNull();
+    expect(within(reopenedGroups[0]!).queryByTestId("limit-badge-out")).toBeNull();
+    expect(within(picker).queryByTestId("model-picker-claude-out")).toBeNull();
+    expect(within(picker).queryByTestId("model-picker-claude-weekly")).toBeNull();
+    expect(within(reopenedGroups[1]!).getByTestId("model-picker-limits")).toBeInTheDocument();
   });
 });

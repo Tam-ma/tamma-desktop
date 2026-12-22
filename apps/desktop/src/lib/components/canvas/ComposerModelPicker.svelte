@@ -21,6 +21,7 @@
   import { formatResetTime, onlyTryAgain, workResumesAt } from "../../usage/limits";
   import {
     CLAUDE_USAGE_SETTINGS_URL,
+    isClaudeProvider,
     selectedClaudeExhausted,
     selectedClaudeWeeklyLimit,
   } from "../../usage/claude-limits";
@@ -75,7 +76,17 @@
   const selectedClaudeWeekly = $derived(
     selectedClaudeWeeklyLimit(selectedAccount, current?.model.id),
   );
-  const selectedClaudeOut = $derived(selectedClaudeExhausted(selectedAccount, selectedClaudeWeekly));
+  const selectedClaudeOut = $derived(
+    selectedClaudeExhausted(selectedAccount, current?.model.id, selectedClaudeWeekly),
+  );
+  // Show Claude account limits in the picker ONLY for the currently selected Claude account
+  // (nothing about Claude while another provider or another Claude account is selected).
+  const showGroupLimit = (account: { instance_id: string; provider: string }): boolean => {
+    if (isClaudeProvider(account.provider)) {
+      return current?.account.instance_id === account.instance_id;
+    }
+    return true;
+  };
   const options = $derived<ModelOption[]>(current?.model.options ?? []);
   const currentLabel = $derived(current?.model.label || i18n.t("chat.model.accountDefault"));
   const triggerLabel = $derived(pick && current ? `${current.account.label} · ${currentLabel}` : defaultLabel);
@@ -232,7 +243,9 @@
           {:else}
             <div role="group" aria-label={group.account.label} data-testid="model-picker-group">
               <div class="px-2.5 pt-1.5 pb-1 text-2xs font-semibold text-faint">{group.account.label}</div>
-              <div class="px-2.5 pb-1" data-testid="model-picker-limits"><LimitBar limit={limitOf(group.account.instance_id)} compact /></div>
+              {#if showGroupLimit(group.account)}
+                <div class="px-2.5 pb-1" data-testid="model-picker-limits"><LimitBar limit={limitOf(group.account.instance_id)} compact /></div>
+              {/if}
               {#each group.rows as row, j (row.key)}
                 {@const i = group.offset + j}
                 {@const selected = pick?.instance_id === group.account?.instance_id && pick.model === row.model?.id}

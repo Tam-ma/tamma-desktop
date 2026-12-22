@@ -223,6 +223,21 @@ pub fn local_runtime_snapshot(runtime: Value, now_ms: i64) -> UsageSnapshot {
 /// Non-model `seven_day_*` buckets reported by Claude Code that are not individual models.
 const CLAUDE_NON_MODEL_WEEKLY_KEYS: &[&str] = &["seven_day_oauth_apps", "seven_day_cowork"];
 
+/// Returns `true` when `scope` is a valid Claude per-model weekly scope token (e.g. `"opus"`,
+/// `"sonnet"`, `"haiku"`), rejecting empty strings, non-model buckets, and arbitrary text.
+pub(crate) fn is_valid_claude_model_scope(scope: &str) -> bool {
+    if scope.is_empty()
+        || scope.len() > 48
+        || matches!(scope, "oauth_apps" | "cowork")
+        || !scope
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    true
+}
+
 /// Extracts the model suffix from a Claude Code per-model weekly limit key (e.g.
 /// `"seven_day_sonnet"` → `Some("sonnet")`, `"seven_day_opus"` → `Some("opus")`), skipping
 /// non-model keys and invalid names.
@@ -231,15 +246,21 @@ pub(crate) fn claude_model_weekly_scope(key: &str) -> Option<&str> {
         return None;
     }
     let suffix = key.strip_prefix("seven_day_")?;
-    if suffix.is_empty()
-        || suffix.len() > 48
-        || !suffix
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
-    {
-        return None;
+    is_valid_claude_model_scope(suffix).then_some(suffix)
+}
+
+/// Extracts a validated Claude per-model weekly scope from a window id (`"weekly:opus"` or
+/// `"seven_day_opus"`).
+pub(crate) fn claude_weekly_scope_from_window_id(id: &str) -> Option<&str> {
+    if let Some(scope) = id.strip_prefix("weekly:") {
+        return is_valid_claude_model_scope(scope).then_some(scope);
     }
-    Some(suffix)
+    claude_model_weekly_scope(id)
+}
+
+/// Formats a validated Claude model weekly scope into a fixed display label (`"Opus weekly"`).
+pub(crate) fn claude_weekly_label(scope: &str) -> String {
+    format!("{} weekly", title_case_model_scope(scope))
 }
 
 fn title_case_model_scope(scope: &str) -> String {

@@ -9,11 +9,15 @@
 
   let { id, disabled = false }: { id: string; disabled?: boolean } = $props();
   const account = $derived(usage.accounts.find((a) => a.id === id));
-  // The bar already shows the binding window; list the others under it. Windows shared by a
-  // model group get a bar each, by group.
+  // The bar already shows the binding account-wide window; list the others under it, and always
+  // show every model-scoped window with its model-specific label. Windows shared by a model group
+  // get a bar each, by group.
   const windows = $derived(
     account?.windows.filter(
-      (w): w is typeof w & { usedPct: number } => w.group == null && w.usedPct !== null && w.id !== account.limit?.windowId,
+      (w): w is typeof w & { usedPct: number } =>
+        w.group == null &&
+        w.usedPct !== null &&
+        (w.modelScope != null || w.id !== account.limit?.windowId),
     ) ?? [],
   );
   const grouped = $derived(account?.windows.filter((w) => w.group != null) ?? []);
@@ -28,6 +32,8 @@
       account &&
         isClaudeProvider(account.provider) &&
         (account.limit?.state === "out" ||
+          account.hardBlock != null ||
+          (account.rejectedWindows?.length ?? 0) > 0 ||
           account.windows.some((w) => w.modelScope != null && w.usedPct !== null && w.usedPct >= 100)),
     ),
   );

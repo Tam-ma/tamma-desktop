@@ -1953,7 +1953,13 @@ fn record_quota_error(inner: &mut Inner, inst: &ProviderInstance, err: &Provider
         (None, None) => (None, ResetSource::Unknown),
     };
     let last_trial = u.hard_block.as_ref().and_then(|b| b.last_trial_ms);
-    u.record_quota_error(window_id, window_kind, err.model.clone(), resets, now);
+    let model = err.model.clone().or_else(|| {
+        window_id
+            .as_deref()
+            .and_then(crate::probers::claude_weekly_scope_from_window_id)
+            .map(str::to_owned)
+    });
+    u.record_quota_error(window_id, window_kind, model, resets, now);
     if let Some(b) = &mut u.hard_block {
         b.recovery_trial_used = trial_used;
         b.reset_source = Some(source);
@@ -6472,6 +6478,7 @@ impl ProviderHub {
             })),
             "windows": windows,
             "hard_block": u.hard_block,
+            "rejected_windows": u.rejected_windows.values().collect::<Vec<_>>(),
             "circuit_open_until_ms": u.circuit_open_until(now),
             "reset_credits": u.reset_credits,
             "zero_spend_cap": u.zero_spend_cap,
