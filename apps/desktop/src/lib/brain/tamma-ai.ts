@@ -123,6 +123,7 @@ export function normalizeBrainWaits(v: unknown): BrainWait[] {
 export type BrainGuidance =
   | "entitlement"
   | "retired"
+  | "notAvailable"
   | "cell"
   | "signin"
   | "device"
@@ -310,6 +311,8 @@ export function guidanceFor(code: string | null | undefined): BrainGuidance {
       return "entitlement";
     case "WORKFLOW.VERSION_RETIRED":
       return "retired";
+    case "WORKFLOW.NOT_AVAILABLE":
+      return "notAvailable";
     case "CELL.UNAVAILABLE":
     case "CELL.UPSTREAM_ERROR":
     case "BRAIN.UNAVAILABLE":

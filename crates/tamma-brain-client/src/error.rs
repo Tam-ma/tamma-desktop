@@ -14,6 +14,12 @@ pub const BORROWED_SEAT: &str = "BRAIN.BORROWED_SEAT";
 /// live only there).
 pub const KEYCHAIN_UNAVAILABLE: &str = "BRAIN.KEYCHAIN_UNAVAILABLE";
 
+/// Stable code when the Brain gateway holds back a workflow (`WORKFLOW.NOT_AVAILABLE`).
+pub const WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
+
+/// Plain message shown when a requested workflow is held back (`WORKFLOW.NOT_AVAILABLE`).
+pub const WORKFLOW_NOT_AVAILABLE_MESSAGE: &str = "This flow is not available yet.";
+
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum BrainClientError {
     /// Tamma AI is OFF locally: refused before any network I/O.

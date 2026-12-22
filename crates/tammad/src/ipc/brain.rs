@@ -78,7 +78,13 @@ fn rpc_error(e: BrainClientError) -> RpcError {
     if let Some(ms) = e.retry_after_ms() {
         data["retry_after_ms"] = json!(ms);
     }
-    RpcError::new(kind, e.to_string()).with_data(data)
+    let message = match e.code() {
+        Some(tamma_brain_client::protocol::ErrorCode::WorkflowNotAvailable) => {
+            tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE.to_owned()
+        }
+        _ => e.to_string(),
+    };
+    RpcError::new(kind, message).with_data(data)
 }
 
 fn brain_of(state: &ServerState) -> Result<Arc<BrainService>, RpcError> {

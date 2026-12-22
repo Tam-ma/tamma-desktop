@@ -43,6 +43,9 @@ describe("Wave 14C Tamma AI normalizers", () => {
   it("maps guidance codes", () => {
     expect(guidanceFor("ENTITLEMENT.TAMMA_AI_REQUIRED")).toBe("entitlement");
     expect(guidanceFor("WORKFLOW.VERSION_RETIRED")).toBe("retired");
+    expect(guidanceFor("WORKFLOW.NOT_AVAILABLE")).toBe("notAvailable");
+    i18n.setLocale("en");
+    expect(i18n.t("tammaAi.guide.notAvailable")).toBe("This flow is not available yet.");
     expect(guidanceFor("CELL.UNAVAILABLE")).toBe("cell");
     expect(guidanceFor("DAEMON.RPC_ERROR")).toBeNull();
     expect(shortThumb("abcdefghijklmnop")).toBe("abcdef…mnop");
