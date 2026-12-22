@@ -2077,7 +2077,11 @@ async fn d15_5_skill_attaches_prompt_ignores_model_tier_and_rejects_unregistered
         w.account
             .next_turn_from(|_| reply(r#"{"summary":"ok"}"#.to_owned()));
         let out = tokio::task::block_in_place(|| exec.execute(&ctx_skill, &call));
-        assert_eq!(out.status, CallStatus::Succeeded, "skill `{skill}` failed: {out:?}");
+        assert_eq!(
+            out.status,
+            CallStatus::Succeeded,
+            "skill `{skill}` failed: {out:?}"
+        );
         assert_eq!(
             out.executed_role,
             Some(role.canonical()),
