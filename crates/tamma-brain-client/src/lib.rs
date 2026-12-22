@@ -31,6 +31,7 @@ pub mod devruns;
 pub mod driver;
 pub mod engine;
 pub mod error;
+pub mod fill;
 pub mod github;
 pub mod github_app;
 #[cfg(any(test, feature = "mock"))]
@@ -65,6 +66,7 @@ pub use engine::{token_engine, Engine, Route};
 pub use error::{
     BrainClientError, BrainResult, BORROWED_SEAT, ENTITLEMENT_REQUIRED, KEYCHAIN_UNAVAILABLE,
 };
+pub use fill::{FillError, LocalStageOutput};
 pub use github_app::{GithubApp, GithubAppConfig, GithubHost, LocalRepo};
 pub use oidc::{IssuerVault, MemoryVault, NoVault};
 pub use protocol::{
