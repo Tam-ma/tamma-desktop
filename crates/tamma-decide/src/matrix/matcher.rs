@@ -12554,6 +12554,7 @@ fn extract_copy_move_archive_sources(cmd0: &str, argv: &[String]) -> Vec<String>
                             | "--partial-dir"
                             | "--out-format"
                             | "--port"
+                            | "--timeout"
                             | "--password-file"
                     ) {
                         i += 2;
@@ -12568,10 +12569,7 @@ fn extract_copy_move_archive_sources(cmd0: &str, argv: &[String]) -> Vec<String>
             if positional.len() >= 2 {
                 positional[..positional.len() - 1]
                     .iter()
-                    .filter(|s| {
-                        !s.starts_with("rsync://")
-                            && !(s.contains(':') && !s.starts_with('/') && !s.starts_with('~'))
-                    })
+                    .filter(|s| !is_remote_transfer_spec("rsync://", s))
                     .cloned()
                     .collect()
             } else {
@@ -21870,9 +21868,9 @@ fn extract_universal_read_operands(cmd0: &str, argv: &[String]) -> Vec<String> {
                     out.push(rhs.to_owned());
                 }
             } else {
-                // Plain operand (skip `host:path` remote spec for scp; check local path operands).
-                if !(cmd0 == "scp" && a.contains(':') && !a.starts_with('/') && !a.starts_with('~'))
-                {
+                // Plain operand (skip real remote specs for scp; check all local path operands,
+                // including paths with `/` before `:` or leading `:`).
+                if !(cmd0 == "scp" && is_remote_transfer_spec("scp://", a)) {
                     out.push(a.to_owned());
                 }
             }
@@ -22976,20 +22974,7 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
             }
             if positional.len() >= 2 {
                 if let Some(dst) = positional.last() {
-                    // Only route local destinations (not `host:path` or `scp://...`) through
-                    // `classify_edit`, keeping relative paths and (on Windows) drive paths local.
-                    let is_windows_drive = cfg!(windows)
-                        && dst.len() >= 2
-                        && dst.as_bytes()[0].is_ascii_alphabetic()
-                        && dst.as_bytes()[1] == b':';
-                    let is_remote = dst.starts_with("scp://")
-                        || (dst.contains(':')
-                            && !dst.starts_with('/')
-                            && !dst.starts_with("./")
-                            && !dst.starts_with("../")
-                            && !dst.starts_with('~')
-                            && !is_windows_drive);
-                    if !is_remote && dst != "/dev/null" {
+                    if !is_remote_transfer_spec("scp://", dst) && dst != "/dev/null" {
                         dests.push(dst.clone());
                     }
                 }
@@ -23031,6 +23016,7 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                             | "--partial-dir"
                             | "--out-format"
                             | "--port"
+                            | "--timeout"
                             | "--password-file"
                     ) {
                         i += 2;
@@ -23044,19 +23030,7 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
             }
             if positional.len() >= 2 {
                 if let Some(dst) = positional.last() {
-                    // Only route local destinations (not `host:path` or `rsync://...`) through `classify_edit`.
-                    let is_windows_drive = cfg!(windows)
-                        && dst.len() >= 2
-                        && dst.as_bytes()[0].is_ascii_alphabetic()
-                        && dst.as_bytes()[1] == b':';
-                    let is_remote = dst.starts_with("rsync://")
-                        || (dst.contains(':')
-                            && !dst.starts_with('/')
-                            && !dst.starts_with("./")
-                            && !dst.starts_with("../")
-                            && !dst.starts_with('~')
-                            && !is_windows_drive);
-                    if !is_remote && dst != "/dev/null" {
+                    if !is_remote_transfer_spec("rsync://", dst) && dst != "/dev/null" {
                         dests.push(dst.clone());
                     }
                 }
@@ -23626,10 +23600,110 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
     dests
 }
 
-/// Fail-closed option allowlist for Phase B (`level >= 85`) commands: returns `true` ONLY when
-/// `cmd0` has an explicit safe-option list and every flag/word in `argv` belongs to it, with no
-/// `--` sentinel, no unquoted brace/tilde/leading-`=` expansion, and no unquoted dynamic expansion.
-/// Anything unknown (including commands with no allowlist, such as `nc`) returns `false` so Phase A's
+/// True when `spec` is a remote transfer operand for `scp` or `rsync` (`scp://...`, `rsync://...`,
+/// `[v6]:...`, `user@[v6]:...`, `host:path`, or `host::module`). Paths with a `/` or `\` before
+/// the first `:` (`a/f:g`, `src/b:c/../lib.rs`, `./x:y`), leading `:` (`:e/../src/lib.rs`), and
+/// (on Windows) drive prefixes (`C:\...`) are local paths and return `false`.
+fn is_remote_transfer_spec(scheme_prefix: &str, spec: &str) -> bool {
+    if spec.starts_with(scheme_prefix) {
+        return true;
+    }
+    if cfg!(windows)
+        && spec.len() >= 2
+        && spec.as_bytes()[0].is_ascii_alphabetic()
+        && spec.as_bytes()[1] == b':'
+    {
+        return false;
+    }
+    let after_user = match spec.split_once('@') {
+        Some((u, rest)) if !u.is_empty() && !u.contains('/') && !u.contains(':') => rest,
+        _ => spec,
+    };
+    if let Some(rest) = after_user.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once("]:") {
+            return !host.is_empty() && !host.contains('/') && !host.contains('\\');
+        }
+        return false;
+    }
+    match spec.split_once(':') {
+        Some((host, _)) => !host.is_empty() && !host.contains('/') && !host.contains('\\'),
+        None => false,
+    }
+}
+
+/// True when `name` is a bare registry package identifier (no local paths, URLs, `file:`/`git:`
+/// specs, or archive/script suffixes such as `.tgz`, `.deb`, `.rb`). When `allow_npm_scope` is
+/// true, `@scope/pkg[@ver]` is also accepted.
+fn is_safe_registry_pkg_name(name: &str, allow_npm_scope: bool) -> bool {
+    if name.is_empty()
+        || name.starts_with(['.', '/', '\\', '-', '~'])
+        || name.contains(':')
+        || name.contains('\\')
+        || name.contains("..")
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if [
+        ".tgz", ".tar.gz", ".tar", ".zip", ".deb", ".rpm", ".pkg", ".rb", ".whl", ".apk", ".zst",
+        ".xz", ".bz2", ".sh", ".js", ".mjs", ".cjs", ".py",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+    {
+        return false;
+    }
+    let allowed_char = |c: char| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '@' | '~' | '^' | '=')
+    };
+    if allow_npm_scope && name.starts_with('@') {
+        let Some((scope, pkg)) = name[1..].split_once('/') else {
+            return false;
+        };
+        !scope.is_empty()
+            && !pkg.is_empty()
+            && !scope.starts_with('.')
+            && !pkg.starts_with('.')
+            && !pkg.contains('/')
+            && scope
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            && pkg.chars().all(allowed_char)
+    } else {
+        !name.starts_with('@') && !name.contains('/') && name.chars().all(allowed_char)
+    }
+}
+
+/// True when `name` is a plain service/unit name with no path separators or leading `.`.
+fn is_safe_unit_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['.', '-', '/'])
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+}
+
+/// True when `target` is a `launchctl kickstart` domain target (`system/<id>`, `gui/<uid>/<id>`,
+/// `user/<uid>/<id>`) without path traversal.
+fn is_safe_launchctl_target(target: &str) -> bool {
+    if target.is_empty() || target.contains('\\') || target.contains("..") {
+        return false;
+    }
+    let parts: Vec<&str> = target.split('/').collect();
+    match parts.as_slice() {
+        ["system", svc] => is_safe_unit_name(svc),
+        ["gui" | "user", uid, svc] => {
+            !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) && is_safe_unit_name(svc)
+        }
+        _ => false,
+    }
+}
+
+/// Fail-closed `(command, subcommand, options, operand shape)` allowlist for Phase B (`level >= 85`)
+/// commands: returns `true` ONLY when `cmd0` has an explicit safe allowlist and every flag,
+/// subcommand, and positional operand matches it, with no `--` sentinel, no unquoted
+/// brace/tilde/leading-`=` expansion, and no unquoted dynamic expansion. Anything unknown
+/// (including `nc`, `wget`, `ssh`, and any future Phase B rule) returns `false` so Phase A's
 /// `shell.run` stays in `target_action_ids`.
 fn phase_b_command_is_option_safe(
     cmd0: &str,
@@ -23643,7 +23717,7 @@ fn phase_b_command_is_option_safe(
             unquoted,
             unquoted_expands,
             b"sSiILfv46gN",
-            b"XHdFAemwu",
+            b"XHdFAemu",
             &[
                 "--silent",
                 "--show-error",
@@ -23676,35 +23750,8 @@ fn phase_b_command_is_option_safe(
                 "--connect-timeout",
                 "--retry",
                 "--retry-delay",
-                "--write-out",
                 "--user",
                 "--url",
-            ],
-        )
-        .is_some(),
-        "wget" => check_safe_options(
-            argv,
-            unquoted,
-            unquoted_expands,
-            b"qvS46",
-            b"TtU",
-            &[
-                "--quiet",
-                "--verbose",
-                "--server-response",
-                "--spider",
-                "--inet4-only",
-                "--inet6-only",
-                "--no-verbose",
-            ],
-            &[
-                "--post-data",
-                "--method",
-                "--body-data",
-                "--header",
-                "--timeout",
-                "--tries",
-                "--user-agent",
             ],
         )
         .is_some(),
@@ -23758,7 +23805,12 @@ fn phase_b_command_is_option_safe(
                 "--scheme",
             ],
         )
-        .is_some(),
+        .is_some_and(|positionals| {
+            positionals
+                .first()
+                .copied()
+                .is_some_and(|v| matches!(v, "http" | "tcp" | "tls"))
+        }),
         "cloudflared" => check_safe_options(
             argv,
             unquoted,
@@ -23768,7 +23820,10 @@ fn phase_b_command_is_option_safe(
             &[],
             &["--url", "--protocol"],
         )
-        .is_some(),
+        .is_some_and(|positionals| {
+            positionals.as_slice() == ["tunnel"]
+                || (positionals.len() == 2 && positionals[0] == "tunnel" && positionals[1] == "run")
+        }),
         "tailscale" => check_safe_options(
             argv,
             unquoted,
@@ -23778,54 +23833,88 @@ fn phase_b_command_is_option_safe(
             &["--bg", "--yes"],
             &["--https", "--set-path"],
         )
-        .is_some(),
-        "gh" => check_safe_options(
-            argv,
-            unquoted,
-            unquoted_expands,
-            b"y",
-            b"Rbtmd",
-            &[
-                "--approve",
-                "--private",
-                "--public",
-                "--internal",
-                "--squash",
-                "--merge",
-                "--rebase",
-                "--delete-branch",
-                "--auto",
-                "--admin",
-                "--draft",
-                "--prerelease",
-                "--latest",
-                "--generate-notes",
-                "--verify-tag",
-                "--add-readme",
-                "--clone",
-                "--confirm",
-                "--yes",
-                "--comment",
-                "--request-changes",
-                "--disable-auto",
-            ],
-            &[
-                "--repo",
-                "--body",
-                "--title",
-                "--subject",
-                "--target",
-                "--description",
-                "--notes",
-                "--license",
-                "--gitignore",
-                "--homepage",
-                "--match-head-commit",
-                "--author-email",
-                "--discussion-category",
-            ],
-        )
-        .is_some(),
+        .is_some_and(|positionals| positionals.first().copied() == Some("funnel")),
+        "gh" => match (
+            argv.get(1).map(String::as_str),
+            argv.get(2).map(String::as_str),
+        ) {
+            (Some("pr"), Some("review")) => check_safe_options(
+                argv,
+                unquoted,
+                unquoted_expands,
+                b"",
+                b"Rb",
+                &["--approve", "--comment", "--request-changes"],
+                &["--repo", "--body"],
+            )
+            .is_some(),
+            (Some("pr"), Some("close")) => check_safe_options(
+                argv,
+                unquoted,
+                unquoted_expands,
+                b"",
+                b"Rc",
+                &[],
+                &["--repo", "--comment"],
+            )
+            .is_some(),
+            (Some("pr"), Some("merge")) => check_safe_options(
+                argv,
+                unquoted,
+                unquoted_expands,
+                b"",
+                b"Rbt",
+                &[
+                    "--squash",
+                    "--merge",
+                    "--rebase",
+                    "--auto",
+                    "--admin",
+                    "--disable-auto",
+                ],
+                &[
+                    "--repo",
+                    "--body",
+                    "--subject",
+                    "--match-head-commit",
+                    "--author-email",
+                ],
+            )
+            .is_some(),
+            (Some("repo"), Some("create")) => check_safe_options(
+                argv,
+                unquoted,
+                unquoted_expands,
+                b"",
+                b"d",
+                &["--private", "--public", "--internal", "--add-readme"],
+                &["--description", "--license", "--gitignore", "--homepage"],
+            )
+            .is_some(),
+            (Some("release"), Some("create")) => check_safe_options(
+                argv,
+                unquoted,
+                unquoted_expands,
+                b"",
+                b"Rtn",
+                &[
+                    "--draft",
+                    "--prerelease",
+                    "--latest",
+                    "--generate-notes",
+                    "--verify-tag",
+                ],
+                &[
+                    "--repo",
+                    "--title",
+                    "--notes",
+                    "--target",
+                    "--discussion-category",
+                ],
+            )
+            .is_some(),
+            _ => false,
+        },
         "docker" | "podman" => check_safe_options(
             argv,
             unquoted,
@@ -23866,7 +23955,7 @@ fn phase_b_command_is_option_safe(
                 "--security-opt",
             ],
         )
-        .is_some(),
+        .is_some_and(|positionals| positionals.first().copied() == Some("run")),
         "npm" | "pnpm" | "yarn" => check_safe_options(
             argv,
             unquoted,
@@ -23884,7 +23973,13 @@ fn phase_b_command_is_option_safe(
             ],
             &[],
         )
-        .is_some(),
+        .is_some_and(|positionals| {
+            positionals.len() >= 2
+                && matches!(positionals[0], "install" | "i" | "add")
+                && positionals[1..]
+                    .iter()
+                    .all(|p| is_safe_registry_pkg_name(p, true))
+        }),
         "brew" => check_safe_options(
             argv,
             unquoted,
@@ -23894,29 +23989,44 @@ fn phase_b_command_is_option_safe(
             &["--quiet", "--cask", "--formula"],
             &[],
         )
-        // Local formula paths (`brew install ./x.rb`) can run arbitrary Ruby; keep `shell.run`.
         .is_some_and(|positionals| {
-            positionals
-                .iter()
-                .all(|p| !p.contains('/') && !p.contains('\\') && !p.starts_with('.'))
+            positionals.len() >= 2
+                && matches!(positionals[0], "install" | "upgrade" | "reinstall")
+                && positionals[1..]
+                    .iter()
+                    .all(|p| is_safe_registry_pkg_name(p, false))
         }),
-        "apt-get" | "apt" | "dnf" | "yum" | "pacman" | "apk" => check_safe_options(
+        "apt-get" | "apt" | "dnf" | "yum" | "apk" => check_safe_options(
             argv,
             unquoted,
             unquoted_expands,
-            b"yqS",
+            b"yq",
             b"",
-            &[
-                "--yes",
-                "--quiet",
-                "--no-install-recommends",
-                "--needed",
-                "--noconfirm",
-                "--no-cache",
-            ],
+            &["--yes", "--quiet", "--no-install-recommends", "--no-cache"],
             &[],
         )
-        .is_some(),
+        .is_some_and(|positionals| {
+            positionals.len() >= 2
+                && matches!(positionals[0], "install" | "add" | "upgrade")
+                && positionals[1..]
+                    .iter()
+                    .all(|p| is_safe_registry_pkg_name(p, false))
+        }),
+        "pacman" => check_safe_options(
+            argv,
+            unquoted,
+            unquoted_expands,
+            b"qS",
+            b"",
+            &["--quiet", "--needed", "--noconfirm"],
+            &[],
+        )
+        .is_some_and(|positionals| {
+            !positionals.is_empty()
+                && positionals
+                    .iter()
+                    .all(|p| is_safe_registry_pkg_name(p, false))
+        }),
         "git" if argv.get(1).map(String::as_str) == Some("config") => check_safe_options(
             argv,
             unquoted,
@@ -23936,25 +24046,44 @@ fn phase_b_command_is_option_safe(
             &[],
         )
         .is_some(),
-        "systemctl" | "launchctl" | "service" => check_safe_options(
+        "systemctl" => check_safe_options(
             argv,
             unquoted,
             unquoted_expands,
-            b"qfwk",
+            b"q",
             b"",
-            &[
-                "--user",
-                "--system",
-                "--now",
-                "--no-block",
-                "--quiet",
-                "--no-pager",
-                "--runtime",
-                "--force",
-            ],
+            &["--user", "--system", "--no-block", "--quiet", "--no-pager"],
             &[],
         )
-        .is_some(),
+        .is_some_and(|positionals| {
+            positionals.len() >= 2
+                && matches!(
+                    positionals[0],
+                    "start"
+                        | "stop"
+                        | "restart"
+                        | "reload"
+                        | "try-restart"
+                        | "status"
+                        | "is-active"
+                )
+                && positionals[1..].iter().all(|u| is_safe_unit_name(u))
+        }),
+        "launchctl" => check_safe_options(argv, unquoted, unquoted_expands, b"k", b"", &[], &[])
+            .is_some_and(|positionals| {
+                positionals.len() == 2
+                    && positionals[0] == "kickstart"
+                    && is_safe_launchctl_target(positionals[1])
+            }),
+        "service" => check_safe_options(argv, unquoted, unquoted_expands, b"", b"", &[], &[])
+            .is_some_and(|positionals| {
+                positionals.len() == 2
+                    && is_safe_unit_name(positionals[0])
+                    && matches!(
+                        positionals[1],
+                        "start" | "stop" | "restart" | "reload" | "status"
+                    )
+            }),
         _ => false,
     }
 }
