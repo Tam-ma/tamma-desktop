@@ -530,4 +530,61 @@ async fn structured_binds_verifies_cell_sha256_and_for_each_targets_reads_untrun
         exec.for_each_targets("run-struct-bind", "huge"),
         tamma_brain_client::ForEachTargetSource::Truncated
     );
+
+    // 4. `preflight_for_each_calls` rejects target-unaware mutating calls (git_action,
+    //    tracker_action, verify_gate) before running target-0, while allowing provider_turn.
+    let dir = lone_step("apply");
+    let cancel = CancellationToken::new();
+    let ctx = StepContext {
+        run_id: "run-struct-bind",
+        depth: 0,
+        directive: &dir,
+        cancel: &cancel,
+    };
+    assert_eq!(
+        exec.preflight_for_each_calls(
+            &ctx,
+            &[ExactCall::ProviderTurn {
+                role: tamma_brain_client::protocol::Role::Implementer,
+                tier: tamma_brain_client::protocol::ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns: Some(2),
+                timeout_ms: None,
+                skill: None,
+            }]
+        ),
+        None
+    );
+    assert_eq!(
+        exec.preflight_for_each_calls(
+            &ctx,
+            &[
+                ExactCall::ProviderTurn {
+                    role: tamma_brain_client::protocol::Role::Implementer,
+                    tier: tamma_brain_client::protocol::ModelTier::Balanced,
+                    allowed_tools: vec!["read".into()],
+                    max_turns: Some(2),
+                    timeout_ms: None,
+                    skill: None,
+                },
+                ExactCall::GitAction {
+                    action_key: "commit".into(),
+                    base_ref: None,
+                    allow_detached: None,
+                },
+            ]
+        ),
+        Some("failed"),
+        "target-unaware git_action must fail preflight before target-0 executes"
+    );
+    assert_eq!(
+        exec.preflight_for_each_calls(
+            &ctx,
+            &[ExactCall::TrackerAction {
+                action: "close_issue".into(),
+                params: None,
+            }]
+        ),
+        Some("failed")
+    );
 }

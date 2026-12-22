@@ -1571,6 +1571,99 @@ pub const FOR_EACH_UNKNOWN_REASONS: [&str; 5] = [
     "unknown_state",
 ];
 
+/// Closed allowlist of `ItemOutcome.reason_code` values accepted by the Brain cell.
+pub const FOR_EACH_REASON_CODES: [&str; 14] = [
+    "failed",
+    "skipped_after_failure",
+    "approval_denied",
+    "plan_changed",
+    "missing_stage_output",
+    "truncated_stage_output",
+    "cancelled",
+    "interrupted",
+    "timed_out",
+    "unreachable",
+    "governance_denied",
+    "unknown_state",
+    "too_many_items",
+    "merge_conflict",
+];
+
+/// Parses a canonical `target-<index>` wire identifier (no leading zeros except `target-0`).
+pub fn parse_target_id(id: &str) -> Option<usize> {
+    let suffix = id.strip_prefix("target-")?;
+    if suffix.is_empty() || (suffix.len() > 1 && suffix.starts_with('0')) {
+        return None;
+    }
+    if !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<usize>().ok()
+}
+
+/// Validates outbound `StepReceipt.items` invariants before sending a receipt to the Brain:
+/// - every `id` is a unique canonical `target-<k>` (and for step `for_each` where
+///   `require_contiguous` is true, indices form the exact gapless set `0..items.len()`);
+/// - `succeeded` MUST omit `reason_code`;
+/// - every non-`succeeded` item MUST carry a closed `reason_code` from [`FOR_EACH_REASON_CODES`];
+/// - `cancelled`, `interrupted`, `timed_out`, `unreachable`, and `unknown_state` MUST carry
+///   [`ItemStatus::Unknown`].
+pub fn validate_outbound_items(
+    items: &[ItemOutcome],
+    require_contiguous: bool,
+) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for item in items {
+        let Some(idx) = parse_target_id(&item.id) else {
+            return Err(format!("invalid for_each target id `{}`", item.id));
+        };
+        if !seen.insert(idx) {
+            return Err(format!("duplicate for_each target id `{}`", item.id));
+        }
+        match item.status {
+            ItemStatus::Succeeded => {
+                if item.reason_code.is_some() {
+                    return Err(format!(
+                        "succeeded target `{}` must not carry a reason_code",
+                        item.id
+                    ));
+                }
+            }
+            ItemStatus::Failed | ItemStatus::Skipped | ItemStatus::Unknown => {
+                let Some(code) = item.reason_code.as_deref() else {
+                    return Err(format!(
+                        "non-succeeded target `{}` must carry a reason_code",
+                        item.id
+                    ));
+                };
+                if !FOR_EACH_REASON_CODES.contains(&code) {
+                    return Err(format!(
+                        "target `{}` carries unknown reason_code `{code}`",
+                        item.id
+                    ));
+                }
+                if FOR_EACH_UNKNOWN_REASONS.contains(&code) && item.status != ItemStatus::Unknown {
+                    return Err(format!(
+                        "target `{}` with reason_code `{code}` must have status `unknown`",
+                        item.id
+                    ));
+                }
+            }
+        }
+    }
+    if require_contiguous {
+        for expected in 0..items.len() {
+            if !seen.contains(&expected) {
+                return Err(format!(
+                    "for_each items must cover target-0..{} without gaps (missing target-{expected})",
+                    items.len()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl ItemOutcome {
     /// Builds a succeeded target outcome (`reason_code` is always omitted on `succeeded`).
     pub fn succeeded(index: usize) -> Self {

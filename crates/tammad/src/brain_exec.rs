@@ -2092,6 +2092,25 @@ impl ExactCallExecutor for DaemonExecutor {
         )
     }
 
+    fn preflight_for_each_calls(
+        &self,
+        ctx: &StepContext<'_>,
+        calls: &[ExactCall],
+    ) -> Option<&'static str> {
+        if tamma_brain_client::is_desktop_triage_stage(&ctx.directive.stage_id)
+            || ctx.directive.stage_id == "sync"
+        {
+            return Some("failed");
+        }
+        if calls
+            .iter()
+            .any(|c| !matches!(c, ExactCall::ProviderTurn { .. }))
+        {
+            return Some("failed");
+        }
+        None
+    }
+
     fn execute_for_target(
         &self,
         ctx: &StepContext<'_>,
@@ -2120,6 +2139,13 @@ impl DaemonExecutor {
         }
         if let Some(blocked) = self.preflight_reads_stages(ctx) {
             return blocked;
+        }
+        if target.is_some()
+            && (tamma_brain_client::is_desktop_triage_stage(&ctx.directive.stage_id)
+                || ctx.directive.stage_id == "sync"
+                || !matches!(call, ExactCall::ProviderTurn { .. }))
+        {
+            return CallOutcome::failed("for_each.unsupported_call");
         }
         let mut delivery = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         let mut outcome = match call {
@@ -2172,6 +2198,23 @@ impl DaemonExecutor {
                                 t.id,
                                 t.value
                             ));
+                            if !t.prior_outcomes.is_empty() {
+                                extra.push_str("\n\nEarlier for_each outcomes for this target:");
+                                for (prev_stage, outcome) in t.prior_outcomes {
+                                    let status = serde_json::to_value(outcome.status)
+                                        .ok()
+                                        .and_then(|v| v.as_str().map(str::to_owned))
+                                        .unwrap_or_else(|| "unknown".into());
+                                    match outcome.reason_code.as_deref() {
+                                        Some(reason) => extra.push_str(&format!(
+                                            "\n- stage '{prev_stage}': {status} ({reason})"
+                                        )),
+                                        None => extra.push_str(&format!(
+                                            "\n- stage '{prev_stage}': {status}"
+                                        )),
+                                    }
+                                }
+                            }
                         }
                         self.provider_turn(
                             ctx,

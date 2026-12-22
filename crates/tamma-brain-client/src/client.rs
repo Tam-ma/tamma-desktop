@@ -407,7 +407,8 @@ impl RemoteWorkflowBrain {
     /// `POST /v1/workflows/next-step`.
     ///
     /// For `desktop-triage` stages, receipts are filtered through the field and label allowlist
-    /// as defense in depth before leaving this machine.
+    /// as defense in depth before leaving this machine. Any outbound `StepReceipt.items` list is
+    /// validated against the Engine 7/11 wire invariants before crossing the network.
     pub async fn next_step(&self, req: &NextStepRequest) -> BrainResult<NextStepResponse> {
         if crate::triage::is_desktop_triage_stage(&req.stage_id) {
             let safe = NextStepRequest {
@@ -420,6 +421,11 @@ impl RemoteWorkflowBrain {
                 ),
             };
             return self.post(paths::NEXT_STEP, &safe, None).await;
+        }
+        if let Some(items) = req.receipt.items.as_deref() {
+            let require_contiguous = req.receipt.child_summaries.is_empty();
+            crate::protocol::validate_outbound_items(items, require_contiguous)
+                .map_err(BrainClientError::Invalid)?;
         }
         self.post(paths::NEXT_STEP, req, None).await
     }
