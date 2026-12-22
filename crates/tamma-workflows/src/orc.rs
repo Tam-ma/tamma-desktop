@@ -1345,10 +1345,12 @@ fn pick_available_playbook<'a>(
             return Some(entry);
         }
     }
-    if words
-        .iter()
-        .any(|s| matches!(s.as_str(), "bug" | "fix" | "bugfix" | "regression" | "crash"))
-    {
+    if words.iter().any(|s| {
+        matches!(
+            s.as_str(),
+            "bug" | "fix" | "bugfix" | "regression" | "crash"
+        )
+    }) {
         if let Some(entry) = available.iter().copied().find(|e| {
             let id = e.id.to_ascii_lowercase();
             id.contains("bug") || id.contains("fix")

@@ -645,7 +645,8 @@ Return a JSON object with:
                     {
                         let text = String::from_utf8_lossy(&output);
                         // Kept on this computer for the later steps (the server gets a hash).
-                        let _ = w.keep_cloud_output(wf, role.as_str(), &d.stage_id, d.step_seq, &text);
+                        let _ =
+                            w.keep_cloud_output(wf, role.as_str(), &d.stage_id, d.step_seq, &text);
                         if is_review && !is_triage {
                             let _ = w.record_cloud_review(wf, delivery.approved, &open_issues);
                         } else if role == Role::Repairer {

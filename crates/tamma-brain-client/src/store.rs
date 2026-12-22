@@ -750,7 +750,10 @@ mod tests {
     fn workflow_catalog_cache_round_trips_and_clears() {
         use crate::protocol::{Role, WorkflowCatalogEntry, WorkflowCatalogTier};
         let s = BrainStore::open_in_memory().unwrap();
-        assert!(s.cached_catalog("https://brain.tamma.dev::lite").unwrap().is_none());
+        assert!(s
+            .cached_catalog("https://brain.tamma.dev::lite")
+            .unwrap()
+            .is_none());
         let cat = WorkflowCatalogResponse {
             protocol_version: "v2".into(),
             pack_version: Some("reference@2.0.0".into()),
@@ -774,8 +777,14 @@ mod tests {
             .unwrap();
         assert_eq!(loaded.etag.as_deref(), Some("\"abc\""));
         assert_eq!(loaded.catalog, cat);
-        assert!(s.cached_catalog("https://brain.tamma.dev::full").unwrap().is_none());
+        assert!(s
+            .cached_catalog("https://brain.tamma.dev::full")
+            .unwrap()
+            .is_none());
         s.clear_catalog().unwrap();
-        assert!(s.cached_catalog("https://brain.tamma.dev::lite").unwrap().is_none());
+        assert!(s
+            .cached_catalog("https://brain.tamma.dev::lite")
+            .unwrap()
+            .is_none());
     }
 }

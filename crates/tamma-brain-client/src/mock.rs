@@ -682,7 +682,9 @@ async fn serve(mut stream: TcpStream, ctx: Ctx) -> std::io::Result<()> {
         .map(|t| format!("etag: {t}\r\n"))
         .unwrap_or_default();
     let reply = if status == 304 {
-        format!("HTTP/1.1 304 Not Modified\r\n{etag_hdr}content-length: 0\r\nconnection: close\r\n\r\n")
+        format!(
+            "HTTP/1.1 304 Not Modified\r\n{etag_hdr}content-length: 0\r\nconnection: close\r\n\r\n"
+        )
     } else {
         let text = body.to_string();
         format!(
@@ -714,7 +716,12 @@ fn default_catalog_entries(tier: WorkflowCatalogTier) -> Vec<WorkflowCatalogEntr
             workflow_version: Some("2.0.0".into()),
             tier,
             delivers_changes: true,
-            roles: vec![Role::Architect, Role::Developer, Role::Tester, Role::Reviewer],
+            roles: vec![
+                Role::Architect,
+                Role::Developer,
+                Role::Tester,
+                Role::Reviewer,
+            ],
             available: true,
             unavailable_reason: None,
         },
@@ -727,7 +734,12 @@ fn default_catalog_entries(tier: WorkflowCatalogTier) -> Vec<WorkflowCatalogEntr
             workflow_version: Some("2.0.0".into()),
             tier,
             delivers_changes: true,
-            roles: vec![Role::Architect, Role::Developer, Role::Tester, Role::Reviewer],
+            roles: vec![
+                Role::Architect,
+                Role::Developer,
+                Role::Tester,
+                Role::Reviewer,
+            ],
             available: true,
             unavailable_reason: None,
         });

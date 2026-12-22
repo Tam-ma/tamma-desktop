@@ -338,14 +338,25 @@ async fn chat_excludes_held_playbooks_and_never_falls_back_without_catalog() {
         )
         .await
         .unwrap();
-    assert_eq!(held_chat["tool_results"][0]["status"], "failed", "{held_chat}");
+    assert_eq!(
+        held_chat["tool_results"][0]["status"], "failed",
+        "{held_chat}"
+    );
     assert_eq!(
         held_chat["tool_results"][0]["reason"],
         "This flow is not available yet."
     );
     let calls = model.calls();
-    assert!(calls[0].prompt.contains("`repo-audit`"), "{}", calls[0].prompt);
-    assert!(!calls[0].prompt.contains("held-deploy"), "{}", calls[0].prompt);
+    assert!(
+        calls[0].prompt.contains("`repo-audit`"),
+        "{}",
+        calls[0].prompt
+    );
+    assert!(
+        !calls[0].prompt.contains("held-deploy"),
+        "{}",
+        calls[0].prompt
+    );
 
     // 2) Model requests an unknown playbook -> refused, no silent fallback to issue-to-pr.
     model.push(ChatReply {
@@ -366,8 +377,7 @@ async fn chat_excludes_held_playbooks_and_never_falls_back_without_catalog() {
         .await
         .unwrap();
     assert_eq!(
-        unknown_chat["tool_results"][0]["status"],
-        "failed",
+        unknown_chat["tool_results"][0]["status"], "failed",
         "{unknown_chat}"
     );
     assert!(
@@ -417,8 +427,7 @@ async fn chat_excludes_held_playbooks_and_never_falls_back_without_catalog() {
         .await
         .unwrap();
     assert_eq!(
-        no_cat_chat["tool_results"][0]["status"],
-        "failed",
+        no_cat_chat["tool_results"][0]["status"], "failed",
         "{no_cat_chat}"
     );
     assert!(
@@ -430,7 +439,9 @@ async fn chat_excludes_held_playbooks_and_never_falls_back_without_catalog() {
     );
     let calls2 = model2.calls();
     assert!(
-        calls2[0].prompt.contains("playbook list could not be loaded"),
+        calls2[0]
+            .prompt
+            .contains("playbook list could not be loaded"),
         "{}",
         calls2[0].prompt
     );
@@ -528,10 +539,7 @@ async fn non_delivering_playbook_end_to_end_and_start_override() {
     let mut c = client(&d).await;
     // Notice: NO confirmed test command for the project — non-delivering playbooks don't need one!
     let repo = init_git_repo(&home.dir.path().join("shop"), &[("README.md", "hi\n")]);
-    let registered = c
-        .call("project.add", json!({"path": repo}))
-        .await
-        .unwrap();
+    let registered = c.call("project.add", json!({"path": repo})).await.unwrap();
     let project_id = registered["project_id"].as_str().unwrap().to_owned();
     setup_seat_and_accounts(&mut c, &seat, "lite").await;
     c.call("governance.dial.set", json!({"value": 100}))
@@ -545,10 +553,12 @@ async fn non_delivering_playbook_end_to_end_and_start_override() {
 
     // Part A1: `brain.run.start` on non-delivering playbook succeeds with redacted chat result.
     let secret_token = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
-    factory.account("ranked").next_interactive_turn(InteractiveTurn {
-        text_after: format!("Audit passed: 0 critical findings. leak={secret_token}"),
-        ..Default::default()
-    });
+    factory
+        .account("ranked")
+        .next_interactive_turn(InteractiveTurn {
+            text_after: format!("Audit passed: 0 critical findings. leak={secret_token}"),
+            ..Default::default()
+        });
     let started = c
         .call(
             "brain.run.start",
@@ -585,10 +595,12 @@ async fn non_delivering_playbook_end_to_end_and_start_override() {
     );
 
     // Part A2: same non-delivering playbook started from chat completes `all_done`.
-    factory.account("ranked").next_interactive_turn(InteractiveTurn {
-        text_after: "Chat audit report: all dependencies current.".into(),
-        ..Default::default()
-    });
+    factory
+        .account("ranked")
+        .next_interactive_turn(InteractiveTurn {
+            text_after: "Chat audit report: all dependencies current.".into(),
+            ..Default::default()
+        });
     model.push(ChatReply {
         models: Default::default(),
         text: "Starting audit.".into(),
@@ -642,10 +654,12 @@ async fn non_delivering_playbook_end_to_end_and_start_override() {
     assert_eq!(end_check["ok"], false, "{refused}");
 
     // Part C: `StartRunResponse.delivers_changes: Some(true)` overrides cached catalog `false`.
-    factory.account("ranked").next_interactive_turn(InteractiveTurn {
-        text_after: "Report text only, no git changes landed.".into(),
-        ..Default::default()
-    });
+    factory
+        .account("ranked")
+        .next_interactive_turn(InteractiveTurn {
+            text_after: "Report text only, no git changes landed.".into(),
+            ..Default::default()
+        });
     let overridden = c
         .call(
             "brain.run.start",
@@ -736,10 +750,7 @@ async fn every_playbook_in_a_pack_starts_as_a_real_workflow() {
     let d = start_daemon(&home, &mock, &factory, Some(model.clone())).await;
     let mut c = client(&d).await;
     let repo = init_git_repo(&home.dir.path().join("shop"), &[("README.md", "hi\n")]);
-    let registered = c
-        .call("project.add", json!({"path": repo}))
-        .await
-        .unwrap();
+    let registered = c.call("project.add", json!({"path": repo})).await.unwrap();
     let project_id = registered["project_id"].as_str().unwrap().to_owned();
     common::confirm_test_command(&mut c, &repo, &["git", "diff", "--check"]).await;
     setup_seat_and_accounts(&mut c, &seat, "lite").await;
@@ -754,10 +765,12 @@ async fn every_playbook_in_a_pack_starts_as_a_real_workflow() {
     // Orchestrator wake-up turns on the shared `ScriptedChat` queue).
     let mut chat_workflows = Vec::new();
     for e in &pack {
-        factory.account("ranked").next_interactive_turn(InteractiveTurn {
-            text_after: format!("Result from chat for {}", e.id),
-            ..Default::default()
-        });
+        factory
+            .account("ranked")
+            .next_interactive_turn(InteractiveTurn {
+                text_after: format!("Result from chat for {}", e.id),
+                ..Default::default()
+            });
         model.push(ChatReply {
             models: Default::default(),
             text: format!("Starting {}.", e.id),
@@ -791,10 +804,12 @@ async fn every_playbook_in_a_pack_starts_as_a_real_workflow() {
 
     // Start all 4 via `brain.run.start` -> every one creates a real `tamma-ai.<id>` workflow row.
     for e in &pack {
-        factory.account("ranked").next_interactive_turn(InteractiveTurn {
-            text_after: format!("Result from brain.run.start for {}", e.id),
-            ..Default::default()
-        });
+        factory
+            .account("ranked")
+            .next_interactive_turn(InteractiveTurn {
+                text_after: format!("Result from brain.run.start for {}", e.id),
+                ..Default::default()
+            });
         let run = c
             .call(
                 "brain.run.start",
@@ -830,7 +845,10 @@ async fn every_playbook_in_a_pack_starts_as_a_real_workflow() {
     for e in &pack {
         let want = format!("tamma-ai.{}", e.id);
         let count = def_ids.iter().filter(|id| **id == want).count();
-        assert_eq!(count, 2, "expected 2 workflow rows for {want}, got {def_ids:?}");
+        assert_eq!(
+            count, 2,
+            "expected 2 workflow rows for {want}, got {def_ids:?}"
+        );
     }
     d.shutdown().await;
 }
@@ -869,10 +887,7 @@ async fn editing_playbook_outside_original_three_runs_end_to_end() {
     cfg.brain.url_override = Some(mock.url());
     let daemon = tammad::start(cfg).await.unwrap();
     let mut c = client(&daemon).await;
-    let registered = c
-        .call("project.add", json!({"path": repo}))
-        .await
-        .unwrap();
+    let registered = c.call("project.add", json!({"path": repo})).await.unwrap();
     let project_id = registered["project_id"].as_str().unwrap();
     fake_provider::register_pair(
         &mut c,
@@ -1000,7 +1015,11 @@ async fn transient_catalog_error_uses_cached_catalog() {
         .unwrap();
     assert_eq!(initial["available"], true);
 
-    mock.inject("/v1/lite/workflows/catalog", 503, ErrorCode::CellUnavailable);
+    mock.inject(
+        "/v1/lite/workflows/catalog",
+        503,
+        ErrorCode::CellUnavailable,
+    );
     let fallback = c
         .call("brain.catalog", json!({"refresh": true}))
         .await

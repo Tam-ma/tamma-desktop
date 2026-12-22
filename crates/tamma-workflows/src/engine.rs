@@ -735,6 +735,18 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
     .collect()
 }
 
+/// Parameters for creating a `tamma-ai.<playbook>` workflow row for `brain.run.start`.
+#[derive(Debug, Clone, Copy)]
+pub struct BrainWorkflowStart<'a> {
+    pub playbook: &'a str,
+    pub project_id: &'a str,
+    pub repo_path: Option<&'a std::path::Path>,
+    pub brief: &'a str,
+    pub person: bool,
+    pub client_request_id: Option<&'a str>,
+    pub delivers_changes_hint: Option<bool>,
+}
+
 /// Prefix for server-side Tamma AI playbooks (`tamma-ai.<playbook>`).
 pub const CLOUD_PREFIX: &str = "tamma-ai.";
 
@@ -7787,10 +7799,18 @@ impl Workflows {
                 // Pinned start response wins over cached catalog; absent fails safe to true.
                 let effective_dc = started
                     .delivers_changes
-                    .or_else(|| wf.outputs.get("cloud_delivers_changes").and_then(Value::as_bool))
+                    .or_else(|| {
+                        wf.outputs
+                            .get("cloud_delivers_changes")
+                            .and_then(Value::as_bool)
+                    })
                     .or_else(cached_dc)
                     .unwrap_or(true);
-                self.save_stage_state(&wf.workflow_id, playbook, &json!({"run_id": started.run_id}))?;
+                self.save_stage_state(
+                    &wf.workflow_id,
+                    playbook,
+                    &json!({"run_id": started.run_id}),
+                )?;
                 self.save_stage_state(
                     &wf.workflow_id,
                     "cloud_delivers_changes",
@@ -9548,16 +9568,20 @@ impl Workflows {
     /// Creates (or returns on idempotent `client_request_id` replay) a real `tamma-ai.<playbook>`
     /// workflow row for `brain.run.start` so every playbook run is a real workflow with
     /// worktree isolation, local step outputs, and completion checks.
+    /// Parameters for [`Workflows::create_cloud_workflow_for_brain_run`].
     pub fn create_cloud_workflow_for_brain_run(
         &self,
-        playbook: &str,
-        project_id: &str,
-        repo_path: Option<&std::path::Path>,
-        brief: &str,
-        person: bool,
-        client_request_id: Option<&str>,
-        delivers_changes_hint: Option<bool>,
+        start: BrainWorkflowStart<'_>,
     ) -> Result<WorkflowRow> {
+        let BrainWorkflowStart {
+            playbook,
+            project_id,
+            repo_path,
+            brief,
+            person,
+            client_request_id,
+            delivers_changes_hint,
+        } = start;
         let def_id = format!("{CLOUD_PREFIX}{playbook}");
         let def = definition(&def_id).ok_or_else(|| {
             WorkflowError::coded(
@@ -9566,9 +9590,8 @@ impl Workflows {
                 format!("unknown workflow definition {:?}", def_id),
             )
         })?;
-        let canonical_repo = repo_path.map(|p| {
-            tamma_core::paths::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-        });
+        let canonical_repo = repo_path
+            .map(|p| tamma_core::paths::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
         let mut test_command: Option<Vec<String>> = None;
         let mut lint_command: Option<Vec<String>> = None;
         let mut build_command: Option<Vec<String>> = None;

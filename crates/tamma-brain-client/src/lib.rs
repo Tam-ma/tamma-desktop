@@ -66,6 +66,7 @@ pub use error::{
 };
 pub use github_app::{GithubApp, GithubAppConfig, GithubHost, LocalRepo};
 pub use oidc::{IssuerVault, MemoryVault, NoVault};
+pub use protocol::{WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowCatalogTier};
 pub use seat_vault::{MemorySeatVault, NoSeatVault, SeatVault};
 pub use service::{
     borrowed_seat_value, BrainConfig, BrainService, ConfigureParams, EnrollTestSeatParams,
@@ -73,7 +74,6 @@ pub use service::{
     RunListParams, RunPendingParams, RunRespondParams, RunStartParams, SetSessionParams,
     BORROWED_SEAT_ENV, BRAIN_URL_ENV, MODE_FREE, MODE_PAID,
 };
-pub use protocol::{WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowCatalogTier};
 pub use store::{BrainSettings, BrainStore, CachedCatalog, RunRecord, DEFAULT_BRAIN_URL};
 pub use triage::{
     build_desktop_triage_receipt, is_desktop_triage_stage, sanitize_desktop_triage_issue,

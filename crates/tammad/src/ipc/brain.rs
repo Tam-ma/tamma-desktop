@@ -350,7 +350,8 @@ async fn test_command_stage(
                 .map_err(wf_error),
         };
     }
-    let (brain, deferred_workflows, deferred_state) = (brain.clone(), workflows.clone(), state.clone());
+    let (brain, deferred_workflows, deferred_state) =
+        (brain.clone(), workflows.clone(), state.clone());
     let deferred_folder = folder.clone();
     tokio::spawn(async move {
         let answer = wait_for_answer(
@@ -448,15 +449,15 @@ async fn start_brain_workflow_run(
         None => p.issue.title.trim().to_owned(),
     };
     let wf = workflows
-        .create_cloud_workflow_for_brain_run(
-            &playbook,
-            &project_id,
-            repo_path.as_deref(),
-            &brief,
+        .create_cloud_workflow_for_brain_run(tamma_workflows::engine::BrainWorkflowStart {
+            playbook: &playbook,
+            project_id: &project_id,
+            repo_path: repo_path.as_deref(),
+            brief: &brief,
             person,
-            p.client_request_id.as_deref(),
-            cached_dc,
-        )
+            client_request_id: p.client_request_id.as_deref(),
+            delivers_changes_hint: cached_dc,
+        })
         .map_err(|e| BrainClientError::Local(e.message))?;
     let exec = Arc::new(crate::brain_exec::DaemonExecutor::new(
         state.providers.clone(),
@@ -469,19 +470,21 @@ async fn start_brain_workflow_run(
     let wf_for_start = workflows.clone();
     let wf_id_start = wf_id.clone();
     let playbook_start = playbook.clone();
-    let on_started: Arc<dyn Fn(&str, Option<bool>) + Send + Sync> =
-        Arc::new(move |run_id, started_dc| {
-            let effective_dc = started_dc.or(cached_dc).unwrap_or(true);
-            if let Err(e) =
-                wf_for_start.bind_cloud_workflow_run(&wf_id_start, &playbook_start, run_id, effective_dc)
-            {
-                tracing::warn!(error = %e, "could not bind brain run to workflow row");
-            }
-        });
+    let on_started = Arc::new(move |run_id: &str, started_dc: Option<bool>| {
+        let effective_dc = started_dc.or(cached_dc).unwrap_or(true);
+        if let Err(e) = wf_for_start.bind_cloud_workflow_run(
+            &wf_id_start,
+            &playbook_start,
+            run_id,
+            effective_dc,
+        ) {
+            tracing::warn!(error = %e, "could not bind brain run to workflow row");
+        }
+    });
     let wf_for_finish = workflows.clone();
     let wf_id_finish = wf_id.clone();
     let playbook_finish = playbook.clone();
-    let on_finish: Arc<dyn Fn(&str, &str) + Send + Sync> = Arc::new(move |run_id, status| {
+    let on_finish = Arc::new(move |run_id: &str, status: &str| {
         if let Err(e) =
             wf_for_finish.finish_cloud_workflow_run(&wf_id_finish, &playbook_finish, run_id, status)
         {

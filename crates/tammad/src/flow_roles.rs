@@ -87,11 +87,7 @@ pub fn implemented_flows_with_catalog(
                 tamma_brain_client::WorkflowCatalogTier::Lite => TAMMA_AI,
                 tamma_brain_client::WorkflowCatalogTier::Full => FULL,
             };
-            let roles: Vec<&str> = entry
-                .roles
-                .iter()
-                .map(|r| r.canonical().as_str())
-                .collect();
+            let roles: Vec<&str> = entry.roles.iter().map(|r| r.canonical().as_str()).collect();
             flows.push(ImplementedFlow::new(
                 format!("{}{}", tamma_workflows::engine::CLOUD_PREFIX, entry.id),
                 tiers,
@@ -103,7 +99,9 @@ pub fn implemented_flows_with_catalog(
         flows.push(ImplementedFlow::new(
             "tamma-ai.catalog-baseline",
             TAMMA_AI,
-            tamma_providers::roles::TAMMA_AI_ROUTING_ROLES.iter().copied(),
+            tamma_providers::roles::TAMMA_AI_ROUTING_ROLES
+                .iter()
+                .copied(),
         ));
     }
     // Full Brain cells this computer runs.
