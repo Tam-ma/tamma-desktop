@@ -13,7 +13,7 @@
 //! | `brain.run.start` | Server-side `workflow_id` + issue context only (no custom workflows), plus `person: false` when nobody can answer a card |
 //! | `brain.run.status` / `list` / `cancel` | Opaque run metadata (never directive content) |
 //! | `brain.run.pending` | `{ run_id }`: questions / approvals the run (or a child) waits on |
-//! | `brain.run.respond` | `{ run_id, wait_id, choice, answer?, answered_by? }`: answer one (sent to `/v1/workflows/respond` only) |
+//! | `brain.run.respond` | `{ run_id, wait_id, choice, answered_by, answer? }`: answer one (sent to `/v1/workflows/respond` only) |
 //! | `brain.run.events` | `{ run_id, after_seq? }`: the run's ids-only events from the Brain |
 //! | `brain.github.status` | Tamma Desktop GitHub App: connected, bound repos, last update, problem |
 //! | `brain.github.connect.start` / `status` / `cancel` | Browser install; the ticket comes back to a loopback port |
@@ -78,7 +78,13 @@ fn rpc_error(e: BrainClientError) -> RpcError {
     if let Some(ms) = e.retry_after_ms() {
         data["retry_after_ms"] = json!(ms);
     }
-    RpcError::new(kind, e.to_string()).with_data(data)
+    let message = match e.code() {
+        Some(tamma_brain_client::protocol::ErrorCode::WorkflowNotAvailable) => {
+            tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE.to_owned()
+        }
+        _ => e.to_string(),
+    };
+    RpcError::new(kind, message).with_data(data)
 }
 
 fn brain_of(state: &ServerState) -> Result<Arc<BrainService>, RpcError> {
@@ -488,5 +494,20 @@ mod tests {
         apply_brain_completion_verdict(&mut unfinished_run, json!({"verdict": "not_finished"}));
         assert_eq!(unfinished_run["status"], "not_done", "{unfinished_run}");
         assert_eq!(unfinished_run["server_status"], "completed");
+    }
+
+    #[test]
+    fn rpc_error_maps_workflow_not_available_409_to_conflict_with_plain_copy() {
+        let err = rpc_error(BrainClientError::Api {
+            status: 409,
+            code: Some(tamma_brain_client::protocol::ErrorCode::WorkflowNotAvailable),
+            message: "internal server hold details must not leak".into(),
+            retry_after_ms: None,
+        });
+        assert_eq!(err.kind(), Some(ErrorCode::Conflict));
+        assert_eq!(err.message, "This flow is not available yet.");
+        let data = err.data.expect("structured error data");
+        assert_eq!(data["code"], "WORKFLOW.NOT_AVAILABLE");
+        assert_eq!(data["status"], 409);
     }
 }

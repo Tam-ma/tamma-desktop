@@ -390,6 +390,33 @@ async fn structured_brain_errors_map_to_run_states() {
     assert_eq!(e.stable_code(), "ENTITLEMENT.TAMMA_AI_REQUIRED");
     assert_eq!(e.http_status(), Some(403));
 
+    // Held-back workflow: refused on start with WORKFLOW.NOT_AVAILABLE, never falls back.
+    let starts_before = mock
+        .requests()
+        .iter()
+        .filter(|(p, _)| p == "/v1/workflows/start")
+        .count();
+    mock.inject("/v1/workflows/start", 409, ErrorCode::WorkflowNotAvailable);
+    let e = svc
+        .run_start(start_params("simple.v1", true))
+        .await
+        .unwrap_err();
+    assert_eq!(e.stable_code(), "WORKFLOW.NOT_AVAILABLE");
+    assert_eq!(e.http_status(), Some(409));
+    assert_eq!(e.code(), Some(ErrorCode::WorkflowNotAvailable));
+    assert!(!e.is_transient());
+    // MockBrain returns the injected error before recording in `requests()`, so a fallback
+    // retry or second workflow start would have incremented `starts_after`.
+    let starts_after = mock
+        .requests()
+        .iter()
+        .filter(|(p, _)| p == "/v1/workflows/start")
+        .count();
+    assert_eq!(
+        starts_after, starts_before,
+        "held-back workflow must fail without falling back to another flow"
+    );
+
     // 410: the pinned workflow version was retired mid-run.
     mock.inject(
         "/v1/workflows/next-step",
@@ -1282,6 +1309,7 @@ async fn desktop_triage_run_strips_issue_text_and_unknown_labels_on_the_wire() {
                 lint_passed: Some(true),
                 review_approved: Some(true),
                 note: Some(format!("note {BODY_CANARY}")),
+                local_detail: Some(format!("local detail {TITLE_CANARY}")),
                 triage,
                 changed: None,
                 action_outcome: None,
@@ -1582,9 +1610,47 @@ async fn finished(svc: &BrainService, run_id: &str) -> serde_json::Value {
 
 fn respond_params(run_id: &str, wait_id: &str, choice: &str, answer: &str) -> RunRespondParams {
     serde_json::from_value(json!({
-        "run_id": run_id, "wait_id": wait_id, "choice": choice, "answer": answer,
+        "run_id": run_id,
+        "wait_id": wait_id,
+        "choice": choice,
+        "answered_by": "user",
+        "answer": answer,
     }))
     .unwrap()
+}
+
+#[test]
+fn run_respond_params_require_explicit_answered_by() {
+    let missing = serde_json::from_value::<RunRespondParams>(json!({
+        "run_id": "run-1",
+        "wait_id": "wait-1",
+        "choice": "approve",
+    }));
+    assert!(
+        missing.is_err(),
+        "omitting answered_by must be refused instead of defaulting to user"
+    );
+    let null_value = serde_json::from_value::<RunRespondParams>(json!({
+        "run_id": "run-1",
+        "wait_id": "wait-1",
+        "choice": "approve",
+        "answered_by": null,
+    }));
+    assert!(
+        null_value.is_err(),
+        "null answered_by must be refused instead of defaulting to user"
+    );
+    let auto: RunRespondParams = serde_json::from_value(json!({
+        "run_id": "run-1",
+        "wait_id": "wait-1",
+        "choice": "approve",
+        "answered_by": "auto",
+    }))
+    .unwrap();
+    assert_eq!(
+        auto.answered_by,
+        tamma_brain_client::protocol::AnsweredBy::Auto
+    );
 }
 
 #[tokio::test]

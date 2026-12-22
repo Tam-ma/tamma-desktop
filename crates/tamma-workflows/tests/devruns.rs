@@ -1720,12 +1720,12 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
         wait_id: &str,
         choice: &str,
         answer: Option<&str>,
+        answered_by: Option<&str>,
         now_ms: i64,
     ) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
-        self.sent
-            .lock()
-            .unwrap()
-            .push(json!({"choice": choice, "answer": answer}).to_string());
+        self.sent.lock().unwrap().push(
+            json!({"choice": choice, "answer": answer, "answered_by": answered_by}).to_string(),
+        );
         let scripted = {
             let mut q = self.respond_with.lock().unwrap();
             (!q.is_empty()).then(|| q.remove(0))
@@ -1739,7 +1739,7 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             });
         }
         self.local
-            .respond(token, wait_id, choice, answer, now_ms)
+            .respond(token, wait_id, choice, answer, answered_by, now_ms)
             .map(Self::mark)
     }
     fn cancel(&self, token: &str) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
@@ -14168,4 +14168,470 @@ fn an_edit_the_review_rejected_goes_to_the_person_when_made_again() {
         wait_options(&r).iter().any(|o| o == "approve_red_edit"),
         "the person may still decide it"
     );
+}
+
+#[test]
+fn workflow_not_available_halts_devrun_without_retrying_on_resume() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tamma_workflows::devruns::{DevAdvance, DevBackend, StartSpec, StepReceipt};
+    use tamma_workflows::requirements::RunContext;
+    use tamma_workflows::{Result, WorkflowError};
+
+    #[derive(Debug)]
+    struct HeldDevBrain {
+        kind: Kind,
+        starts: AtomicUsize,
+        held: std::sync::atomic::AtomicBool,
+    }
+
+    impl DevBackend for HeldDevBrain {
+        fn kind(&self) -> Kind {
+            self.kind
+        }
+        fn workflow_id(&self) -> &'static str {
+            match self.kind {
+                Kind::Debug => "desktop-debug",
+                Kind::Coding => "desktop-coding",
+            }
+        }
+        fn engine(&self) -> &'static str {
+            "brain"
+        }
+        fn start(
+            &self,
+            _run_id: &str,
+            _ctx: &RunContext,
+            _spec: &StartSpec,
+            _now_ms: i64,
+        ) -> Result<DevAdvance> {
+            let n = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.held.load(Ordering::SeqCst) {
+                Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE,
+                    tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE,
+                ))
+            } else {
+                Ok(DevAdvance {
+                    token: format!("tok-released-{n}"),
+                    decision: tamma_workflows::devruns::DevDecision::Await(
+                        tamma_workflows::requirements::ReqWait {
+                            wait_id: format!("w-released-{n}"),
+                            stage_id: "plan".into(),
+                            kind: "question".into(),
+                            reason_code: None,
+                            question: "Ready to proceed?".into(),
+                            options: vec![],
+                            questions: vec![],
+                            action_key: None,
+                            assumed: false,
+                            assumption_reason: None,
+                            expires_at_ms: None,
+                        },
+                    ),
+                    remote_run_id: Some(format!("remote-released-{n}")),
+                    stale: false,
+                })
+            }
+        }
+        fn next_step(
+            &self,
+            _token: &str,
+            _step_seq: u32,
+            _stage_id: &str,
+            _receipt: &StepReceipt,
+            _now_ms: i64,
+        ) -> Result<DevAdvance> {
+            unreachable!("held devrun never reaches next_step")
+        }
+        fn respond(
+            &self,
+            _token: &str,
+            _wait_id: &str,
+            _choice: &str,
+            _answer: Option<&str>,
+            _now_ms: i64,
+        ) -> Result<DevAdvance> {
+            unreachable!("held devrun never reaches respond")
+        }
+        fn cancel(&self, _token: &str) -> Result<DevAdvance> {
+            unreachable!("held devrun never cancels")
+        }
+    }
+
+    for kind in [Kind::Coding, Kind::Debug] {
+        let f = fx();
+        let held = Arc::new(HeldDevBrain {
+            kind,
+            starts: AtomicUsize::new(0),
+            held: std::sync::atomic::AtomicBool::new(true),
+        });
+        let wf = f.open();
+        wf.set_dev_brain(held.clone());
+        let id = wf
+            .devrun_start(&start_spec(
+                &f,
+                kind,
+                Some(vec!["cargo".into(), "test".into()]),
+            ))
+            .unwrap();
+        wf.devrun_drive(&id).unwrap();
+        let after = get(&wf, &id);
+        assert_eq!(after["status"], "halted", "{kind:?}: {after}");
+        assert_eq!(after["engine"], "brain", "{kind:?}: {after}");
+        assert_eq!(
+            after["last_error"], "This flow is not available yet.",
+            "{kind:?}: {after}"
+        );
+        assert_eq!(held.starts.load(Ordering::SeqCst), 1, "{kind:?}");
+
+        wf.devruns_resume(json!({})).unwrap();
+        assert_eq!(
+            held.starts.load(Ordering::SeqCst),
+            1,
+            "devruns_resume must not retry a WORKFLOW.NOT_AVAILABLE {kind:?} run"
+        );
+    }
+
+    // Parent Orchestrator-owned work run: a held coding devrun must fail the parent work run
+    // immediately (1 start call, 0 `/c1` auto-continuations, 1 plain thread note, must_ask wake).
+    {
+        use tamma_workflows::documents::DocumentTypeKey::Review;
+        let f = fx();
+        let wf = open_completable(&f);
+        let held = Arc::new(HeldDevBrain {
+            kind: Kind::Coding,
+            starts: AtomicUsize::new(0),
+            held: std::sync::atomic::AtomicBool::new(true),
+        });
+        wf.set_dev_brain(held.clone());
+        f.h.agent.push(
+            Review,
+            Scripted::Review {
+                verdict: "approve".into(),
+                issues: vec![],
+            },
+        );
+        let started = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "ISSUE-HELD-1",
+                    "project_id": "proj",
+                    "repo_path": f.repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "title": "Add greeting",
+                    "brief": "Add greeting",
+                }),
+                "orc:proj:orc-test",
+            )
+            .unwrap();
+        let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+        let st = status(&wf, &work_id);
+        assert_eq!(st["status"], "failed", "{st}");
+        assert_eq!(
+            held.starts.load(Ordering::SeqCst),
+            1,
+            "parent work run must not auto-continue a held devrun"
+        );
+        let coding_runs: Vec<Value> = devruns(&wf)
+            .into_iter()
+            .filter(|r| r["kind"] == "coding")
+            .collect();
+        assert_eq!(
+            coding_runs.len(),
+            1,
+            "no /c1 continuation devrun may be created: {coding_runs:?}"
+        );
+        assert_eq!(coding_runs[0]["status"], "halted");
+        assert_eq!(coding_runs[0]["outcome_code"], "workflow_not_available");
+
+        let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+        let notes: Vec<String> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT body FROM orc_messages
+                     WHERE project_id = 'proj' AND channel = 'chat' ORDER BY seq",
+                )
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .filter_map(|raw| {
+                    let v: Value = serde_json::from_str(&raw.ok()?).ok()?;
+                    let text = v["text"].as_str()?.to_owned();
+                    text.contains("not available yet").then_some(text)
+                })
+                .collect()
+        };
+        assert_eq!(
+            notes,
+            vec!["This flow is not available yet.".to_owned()],
+            "expected exactly one plain note in the thread: {notes:?}"
+        );
+
+        let wakes: Vec<Value> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT body FROM orc_messages
+                     WHERE project_id = 'proj' AND channel = 'trigger' AND kind = 'run.failed' ORDER BY seq",
+                )
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|raw| serde_json::from_str(&raw.unwrap()).unwrap())
+                .collect()
+        };
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert_eq!(wakes[0]["must_ask"], true, "{wakes:?}");
+        assert!(
+            wakes[0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Do not resume or start it again"),
+            "{wakes:?}"
+        );
+
+        // Explicit Continue while the flow is still held: tries once more (2 starts total) and
+        // fails again without auto-continuations, while preserving `failure_baseline` from the
+        // archived checkout and keeping `completion_check` removed.
+        let archived_cp: String = {
+            let raw_esc: String = db
+                .query_row(
+                    "SELECT escalation FROM workflows WHERE workflow_id = ?1",
+                    [&work_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let esc: Value = serde_json::from_str(&raw_esc).unwrap();
+            esc["checkpoint_id"]
+                .as_str()
+                .expect("failed work run archived its checkout with a checkpoint_id")
+                .to_owned()
+        };
+        let raw_before: String = db
+            .query_row(
+                "SELECT outputs FROM workflows WHERE workflow_id = ?1",
+                [&work_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut before_outputs: Value = serde_json::from_str(&raw_before).unwrap();
+        before_outputs["completion_check"] = json!({"stale": true});
+        db.execute(
+            "UPDATE workflows SET outputs = ?2 WHERE workflow_id = ?1",
+            rusqlite::params![work_id, serde_json::to_string(&before_outputs).unwrap()],
+        )
+        .unwrap();
+
+        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
+            .unwrap();
+        assert_eq!(status(&wf, &work_id)["status"], "failed");
+        assert_eq!(held.starts.load(Ordering::SeqCst), 2);
+        let after_held_outputs: Value = {
+            let raw: String = db
+                .query_row(
+                    "SELECT outputs FROM workflows WHERE workflow_id = ?1",
+                    [&work_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        assert_eq!(
+            after_held_outputs["implement"]["failure_baseline"],
+            json!(archived_cp),
+            "Continue must not overwrite failure_baseline with stale wf.outputs: {after_held_outputs}"
+        );
+        assert!(
+            after_held_outputs["completion_check"]
+                .get("stale")
+                .is_none(),
+            "Continue must not restore the stale completion_check: {after_held_outputs}"
+        );
+
+        // Once the hold lifts, explicit Continue starts a fresh coding devrun and advances.
+        let second_cp: String = {
+            let raw_esc: String = db
+                .query_row(
+                    "SELECT escalation FROM workflows WHERE workflow_id = ?1",
+                    [&work_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let esc: Value = serde_json::from_str(&raw_esc).unwrap();
+            esc["checkpoint_id"]
+                .as_str()
+                .expect("second failed work run archived its checkout with a checkpoint_id")
+                .to_owned()
+        };
+        held.held.store(false, Ordering::SeqCst);
+        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
+            .unwrap();
+        assert_eq!(held.starts.load(Ordering::SeqCst), 3);
+        assert_eq!(status(&wf, &work_id)["status"], "waiting");
+        let after_release_outputs: Value = {
+            let raw: String = db
+                .query_row(
+                    "SELECT outputs FROM workflows WHERE workflow_id = ?1",
+                    [&work_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        assert_eq!(
+            after_release_outputs["implement"]["failure_baseline"],
+            json!(second_cp),
+            "Continue after release must preserve failure_baseline: {after_release_outputs}"
+        );
+        assert!(
+            after_release_outputs.get("completion_check").is_none(),
+            "Continue after release must not restore removed completion_check: {after_release_outputs}"
+        );
+        let active_coding: Vec<Value> = devruns(&wf)
+            .into_iter()
+            .filter(|r| r["kind"] == "coding" && r["status"] == "active")
+            .collect();
+        assert_eq!(active_coding.len(), 1, "{active_coding:?}");
+        assert_eq!(active_coding[0]["waiting_for_you"], true);
+    }
+
+    // Explicit Continue on a held debug parent work run (cause_unknown -> Kind::Debug).
+    {
+        use tamma_workflows::documents::DocumentTypeKey::Review;
+        let f = fx();
+        let wf = open_completable(&f);
+        let held = Arc::new(HeldDevBrain {
+            kind: Kind::Debug,
+            starts: AtomicUsize::new(0),
+            held: std::sync::atomic::AtomicBool::new(true),
+        });
+        wf.set_dev_brain(held.clone());
+        f.h.agent.push(
+            Review,
+            Scripted::Review {
+                verdict: "approve".into(),
+                issues: vec![],
+            },
+        );
+        let started = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "ISSUE-HELD-DBG-1",
+                    "project_id": "proj",
+                    "repo_path": f.repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "title": "Investigate crash",
+                    "brief": "Investigate crash",
+                    "input": { "cause_unknown": true },
+                }),
+                "orc:proj:orc-test",
+            )
+            .unwrap();
+        let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+        assert_eq!(status(&wf, &work_id)["status"], "failed");
+        assert_eq!(held.starts.load(Ordering::SeqCst), 1);
+
+        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
+            .unwrap();
+        assert_eq!(status(&wf, &work_id)["status"], "failed");
+        assert_eq!(held.starts.load(Ordering::SeqCst), 2);
+
+        held.held.store(false, Ordering::SeqCst);
+        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
+            .unwrap();
+        assert_eq!(held.starts.load(Ordering::SeqCst), 3);
+        assert_eq!(status(&wf, &work_id)["status"], "waiting");
+        let active_debug: Vec<Value> = devruns(&wf)
+            .into_iter()
+            .filter(|r| r["kind"] == "debug" && r["status"] == "active")
+            .collect();
+        assert_eq!(active_debug.len(), 1, "{active_debug:?}");
+        assert_eq!(active_debug[0]["waiting_for_you"], true);
+    }
+
+    // Explicit Continue on a held review-round devrun (`devrun_r1`).
+    {
+        use tamma_workflows::documents::DocumentTypeKey::Review;
+        let f = fx();
+        let wf = open_completable(&f);
+        let held = Arc::new(HeldDevBrain {
+            kind: Kind::Coding,
+            starts: AtomicUsize::new(0),
+            held: std::sync::atomic::AtomicBool::new(true),
+        });
+        wf.set_dev_brain(held.clone());
+        f.h.agent.push(
+            Review,
+            Scripted::Review {
+                verdict: "approve".into(),
+                issues: vec![],
+            },
+        );
+        let started = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "ISSUE-HELD-R1",
+                    "project_id": "proj",
+                    "repo_path": f.repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "title": "Fix review feedback",
+                    "brief": "Fix review feedback",
+                }),
+                "orc:proj:orc-test",
+            )
+            .unwrap();
+        let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+        assert_eq!(status(&wf, &work_id)["status"], "failed");
+        assert_eq!(held.starts.load(Ordering::SeqCst), 1);
+
+        // Advance the implement stage into review round 1 (`devrun_r1`) and resume while held.
+        let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+        let raw_outputs: String = db
+            .query_row(
+                "SELECT outputs FROM workflows WHERE workflow_id = ?1",
+                [&work_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut outputs: Value = serde_json::from_str(&raw_outputs).unwrap();
+        outputs["implement"]["review_round"] = json!(1);
+        db.execute(
+            "UPDATE workflows SET outputs = ?2 WHERE workflow_id = ?1",
+            rusqlite::params![work_id, serde_json::to_string(&outputs).unwrap()],
+        )
+        .unwrap();
+        drop(db);
+
+        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
+            .unwrap();
+        assert_eq!(status(&wf, &work_id)["status"], "failed");
+        assert_eq!(held.starts.load(Ordering::SeqCst), 2);
+        let r1_runs: Vec<Value> = devruns(&wf)
+            .into_iter()
+            .filter(|r| r["work_stage"] == "implement/devrun_r1")
+            .collect();
+        assert_eq!(r1_runs.len(), 1, "{r1_runs:?}");
+        assert_eq!(r1_runs[0]["status"], "halted");
+
+        // Continue while still held: bumps `devrun_r1_attempts` to 1 -> `implement/devrun_r1/c1`.
+        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
+            .unwrap();
+        assert_eq!(status(&wf, &work_id)["status"], "failed");
+        assert_eq!(held.starts.load(Ordering::SeqCst), 3);
+
+        // Release and Continue: creates `implement/devrun_r1/c2` and advances.
+        held.held.store(false, Ordering::SeqCst);
+        wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
+            .unwrap();
+        assert_eq!(held.starts.load(Ordering::SeqCst), 4);
+        assert_eq!(status(&wf, &work_id)["status"], "waiting");
+        let active_r1: Vec<Value> = devruns(&wf)
+            .into_iter()
+            .filter(|r| r["work_stage"] == "implement/devrun_r1/c2" && r["status"] == "active")
+            .collect();
+        assert_eq!(active_r1.len(), 1, "{active_r1:?}");
+    }
 }

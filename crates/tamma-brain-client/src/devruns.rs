@@ -420,14 +420,15 @@ impl BrainService {
 
     /// `POST /v1/workflows/respond` with the person's choice, or Desktop's own answer to a
     /// `needs_debug` wait: `answer` is only ever a digest reference to the root-cause document
-    /// (`root cause document sha256:<hex>`), never its text.
+    /// (`root cause document sha256:<hex>`), never its text. `answered_by` is explicit so
+    /// automated / Orchestrator answers are never sent as `user`.
     pub async fn devrun_respond(
         &self,
         run_token: &str,
         wait_id: &str,
         choice: &str,
         answer: Option<&str>,
-        by_desktop: bool,
+        answered_by: AnsweredBy,
     ) -> BrainResult<NextStepResponse> {
         if let Some(a) = answer {
             let ok = a
@@ -444,11 +445,7 @@ impl BrainService {
             wait_id: Some(wait_id.to_owned()),
             choice: Some(choice.to_owned()),
             answer: answer.map(str::to_owned),
-            answered_by: Some(if by_desktop {
-                AnsweredBy::Auto
-            } else {
-                AnsweredBy::User
-            }),
+            answered_by: Some(answered_by),
             resume_state: None,
             client_request_id: Some(format!("{wait_id}:{choice}")),
         };

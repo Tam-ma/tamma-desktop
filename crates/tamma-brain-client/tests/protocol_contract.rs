@@ -20,8 +20,8 @@ fn server_errors_retain_identity_and_retry_semantics_for_daemon_callers() {
     for code in variants!(ErrorCode: BadRequest, Unauthorized, Forbidden, NotFound,
         UnknownInstance, InvalidRunToken, RunTokenExpired, ReplayDetected, StaleStep,
         Conflict, InstanceFinished, NotARoot, PayloadTooLarge, RateLimited, Internal,
-        Unavailable, EntitlementTammaAiRequired, WorkflowVersionRetired, CellPoolMismatch,
-        CellUnavailable, CellUpstreamError)
+        Unavailable, EntitlementTammaAiRequired, WorkflowVersionRetired, WorkflowNotAvailable,
+        CellPoolMismatch, CellUnavailable, CellUpstreamError)
     {
         let wire = serde_json::to_value(code).unwrap();
         assert_eq!(wire, code.as_str());

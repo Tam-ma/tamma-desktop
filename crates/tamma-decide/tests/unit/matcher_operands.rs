@@ -6,7 +6,7 @@ fn local_output_operands_are_preserved_across_common_file_utilities() {
     for (argv, expected) in [
         ("tee -a -- summary notes", vec!["summary", "notes"]),
         ("cp --target-directory=build -- draft.txt", vec!["build"]),
-        ("mv -t build -- draft.txt", vec!["build"]),
+        ("mv -t build -- draft.txt", vec!["build", "draft.txt"]),
         ("install -m 600 -- draft.txt result.txt", vec!["result.txt"]),
         ("sort --output=sorted.txt input.txt", vec!["sorted.txt"]),
         ("sort -o sorted.txt input.txt", vec!["sorted.txt"]),

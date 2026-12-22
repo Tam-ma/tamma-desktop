@@ -36,6 +36,10 @@ pub(crate) fn remote_error(e: BrainClientError) -> WorkflowError {
         BrainClientError::KeychainUnavailable => {
             "Unlock the keychain: Tamma AI keeps its sign-in and device key there."
         }
+        BrainClientError::Api {
+            code: Some(ErrorCode::WorkflowNotAvailable),
+            ..
+        } => tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE,
         _ => "Tamma AI could not take this step. Tamma tries again.",
     };
     WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, message)
@@ -298,12 +302,13 @@ pub(crate) fn decision(d: Decision) -> ReqDecision {
     }
 }
 
-/// Maps the runtime's local `answered_by` marker onto Brain's wire enum so automated /
-/// orchestrator approvals are recorded as `auto` on the server rather than defaulting to `user`.
+/// Maps the runtime's local `answered_by` marker onto Brain's wire enum so only an explicit
+/// person answer (`"person"`) is sent as `user`; missing or non-person markers (including
+/// `"orchestrator"`, `"automation"`, `"late_answer"`, `"debug_handoff"`) fail safe to `auto`.
 pub(crate) fn wire_answered_by(by: Option<&str>) -> AnsweredBy {
     match by {
-        Some("orchestrator" | "automation" | "late_answer") => AnsweredBy::Auto,
-        _ => AnsweredBy::User,
+        Some("person") => AnsweredBy::User,
+        _ => AnsweredBy::Auto,
     }
 }
 
@@ -560,8 +565,10 @@ mod tests {
         assert_eq!(w.assumption_reason.as_deref(), Some("round_cap"));
         assert_eq!(wire_answered_by(Some("orchestrator")), AnsweredBy::Auto);
         assert_eq!(wire_answered_by(Some("late_answer")), AnsweredBy::Auto);
+        assert_eq!(wire_answered_by(Some("debug_handoff")), AnsweredBy::Auto);
+        assert_eq!(wire_answered_by(Some("agent")), AnsweredBy::Auto);
+        assert_eq!(wire_answered_by(None), AnsweredBy::Auto);
         assert_eq!(wire_answered_by(Some("person")), AnsweredBy::User);
-        assert_eq!(wire_answered_by(None), AnsweredBy::User);
         let d: Decision = serde_json::from_value(json!({"kind": "complete", "body": {
             "run_id": "run-1", "steps_executed": 5, "receipt_chain_hash": "c",
             "document": {"kind": "other", "sha256": "b", "byte_len": 2}, "assumed": true,
@@ -583,6 +590,18 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(decision(d), ReqDecision::Halt { code, .. } if code == "cancelled"));
+    }
+
+    #[test]
+    fn remote_error_maps_workflow_not_available_to_plain_copy() {
+        let err = remote_error(BrainClientError::Api {
+            status: 409,
+            code: Some(ErrorCode::WorkflowNotAvailable),
+            message: "internal hold reason must not leak".into(),
+            retry_after_ms: None,
+        });
+        assert_eq!(err.stable_code(), Some("WORKFLOW.NOT_AVAILABLE"));
+        assert_eq!(err.message, "This flow is not available yet.");
     }
     #[tokio::test]
     async fn a_failed_backend_task_propagates_its_error_and_leaves_the_runtime_usable() {

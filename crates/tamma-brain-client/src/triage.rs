@@ -562,6 +562,7 @@ mod tests {
                 lint_passed: Some(true),
                 review_approved: Some(true),
                 note: Some(format!("failed on {body_canary}")),
+                local_detail: Some(format!("local detail {title_canary}")),
                 triage: Some(TriageReceipt {
                     clarity: Some("clear".into()),
                     kind: Some("tamma:backend-bug".into()),

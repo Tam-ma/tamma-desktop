@@ -284,6 +284,7 @@ pub trait DevBackend: Send + Sync + std::fmt::Debug {
         wait_id: &str,
         choice: &str,
         answer: Option<&str>,
+        answered_by: Option<&str>,
         now_ms: i64,
     ) -> Result<DevAdvance>;
     fn cancel(&self, token: &str) -> Result<DevAdvance>;
@@ -459,6 +460,7 @@ impl DevBackend for LocalBackend {
         wait_id: &str,
         choice: &str,
         answer: Option<&str>,
+        _answered_by: Option<&str>,
         now_ms: i64,
     ) -> Result<DevAdvance> {
         match self.kind {
