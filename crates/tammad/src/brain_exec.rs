@@ -1837,11 +1837,17 @@ impl ExactCallExecutor for DaemonExecutor {
                 allow_latest_fallback,
             )
             .ok()??;
-        if step.text.trim().is_empty() {
-            return None;
-        }
         let truncated = step.is_truncated();
         if truncated {
+            if step.text.trim().is_empty() {
+                return Some(tamma_brain_client::WaitPlanEvidence {
+                    stage_id: step.stage_id.clone(),
+                    body: String::new(),
+                    sha256: String::new(),
+                    truncated: true,
+                    invalid: true,
+                });
+            }
             return Some(tamma_brain_client::WaitPlanEvidence {
                 stage_id: step.stage_id.clone(),
                 body: step.text.clone(),
@@ -1851,15 +1857,18 @@ impl ExactCallExecutor for DaemonExecutor {
             });
         }
         match step.verified_untruncated_sha256() {
-            Some(sha256) => Some(tamma_brain_client::WaitPlanEvidence {
-                stage_id: step.stage_id.clone(),
-                body: step.text.clone(),
-                sha256,
-                truncated: false,
-                invalid: false,
-            }),
-            // Stored digest disagreed with live untruncated text: mark invalid so approval
-            // fails closed rather than treating the evidence as genuinely absent.
+            Some(sha256) if !step.text.trim().is_empty() => {
+                Some(tamma_brain_client::WaitPlanEvidence {
+                    stage_id: step.stage_id.clone(),
+                    body: step.text.clone(),
+                    sha256,
+                    truncated: false,
+                    invalid: false,
+                })
+            }
+            Some(_) => None,
+            // Stored digest disagreed with live untruncated text (including blank tampered text):
+            // mark invalid so approval fails closed rather than treating evidence as absent.
             None => Some(tamma_brain_client::WaitPlanEvidence {
                 stage_id: step.stage_id.clone(),
                 body: String::new(),

@@ -399,4 +399,67 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
     );
     assert_eq!(tampered_100.note.as_deref(), Some("tracker_action.denied"));
     assert_eq!(tampered_100.action_outcome, Some(ActionOutcome::Denied));
+
+    // 4d. Blank tampered text with a stale persisted sha256 also returns `invalid: true`
+    //     rather than `None`, so it never downgrades to `Unbound` even with both selectors absent.
+    wf.keep_cloud_output(
+        &wf_row,
+        "run-tampered-blank",
+        "planner",
+        "plan",
+        1,
+        "## Original plan before blanking",
+    )
+    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT response FROM receipts WHERE scope = 'inputs.kept.cloud.steps' AND command_id = ?1",
+                rusqlite::params![&wf_row.workflow_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let blanked = raw.replace("## Original plan before blanking", "   ");
+        assert_ne!(blanked, raw);
+        conn.execute(
+            "UPDATE receipts SET response = ?1 WHERE scope = 'inputs.kept.cloud.steps' AND command_id = ?2",
+            rusqlite::params![blanked, &wf_row.workflow_id],
+        )
+        .unwrap();
+    }
+    let blank_bad_ev = exec
+        .wait_plan_evidence("run-tampered-blank", &corrupted_wait)
+        .expect("blank tampered text must return invalid evidence, not None");
+    assert!(blank_bad_ev.invalid);
+    let pending_blank_bad =
+        PendingHuman::from_directive("run-tampered-blank", corrupted_wait.clone())
+            .with_plan_evidence(Some(blank_bad_ev));
+    assert!(pending_blank_bad.plan_body.is_none());
+    assert!(pending_blank_bad.plan_invalid);
+    exec.on_wait_approved(
+        "run-tampered-blank",
+        &ApprovedWaitBinding {
+            action_key: pending_blank_bad.action_key.clone(),
+            binds: pending_blank_bad.binds.clone(),
+            evidence_stage_id: None,
+            plan_stage_id: pending_blank_bad.plan_stage_id.clone(),
+            plan_sha256: pending_blank_bad.plan_sha256.clone(),
+            plan_truncated: pending_blank_bad.plan_truncated,
+            plan_invalid: pending_blank_bad.plan_invalid,
+        },
+    );
+    let (blank_tampered_100, blank_tampered_gated) = run_tracker("run-tampered-blank");
+    assert!(
+        blank_tampered_gated,
+        "blank tampered implicit evidence must never downgrade to an unbound grant"
+    );
+    assert_eq!(
+        blank_tampered_100.note.as_deref(),
+        Some("tracker_action.denied")
+    );
+    assert_eq!(
+        blank_tampered_100.action_outcome,
+        Some(ActionOutcome::Denied)
+    );
 }
