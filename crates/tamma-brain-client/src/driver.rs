@@ -174,6 +174,7 @@ impl std::fmt::Debug for WaitPlanEvidence {
 pub struct ApprovedWaitBinding {
     pub action_key: Option<String>,
     pub binds: Option<String>,
+    pub evidence_stage_id: Option<String>,
     pub plan_stage_id: Option<String>,
     pub plan_sha256: Option<String>,
     pub plan_truncated: bool,
@@ -1366,6 +1367,7 @@ impl RemoteRunDriver {
         }
         let note = self.exec.wait_note(&wait);
         let evidence = self.exec.wait_plan_evidence(run_id, &wait);
+        let explicit_evidence_stage_id = wait.evidence_stage_id.clone();
         let pending = PendingHuman::from_directive(run_id, wait)
             .with_local_note(note.as_deref())
             .with_plan_evidence(evidence);
@@ -1374,6 +1376,7 @@ impl RemoteRunDriver {
         let wait_binding = ApprovedWaitBinding {
             action_key: pending.action_key.clone(),
             binds: pending.binds.clone(),
+            evidence_stage_id: explicit_evidence_stage_id,
             plan_stage_id: pending.plan_stage_id.clone(),
             plan_sha256: pending.plan_sha256.clone(),
             plan_truncated: pending.plan_truncated,

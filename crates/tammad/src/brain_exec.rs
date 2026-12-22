@@ -139,9 +139,14 @@ struct Delivery {
 /// Single-use action approval recorded when the person explicitly approves an `action_approval`
 /// human wait, optionally bound to the exact SHA-256 of the local plan shown at approval time.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ApprovedActionGrant {
-    plan_stage_id: Option<String>,
-    plan_sha256: Option<String>,
+enum ApprovedActionGrant {
+    /// Parameterless `action_approval` with no plan evidence shown and none required.
+    Unbound,
+    /// Bound to the exact untruncated SHA-256 of `stage_id` shown at approval time.
+    BoundPlan { stage_id: String, sha256: String },
+    /// Approval could not be bound (plan was truncated or required evidence was missing):
+    /// execution must explicitly ask the person even at high governance dials.
+    RequireHuman,
 }
 
 /// Exact local stage output hash bound when the person explicitly approves a `binds`-tagged
@@ -223,6 +228,15 @@ impl DaemonExecutor {
 
     fn allowed(&self, ctx: &StepContext<'_>, action: &str, title: &str) -> bool {
         self.allowed_until(ctx.cancel, action, title)
+    }
+
+    fn allowed_forced_human(&self, ctx: &StepContext<'_>, action: &str, title: &str) -> bool {
+        self.workflows.upgrade().is_some_and(|w| {
+            w.authorize_cloud_action_forced(self.workflow.as_ref(), action, title, || {
+                ctx.cancel.is_cancelled()
+            })
+            .unwrap_or(false)
+        })
     }
 
     /// [`Self::allowed`] for an action the rules classified, at the level they gave it; its
@@ -1458,7 +1472,8 @@ impl DaemonExecutor {
     }
 
     /// Verifies that the local step output for `(run_id, stage_id)` still exists, is not
-    /// truncated, and has exact SHA-256 `expected_sha256`. Fails closed if any check fails.
+    /// truncated, and recomputes to exact SHA-256 `expected_sha256`. Fails closed if any check
+    /// fails or if the stored digest disagrees with the live text.
     fn plan_hash_matches_current(
         &self,
         run_id: &str,
@@ -1471,7 +1486,7 @@ impl DaemonExecutor {
         let Ok(Some(step)) = w.cloud_step_output_by_stage(&wf.workflow_id, run_id, stage_id) else {
             return false;
         };
-        !step.is_truncated() && step.effective_sha256() == expected_sha256
+        step.verified_untruncated_sha256().as_deref() == Some(expected_sha256)
     }
 
     /// Returns true iff `bind_key` was explicitly approved by the person in `run_id` AND the
@@ -1520,26 +1535,39 @@ impl DaemonExecutor {
         } else {
             None
         };
+        let mut must_ask_human = false;
         let pre_approved = match grant {
             None => false,
-            Some(ApprovedActionGrant {
-                plan_stage_id: None,
-                plan_sha256: None,
-            }) => true,
-            Some(ApprovedActionGrant {
-                plan_stage_id: Some(stage_id),
-                plan_sha256: Some(expected_sha),
-            }) => self.plan_hash_matches_current(ctx.run_id, &stage_id, &expected_sha),
-            // Partially populated binding -> fail closed and re-ask.
-            Some(_) => false,
+            Some(ApprovedActionGrant::Unbound) => true,
+            Some(ApprovedActionGrant::BoundPlan { stage_id, sha256 }) => {
+                if self.plan_hash_matches_current(ctx.run_id, &stage_id, &sha256) {
+                    true
+                } else {
+                    must_ask_human = true;
+                    false
+                }
+            }
+            Some(ApprovedActionGrant::RequireHuman) => {
+                must_ask_human = true;
+                false
+            }
         };
-        if !pre_approved
-            && !self.allowed(
+        let authorized = if pre_approved {
+            true
+        } else if must_ask_human {
+            self.allowed_forced_human(
+                ctx,
+                matrix_id,
+                &format!("Plan changed — re-approve tracker action `{matrix_id}`?"),
+            )
+        } else {
+            self.allowed(
                 ctx,
                 matrix_id,
                 &format!("Allow tracker action `{matrix_id}`?"),
             )
-        {
+        };
+        if !authorized {
             return CallOutcome {
                 action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
                 ..CallOutcome::blocked("tracker_action.denied")
@@ -1810,11 +1838,17 @@ impl ExactCallExecutor for DaemonExecutor {
         if step.text.trim().is_empty() {
             return None;
         }
+        let truncated = step.is_truncated();
+        let sha256 = if truncated {
+            step.effective_sha256()
+        } else {
+            step.verified_untruncated_sha256()?
+        };
         Some(tamma_brain_client::WaitPlanEvidence {
             stage_id: step.stage_id.clone(),
             body: step.text.clone(),
-            sha256: step.effective_sha256(),
-            truncated: step.is_truncated(),
+            sha256,
+            truncated,
         })
     }
 
@@ -1825,28 +1859,35 @@ impl ExactCallExecutor for DaemonExecutor {
         if let Ok(mut map) = self.approved_actions.lock() {
             map.insert(
                 (run_id.to_owned(), canonical.to_owned()),
-                ApprovedActionGrant {
-                    plan_stage_id: None,
-                    plan_sha256: None,
-                },
+                ApprovedActionGrant::Unbound,
             );
         }
     }
 
     fn on_wait_approved(&self, run_id: &str, binding: &tamma_brain_client::ApprovedWaitBinding) {
-        // Fail closed when the plan shown was truncated: the person never saw the full plan,
-        // so approval must not bind or pre-authorize execution.
-        if binding.plan_truncated {
-            return;
-        }
+        let requires_evidence = binding.binds.is_some() || binding.evidence_stage_id.is_some();
         let has_plan_hash = binding.plan_stage_id.is_some()
             && binding
                 .plan_sha256
                 .as_deref()
                 .is_some_and(tamma_brain_client::protocol::is_valid_sha256_hex);
-        // If the wait explicitly requested hash binding (`binds`), require a valid local plan
-        // hash before recording any binding or pre-approval grant.
-        if binding.binds.is_some() && !has_plan_hash {
+        // Fail closed when the plan shown was truncated or when explicit evidence (`binds` or
+        // `evidence_stage_id`) could not be satisfied: never record a bound plan hash, and if
+        // this wait targeted an action, force explicit human approval at execution time even at
+        // high governance dials.
+        if binding.plan_truncated || (requires_evidence && !has_plan_hash) {
+            if let Some(canonical) = binding
+                .action_key
+                .as_deref()
+                .and_then(resolve_tracker_matrix_id)
+            {
+                if let Ok(mut map) = self.approved_actions.lock() {
+                    map.insert(
+                        (run_id.to_owned(), canonical.to_owned()),
+                        ApprovedActionGrant::RequireHuman,
+                    );
+                }
+            }
             return;
         }
         if let (Some(bind_key), Some(stage_id), Some(sha256)) = (
@@ -1870,16 +1911,15 @@ impl ExactCallExecutor for DaemonExecutor {
             let Some(canonical) = resolve_tracker_matrix_id(action_key) else {
                 return;
             };
-            let grant = if has_plan_hash {
-                ApprovedActionGrant {
-                    plan_stage_id: binding.plan_stage_id.clone(),
-                    plan_sha256: binding.plan_sha256.clone(),
+            let grant = match (
+                has_plan_hash,
+                binding.plan_stage_id.clone(),
+                binding.plan_sha256.clone(),
+            ) {
+                (true, Some(stage_id), Some(sha256)) => {
+                    ApprovedActionGrant::BoundPlan { stage_id, sha256 }
                 }
-            } else {
-                ApprovedActionGrant {
-                    plan_stage_id: None,
-                    plan_sha256: None,
-                }
+                _ => ApprovedActionGrant::Unbound,
             };
             if let Ok(mut map) = self.approved_actions.lock() {
                 map.insert((run_id.to_owned(), canonical.to_owned()), grant);

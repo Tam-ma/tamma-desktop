@@ -73,6 +73,20 @@ impl KeptStep {
             crate::requirements::stages::sha256_hex(self.text.as_bytes())
         }
     }
+
+    /// Recomputes the SHA-256 of `self.text` for an untruncated row and verifies any stored
+    /// `sha256` matches it. Fails closed (`None`) if the row is truncated or if the stored
+    /// digest disagrees with the live text.
+    pub fn verified_untruncated_sha256(&self) -> Option<String> {
+        if self.is_truncated() {
+            return None;
+        }
+        let live = crate::requirements::stages::sha256_hex(self.text.as_bytes());
+        if !self.sha256.is_empty() && self.sha256 != live {
+            return None;
+        }
+        Some(live)
+    }
 }
 
 /// What a step runs as, and what only the executor holds right now: the change and Tamma's
@@ -866,6 +880,16 @@ mod plan_binding_tests {
         assert_eq!(
             legacy.effective_sha256(),
             crate::requirements::stages::sha256_hex(legacy.text.as_bytes())
+        );
+        assert!(legacy.verified_untruncated_sha256().is_none());
+
+        // Untruncated row whose text was altered without updating `sha256` fails closed.
+        let mut tampered = step_r1.clone();
+        tampered.text.push_str("\nTAMPERED");
+        assert!(tampered.verified_untruncated_sha256().is_none());
+        assert_eq!(
+            step_r1.verified_untruncated_sha256().as_deref(),
+            Some(step_r1.sha256.as_str())
         );
     }
 }

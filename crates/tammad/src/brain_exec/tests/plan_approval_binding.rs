@@ -157,6 +157,7 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
     let binding = ApprovedWaitBinding {
         action_key: wait.action_key.clone(),
         binds: wait.binds.clone(),
+        evidence_stage_id: wait.evidence_stage_id.clone(),
         plan_stage_id: Some(ev.stage_id.clone()),
         plan_sha256: Some(ev.sha256.clone()),
         plan_truncated: ev.truncated,
@@ -207,6 +208,7 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
         &ApprovedWaitBinding {
             action_key: Some("effect:git.issue.labels.set".into()),
             binds: Some("plan".into()),
+            evidence_stage_id: None,
             plan_stage_id: Some(ev_huge.stage_id),
             plan_sha256: Some(ev_huge.sha256),
             plan_truncated: true,
@@ -224,6 +226,7 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
         &ApprovedWaitBinding {
             action_key: Some("effect:git.issue.labels.set".into()),
             binds: Some("missing".into()),
+            evidence_stage_id: None,
             plan_stage_id: None,
             plan_sha256: None,
             plan_truncated: false,
@@ -239,4 +242,61 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
         Some("tracker_action.denied")
     );
     assert_eq!(denied_missing.action_outcome, Some(ActionOutcome::Denied));
+
+    // 4. Even at governance dial 100 (fully automated), a changed bound plan, a truncated plan,
+    //    or a missing explicit `evidence_stage_id` (even without `binds`) MUST force a real
+    //    human approval card instead of silently automating.
+    wf.governance_dial_set(serde_json::json!({"value": 100}), "test")
+        .unwrap();
+
+    // 4a. Changed bound plan at dial 100 forces human re-approval.
+    wf.keep_cloud_output(&wf_row, "run-dial100", "planner", "plan", 1, "## Plan A")
+        .unwrap();
+    let ev_a = exec
+        .wait_plan_evidence("run-dial100", &wait)
+        .expect("plan A evidence");
+    exec.on_wait_approved(
+        "run-dial100",
+        &ApprovedWaitBinding {
+            action_key: Some("effect:git.issue.labels.set".into()),
+            binds: Some("plan".into()),
+            evidence_stage_id: None,
+            plan_stage_id: Some(ev_a.stage_id),
+            plan_sha256: Some(ev_a.sha256),
+            plan_truncated: false,
+        },
+    );
+    wf.keep_cloud_output(&wf_row, "run-dial100", "planner", "plan", 2, "## Plan B")
+        .unwrap();
+    let (changed_100, changed_100_gated) = run_tracker("run-dial100");
+    assert!(
+        changed_100_gated,
+        "changed bound plan must force human approval even at dial 100"
+    );
+    assert_eq!(changed_100.note.as_deref(), Some("tracker_action.denied"));
+    assert_eq!(changed_100.action_outcome, Some(ActionOutcome::Denied));
+
+    // 4b. Explicit `evidence_stage_id` with `binds: None` and missing evidence must NOT record
+    //     an unbound grant and must force human approval even at dial 100.
+    exec.on_wait_approved(
+        "run-dial100",
+        &ApprovedWaitBinding {
+            action_key: Some("effect:git.issue.labels.set".into()),
+            binds: None,
+            evidence_stage_id: Some("missing_stage".into()),
+            plan_stage_id: None,
+            plan_sha256: None,
+            plan_truncated: false,
+        },
+    );
+    let (missing_ev_100, missing_ev_100_gated) = run_tracker("run-dial100");
+    assert!(
+        missing_ev_100_gated,
+        "missing explicit evidence_stage_id must force human approval even at dial 100"
+    );
+    assert_eq!(
+        missing_ev_100.note.as_deref(),
+        Some("tracker_action.denied")
+    );
+    assert_eq!(missing_ev_100.action_outcome, Some(ActionOutcome::Denied));
 }
