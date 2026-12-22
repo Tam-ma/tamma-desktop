@@ -1674,13 +1674,14 @@ fn held_tool_call_blocked_outbox_sink_returns_committed_decision_before_event_de
     wf.governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
     let row = start_running_workflow(&h, &wf);
+    let (worker_done, worker_finished) = mpsc::channel::<()>();
 
     let exec = tamma_providers::driver::TurnExecutionContext::default()
         .with_approval_timeout(std::time::Duration::from_millis(200))
         .with_approvals(Arc::new(EscalatingHeldHandler {
             wf: Arc::clone(&wf),
             row: row.clone(),
-            done: None,
+            done: Some(worker_done),
         }));
 
     let wf_accepter = Arc::clone(&wf);
@@ -1729,12 +1730,13 @@ fn held_tool_call_blocked_outbox_sink_returns_committed_decision_before_event_de
         decision.is_allow(),
         "caller must receive committed AllowOnce while outbox sink is still blocked: {decision:?}"
     );
-    // The sink stays blocked for SINK_BLOCK (until released below), so a caller that waited
-    // on it would take at least that long. The bound sits well under it: it does not measure
-    // the approval round trip itself, whose time depends on the machine (#1079).
+    // The approval worker itself must finish while the sink is still blocked: a worker that
+    // waited on the sink would only end once it is released below (the caller could still
+    // recover the committed decision from the store, so the caller's time alone does not show
+    // it). No bound on the round trip itself, whose time depends on the machine (#1079).
     assert!(
-        wall < SINK_BLOCK / 2,
-        "caller must return without waiting on the blocked sink (took {wall:?})"
+        worker_finished.recv_timeout(SINK_BLOCK / 2).is_ok(),
+        "the approval worker must not wait on the blocked sink (caller took {wall:?})"
     );
     // Wait briefly to confirm the background flush thread actually hit the blocked sink, while
     // the caller ALREADY has its `AllowOnce`!
