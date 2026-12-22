@@ -1211,6 +1211,7 @@ async fn desktop_triage_run_strips_issue_text_and_unknown_labels_on_the_wire() {
                 lint_passed: Some(true),
                 review_approved: Some(true),
                 note: Some(format!("note {BODY_CANARY}")),
+                local_detail: Some(format!("local detail {TITLE_CANARY}")),
                 triage,
                 changed: None,
                 action_outcome: None,
