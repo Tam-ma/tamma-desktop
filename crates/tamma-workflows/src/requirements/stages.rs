@@ -526,8 +526,8 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                     crate::inputs::fenced("tamma-retry-note", note, DATA_MAX)
                 ));
             }
-            contract.push_str("Give every criterion \"asks\": the ids (ASK-n) of the asked items it delivers (an empty list when the work item gives no asked items). Every asked item that is not dropped is listed by at least one criterion. Group related ASK-n items into cohesive, non-overlapping criteria (one criterion per distinct behaviour listing all ASK-n ids it covers, typically 5–8 criteria unless the work genuinely has more distinct behaviours) rather than splitting into one criterion per sentence. Never put an asked item, or part of one, in outOfScope: only the person drops an asked item.\n");
-            contract.push_str("Reply with one JSON object: \"issueId\" (the issue identity given in the work item, or \"local\" when none is given) and \"criteria\": a list of at least one criterion, each with a unique \"id\" (\"AC-1\", \"AC-2\", …), \"form\" (\"given-when-then\" or \"checklist\"), and \"verifiable\": true; a given-when-then criterion has non-empty \"given\", \"when\" and \"then\", and a checklist criterion has a non-empty \"statement\" (a criterion missing them is dropped). Add \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include — NEVER put any feature, requirement, or deliverable explicitly requested in the user's request or brief into outOfScope) and \"assumptions\" (a list of every assumption made, each a concrete decision of what the system does; never one left to the implementer, to be decided later or to existing patterns; empty when none) and \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none).\n");
+            contract.push_str("Give every criterion \"asks\": the ids (ASK-n) of the asked items it delivers (an empty list when the work item gives no asked items). Every asked item that is not dropped is listed by at least one criterion or by \"personChecks\". Group related ASK-n items into cohesive, non-overlapping criteria (one criterion per distinct behaviour listing all ASK-n ids it covers, typically 5–8 criteria unless the work genuinely has more distinct behaviours) rather than splitting into one criterion per sentence. Never put an asked item, or part of one, in outOfScope: only the person drops an asked item.\n");
+            contract.push_str("Reply with one JSON object: \"issueId\" (the issue identity given in the work item, or \"local\" when none is given) and \"criteria\": a list of at least one criterion, each with a unique \"id\" (\"AC-1\", \"AC-2\", …), \"form\" (\"given-when-then\" or \"checklist\"), and \"verifiable\": true; a given-when-then criterion has non-empty \"given\", \"when\" and \"then\", and a checklist criterion has a non-empty \"statement\" (a criterion missing them is dropped). Add \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include — NEVER put any feature, requirement, or deliverable explicitly requested in the user's request or brief into outOfScope), \"assumptions\" (a list of every assumption made, each a concrete decision of what the system does; never one left to the implementer, to be decided later or to existing patterns; empty when none), \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none) and optional \"personChecks\" (a list of purely external checks that cannot be automated or verified in this repo — for example, how a third-party calendar app, physical device, or external service behaves after refresh — each {\"statement\": \"...\", \"dependency\": \"...\", \"limitation\": \"not_installed\" | \"no_account_or_credentials\" | \"no_physical_device\" | \"no_network_access\" | \"production_only\", \"reason\": \"...\", \"asks\": [\"ASK-n\"]}; NEVER put repo-implementable work or mixed repo+external asks exclusively in \"personChecks\" — keep all repo-side behaviour such as stable UIDs, endpoints, or feed output in \"criteria\").\n");
             contract.push_str(&format!(
                 "Use the compact \"checklist\" form (a single concise 1-sentence \"statement\" per criterion — do not emit multi-field given-when-then blocks) and write 5–8 cohesive criteria covering all ASK-n ids unless the work genuinely has more distinct behaviours. Keep the whole document under {} KiB: one short statement per criterion and no repetition. Every later stage reads it whole, so a longer one is sent back to be written shorter.\n",
                 MAX_DOCUMENT_BYTES / 1024
@@ -959,6 +959,95 @@ pub fn defers(assumption: &str) -> bool {
 /// The heading of the points only the person can settle (see [`open_points`]).
 pub const OPEN_POINTS_HEADING: &str = "## Open points";
 
+/// The heading of checks that cannot be automated in this repository and must be verified by
+/// a person (for example, behaviour inside a third-party calendar app or external device).
+pub const PERSON_CHECKS_HEADING: &str = "## Checks a person must run";
+
+/// One validated external check recorded under [`PERSON_CHECKS_HEADING`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedPersonCheck {
+    pub statement: String,
+    pub dependency: String,
+    pub limitation: String,
+    pub reason: String,
+    pub asks: Vec<String>,
+}
+
+fn parse_person_check_line(raw: &str) -> Option<RecordedPersonCheck> {
+    let (without_asks, asks) = match raw.rsplit_once("[asks ") {
+        Some((head, tail)) => {
+            let asks: Vec<String> = tail
+                .trim_end_matches(|ch: char| ch == ']' || ch == '.' || ch.is_whitespace())
+                .split(',')
+                .map(|a| a.trim().to_uppercase())
+                .filter(|a| {
+                    a.strip_prefix("ASK-")
+                        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                })
+                .collect();
+            (head.trim(), asks)
+        }
+        None => (raw.trim(), Vec::new()),
+    };
+    let (statement, meta) = without_asks.rsplit_once("[external ")?;
+    let statement = statement.trim();
+    let meta = meta.trim_end_matches(']').trim();
+    let mut dependency = None;
+    let mut limitation = None;
+    let mut reason = None;
+    for part in meta.split('|') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("dependency=") {
+            dependency = Some(v.trim());
+        } else if let Some(v) = part.strip_prefix("limitation=") {
+            limitation = Some(v.trim());
+        } else if let Some(v) = part.strip_prefix("reason=") {
+            reason = Some(v.trim());
+        }
+    }
+    let (dep, lim, reason) = (dependency?, limitation?, reason?);
+    let parsed_lim = crate::completion::is_eligible_person_check(statement, dep, lim, reason)?;
+    Some(RecordedPersonCheck {
+        statement: statement.to_owned(),
+        dependency: dep.to_owned(),
+        limitation: parsed_lim.as_str().to_owned(),
+        reason: reason.to_owned(),
+        asks,
+    })
+}
+
+/// Extracts every validated check recorded under [`PERSON_CHECKS_HEADING`]. Any malformed or
+/// repo-implementable entry fails validation and is ignored (fail closed).
+pub(crate) fn parsed_person_checks(document: &str) -> Vec<RecordedPersonCheck> {
+    let Some((_, rest)) = document.split_once(&format!("\n{PERSON_CHECKS_HEADING}\n")) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for line in rest.split("\n## ").next().unwrap_or_default().lines() {
+        let Some(raw) = line.trim().strip_prefix("- ") else {
+            continue;
+        };
+        let Some(parsed) = parse_person_check_line(raw) else {
+            continue;
+        };
+        let key = parsed.statement.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(parsed);
+        }
+    }
+    out
+}
+
+/// Extracts the display statements of validated checks recorded under [`PERSON_CHECKS_HEADING`]
+/// so they are carried once into the final completion result without triggering coding or retries.
+pub fn person_checks(document: &str) -> Vec<String> {
+    parsed_person_checks(document)
+        .into_iter()
+        .map(|c| c.statement)
+        .collect()
+}
+
 /// Adds the open points section (only the person settles these) when there are any.
 pub fn with_open_points(mut document: String, points: &[String]) -> String {
     let points: Vec<&String> = points.iter().filter(|p| !p.trim().is_empty()).collect();
@@ -1090,13 +1179,74 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         return out;
     }
     assumptions.retain(|a| !a.trim().is_empty());
-    let document = document_text(
+    let person_checks_lines: Vec<String> = body["personChecks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let obj = entry.as_object()?;
+            let sanitize_field = |s: &str, max: usize| -> String {
+                clip(s, max)
+                    .replace(['\n', '\r', '|', '[', ']'], " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let statement = obj
+                .get("statement")
+                .or_else(|| obj.get("text"))
+                .and_then(Value::as_str)
+                .map(|s| sanitize_field(s, 1800))?;
+            let dependency = obj
+                .get("dependency")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_field(s, 120))?;
+            let limitation = obj
+                .get("limitation")
+                .and_then(Value::as_str)
+                .map(str::trim)?;
+            let reason = obj
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_field(s, 480))?;
+            let valid_lim = crate::completion::is_eligible_person_check(
+                &statement,
+                &dependency,
+                limitation,
+                &reason,
+            )?;
+            let asks: Vec<String> = strings(&entry["asks"])
+                .into_iter()
+                .map(|a| a.trim().to_uppercase())
+                .filter(|a| {
+                    a.strip_prefix("ASK-")
+                        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                })
+                .collect();
+            let meta = format!(
+                "[external dependency={dependency} | limitation={} | reason={reason}]",
+                valid_lim.as_str()
+            );
+            if asks.is_empty() {
+                Some(format!("{statement} {meta}"))
+            } else {
+                Some(format!("{statement} {meta} [asks {}]", asks.join(", ")))
+            }
+        })
+        .collect();
+    let mut document = document_text(
         &summary,
         &criteria,
         &strings(&body["outOfScope"]),
         &assumptions,
         inp,
     );
+    if !person_checks_lines.is_empty() {
+        document.push_str(&format!("\n{PERSON_CHECKS_HEADING}\n\n"));
+        for line in &person_checks_lines {
+            document.push_str(&format!("- {line}\n"));
+        }
+    }
     // A writer can rephrase open points. If it returns a partial list, request a
     // complete rewrite before dropping any unsettled seeds.
     let mut open = strings(&body["openPoints"]);
@@ -1689,6 +1839,155 @@ mod open_point_regression {
         assert!(
             !with_seeds.contains("Assessment found no blocking open points remaining"),
             "{with_seeds}"
+        );
+    }
+
+    #[test]
+    fn person_checks_record_uncheckable_external_items_once_without_forcing_coding_criteria() {
+        let ledger = crate::asked::build(&[crate::asked::Source {
+            id: "msg-1".into(),
+            kind: crate::asked::SourceKind::Message,
+            text: "- Preserve UID and advance SEQUENCE in room feeds.\n- Retain personal reminders and notes in a third-party calendar client.\n".into(),
+        }]);
+        assert_eq!(ledger.live().len(), 2);
+        let reply = json!({
+            "issueId": "local",
+            "summary": "Move bookings while keeping calendar identity stable.",
+            "criteria": [
+                {
+                    "id": "AC-1",
+                    "form": "checklist",
+                    "verifiable": true,
+                    "statement": "Preserve event UID and advance SEQUENCE in room feeds.",
+                    "asks": ["ASK-1"]
+                }
+            ],
+            "outOfScope": [],
+            "assumptions": [],
+            "openPoints": [],
+            "personChecks": [
+                {
+                    "statement": "Retain personal reminders and notes in a third-party calendar client.",
+                    "dependency": "third-party calendar client",
+                    "limitation": "not_installed",
+                    "reason": "No third-party calendar client is installed on this machine.",
+                    "asks": ["ASK-2"]
+                }
+            ]
+        });
+        let out = read_reply(
+            policy::WRITE,
+            &StageInputs {
+                request: "Move bookings.".into(),
+                asked_items: ledger.clone(),
+                ..Default::default()
+            },
+            Ok(reply.to_string()),
+        );
+        assert_eq!(out.receipt.status, ReceiptStatus::Succeeded, "{out:?}");
+        let doc = out.document.expect("requirements document");
+        assert!(doc.contains(PERSON_CHECKS_HEADING), "{doc}");
+        assert_eq!(
+            person_checks(&doc),
+            vec!["Retain personal reminders and notes in a third-party calendar client."]
+        );
+        // Requirements problems and plan coverage both accept ASK-2 as a recorded person check
+        // without forcing a coding step or drop card.
+        assert!(
+            crate::asked::requirements_problems(&ledger, &doc, &[]).is_empty(),
+            "recorded person check must satisfy asked coverage"
+        );
+        let plan_body = json!({
+            "summary": "Implement UID preservation.",
+            "tasks": [{"id": "T1", "title": "Update ICS feed for AC-1", "files": ["src/ics.js"]}]
+        });
+        let violations = crate::asked::document_violations(
+            &ledger,
+            crate::documents::DocumentTypeKey::Plan,
+            &plan_body,
+            Some(&doc),
+        );
+        assert!(
+            violations.is_empty(),
+            "plan must not be forced to add a coding task for a person-only external check: {violations:?}"
+        );
+
+        // Misclassified repo-implementable ask AND mixed repo+external asks (including phrasings
+        // without specific verbs like "Keep UIDs stable in room feeds and retain personal
+        // reminders in a third-party calendar client") put exclusively into `personChecks` MUST
+        // be rejected so they cannot bypass acceptance criteria, plan coverage, or completion.
+        let repo_ledger = crate::asked::build(&[crate::asked::Source {
+            id: "msg-2".into(),
+            kind: crate::asked::SourceKind::Message,
+            text: "- Add the POST /move endpoint.\n- Keep UIDs stable in room feeds and retain personal reminders in a third-party calendar client.\n- Maintain stable UIDs and retain personal reminders in a third-party calendar client.\n- Maintain stable UIDs and retain reminders in a third-party calendar client.\n- Deduplicate events in our third-party calendar client adapter and retain reminders in a third-party calendar client.\n".into(),
+        }]);
+        let bad_reply = json!({
+            "issueId": "local",
+            "summary": "Move bookings.",
+            "criteria": [
+                {
+                    "id": "AC-1",
+                    "form": "checklist",
+                    "verifiable": true,
+                    "statement": "Preserve existing schedule display.",
+                    "asks": []
+                }
+            ],
+            "outOfScope": [],
+            "assumptions": [],
+            "openPoints": [],
+            "personChecks": [
+                {
+                    "statement": "Add the POST /move endpoint.",
+                    "dependency": "POST /move endpoint",
+                    "limitation": "not_installed",
+                    "reason": "Manual check.",
+                    "asks": ["ASK-1"]
+                },
+                {
+                    "statement": "Retain personal reminders in a third-party calendar client.",
+                    "dependency": "third-party calendar client",
+                    "limitation": "not_installed",
+                    "reason": "No third-party calendar client is installed here.",
+                    "asks": ["ASK-2", "ASK-3", "ASK-4", "ASK-5"]
+                }
+            ]
+        });
+        let rejected = read_reply(
+            policy::WRITE,
+            &StageInputs {
+                request: "Move bookings.".into(),
+                asked_items: repo_ledger.clone(),
+                ..Default::default()
+            },
+            Ok(bad_reply.to_string()),
+        );
+        assert_eq!(
+            rejected.receipt.status,
+            ReceiptStatus::NeedsRevision,
+            "misclassified repo ask and mixed repo+external asks must NOT pass exclusively as personChecks: {rejected:?}"
+        );
+        assert_eq!(rejected.retry_code, Some("asked_items"));
+        let retry_note = rejected.retry_note.unwrap_or_default();
+        assert!(
+            retry_note.contains("ASK-1"),
+            "repo ask must stay uncovered: {retry_note}"
+        );
+        assert!(
+            retry_note.contains("ASK-2"),
+            "mixed ask with scope preposition must stay uncovered: {retry_note}"
+        );
+        assert!(
+            retry_note.contains("ASK-3"),
+            "mixed ask with second predicate clause must stay uncovered: {retry_note}"
+        );
+        assert!(
+            retry_note.contains("ASK-4"),
+            "mixed ask with shorter two-word verb predicate must stay uncovered: {retry_note}"
+        );
+        assert!(
+            retry_note.contains("ASK-5"),
+            "multi-predicate ask repeating the dependency on both sides of `and` must stay uncovered: {retry_note}"
         );
     }
 }

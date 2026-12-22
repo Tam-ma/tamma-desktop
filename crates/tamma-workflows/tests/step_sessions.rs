@@ -147,6 +147,7 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
             action: "green".into(),
             routing_role: "implementer".into(),
             brain_role: None,
+            continue_session: None,
             prompt: "Make the tests pass.".into(),
             approval_policy: Default::default(),
         })
@@ -291,5 +292,157 @@ fn implement_and_report_followup_record_distinct_live_turn_ids_and_phase_step_id
     assert!(
         started_ids.contains(&report_live_id.to_owned()),
         "{started_ids:?}"
+    );
+}
+
+#[test]
+fn coding_round_continues_same_session_for_same_role_and_model_while_reviews_stay_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let mut config = HubConfig::new(dir.path().join("providers"));
+    config.factory = factory.clone();
+    config.clock = Arc::new(SystemClock);
+    config.ambient = AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let hub = Arc::new(
+        ProviderHub::open(
+            config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.register(spec(json!({
+        "instance_id": "a", "driver": "claude", "account": "a@example.com",
+        "account_home": "isolated", "display_name": "Tool", "models": ["m", "m-other"],
+    })))
+    .unwrap();
+    for role in ["implementer", "reviewer"] {
+        hub.set_chain(spec(json!({"chain": {
+            "id": role, "scope": {"role": role},
+            "entries": [{"instance_id": "a", "model": "m"}],
+        }})))
+        .unwrap();
+    }
+    let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+    let agent = HubAgent::new(hub, turns);
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let worktree = tamma_core::paths::canonicalize(&worktree).unwrap();
+
+    // 1. First coding stage (`design`) starts fresh and returns a native session id.
+    let first = agent
+        .turn(&DevTurn {
+            work_stage: None,
+            live_turn_id: None,
+            op_id: "op-design".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree.clone()),
+            kind: Kind::Coding,
+            stage: "design".into(),
+            role: "developer".into(),
+            action: "design".into(),
+            routing_role: "implementer".into(),
+            brain_role: None,
+            continue_session: None,
+            prompt: "Design the move.".into(),
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+    let session_id = first
+        .native_thread_id
+        .clone()
+        .expect("provider turn returns native_thread_id");
+
+    // 2. Next coding stage (`green`) in the same round with matching account+model resumes it.
+    agent
+        .turn(&DevTurn {
+            work_stage: None,
+            live_turn_id: None,
+            op_id: "op-green".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree.clone()),
+            kind: Kind::Coding,
+            stage: "green".into(),
+            role: "developer".into(),
+            action: "green".into(),
+            routing_role: "implementer".into(),
+            brain_role: None,
+            continue_session: Some(tamma_workflows::devruns::stages::ContinueSession {
+                account_id: "a".into(),
+                model: "m".into(),
+                native_thread_id: session_id.clone(),
+            }),
+            prompt: "Make the tests pass.".into(),
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+
+    // 3. Mismatched model falls back cleanly to a fresh session without failing.
+    agent
+        .turn(&DevTurn {
+            work_stage: None,
+            live_turn_id: None,
+            op_id: "op-refactor".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree.clone()),
+            kind: Kind::Coding,
+            stage: "refactor".into(),
+            role: "developer".into(),
+            action: "refactor".into(),
+            routing_role: "implementer".into(),
+            brain_role: None,
+            continue_session: Some(tamma_workflows::devruns::stages::ContinueSession {
+                account_id: "a".into(),
+                model: "m-other".into(),
+                native_thread_id: session_id.clone(),
+            }),
+            prompt: "Refactor cleanly.".into(),
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+
+    // 4. Review stage NEVER resumes even if a session were supplied (defense in depth).
+    agent
+        .turn(&DevTurn {
+            work_stage: None,
+            live_turn_id: None,
+            op_id: "op-review".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree),
+            kind: Kind::Coding,
+            stage: "self_review".into(),
+            role: "reviewer".into(),
+            action: "self_review".into(),
+            routing_role: "reviewer".into(),
+            brain_role: None,
+            continue_session: Some(tamma_workflows::devruns::stages::ContinueSession {
+                account_id: "a".into(),
+                model: "m".into(),
+                native_thread_id: session_id.clone(),
+            }),
+            prompt: "Review the diff.".into(),
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+
+    let requests = factory.account("a").requests();
+    assert_eq!(requests.len(), 4, "{requests:#?}");
+    assert_eq!(requests[0].native_thread_id, None, "design starts fresh");
+    assert_eq!(
+        requests[1].native_thread_id.as_deref(),
+        Some(session_id.as_str()),
+        "green continues the same coding-round session"
+    );
+    assert_eq!(
+        requests[2].native_thread_id, None,
+        "different model starts a fresh session"
+    );
+    assert_eq!(
+        requests[3].native_thread_id, None,
+        "review must always start a fresh session"
     );
 }

@@ -1363,17 +1363,281 @@ fn import_bound_idents(line: &str) -> Vec<String> {
         .collect()
 }
 
-/// True when `now_shared` preserves every line of `base_shared` verbatim in order, and any extra
-/// lines added are single-statement pure import lines whose bindings do not shadow identifiers in
-/// `base_shared`.
-fn shared_lines_only_added_safe_imports(base_shared: &[String], now_shared: &[String]) -> bool {
+/// True when `now_line` is a purely additive expansion of `base_line` importing from the EXACT
+/// same module/path, preserving every pre-existing binding and alias unchanged, and introducing
+/// only new local identifiers that never appear in `existing_corpus` (`base_shared` + every
+/// pre-existing test body). A module swap, removed/renamed binding, wildcard import, or shadowed
+/// identifier always returns `false` (treated as a real edit).
+fn is_pure_additive_import_expansion(
+    base_line: &str,
+    now_line: &str,
+    existing_corpus: &str,
+) -> bool {
+    if !is_pure_import_line(base_line) || !is_pure_import_line(now_line) {
+        return false;
+    }
+    let strip_semi = |s: &str, strip_hash_comment: bool| -> String {
+        let mut cut = s.len();
+        let bytes = s.as_bytes();
+        let mut quote: Option<u8> = None;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(b, b'\'' | b'"' | b'`') {
+                quote = Some(b);
+                i += 1;
+                continue;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                cut = i;
+                break;
+            }
+            if strip_hash_comment && b == b'#' {
+                cut = i;
+                break;
+            }
+            i += 1;
+        }
+        s[..cut].trim().trim_end_matches(';').trim().to_owned()
+    };
+    let is_py_from =
+        base_line.trim_start().starts_with("from ") && now_line.trim_start().starts_with("from ");
+    let b = strip_semi(base_line, is_py_from);
+    let n = strip_semi(now_line, is_py_from);
+
+    let unquote_module = |s: &str| -> Option<String> {
+        let s = s.trim();
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2
+            && ((bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
+                || (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"'))
+        {
+            Some(s[1..s.len() - 1].to_owned())
+        } else {
+            None
+        }
+    };
+
+    let is_valid_ident = |w: &str| -> bool {
+        !w.is_empty()
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+            && w.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+    };
+
+    let parse_specifier_list = |inner: &str,
+                                allow_colon_alias: bool|
+     -> Option<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for item in inner.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item.contains('*') || item.contains('{') || item.contains('}') || item.contains('#')
+            {
+                return None;
+            }
+            if allow_colon_alias && item.contains(':') {
+                let (orig, alias) = item.split_once(':')?;
+                let orig = orig.trim();
+                let alias = alias.trim();
+                if !is_valid_ident(orig) || !is_valid_ident(alias) {
+                    return None;
+                }
+                out.push((format!("{orig}: {alias}"), alias.to_owned()));
+                continue;
+            }
+            let parts: Vec<&str> = item.split_whitespace().collect();
+            match parts.as_slice() {
+                [ident] if is_valid_ident(ident) => {
+                    out.push(((*ident).to_owned(), (*ident).to_owned()));
+                }
+                [orig, "as", alias] if is_valid_ident(orig) && is_valid_ident(alias) => {
+                    out.push((format!("{orig} as {alias}"), (*alias).to_owned()));
+                }
+                _ => return None,
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    };
+
+    let ident_in_corpus = |ident: &str| -> bool {
+        existing_corpus
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+            .any(|tok| tok == ident)
+    };
+
+    let check_specifier_superset =
+        |base_specs: Vec<(String, String)>, now_specs: Vec<(String, String)>| -> bool {
+            let now_norm: BTreeSet<&str> = now_specs.iter().map(|(s, _)| s.as_str()).collect();
+            let base_norm: BTreeSet<&str> = base_specs.iter().map(|(s, _)| s.as_str()).collect();
+            if !base_norm.iter().all(|s| now_norm.contains(s)) {
+                return false;
+            }
+            for (norm, local) in &now_specs {
+                if !base_norm.contains(norm.as_str()) && ident_in_corpus(local) {
+                    return false;
+                }
+            }
+            true
+        };
+
+    // 1. JS/TS ESM: `import [def,] { a, b } from 'mod'`
+    if let (Some(b_rest), Some(n_rest)) = (b.strip_prefix("import "), n.strip_prefix("import ")) {
+        if let (Some((b_head, b_mod)), Some((n_head, n_mod))) =
+            (b_rest.rsplit_once(" from "), n_rest.rsplit_once(" from "))
+        {
+            if unquote_module(b_mod) != unquote_module(n_mod) || unquote_module(b_mod).is_none() {
+                return false;
+            }
+            let split_esm = |head: &str| -> Option<(String, Vec<(String, String)>)> {
+                let head = head.trim();
+                let open = head.find('{')?;
+                let close = head.rfind('}')?;
+                if close <= open || !head[close + 1..].trim().is_empty() {
+                    return None;
+                }
+                let prefix = head[..open].trim().trim_end_matches(',').trim().to_owned();
+                let specs = parse_specifier_list(&head[open + 1..close], false)?;
+                Some((prefix, specs))
+            };
+            if let (Some((b_def, b_specs)), Some((n_def, n_specs))) =
+                (split_esm(b_head), split_esm(n_head))
+            {
+                return b_def == n_def && check_specifier_superset(b_specs, n_specs);
+            }
+        }
+    }
+
+    // 2. JS CommonJS: `const { a } = require('mod')`
+    for kw in ["const ", "let ", "var "] {
+        if let (Some(b_rest), Some(n_rest)) = (b.strip_prefix(kw), n.strip_prefix(kw)) {
+            if let (Some((b_lhs, b_rhs)), Some((n_lhs, n_rhs))) =
+                (b_rest.split_once('='), n_rest.split_once('='))
+            {
+                let b_mod = b_rhs
+                    .trim()
+                    .strip_prefix("require(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(unquote_module);
+                let n_mod = n_rhs
+                    .trim()
+                    .strip_prefix("require(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(unquote_module);
+                if b_mod.is_none() || b_mod != n_mod {
+                    return false;
+                }
+                let b_inner = b_lhs
+                    .trim()
+                    .strip_prefix('{')
+                    .and_then(|s| s.strip_suffix('}'));
+                let n_inner = n_lhs
+                    .trim()
+                    .strip_prefix('{')
+                    .and_then(|s| s.strip_suffix('}'));
+                if let (Some(bi), Some(ni)) = (b_inner, n_inner) {
+                    if let (Some(bs), Some(ns)) = (
+                        parse_specifier_list(bi, true),
+                        parse_specifier_list(ni, true),
+                    ) {
+                        return check_specifier_superset(bs, ns);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Python: `from mod import a, b`
+    if let (Some(b_rest), Some(n_rest)) = (b.strip_prefix("from "), n.strip_prefix("from ")) {
+        if let (Some((b_mod, b_names)), Some((n_mod, n_names))) =
+            (b_rest.split_once(" import "), n_rest.split_once(" import "))
+        {
+            if b_mod.trim() != n_mod.trim() || b_mod.trim().is_empty() {
+                return false;
+            }
+            let strip_parens = |s: &str| -> String {
+                let s = s.trim();
+                s.strip_prefix('(')
+                    .and_then(|x| x.strip_suffix(')'))
+                    .unwrap_or(s)
+                    .to_owned()
+            };
+            if let (Some(bs), Some(ns)) = (
+                parse_specifier_list(&strip_parens(b_names), false),
+                parse_specifier_list(&strip_parens(n_names), false),
+            ) {
+                return check_specifier_superset(bs, ns);
+            }
+        }
+    }
+
+    // 4. Rust: `use path::a` / `use path::{a}` -> `use path::{a, b}`
+    if let (Some(b_rest), Some(n_rest)) = (b.strip_prefix("use "), n.strip_prefix("use ")) {
+        let parse_rust_use = |rest: &str| -> Option<(String, Vec<(String, String)>)> {
+            let rest = rest.trim();
+            if rest.contains('*') {
+                return None;
+            }
+            if let (Some(open), Some(close)) = (rest.find('{'), rest.rfind('}')) {
+                if close <= open || !rest[close + 1..].trim().is_empty() {
+                    return None;
+                }
+                let prefix = rest[..open].trim().trim_end_matches("::").to_owned();
+                let specs = parse_specifier_list(&rest[open + 1..close], false)?;
+                Some((prefix, specs))
+            } else {
+                let (prefix, leaf) = rest.rsplit_once("::")?;
+                let specs = parse_specifier_list(leaf, false)?;
+                Some((prefix.trim().to_owned(), specs))
+            }
+        };
+        if let (Some((bp, bs)), Some((np, ns))) = (parse_rust_use(b_rest), parse_rust_use(n_rest)) {
+            return bp == np && check_specifier_superset(bs, ns);
+        }
+    }
+
+    false
+}
+
+/// True when `now_shared` preserves every line of `base_shared` verbatim in order (or only
+/// expands a pre-existing pure named import from the exact same module with non-colliding new
+/// bindings), and any extra lines added are single-statement pure import lines whose bindings do
+/// not shadow identifiers in `base_shared` or pre-existing tests.
+fn shared_lines_only_added_safe_imports(
+    base_shared: &[String],
+    now_shared: &[String],
+    base_tests: &[(String, String)],
+) -> bool {
     if base_shared == now_shared {
         return true;
+    }
+    let mut existing_corpus = base_shared.join("\n");
+    for (_, body) in base_tests {
+        existing_corpus.push('\n');
+        existing_corpus.push_str(body);
     }
     let mut bi = 0usize;
     let mut added = Vec::new();
     for line in now_shared {
-        if bi < base_shared.len() && line == &base_shared[bi] {
+        if bi < base_shared.len()
+            && (line == &base_shared[bi]
+                || is_pure_additive_import_expansion(&base_shared[bi], line, &existing_corpus))
+        {
             bi += 1;
         } else {
             added.push(line.as_str());
@@ -1382,13 +1646,17 @@ fn shared_lines_only_added_safe_imports(base_shared: &[String], now_shared: &[St
     if bi != base_shared.len() {
         return false;
     }
-    let base_joined = base_shared.join("\n");
+    let ident_in_corpus = |ident: &str| -> bool {
+        existing_corpus
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+            .any(|tok| tok == ident)
+    };
     for line in added {
         if !is_pure_import_line(line) {
             return false;
         }
         for ident in import_bound_idents(line) {
-            if base_joined.contains(&ident) {
+            if ident_in_corpus(&ident) {
                 return false;
             }
         }
@@ -1577,7 +1845,11 @@ pub(crate) fn diff_tracked_file_against_base(
             }
         }
     }
-    let shared_changed = !shared_lines_only_added_safe_imports(&base_part.shared, &now_part.shared);
+    let shared_changed = !shared_lines_only_added_safe_imports(
+        &base_part.shared,
+        &now_part.shared,
+        &base_part.tests,
+    );
     TrackedFileChange {
         path: path.to_owned(),
         base_text,
@@ -3153,8 +3425,9 @@ pub(crate) fn validate_tracked_test_changes(
 
     let reason = reason.map(str::trim).filter(|r| !r.is_empty());
     let Some(reason) = reason else {
+        let details = format_tracked_edits_for_feedback(&edits);
         return Err(TrackedGuardError::Refused(format!(
-            "Refused edit to existing tracked test/helper file(s) {listed}: editing a pre-existing tracked test or test helper requires `red_change_reason` citing a relevant requirement/AC ID or quoted requirement line from the accepted requirements. Restoring {listed}."
+            "Refused edit to existing tracked test/helper file(s) {listed}:\n{details}\nTo satisfy this check, restore those pre-existing lines verbatim (appending new tests and adding new imports from the same module is allowed), or supply `red_change_reason` citing the requirement/AC ID or quoted requirement line that requires changing an existing test. Restoring {listed}."
         )));
     };
 
@@ -3269,6 +3542,76 @@ pub(crate) fn validate_tracked_test_changes(
         helper_or_shared_needs_base_fail,
         changed_assertions,
     })
+}
+
+/// Formats exact file path(s), summary, and bounded redacted `- old` / `+ new` changed lines
+/// for tracked test/helper edits so a rerun developer turn knows precisely what differed and
+/// what lines to restore.
+pub(crate) fn format_tracked_edits_for_feedback(edits: &[TrackedFileChange]) -> String {
+    const MAX_DIFF_LINES_PER_FILE: usize = 8;
+    const MAX_LINE_CHARS: usize = 160;
+    let clip_line = |line: &str| -> String {
+        let scrubbed = tamma_core::redact::redact(line.trim());
+        if scrubbed.chars().count() > MAX_LINE_CHARS {
+            let cut: String = scrubbed.chars().take(MAX_LINE_CHARS).collect();
+            format!("{cut}...")
+        } else {
+            scrubbed
+        }
+    };
+    let mut blocks = Vec::new();
+    for edit in edits {
+        let mut lines = vec![format!("- {}", edit.summary())];
+        let mut shown = 0usize;
+        if edit.now_text.is_some() {
+            let push_pair =
+                |lines: &mut Vec<String>, shown: &mut usize, base_s: &str, now_s: &str| {
+                    let base_lines: Vec<&str> = base_s
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    let now_lines: Vec<&str> = now_s
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    let now_set: BTreeSet<&str> = now_lines.iter().copied().collect();
+                    let base_set: BTreeSet<&str> = base_lines.iter().copied().collect();
+                    for bl in &base_lines {
+                        if !now_set.contains(bl) && *shown < MAX_DIFF_LINES_PER_FILE {
+                            lines.push(format!("  - {}", clip_line(bl)));
+                            *shown += 1;
+                        }
+                    }
+                    for nl in &now_lines {
+                        if !base_set.contains(nl) && *shown < MAX_DIFF_LINES_PER_FILE {
+                            lines.push(format!("  + {}", clip_line(nl)));
+                            *shown += 1;
+                        }
+                    }
+                };
+            for (_, base_b, now_b) in &edit.changed_tests {
+                if shown >= MAX_DIFF_LINES_PER_FILE {
+                    break;
+                }
+                push_pair(&mut lines, &mut shown, base_b, now_b);
+            }
+            if edit.shared_changed && shown < MAX_DIFF_LINES_PER_FILE {
+                let (base_s, now_s) = if edit.is_helper_or_unparsed {
+                    (
+                        edit.base_text.as_str(),
+                        edit.now_text.as_deref().unwrap_or(""),
+                    )
+                } else {
+                    (edit.base_shared.as_str(), edit.now_shared.as_str())
+                };
+                push_pair(&mut lines, &mut shown, base_s, now_s);
+            }
+        }
+        blocks.push(lines.join("\n"));
+    }
+    blocks.join("\n")
 }
 
 #[cfg(test)]
@@ -3393,5 +3736,129 @@ mod tests {
         let if_false =
             "test('ics_title', () => {\n  if (false) {\n    assert.equal(ics(), 'a;b');\n  }\n});";
         assert!(!is_pure_additive_strengthening(base, if_false));
+    }
+
+    #[test]
+    fn opus_smoke_test_additive_import_expansion_is_not_an_edited_test() {
+        // Exact Opus 0.1.69 tdd turn 1/2/3 case: expanding a named import from the same
+        // `node:fs/promises` module and appending new tests leaves pre-existing tests untouched.
+        let base = concat!(
+            "import test from 'node:test';\n",
+            "import assert from 'node:assert/strict';\n",
+            "import { readFile } from 'node:fs/promises';\n",
+            "test('smoke_reads_rooms', async () => {\n",
+            "  const raw = await readFile('data/rooms.json', 'utf8');\n",
+            "  assert.ok(raw.length > 0);\n",
+            "});\n",
+        );
+        let now = concat!(
+            "import test from 'node:test';\n",
+            "import assert from 'node:assert/strict';\n",
+            "import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';\n",
+            "import os from 'node:os';\n",
+            "test('smoke_reads_rooms', async () => {\n",
+            "  const raw = await readFile('data/rooms.json', 'utf8');\n",
+            "  assert.ok(raw.length > 0);\n",
+            "});\n",
+            "test('move_booking_smoke', async () => {\n",
+            "  const dir = await mkdtemp(os.tmpdir());\n",
+            "  await writeFile(dir + '/x', '1');\n",
+            "  await rm(dir, { recursive: true, force: true });\n",
+            "});\n",
+        );
+        let diff = diff_tracked_file_against_base(
+            "test/smoke.test.js",
+            base.as_bytes(),
+            Some(now.as_bytes()),
+        );
+        assert!(
+            !diff.is_existing_modified(),
+            "purely additive import expansion + appended test must not count as edited: {diff:?}"
+        );
+
+        // Swapping the imported module MUST still count as a real edit.
+        let swapped_module = base.replace(
+            "import { readFile } from 'node:fs/promises';",
+            "import { readFile } from '../test-helpers/fake-fs.js';",
+        );
+        let diff_swap = diff_tracked_file_against_base(
+            "test/smoke.test.js",
+            base.as_bytes(),
+            Some(swapped_module.as_bytes()),
+        );
+        assert!(
+            diff_swap.is_existing_modified(),
+            "swapping the module an existing test runs against must count as edited"
+        );
+
+        // Dropping or renaming an existing binding MUST still count as a real edit.
+        let renamed_binding = base.replace(
+            "import { readFile } from 'node:fs/promises';",
+            "import { readFile as rf, writeFile } from 'node:fs/promises';",
+        );
+        let diff_rename = diff_tracked_file_against_base(
+            "test/smoke.test.js",
+            base.as_bytes(),
+            Some(renamed_binding.as_bytes()),
+        );
+        assert!(
+            diff_rename.is_existing_modified(),
+            "renaming an existing imported binding must count as edited"
+        );
+
+        // Adding a binding that shadows an identifier used in an existing test MUST fail closed.
+        let shadowed = base.replace(
+            "import { readFile } from 'node:fs/promises';",
+            "import { readFile, raw } from 'node:fs/promises';",
+        );
+        let diff_shadow = diff_tracked_file_against_base(
+            "test/smoke.test.js",
+            base.as_bytes(),
+            Some(shadowed.as_bytes()),
+        );
+        assert!(
+            diff_shadow.is_existing_modified(),
+            "shadowing an identifier used in an existing test must count as edited"
+        );
+
+        // Trailing Python comment MUST NOT hide a shadowing binding (`len` used in existing test).
+        let py_base = concat!(
+            "from helpers import a\n",
+            "def test_items():\n",
+            "    assert len(a()) == 1\n",
+        );
+        let py_shadow_comment = concat!(
+            "from helpers import a, len # harmless\n",
+            "def test_items():\n",
+            "    assert len(a()) == 1\n",
+        );
+        let diff_py = diff_tracked_file_against_base(
+            "tests/test_items.py",
+            py_base.as_bytes(),
+            Some(py_shadow_comment.as_bytes()),
+        );
+        assert!(
+            diff_py.is_existing_modified(),
+            "Python trailing comment must not mask shadowing of `len` used in existing tests"
+        );
+    }
+
+    #[test]
+    fn tracked_edit_feedback_names_exact_file_changed_lines_and_recovery_rule() {
+        let base_json = "{\n  \"rooms\": [\"Room A\"]\n}\n";
+        let now_json = "{\n  \"rooms\": [\"Room A\", \"Room B\"]\n}\n";
+        let change = diff_tracked_file_against_base(
+            "data/rooms.json",
+            base_json.as_bytes(),
+            Some(now_json.as_bytes()),
+        );
+        assert!(change.is_existing_modified());
+        let feedback = format_tracked_edits_for_feedback(&[change]);
+        assert!(feedback.contains("`data/rooms.json`"), "{feedback}");
+        assert!(feedback.contains("- \"rooms\": [\"Room A\"]"), "{feedback}");
+        assert!(
+            feedback.contains("+ \"rooms\": [\"Room A\", \"Room B\"]"),
+            "{feedback}"
+        );
     }
 }
