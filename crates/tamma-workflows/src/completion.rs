@@ -839,13 +839,15 @@ fn extract_decl_name(line: &str) -> Option<&str> {
         };
         return parse_leading_ident(after_recv);
     }
+    let is_indented = line.starts_with([' ', '\t']);
+    let has_export_or_pub =
+        line.trim_start().starts_with("pub") || line.trim_start().starts_with("export ");
     for kw in [
         "fn ",
         "struct ",
         "enum ",
         "trait ",
         "type ",
-        "const ",
         "static ",
         "mod ",
         "function* ",
@@ -853,11 +855,22 @@ fn extract_decl_name(line: &str) -> Option<&str> {
         "class ",
         "interface ",
         "def ",
-        "let ",
-        "var ",
     ] {
         if let Some(rest) = s.strip_prefix(kw) {
             return parse_leading_ident(rest);
+        }
+    }
+    // `const`/`let`/`var` inside indented function bodies are local variables (e.g.
+    // `const calendar = ...`, `const refresh = ...`); only record top-level/exported bindings
+    // or explicitly code-shaped identifiers (`camelCase` / `snake_case`) so ordinary English
+    // domain words in local variables do not falsely disqualify outside-only checks.
+    for kw in ["const ", "let ", "var "] {
+        if let Some(rest) = s.strip_prefix(kw) {
+            let ident = parse_leading_ident(rest)?;
+            if !is_indented || has_export_or_pub || is_code_shaped_ident(ident) {
+                return Some(ident);
+            }
+            return None;
         }
     }
     None
@@ -1129,6 +1142,268 @@ pub(crate) fn pre_filter_cannot_check_here(
     }
 
     true
+}
+
+/// Words indicating local software implementation/behavior obligations that cannot be delegated
+/// exclusively to a manual external `personChecks` entry.
+const LOCAL_WORK_INTENT_TERMS: &[&str] = &[
+    "implement",
+    "implemented",
+    "build",
+    "create",
+    "add",
+    "fix",
+    "fixes",
+    "refactor",
+    "migrate",
+    "migration",
+    "endpoint",
+    "route",
+    "handler",
+    "controller",
+    "component",
+    "button",
+    "dialog",
+    "form",
+    "modal",
+    "database",
+    "schema",
+    "unit test",
+    "integration test",
+    "regression test",
+    "write test",
+    "write tests",
+    "add test",
+    "add tests",
+    "lint",
+    "compile",
+    "readme",
+    "documentation",
+    "preserve",
+    "advance",
+    "emit",
+    "serialize",
+    "persist",
+    "parse",
+    "validate",
+    "reject",
+    "calculate",
+    "compute",
+    "keep",
+    "ensure",
+    "support",
+    "allow",
+    "enable",
+    "display",
+    "show",
+    "publish",
+    "return",
+    "send",
+    "save",
+    "store",
+    "load",
+    "move",
+    "cancel",
+    "delete",
+    "remove",
+    "maintain",
+    "uid",
+    "uids",
+    "adapter",
+    "deduplicate",
+];
+
+fn has_local_work_intent(lower: &str) -> bool {
+    LOCAL_WORK_INTENT_TERMS
+        .iter()
+        .any(|term| contains_term(lower, term))
+}
+
+/// Clause-linking tokens that indicate a multi-obligation ask rather than one pure external check.
+const MULTI_CLAUSE_SEPARATORS: &[&str] = &[
+    ",",
+    " while ",
+    " plus ",
+    " as well as ",
+    " also ",
+    " then ",
+    " so that ",
+    " unless ",
+    " except ",
+    " without ",
+    " instead of ",
+];
+
+/// Prepositions introducing a scope/target phrase.
+const SCOPE_PREPOSITIONS: &[&str] = &[" in ", " on ", " across ", " via ", " from ", " into "];
+
+/// Positive allowlist of user-data / external-client nouns that may legitimately be coordinated
+/// with `" and "` inside a single outside-only ask (e.g. `"reminders and notes in a third-party
+/// calendar client"`). Requiring positive noun evidence on BOTH sides of `" and "` prevents a
+/// second verb predicate (like `"retain reminders"`) or repo-side object (like `"stable UIDs"`)
+/// from bypassing implementation and completion coverage.
+const EXTERNAL_COORDINATED_NOUNS: &[&str] = &[
+    "notes",
+    "reminders",
+    "alerts",
+    "alarms",
+    "notifications",
+    "bookmarks",
+    "attachments",
+    "annotations",
+    "comments",
+    "categories",
+    "colors",
+    "labels",
+    "tags",
+    "preferences",
+    "settings",
+    "invites",
+    "invitations",
+    "attendees",
+    "responses",
+    "events",
+    "entries",
+    "items",
+    "tasks",
+    "messages",
+    "emails",
+    "contacts",
+    "calendars",
+    "accounts",
+    "badges",
+    "widgets",
+    "permissions",
+    "shortcuts",
+    "previews",
+    "thumbnails",
+    "receipts",
+    "invoices",
+    "payments",
+    "subscriptions",
+    "orders",
+    "deliveries",
+];
+
+fn clean_token(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+}
+
+fn is_external_coordinated_noun(word: &str) -> bool {
+    let w = clean_token(word);
+    !w.is_empty() && EXTERNAL_COORDINATED_NOUNS.contains(&w)
+}
+
+/// Positive structural check that a quote expresses a SINGLE check scoped to `dependency` rather
+/// than a compound/mixed ask combining local repo obligations with an external check.
+///
+/// - Rejects multi-clause separators (commas, `while`, `also`, `then`, `so that`, etc.).
+/// - Allows `" and "` ONLY when both coordinated terms have positive evidence of being single
+///   external/user-data nouns (e.g. `"Retain personal reminders and notes in a third-party
+///   calendar client"`), rejecting multi-predicate clauses such as `"Maintain stable UIDs and
+///   retain reminders in a third-party calendar client"` and `"Keep UIDs stable in room feeds
+///   and retain personal reminders in a third-party calendar client"`.
+fn is_single_clause_scoped_to_dependency(q_lower: &str, d_lower: &str) -> bool {
+    if !dependency_appears_in_item(d_lower, q_lower) {
+        return false;
+    }
+    if MULTI_CLAUSE_SEPARATORS
+        .iter()
+        .any(|sep| q_lower.contains(sep))
+    {
+        return false;
+    }
+    let parts: Vec<&str> = q_lower.split(" and ").collect();
+    if parts.len() > 2 {
+        return false;
+    }
+    if let [left, right] = parts.as_slice() {
+        let left_has_dep = dependency_appears_in_item(d_lower, left);
+        let right_has_dep = dependency_appears_in_item(d_lower, right);
+        // If `left` already mentions `dependency`, `" and "` introduces a second clause/predicate
+        // (e.g. `"Deduplicate events in our third-party calendar client adapter and retain
+        // reminders in a third-party calendar client"`), never a single coordinated noun pair.
+        if left_has_dep || !right_has_dep {
+            return false;
+        }
+        // Left side must NOT introduce a separate scope target (e.g. `in room feeds`).
+        if SCOPE_PREPOSITIONS.iter().any(|p| left.contains(p)) {
+            return false;
+        }
+        // Right side before the preposition introducing `dependency` must be a SINGLE
+        // external/user-data noun paired with a matching noun at the end of `left`
+        // (e.g. `reminders` and `notes`), never a verb predicate like `retain reminders`.
+        let before_dep_prep = SCOPE_PREPOSITIONS
+            .iter()
+            .filter_map(|p| right.find(p).map(|idx| &right[..idx]))
+            .min_by_key(|s| s.len())
+            .unwrap_or(right);
+        let right_words: Vec<&str> = before_dep_prep.split_whitespace().collect();
+        let left_tail = left.split_whitespace().last().unwrap_or("");
+        if right_words.len() != 1
+            || !is_external_coordinated_noun(right_words[0])
+            || !is_external_coordinated_noun(left_tail)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates whether a recorded requirements `personChecks` entry is genuinely an outside-only
+/// check that cannot be verified in this repo (reusing [`pre_filter_cannot_check_here`] plus
+/// requiring a single external-scoped clause with zero local-work obligations).
+pub(crate) fn is_eligible_person_check(
+    statement: &str,
+    dependency: &str,
+    limitation: &str,
+    reason: &str,
+) -> Option<CannotCheckLimitation> {
+    let lim = parse_limitation(Some(&Value::String(limitation.to_owned())))?;
+    let empty_scope = LocalScope::default();
+    if !pre_filter_cannot_check_here(
+        statement,
+        Some(dependency),
+        Some(lim),
+        Some(reason),
+        &empty_scope,
+    ) {
+        return None;
+    }
+    let stmt_lower = normalize_whitespace(statement.trim()).to_lowercase();
+    let dep_lower = normalize_whitespace(dependency.trim()).to_lowercase();
+    if has_local_work_intent(&stmt_lower)
+        || !is_single_clause_scoped_to_dependency(&stmt_lower, &dep_lower)
+    {
+        return None;
+    }
+    Some(lim)
+}
+
+/// True when a cited `ASK-n` quote is positively proven to be a single pure-external check for
+/// `dependency` (eligible to be covered exclusively by `## Checks a person must run` without a
+/// coding criterion). Mixed repo+external asks and repo-implementable asks return `false` so they
+/// remain covered by `criteria`, plan tasks, and completion verification.
+pub(crate) fn is_pure_external_ask_quote(quote: &str, dependency: &str) -> bool {
+    let q = quote.trim();
+    let d = dependency.trim();
+    if q.is_empty()
+        || d.is_empty()
+        || q.len() > MAX_CANNOT_CHECK_ITEM_BYTES
+        || d.len() > MAX_CANNOT_CHECK_DEPENDENCY_BYTES
+        || contains_non_latin_script(q)
+        || contains_multiple_sentences(q)
+    {
+        return false;
+    }
+    let q_lower = normalize_whitespace(q).to_lowercase();
+    let d_lower = normalize_whitespace(d).to_lowercase();
+    !(q_lower.contains('`')
+        || EXPLICIT_PATH_MARKERS
+            .iter()
+            .any(|m| contains_term(&q_lower, m))
+        || has_local_work_intent(&q_lower)
+        || !is_single_clause_scoped_to_dependency(&q_lower, &d_lower))
 }
 
 /// Independent judge prompt evaluated in a separate session (never the session that produced
@@ -7549,6 +7824,69 @@ pub(crate) fn commit_decision(
             ask_overridden,
         },
     );
+    // Carry any validated uncheckable external checks recorded in the approved requirements
+    // document (`## Checks a person must run`) once into the final result, without requiring
+    // coding or retries.
+    if let Ok(Some(req_doc)) = crate::requirements::driver::approved_document(tx, wf) {
+        let recorded = crate::requirements::stages::parsed_person_checks(&req_doc);
+        if !recorded.is_empty() {
+            let mut entries = payload["cannot_check_here"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let mut added_texts = Vec::new();
+            for check in recorded {
+                let norm = check.statement.trim().to_ascii_lowercase();
+                let already = entries.iter().any(|e| {
+                    e["text"]
+                        .as_str()
+                        .is_some_and(|t| t.trim().to_ascii_lowercase() == norm)
+                });
+                if !already {
+                    let clean =
+                        tamma_core::redact::sanitize(&check.statement, MAX_CANNOT_CHECK_ITEM_BYTES);
+                    let dep = tamma_core::redact::sanitize(
+                        &check.dependency,
+                        MAX_CANNOT_CHECK_DEPENDENCY_BYTES,
+                    );
+                    let reason =
+                        tamma_core::redact::sanitize(&check.reason, MAX_CANNOT_CHECK_REASON_BYTES);
+                    entries.push(json!({
+                        "text": clean,
+                        "dependency": dep,
+                        "limitation": check.limitation,
+                        "reason": reason,
+                    }));
+                    added_texts.push(clean);
+                }
+            }
+            if !entries.is_empty() {
+                payload["cannot_check_here"] = json!(entries);
+                if payload["verdict"].as_str() == Some(VERDICT_ALL_DONE) {
+                    payload["verdict"] = json!(VERDICT_DONE_WITH_OUTSIDE_CHECKS);
+                }
+                if !added_texts.is_empty()
+                    && matches!(
+                        payload["verdict"].as_str(),
+                        Some(VERDICT_ALL_DONE | VERDICT_DONE_WITH_OUTSIDE_CHECKS)
+                    )
+                {
+                    let cur = payload["summary"].as_str().unwrap_or_default();
+                    let suffix = if cur.contains("Outside checks not run here:") {
+                        format!("{cur}; {}", added_texts.join("; "))
+                    } else if cur.is_empty() {
+                        format!("Outside checks not run here: {}", added_texts.join("; "))
+                    } else {
+                        format!(
+                            "{cur} — Outside checks not run here: {}",
+                            added_texts.join("; ")
+                        )
+                    };
+                    payload["summary"] = json!(tamma_core::redact::sanitize(&suffix, 1536));
+                }
+            }
+        }
+    }
     if !active_overrides.is_empty() {
         payload["overridden_checks"] = json!(overridden_ids);
         payload["overrides"] = json!(crate::done_gates::override_evidence(&active_overrides));
@@ -7658,10 +7996,31 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
     };
     // What the person asked for, item by item in their own words, when the requirements
     // built that list: each item is checked on its own, and a later document cannot have lost
-    // one. Without it, the request and the approved requirements.
+    // one. Purely person-only external checks recorded under `## Checks a person must run`
+    // (and not assigned to any coding criterion) are listed once in the final result rather
+    // than triggering coding or completion retries. Without a ledger, the request and the
+    // approved requirements.
+    let approved_doc = crate::requirements::driver::approved_document(c, wf)?;
     match crate::asked::load(c, &wf.workflow_id)?.filter(|l| !l.items.is_empty()) {
         Some(ledger) => {
+            let manual_only: HashSet<String> = approved_doc
+                .as_deref()
+                .map(|doc| {
+                    let manual = crate::asked::eligible_person_check_asks(&ledger, doc);
+                    let in_criteria: HashSet<String> = crate::asked::criteria_asks(doc)
+                        .into_values()
+                        .flatten()
+                        .collect();
+                    manual
+                        .into_iter()
+                        .filter(|id| !in_criteria.contains(id))
+                        .collect()
+                })
+                .unwrap_or_default();
             for item in ledger.live() {
+                if manual_only.contains(&item.id) {
+                    continue;
+                }
                 push_unique(format!("Asked item {}{}", item.line(), item.exact_note()));
             }
         }
@@ -7670,7 +8029,7 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
                 push_unique(ask.to_owned());
             }
             // The approved requirements: the result is checked against them too.
-            if let Some(doc) = crate::requirements::driver::approved_document(c, wf)? {
+            if let Some(doc) = approved_doc {
                 push_unique(format!("Approved requirements:\n{doc}"));
             }
         }
@@ -12463,6 +12822,57 @@ mod tests {
     }
 
     #[test]
+    fn eligible_person_check_asks_never_exempt_mixed_local_and_external_asks_from_completion() {
+        let ledger = crate::asked::build(&[crate::asked::Source {
+            id: "msg-1".into(),
+            kind: crate::asked::SourceKind::Message,
+            text: concat!(
+                "- Retain personal reminders and notes in a third-party calendar client.\n",
+                "- Update the existing event in a third-party calendar client after refresh.\n",
+                "- Keep UIDs stable in room feeds and retain personal reminders in a third-party calendar client.\n",
+                "- Maintain stable UIDs and retain reminders in a third-party calendar client.\n",
+                "- Maintain stable UIDs and notes in a third-party calendar client.\n",
+                "- Deduplicate events in our third-party calendar client adapter and retain reminders in a third-party calendar client.\n",
+            )
+            .into(),
+        }]);
+        let doc = concat!(
+            "# Requirements\n\n",
+            "## Checks a person must run\n\n",
+            "- Retain personal reminders and notes in a third-party calendar client. ",
+            "[external dependency=third-party calendar client | limitation=not_installed | ",
+            "reason=No third-party calendar client is installed here.] ",
+            "[asks ASK-1, ASK-2, ASK-3, ASK-4, ASK-5, ASK-6]\n",
+        );
+
+        let exempted = crate::asked::eligible_person_check_asks(&ledger, doc);
+        assert!(
+            exempted.contains("ASK-1"),
+            "genuine coordinated noun external ask must be exempted: {exempted:?}"
+        );
+        assert!(
+            exempted.contains("ASK-2"),
+            "genuine single-clause external ask must be exempted: {exempted:?}"
+        );
+        for mixed in ["ASK-3", "ASK-4", "ASK-5", "ASK-6"] {
+            assert!(
+                !exempted.contains(mixed),
+                "mixed local+external ask {mixed} must NEVER be exempted from completion coverage: {exempted:?}"
+            );
+        }
+
+        // Verify the exact completion filter logic keeps ASK-3..ASK-6 in the
+        // required completion check list while skipping only pure external checks ASK-1 & ASK-2.
+        let required_ids: Vec<&str> = ledger
+            .live()
+            .into_iter()
+            .filter(|item| !exempted.contains(&item.id))
+            .map(|item| item.id.as_str())
+            .collect();
+        assert_eq!(required_ids, vec!["ASK-3", "ASK-4", "ASK-5", "ASK-6"]);
+    }
+
+    #[test]
     fn cannot_check_here_pre_filters_and_independent_judge_enforce_outside_only_contract() {
         use CannotCheckLimitation as Lim;
 
@@ -12648,6 +13058,42 @@ mod tests {
             Some("PayPal credentials are missing from the local environment"),
             &stripe_scope,
         ));
+
+        // Reproduces Astra 0.1.69 `#44037`: indented local JS variables like `const calendar`
+        // and `const refresh` inside functions in `src/ics.js` / `public/app.js` MUST NOT falsely
+        // disqualify genuine third-party calendar client outside-only checks.
+        let roombook_diff = concat!(
+            "diff --git a/src/ics.js b/src/ics.js\n",
+            "+++ b/src/ics.js\n",
+            "@@ -10,3 +10,6 @@ export function renderRoomFeed(room, bookings) {\n",
+            "+  const calendar = [];\n",
+            "+  const refresh = Date.now();\n",
+            "+  return calendar.join('\\r\\n');\n",
+        );
+        let roombook_scope = LocalScope::from_diff_and_files(
+            roombook_diff,
+            &["src/ics.js".into(), "public/app.js".into()],
+        );
+        assert!(
+            pre_filter_cannot_check_here(
+                "Retain personal reminders and notes in a third-party calendar client",
+                Some("third-party calendar client"),
+                Some(Lim::NotInstalled),
+                Some("The local subscriber test retains both annotations. It cannot establish how an independent client reconciles two room subscriptions."),
+                &roombook_scope,
+            ),
+            "indented local `const calendar` must not block third-party calendar outside check"
+        );
+        assert!(
+            pre_filter_cannot_check_here(
+                "Update the existing event in a third-party calendar client after refresh",
+                Some("third-party calendar client"),
+                Some(Lim::NotInstalled),
+                Some("The feeds contain one stable UID. Actual refresh behavior across subscriptions depends on the client."),
+                &roombook_scope,
+            ),
+            "indented local `const refresh` must not block third-party calendar refresh check"
+        );
 
         // Unknown limitation string deserializes cleanly to None and fails closed.
         let parsed: Item = serde_json::from_value(json!({
