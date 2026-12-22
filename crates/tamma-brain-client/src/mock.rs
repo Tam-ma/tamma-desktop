@@ -1216,6 +1216,12 @@ fn directive(
         review_vote: None,
         output_schema: None,
         labels: Vec::new(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
         reads_stages: Vec::new(),
     }
 }
@@ -1385,6 +1391,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
             max_turns: Some(3),
+            timeout_ms: None,
             skill: None,
         }]
     } else if full {
@@ -1394,14 +1401,18 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
                 tier: ModelTier::Balanced,
                 allowed_tools: vec!["read".into()],
                 max_turns: Some(4),
+                timeout_ms: None,
                 skill: None,
             },
             ExactCall::VerifyGate {
                 gate_id: "g1".into(),
                 required_checks: vec!["tests".into(), "lint".into()],
+                checks: Vec::new(),
             },
             ExactCall::GitAction {
                 action_key: "commit".into(),
+                base_ref: None,
+                allow_detached: None,
             },
             ExactCall::McpTool {
                 server: "tamma".into(),
@@ -1415,6 +1426,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             tier: ModelTier::Balanced,
             allowed_tools: vec![],
             max_turns: Some(2),
+            timeout_ms: None,
             skill: None,
         }]
     } else if workflow == "provider_turn.v1" {
@@ -1423,6 +1435,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
             max_turns: Some(3),
+            timeout_ms: None,
             skill: None,
         }]
     } else {
@@ -1707,10 +1720,13 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                                     "run_tests".into(),
                                 ],
                                 max_turns: Some(40),
+                                timeout_ms: None,
                                 skill: None,
                             },
                             ExactCall::GitAction {
                                 action_key: "commit".into(),
+                                base_ref: None,
+                                allow_detached: None,
                             },
                         ],
                     );
@@ -1836,7 +1852,10 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 role: Role::Implementer,
                 depth: 1,
                 directive: child_directive,
+                inputs: None,
+                reads_stages: Vec::new(),
             }],
+            child_states: Vec::new(),
         });
         return (
             200,
@@ -1895,9 +1914,12 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             tier: ModelTier::Fast,
                             allowed_tools: vec![],
                             max_turns: Some(2),
+                            timeout_ms: None,
                             skill: None,
                         }],
                     ),
+                    inputs: None,
+                    reads_stages: Vec::new(),
                 });
                 if let Some(r) = st.runs.get_mut(&run_id) {
                     r.children.push(child_id);
@@ -1912,6 +1934,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 stage_id: "fan-in".into(),
                 await_all: true,
                 children,
+                child_states: Vec::new(),
             });
             (
                 200,
@@ -1990,6 +2013,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         tier: ModelTier::Balanced,
                         allowed_tools: vec!["read".into()],
                         max_turns: Some(2),
+                        timeout_ms: None,
                         skill: None,
                     }],
                 ));

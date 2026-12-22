@@ -205,6 +205,7 @@ fn ct5_skills_load_prompts_keep_model_lookup_on_role_and_reject_unknown() {
             allowed_tools: vec!["read".into()],
             max_turns: None,
             skill: Some("network-architecture".into()),
+            timeout_ms: None,
         }
     );
 }

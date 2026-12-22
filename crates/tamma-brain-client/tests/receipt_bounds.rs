@@ -147,6 +147,7 @@ fn missing_executor_creates_a_blocked_receipt_and_never_claims_child_completion(
     let call = ExactCall::VerifyGate {
         gate_id: "test".into(),
         required_checks: vec![],
+        checks: vec![],
     };
     let receipt = build_receipt(vec![RefusingExecutor.execute(&context, &call)]);
     assert_eq!(receipt.status, ReceiptStatus::Blocked);
@@ -158,6 +159,8 @@ fn missing_executor_creates_a_blocked_receipt_and_never_claims_child_completion(
         role: Role::Implementer,
         depth: 1,
         directive,
+        inputs: None,
+        reads_stages: vec![],
     };
     let err = RefusingExecutor
         .run_child("r", child, &cancel)

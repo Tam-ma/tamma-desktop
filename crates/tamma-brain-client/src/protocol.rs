@@ -646,6 +646,100 @@ pub struct WorkflowCatalogResponse {
     pub workflows: Vec<WorkflowCatalogEntry>,
 }
 
+/// High-level execution kind declared on a Brain step directive (gateway pass-through).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepKind {
+    ProviderTurn,
+    VerifyGate,
+    GitAction,
+    McpTool,
+    ProjectProbe,
+    HygieneAction,
+    DoneFacts,
+    TrackerAction,
+    ComposeInstructions,
+}
+
+/// Importance level for optional Brain step narration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NarrationImportance {
+    Normal,
+    Important,
+    Critical,
+}
+
+/// Optional human-readable narration metadata carried on a Brain step directive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepNarration {
+    pub label: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub importance: NarrationImportance,
+}
+
+/// Optional retry policy metadata carried on a Brain step directive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepRetryPolicy {
+    pub max_retries: u32,
+    pub backoff_base_ms: u64,
+    pub backoff_max_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turn_resumes: Option<u32>,
+}
+
+/// Approval policy mode on a Brain step directive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    Auto,
+    AlwaysAsk,
+}
+
+/// Optional approval policy metadata carried on a Brain step directive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepApprovalPolicy {
+    pub mode: ApprovalMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_level: Option<u8>,
+}
+
+/// Provenance of a check requested by [`ExactCall::VerifyGate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyCheckSource {
+    Confirmed,
+    ManifestDiscovered,
+    Declared,
+}
+
+/// Detailed check specification carried on [`ExactCall::VerifyGate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyCheckSpec {
+    pub check_id: String,
+    pub source: VerifyCheckSource,
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Closed set of repo-hygiene actions carried by [`ExactCall::HygieneAction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HygieneActionKind {
+    Scan,
+    Propose,
+    Apply,
+}
+
 /// A single, disposable, task-specific work order.
 ///
 /// **RAM only.** `compiled_brief`, `acceptance_checks`, `exact_calls` and `watermark_id` are
@@ -681,6 +775,24 @@ pub struct StepDirective {
     /// `ALLOWED_TAMMA_LABELS`). Empty on older Brain servers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    /// Optional high-level step kind passed through from the Brain cell/gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_kind: Option<StepKind>,
+    /// Optional human-facing narration passed through from the Brain cell/gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narration: Option<StepNarration>,
+    /// Optional per-step timeout hint (milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Optional poll interval hint (milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_ms: Option<u64>,
+    /// Optional retry policy metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_policy: Option<StepRetryPolicy>,
+    /// Optional approval policy metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<StepApprovalPolicy>,
     /// Earlier stage ids of the same workflow whose latest completed local outputs this step
     /// reads (`MAX_READS_STAGES = 8`, no duplicates, no self-reference). Outputs stay on the
     /// device and never travel through Brain.
@@ -732,6 +844,9 @@ pub enum ExactCall {
         /// Optional native turn budget (`None` = no limit). Omitted on the wire when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_turns: Option<u16>,
+        /// Optional turn timeout hint (milliseconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
         /// Optional registered skill id (D15-5), e.g. `"network-architecture"`.
         /// Loads `prompts/skills/<skill>.md` + output schema while keeping model lookup
         /// strictly on `role` (never adding extra Settings roles).
@@ -741,9 +856,15 @@ pub enum ExactCall {
     VerifyGate {
         gate_id: String,
         required_checks: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        checks: Vec<VerifyCheckSpec>,
     },
     GitAction {
         action_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_detached: Option<bool>,
     },
     McpTool {
         server: String,
@@ -752,6 +873,19 @@ pub enum ExactCall {
     },
     /// File (or reuse, by exact title) a tracker issue for deferred review findings (#745).
     FileIssue(FileIssueCall),
+    /// Deterministic local repository probes (e.g. git_status, check_discovery, hygiene_scan).
+    ProjectProbe { probes: Vec<String> },
+    /// Governed repository hygiene action (`scan`, `propose`, `apply`).
+    HygieneAction { action: HygieneActionKind },
+    /// Deterministic done-check fact collection.
+    DoneFacts { checks: Vec<String> },
+    /// Governed bookkeeping / issue-tracker action (`{"type":"tracker_action","action":"<key>"}`).
+    /// Tolerates optional `params` for forward compatibility with engine 9+.
+    TrackerAction {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<serde_json::Value>,
+    },
 }
 
 /// The `file_issue` exact call. Every text in it is untrusted: the body is posted as given,
@@ -915,6 +1049,10 @@ impl ExactCall {
             ExactCall::GitAction { .. } => "git_action",
             ExactCall::McpTool { .. } => "mcp_tool",
             ExactCall::FileIssue(_) => "file_issue",
+            ExactCall::ProjectProbe { .. } => "project_probe",
+            ExactCall::HygieneAction { .. } => "hygiene_action",
+            ExactCall::DoneFacts { .. } => "done_facts",
+            ExactCall::TrackerAction { .. } => "tracker_action",
         }
     }
 }
@@ -1004,7 +1142,14 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "file_issue.failed"
         | "file_issue.no_permission"
         | "file_issue.no_token"
-        | "file_issue.invalid_call" => Some(value),
+        | "file_issue.invalid_call"
+        | "tracker_action.unknown_action"
+        | "tracker_action.unsupported"
+        | "tracker_action.denied"
+        | "tracker_action.failed"
+        | "project_probe.unsupported"
+        | "hygiene_action.unsupported"
+        | "done_facts.unsupported" => Some(value),
         // The `git-commit-push` / `repo-hygiene` step and run outcomes (REPO-HYGIENE-CONTRACT).
         v if is_hygiene_outcome(v) => Some(value),
         _ => None,
@@ -1245,6 +1390,38 @@ pub struct StepReceipt {
     /// is catalog metadata, not a receipt field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed_role: Option<CanonicalRole>,
+    /// Closed acceptance-criteria counts (`criteria`, `met`, `unmet`, `untested`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<AcceptanceCounts>,
+    /// Closed-vocabulary step outcome key for declarative `routes` (`^[a-z][a-z0-9_-]{0,31}$`).
+    /// Malformed or free-text values are omitted at serialization time so they never cross the wire.
+    #[serde(default, skip_serializing_if = "omit_receipt_result")]
+    pub result: Option<String>,
+}
+
+fn omit_receipt_result(r: &Option<String>) -> bool {
+    r.as_deref().is_none_or(|s| !is_valid_receipt_result(s))
+}
+
+/// Validates a closed-vocabulary [`StepReceipt::result`] key (`^[a-z][a-z0-9_-]{0,31}$`).
+pub fn is_valid_receipt_result(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+/// Closed acceptance-criteria counts reported on a [`StepReceipt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptanceCounts {
+    pub criteria: u32,
+    pub met: u32,
+    pub unmet: u32,
+    pub untested: u32,
 }
 
 /// One review finding on the wire: the cell's `ReviewIssueRef` (`id`, `severity`, `category`).
@@ -1315,6 +1492,9 @@ pub struct ChildRunSummary {
     pub child_run_id: String,
     pub outcome: ChildOutcome,
     pub completion_proof: String,
+    /// Opaque random id referencing the child's local summary (no summary text crosses Brain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1504,12 +1684,29 @@ pub struct RunEventsResponse {
     pub events: Vec<RunEvent>,
 }
 
+/// Live state reported for an in-flight child sub-workflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildRunState {
+    Running,
+    WaitingForPerson,
+}
+
+/// One child's live state entry inside [`SpawnSubWorkflows`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildState {
+    pub child_run_id: String,
+    pub state: ChildRunState,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnSubWorkflows {
     pub step_seq: u32,
     pub stage_id: String,
     pub await_all: bool,
     pub children: Vec<SubWorkflowSpawn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_states: Vec<ChildState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1520,6 +1717,10 @@ pub struct SubWorkflowSpawn {
     pub role: Role,
     pub depth: u8,
     pub directive: StepDirective,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads_stages: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1807,6 +2008,8 @@ pub enum ErrorCode {
     CellUnavailable,
     #[serde(rename = "CELL.UPSTREAM_ERROR")]
     CellUpstreamError,
+    #[serde(rename = "CELL.UNKNOWN_CALL_TYPE")]
+    CellUnknownCallType,
 }
 
 impl ErrorCode {
@@ -1835,6 +2038,7 @@ impl ErrorCode {
             ErrorCode::CellPoolMismatch => "CELL.POOL_MISMATCH",
             ErrorCode::CellUnavailable => "CELL.UNAVAILABLE",
             ErrorCode::CellUpstreamError => "CELL.UPSTREAM_ERROR",
+            ErrorCode::CellUnknownCallType => "CELL.UNKNOWN_CALL_TYPE",
         }
     }
 
@@ -2026,6 +2230,8 @@ mod tests {
         }))
         .unwrap_or(ExactCall::GitAction {
             action_key: String::new(),
+            base_ref: None,
+            allow_detached: None,
         });
         assert_eq!(call.kind(), "git_action");
     }
@@ -2131,6 +2337,12 @@ mod tests {
             review_vote: None,
             output_schema: None,
             labels: Vec::new(),
+            step_kind: None,
+            narration: None,
+            timeout_ms: None,
+            poll_interval_ms: None,
+            retry_policy: None,
+            approval_policy: None,
             reads_stages: Vec::new(),
         };
         let shown = format!("{d:?}");
@@ -2377,6 +2589,7 @@ mod tests {
                 tier: ModelTier::Frontier,
                 allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
                 max_turns: None,
+                timeout_ms: None,
                 skill: None,
             }
         );
@@ -2430,6 +2643,7 @@ mod tests {
                 tier: ModelTier::Balanced,
                 allowed_tools: vec!["read".into()],
                 max_turns: None,
+                timeout_ms: None,
                 skill: Some("network-architecture".into()),
             }
         );

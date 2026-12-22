@@ -163,6 +163,8 @@ fn failed_done_checks_go_where_verify_sends_failures_until_max_loops() {
 fn failed_done_checks_in_bugfix_fast_go_back_to_fix() {
     let fix_calls = vec![ExactCall::GitAction {
         action_key: "commit".into(),
+        base_ref: None,
+        allow_detached: None,
     }];
     let stages = [
         ("reproduce", Role::Implementer, vec![]),
@@ -205,6 +207,8 @@ fn failed_done_checks_without_a_verify_route_are_an_ordinary_failed_delivery() {
 fn a_target_after_its_verify_stage_costs_two_loops_a_round() {
     let repair_calls = vec![ExactCall::GitAction {
         action_key: "status".into(),
+        base_ref: None,
+        allow_detached: None,
     }];
     let stages = [
         ("implement", Role::Implementer, vec![]),

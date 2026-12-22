@@ -38,6 +38,7 @@ fn directive_for(
             allowed_tools: allowed_tools.iter().map(|s| (*s).to_owned()).collect(),
             max_turns: Some(4),
             skill: None,
+            timeout_ms: None,
         }],
         max_retries: 1,
         directive_hash: "0".repeat(64),
@@ -47,6 +48,12 @@ fn directive_for(
         output_schema: None,
         labels: Vec::new(),
         reads_stages: reads_stages.iter().map(|s| (*s).to_owned()).collect(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
     }
 }
 
@@ -389,6 +396,8 @@ async fn reads_stages_enforces_cross_run_isolation_non_provider_calls_mixed_dire
     let mut git_only = directive_for(3, "deliver", Role::Devops, &["read"], &["never_ran"]);
     git_only.exact_calls = vec![ExactCall::GitAction {
         action_key: "push".into(),
+        base_ref: None,
+        allow_detached: None,
     }];
     let out_git = tokio::task::block_in_place(|| {
         exec.execute(
@@ -409,6 +418,8 @@ async fn reads_stages_enforces_cross_run_isolation_non_provider_calls_mixed_dire
     let mut mixed = directive_for(4, "mixed_deliver", Role::Devops, &["read"], &["never_ran"]);
     mixed.exact_calls.push(ExactCall::GitAction {
         action_key: "commit".into(),
+        base_ref: None,
+        allow_detached: None,
     });
     let out_mixed = tokio::task::block_in_place(|| {
         exec.execute(
@@ -473,6 +484,7 @@ async fn reads_stages_enforces_cross_run_isolation_non_provider_calls_mixed_dire
     gate_dir.exact_calls = vec![ExactCall::VerifyGate {
         gate_id: "g1".into(),
         required_checks: vec!["tests".into()],
+        checks: vec![],
     }];
     let out_gate = tokio::task::block_in_place(|| {
         exec.execute(
@@ -621,12 +633,34 @@ async fn specialized_drivers_and_coding_child_reject_reads_stages_and_omit_capab
         role: Role::Developer,
         depth: 1,
         directive: d_with_reads,
+        inputs: None,
+        reads_stages: vec![],
     };
     let err =
         tokio::task::block_in_place(|| exec.run_child("parent-1", spawn, &cancel)).unwrap_err();
     assert!(
         matches!(err, tamma_brain_client::BrainClientError::Protocol(ref m) if m.contains("reads_stages")),
-        "coding child must reject reads_stages: {err:?}"
+        "coding child must reject directive.reads_stages: {err:?}"
+    );
+
+    // Also fail closed when only the outer `SubWorkflowSpawn.reads_stages` is populated.
+    let d_without_reads = directive_for(1, "implement", Role::Developer, &["read"], &[]);
+    let spawn_outer = SubWorkflowSpawn {
+        child_run_id: "child-2".into(),
+        child_run_token: "tok".into(),
+        workflow_id: tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID.into(),
+        role: Role::Developer,
+        depth: 1,
+        directive: d_without_reads,
+        inputs: None,
+        reads_stages: vec!["understand".into()],
+    };
+    let err_outer =
+        tokio::task::block_in_place(|| exec.run_child("parent-1", spawn_outer, &cancel))
+            .unwrap_err();
+    assert!(
+        matches!(err_outer, tamma_brain_client::BrainClientError::Protocol(ref m) if m.contains("reads_stages")),
+        "coding child must reject outer spawn.reads_stages: {err_outer:?}"
     );
 }
 

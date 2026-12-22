@@ -381,6 +381,7 @@ async fn tamma_ai_free_and_paid_flows() {
                 allowed_tools: vec!["read".into()],
                 max_turns: Some(4),
                 skill: None,
+                timeout_ms: None,
             }],
         )],
         MARKER,
