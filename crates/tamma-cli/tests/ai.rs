@@ -455,7 +455,7 @@ async fn tamma_ai_free_and_paid_flows() {
     // A choice that was not offered is refused and the run keeps waiting.
     c.call(
         "brain.run.respond",
-        json!({"run_id": paused_id, "wait_id": "wait-1", "choice": "maybe"}),
+        json!({"run_id": paused_id, "wait_id": "wait-1", "choice": "maybe", "answered_by": "user"}),
     )
     .await
     .unwrap_err();

@@ -1511,9 +1511,47 @@ async fn finished(svc: &BrainService, run_id: &str) -> serde_json::Value {
 
 fn respond_params(run_id: &str, wait_id: &str, choice: &str, answer: &str) -> RunRespondParams {
     serde_json::from_value(json!({
-        "run_id": run_id, "wait_id": wait_id, "choice": choice, "answer": answer,
+        "run_id": run_id,
+        "wait_id": wait_id,
+        "choice": choice,
+        "answered_by": "user",
+        "answer": answer,
     }))
     .unwrap()
+}
+
+#[test]
+fn run_respond_params_require_explicit_answered_by() {
+    let missing = serde_json::from_value::<RunRespondParams>(json!({
+        "run_id": "run-1",
+        "wait_id": "wait-1",
+        "choice": "approve",
+    }));
+    assert!(
+        missing.is_err(),
+        "omitting answered_by must be refused instead of defaulting to user"
+    );
+    let null_value = serde_json::from_value::<RunRespondParams>(json!({
+        "run_id": "run-1",
+        "wait_id": "wait-1",
+        "choice": "approve",
+        "answered_by": null,
+    }));
+    assert!(
+        null_value.is_err(),
+        "null answered_by must be refused instead of defaulting to user"
+    );
+    let auto: RunRespondParams = serde_json::from_value(json!({
+        "run_id": "run-1",
+        "wait_id": "wait-1",
+        "choice": "approve",
+        "answered_by": "auto",
+    }))
+    .unwrap();
+    assert_eq!(
+        auto.answered_by,
+        tamma_brain_client::protocol::AnsweredBy::Auto
+    );
 }
 
 #[tokio::test]
