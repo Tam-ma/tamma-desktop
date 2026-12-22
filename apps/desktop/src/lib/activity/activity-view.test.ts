@@ -205,7 +205,7 @@ describe("Activity view", () => {
     await screen.findByText("Tamma replied");
     await waitFor(() => expect(call).toHaveBeenCalledWith({ op: "activity_replay_state", project_id: "p1", run_id: "r1", seq: "2" }));
     expect(screen.getByTestId("replay-position")).toHaveTextContent("Step 2 of 2");
-    expect((await screen.findByText("Cancelled", { selector: "span.font-medium" })).parentElement).toHaveTextContent("Cancelled · Implementation");
+    expect((await screen.findByText("Stopped by you", { selector: "span.font-medium" })).parentElement).toHaveTextContent("Stopped by you · Implementation");
     expect(call.mock.calls.every(([op]) => ["activity_replay", "activity_replay_state"].includes(op.op))).toBe(true);
   });
 });
