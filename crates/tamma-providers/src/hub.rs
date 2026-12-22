@@ -14111,10 +14111,13 @@ mod r17_findings {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = HubConfig::new(dir.path().to_path_buf());
         cfg.factory = crate::drivers::ScriptedFactory::new();
-        cfg.ambient = crate::AmbientEnv::Fixed(vec![(
-            "HOME".into(),
-            dir.path().to_string_lossy().into_owned(),
-        )]);
+        cfg.ambient = crate::AmbientEnv::Fixed(vec![
+            ("HOME".into(), dir.path().to_string_lossy().into_owned()),
+            (
+                "USERPROFILE".into(),
+                dir.path().to_string_lossy().into_owned(),
+            ),
+        ]);
         cfg.env_secrets = Arc::new(crate::env_secrets::MemoryEnvSecrets::default());
         cfg.sign_in_keychain = Arc::new(crate::sign_ins::NoKeychainItems);
         let hub = Arc::new(
