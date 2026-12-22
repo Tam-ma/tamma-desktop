@@ -6125,10 +6125,21 @@ impl Workflows {
             Step::Waiting { bookmark_id, kind } => {
                 let cloud_retry_after: Option<i64> = self.tx(|tx| {
                     let retry_after_ms = if kind == "cloud_backoff" {
-                        load_workflow(tx, &wf.workflow_id)?
+                        let current = load_workflow(tx, &wf.workflow_id)?;
+                        current
                             .outputs
-                            .get(stage.id())
+                            .get("cloud_binding")
                             .and_then(|v| v["retry_after_ms"].as_i64())
+                            .or_else(|| {
+                                (!is_reserved_cloud_output_key(stage.id()))
+                                    .then(|| {
+                                        current
+                                            .outputs
+                                            .get(stage.id())
+                                            .and_then(|v| v["retry_after_ms"].as_i64())
+                                    })
+                                    .flatten()
+                            })
                     } else {
                         None
                     };
@@ -7886,14 +7897,21 @@ impl Workflows {
                 .and_then(|entries| entries.into_iter().find(|e| e.id == playbook))
                 .map(|e| e.delivers_changes)
         };
-        fn binding_of<'a>(row: &'a WorkflowRow, playbook: &str) -> Option<&'a Value> {
-            row.outputs.get("cloud_binding").or_else(|| {
-                (!is_reserved_cloud_output_key(playbook))
-                    .then(|| row.outputs.get(playbook))
-                    .flatten()
-            })
+        fn binding_field<'a>(
+            row: &'a WorkflowRow,
+            playbook: &str,
+            field: &str,
+        ) -> Option<&'a Value> {
+            row.outputs
+                .get("cloud_binding")
+                .and_then(|v| v.get(field))
+                .or_else(|| {
+                    (!is_reserved_cloud_output_key(playbook))
+                        .then(|| row.outputs.get(playbook).and_then(|v| v.get(field)))
+                        .flatten()
+                })
         }
-        let mut id = match binding_of(wf, playbook).and_then(|v| v["run_id"].as_str()) {
+        let mut id = match binding_field(wf, playbook, "run_id").and_then(Value::as_str) {
             Some(id) => id.to_owned(),
             None => {
                 // Preliminary `delivers_changes` comes strictly from the trusted cached catalog,
@@ -7942,10 +7960,10 @@ impl Workflows {
                 started.run_id
             }
         };
-        let mut consecutive_restarts = binding_of(wf, playbook)
-            .and_then(|v| v["consecutive_restarts"].as_u64())
+        let mut consecutive_restarts = binding_field(wf, playbook, "consecutive_restarts")
+            .and_then(Value::as_u64)
             .unwrap_or(0) as u32;
-        if let Some(until) = binding_of(wf, playbook).and_then(|v| v["retry_after_ms"].as_i64()) {
+        if let Some(until) = binding_field(wf, playbook, "retry_after_ms").and_then(Value::as_i64) {
             if self.now_ms() < until {
                 return Ok(Step::Waiting {
                     bookmark_id: id,
@@ -8025,8 +8043,8 @@ impl Workflows {
                     // bounded exponential backoff if repeated restarts fail immediately.
                     consecutive_restarts = consecutive_restarts.saturating_add(1);
                     let mut latest = self.read(|c| load_workflow(c, &wf.workflow_id))?;
-                    let prev_continuations = binding_of(&latest, playbook)
-                        .and_then(|v| v["continuations"].as_u64())
+                    let prev_continuations = binding_field(&latest, playbook, "continuations")
+                        .and_then(Value::as_u64)
                         .unwrap_or(0);
                     if restarts_this_drive >= 1 {
                         let shift = consecutive_restarts.saturating_sub(2).min(8);
@@ -8062,8 +8080,8 @@ impl Workflows {
                             crate::test_command::Stage::Stop(step) => return Ok(step),
                         }
                     }
-                    let prev_gate_attempts = binding_of(&latest, playbook)
-                        .and_then(|v| v["gate_attempts"].as_u64())
+                    let prev_gate_attempts = binding_field(&latest, playbook, "gate_attempts")
+                        .and_then(Value::as_u64)
                         .unwrap_or(0);
                     let mut continuation_hint = json!({
                         "run_id": id,
