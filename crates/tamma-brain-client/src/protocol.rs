@@ -546,15 +546,23 @@ pub const CAPABILITY_CALLS_AND_FILL: &str = "calls_and_fill";
 /// `StepReceipt.votes` + `result`, and offers `RunSummary.next_flow` to the person without
 /// auto-starting it.
 pub const CAPABILITY_SEATS: &str = "seats";
+/// Engine 11: the client counts local targets on `count_targets: true` (`StepReceipt.targets`,
+/// `0..=1_000_000`), runs up to 8 `for_each` child flows (`sequential` or `parallel`,
+/// `on_error: continue | stop`) in isolated per-child worktrees/branches, merges completed
+/// children in ascending target order (reporting `failed`/`merge_conflict` with
+/// `child_summaries` marking the conflicted child `completed`), preserves per-part local output,
+/// and supports partial retry and restart `child_states` (`target`, `ended`).
+pub const CAPABILITY_FOR_EACH_FLOWS: &str = "for_each_flows";
 /// Comma-separated client capabilities advertised in [`CLIENT_CAPABILITIES_HEADER`] on every
 /// start and catalog request.
 pub const HEADER_CLIENT_CAPABILITIES: &str =
-    "optional_max_turns,reads_stages,for_each,calls_and_fill,seats";
+    "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,for_each_flows";
 
 /// The capabilities a v2 start body declares: `file_issue`, `optional_max_turns`,
-/// `reads_stages`, `for_each`, `calls_and_fill`, and `seats` on v2 runs only (a v1 start body
-/// never sends the v2 `capabilities` field so strict v1-only servers still accept it; every
-/// start also advertises [`HEADER_CLIENT_CAPABILITIES`] via [`CLIENT_CAPABILITIES_HEADER`]).
+/// `reads_stages`, `for_each`, `calls_and_fill`, `seats`, and `for_each_flows` on v2 runs only
+/// (a v1 start body never sends the v2 `capabilities` field so strict v1-only servers still accept
+/// it; every start also advertises [`HEADER_CLIENT_CAPABILITIES`] via
+/// [`CLIENT_CAPABILITIES_HEADER`]).
 pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
     (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| {
         vec![
@@ -564,6 +572,7 @@ pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
             CAPABILITY_FOR_EACH.to_owned(),
             CAPABILITY_CALLS_AND_FILL.to_owned(),
             CAPABILITY_SEATS.to_owned(),
+            CAPABILITY_FOR_EACH_FLOWS.to_owned(),
         ]
     })
 }
@@ -1839,6 +1848,67 @@ pub fn validate_outbound_votes(votes: ReviewVotes, result: Option<&str>) -> Resu
             other.unwrap_or("<none>")
         )),
     }
+}
+
+/// Maximum local target count permitted in [`StepReceipt::targets`] (Engine 11).
+pub const MAX_TARGETS: u32 = 1_000_000;
+
+/// Validates outbound `StepReceipt.targets` (`0..=MAX_TARGETS`).
+pub fn validate_outbound_targets(targets: u32) -> Result<(), String> {
+    if targets > MAX_TARGETS {
+        return Err(format!(
+            "targets count ({targets}) exceeds MAX_TARGETS ({MAX_TARGETS})"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates outbound Engine 11 `for_each_flows` invariants coupling `child_summaries` and
+/// `items`:
+/// - When both are present, `items.len() == child_summaries.len()` (one summary per item).
+/// - Any `merge_conflict` item MUST be `ItemStatus::Failed` AND its paired `ChildRunSummary`
+///   MUST have `outcome == ChildOutcome::Completed`.
+pub fn validate_outbound_for_each_flows(
+    child_summaries: &[ChildRunSummary],
+    items: &[ItemOutcome],
+) -> Result<(), String> {
+    if items
+        .iter()
+        .any(|i| i.reason_code.as_deref() == Some("merge_conflict"))
+        && child_summaries.is_empty()
+    {
+        return Err(
+            "merge_conflict item requires child_summaries (one per item, conflicted child completed)"
+                .into(),
+        );
+    }
+    if child_summaries.is_empty() {
+        return Ok(());
+    }
+    if child_summaries.len() != items.len() {
+        return Err(format!(
+            "for_each_flows receipt must have one child_summary per item (got {} summaries vs {} items)",
+            child_summaries.len(),
+            items.len()
+        ));
+    }
+    for (summary, item) in child_summaries.iter().zip(items.iter()) {
+        if item.reason_code.as_deref() == Some("merge_conflict") {
+            if item.status != ItemStatus::Failed {
+                return Err(format!(
+                    "merge_conflict item `{}` must have status `failed`",
+                    item.id
+                ));
+            }
+            if summary.outcome != ChildOutcome::Completed {
+                return Err(format!(
+                    "merge_conflict item `{}` must pair with child_summary outcome `completed` (got `{:?}`)",
+                    item.id, summary.outcome
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Maximum number of entries serialized in [`StepReceipt::report`] or [`StartRunRequest::inputs`].
@@ -3357,6 +3427,7 @@ mod tests {
                 CAPABILITY_FOR_EACH.to_owned(),
                 CAPABILITY_CALLS_AND_FILL.to_owned(),
                 CAPABILITY_SEATS.to_owned(),
+                CAPABILITY_FOR_EACH_FLOWS.to_owned(),
             ])
         );
         assert_eq!(capabilities_for(Some("v1")), None);

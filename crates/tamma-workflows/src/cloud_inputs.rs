@@ -374,6 +374,20 @@ impl Workflows {
             .find(|s| s.run_id == run_id && s.stage_id == stage_id))
     }
 
+    /// Returns the newest completed local step output saved under `run_id` (any stage), used
+    /// by Engine 11 `for_each_flows` / `count_targets` to capture a child flow's local output.
+    pub fn cloud_latest_step_output_for_run(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+    ) -> Result<Option<KeptStep>> {
+        if run_id.is_empty() {
+            return Ok(None);
+        }
+        let kept = self.cloud_outputs(workflow_id)?;
+        Ok(kept.into_iter().rev().find(|s| s.run_id == run_id))
+    }
+
     /// Resolves the local step output to show to the person (and hash-bind) for a human wait in
     /// `run_id`. Strictly scoped to `run_id` so a plan from an earlier run/continuation is never
     /// shown or bound.

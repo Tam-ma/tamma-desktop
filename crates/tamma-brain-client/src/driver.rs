@@ -38,13 +38,14 @@ use crate::fill::{
     LocalStageOutput, MAX_FILLED_BRIEF_CHARS, MAX_FILLED_PARAM_CHARS, MAX_FILLED_QUESTION_CHARS,
 };
 use crate::protocol::{
-    event_kind, is_delivery_action, limits, ActionOutcome, AfterCallStatus, AnsweredBy,
-    AwaitHumanDirective, CallResult, ChildOutcome, ChildRunSummary, Decision, DocumentKind,
-    DocumentSummary, ErrorCode, ExactCall, ForEachOnError, ForEachSpec, HaltCode, HaltReason,
-    HumanWaitKind, ItemOutcome, ItemStatus, NextFlowOffer, NextStepRequest, NextStepResponse,
-    ReceiptStatus, ReportValue, RespondRequest, ReviewVotes, Role, RunEventsRequest,
-    SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective, StepReceipt,
-    SubWorkflowSpawn, TriageReceipt, WaitOption, MAX_SEATS,
+    event_kind, is_delivery_action, limits, parse_target_id, ActionOutcome, AfterCallStatus,
+    AnsweredBy, AwaitHumanDirective, CallResult, CancelRunRequest, ChildOutcome, ChildRunState,
+    ChildRunSummary, Decision, DocumentKind, DocumentSummary, ErrorCode, ExactCall, ForEachMode,
+    ForEachOnError, ForEachSpec, HaltCode, HaltReason, HumanWaitKind, ItemOutcome, ItemStatus,
+    NextFlowOffer, NextStepRequest, NextStepResponse, ReceiptStatus, ReportValue, RespondRequest,
+    ReviewVotes, Role, RunEventsRequest, SpawnSubWorkflows, StartRunRequest, StartRunResponse,
+    StepDirective, StepReceipt, SubWorkflowSpawn, TriageReceipt, WaitOption, MAX_SEATS,
+    MAX_TARGETS,
 };
 use crate::store::{status, BrainStore, NewRun, RunUpdate};
 use crate::triage::{
@@ -300,6 +301,20 @@ fn extract_fenced_json(text: &str) -> Option<&str> {
     None
 }
 
+/// Outcome of merging a completed Engine 11 `for_each_flows` child branch/worktree back into
+/// the parent run's worktree in ascending target order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeChildResult {
+    /// Child changes merged cleanly (or the child made no git changes).
+    Merged,
+    /// Merging the child branch conflicted with the parent branch; the failed merge was aborted
+    /// so the parent worktree remains clean. Reported as `failed` / `merge_conflict` while the
+    /// child summary stays `completed`.
+    Conflict,
+    /// Non-conflict local failure during merge or per-part output persistence.
+    Failed(&'static str),
+}
+
 /// Outcome of executing one seat in an Engine 10 multi-seat review step (`StepDirective.seats`).
 #[derive(Debug)]
 pub enum SeatReviewOutcome {
@@ -390,6 +405,47 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
     fn for_each_targets(&self, _run_id: &str, _from_stage: &str) -> ForEachTargetSource {
         ForEachTargetSource::Missing
     }
+
+    /// Counts local targets produced by a step or child flow when `count_targets: true`
+    /// (Engine 11). Also copies a single listing child flow's output under `(run_id, stage_id)`
+    /// when applicable so a later `for_each: { from_stage: stage_id }` can read it locally.
+    fn count_local_targets(
+        &self,
+        run_id: &str,
+        stage_id: &str,
+        _child_run_ids: &[String],
+    ) -> ForEachTargetSource {
+        self.for_each_targets(run_id, stage_id)
+    }
+
+    /// Prepares an isolated local context (and git worktree/branch when backed by a repository)
+    /// for one Engine 11 `for_each_flows` child before its steps execute.
+    fn prepare_for_each_child(
+        &self,
+        _parent_run_id: &str,
+        _stage_id: &str,
+        _child_run_id: &str,
+        _target_id: &str,
+        _target_text: &str,
+    ) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    /// Merges a completed Engine 11 `for_each_flows` child's branch/worktree into the parent
+    /// worktree in ascending target order and persists per-part local output.
+    fn merge_for_each_child(
+        &self,
+        _parent_run_id: &str,
+        _stage_id: &str,
+        _child_run_id: &str,
+        _target_id: &str,
+    ) -> MergeChildResult {
+        MergeChildResult::Merged
+    }
+
+    /// Cleans up an unmerged Engine 11 `for_each_flows` child worktree/branch after failure,
+    /// cancellation, or `on_error: stop`.
+    fn cleanup_for_each_child(&self, _parent_run_id: &str, _child_run_id: &str) {}
 
     /// Validates that every call in a `for_each` step supports per-target execution BEFORE
     /// running `target-0`. Return `Some(closed_reason_code)` to fail closed with zero side effects.
@@ -1658,12 +1714,24 @@ impl RemoteRunDriver {
         depth: u8,
         spawn: SpawnSubWorkflows,
     ) -> BrainResult<StepReceipt> {
+        if let Some(spec) = spawn.for_each.clone() {
+            return self.fan_out_for_each(parent_id, depth, spawn, spec).await;
+        }
         if spawn.children.is_empty() || spawn.children.len() > limits::MAX_CHILD_SUMMARIES {
             return Err(BrainClientError::Protocol(format!(
                 "spawn_sub_workflows must carry 1-{} children",
                 limits::MAX_CHILD_SUMMARIES
             )));
         }
+        let stage_id = spawn.stage_id.clone();
+        let count_targets = spawn.count_targets == Some(true);
+        let ended_children: std::collections::HashSet<&str> = spawn
+            .child_states
+            .iter()
+            .filter(|cs| cs.state == ChildRunState::Ended)
+            .map(|cs| cs.child_run_id.as_str())
+            .collect();
+        let mut child_ids = Vec::with_capacity(spawn.children.len());
         let mut summaries = Vec::with_capacity(spawn.children.len());
         for child in spawn.children {
             if child.depth > limits::MAX_WORKFLOW_DEPTH || child.depth != depth.saturating_add(1) {
@@ -1672,6 +1740,18 @@ impl RemoteRunDriver {
                     child.depth,
                     limits::MAX_WORKFLOW_DEPTH
                 )));
+            }
+            let child_id = child.child_run_id.clone();
+            child_ids.push(child_id.clone());
+            if ended_children.contains(child_id.as_str()) {
+                let (outcome, proof) = self.reused_ended_child(&child_id, &child.child_run_token);
+                summaries.push(ChildRunSummary {
+                    child_run_id: child_id,
+                    outcome,
+                    completion_proof: proof,
+                    summary_id: None,
+                });
+                continue;
             }
             self.store.insert_run(&NewRun {
                 run_id: &child.child_run_id,
@@ -1685,7 +1765,6 @@ impl RemoteRunDriver {
                 run_token: &child.child_run_token,
                 delivers_changes: None,
             })?;
-            let child_id = child.child_run_id.clone();
             if self.exec.takes_child(&child.workflow_id) {
                 let exec = self.exec.clone();
                 let cancel = self.cancel.clone();
@@ -1770,7 +1849,7 @@ impl RemoteRunDriver {
                 summary_id: None,
             });
         }
-        let status = if summaries
+        let mut status = if summaries
             .iter()
             .all(|s| s.outcome == ChildOutcome::Completed)
         {
@@ -1778,6 +1857,38 @@ impl RemoteRunDriver {
         } else {
             ReceiptStatus::NeedsRevision
         };
+        let mut targets_count = None;
+        let mut reason_code = None;
+        if count_targets && status == ReceiptStatus::Succeeded {
+            let exec = self.exec.clone();
+            let parent = parent_id.to_owned();
+            let stage = stage_id.clone();
+            let ids = child_ids.clone();
+            let source = tokio::task::spawn_blocking(move || {
+                exec.count_local_targets(&parent, &stage, &ids)
+            })
+            .await
+            .map_err(|_| BrainClientError::Local("count_local_targets task failed".into()))?;
+            match source {
+                ForEachTargetSource::Targets(list) => match u32::try_from(list.len()) {
+                    Ok(count) if count <= MAX_TARGETS => {
+                        targets_count = Some(count);
+                    }
+                    _ => {
+                        status = ReceiptStatus::Failed;
+                        reason_code = Some("too_many_items".into());
+                    }
+                },
+                ForEachTargetSource::Missing => {
+                    status = ReceiptStatus::Failed;
+                    reason_code = Some("missing_stage_output".into());
+                }
+                ForEachTargetSource::Truncated => {
+                    status = ReceiptStatus::Failed;
+                    reason_code = Some("truncated_stage_output".into());
+                }
+            }
+        }
         Ok(StepReceipt {
             status,
             documents: Vec::new(),
@@ -1802,10 +1913,836 @@ impl RemoteRunDriver {
             hashes: std::collections::BTreeMap::new(),
             items: None,
             calls: None,
+            reason_code,
+            votes: None,
+            targets: targets_count,
+        })
+    }
+
+    /// Reads an already-ended child's persisted terminal outcome and proof from `BrainStore`
+    /// when `child_states` marks it `ended` (Engine 11 restart/resume).
+    fn reused_ended_child(&self, child_id: &str, fallback_token: &str) -> (ChildOutcome, String) {
+        if let Ok(Some(row)) = self.store.run(child_id) {
+            let proof = row
+                .run_token
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| fallback_token.to_owned());
+            let outcome = match row.status.as_str() {
+                status::COMPLETED => ChildOutcome::Completed,
+                status::ESCALATED => ChildOutcome::Escalated,
+                _ => ChildOutcome::Halted,
+            };
+            return (outcome, proof);
+        }
+        (ChildOutcome::Halted, fallback_token.to_owned())
+    }
+
+    /// Best-effort cancels an unstarted or sibling-stopped child flow on Brain to obtain its
+    /// signed halted completion proof, falling back to `fallback_token` when unavailable.
+    async fn cancel_child_for_proof(&self, child_id: &str, fallback_token: &str) -> String {
+        let token = self
+            .store
+            .run(child_id)
+            .ok()
+            .flatten()
+            .and_then(|r| r.run_token)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| fallback_token.to_owned());
+        match self
+            .brain
+            .cancel_run(&CancelRunRequest {
+                run_token: token.clone(),
+            })
+            .await
+        {
+            Ok(resp) => {
+                let _ = self.store.update_run(
+                    child_id,
+                    &RunUpdate {
+                        status: Some(status::HALTED),
+                        run_token: Some(&resp.run_token),
+                        ..Default::default()
+                    },
+                );
+                resp.run_token
+            }
+            Err(_) => token,
+        }
+    }
+
+    /// Runs Engine 11 `for_each_flows` child workflows (up to 8, `sequential` or `parallel`,
+    /// `on_error: continue | stop`, partial retry, restart `child_states`) in isolated per-child
+    /// worktrees/branches and merges completed children back in ascending target order.
+    async fn fan_out_for_each(
+        &self,
+        parent_id: &str,
+        depth: u8,
+        spawn: SpawnSubWorkflows,
+        spec: ForEachSpec,
+    ) -> BrainResult<StepReceipt> {
+        if spawn.children.is_empty()
+            || spawn.children.len() > limits::MAX_CHILD_SUMMARIES
+            || spec.max == 0
+            || spawn.children.len() > spec.max as usize
+        {
+            return Err(BrainClientError::Protocol(format!(
+                "for_each_flows spawn must carry 1-{} children (max {})",
+                limits::MAX_CHILD_SUMMARIES,
+                spec.max
+            )));
+        }
+        let stage_id = spawn.stage_id.clone();
+        let ended_children: std::collections::HashSet<String> = spawn
+            .child_states
+            .iter()
+            .filter(|cs| cs.state == ChildRunState::Ended)
+            .map(|cs| cs.child_run_id.clone())
+            .collect();
+
+        // Validate depth and target ids (`target-N`, distinct) and sort in ascending target order.
+        let mut indexed: Vec<(usize, String, SubWorkflowSpawn)> =
+            Vec::with_capacity(spawn.children.len());
+        let mut seen_targets = std::collections::BTreeSet::new();
+        for child in spawn.children {
+            if child.depth > limits::MAX_WORKFLOW_DEPTH || child.depth != depth.saturating_add(1) {
+                return Err(BrainClientError::Protocol(format!(
+                    "child depth {} is not allowed under depth {depth} (max {})",
+                    child.depth,
+                    limits::MAX_WORKFLOW_DEPTH
+                )));
+            }
+            let Some(target_id) = child.target.clone() else {
+                return Err(BrainClientError::Protocol(
+                    "for_each_flows child is missing `target`".into(),
+                ));
+            };
+            let Some(idx) = parse_target_id(&target_id) else {
+                return Err(BrainClientError::Protocol(format!(
+                    "for_each_flows child has invalid target `{target_id}`"
+                )));
+            };
+            if !seen_targets.insert(idx) {
+                return Err(BrainClientError::Protocol(format!(
+                    "for_each_flows spawn has duplicate target `{target_id}`"
+                )));
+            }
+            indexed.push((idx, target_id, child));
+        }
+        indexed.sort_by_key(|(idx, _, _)| *idx);
+
+        // Load local target texts from `spec.from_stage`. Fail closed if missing, truncated, or
+        // any child target index exceeds the local target list.
+        let exec = self.exec.clone();
+        let parent_owned = parent_id.to_owned();
+        let from_stage = spec.from_stage.clone();
+        let target_source =
+            tokio::task::spawn_blocking(move || exec.for_each_targets(&parent_owned, &from_stage))
+                .await
+                .map_err(|_| BrainClientError::Local("for_each_targets task failed".into()))?;
+        let local_targets = match target_source {
+            ForEachTargetSource::Targets(list) => list,
+            ForEachTargetSource::Missing => {
+                return Ok(self
+                    .fail_for_each_flows_upfront(&indexed, "missing_stage_output")
+                    .await);
+            }
+            ForEachTargetSource::Truncated => {
+                return Ok(self
+                    .fail_for_each_flows_upfront(&indexed, "truncated_stage_output")
+                    .await);
+            }
+        };
+        if indexed
+            .iter()
+            .any(|(idx, _, _)| *idx >= local_targets.len())
+        {
+            return Ok(self
+                .fail_for_each_flows_upfront(&indexed, "plan_changed")
+                .await);
+        }
+
+        // Helper to map an already-ended or non-completed child outcome to an ItemOutcome.
+        let outcome_to_item =
+            |target_id: String, outcome: ChildOutcome, cancelled: bool| match outcome {
+                ChildOutcome::Completed => ItemOutcome {
+                    id: target_id,
+                    status: ItemStatus::Succeeded,
+                    reason_code: None,
+                },
+                ChildOutcome::Escalated => ItemOutcome {
+                    id: target_id,
+                    status: ItemStatus::Failed,
+                    reason_code: Some("failed".into()),
+                },
+                ChildOutcome::Halted => ItemOutcome {
+                    id: target_id,
+                    status: if cancelled {
+                        ItemStatus::Failed
+                    } else {
+                        ItemStatus::Unknown
+                    },
+                    reason_code: Some(
+                        if cancelled {
+                            "cancelled"
+                        } else {
+                            "interrupted"
+                        }
+                        .into(),
+                    ),
+                },
+            };
+
+        let mut summaries = Vec::with_capacity(indexed.len());
+        let mut items = Vec::with_capacity(indexed.len());
+
+        match spec.mode {
+            ForEachMode::Sequential => {
+                let mut stopped_on_error = false;
+                for (idx, target_id, child) in indexed {
+                    if self.cancel.is_cancelled() {
+                        return Err(BrainClientError::Cancelled);
+                    }
+                    let child_id = child.child_run_id.clone();
+                    if ended_children.contains(&child_id) {
+                        let (outcome, proof) =
+                            self.reused_ended_child(&child_id, &child.child_run_token);
+                        let was_cancelled = self
+                            .store
+                            .run(&child_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|r| r.status == status::CANCELLED);
+                        let item = outcome_to_item(target_id, outcome, was_cancelled);
+                        if item.status != ItemStatus::Succeeded
+                            && spec.on_error == ForEachOnError::Stop
+                        {
+                            stopped_on_error = true;
+                        }
+                        summaries.push(ChildRunSummary {
+                            child_run_id: child_id,
+                            outcome,
+                            completion_proof: proof,
+                            summary_id: None,
+                        });
+                        items.push(item);
+                        continue;
+                    }
+                    if stopped_on_error {
+                        let proof = self
+                            .cancel_child_for_proof(&child_id, &child.child_run_token)
+                            .await;
+                        summaries.push(ChildRunSummary {
+                            child_run_id: child_id,
+                            outcome: ChildOutcome::Halted,
+                            completion_proof: proof,
+                            summary_id: None,
+                        });
+                        items.push(ItemOutcome {
+                            id: target_id,
+                            status: ItemStatus::Skipped,
+                            reason_code: Some("skipped_after_failure".into()),
+                        });
+                        continue;
+                    }
+
+                    // Prepare isolated worktree/context for this child.
+                    let target_text = local_targets[idx].clone();
+                    let exec_prep = self.exec.clone();
+                    let p_id = parent_id.to_owned();
+                    let st_id = stage_id.clone();
+                    let c_id = child_id.clone();
+                    let t_id = target_id.clone();
+                    let prep = tokio::task::spawn_blocking(move || {
+                        exec_prep.prepare_for_each_child(&p_id, &st_id, &c_id, &t_id, &target_text)
+                    })
+                    .await
+                    .map_err(|_| BrainClientError::Local("prepare_for_each_child failed".into()))?;
+                    if let Err(reason) = prep {
+                        let proof = self
+                            .cancel_child_for_proof(&child_id, &child.child_run_token)
+                            .await;
+                        summaries.push(ChildRunSummary {
+                            child_run_id: child_id,
+                            outcome: ChildOutcome::Halted,
+                            completion_proof: proof,
+                            summary_id: None,
+                        });
+                        items.push(ItemOutcome {
+                            id: target_id,
+                            status: ItemStatus::Failed,
+                            reason_code: Some(reason.into()),
+                        });
+                        if spec.on_error == ForEachOnError::Stop {
+                            stopped_on_error = true;
+                        }
+                        continue;
+                    }
+
+                    let (outcome, proof, was_cancelled) = match self
+                        .run_single_for_each_child(parent_id, child, self.cancel.clone())
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => {
+                            let exec_cl = self.exec.clone();
+                            let p_id = parent_id.to_owned();
+                            let c_id = child_id.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                exec_cl.cleanup_for_each_child(&p_id, &c_id);
+                            })
+                            .await;
+                            return Err(err);
+                        }
+                    };
+
+                    if outcome == ChildOutcome::Completed {
+                        let exec_merge = self.exec.clone();
+                        let p_id = parent_id.to_owned();
+                        let st_id = stage_id.clone();
+                        let c_id = child_id.clone();
+                        let t_id = target_id.clone();
+                        let merged = tokio::task::spawn_blocking(move || {
+                            exec_merge.merge_for_each_child(&p_id, &st_id, &c_id, &t_id)
+                        })
+                        .await
+                        .map_err(|_| {
+                            BrainClientError::Local("merge_for_each_child failed".into())
+                        })?;
+                        // Crucial Engine 11 invariant: on `merge_conflict`, the child summary
+                        // STILL reports `outcome: completed` while the paired item reports
+                        // `status: failed, reason_code: "merge_conflict"`.
+                        let item = match merged {
+                            MergeChildResult::Merged => ItemOutcome {
+                                id: target_id,
+                                status: ItemStatus::Succeeded,
+                                reason_code: None,
+                            },
+                            MergeChildResult::Conflict => ItemOutcome {
+                                id: target_id,
+                                status: ItemStatus::Failed,
+                                reason_code: Some("merge_conflict".into()),
+                            },
+                            MergeChildResult::Failed(reason) => ItemOutcome {
+                                id: target_id,
+                                status: ItemStatus::Failed,
+                                reason_code: Some(reason.into()),
+                            },
+                        };
+                        if item.status != ItemStatus::Succeeded
+                            && spec.on_error == ForEachOnError::Stop
+                        {
+                            stopped_on_error = true;
+                        }
+                        summaries.push(ChildRunSummary {
+                            child_run_id: child_id,
+                            outcome: ChildOutcome::Completed,
+                            completion_proof: proof,
+                            summary_id: None,
+                        });
+                        items.push(item);
+                    } else {
+                        let exec_cl = self.exec.clone();
+                        let p_id = parent_id.to_owned();
+                        let c_id = child_id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            exec_cl.cleanup_for_each_child(&p_id, &c_id);
+                        })
+                        .await;
+                        summaries.push(ChildRunSummary {
+                            child_run_id: child_id,
+                            outcome,
+                            completion_proof: proof,
+                            summary_id: None,
+                        });
+                        items.push(outcome_to_item(target_id, outcome, was_cancelled));
+                        if spec.on_error == ForEachOnError::Stop {
+                            stopped_on_error = true;
+                        }
+                    }
+                }
+            }
+            ForEachMode::Parallel => {
+                let sibling_cancel = self.cancel.child_token();
+                enum ParallelSlot {
+                    AlreadyEnded {
+                        child_id: String,
+                        target_id: String,
+                        outcome: ChildOutcome,
+                        proof: String,
+                        was_cancelled: bool,
+                    },
+                    PrepFailed {
+                        child_id: String,
+                        target_id: String,
+                        proof: String,
+                        reason: &'static str,
+                    },
+                    Ran {
+                        child_id: String,
+                        target_id: String,
+                        outcome: ChildOutcome,
+                        proof: String,
+                        was_cancelled: bool,
+                    },
+                }
+
+                let mut slots: BTreeMap<usize, ParallelSlot> = BTreeMap::new();
+                let mut join_set = tokio::task::JoinSet::new();
+                let mut active_child_ids = Vec::new();
+
+                for (idx, target_id, child) in indexed {
+                    let child_id = child.child_run_id.clone();
+                    if ended_children.contains(&child_id) {
+                        let (outcome, proof) =
+                            self.reused_ended_child(&child_id, &child.child_run_token);
+                        let was_cancelled = self
+                            .store
+                            .run(&child_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|r| r.status == status::CANCELLED);
+                        slots.insert(
+                            idx,
+                            ParallelSlot::AlreadyEnded {
+                                child_id,
+                                target_id,
+                                outcome,
+                                proof,
+                                was_cancelled,
+                            },
+                        );
+                        continue;
+                    }
+
+                    let target_text = local_targets[idx].clone();
+                    let exec_prep = self.exec.clone();
+                    let p_id = parent_id.to_owned();
+                    let st_id = stage_id.clone();
+                    let c_id = child_id.clone();
+                    let t_id = target_id.clone();
+                    let prep = tokio::task::spawn_blocking(move || {
+                        exec_prep.prepare_for_each_child(&p_id, &st_id, &c_id, &t_id, &target_text)
+                    })
+                    .await
+                    .map_err(|_| BrainClientError::Local("prepare_for_each_child failed".into()))?;
+                    if let Err(reason) = prep {
+                        let proof = self
+                            .cancel_child_for_proof(&child_id, &child.child_run_token)
+                            .await;
+                        slots.insert(
+                            idx,
+                            ParallelSlot::PrepFailed {
+                                child_id,
+                                target_id,
+                                proof,
+                                reason,
+                            },
+                        );
+                        if spec.on_error == ForEachOnError::Stop {
+                            sibling_cancel.cancel();
+                        }
+                        continue;
+                    }
+
+                    active_child_ids.push(child_id.clone());
+                    let driver = self.clone();
+                    let parent_owned = parent_id.to_owned();
+                    let child_cancel = sibling_cancel.clone();
+                    let parent_cancel = self.cancel.clone();
+                    let fallback_tok = child.child_run_token.clone();
+                    let stop_on_error = spec.on_error == ForEachOnError::Stop;
+                    join_set.spawn(async move {
+                        let res = driver
+                            .run_single_for_each_child(&parent_owned, child, child_cancel.clone())
+                            .await;
+                        match res {
+                            Ok((outcome, proof, was_cancelled)) => {
+                                if stop_on_error && outcome != ChildOutcome::Completed {
+                                    child_cancel.cancel();
+                                }
+                                Ok((idx, child_id, target_id, outcome, proof, was_cancelled))
+                            }
+                            Err(BrainClientError::Cancelled) if !parent_cancel.is_cancelled() => {
+                                // Stopped due to sibling `on_error: stop`, not parent cancellation.
+                                let proof = driver
+                                    .cancel_child_for_proof(&child_id, &fallback_tok)
+                                    .await;
+                                Ok((idx, child_id, target_id, ChildOutcome::Halted, proof, false))
+                            }
+                            Err(err) => Err(err),
+                        }
+                    });
+                }
+
+                let mut fatal_err: Option<BrainClientError> = None;
+                while let Some(joined) = join_set.join_next().await {
+                    match joined {
+                        Ok(Ok((idx, child_id, target_id, outcome, proof, was_cancelled))) => {
+                            slots.insert(
+                                idx,
+                                ParallelSlot::Ran {
+                                    child_id,
+                                    target_id,
+                                    outcome,
+                                    proof,
+                                    was_cancelled,
+                                },
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            if fatal_err.is_none() {
+                                fatal_err = Some(err);
+                            }
+                            sibling_cancel.cancel();
+                        }
+                        Err(_) => {
+                            if fatal_err.is_none() {
+                                fatal_err =
+                                    Some(BrainClientError::Protocol("child task stopped".into()));
+                            }
+                            sibling_cancel.cancel();
+                        }
+                    }
+                }
+                if let Some(err) = fatal_err {
+                    for c_id in active_child_ids {
+                        let exec_cl = self.exec.clone();
+                        let p_id = parent_id.to_owned();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            exec_cl.cleanup_for_each_child(&p_id, &c_id);
+                        })
+                        .await;
+                    }
+                    return Err(err);
+                }
+
+                // Merge completed children strictly in ascending target order (`BTreeMap` key order).
+                let mut stop_merging = false;
+                for (_, slot) in slots {
+                    match slot {
+                        ParallelSlot::AlreadyEnded {
+                            child_id,
+                            target_id,
+                            outcome,
+                            proof,
+                            was_cancelled,
+                        } => {
+                            let item = outcome_to_item(target_id, outcome, was_cancelled);
+                            if item.status != ItemStatus::Succeeded
+                                && spec.on_error == ForEachOnError::Stop
+                            {
+                                stop_merging = true;
+                            }
+                            summaries.push(ChildRunSummary {
+                                child_run_id: child_id,
+                                outcome,
+                                completion_proof: proof,
+                                summary_id: None,
+                            });
+                            items.push(item);
+                        }
+                        ParallelSlot::PrepFailed {
+                            child_id,
+                            target_id,
+                            proof,
+                            reason,
+                        } => {
+                            if spec.on_error == ForEachOnError::Stop {
+                                stop_merging = true;
+                            }
+                            summaries.push(ChildRunSummary {
+                                child_run_id: child_id,
+                                outcome: ChildOutcome::Halted,
+                                completion_proof: proof,
+                                summary_id: None,
+                            });
+                            items.push(ItemOutcome {
+                                id: target_id,
+                                status: ItemStatus::Failed,
+                                reason_code: Some(reason.into()),
+                            });
+                        }
+                        ParallelSlot::Ran {
+                            child_id,
+                            target_id,
+                            outcome,
+                            proof,
+                            was_cancelled,
+                        } => {
+                            if outcome == ChildOutcome::Completed && !stop_merging {
+                                let exec_merge = self.exec.clone();
+                                let p_id = parent_id.to_owned();
+                                let st_id = stage_id.clone();
+                                let c_id = child_id.clone();
+                                let t_id = target_id.clone();
+                                let merged = tokio::task::spawn_blocking(move || {
+                                    exec_merge.merge_for_each_child(&p_id, &st_id, &c_id, &t_id)
+                                })
+                                .await
+                                .map_err(|_| {
+                                    BrainClientError::Local("merge_for_each_child failed".into())
+                                })?;
+                                let item = match merged {
+                                    MergeChildResult::Merged => ItemOutcome {
+                                        id: target_id,
+                                        status: ItemStatus::Succeeded,
+                                        reason_code: None,
+                                    },
+                                    MergeChildResult::Conflict => ItemOutcome {
+                                        id: target_id,
+                                        status: ItemStatus::Failed,
+                                        reason_code: Some("merge_conflict".into()),
+                                    },
+                                    MergeChildResult::Failed(reason) => ItemOutcome {
+                                        id: target_id,
+                                        status: ItemStatus::Failed,
+                                        reason_code: Some(reason.into()),
+                                    },
+                                };
+                                if item.status != ItemStatus::Succeeded
+                                    && spec.on_error == ForEachOnError::Stop
+                                {
+                                    stop_merging = true;
+                                }
+                                summaries.push(ChildRunSummary {
+                                    child_run_id: child_id,
+                                    outcome: ChildOutcome::Completed,
+                                    completion_proof: proof,
+                                    summary_id: None,
+                                });
+                                items.push(item);
+                            } else if outcome == ChildOutcome::Completed {
+                                let exec_cl = self.exec.clone();
+                                let p_id = parent_id.to_owned();
+                                let c_id = child_id.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    exec_cl.cleanup_for_each_child(&p_id, &c_id);
+                                })
+                                .await;
+                                summaries.push(ChildRunSummary {
+                                    child_run_id: child_id,
+                                    outcome: ChildOutcome::Completed,
+                                    completion_proof: proof,
+                                    summary_id: None,
+                                });
+                                items.push(ItemOutcome {
+                                    id: target_id,
+                                    status: ItemStatus::Skipped,
+                                    reason_code: Some("skipped_after_failure".into()),
+                                });
+                            } else {
+                                let exec_cl = self.exec.clone();
+                                let p_id = parent_id.to_owned();
+                                let c_id = child_id.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    exec_cl.cleanup_for_each_child(&p_id, &c_id);
+                                })
+                                .await;
+                                summaries.push(ChildRunSummary {
+                                    child_run_id: child_id,
+                                    outcome,
+                                    completion_proof: proof,
+                                    summary_id: None,
+                                });
+                                items.push(outcome_to_item(target_id, outcome, was_cancelled));
+                                if spec.on_error == ForEachOnError::Stop {
+                                    stop_merging = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let all_ok = items.iter().all(|i| i.status == ItemStatus::Succeeded)
+            && summaries
+                .iter()
+                .all(|s| s.outcome == ChildOutcome::Completed);
+        Ok(StepReceipt {
+            status: if all_ok {
+                ReceiptStatus::Succeeded
+            } else {
+                ReceiptStatus::Failed
+            },
+            documents: Vec::new(),
+            tests_passed: None,
+            lint_passed: None,
+            review_approved: None,
+            changed: None,
+            notes: None,
+            child_summaries: summaries,
+            triage: None,
+            action_outcome: None,
+            action_key: None,
+            requirements: None,
+            debug: None,
+            coding: None,
+            review_issues: None,
+            filed_issue: None,
+            executed_role: None,
+            acceptance: None,
+            result: None,
+            report: std::collections::BTreeMap::new(),
+            hashes: std::collections::BTreeMap::new(),
+            items: Some(items),
+            calls: None,
             reason_code: None,
             votes: None,
             targets: None,
         })
+    }
+
+    async fn fail_for_each_flows_upfront(
+        &self,
+        indexed: &[(usize, String, SubWorkflowSpawn)],
+        reason: &'static str,
+    ) -> StepReceipt {
+        let mut summaries = Vec::with_capacity(indexed.len());
+        let mut items = Vec::with_capacity(indexed.len());
+        for (_, target_id, child) in indexed {
+            let proof = self
+                .cancel_child_for_proof(&child.child_run_id, &child.child_run_token)
+                .await;
+            summaries.push(ChildRunSummary {
+                child_run_id: child.child_run_id.clone(),
+                outcome: ChildOutcome::Halted,
+                completion_proof: proof,
+                summary_id: None,
+            });
+            items.push(ItemOutcome {
+                id: target_id.clone(),
+                status: ItemStatus::Failed,
+                reason_code: Some(reason.into()),
+            });
+        }
+        StepReceipt {
+            status: ReceiptStatus::Failed,
+            documents: Vec::new(),
+            tests_passed: None,
+            lint_passed: None,
+            review_approved: None,
+            changed: None,
+            notes: None,
+            child_summaries: summaries,
+            triage: None,
+            action_outcome: None,
+            action_key: None,
+            requirements: None,
+            debug: None,
+            coding: None,
+            review_issues: None,
+            filed_issue: None,
+            executed_role: None,
+            acceptance: None,
+            result: None,
+            report: BTreeMap::new(),
+            hashes: BTreeMap::new(),
+            items: Some(items),
+            calls: None,
+            reason_code: Some(reason.into()),
+            votes: None,
+            targets: None,
+        }
+    }
+
+    async fn run_single_for_each_child(
+        &self,
+        parent_id: &str,
+        child: SubWorkflowSpawn,
+        child_cancel: CancellationToken,
+    ) -> BrainResult<(ChildOutcome, String, bool)> {
+        self.store.insert_run(&NewRun {
+            run_id: &child.child_run_id,
+            parent_run_id: Some(parent_id),
+            depth: child.depth,
+            workflow_id: &child.workflow_id,
+            pack_version: &child.directive.pack_version,
+            workflow_version: &child.directive.workflow_version,
+            stage_id: &child.directive.stage_id,
+            step_seq: child.directive.step_seq,
+            run_token: &child.child_run_token,
+            delivers_changes: None,
+        })?;
+        let child_id = child.child_run_id.clone();
+        if self.exec.takes_child(&child.workflow_id) {
+            let exec = self.exec.clone();
+            let parent = parent_id.to_owned();
+            let ran =
+                tokio::task::spawn_blocking(move || exec.run_child(&parent, child, &child_cancel))
+                    .await
+                    .map_err(|_| BrainClientError::Protocol("the child run stopped".into()))??;
+            let st = if ran.cancelled {
+                status::CANCELLED
+            } else {
+                match ran.outcome {
+                    ChildOutcome::Completed => status::COMPLETED,
+                    ChildOutcome::Escalated => status::ESCALATED,
+                    ChildOutcome::Halted => status::HALTED,
+                }
+            };
+            self.store.update_run(
+                &child_id,
+                &RunUpdate {
+                    status: Some(st),
+                    run_token: Some(&ran.completion_proof),
+                    ..Default::default()
+                },
+            )?;
+            return Ok((ran.outcome, ran.completion_proof, ran.cancelled));
+        }
+        if let Some(child_inputs) = child.inputs.as_ref() {
+            let mut parsed = BTreeMap::new();
+            for (k, v) in child_inputs {
+                if let Ok(rv) = serde_json::from_value::<ReportValue>(v.clone()) {
+                    if rv.is_valid() {
+                        parsed.insert(k.clone(), rv);
+                    }
+                }
+            }
+            if !parsed.is_empty() {
+                self.set_run_inputs(&child_id, parsed);
+            }
+        }
+        let mut child_driver = self.clone();
+        child_driver.cancel = child_cancel;
+        let outcome = child_driver
+            .drive(
+                child_id,
+                child.child_run_token,
+                child.directive,
+                child.depth,
+            )
+            .await;
+        match outcome {
+            RunOutcome::Completed { run_token, .. } => {
+                Ok((ChildOutcome::Completed, run_token, false))
+            }
+            RunOutcome::Escalated { run_token, .. } => {
+                Ok((ChildOutcome::Escalated, run_token, false))
+            }
+            RunOutcome::Halted { run_token, code } => Ok((
+                ChildOutcome::Halted,
+                run_token,
+                code == HaltCode::Cancelled.as_str(),
+            )),
+            RunOutcome::Cancelled => Err(BrainClientError::Cancelled),
+            RunOutcome::Interrupted => Err(BrainClientError::Stopping),
+            RunOutcome::Failed { code } => {
+                if code == BrainClientError::RestrictionsUnenforced.stable_code() {
+                    return Err(BrainClientError::RestrictionsUnenforced);
+                }
+                if code == BrainClientError::NoWorkspace.stable_code() {
+                    return Err(BrainClientError::NoWorkspace);
+                }
+                if code == BrainClientError::WaitExpired.stable_code() {
+                    return Err(BrainClientError::WaitExpired);
+                }
+                Err(BrainClientError::Protocol(format!(
+                    "child run failed ({code})"
+                )))
+            }
+        }
     }
 
     /// Executes one directive's calls on a blocking thread. The directive is moved into that
@@ -2000,6 +2937,7 @@ impl RemoteRunDriver {
                 after_call_results = Some(results);
             }
             let is_sync = directive.stage_id == "sync";
+            let count_targets = directive.count_targets == Some(true);
             drop(calls);
             drop(directive);
             let has_outcome_note = |code: &str| {
@@ -2039,6 +2977,31 @@ impl RemoteRunDriver {
             };
             if is_sync && receipt.changed.is_none() {
                 receipt.changed = Some(false);
+            }
+            if count_targets
+                && !is_triage
+                && !is_desktop_triage_stage(&stage_id)
+                && receipt.status == ReceiptStatus::Succeeded
+            {
+                match exec.count_local_targets(&run_id, &stage_id, &[]) {
+                    ForEachTargetSource::Targets(list) => match u32::try_from(list.len()) {
+                        Ok(count) if count <= MAX_TARGETS => {
+                            receipt.targets = Some(count);
+                        }
+                        _ => {
+                            receipt.status = ReceiptStatus::Failed;
+                            receipt.reason_code = Some("too_many_items".into());
+                        }
+                    },
+                    ForEachTargetSource::Missing => {
+                        receipt.status = ReceiptStatus::Failed;
+                        receipt.reason_code = Some("missing_stage_output".into());
+                    }
+                    ForEachTargetSource::Truncated => {
+                        receipt.status = ReceiptStatus::Failed;
+                        receipt.reason_code = Some("truncated_stage_output".into());
+                    }
+                }
             }
             let is_git_commit_push_push = (workflow_id == "git-commit-push" && stage_id == "push")
                 || stage_id == "git-commit-push.push";

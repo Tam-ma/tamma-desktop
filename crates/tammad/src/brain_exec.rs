@@ -196,6 +196,20 @@ struct PendingSeatPanel {
     seats: Vec<SeatOutputRecord>,
 }
 
+/// Isolated local context (and optional Git worktree/branch) for one Engine 11 `for_each_flows`
+/// child run while it executes and until it is merged in ascending target order or cleaned up.
+struct ChildForEachState {
+    #[allow(dead_code)]
+    parent_run_id: String,
+    #[allow(dead_code)]
+    stage_id: String,
+    target_id: String,
+    target_text: Zeroizing<String>,
+    worktree_path: Option<PathBuf>,
+    branch_name: Option<String>,
+    base_oid: Option<String>,
+}
+
 pub(crate) struct DaemonExecutor {
     hub: Option<Arc<ProviderHub>>,
     workspace_root: Option<PathBuf>,
@@ -216,6 +230,8 @@ pub(crate) struct DaemonExecutor {
     approved_plan_hashes: Mutex<std::collections::HashMap<(String, String), ApprovedPlanHash>>,
     /// Buffered outputs of an in-flight Engine 10 multi-seat review panel.
     pending_seat_outputs: Mutex<Option<PendingSeatPanel>>,
+    /// Isolated local target/worktree state keyed by `child_run_id` for Engine 11 `for_each_flows`.
+    child_targets: Mutex<std::collections::HashMap<String, ChildForEachState>>,
 }
 
 impl std::fmt::Debug for DaemonExecutor {
@@ -250,6 +266,7 @@ impl DaemonExecutor {
             approved_actions: Mutex::default(),
             approved_plan_hashes: Mutex::default(),
             pending_seat_outputs: Mutex::default(),
+            child_targets: Mutex::default(),
         }
     }
 
@@ -370,6 +387,19 @@ impl DaemonExecutor {
             .filter(|p| p.is_dir())
     }
 
+    /// Returns the isolated Engine 11 child worktree when `run_id` belongs to an active
+    /// `for_each_flows` child, else the parent run's workspace/worktree root.
+    fn root_for(&self, run_id: &str) -> Option<PathBuf> {
+        if let Ok(map) = self.child_targets.lock() {
+            if let Some(wt) = map.get(run_id).and_then(|s| s.worktree_path.as_ref()) {
+                return tamma_core::paths::canonicalize(wt)
+                    .ok()
+                    .filter(|p| p.is_dir());
+            }
+        }
+        self.root()
+    }
+
     fn commands(&self) -> Vec<Vec<String>> {
         self.workflow
             .as_ref()
@@ -424,7 +454,7 @@ impl DaemonExecutor {
             return CallOutcome::blocked("governance.denied");
         }
         // Fail closed: never run a Tamma AI step outside a project folder or worktree.
-        let Some(cwd) = self.root() else {
+        let Some(cwd) = self.root_for(ctx.run_id) else {
             return CallOutcome::blocked("provider_turn.no_workspace");
         };
         let Some(hub) = &self.hub else {
@@ -453,6 +483,15 @@ impl DaemonExecutor {
         }
         let mut input = Zeroizing::new(String::with_capacity(d.compiled_brief.len() + 256));
         input.push_str(&d.compiled_brief);
+        if let Ok(map) = self.child_targets.lock() {
+            if let Some(child_state) = map.get(ctx.run_id) {
+                input.push_str(&format!(
+                    "\n\nTarget ({}):\n{}",
+                    child_state.target_id,
+                    child_state.target_text.as_str()
+                ));
+            }
+        }
         if let Some(extra) = extra_input {
             input.push_str("\n\n");
             input.push_str(extra);
@@ -1580,7 +1619,7 @@ Return a JSON object with:
         if self.workflow.is_some() && !self.ensure_worktree(ctx) {
             return CallOutcome::blocked("git_action.no_workspace");
         }
-        let Some(root) = self.root() else {
+        let Some(root) = self.root_for(ctx.run_id) else {
             return CallOutcome::blocked("git_action.no_workspace");
         };
         let argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
@@ -1936,6 +1975,40 @@ fn directive_is_mutating(directive: &tamma_brain_client::protocol::StepDirective
     })
 }
 
+#[cfg(windows)]
+const FOR_EACH_HOOKS_OFF: &str = "core.hooksPath=NUL";
+#[cfg(not(windows))]
+const FOR_EACH_HOOKS_OFF: &str = "core.hooksPath=/dev/null";
+
+fn for_each_git(repo: &Path) -> tamma_core::process::Cmd {
+    let mut cmd = tamma_core::process::Cmd::new("git");
+    cmd.current_dir(repo).arg("-C").arg(repo);
+    cmd
+}
+
+fn for_each_git_head_oid(repo: &Path) -> Option<String> {
+    let out = for_each_git(repo)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!oid.is_empty()).then_some(oid)
+}
+
+fn remove_child_worktree(parent_root: &Path, wt_path: &Path, branch: &str) {
+    let _ = for_each_git(parent_root)
+        .args(["-c", FOR_EACH_HOOKS_OFF, "worktree", "remove", "--force"])
+        .arg(wt_path)
+        .status();
+    let _ = std::fs::remove_dir_all(wt_path);
+    let _ = for_each_git(parent_root)
+        .args(["-c", FOR_EACH_HOOKS_OFF, "branch", "-D", branch])
+        .status();
+}
+
 /// Resolves a `tracker_action` key (canonical matrix id, underscore form, or matrix alias) to
 /// its canonical shipped action matrix id.
 fn resolve_tracker_matrix_id(action: &str) -> Option<&'static str> {
@@ -2168,6 +2241,265 @@ impl ExactCallExecutor for DaemonExecutor {
         }
     }
 
+    fn count_local_targets(
+        &self,
+        run_id: &str,
+        stage_id: &str,
+        child_run_ids: &[String],
+    ) -> tamma_brain_client::ForEachTargetSource {
+        if let Some(child_id) = child_run_ids.last() {
+            if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+                match w.cloud_latest_step_output_for_run(&wf.workflow_id, child_id) {
+                    Ok(Some(step)) => {
+                        if step.is_truncated() || step.verified_untruncated_sha256().is_none() {
+                            return tamma_brain_client::ForEachTargetSource::Truncated;
+                        }
+                        // Persist the child's target list under `(run_id, stage_id)` so a later
+                        // parent `for_each: { from_stage: stage_id }` can read it locally.
+                        if let Err(e) =
+                            w.keep_cloud_output(wf, run_id, "planner", stage_id, 0, &step.text)
+                        {
+                            tracing::warn!(
+                                error = %e,
+                                stage = %stage_id,
+                                "could not persist child target list under parent stage"
+                            );
+                            return tamma_brain_client::ForEachTargetSource::Missing;
+                        }
+                        return tamma_brain_client::ForEachTargetSource::Targets(
+                            tamma_brain_client::parse_for_each_targets(&step.text),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(_) => return tamma_brain_client::ForEachTargetSource::Missing,
+                }
+            }
+        }
+        self.for_each_targets(run_id, stage_id)
+    }
+
+    fn prepare_for_each_child(
+        &self,
+        parent_run_id: &str,
+        stage_id: &str,
+        child_run_id: &str,
+        target_id: &str,
+        target_text: &str,
+    ) -> Result<(), &'static str> {
+        let mut worktree_path = None;
+        let mut branch_name = None;
+        let mut base_oid = None;
+        if let Some(parent_root) = self.root() {
+            if let Some(head) = for_each_git_head_oid(&parent_root) {
+                let unique = uuid::Uuid::now_v7().simple().to_string();
+                let safe_target: String = target_id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .take(24)
+                    .collect();
+                let branch = format!("tamma/fe-{safe_target}-{}", &unique[..12]);
+                let wt_base = self
+                    .workflows
+                    .upgrade()
+                    .and_then(|w| {
+                        self.workflow
+                            .as_ref()
+                            .and_then(|wf| w.run_scratch_dir(&wf.workflow_id))
+                    })
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("for-each-worktrees");
+                let _ = std::fs::create_dir_all(&wt_base);
+                let wt_path = wt_base.join(format!("{safe_target}-{}", &unique[..12]));
+                let status = for_each_git(&parent_root)
+                    .args(["-c", FOR_EACH_HOOKS_OFF, "worktree", "add", "-b", &branch])
+                    .arg(&wt_path)
+                    .arg(&head)
+                    .status();
+                match status {
+                    Ok(s) if s.success() => {
+                        worktree_path = Some(wt_path);
+                        branch_name = Some(branch);
+                        base_oid = Some(head);
+                    }
+                    _ => return Err("failed"),
+                }
+            }
+        }
+        let Ok(mut map) = self.child_targets.lock() else {
+            if let (Some(parent_root), Some(wt_path), Some(branch)) = (
+                self.root(),
+                worktree_path.as_deref(),
+                branch_name.as_deref(),
+            ) {
+                remove_child_worktree(&parent_root, wt_path, branch);
+            }
+            return Err("failed");
+        };
+        map.insert(
+            child_run_id.to_owned(),
+            ChildForEachState {
+                parent_run_id: parent_run_id.to_owned(),
+                stage_id: stage_id.to_owned(),
+                target_id: target_id.to_owned(),
+                target_text: Zeroizing::new(target_text.to_owned()),
+                worktree_path,
+                branch_name,
+                base_oid,
+            },
+        );
+        Ok(())
+    }
+
+    fn merge_for_each_child(
+        &self,
+        parent_run_id: &str,
+        stage_id: &str,
+        child_run_id: &str,
+        target_id: &str,
+    ) -> tamma_brain_client::MergeChildResult {
+        use tamma_brain_client::MergeChildResult;
+
+        let state = self
+            .child_targets
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(child_run_id));
+
+        // Persist per-part local output under `<stage_id>.<target_id>` so later parent stages
+        // can inspect each part's local work without anything crossing Brain.
+        if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+            if let Ok(Some(step)) =
+                w.cloud_latest_step_output_for_run(&wf.workflow_id, child_run_id)
+            {
+                let part_stage = format!("{stage_id}.{target_id}");
+                if let Err(e) =
+                    w.keep_cloud_output(wf, parent_run_id, "developer", &part_stage, 0, &step.text)
+                {
+                    tracing::warn!(
+                        error = %e,
+                        stage = %part_stage,
+                        "could not persist for_each child part output"
+                    );
+                }
+            }
+        }
+
+        let Some(state) = state else {
+            return MergeChildResult::Merged;
+        };
+        let (Some(parent_root), Some(wt_path), Some(branch), Some(base_oid)) = (
+            self.root(),
+            state.worktree_path.as_deref(),
+            state.branch_name.as_deref(),
+            state.base_oid.as_deref(),
+        ) else {
+            return MergeChildResult::Merged;
+        };
+
+        // Commit any uncommitted changes left in the child worktree onto its isolated branch.
+        let dirty = for_each_git(wt_path)
+            .args(["status", "--porcelain"])
+            .output()
+            .ok()
+            .is_some_and(|o| o.status.success() && !o.stdout.is_empty());
+        if dirty {
+            let added = for_each_git(wt_path)
+                .args(["-c", FOR_EACH_HOOKS_OFF, "add", "-A"])
+                .status()
+                .is_ok_and(|s| s.success());
+            let committed = added
+                && for_each_git(wt_path)
+                    .args([
+                        "-c",
+                        FOR_EACH_HOOKS_OFF,
+                        "-c",
+                        "user.name=Tamma",
+                        "-c",
+                        "user.email=tamma@local",
+                        "commit",
+                        "--no-gpg-sign",
+                        "-m",
+                        &format!("for-each: {target_id}"),
+                    ])
+                    .status()
+                    .is_ok_and(|s| s.success());
+            if !committed {
+                remove_child_worktree(&parent_root, wt_path, branch);
+                return MergeChildResult::Failed("failed");
+            }
+        }
+
+        // If the child produced no commits relative to base, nothing to merge.
+        let child_head = for_each_git_head_oid(wt_path);
+        if child_head.as_deref() == Some(base_oid) {
+            remove_child_worktree(&parent_root, wt_path, branch);
+            return MergeChildResult::Merged;
+        }
+
+        // Merge child branch into parent in ascending target order.
+        let merge_ok = for_each_git(&parent_root)
+            .args([
+                "-c",
+                FOR_EACH_HOOKS_OFF,
+                "-c",
+                "user.name=Tamma",
+                "-c",
+                "user.email=tamma@local",
+                "merge",
+                "--no-gpg-sign",
+                "--no-ff",
+                "--no-edit",
+                branch,
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        if merge_ok {
+            remove_child_worktree(&parent_root, wt_path, branch);
+            if let Ok(mut d) = self.delivery.lock() {
+                d.invalidate_verification();
+            }
+            return MergeChildResult::Merged;
+        }
+
+        // Distinguish real merge conflict from other git errors, then abort cleanly so the
+        // parent worktree stays clean for remaining targets or partial retry.
+        let has_unmerged = for_each_git(&parent_root)
+            .args(["diff", "--name-only", "--diff-filter=U"])
+            .output()
+            .ok()
+            .is_some_and(|o| o.status.success() && !o.stdout.is_empty());
+        let has_merge_head = for_each_git(&parent_root)
+            .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .status()
+            .is_ok_and(|s| s.success());
+        let _ = for_each_git(&parent_root)
+            .args(["-c", FOR_EACH_HOOKS_OFF, "merge", "--abort"])
+            .status();
+        remove_child_worktree(&parent_root, wt_path, branch);
+        if has_unmerged || has_merge_head {
+            MergeChildResult::Conflict
+        } else {
+            MergeChildResult::Failed("failed")
+        }
+    }
+
+    fn cleanup_for_each_child(&self, _parent_run_id: &str, child_run_id: &str) {
+        let state = self
+            .child_targets
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(child_run_id));
+        if let Some(state) = state {
+            if let (Some(parent_root), Some(wt_path), Some(branch)) = (
+                self.root(),
+                state.worktree_path.as_deref(),
+                state.branch_name.as_deref(),
+            ) {
+                remove_child_worktree(&parent_root, wt_path, branch);
+            }
+        }
+    }
+
     fn local_stage_output(
         &self,
         run_id: &str,
@@ -2311,7 +2643,7 @@ impl DaemonExecutor {
         {
             return SeatReviewOutcome::Aborted(CallOutcome::blocked("governance.denied"));
         }
-        let Some(cwd) = self.root() else {
+        let Some(cwd) = self.root_for(ctx.run_id) else {
             return SeatReviewOutcome::Aborted(CallOutcome::blocked("provider_turn.no_workspace"));
         };
         let Some(hub) = &self.hub else {
@@ -8193,6 +8525,7 @@ mod tests {
     }
     mod check_results;
     mod file_issue_run;
+    mod for_each_flows;
     mod full_cycle_tools;
     mod held_inherited_env;
     mod held_secret_write;

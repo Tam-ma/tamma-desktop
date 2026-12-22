@@ -426,12 +426,18 @@ impl RemoteWorkflowBrain {
             let require_contiguous = req.receipt.child_summaries.is_empty();
             crate::protocol::validate_outbound_items(items, require_contiguous)
                 .map_err(BrainClientError::Invalid)?;
+            crate::protocol::validate_outbound_for_each_flows(&req.receipt.child_summaries, items)
+                .map_err(BrainClientError::Invalid)?;
         }
         if let Some(calls) = req.receipt.calls.as_deref() {
             crate::protocol::validate_outbound_calls(calls).map_err(BrainClientError::Invalid)?;
         }
         if let Some(votes) = req.receipt.votes {
             crate::protocol::validate_outbound_votes(votes, req.receipt.result.as_deref())
+                .map_err(BrainClientError::Invalid)?;
+        }
+        if let Some(targets) = req.receipt.targets {
+            crate::protocol::validate_outbound_targets(targets)
                 .map_err(BrainClientError::Invalid)?;
         }
         if let Some(reason) = req.receipt.reason_code.as_deref() {
