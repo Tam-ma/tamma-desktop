@@ -174,6 +174,9 @@ struct AnswerInput<'a> {
     /// The computer or phone the answer came from.
     on_device: Option<String>,
     command_id: Option<&'a str>,
+    /// Person chat message id when the Orchestrator forwards the person's own chat reply
+    /// (`workflow.answer` with `person_message_id`); verified atomically inside the transaction.
+    person_message_id: Option<&'a str>,
     held: Option<&'a str>,
     receipt: Option<(&'static str, &'a Value)>,
     /// An approval only automation may give is checked against the person's policy in the
@@ -294,10 +297,16 @@ const MAX_STAGE_PAUSES: u32 = 3;
 /// How long a paused requirements step waits before it is tried again by itself.
 pub(crate) const STAGE_RETRY_MS: i64 = 5 * 60 * 1000;
 
-/// A fixed-text Tamma message in the project's thread (never request text or answers).
-fn thread_note(tx: &Connection, row: &RequirementsRunRow, text: &str, now: &str) -> Result<()> {
+/// A Tamma message in the project's thread. Returns its recorded `message_id` when the run
+/// narrates into the project's chat stream.
+fn thread_note(
+    tx: &Connection,
+    row: &RequirementsRunRow,
+    text: &str,
+    now: &str,
+) -> Result<Option<String>> {
     if !narrates_to_project(row) {
-        return Ok(());
+        return Ok(None);
     }
     let id = crate::orc::record_message(
         tx,
@@ -318,7 +327,40 @@ fn thread_note(tx: &Connection, row: &RequirementsRunRow, text: &str, now: &str)
             "kind": "requirements", "runId": row.run_id}),
     )
     .tag("projectId", &row.project_id)
-    .emit(tx)
+    .emit(tx)?;
+    Ok(Some(id))
+}
+
+fn current_document_sha256(data: &store::LocalData) -> Option<String> {
+    data.document
+        .as_deref()
+        .filter(|d| !d.trim().is_empty())
+        .map(|d| stages::sha256_hex(d.as_bytes()))
+}
+
+fn parse_orc_req_answer_fields(
+    choice: &str,
+    args: &Value,
+    note: Option<String>,
+) -> (Vec<Answer>, Option<String>, Option<String>) {
+    let answers: Vec<Answer> = args["answers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            let answer = a["answer"].as_str().filter(|t| !t.trim().is_empty())?;
+            Some(Answer {
+                question_id: a["question_id"].as_str()?.to_owned(),
+                answer: clip(answer, MAX_ANSWER_CHARS),
+            })
+        })
+        .collect();
+    let note = note.map(|n| clip(&n, MAX_ANSWER_CHARS));
+    let change = (choice == policy::CHOICE_CHANGE)
+        .then(|| note.clone())
+        .flatten();
+    let note = (choice != policy::CHOICE_CHANGE).then_some(note).flatten();
+    (answers, note, change)
 }
 
 /// Whether chat message `u` is the person's and reached a Tamma turn: the turn's reply (or its
@@ -436,7 +478,28 @@ pub(crate) fn release_held(
         json!({"waitId": wait.wait_id, "kind": wait.kind, "questions": wait.questions.len(),
                "automated": false, "askedBy": crate::orc::asks::BY}),
     )?;
-    thread_note(tx, &row, note, now)?;
+    let chat_note = if row.stage == APPROVE {
+        note.to_owned()
+    } else {
+        crate::orc::asks::format_wait_chat_note(note, wait, true)
+    };
+    let shown_msg_id = thread_note(tx, &row, &chat_note, now)?;
+    let doc_sha = (row.stage == APPROVE)
+        .then(|| {
+            store::data(tx, run_id)
+                .ok()
+                .and_then(|d| current_document_sha256(&d))
+        })
+        .flatten();
+    crate::orc::asks::record_wait_shown(
+        tx,
+        crate::orc::asks::REQUIREMENTS,
+        run_id,
+        &wait.wait_id,
+        &row.project_id,
+        shown_msg_id.as_deref(),
+        doc_sha.as_deref(),
+    )?;
     crate::engine::set_stage_waiting_on_person(
         tx,
         row.work_workflow_id.as_deref(),
@@ -1366,7 +1429,10 @@ impl Workflows {
                     ),
                 };
                 let now = self.now();
-                self.tx(|tx| thread_note(tx, row, &text, &now))?;
+                self.tx(|tx| {
+                    let _ = thread_note(tx, row, &text, &now)?;
+                    Ok(())
+                })?;
             }
         }
         Ok(())
@@ -1388,7 +1454,10 @@ impl Workflows {
         // nothing tries the step again by itself, so the chat says how to.
         let text = format!("{why}, so Tamma paused it. Press Continue to try it again.");
         let now = self.now();
-        self.tx(|tx| thread_note(tx, row, &text, &now))
+        self.tx(|tx| {
+            let _ = thread_note(tx, row, &text, &now)?;
+            Ok(())
+        })
     }
 
     /// The work run this requirements run belongs to, when there is one and it loads.
@@ -1969,14 +2038,35 @@ impl Workflows {
                         }
                         event(tx, "REQUIREMENTS.RUN.WAITING", &row, payload)?;
                         if !held {
-                            thread_note(tx, &row, &note, &now)?;
                             if !automated && !late {
+                                let chat_note = if row.stage == APPROVE {
+                                    note.clone()
+                                } else if let Some(wait_ref) = row.wait.as_ref() {
+                                    crate::orc::asks::format_wait_chat_note(&note, wait_ref, true)
+                                } else {
+                                    note.clone()
+                                };
+                                let shown_msg_id = thread_note(tx, &row, &chat_note, &now)?;
+                                let doc_sha = (row.stage == APPROVE)
+                                    .then(|| current_document_sha256(&data))
+                                    .flatten();
+                                crate::orc::asks::record_wait_shown(
+                                    tx,
+                                    crate::orc::asks::REQUIREMENTS,
+                                    &row.run_id,
+                                    &wait_id,
+                                    &row.project_id,
+                                    shown_msg_id.as_deref(),
+                                    doc_sha.as_deref(),
+                                )?;
                                 crate::engine::set_stage_waiting_on_person(
                                     tx,
                                     row.work_workflow_id.as_deref(),
                                     true,
                                     "requirements",
                                 )?;
+                            } else {
+                                let _ = thread_note(tx, &row, &note, &now)?;
                             }
                         }
                     }
@@ -2287,6 +2377,7 @@ impl Workflows {
                 by: "person",
                 on_device: self.device_of(principal),
                 command_id: p.command_id.as_deref(),
+                person_message_id: None,
                 held: None,
                 receipt: Some(("requirements.respond", &normalized)),
                 automated_only: false,
@@ -2323,33 +2414,19 @@ impl Workflows {
         note: Option<String>,
         by: &str,
     ) -> Result<Value> {
-        let answers: Vec<Answer> = args["answers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|a| {
-                let answer = a["answer"].as_str().filter(|t| !t.trim().is_empty())?;
-                Some(Answer {
-                    question_id: a["question_id"].as_str()?.to_owned(),
-                    answer: clip(answer, MAX_ANSWER_CHARS),
-                })
-            })
-            .collect();
-        let note = note.map(|n| clip(&n, MAX_ANSWER_CHARS));
-        let change = (choice == policy::CHOICE_CHANGE)
-            .then(|| note.clone())
-            .flatten();
+        let (answers, note, change) = parse_orc_req_answer_fields(choice, args, note);
         let (response, _) = self.requirements_answer(
             run_id,
             wait_id,
             AnswerInput {
                 choice,
                 answers,
-                note: (choice != policy::CHOICE_CHANGE).then_some(note).flatten(),
+                note,
                 change,
                 by,
                 on_device: None,
                 command_id: None,
+                person_message_id: None,
                 held: None,
                 receipt: None,
                 automated_only: true,
@@ -2357,6 +2434,41 @@ impl Workflows {
         )?;
         self.kick_requirements(run_id);
         Ok(response)
+    }
+
+    /// `workflow.answer` at a requirements wait forwarding the person's own chat reply
+    /// (`person_message_id`): verified atomically against `orc_messages` (and exact document
+    /// hash on approval) inside the answer transaction, recorded with `answeredBy: "person"`
+    /// and `messageId`.
+    pub(crate) fn requirements_answer_from_person_chat(
+        &self,
+        run_id: &str,
+        wait_id: &str,
+        choice: &str,
+        args: &Value,
+        note: Option<String>,
+        person_message_id: &str,
+    ) -> Result<(Value, String)> {
+        let (answers, note, change) = parse_orc_req_answer_fields(choice, args, note);
+        let (response, _, person_words) = self.requirements_answer_with_words(
+            run_id,
+            wait_id,
+            AnswerInput {
+                choice,
+                answers,
+                note,
+                change,
+                by: crate::orc::asks::PERSON,
+                on_device: None,
+                command_id: Some(person_message_id),
+                person_message_id: Some(person_message_id),
+                held: None,
+                receipt: None,
+                automated_only: false,
+            },
+        )?;
+        self.kick_requirements(run_id);
+        Ok((response, person_words.unwrap_or_default()))
     }
 
     /// Holds a fresh wait of the Orchestrator's run for the Orchestrator
@@ -2418,6 +2530,17 @@ impl Workflows {
         wait_id: &str,
         answer: AnswerInput<'_>,
     ) -> Result<(Value, bool)> {
+        let (response, replayed, _) =
+            self.requirements_answer_with_words(run_id, wait_id, answer)?;
+        Ok((response, replayed))
+    }
+
+    fn requirements_answer_with_words(
+        &self,
+        run_id: &str,
+        wait_id: &str,
+        answer: AnswerInput<'_>,
+    ) -> Result<(Value, bool, Option<String>)> {
         let AnswerInput {
             choice,
             answers,
@@ -2426,6 +2549,7 @@ impl Workflows {
             by,
             on_device,
             command_id,
+            person_message_id,
             held,
             receipt,
             automated_only,
@@ -2442,7 +2566,7 @@ impl Workflows {
                             prev = view(tx, &store::load(tx, stored_run_id)?)?;
                         }
                         prev["replayed"] = json!(true);
-                        return Ok((prev, true));
+                        return Ok((prev, true, None));
                     }
                     Some((scope, cid, digest))
                 }
@@ -2462,7 +2586,7 @@ impl Workflows {
                 if command_id.is_some() && row.choice_command_id.as_deref() == command_id {
                     let mut v = view(tx, &row)?;
                     v["replayed"] = json!(true);
-                    return Ok((v, true));
+                    return Ok((v, true, None));
                 }
                 return Err(WorkflowError::conflict(
                     "This question was already answered.",
@@ -2527,14 +2651,44 @@ impl Workflows {
                     "An answer names an unknown question.",
                 ));
             }
-            let count = answers.len() + usize::from(note.is_some());
+            let mut person_words = None;
+            if let Some(msg_id) = person_message_id {
+                let required_doc_sha = if row.stage == APPROVE && choice == policy::CHOICE_APPROVE {
+                    let sha = current_document_sha256(&data).ok_or_else(|| {
+                        WorkflowError::invalid(
+                            "The requirements document is missing, so it cannot be approved from chat.",
+                        )
+                    })?;
+                    Some(sha)
+                } else {
+                    None
+                };
+                person_words = Some(crate::orc::asks::verify_and_consume_person_reply(
+                    tx,
+                    crate::orc::asks::REQUIREMENTS,
+                    run_id,
+                    wait_id,
+                    &row.project_id,
+                    msg_id,
+                    required_doc_sha.as_deref(),
+                )?);
+            }
+            let effective_note = match (note, person_words.as_ref()) {
+                (Some(n), Some(pw)) if n.trim() != pw.trim() => {
+                    Some(clip(&format!("{n}\n(Person's exact words: {pw})"), MAX_ANSWER_CHARS))
+                }
+                (Some(n), _) => Some(n),
+                (None, Some(pw)) => Some(clip(pw, MAX_ANSWER_CHARS)),
+                (None, None) => None,
+            };
+            let count = answers.len() + usize::from(effective_note.is_some());
             if choice == policy::CHOICE_ANSWER
-                || (choice == "retry" && (!answers.is_empty() || note.is_some()))
+                || (choice == "retry" && (!answers.is_empty() || effective_note.is_some()))
             {
                 data.answers.push(AnswerRound {
                     round: row.round,
                     answers,
-                    note,
+                    note: effective_note,
                     ..AnswerRound::default()
                 });
             }
@@ -2565,13 +2719,12 @@ impl Workflows {
             crate::orc::asks::settled(tx, crate::orc::asks::REQUIREMENTS, run_id)?;
             store::save(tx, &row)?;
             store::save_data(tx, run_id, &data)?;
-            event(
-                tx,
-                "REQUIREMENTS.RUN.ANSWERED",
-                &row,
-                json!({"waitId": wait_id, "choice": choice, "answeredBy": by,
-                       "answeredOnDeviceId": on_device, "answers": count}),
-            )?;
+            let mut answered_payload = json!({"waitId": wait_id, "choice": choice, "answeredBy": by,
+                   "answeredOnDeviceId": on_device, "answers": count});
+            if let Some(msg_id) = person_message_id {
+                answered_payload["messageId"] = json!(msg_id);
+            }
+            event(tx, "REQUIREMENTS.RUN.ANSWERED", &row, answered_payload)?;
             if was_awaiting_person {
                 crate::engine::set_stage_waiting_on_person(
                     tx,
@@ -2584,7 +2737,7 @@ impl Workflows {
             if let Some((scope, cid, digest)) = receipt_entry {
                 receipt_store(tx, scope, cid, &digest, &response)?;
             }
-            Ok((response, false))
+            Ok((response, false, person_words))
         })
     }
 
@@ -3115,6 +3268,7 @@ impl Workflows {
                 by: "person",
                 on_device: author.device.clone(),
                 command_id: Some(message_id),
+                person_message_id: None,
                 held: None,
                 receipt: None,
                 automated_only: false,
@@ -3305,6 +3459,7 @@ impl Workflows {
                         by: "person",
                         on_device: self.device_of(principal),
                         command_id: Some(message_id),
+                        person_message_id: None,
                         held: Some(message_id),
                         receipt: None,
                         automated_only: false,

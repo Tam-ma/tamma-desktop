@@ -170,7 +170,7 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
 
     // The thread's history: every channel of the project's mailbox, newest kept first.
     let mut stmt = conn.prepare(
-        "SELECT channel, kind, body, state FROM orc_messages WHERE project_id = ?1
+        "SELECT message_id, channel, kind, body, state FROM orc_messages WHERE project_id = ?1
          ORDER BY seq DESC LIMIT ?2",
     )?;
     let history: Vec<String> = stmt
@@ -180,11 +180,12 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
-        .map(|(channel, kind, body, state)| {
+        .map(|(message_id, channel, kind, body, state)| {
             let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let mut line = body["text"]
                 .as_str()
@@ -217,6 +218,8 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
             };
             if kind == "start.proposal" && state != "recorded" {
                 format!("[{channel}/{kind} ({state})] {line}")
+            } else if channel == "chat" && kind == "user" && body["person"] == true {
+                format!("[{channel}/{kind} message_id={message_id}] {line}")
             } else {
                 format!("[{channel}/{kind}] {line}")
             }

@@ -1861,15 +1861,30 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
     assert_eq!(get(&wf, &run)["status"], "completed");
 
     let sent = brain.received.lock().unwrap().join("\n");
-    let events: Vec<String> = h
+    let all_events: Vec<String> = h
         .events
         .lock()
         .unwrap()
         .iter()
         .map(|e| format!("{} {} {:?}", e.event_type, e.payload, e.tags))
         .collect();
-    let events = events.join("\n");
+    let non_chat_events: Vec<String> = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e.event_type != "ORC.MESSAGE.APPENDED" && e.event_type != "ORC.MESSAGE.SUBMITTED"
+        })
+        .map(|e| format!("{} {} {:?}", e.event_type, e.payload, e.tags))
+        .collect();
+    let all_events = all_events.join("\n");
+    let non_chat_events = non_chat_events.join("\n");
     // Failure messages name the canary by position only: the payloads are never printed.
+    // The server and non-chat workflow events never see any of the canaries; main chat events
+    // (`ORC.MESSAGE.APPENDED` / `ORC.MESSAGE.SUBMITTED`) display the visible question, options,
+    // and submitted reply while scrubbing contact info (`sam@example.com`) and keeping the
+    // request and requirements document off all events.
     for (i, canary) in [
         "ZEBRA-REQUEST",
         "MANGO-ANSWER",
@@ -1877,7 +1892,7 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
         "export_service",
         "sam@example.com",
         "src/billing",
-        // The question's own wording and its options stay here too.
+        // The question's own wording and its options never leave this computer or non-chat events.
         "Should",
         "Change it",
     ]
@@ -1885,8 +1900,12 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
     .enumerate()
     {
         assert!(!sent.contains(canary), "canary #{i} reached the server");
-        if canary != "MANGO-ANSWER" {
-            assert!(!events.contains(canary), "canary #{i} reached an event");
+        assert!(
+            !non_chat_events.contains(canary),
+            "canary #{i} reached a non-chat event"
+        );
+        if matches!(canary, "ZEBRA-REQUEST" | "KIWI-DOC" | "sam@example.com") {
+            assert!(!all_events.contains(canary), "canary #{i} reached an event");
         }
     }
     // Only opaque ids for the thread, project and request.
@@ -6811,4 +6830,400 @@ fn workflow_not_available_halts_requirements_without_local_fallback_or_retry() {
         "Continue after release must advance the requirements run: {after_release} / {released}"
     );
     assert_eq!(after_release["engine"], "brain", "{after_release}");
+}
+
+/// Reproduces the benchmark v0.1.68 deadlock and verifies the full fix:
+/// 1. Dial 75, `REQUIREMENTS.RUN.WAITING` opens at round 1 (`kind: question`,
+///    `actionKey: orc.resolve.ambiguity`, `decision: human`, straight to person).
+/// 2. The main chat immediately receives the question text and choices (not only "Tamma has a
+///    question before planning (round 1).").
+/// 3. Without a verified person message id, `workflow.answer` is still refused (the Orchestrator
+///    never answers for the person).
+/// 4. `workflow.ask_person` on a question already with the person says so and names the open
+///    question instead of failing with "not waiting on the Orchestrator's decision".
+/// 5. When the person replies in chat after the question, the Orchestrator forwards their reply
+///    with `person_message_id` -> daemon verifies message exists, is from person, is in this
+///    project's chat, and was sent after the question -> records `answeredBy: "person"` with
+///    `messageId` and advances the run.
+/// 6. Pre-question, forged, wrong-project, and non-person message ids are rejected.
+/// 7. Hash-bound requirements approval (`stage: approve`) accepts a chat reply ONLY if sent
+///    strictly after that exact document version was shown.
+#[test]
+fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchestrator() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    set_dial(&wf, 75);
+
+    // Record an earlier person message BEFORE the requirements question opens (must never count
+    // as an answer to a later question).
+    tamma_says(&h, "Ready to help.", vec![]);
+    let pre_reply = person_says(&wf, "Hello, ready to start");
+    let pre_msg_id = pre_reply["message_id"].as_str().unwrap().to_owned();
+
+    // Start work as the Orchestrator (matching the benchmark run) -> requirements hits round 1
+    // `ask` wait straight to the person (decision: human).
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Which export format should we support?", "options": ["CSV", "PDF"]}]}),
+    );
+    let started = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Invoice export",
+                "brief": "Let people export invoices",
+                "input": {"original_request": "Let people export invoices"},
+                "requirements": {"origin": "chat", "request_id": "msg-1"}}),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(r["held_for"].is_null(), "{r}");
+
+    // 1. Main chat must immediately contain the question text and choices.
+    let chat_notes: Vec<String> = events(&h, "ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter(|e| e.payload["kind"] == "requirements")
+        .filter_map(|e| e.payload["text"].as_str().map(str::to_owned))
+        .collect();
+    let ask_note = chat_notes
+        .last()
+        .expect("requirements chat note appended to main chat");
+    assert!(
+        ask_note.contains("Which export format should we support?"),
+        "question text must appear in main chat immediately: {ask_note}"
+    );
+    assert!(
+        ask_note.contains("CSV") && ask_note.contains("PDF"),
+        "question options must appear in main chat immediately: {ask_note}"
+    );
+    assert!(
+        ask_note.contains("Choices:"),
+        "wait choices must appear in main chat immediately: {ask_note}"
+    );
+
+    let qid = r["wait"]["questions"][0]["id"].as_str().unwrap().to_owned();
+
+    // 2. Orchestrator calls `workflow.ask_person` while the question is ALREADY with the person:
+    //    must succeed with `already_with_person: true` and name the open question (NOT error).
+    let ask_res = wf
+        .workflow_ask_person(&json!({"workflow_id": work}))
+        .expect(
+            "workflow.ask_person on already-with-person question must inform instead of erroring",
+        );
+    assert_eq!(ask_res["already_with_person"], true, "{ask_res}");
+    assert!(
+        ask_res["open_questions"]
+            .to_string()
+            .contains("Which export format should we support?"),
+        "workflow.ask_person must name the open question: {ask_res}"
+    );
+
+    // 3. Without `person_message_id`, Orchestrator's `workflow.answer` MUST still be refused.
+    //    (Note: because `requirements` uses its flow sub-thread `wf-...`, person replies in main
+    //    chat `orc:proj` go straight to the Orchestrator turn, exactly as in the benchmark.)
+    tamma_says(
+        &h,
+        "Answering without citing message.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({
+                "workflow_id": work,
+                "choice": "answer",
+                "answers": [{"question_id": qid, "answer": "CSV"}]
+            }),
+        }],
+    );
+    tamma_says(&h, "Refused.", vec![]);
+    let no_msg_out = person_says(&wf, "CSV please");
+    assert_eq!(no_msg_out["tool_results"][0]["tool"], "workflow.answer");
+    assert_ne!(
+        no_msg_out["tool_results"][0]["status"], "completed",
+        "workflow.answer without person_message_id must still be refused: {no_msg_out}"
+    );
+    let reply_msg_id = no_msg_out["message_id"].as_str().unwrap().to_owned();
+    // Verify the Orchestrator prompt exposed `message_id` for the person's chat message.
+    assert!(
+        h.chat
+            .calls()
+            .iter()
+            .any(|c| c.prompt.contains(&format!("[message_id={reply_msg_id}]"))),
+        "Orchestrator prompt must surface the person's message_id"
+    );
+    assert!(
+        events(&h, "REQUIREMENTS.RUN.ANSWERED").is_empty(),
+        "no REQUIREMENTS.RUN.ANSWERED without verified person_message_id"
+    );
+
+    // Record a wrong-project person message and a non-person message to verify both are rejected.
+    tamma_says(&h, "Ack.", vec![]);
+    let other_proj_msg = wf
+        .orc_project_chat_from(
+            json!({"text": "CSV from other project", "project_id": "proj-other"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tamma_says(&h, "Ack.", vec![]);
+    let non_person_msg = wf
+        .orc_project_chat_from(
+            json!({"text": "CSV from agent", "project_id": "proj"}),
+            "agent:helper",
+            None,
+            false,
+        )
+        .unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 4. Test all invalid `person_message_id` cases (pre-question, forged, wrong-project,
+    //    non-person, blank): all MUST fail closed.
+    for (label, bad_id) in [
+        ("pre-question", pre_msg_id.as_str()),
+        ("forged", "msg-does-not-exist"),
+        ("wrong-project", other_proj_msg.as_str()),
+        ("non-person", non_person_msg.as_str()),
+        ("blank", "   "),
+    ] {
+        tamma_says(
+            &h,
+            "Trying bad id.",
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({
+                    "workflow_id": work,
+                    "choice": "answer",
+                    "answers": [{"question_id": qid, "answer": "CSV"}],
+                    "person_message_id": bad_id
+                }),
+            }],
+        );
+        tamma_says(&h, "Rejected.", vec![]);
+        let out = person_says(&wf, &format!("Please use CSV ({label})"));
+        assert_eq!(
+            out["tool_results"][0]["tool"], "workflow.answer",
+            "expected workflow.answer tool call for {label}: {out}"
+        );
+        assert_eq!(
+            out["tool_results"][0]["status"], "failed",
+            "workflow.answer with {label} person_message_id must be refused: {out}"
+        );
+    }
+
+    // 5. Orchestrator passes the verified `reply_msg_id` (sent by the person in this project's
+    //    chat AFTER the question opened): MUST succeed, record `answeredBy: "person"` + `messageId`,
+    //    and advance the run to `approve` (v1, with assumptions so approval is person-only).
+    model.push("write", write_with(&["CSV uses UTF-8 with header row"]));
+    tamma_says(
+        &h,
+        "Recording the person's CSV answer.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({
+                "workflow_id": work,
+                "choice": "answer",
+                "answers": [{"question_id": qid, "answer": "CSV only"}],
+                "person_message_id": reply_msg_id
+            }),
+        }],
+    );
+    tamma_says(&h, "Recorded your answer.", vec![]);
+    let ans_turn = person_says(&wf, "Yes, go ahead and do it now.");
+    let ans_res = &ans_turn["tool_results"][0];
+    assert_eq!(ans_res["status"], "completed", "{ans_turn}");
+    assert_eq!(ans_res["result"]["answered_by"], "person", "{ans_res}");
+    assert_eq!(ans_res["result"]["message_id"], reply_msg_id, "{ans_res}");
+    assert_eq!(
+        ans_res["result"]["person_words"], "CSV please",
+        "receipt must keep the person's exact words next to the recorded answer: {ans_res}"
+    );
+
+    let answered_evs = events(&h, "REQUIREMENTS.RUN.ANSWERED");
+    assert_eq!(answered_evs.len(), 1, "{answered_evs:?}");
+    assert_eq!(answered_evs[0].payload["answeredBy"], "person");
+    assert_eq!(answered_evs[0].payload["messageId"], reply_msg_id);
+
+    // 6. Run is now at `approve` (v1) with assumptions (person-only).
+    //    With a waker installed, `approve` starts held for the Orchestrator (who can revise or
+    //    release it via `workflow.ask_person`). While still held (not yet shown to the person),
+    //    even a fresh person message MUST NOT approve it (fail-closed).
+    let at_approve_v1_held = get(&wf, &run);
+    assert_eq!(
+        at_approve_v1_held["stage"], "approve",
+        "{at_approve_v1_held}"
+    );
+    assert_eq!(
+        at_approve_v1_held["held_for"], "orchestrator",
+        "{at_approve_v1_held}"
+    );
+    tamma_says(
+        &h,
+        "Trying to approve while still held.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({
+                "workflow_id": work,
+                "choice": "approve",
+                "person_message_id": reply_msg_id
+            }),
+        }],
+    );
+    tamma_says(&h, "Still held.", vec![]);
+    let while_held_chat = person_says(&wf, "Go ahead and approve");
+    assert_eq!(
+        while_held_chat["tool_results"][0]["status"], "failed",
+        "held approval not yet shown to person must fail closed: {while_held_chat}"
+    );
+
+    // Release v1 to the person via `workflow.ask_person` -> now shown with exact v1 document hash.
+    let rel_v1 = wf
+        .workflow_ask_person(&json!({"workflow_id": work}))
+        .unwrap();
+    assert_eq!(rel_v1["questions_given_to_person"], 1, "{rel_v1}");
+    let at_approve_v1 = get(&wf, &run);
+    assert_eq!(at_approve_v1["stage"], "approve", "{at_approve_v1}");
+    assert_eq!(at_approve_v1["waiting_for_you"], true, "{at_approve_v1}");
+
+    // Reusing `reply_msg_id` (both already consumed AND sent BEFORE v1 was shown) MUST fail!
+    tamma_says(
+        &h,
+        "Trying early message for approve.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({
+                "workflow_id": work,
+                "choice": "approve",
+                "person_message_id": reply_msg_id
+            }),
+        }],
+    );
+    tamma_says(&h, "Need fresh approval.", vec![]);
+    let v1_chat = person_says(&wf, "Looks good, please add UTF-8 BOM support too");
+    assert_eq!(
+        v1_chat["tool_results"][0]["status"], "failed",
+        "chat message sent before exact requirements version was shown must NOT approve it: {v1_chat}"
+    );
+    let v1_msg_id = v1_chat["message_id"].as_str().unwrap().to_owned();
+
+    // 7. Request a change on v1 -> writes v2 with a DIFFERENT document hash.
+    //    Release v2 to the person. `v1_msg_id` (sent after v1, BEFORE v2 was shown!) MUST NOT
+    //    be able to approve v2!
+    model.push(
+        "write",
+        write_with(&["CSV uses UTF-8 with BOM and header row"]),
+    );
+    let _ = wf
+        .requirements_respond(
+            json!({
+                "run_id": run,
+                "wait_id": at_approve_v1["wait"]["wait_id"],
+                "choice": "change",
+                "change": "Include UTF-8 BOM in the CSV"
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let rel_v2 = wf
+        .workflow_ask_person(&json!({"workflow_id": work}))
+        .unwrap();
+    assert_eq!(rel_v2["questions_given_to_person"], 1, "{rel_v2}");
+    let at_approve_v2 = get(&wf, &run);
+    assert_eq!(at_approve_v2["stage"], "approve", "{at_approve_v2}");
+    assert_eq!(at_approve_v2["waiting_for_you"], true, "{at_approve_v2}");
+
+    tamma_says(
+        &h,
+        "Trying v1 message to approve v2.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({
+                "workflow_id": work,
+                "choice": "approve",
+                "person_message_id": v1_msg_id
+            }),
+        }],
+    );
+    tamma_says(&h, "Cannot approve v2 with v1 message.", vec![]);
+    let v2_chat = person_says(&wf, "Yes, approve v2 with the BOM");
+    assert_eq!(
+        v2_chat["tool_results"][0]["status"], "failed",
+        "v1 chat message must NOT approve revised v2 document: {v2_chat}"
+    );
+    let v2_approve_msg_id = v2_chat["message_id"].as_str().unwrap().to_owned();
+
+    // 7b. An unrelated message sent AFTER v2 was shown ("ok, thanks", a question, or a negation)
+    //     MUST NOT be accepted as an approval of v2.
+    for (label, unrelated_text) in [
+        ("ok-thanks", "ok, thanks"),
+        ("question", "what else is left?"),
+        ("negation", "don't approve yet"),
+    ] {
+        tamma_says(&h, "Ack.", vec![]);
+        let unrelated_id = person_says(&wf, unrelated_text)["message_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        tamma_says(
+            &h,
+            "Trying unrelated message as approval.",
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({
+                    "workflow_id": work,
+                    "choice": "approve",
+                    "person_message_id": unrelated_id
+                }),
+            }],
+        );
+        tamma_says(&h, "Not an approval.", vec![]);
+        let res = person_says(&wf, &format!("Note for {label}"));
+        assert_eq!(
+            res["tool_results"][0]["status"], "failed",
+            "unrelated message ({label}: {unrelated_text:?}) must NOT approve requirements: {res}"
+        );
+    }
+
+    // 8. Person sent `v2_approve_msg_id` strictly AFTER v2 was shown ->
+    //    Orchestrator records it with `person_message_id` -> approval succeeds with answeredBy=person!
+    tamma_says(
+        &h,
+        "Recording your approval of v2.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({
+                "workflow_id": work,
+                "choice": "approve",
+                "person_message_id": v2_approve_msg_id
+            }),
+        }],
+    );
+    tamma_says(&h, "Approved.", vec![]);
+    let approved_turn = person_says(&wf, "Thanks");
+    let approved_res = &approved_turn["tool_results"][0];
+    assert_eq!(approved_res["status"], "completed", "{approved_turn}");
+    assert_eq!(
+        approved_res["result"]["answered_by"], "person",
+        "{approved_res}"
+    );
+    assert_eq!(
+        approved_res["result"]["message_id"], v2_approve_msg_id,
+        "{approved_res}"
+    );
+    assert_eq!(
+        approved_res["result"]["person_words"], "Yes, approve v2 with the BOM",
+        "approval receipt must keep the person's exact words: {approved_res}"
+    );
+
+    let final_state = get(&wf, &run);
+    assert_eq!(final_state["status"], "completed", "{final_state}");
 }

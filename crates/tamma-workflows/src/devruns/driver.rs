@@ -1034,11 +1034,11 @@ fn narrates_to_project(row: &DevRunRow) -> bool {
         || row.thread_id.starts_with("wf-")
 }
 
-/// A fixed-text Tamma message in the project's thread (never the bug report, the task or a
-/// document).
-fn thread_note(tx: &Connection, row: &DevRunRow, text: &str, now: &str) -> Result<()> {
+/// A Tamma message in the project's thread. Returns its recorded `message_id` when the run
+/// narrates into the project's chat stream.
+fn thread_note(tx: &Connection, row: &DevRunRow, text: &str, now: &str) -> Result<Option<String>> {
     if !narrates_to_project(row) {
-        return Ok(());
+        return Ok(None);
     }
     let id = crate::orc::record_message(
         tx,
@@ -1059,7 +1059,8 @@ fn thread_note(tx: &Connection, row: &DevRunRow, text: &str, now: &str) -> Resul
             "kind": "devrun", "runId": row.run_id}),
     )
     .tag("projectId", &row.project_id)
-    .emit(tx)
+    .emit(tx)?;
+    Ok(Some(id))
 }
 
 fn wire_context(conn: &Connection, row: &DevRunRow) -> Result<RunContext> {
@@ -4062,11 +4063,23 @@ impl Workflows {
                 &r,
                 json!({"waitId": wait_id, "reasonCode": shell::CANNOT_RUN_COMMANDS, "questions": 0}),
             )?;
-            thread_note(
+            let chat_note = match r.wait.as_ref() {
+                Some(wait_ref) => crate::orc::asks::format_wait_chat_note(
+                    "The agent cannot run commands: its shell keeps refusing every command, whatever it runs. Tamma stopped instead of retrying; the card shows the error it saw.",
+                    wait_ref,
+                    false,
+                ),
+                None => "The agent cannot run commands: its shell keeps refusing every command, whatever it runs. Tamma stopped instead of retrying; the card shows the error it saw.".to_owned(),
+            };
+            let shown_msg_id = thread_note(tx, &r, &chat_note, &now)?;
+            crate::orc::asks::record_wait_shown(
                 tx,
-                &r,
-                "The agent cannot run commands: its shell keeps refusing every command, whatever it runs. Tamma stopped instead of retrying; the card shows the error it saw.",
-                &now,
+                crate::orc::asks::DEVRUN,
+                &r.run_id,
+                &wait_id,
+                &r.project_id,
+                shown_msg_id.as_deref(),
+                None,
             )?;
             Ok(None)
         })
@@ -4122,13 +4135,22 @@ impl Workflows {
                 &r,
                 json!({"waitId": wait_id, "reasonCode": BASE_VERIFY_UNAVAILABLE, "questions": 0}),
             )?;
-            thread_note(
+            let headline = format!(
+                "Existing tracked test(s) were edited, but Tamma could not run them against the base implementation to verify the behaviour change ({reason}). Tamma refused and restored the existing test(s) and is waiting on your decision."
+            );
+            let chat_note = match r.wait.as_ref() {
+                Some(wait_ref) => crate::orc::asks::format_wait_chat_note(&headline, wait_ref, false),
+                None => headline,
+            };
+            let shown_msg_id = thread_note(tx, &r, &chat_note, &now)?;
+            crate::orc::asks::record_wait_shown(
                 tx,
-                &r,
-                &format!(
-                    "Existing tracked test(s) were edited, but Tamma could not run them against the base implementation to verify the behaviour change ({reason}). Tamma refused and restored the existing test(s) and is waiting on your decision."
-                ),
-                &now,
+                crate::orc::asks::DEVRUN,
+                &r.run_id,
+                &wait_id,
+                &r.project_id,
+                shown_msg_id.as_deref(),
+                None,
             )?;
             Ok(None)
         })
@@ -6477,7 +6499,34 @@ impl Workflows {
                         }
                         devrun_event(tx, "DEVRUN.RUN.WAITING", &row, payload)?;
                         if !held {
-                            thread_note(tx, &row, note, &now)?;
+                            if handoff {
+                                let _ = thread_note(tx, &row, note, &now)?;
+                            } else if let Some(wait_ref) = row.wait.as_ref() {
+                                let include_body = !matches!(
+                                    reason.as_deref(),
+                                    Some(shell::CANNOT_RUN_COMMANDS | coding::RED_TESTS_EDITED)
+                                );
+                                let chat_note = crate::orc::asks::format_wait_chat_note(
+                                    note,
+                                    wait_ref,
+                                    include_body,
+                                );
+                                let shown_msg_id = thread_note(tx, &row, &chat_note, &now)?;
+                                let approval_key = super::file_issue::is_approval_wait(wait_ref)
+                                    .then_some(data.facts.file_issue_asked.as_deref())
+                                    .flatten();
+                                crate::orc::asks::record_wait_shown(
+                                    tx,
+                                    crate::orc::asks::DEVRUN,
+                                    &row.run_id,
+                                    &wait_id,
+                                    &row.project_id,
+                                    shown_msg_id.as_deref(),
+                                    approval_key,
+                                )?;
+                            } else {
+                                let _ = thread_note(tx, &row, note, &now)?;
+                            }
                         }
                     } else if recovered {
                         // Back on the same wait after a failed call: said again, no new note.
@@ -6796,12 +6845,46 @@ impl Workflows {
     /// An answer at a wait, recorded as given `by` the person or, through `workflow.answer`,
     /// the Orchestrator ([`crate::orc::asks`]). Any answer ends a hold on the wait.
     pub(crate) fn devruns_answer(&self, raw: Value, principal: &str, by: &str) -> Result<Value> {
+        let (v, _) = self.devruns_answer_inner(raw, principal, by, None)?;
+        Ok(v)
+    }
+
+    /// `workflow.answer` at a devrun wait forwarding the person's own chat reply
+    /// (`person_message_id`): verified atomically against `orc_messages` inside the answer
+    /// transaction, recorded with `answeredBy: "person"` and `messageId`, and returns the
+    /// person's exact words for the local audit receipt.
+    pub(crate) fn devruns_answer_from_person_chat(
+        &self,
+        raw: Value,
+        principal: &str,
+        person_message_id: &str,
+    ) -> Result<(Value, String)> {
+        let (v, words) = self.devruns_answer_inner(
+            raw,
+            principal,
+            crate::orc::asks::PERSON,
+            Some(person_message_id),
+        )?;
+        Ok((v, words.unwrap_or_default()))
+    }
+
+    fn devruns_answer_inner(
+        &self,
+        raw: Value,
+        principal: &str,
+        by: &str,
+        person_message_id: Option<&str>,
+    ) -> Result<(Value, Option<String>)> {
         let normalized = raw.clone();
         let p: RespondParams = parse(raw)?;
         let choice = p.choice.trim().to_ascii_lowercase();
         let now_ms = self.now_ms();
-        let on_device = self.device_of(principal);
-        let (response, replayed, cancel_root) = self.tx(|tx| {
+        let on_device = if person_message_id.is_some() {
+            None
+        } else {
+            self.device_of(principal)
+        };
+        let (response, replayed, cancel_root, person_words) = self.tx(|tx| {
             let receipt_entry = match &p.command_id {
                 Some(cid) => {
                     let (digest, previous) =
@@ -6815,7 +6898,7 @@ impl Workflows {
                         // "Stop" at a stop wait saves the answer, then cancels: a cancel that
                         // did not land (it failed, or the daemon stopped in between) runs again.
                         let cancel_root = stop_not_cancelled(tx, &p.run_id, cid, &choice)?;
-                        return Ok((prev, true, cancel_root));
+                        return Ok((prev, true, cancel_root, None));
                     }
                     Some((cid.as_str(), digest))
                 }
@@ -6829,7 +6912,7 @@ impl Workflows {
                 if p.command_id.is_some() && row.choice_command_id == p.command_id {
                     let mut v = view(tx, &row)?;
                     v["replayed"] = json!(true);
-                    return Ok((v, true, None));
+                    return Ok((v, true, None, None));
                 }
                 return Err(WorkflowError::conflict("This was already answered."));
             }
@@ -6900,14 +6983,50 @@ impl Workflows {
             if choice == debug::CHOICE_ANSWER && answers.is_empty() && note.is_none() {
                 return Err(WorkflowError::invalid("Answer at least one question."));
             }
-            let count = answers.len() + usize::from(note.is_some());
-            let forwarded_answer = note
+            let mut person_words = None;
+            if let Some(msg_id) = person_message_id {
+                let required_key = if super::file_issue::is_approval_wait(&wait)
+                    && choice == super::file_issue::CHOICE_APPROVE
+                {
+                    let key = store::data(tx, &p.run_id)?
+                        .facts
+                        .file_issue_asked
+                        .filter(|k| !k.is_empty())
+                        .ok_or_else(|| {
+                            WorkflowError::invalid(
+                                "The pending issue filing details are missing, so it cannot be approved from chat.",
+                            )
+                        })?;
+                    Some(key)
+                } else {
+                    None
+                };
+                person_words = Some(crate::orc::asks::verify_and_consume_person_reply(
+                    tx,
+                    crate::orc::asks::DEVRUN,
+                    &p.run_id,
+                    &p.wait_id,
+                    &row.project_id,
+                    msg_id,
+                    required_key.as_deref(),
+                )?);
+            }
+            let effective_note = match (note, person_words.as_ref()) {
+                (Some(n), Some(pw)) if n.trim() != pw.trim() => {
+                    Some(clip(&format!("{n}\n(Person's exact words: {pw})"), MAX_ANSWER_CHARS))
+                }
+                (Some(n), _) => Some(n),
+                (None, Some(pw)) => Some(clip(pw, MAX_ANSWER_CHARS)),
+                (None, None) => None,
+            };
+            let count = answers.len() + usize::from(effective_note.is_some());
+            let forwarded_answer = effective_note
                 .clone()
                 .or_else(|| (!answers.is_empty()).then(|| answers.join("\n")));
             if count > 0 {
                 let mut d = store::data(tx, &p.run_id)?;
                 d.facts.answers.extend(answers);
-                if let Some(n) = note {
+                if let Some(n) = effective_note {
                     d.facts.answers.push(n);
                 }
                 store::save_facts(tx, &p.run_id, &d.facts)?;
@@ -6929,7 +7048,10 @@ impl Workflows {
             );
             let mut cancel_root = None;
             row.choice_at_ms = Some(now_ms);
-            row.choice_command_id.clone_from(&p.command_id);
+            row.choice_command_id = p
+                .command_id
+                .clone()
+                .or_else(|| person_message_id.map(str::to_owned));
             row.answered_by = Some(by.into());
             row.answered_on_device_id.clone_from(&on_device);
             row.updated_at_ms = now_ms;
@@ -6977,13 +7099,17 @@ impl Workflows {
                 }
             }
             store::save(tx, &row)?;
-            devrun_event(tx, "DEVRUN.RUN.ANSWERED", &row, json!({"waitId": p.wait_id, "choice": choice, "answeredBy": by, "answeredOnDeviceId": on_device, "answers": count}))?;
+            let mut answered_payload = json!({"waitId": p.wait_id, "choice": choice, "answeredBy": by, "answeredOnDeviceId": on_device, "answers": count});
+            if let Some(msg_id) = person_message_id {
+                answered_payload["messageId"] = json!(msg_id);
+            }
+            devrun_event(tx, "DEVRUN.RUN.ANSWERED", &row, answered_payload)?;
             self.sync_work_sub_thread(tx, &row)?;
             let response = view(tx, &row)?;
             if let Some((cid, digest)) = receipt_entry {
                 receipt_store(tx, "devruns.respond", cid, &digest, &response)?;
             }
-            Ok((response, false, cancel_root))
+            Ok((response, false, cancel_root, person_words))
         })?;
         if let Some(root) = cancel_root {
             self.devrun_cancel_run(&root, by, false, true)?;
@@ -6993,14 +7119,14 @@ impl Workflows {
             if replayed {
                 v["replayed"] = json!(true);
             }
-            return Ok(v);
+            return Ok((v, person_words));
         }
         if replayed {
-            return Ok(response);
+            return Ok((response, person_words));
         }
         self.kick_devrun(&p.run_id);
         if self.has_kicker() {
-            return Ok(response);
+            return Ok((response, person_words));
         }
         let latest = self.read(|c| view(c, &store::load(c, &p.run_id)?))?;
         if let Some(cid) = &p.command_id {
@@ -7012,7 +7138,7 @@ impl Workflows {
                 Ok(())
             })?;
         }
-        Ok(latest)
+        Ok((latest, person_words))
     }
 
     /// Holds a fresh wait of the Orchestrator's run for the Orchestrator
@@ -7112,7 +7238,28 @@ impl Workflows {
             &row,
             json!({"waitId": wait.wait_id, "reasonCode": wait.reason_code, "questions": wait.questions.len(), "askedBy": crate::orc::asks::BY}),
         )?;
-        thread_note(tx, &row, note, now)?;
+        let include_body = !matches!(
+            wait.reason_code.as_deref(),
+            Some(shell::CANNOT_RUN_COMMANDS | coding::RED_TESTS_EDITED)
+        );
+        let chat_note = crate::orc::asks::format_wait_chat_note(note, wait, include_body);
+        let shown_msg_id = thread_note(tx, &row, &chat_note, now)?;
+        let approval_key = super::file_issue::is_approval_wait(wait)
+            .then(|| {
+                store::data(tx, run_id)
+                    .ok()
+                    .and_then(|d| d.facts.file_issue_asked)
+            })
+            .flatten();
+        crate::orc::asks::record_wait_shown(
+            tx,
+            crate::orc::asks::DEVRUN,
+            run_id,
+            &wait.wait_id,
+            &row.project_id,
+            shown_msg_id.as_deref(),
+            approval_key.as_deref(),
+        )?;
         self.sync_work_sub_thread(tx, &row)?;
         Ok(true)
     }

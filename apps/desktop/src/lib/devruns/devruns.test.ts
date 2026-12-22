@@ -166,9 +166,19 @@ describe("devruns store", () => {
     await devruns.connected("store:2");
     expect(sent.filter((o) => o.op === "devruns_resume")).toEqual([
       { op: "devruns_resume" },
-      { op: "devruns_resume", project_id: "shop", thread_id: "orc:shop" },
+      { op: "devruns_resume", project_id: "shop" },
       { op: "devruns_resume" },
     ]);
+  });
+
+  it("includes runs on flow sub-threads (wf-... or own run_id) in the project thread", async () => {
+    vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
+    const flowThread = { ...hunt, run_id: "dbg-flow", thread_id: "wf-01a29de0-9999", work_workflow_id: "wf-01a29de0-9999" };
+    const ownThread = { ...coding, run_id: "cod-own", thread_id: "cod-own" };
+    const other = { ...hunt, run_id: "dbg-other", thread_id: "orc:elsewhere" };
+    fake([flowThread, ownThread, other]);
+    await devruns.refresh();
+    expect(devruns.inProject("shop", NOW).map((r) => r.runId)).toEqual(["dbg-flow", "cod-own"]);
   });
 
   it("never lets many ended runs push an open run out of the list", async () => {

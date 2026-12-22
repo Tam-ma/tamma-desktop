@@ -994,13 +994,13 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "workflow.answer",
         Some("platform-task:workflow.control"),
         "mutation",
-        "Answer a question one of your runs waits on, as yourself: a coding or debugging run's question (the same result again, a debugging question), the requirements questions or their approval, or the card of a run that stopped. Args: workflow_id; optional run_id; choice (one of the choices the wake-up lists; request_revision or reject for a stopped run); answers [{question_id, answer}] and/or note (your guidance in your own words). The run goes on at once. Approvals only the person may give (governance, pushes and merges above the autonomy dial, peer messages) are never answered here.",
+        "Answer a question one of your runs waits on, as yourself or by forwarding the person's own chat reply: a coding or debugging run's question, the requirements questions or their approval, or the card of a run that stopped. Args: workflow_id; optional run_id; choice (one of the wait's choices; request_revision or reject for a stopped run); answers [{question_id, answer}] and/or note (your guidance, or the person's answer); optional person_message_id (when forwarding a reply the person sent in chat after the question or exact document version was shown — pass their message_id so it is recorded as answered by the person alongside their exact words). Only pass person_message_id when that message clearly and directly answers the open question or explicitly approves the plan/action; never cite an unrelated message (such as 'ok, thanks', a greeting, or an answer to another question). When the message does not clearly answer the question, ask the person again instead of calling workflow.answer. Without person_message_id, decisions kept for the person are refused. Approvals only the person may give (governance, pushes and merges above the autonomy dial, peer messages) are never answered here.",
     ),
     (
         "workflow.ask_person",
         Some("platform-task:workflow.control"),
         "mutation",
-        "Give the person a question you cannot settle: the not-done question of a run held for your decision (its escalation says decides: orchestrator), or any question of the run held for you. Args: workflow_id; optional retry_recommended (false when you found that checking again or another repair round cannot make the check pass) and diagnosis (why, in one or two plain sentences, shown on the person's card). With retry_recommended false the card does not recommend Check again.",
+        "Give the person a question you cannot settle: the not-done question of a run held for your decision (its escalation says decides: orchestrator), or any question of the run held for you. If the question is already with the person, it says so and names the open question. Args: workflow_id; optional retry_recommended (false when you found that checking again or another repair round cannot make the check pass) and diagnosis (why, in one or two plain sentences, shown on the person's card). With retry_recommended false the card does not recommend Check again.",
     ),
     (
         "schedule.run_now",
@@ -2432,6 +2432,7 @@ impl Workflows {
             project,
             text,
             speaker,
+            message_id,
             root,
             hint,
             run_id,
@@ -2544,7 +2545,15 @@ impl Workflows {
             let context_chars = out.chars().count();
             let reading = subthreads::reading(c, project, budget.saturating_sub(context_chars))?;
             out.push_str(&reading.text);
-            out.push_str(&format!("{speaker}: {text}\n"));
+            if speaker == "User" {
+                if let Some(mid) = message_id.filter(|s| !s.is_empty()) {
+                    out.push_str(&format!("{speaker} [message_id={mid}]: {text}\n"));
+                } else {
+                    out.push_str(&format!("{speaker}: {text}\n"));
+                }
+            } else {
+                out.push_str(&format!("{speaker}: {text}\n"));
+            }
             let commands = serde_json::from_value(configured["confirmed_commands"].clone()).unwrap_or_default();
             Ok(OrcPrompt { text: out, policy: tamma_providers::approvals::ReadPolicy { dial, commands, worktree_edits: false, own_scope, net, memory, ..Default::default() }, reading, context_chars })
         })
@@ -4241,6 +4250,7 @@ impl Workflows {
             project: &project,
             text: &text,
             speaker: t.speaker,
+            message_id: (t.speaker == "User").then_some(t.message_id),
             root: root.as_ref(),
             hint: hint.unwrap_or(intent::FlowHint::Baseline),
             run_id: run_id.as_deref(),
@@ -4924,6 +4934,9 @@ struct OrcPromptInput<'a> {
     /// The message the turn answers, and how the prompt introduces it.
     text: &'a str,
     speaker: &'a str,
+    /// Present for person chat turns so the Orchestrator can pass `person_message_id` to
+    /// `workflow.answer` when forwarding the person's reply to an open question.
+    message_id: Option<&'a str>,
     root: Option<&'a (String, String)>,
     hint: intent::FlowHint,
     run_id: Option<&'a str>,
