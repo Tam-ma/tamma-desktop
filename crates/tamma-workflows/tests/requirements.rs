@@ -7020,6 +7020,48 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
         );
     }
 
+    // 4b. `choice: "proceed"` (skip questions with assumptions) stays card-only even with a
+    //     valid post-question `person_message_id`, and pure-courtesy `"ok, thanks"` cannot
+    //     fabricate an answer either.
+    tamma_says(
+        &h,
+        "Trying proceed via chat.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({
+                "workflow_id": work,
+                "choice": "proceed",
+                "person_message_id": reply_msg_id
+            }),
+        }],
+    );
+    tamma_says(&h, "Proceed stays on the card.", vec![]);
+    let proceed_res = person_says(&wf, "ok, thanks");
+    assert_eq!(
+        proceed_res["tool_results"][0]["status"], "failed",
+        "proceed must remain card-only even with valid person_message_id: {proceed_res}"
+    );
+    let courtesy_msg_id = proceed_res["message_id"].as_str().unwrap().to_owned();
+    tamma_says(
+        &h,
+        "Trying courtesy message as answer.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({
+                "workflow_id": work,
+                "choice": "answer",
+                "answers": [{"question_id": qid, "answer": "CSV"}],
+                "person_message_id": courtesy_msg_id
+            }),
+        }],
+    );
+    tamma_says(&h, "Courtesy is not an answer.", vec![]);
+    let courtesy_res = person_says(&wf, "Please confirm CSV");
+    assert_eq!(
+        courtesy_res["tool_results"][0]["status"], "failed",
+        "pure courtesy message must not authorize an answer: {courtesy_res}"
+    );
+
     // 5. Orchestrator passes the verified `reply_msg_id` (sent by the person in this project's
     //    chat AFTER the question opened): MUST succeed, record `answeredBy: "person"` + `messageId`,
     //    and advance the run to `approve` (v1, with assumptions so approval is person-only).
@@ -7154,19 +7196,23 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
         }],
     );
     tamma_says(&h, "Cannot approve v2 with v1 message.", vec![]);
-    let v2_chat = person_says(&wf, "Yes, approve v2 with the BOM");
+    let v2_chat = person_says(&wf, "Yes, approve these requirements");
     assert_eq!(
         v2_chat["tool_results"][0]["status"], "failed",
         "v1 chat message must NOT approve revised v2 document: {v2_chat}"
     );
     let v2_approve_msg_id = v2_chat["message_id"].as_str().unwrap().to_owned();
 
-    // 7b. An unrelated message sent AFTER v2 was shown ("ok, thanks", a question, or a negation)
+    // 7b. Unrelated, negative, cross-action, or ambiguous messages sent AFTER v2 was shown
     //     MUST NOT be accepted as an approval of v2.
     for (label, unrelated_text) in [
         ("ok-thanks", "ok, thanks"),
         ("question", "what else is left?"),
         ("negation", "don't approve yet"),
+        ("never-approved", "I never approved this"),
+        ("who-approved", "Who approved this"),
+        ("other-proposal", "I approve the other proposal"),
+        ("cross-action-file-issue", "file the issue"),
     ] {
         tamma_says(&h, "Ack.", vec![]);
         let unrelated_id = person_says(&wf, unrelated_text)["message_id"]
@@ -7220,8 +7266,25 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
         "{approved_res}"
     );
     assert_eq!(
-        approved_res["result"]["person_words"], "Yes, approve v2 with the BOM",
+        approved_res["result"]["person_words"], "Yes, approve these requirements",
         "approval receipt must keep the person's exact words: {approved_res}"
+    );
+
+    // Verify independent local audit record preserves exact unmodified words alongside decision.
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let audit_raw: String = db
+        .query_row(
+            "SELECT response FROM receipts WHERE scope = 'inputs.kept.orc.used_person_reply' AND command_id = ?1",
+            [&v2_approve_msg_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let audit: Value = serde_json::from_str(&audit_raw).unwrap();
+    assert_eq!(audit["choice"], "approve", "{audit}");
+    assert_eq!(audit["message_id"], v2_approve_msg_id, "{audit}");
+    assert_eq!(
+        audit["person_words"], "Yes, approve these requirements",
+        "{audit}"
     );
 
     let final_state = get(&wf, &run);

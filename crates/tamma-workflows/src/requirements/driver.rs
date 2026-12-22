@@ -484,22 +484,24 @@ pub(crate) fn release_held(
         crate::orc::asks::format_wait_chat_note(note, wait, true)
     };
     let shown_msg_id = thread_note(tx, &row, &chat_note, now)?;
-    let doc_sha = (row.stage == APPROVE)
-        .then(|| {
-            store::data(tx, run_id)
-                .ok()
-                .and_then(|d| current_document_sha256(&d))
-        })
-        .flatten();
-    crate::orc::asks::record_wait_shown(
-        tx,
-        crate::orc::asks::REQUIREMENTS,
-        run_id,
-        &wait.wait_id,
-        &row.project_id,
-        shown_msg_id.as_deref(),
-        doc_sha.as_deref(),
-    )?;
+    if let Some(mid) = shown_msg_id.as_deref() {
+        let doc_sha = (row.stage == APPROVE)
+            .then(|| {
+                store::data(tx, run_id)
+                    .ok()
+                    .and_then(|d| current_document_sha256(&d))
+            })
+            .flatten();
+        crate::orc::asks::record_wait_shown(
+            tx,
+            crate::orc::asks::REQUIREMENTS,
+            run_id,
+            &wait.wait_id,
+            &row.project_id,
+            mid,
+            doc_sha.as_deref(),
+        )?;
+    }
     crate::engine::set_stage_waiting_on_person(
         tx,
         row.work_workflow_id.as_deref(),
@@ -2047,18 +2049,20 @@ impl Workflows {
                                     note.clone()
                                 };
                                 let shown_msg_id = thread_note(tx, &row, &chat_note, &now)?;
-                                let doc_sha = (row.stage == APPROVE)
-                                    .then(|| current_document_sha256(&data))
-                                    .flatten();
-                                crate::orc::asks::record_wait_shown(
-                                    tx,
-                                    crate::orc::asks::REQUIREMENTS,
-                                    &row.run_id,
-                                    &wait_id,
-                                    &row.project_id,
-                                    shown_msg_id.as_deref(),
-                                    doc_sha.as_deref(),
-                                )?;
+                                if let Some(mid) = shown_msg_id.as_deref() {
+                                    let doc_sha = (row.stage == APPROVE)
+                                        .then(|| current_document_sha256(&data))
+                                        .flatten();
+                                    crate::orc::asks::record_wait_shown(
+                                        tx,
+                                        crate::orc::asks::REQUIREMENTS,
+                                        &row.run_id,
+                                        &wait_id,
+                                        &row.project_id,
+                                        mid,
+                                        doc_sha.as_deref(),
+                                    )?;
+                                }
                                 crate::engine::set_stage_waiting_on_person(
                                     tx,
                                     row.work_workflow_id.as_deref(),
@@ -2601,9 +2605,9 @@ impl Workflows {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
             let mut data = store::data(tx, run_id)?;
-            if automated_only && choice == policy::CHOICE_PROCEED {
+            if (automated_only || person_message_id.is_some()) && choice == policy::CHOICE_PROCEED {
                 return Err(WorkflowError::invalid(
-                    "Only the person can skip the requirements questions.",
+                    "Only the person can skip the requirements questions on the card.",
                 ));
             }
             if automated_only && choice == policy::CHOICE_APPROVE {
@@ -2653,42 +2657,49 @@ impl Workflows {
             }
             let mut person_words = None;
             if let Some(msg_id) = person_message_id {
-                let required_doc_sha = if row.stage == APPROVE && choice == policy::CHOICE_APPROVE {
-                    let sha = current_document_sha256(&data).ok_or_else(|| {
-                        WorkflowError::invalid(
-                            "The requirements document is missing, so it cannot be approved from chat.",
-                        )
-                    })?;
-                    Some(sha)
-                } else {
-                    None
-                };
+                let (intent, required_doc_sha) =
+                    if row.stage == APPROVE && choice == policy::CHOICE_APPROVE {
+                        let sha = current_document_sha256(&data).ok_or_else(|| {
+                            WorkflowError::invalid(
+                                "The requirements document is missing, so it cannot be approved from chat.",
+                            )
+                        })?;
+                        (crate::orc::asks::PersonReplyIntent::RequirementsApprove, Some(sha))
+                    } else {
+                        (crate::orc::asks::PersonReplyIntent::Answer, None)
+                    };
                 person_words = Some(crate::orc::asks::verify_and_consume_person_reply(
                     tx,
                     crate::orc::asks::REQUIREMENTS,
                     run_id,
                     wait_id,
+                    &choice,
                     &row.project_id,
                     msg_id,
+                    intent,
                     required_doc_sha.as_deref(),
                 )?);
-            }
-            let effective_note = match (note, person_words.as_ref()) {
-                (Some(n), Some(pw)) if n.trim() != pw.trim() => {
-                    Some(clip(&format!("{n}\n(Person's exact words: {pw})"), MAX_ANSWER_CHARS))
+            } else if by == crate::orc::asks::PERSON {
+                if let Some(cid) = command_id {
+                    crate::orc::asks::consume_person_message_if_chat(
+                        tx,
+                        crate::orc::asks::REQUIREMENTS,
+                        run_id,
+                        wait_id,
+                        &choice,
+                        &row.project_id,
+                        cid,
+                    )?;
                 }
-                (Some(n), _) => Some(n),
-                (None, Some(pw)) => Some(clip(pw, MAX_ANSWER_CHARS)),
-                (None, None) => None,
-            };
-            let count = answers.len() + usize::from(effective_note.is_some());
+            }
+            let count = answers.len() + usize::from(note.is_some());
             if choice == policy::CHOICE_ANSWER
-                || (choice == "retry" && (!answers.is_empty() || effective_note.is_some()))
+                || (choice == "retry" && (!answers.is_empty() || note.is_some()))
             {
                 data.answers.push(AnswerRound {
                     round: row.round,
                     answers,
-                    note: effective_note,
+                    note,
                     ..AnswerRound::default()
                 });
             }

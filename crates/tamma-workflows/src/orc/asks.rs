@@ -405,34 +405,31 @@ pub(crate) fn format_wait_chat_note(
 }
 
 /// Records the `orc_messages` sequence at which `(kind, id, wait_id)` (and, for hash-bound
-/// approvals, its exact `document_sha256` / approval key) became visible to the person.
+/// approvals, its exact `document_sha256` / approval key) became visibly shown in `project_id`'s
+/// main chat (`shown_message_id`). Never fabricates a shown record when no message was posted.
 pub(crate) fn record_wait_shown(
     tx: &Connection,
     kind: &str,
     id: &str,
     wait_id: &str,
     project_id: &str,
-    shown_message_id: Option<&str>,
+    shown_message_id: &str,
     document_sha256: Option<&str>,
 ) -> Result<()> {
-    let shown_seq: i64 = match shown_message_id {
-        Some(mid) => tx
-            .query_row(
-                "SELECT seq FROM orc_messages WHERE message_id = ?1",
-                [mid],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0),
-        None => tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM orc_messages WHERE project_id = ?1",
-            [project_id],
+    let Some(shown_seq): Option<i64> = tx
+        .query_row(
+            "SELECT seq FROM orc_messages WHERE message_id = ?1 AND project_id = ?2",
+            params![shown_message_id, project_id],
             |r| r.get(0),
-        )?,
+        )
+        .optional()?
+    else {
+        return Ok(());
     };
     let mut entry = json!({
         "wait_id": wait_id,
         "project_id": project_id,
+        "shown_message_id": shown_message_id,
         "shown_seq": shown_seq,
     });
     if let Some(sha) = document_sha256.filter(|s| !s.is_empty()) {
@@ -441,101 +438,293 @@ pub(crate) fn record_wait_shown(
     crate::inputs::keep(tx, SHOWN_SCOPE, &key(kind, id), &entry)
 }
 
-/// Whether a person's chat message explicitly approves a hash-bound plan or action rather than
-/// being an unrelated remark ("ok, thanks", a greeting, an answer to another question), a
-/// question, a negation, or a change request.
-fn is_explicit_chat_approval(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().count() > 240
-        || trimmed.contains('?')
-        || trimmed.contains('؟')
-        || crate::intake::parse_work_request(trimmed).is_some()
-    {
-        return false;
+/// What kind of wait decision a forwarded person chat message is being used to authorize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PersonReplyIntent {
+    /// Answering clarifying questions or providing requested changes/guidance.
+    Answer,
+    /// Approving a hash-bound requirements document (`requirements` `approve`).
+    RequirementsApprove,
+    /// Approving a hash-bound deferred issue filing (`devruns` `file_issue` `approve`).
+    FileIssueApprove,
+    /// Declining a deferred issue filing (`devruns` `file_issue` `skip`).
+    FileIssueSkip,
+    /// Stopping/cancelling an open run (`devruns` `abort`).
+    StopRun,
+    /// Retrying after a person-only stop (`shell::CANNOT_RUN_COMMANDS` / `base_verification_unavailable`).
+    RetryRun,
+}
+
+impl PersonReplyIntent {
+    /// Whether this intent authorizes a discrete decision (approval/stop/retry/skip) that must
+    /// match an unambiguous, action-specific phrase and cannot be guessed when multiple waits
+    /// are open concurrently in the same project.
+    fn requires_unambiguous_decision(self) -> bool {
+        !matches!(self, PersonReplyIntent::Answer)
     }
-    let norm: String = trimmed
+}
+
+fn normalize_chat_phrase(text: &str) -> String {
+    text.trim()
         .trim_end_matches(['.', '!', '،', ','])
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_lowercase();
-    const EXACT_APPROVALS: &[&str] = &[
-        "approve",
-        "approved",
-        "i approve",
-        "approve it",
-        "approve them",
-        "approve this",
-        "yes approve",
-        "yes, approve",
-        "yes, go ahead",
-        "yes go ahead",
-        "go ahead",
-        "go ahead and approve",
-        "looks good",
-        "looks good to me",
-        "lgtm",
-        "ship it",
-        "agreed",
-        "file it",
-        "file the issue",
-        "موافق",
-        "أوافق",
-        "اعتمد",
+        .to_lowercase()
+}
+
+/// Pure courtesies / greetings that never answer a question or authorize any action.
+fn is_pure_courtesy_or_greeting(norm: &str) -> bool {
+    const NON_ANSWERS: &[&str] = &[
+        "ok",
+        "okay",
+        "ok thanks",
+        "ok, thanks",
+        "okay thanks",
+        "okay, thanks",
+        "thanks",
+        "thank you",
+        "thx",
+        "got it",
+        "noted",
+        "cool",
+        "nice",
+        "great",
+        "cheers",
+        "hello",
+        "hi",
+        "hey",
+        "مرحبا",
+        "شكرا",
+        "شكراً",
     ];
-    if EXACT_APPROVALS.contains(&norm.as_str()) {
-        return true;
-    }
-    // Reject negations, caveats, or change requests before matching declarative approvals.
-    let tokens: Vec<&str> = norm
-        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
-        .filter(|s| !s.is_empty())
-        .collect();
-    const BLOCKERS: &[&str] = &[
-        "no", "not", "don't", "dont", "don’t", "wait", "hold", "stop", "cancel", "reject",
-        "change", "revise", "instead", "but", "however", "except", "unless", "without", "before",
-        "later", "also", "add", "remove", "drop", "skip",
-    ];
-    if tokens.iter().any(|t| BLOCKERS.contains(t)) {
+    NON_ANSWERS.contains(&norm)
+}
+
+/// Strict, action-specific intent check on a person's chat message. Rejects unrelated remarks
+/// ("ok, thanks", greetings, questions, new requests, negations) and cross-action phrasing
+/// (e.g. "file the issue" never approves requirements; "I never approved this" or "I approve
+/// the other proposal" never matches exact allowlisted phrases).
+fn matches_person_reply_intent(text: &str, intent: PersonReplyIntent) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || crate::intake::parse_work_request(trimmed).is_some() {
         return false;
     }
-    const APPROVAL_CUES: &[&str] = &[
-        "approve",
-        "approved",
-        "lgtm",
-        "go ahead",
-        "ship it",
-        "looks good",
-        "file it",
-        "file the issue",
-        "موافق",
-        "أوافق",
-        "اعتمد",
-    ];
-    APPROVAL_CUES.iter().any(|cue| {
-        if cue.contains(' ') {
-            norm.contains(cue)
-        } else {
-            tokens.contains(cue)
+    let norm = normalize_chat_phrase(trimmed);
+    if is_pure_courtesy_or_greeting(&norm) {
+        return false;
+    }
+    if intent == PersonReplyIntent::Answer {
+        return true;
+    }
+    if trimmed.contains('?') || trimmed.contains('؟') {
+        return false;
+    }
+    match intent {
+        PersonReplyIntent::Answer => true,
+        PersonReplyIntent::RequirementsApprove => matches!(
+            norm.as_str(),
+            "approve"
+                | "approved"
+                | "i approve"
+                | "approve it"
+                | "approve them"
+                | "approve this"
+                | "approve the requirements"
+                | "approve these requirements"
+                | "approve the plan"
+                | "yes approve"
+                | "yes, approve"
+                | "yes approve it"
+                | "yes, approve it"
+                | "yes approve them"
+                | "yes, approve them"
+                | "yes approve these requirements"
+                | "yes, approve these requirements"
+                | "yes approve the requirements"
+                | "yes, approve the requirements"
+                | "yes, go ahead"
+                | "yes go ahead"
+                | "go ahead and approve"
+                | "looks good"
+                | "looks good to me"
+                | "lgtm"
+                | "ship it"
+                | "agreed"
+                | "موافق"
+                | "أوافق"
+                | "اعتمد"
+        ),
+        PersonReplyIntent::FileIssueApprove => matches!(
+            norm.as_str(),
+            "file it"
+                | "file the issue"
+                | "yes, file it"
+                | "yes file it"
+                | "yes, file the issue"
+                | "yes file the issue"
+                | "go ahead and file it"
+                | "go ahead and file the issue"
+                | "approve filing"
+                | "approve the issue"
+                | "approve"
+                | "approved"
+                | "i approve"
+                | "موافق"
+                | "أوافق"
+                | "اعتمد"
+        ),
+        PersonReplyIntent::FileIssueSkip => matches!(
+            norm.as_str(),
+            "skip"
+                | "skip it"
+                | "skip filing"
+                | "don't file it"
+                | "dont file it"
+                | "do not file it"
+                | "don't file the issue"
+                | "do not file the issue"
+                | "no, don't file it"
+                | "no, skip"
+                | "تخطي"
+        ),
+        PersonReplyIntent::StopRun => matches!(
+            norm.as_str(),
+            "stop"
+                | "stop it"
+                | "stop the run"
+                | "stop this run"
+                | "stop this run for now"
+                | "abort"
+                | "abort it"
+                | "abort the run"
+                | "cancel"
+                | "cancel it"
+                | "cancel the run"
+                | "cancel this run"
+                | "yes, stop"
+                | "yes stop"
+                | "yes, stop it"
+                | "yes, cancel"
+                | "yes cancel"
+                | "توقف"
+                | "أوقف"
+                | "إلغاء"
+        ),
+        PersonReplyIntent::RetryRun => matches!(
+            norm.as_str(),
+            "retry"
+                | "retry it"
+                | "try again"
+                | "yes, retry"
+                | "yes retry"
+                | "yes, try again"
+                | "yes try again"
+                | "fixed, try again"
+                | "fixed, retry"
+                | "i fixed it, try again"
+                | "أعد المحاولة"
+        ),
+    }
+}
+
+/// How many active waits in `project_id` are currently shown to the person (not held).
+fn open_shown_waits_in_project(conn: &Connection, project_id: &str) -> Result<usize> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT '{DEVRUN}', run_id, json_extract(wait, '$.wait_id') FROM dev_runs
+         WHERE project_id = ?1 AND status = 'active' AND phase = 'human' AND waiting_for = 'human' AND wait IS NOT NULL
+         UNION ALL
+         SELECT '{REQUIREMENTS}', run_id, json_extract(wait, '$.wait_id') FROM requirements_runs
+         WHERE project_id = ?1 AND status = 'active' AND phase = 'human' AND wait IS NOT NULL"
+    ))?;
+    let rows = stmt
+        .query_map([project_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut count = 0usize;
+    for (kind, id, wait_id) in rows {
+        if !held(conn, &kind, &id, &wait_id)? {
+            count += 1;
         }
-    })
+    }
+    Ok(count)
+}
+
+/// Marks a person's inbound chat message as consumed when applied through direct
+/// `requirements_chat` or `route_held_answer`, so the same chat message cannot be reused on a
+/// concurrent wait via `workflow.answer`.
+pub(crate) fn consume_person_message_if_chat(
+    tx: &Connection,
+    kind: &str,
+    id: &str,
+    wait_id: &str,
+    choice: &str,
+    project_id: &str,
+    message_id: &str,
+) -> Result<()> {
+    let found: Option<(String, String, String, String, String)> = tx
+        .query_row(
+            "SELECT project_id, channel, direction, kind, body
+             FROM orc_messages WHERE message_id = ?1",
+            [message_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((msg_project, channel, direction, msg_kind, body_raw)) = found else {
+        return Ok(());
+    };
+    let body: Value = serde_json::from_str(&body_raw).unwrap_or(Value::Null);
+    if msg_project != project_id
+        || channel != "chat"
+        || direction != "inbound"
+        || msg_kind != "user"
+        || body["person"] != true
+    {
+        return Ok(());
+    }
+    if crate::inputs::kept(tx, USED_PERSON_REPLY_SCOPE, message_id)?.is_some() {
+        return Err(WorkflowError::invalid(
+            "That chat message was already used to answer a question.",
+        ));
+    }
+    let exact_words = body["text"].as_str().unwrap_or_default();
+    crate::inputs::keep(
+        tx,
+        USED_PERSON_REPLY_SCOPE,
+        message_id,
+        &json!({
+            "kind": kind,
+            "id": id,
+            "wait_id": wait_id,
+            "choice": choice,
+            "project_id": project_id,
+            "message_id": message_id,
+            "person_words": exact_words,
+        }),
+    )
 }
 
 /// Atomically verifies inside the answer transaction that `message_id` is a real inbound
-/// person chat message in `project_id` written strictly after `(kind, id, wait_id)` (and,
-/// when `required_document_sha256` is `Some`, that exact version, with explicit approval
-/// wording rather than an unrelated message) was shown to the person, and has not already been
-/// consumed by another wait. Marks it consumed in the same transaction alongside the person's
-/// exact words so it can never be reused across waits or turns, and returns the person's exact
-/// message text for local audit receipts.
+/// person chat message in `project_id` written strictly after `(kind, id, wait_id)` was
+/// visibly shown in main chat (and, when `required_document_sha256` is `Some`, that exact
+/// version), satisfies `intent`, is unambiguous when multiple waits are open, and has not
+/// already been consumed by any route. Persists an independent local audit record with the
+/// unmodified exact words and returns a sanitized outward projection for the tool receipt.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_and_consume_person_reply(
     tx: &Connection,
     kind: &str,
     id: &str,
     wait_id: &str,
+    choice: &str,
     project_id: &str,
     message_id: &str,
+    intent: PersonReplyIntent,
     required_document_sha256: Option<&str>,
 ) -> Result<String> {
     let msg_id = message_id.trim();
@@ -579,8 +768,7 @@ pub(crate) fn verify_and_consume_person_reply(
     }
     let person_text = body["text"]
         .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
             WorkflowError::invalid(
                 "That chat message has no text from the person, so it cannot answer this question.",
@@ -590,7 +778,7 @@ pub(crate) fn verify_and_consume_person_reply(
         .filter(|e| e["wait_id"].as_str() == Some(wait_id))
     else {
         return Err(WorkflowError::invalid(
-            "This question has not been shown to the person yet, so a chat message cannot answer it for them.",
+            "This question has not been shown to the person in main chat yet, so a chat message cannot answer it for them.",
         ));
     };
     let shown_seq = shown["shown_seq"].as_i64().unwrap_or(i64::MAX);
@@ -608,18 +796,24 @@ pub(crate) fn verify_and_consume_person_reply(
                 "That chat message does not approve the current version. Show the current version to the person and wait for a fresh reply.",
             ));
         }
-        if !is_explicit_chat_approval(person_text) {
-            return Err(WorkflowError::invalid(
-                "That chat message does not explicitly approve this plan or action. Ask the person for a clear approval instead of citing an unrelated or ambiguous message.",
-            ));
-        }
+    }
+    if intent.requires_unambiguous_decision() && open_shown_waits_in_project(tx, project_id)? > 1 {
+        return Err(WorkflowError::invalid(
+            "More than one question or approval is open in this project, so a chat message cannot unambiguously authorize this decision. Ask the person to confirm on the card directly.",
+        ));
+    }
+    if !matches_person_reply_intent(person_text, intent) {
+        return Err(WorkflowError::invalid(
+            "That chat message does not clearly authorize or answer this decision. Ask the person again instead of citing an unrelated, negative, or ambiguous message.",
+        ));
     }
     if crate::inputs::kept(tx, USED_PERSON_REPLY_SCOPE, msg_id)?.is_some() {
         return Err(WorkflowError::invalid(
             "That chat message was already used to answer a question.",
         ));
     }
-    let exact_words = clip(person_text);
+    // Preserve the person's exact unmodified words in the local audit record alongside the
+    // decision, and return a separately sanitized projection for the outward tool receipt.
     crate::inputs::keep(
         tx,
         USED_PERSON_REPLY_SCOPE,
@@ -628,10 +822,16 @@ pub(crate) fn verify_and_consume_person_reply(
             "kind": kind,
             "id": id,
             "wait_id": wait_id,
-            "person_text": exact_words,
+            "choice": choice,
+            "project_id": project_id,
+            "message_id": msg_id,
+            "person_words": person_text,
         }),
     )?;
-    Ok(exact_words)
+    Ok(tamma_core::redact::sanitize_history_text(
+        person_text,
+        MAX_TEXT,
+    ))
 }
 
 /// Open requirements and devrun questions of `workflow_id` that are already with the person
@@ -938,15 +1138,6 @@ impl Workflows {
                     let already = e["awaiting_chat"] == true;
                     e["awaiting_chat"] = json!(true);
                     crate::inputs::keep(tx, SCOPE, &k, &e)?;
-                    // Record when the held wait was asked in chat (without `document_sha256`,
-                    // so hash-bound approvals still require showing the actual version card).
-                    if let (Some(kind), Some(id), Some(wait_id)) =
-                        (e["kind"].as_str(), e["id"].as_str(), e["wait_id"].as_str())
-                    {
-                        if matches!(kind, REQUIREMENTS | DEVRUN) {
-                            record_wait_shown(tx, kind, id, wait_id, project, None, None)?;
-                        }
-                    }
                     if !already {
                         crate::engine::set_stage_waiting_on_person(
                             tx,

@@ -4072,15 +4072,17 @@ impl Workflows {
                 None => "The agent cannot run commands: its shell keeps refusing every command, whatever it runs. Tamma stopped instead of retrying; the card shows the error it saw.".to_owned(),
             };
             let shown_msg_id = thread_note(tx, &r, &chat_note, &now)?;
-            crate::orc::asks::record_wait_shown(
-                tx,
-                crate::orc::asks::DEVRUN,
-                &r.run_id,
-                &wait_id,
-                &r.project_id,
-                shown_msg_id.as_deref(),
-                None,
-            )?;
+            if let Some(mid) = shown_msg_id.as_deref() {
+                crate::orc::asks::record_wait_shown(
+                    tx,
+                    crate::orc::asks::DEVRUN,
+                    &r.run_id,
+                    &wait_id,
+                    &r.project_id,
+                    mid,
+                    None,
+                )?;
+            }
             Ok(None)
         })
     }
@@ -4143,15 +4145,17 @@ impl Workflows {
                 None => headline,
             };
             let shown_msg_id = thread_note(tx, &r, &chat_note, &now)?;
-            crate::orc::asks::record_wait_shown(
-                tx,
-                crate::orc::asks::DEVRUN,
-                &r.run_id,
-                &wait_id,
-                &r.project_id,
-                shown_msg_id.as_deref(),
-                None,
-            )?;
+            if let Some(mid) = shown_msg_id.as_deref() {
+                crate::orc::asks::record_wait_shown(
+                    tx,
+                    crate::orc::asks::DEVRUN,
+                    &r.run_id,
+                    &wait_id,
+                    &r.project_id,
+                    mid,
+                    None,
+                )?;
+            }
             Ok(None)
         })
     }
@@ -6512,18 +6516,20 @@ impl Workflows {
                                     include_body,
                                 );
                                 let shown_msg_id = thread_note(tx, &row, &chat_note, &now)?;
-                                let approval_key = super::file_issue::is_approval_wait(wait_ref)
-                                    .then_some(data.facts.file_issue_asked.as_deref())
-                                    .flatten();
-                                crate::orc::asks::record_wait_shown(
-                                    tx,
-                                    crate::orc::asks::DEVRUN,
-                                    &row.run_id,
-                                    &wait_id,
-                                    &row.project_id,
-                                    shown_msg_id.as_deref(),
-                                    approval_key,
-                                )?;
+                                if let Some(mid) = shown_msg_id.as_deref() {
+                                    let approval_key = super::file_issue::is_approval_wait(wait_ref)
+                                        .then_some(data.facts.file_issue_asked.as_deref())
+                                        .flatten();
+                                    crate::orc::asks::record_wait_shown(
+                                        tx,
+                                        crate::orc::asks::DEVRUN,
+                                        &row.run_id,
+                                        &wait_id,
+                                        &row.project_id,
+                                        mid,
+                                        approval_key,
+                                    )?;
+                                }
                             } else {
                                 let _ = thread_note(tx, &row, note, &now)?;
                             }
@@ -6929,16 +6935,21 @@ impl Workflows {
             let red_edit_decision = coding::is_red_edit_decision(wait.reason_code.as_deref());
             if review_decision || red_edit_decision {
                 // The Orchestrator decides a stuck review or edited red tests only within its
-                // authority (the cell's settle rules); either way the policy learns who answered.
+                // authority (the cell's settle rules); forwarding a chat message via
+                // `person_message_id` cannot unlock person-only review/red-edit settlements
+                // (`known_issue*`, `tech_debt*`, `approve_red_edit`, extra directions), which
+                // stay on the card — only an explicit `abort` may come from chat.
                 let Some(mut state) = local_coding_state(&row) else {
                     return Err(WorkflowError::invalid("This decision is not this computer's to answer."));
                 };
-                if by_orchestrator && review_decision {
+                let check_orc_limits = by_orchestrator
+                    || (person_message_id.is_some() && choice != coding::CHOICE_ABORT);
+                if check_orc_limits && review_decision {
                     state
                         .orchestrator_may_decide(&choice, p.note.as_deref())
                         .map_err(WorkflowError::invalid)?;
                 }
-                if by_orchestrator && red_edit_decision {
+                if check_orc_limits && red_edit_decision {
                     state
                         .orchestrator_may_decide_red_edit(&choice, p.note.as_deref())
                         .map_err(WorkflowError::invalid)?;
@@ -6985,7 +6996,7 @@ impl Workflows {
             }
             let mut person_words = None;
             if let Some(msg_id) = person_message_id {
-                let required_key = if super::file_issue::is_approval_wait(&wait)
+                let (intent, required_key) = if super::file_issue::is_approval_wait(&wait)
                     && choice == super::file_issue::CHOICE_APPROVE
                 {
                     let key = store::data(tx, &p.run_id)?
@@ -6997,36 +7008,43 @@ impl Workflows {
                                 "The pending issue filing details are missing, so it cannot be approved from chat.",
                             )
                         })?;
-                    Some(key)
+                    (crate::orc::asks::PersonReplyIntent::FileIssueApprove, Some(key))
+                } else if super::file_issue::is_approval_wait(&wait)
+                    && choice == super::file_issue::CHOICE_SKIP
+                {
+                    (crate::orc::asks::PersonReplyIntent::FileIssueSkip, None)
+                } else if choice == coding::CHOICE_ABORT {
+                    (crate::orc::asks::PersonReplyIntent::StopRun, None)
+                } else if choice == coding::CHOICE_RETRY
+                    && matches!(
+                        wait.reason_code.as_deref(),
+                        Some(shell::CANNOT_RUN_COMMANDS | "base_verification_unavailable")
+                    )
+                {
+                    (crate::orc::asks::PersonReplyIntent::RetryRun, None)
                 } else {
-                    None
+                    (crate::orc::asks::PersonReplyIntent::Answer, None)
                 };
                 person_words = Some(crate::orc::asks::verify_and_consume_person_reply(
                     tx,
                     crate::orc::asks::DEVRUN,
                     &p.run_id,
                     &p.wait_id,
+                    &choice,
                     &row.project_id,
                     msg_id,
+                    intent,
                     required_key.as_deref(),
                 )?);
             }
-            let effective_note = match (note, person_words.as_ref()) {
-                (Some(n), Some(pw)) if n.trim() != pw.trim() => {
-                    Some(clip(&format!("{n}\n(Person's exact words: {pw})"), MAX_ANSWER_CHARS))
-                }
-                (Some(n), _) => Some(n),
-                (None, Some(pw)) => Some(clip(pw, MAX_ANSWER_CHARS)),
-                (None, None) => None,
-            };
-            let count = answers.len() + usize::from(effective_note.is_some());
-            let forwarded_answer = effective_note
+            let count = answers.len() + usize::from(note.is_some());
+            let forwarded_answer = note
                 .clone()
                 .or_else(|| (!answers.is_empty()).then(|| answers.join("\n")));
             if count > 0 {
                 let mut d = store::data(tx, &p.run_id)?;
                 d.facts.answers.extend(answers);
-                if let Some(n) = effective_note {
+                if let Some(n) = note {
                     d.facts.answers.push(n);
                 }
                 store::save_facts(tx, &p.run_id, &d.facts)?;
@@ -7094,7 +7112,7 @@ impl Workflows {
                     || choice == debug::CHOICE_BACK_TO_CODING
                     || review_decision
                     || red_edit_decision;
-                if forwards && reason != Some(coding::NEEDS_DEBUG) {
+                if row.engine == "local" && forwards && reason != Some(coding::NEEDS_DEBUG) {
                     row.pending_answer = forwarded_answer;
                 }
             }
@@ -7244,22 +7262,24 @@ impl Workflows {
         );
         let chat_note = crate::orc::asks::format_wait_chat_note(note, wait, include_body);
         let shown_msg_id = thread_note(tx, &row, &chat_note, now)?;
-        let approval_key = super::file_issue::is_approval_wait(wait)
-            .then(|| {
-                store::data(tx, run_id)
-                    .ok()
-                    .and_then(|d| d.facts.file_issue_asked)
-            })
-            .flatten();
-        crate::orc::asks::record_wait_shown(
-            tx,
-            crate::orc::asks::DEVRUN,
-            run_id,
-            &wait.wait_id,
-            &row.project_id,
-            shown_msg_id.as_deref(),
-            approval_key.as_deref(),
-        )?;
+        if let Some(mid) = shown_msg_id.as_deref() {
+            let approval_key = super::file_issue::is_approval_wait(wait)
+                .then(|| {
+                    store::data(tx, run_id)
+                        .ok()
+                        .and_then(|d| d.facts.file_issue_asked)
+                })
+                .flatten();
+            crate::orc::asks::record_wait_shown(
+                tx,
+                crate::orc::asks::DEVRUN,
+                run_id,
+                &wait.wait_id,
+                &row.project_id,
+                mid,
+                approval_key.as_deref(),
+            )?;
+        }
         self.sync_work_sub_thread(tx, &row)?;
         Ok(true)
     }

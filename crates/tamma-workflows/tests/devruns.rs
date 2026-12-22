@@ -14892,8 +14892,49 @@ fn person_chat_reply_answers_devrun_wait_and_shell_stop_via_orchestrator() {
     );
     let stop_msg_id = stop_chat["message_id"].as_str().unwrap().to_owned();
 
-    // With verified `stop_msg_id` (sent strictly after the shell wait was shown),
-    // `workflow.answer` succeeds as `person` and cancels the run.
+    // Unrelated post-wait message ("hello" / "ok, thanks") MUST NOT authorize shell retry or abort.
+    orc_says(&f, "Ack.", vec![]);
+    let hello_msg_id = wf
+        .orc_project_chat_from(
+            json!({"text": "hello", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for bad_choice in ["retry", "abort"] {
+        orc_says(
+            &f,
+            "Trying unrelated message for shell wait.",
+            vec![call(
+                "workflow.answer",
+                json!({
+                    "workflow_id": work_id,
+                    "choice": bad_choice,
+                    "person_message_id": hello_msg_id
+                }),
+            )],
+        );
+        orc_says(&f, "Refused.", vec![]);
+        let out = wf
+            .orc_project_chat_from(
+                json!({"text": format!("Checking {bad_choice}"), "project_id": "proj"}),
+                "local:test",
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            out["tool_results"][0]["status"], "failed",
+            "unrelated message must NOT authorize shell {bad_choice}: {out}"
+        );
+    }
+
+    // With verified `stop_msg_id` (explicit "Stop this run for now" sent strictly after the shell
+    // wait was shown), `workflow.answer` succeeds as `person` and cancels the run.
     orc_says(
         &f,
         "Stopping per person's chat reply.",
