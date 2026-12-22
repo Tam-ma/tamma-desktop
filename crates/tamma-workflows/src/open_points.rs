@@ -76,13 +76,30 @@ pub(crate) fn record_answers(
     response: &Value,
 ) -> Result<()> {
     let answers = question_answers(request, response);
+    record_settled_points(conn, workflow_id, &answers)
+}
+
+/// Records explicitly settled `(point, answer)` pairs for a work run so neither `open_points`
+/// nor later planning stages ever ask a settled point again.
+pub(crate) fn record_settled_points(
+    conn: &Connection,
+    workflow_id: &str,
+    answers: &[(String, String)],
+) -> Result<()> {
     if answers.is_empty() {
         return Ok(());
     }
     let mut recorded = settled(conn, workflow_id)?;
     for (point, answer) in answers {
-        recorded.retain(|s| !same_point(&s.point, &point));
-        recorded.push(Settled { point, answer });
+        let answer = answer.trim();
+        if point.trim().is_empty() || answer.is_empty() {
+            continue;
+        }
+        recorded.retain(|s| !same_point(&s.point, point));
+        recorded.push(Settled {
+            point: point.clone(),
+            answer: answer.to_owned(),
+        });
     }
     crate::inputs::keep(conn, SCOPE, workflow_id, &serde_json::to_value(recorded)?)
 }
