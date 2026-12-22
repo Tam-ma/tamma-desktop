@@ -120,6 +120,15 @@ struct Delivery {
     change: Option<Value>,
     /// Who wrote the delivery's steps: each account and its turn's models by kind.
     authors: Vec<tamma_providers::model_kinds::TurnAuthor>,
+    /// Immutable lowercase provider vendors captured at the moment each authoring turn ran,
+    /// keyed to the exact `ProviderInstance` that produced work so removing/reusing an account
+    /// ID later can never weaken Engine 10 cross-provider seat exclusion.
+    author_vendors: std::collections::BTreeSet<String>,
+    /// Lowercased author account IDs whose immutable vendor has already been captured into
+    /// `author_vendors`.
+    captured_author_ids: std::collections::BTreeSet<String>,
+    /// Set if an authoring turn completed without a resolvable provider vendor (fail closed).
+    unknown_author_vendor: bool,
     verified: bool,
     /// Outcome of the most recent `verify_gate` on the current unmutated revision (`None` before
     /// any verify gate runs or after verification is invalidated).
@@ -732,6 +741,26 @@ Return a JSON object with:
                     // Every step that produced content (a plan, a spec, a change, a test) is an
                     // author: a later review must not be one of them, nor resume their session.
                     if !is_review && !is_triage {
+                        let vendor = v
+                            .get("vendor")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_ascii_lowercase)
+                            .or_else(|| provider.as_deref().and_then(|id| hub.account_vendor(id)));
+                        match vendor {
+                            Some(v_name) => {
+                                delivery.author_vendors.insert(v_name);
+                                if let Some(author) = &provider {
+                                    delivery
+                                        .captured_author_ids
+                                        .insert(author.to_ascii_lowercase());
+                                }
+                            }
+                            None => {
+                                delivery.unknown_author_vendor = true;
+                            }
+                        }
                         if let Some(author) = &provider {
                             record_author(
                                 &mut delivery.authors,
@@ -2285,7 +2314,15 @@ impl DaemonExecutor {
                 });
             }
         }
-        let (review_authors, diff, check_output, change_snapshot) = {
+        let (
+            review_authors,
+            recorded_author_vendors,
+            captured_author_ids,
+            unknown_author_vendor,
+            diff,
+            check_output,
+            change_snapshot,
+        ) = {
             let Ok(mut delivery) = self.delivery.lock() else {
                 return SeatReviewOutcome::Aborted(CallOutcome::failed("step.failed"));
             };
@@ -2305,19 +2342,35 @@ impl DaemonExecutor {
             };
             (
                 authors,
+                delivery.author_vendors.clone(),
+                delivery.captured_author_ids.clone(),
+                delivery.unknown_author_vendor,
                 diff,
                 delivery.check_output.clone(),
                 delivery.change.clone(),
             )
         };
 
-        // Strict cross-provider author exclusion: every account sharing an author's provider
-        // vendor is excluded; if any author account cannot be resolved, fail closed to undecided.
-        let Some(excluded_accounts) = hub.author_vendor_accounts(&review_authors.0) else {
+        // Strict cross-provider author exclusion: use immutable vendors captured when each
+        // authoring turn ran, plus registry lookup for any uncaptured author IDs. If any author
+        // vendor is unknown, fail closed to undecided without launching any turn.
+        if unknown_author_vendor {
             return SeatReviewOutcome::Undecided {
                 outcome: CallOutcome::blocked("seats.author_provider_unknown"),
             };
-        };
+        }
+        let mut effective_author_vendors = recorded_author_vendors;
+        for author_id in &review_authors.0 {
+            if !captured_author_ids.contains(&author_id.to_ascii_lowercase()) {
+                let Some(vendor) = hub.account_vendor(author_id) else {
+                    return SeatReviewOutcome::Undecided {
+                        outcome: CallOutcome::blocked("seats.author_provider_unknown"),
+                    };
+                };
+                effective_author_vendors.insert(vendor);
+            }
+        }
+        let excluded_accounts = hub.accounts_for_vendors(&effective_author_vendors);
 
         let seat_role_wire = Role::from(seat_role);
         let routed = seat_role.as_str();
@@ -2538,17 +2591,29 @@ Return a JSON object with:
 
         match hub.run_turn_streaming(spec, &execution) {
             Ok(v) if v.get("status").and_then(Value::as_str) == Some("completed") => {
-                // Defense-in-depth: confirm the executed account really belongs to a different
-                // provider than every author; if not, discard its vote as undecided.
-                let selected_id = v.pointer("/selected/instance_id").and_then(Value::as_str);
-                if !review_authors.0.is_empty()
-                    && !selected_id.is_some_and(|id| {
-                        hub.is_different_provider_from_authors(id, &review_authors.0)
-                    })
-                {
-                    return SeatReviewOutcome::Undecided {
-                        outcome: CallOutcome::blocked("seats.author_provider_excluded"),
-                    };
+                // Defense-in-depth: confirm the executed account's immutable vendor differs from
+                // every author vendor captured when work was produced; if not (or unresolvable),
+                // discard its vote as undecided.
+                if !effective_author_vendors.is_empty() {
+                    let executed_vendor = v
+                        .get("vendor")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_lowercase)
+                        .or_else(|| {
+                            v.pointer("/selected/instance_id")
+                                .and_then(Value::as_str)
+                                .and_then(|id| hub.account_vendor(id))
+                        });
+                    if !executed_vendor
+                        .as_deref()
+                        .is_some_and(|vendor| !effective_author_vendors.contains(vendor))
+                    {
+                        return SeatReviewOutcome::Undecided {
+                            outcome: CallOutcome::blocked("seats.author_provider_excluded"),
+                        };
+                    }
                 }
                 let output = Zeroizing::new(
                     v.get("output")
@@ -2677,33 +2742,49 @@ Return a JSON object with:
                 all_open_issues.extend(seat.open_issues);
             }
         }
-        let mut output_unsaved = false;
-        if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
-            if let Err(e) = w.keep_cloud_output(
-                wf,
-                ctx.run_id,
-                d.role.as_str(),
-                &d.stage_id,
-                d.step_seq,
-                combined.as_str(),
-            ) {
-                tracing::warn!(
-                    error = %e,
-                    stage = %d.stage_id,
-                    "could not save multi-seat review output"
-                );
-                output_unsaved = true;
+        let mut persistence_failed = false;
+        match (self.workflows.upgrade(), self.workflow.as_ref()) {
+            (Some(w), Some(wf)) => {
+                if let Err(e) = w.keep_cloud_output(
+                    wf,
+                    ctx.run_id,
+                    d.role.as_str(),
+                    &d.stage_id,
+                    d.step_seq,
+                    combined.as_str(),
+                ) {
+                    tracing::warn!(
+                        error = %e,
+                        stage = %d.stage_id,
+                        "could not save multi-seat review output"
+                    );
+                    persistence_failed = true;
+                }
+                let recorded_pass = passed && !persistence_failed;
+                if let Err(e) = w.record_cloud_review(wf, recorded_pass, &all_open_issues) {
+                    tracing::warn!(
+                        error = %e,
+                        stage = %d.stage_id,
+                        "could not record multi-seat review verdict"
+                    );
+                    persistence_failed = true;
+                }
             }
-            let recorded_pass = passed && !output_unsaved;
-            let _ = w.record_cloud_review(wf, recorded_pass, &all_open_issues);
+            _ => {
+                // Without durable workflow persistence, never grant delivery approval; fail
+                // closed if a workflow row was attached or the panel tried to approve.
+                if self.workflow.is_some() || passed {
+                    persistence_failed = true;
+                }
+            }
         }
         if let Ok(mut delivery) = self.delivery.lock() {
-            delivery.approved = passed && !output_unsaved;
+            delivery.approved = passed && !persistence_failed;
             if delivery.approved {
                 delivery.refused = false;
             }
         }
-        if output_unsaved {
+        if persistence_failed {
             return Err("step.failed");
         }
         Ok(())

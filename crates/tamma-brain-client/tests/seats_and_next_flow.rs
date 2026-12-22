@@ -508,13 +508,43 @@ async fn next_step_client_rejects_malformed_outbound_votes() {
     .is_ok());
     assert!(validate_outbound_votes(
         ReviewVotes {
+            approved: 1,
+            rejected: 1,
+            undecided: 0,
+        },
+        Some("rejected"),
+    )
+    .is_ok());
+    // Zero-total panels are rejected on outbound receipts.
+    assert!(validate_outbound_votes(
+        ReviewVotes {
             approved: 0,
             rejected: 0,
             undecided: 0,
         },
         Some("rejected"),
     )
-    .is_ok());
+    .is_err());
+    // `approved` with 1/6 fails both Majority and All -> rejected.
+    assert!(validate_outbound_votes(
+        ReviewVotes {
+            approved: 1,
+            rejected: 5,
+            undecided: 0,
+        },
+        Some("approved"),
+    )
+    .is_err());
+    // Unanimous approval with `rejected` is inconsistent with both pass rules -> rejected.
+    assert!(validate_outbound_votes(
+        ReviewVotes {
+            approved: 3,
+            rejected: 0,
+            undecided: 0,
+        },
+        Some("rejected"),
+    )
+    .is_err());
     assert!(validate_outbound_votes(
         ReviewVotes {
             approved: 0,
