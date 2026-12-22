@@ -4813,6 +4813,8 @@ impl Workflows {
                         ) {
                             Ok(v) => v,
                             Err(why) => {
+                                facts.cached_test_run = None;
+                                facts.cached_lint_run = None;
                                 c.red_change_reason = None;
                                 facts.proposed_red_tests_sha256 = None;
                                 facts.proposed_red_change_reason = None;
@@ -4859,6 +4861,8 @@ impl Workflows {
                                     validated_edits = validated;
                                 }
                                 Err(tracked_guard::TrackedGuardError::Unavailable(why)) => {
+                                    facts.cached_test_run = None;
+                                    facts.cached_lint_run = None;
                                     let _ = tracked_guard::restore_paths_from_baseline(
                                         git,
                                         root,
@@ -5030,6 +5034,8 @@ impl Workflows {
                         ) {
                             BaseVerify::Confirmed => {}
                             BaseVerify::Refused(refusal) => {
+                                facts.cached_test_run = None;
+                                facts.cached_lint_run = None;
                                 let c = receipt.coding.get_or_insert_with(Default::default);
                                 c.red_change_reason = None;
                                 facts.proposed_red_tests_sha256 = None;
@@ -5054,9 +5060,13 @@ impl Workflows {
                                 }
                             }
                             BaseVerify::ShuttingDown => {
+                                facts.cached_test_run = None;
+                                facts.cached_lint_run = None;
                                 return Err(crate::machine::shutting_down());
                             }
                             BaseVerify::Unavailable(why) => {
+                                facts.cached_test_run = None;
+                                facts.cached_lint_run = None;
                                 let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
                                 let _ = tracked_guard::restore_paths_from_baseline(
                                     git,
@@ -5622,6 +5632,8 @@ impl Workflows {
             &inspected.guarded,
             facts,
         ) {
+            facts.cached_test_run = None;
+            facts.cached_lint_run = None;
             facts.base_verify_escalation = Some(format!(
                 "Could not read baseline test data from git ({why})."
             ));
@@ -5917,6 +5929,8 @@ impl Workflows {
                     session_validated = validated;
                 }
                 Err(tracked_guard::TrackedGuardError::Unavailable(why)) => {
+                    facts.cached_test_run = None;
+                    facts.cached_lint_run = None;
                     let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
                     let _ = tracked_guard::restore_paths_from_baseline(
                         git,
@@ -6076,6 +6090,8 @@ impl Workflows {
             ) {
                 BaseVerify::Confirmed => {}
                 BaseVerify::Refused(refusal) => {
+                    facts.cached_test_run = None;
+                    facts.cached_lint_run = None;
                     let c = receipt.coding.get_or_insert_with(Default::default);
                     c.red_change_reason = None;
                     facts.proposed_red_tests_sha256 = None;
@@ -6098,8 +6114,14 @@ impl Workflows {
                         c.head_red_tests_sha256 = None;
                     }
                 }
-                BaseVerify::ShuttingDown => return Err(crate::machine::shutting_down()),
+                BaseVerify::ShuttingDown => {
+                    facts.cached_test_run = None;
+                    facts.cached_lint_run = None;
+                    return Err(crate::machine::shutting_down());
+                }
                 BaseVerify::Unavailable(why) => {
+                    facts.cached_test_run = None;
+                    facts.cached_lint_run = None;
                     let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
                     let _ = tracked_guard::restore_paths_from_baseline(
                         git,
