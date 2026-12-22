@@ -1347,6 +1347,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         assumption_reason: None,
                         expires_at_ms,
                         questions: Vec::new(),
+                        binds: None,
+                        evidence_stage_id: None,
                     });
                     return (
                         200,
@@ -1397,6 +1399,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         assumption_reason: None,
                         expires_at_ms,
                         questions: Vec::new(),
+                        binds: None,
+                        evidence_stage_id: None,
                     });
                     return (
                         200,
@@ -1446,6 +1450,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 assumption_reason: None,
                 expires_at_ms,
                 questions: Vec::new(),
+                binds: None,
+                evidence_stage_id: None,
             });
             return (
                 200,

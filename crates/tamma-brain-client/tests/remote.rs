@@ -2471,3 +2471,133 @@ async fn tracker_action_denial_never_attributes_to_delivery_action_and_overrides
         "triage stage receipt must preserve tracker denial on the wire"
     );
 }
+
+#[tokio::test]
+async fn pending_human_attaches_untruncated_local_plan_and_never_sends_it_to_brain() {
+    use tamma_brain_client::{ApprovedWaitBinding, WaitPlanEvidence};
+    struct PlanExec {
+        plan_body: String,
+        plan_sha: String,
+        approved_bindings: Mutex<Vec<(String, ApprovedWaitBinding)>>,
+    }
+    impl ExactCallExecutor for PlanExec {
+        fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            CallOutcome::default()
+        }
+        fn wait_plan_evidence(
+            &self,
+            _run_id: &str,
+            wait: &tamma_brain_client::protocol::AwaitHumanDirective,
+        ) -> Option<WaitPlanEvidence> {
+            (wait.kind == tamma_brain_client::protocol::HumanWaitKind::PlanDecision).then(|| {
+                WaitPlanEvidence {
+                    stage_id: "plan".into(),
+                    body: self.plan_body.clone(),
+                    sha256: self.plan_sha.clone(),
+                    truncated: false,
+                }
+            })
+        }
+        fn on_wait_approved(&self, run_id: &str, binding: &ApprovedWaitBinding) {
+            self.approved_bindings
+                .lock()
+                .unwrap()
+                .push((run_id.to_owned(), binding.clone()));
+        }
+    }
+
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let plan_canary = "LOCAL_ONLY_PLAN_CANARY_9821";
+    let full_plan = format!(
+        "## Full Plan\n{}\n{plan_canary}",
+        "step detail\n".repeat(500)
+    );
+    assert!(full_plan.len() > 6_000);
+    let plan_sha = tamma_brain_client::device::sha256_hex(full_plan.as_bytes());
+    let exec = Arc::new(PlanExec {
+        plan_body: full_plan.clone(),
+        plan_sha: plan_sha.clone(),
+        approved_bindings: Mutex::default(),
+    });
+    let svc = BrainService::open(config(dir.path()), exec.clone()).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(mock.url()),
+        engine: None,
+    })
+    .unwrap();
+    svc.accept_workflow_consent().unwrap();
+    svc.set_session(session(fixture)).await.unwrap();
+    svc.register_device(RegisterParams::default())
+        .await
+        .unwrap();
+
+    // Start the v2 human-wait scenario (pauses on a PlanDecision wait after stage `plan`).
+    let started = svc
+        .run_start(start_params("await-human.v1", false))
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+    let pending = first_wait(&svc, &run_id).await;
+    let w = &pending["pending"][0];
+    assert_eq!(w["plan_stage_id"], "plan", "{w}");
+    assert_eq!(w["plan_sha256"], plan_sha, "{w}");
+    assert!(w.get("plan_truncated").is_none(), "{w}");
+    let shown = w["plan_body"].as_str().expect("plan_body exposed locally");
+    assert!(shown.contains(plan_canary), "full plan must not truncate");
+    assert_eq!(shown.len(), full_plan.len());
+
+    let wait_id = w["wait_id"].as_str().unwrap().to_owned();
+    svc.run_respond(respond_params(&run_id, &wait_id, "approve", "looks good"))
+        .await
+        .unwrap();
+    let done = finished(&svc, &run_id).await;
+    assert_eq!(done["status"], "completed", "{done}");
+
+    // `on_wait_approved` received the exact plan hash shown to the person.
+    let recorded = exec.approved_bindings.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].0, run_id);
+    assert_eq!(recorded[0].1.plan_stage_id.as_deref(), Some("plan"));
+    assert_eq!(
+        recorded[0].1.plan_sha256.as_deref(),
+        Some(plan_sha.as_str())
+    );
+    assert!(!recorded[0].1.plan_truncated);
+
+    // An `auto` answer never triggers `on_wait_approved`.
+    let started_auto = svc
+        .run_start(start_params("await-human.v1", false))
+        .await
+        .unwrap();
+    let run_auto = started_auto["run_id"].as_str().unwrap().to_owned();
+    let pending_auto = first_wait(&svc, &run_auto).await;
+    let wait_auto = pending_auto["pending"][0]["wait_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let auto_resp: RunRespondParams = serde_json::from_value(json!({
+        "run_id": run_auto,
+        "wait_id": wait_auto,
+        "choice": "approve",
+        "answered_by": "auto",
+    }))
+    .unwrap();
+    svc.run_respond(auto_resp).await.unwrap();
+    let done_auto = finished(&svc, &run_auto).await;
+    assert_eq!(done_auto["status"], "completed", "{done_auto}");
+    assert_eq!(
+        exec.approved_bindings.lock().unwrap().len(),
+        1,
+        "AnsweredBy::Auto must never record a wait approval binding"
+    );
+
+    // Local plan body never leaked to any Brain request or receipt.
+    let receipts_json = serde_json::to_string(&mock.receipts()).unwrap();
+    assert!(
+        !receipts_json.contains(plan_canary),
+        "plan body must never reach Brain: {receipts_json}"
+    );
+}

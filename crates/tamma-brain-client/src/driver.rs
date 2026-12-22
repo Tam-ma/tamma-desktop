@@ -144,6 +144,41 @@ impl CallOutcome {
     }
 }
 
+/// Local-only plan or proposal evidence attached to a [`PendingHuman`] wait so the person can
+/// review the exact plan/targets/commands before approving. Never sent to the Brain server.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WaitPlanEvidence {
+    pub stage_id: String,
+    /// Full plan/proposal text (secrets redacted; never truncated by `PendingHuman`).
+    pub body: String,
+    /// Lowercase 64-hex SHA-256 digest of the local step output shown to the person.
+    pub sha256: String,
+    /// True if the stored local step output was truncated when persisted.
+    pub truncated: bool,
+}
+
+impl std::fmt::Debug for WaitPlanEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaitPlanEvidence")
+            .field("stage_id", &self.stage_id)
+            .field("body_len", &self.body.len())
+            .field("sha256", &self.sha256)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+/// Exact approval binding captured when the person explicitly approves a human wait
+/// (`answered_by == AnsweredBy::User`, `choice == "approve"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedWaitBinding {
+    pub action_key: Option<String>,
+    pub binds: Option<String>,
+    pub plan_stage_id: Option<String>,
+    pub plan_sha256: Option<String>,
+    pub plan_truncated: bool,
+}
+
 /// Executes governed `ExactCall`s locally. Implementations are synchronous and run on a
 /// blocking thread; they must honour `ctx.cancel` cooperatively and must never persist or
 /// log `ctx.directive` content.
@@ -162,10 +197,29 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         None
     }
 
+    /// Local-only plan/proposal evidence to display in the approval card for `wait` and bind its
+    /// approval to via SHA-256. Never sent to the Brain server.
+    fn wait_plan_evidence(
+        &self,
+        _run_id: &str,
+        _wait: &AwaitHumanDirective,
+    ) -> Option<WaitPlanEvidence> {
+        None
+    }
+
     /// Called once when the person explicitly approves an `action_approval` human wait in this
     /// run (`answered_by == AnsweredBy::User`, `choice == "approve"`). Implementations may grant
     /// a single-use approval for that exact action so the person is not asked twice.
     fn on_action_approved(&self, _run_id: &str, _action_key: &str) {}
+
+    /// Called once when the person explicitly approves an `action_approval` or `plan_decision`
+    /// human wait (`answered_by == AnsweredBy::User`, `choice == "approve"`), carrying the exact
+    /// plan hash that was shown so a later changed target or command re-asks.
+    fn on_wait_approved(&self, run_id: &str, binding: &ApprovedWaitBinding) {
+        if let Some(action_key) = binding.action_key.as_deref() {
+            self.on_action_approved(run_id, action_key);
+        }
+    }
 
     /// Drives a child run it takes to its end (blocking) and returns how it ended with its
     /// final token as the completion proof. The directive is moved in and dropped there.
@@ -341,6 +395,7 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         executed_role,
         acceptance: None,
         result: None,
+        hashes: std::collections::BTreeMap::new(),
     }
 }
 
@@ -433,6 +488,20 @@ fn clip_text(s: &str, max: usize) -> String {
 /// Bound for the text this computer adds under a wait's question ([`ExactCallExecutor::wait_note`]).
 const MAX_LOCAL_NOTE_CHARS: usize = 4_000;
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Strips non-newline/tab control characters from a local plan body without truncating it, and
+/// redacts known credential tokens so secrets never appear in an approval card.
+fn sanitize_plan_body(s: &str) -> String {
+    let redacted = tamma_core::redact::redact_known_tokens(s);
+    redacted
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect()
+}
+
 /// A question or approval a paused run waits on, as shown to the person. Held in memory only.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct PendingHuman {
@@ -452,6 +521,21 @@ pub struct PendingHuman {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_key: Option<String>,
     pub expires_at_ms: u64,
+    /// Optional local binding key from `AwaitHumanDirective.binds` (e.g. `"plan"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binds: Option<String>,
+    /// Local stage id that produced `plan_body` (local only; never sent to Brain).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_stage_id: Option<String>,
+    /// Full local plan/proposal text with secrets redacted (never truncated; local only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_body: Option<String>,
+    /// Exact lowercase 64-hex SHA-256 of the local step output shown to the person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_sha256: Option<String>,
+    /// True when the stored local step output was truncated before display.
+    #[serde(skip_serializing_if = "is_false")]
+    pub plan_truncated: bool,
 }
 
 impl std::fmt::Debug for PendingHuman {
@@ -462,13 +546,18 @@ impl std::fmt::Debug for PendingHuman {
             .field("stage_id", &self.stage_id)
             .field("kind", &self.kind)
             .field("options", &self.options.len())
+            .field("binds", &self.binds)
+            .field("plan_stage_id", &self.plan_stage_id)
+            .field("has_plan_body", &self.plan_body.is_some())
+            .field("plan_sha256", &self.plan_sha256)
+            .field("plan_truncated", &self.plan_truncated)
             .finish_non_exhaustive()
     }
 }
 
 impl PendingHuman {
     /// Bounds every field: ids must look like ids, text is clipped, only delivery action keys
-    /// are kept.
+    /// or valid wire ids are kept.
     pub fn from_directive(run_id: &str, d: AwaitHumanDirective) -> Self {
         PendingHuman {
             run_id: run_id.to_owned(),
@@ -493,7 +582,29 @@ impl PendingHuman {
                 .action_key
                 .filter(|k| is_delivery_action(k) || is_wire_id(k)),
             expires_at_ms: d.expires_at_ms,
+            binds: d.binds.filter(|b| is_wire_id(b)),
+            plan_stage_id: None,
+            plan_body: None,
+            plan_sha256: None,
+            plan_truncated: false,
         }
+    }
+
+    /// Attaches local-only plan/proposal evidence to this wait without truncating the plan body.
+    pub fn with_plan_evidence(mut self, evidence: Option<WaitPlanEvidence>) -> Self {
+        if let Some(ev) = evidence {
+            let body = sanitize_plan_body(&ev.body);
+            if !body.trim().is_empty()
+                && is_wire_id(&ev.stage_id)
+                && crate::protocol::is_valid_sha256_hex(&ev.sha256)
+            {
+                self.plan_stage_id = Some(ev.stage_id);
+                self.plan_body = Some(body);
+                self.plan_sha256 = Some(ev.sha256);
+                self.plan_truncated = ev.truncated;
+            }
+        }
+        self
     }
 
     /// Sets the root run id when this wait belongs to a child sub-workflow.
@@ -1077,6 +1188,7 @@ impl RemoteRunDriver {
             executed_role: None,
             acceptance: None,
             result: None,
+            hashes: std::collections::BTreeMap::new(),
         })
     }
 
@@ -1238,11 +1350,34 @@ impl RemoteRunDriver {
                 "await_human carries an invalid wait_id".into(),
             ));
         }
+        if wait.binds.as_deref().is_some_and(|b| !is_wire_id(b)) {
+            return Err(BrainClientError::Protocol(
+                "await_human carries an invalid binds key".into(),
+            ));
+        }
+        if wait
+            .evidence_stage_id
+            .as_deref()
+            .is_some_and(|s| !is_wire_id(s))
+        {
+            return Err(BrainClientError::Protocol(
+                "await_human carries an invalid evidence_stage_id".into(),
+            ));
+        }
         let note = self.exec.wait_note(&wait);
-        let pending = PendingHuman::from_directive(run_id, wait).with_local_note(note.as_deref());
+        let evidence = self.exec.wait_plan_evidence(run_id, &wait);
+        let pending = PendingHuman::from_directive(run_id, wait)
+            .with_local_note(note.as_deref())
+            .with_plan_evidence(evidence);
         let wait_id = pending.wait_id.clone();
         let wait_kind = pending.kind;
-        let wait_action_key = pending.action_key.clone();
+        let wait_binding = ApprovedWaitBinding {
+            action_key: pending.action_key.clone(),
+            binds: pending.binds.clone(),
+            plan_stage_id: pending.plan_stage_id.clone(),
+            plan_sha256: pending.plan_sha256.clone(),
+            plan_truncated: pending.plan_truncated,
+        };
         // `expires_at_ms == 0` means no deadline; human waits never expire locally.
         let _has_deadline = pending.expires_at_ms > 0;
         let mut rx = self.waits.register(pending);
@@ -1261,16 +1396,14 @@ impl RemoteRunDriver {
                     let Ok((answer, delivered)) = got else {
                         return Err(BrainClientError::Local("the wait was closed".into()));
                     };
-                    let approved_action = (wait_kind == HumanWaitKind::ActionApproval
-                        && answer.answered_by == AnsweredBy::User
-                        && answer.choice == "approve")
-                        .then(|| wait_action_key.clone())
-                        .flatten();
+                    let record_approval = matches!(
+                        wait_kind,
+                        HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
+                    ) && answer.answered_by == AnsweredBy::User
+                        && answer.choice == "approve";
                     let res = self.send_answer(run_id, run_token, answer).await;
-                    if res.is_ok() {
-                        if let Some(action_key) = approved_action {
-                            self.exec.on_action_approved(run_id, &action_key);
-                        }
+                    if res.is_ok() && record_approval {
+                        self.exec.on_wait_approved(run_id, &wait_binding);
                     }
                     let _ = delivered.send(res.as_ref().map(|_| ()).map_err(Clone::clone));
                     return res.map(Some);
@@ -1523,6 +1656,8 @@ mod tests {
             assumption_reason: None,
             expires_at_ms: 0,
             questions: Vec::new(),
+            binds: None,
+            evidence_stage_id: None,
         };
         let pending = PendingHuman::from_directive("run-1", wait())
             .with_local_note(Some("Failed checks:\n- acceptance\u{7}"));
@@ -1576,6 +1711,8 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 1,
                 questions: Vec::new(),
+                binds: None,
+                evidence_stage_id: None,
             },
         );
         assert_eq!(pending.question, "Merge?");
@@ -1681,6 +1818,8 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
+                binds: None,
+                evidence_stage_id: None,
             },
         );
         let timed = PendingHuman::from_directive(
@@ -1701,6 +1840,8 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 1_900_000_000_000,
                 questions: Vec::new(),
+                binds: None,
+                evidence_stage_id: None,
             },
         );
         assert_eq!(no_deadline.expires_at_ms, 0);
@@ -1761,6 +1902,8 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
+                binds: None,
+                evidence_stage_id: None,
             },
         );
         assert_eq!(valid.action_key.as_deref(), Some("tracker.issue.label"));
@@ -1780,8 +1923,113 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
+                binds: None,
+                evidence_stage_id: None,
             },
         );
         assert_eq!(unsafe_key.action_key, None);
+    }
+
+    #[test]
+    fn pending_human_shows_full_untruncated_redacted_plan_and_hides_body_from_debug() {
+        // Construct a synthetic credential token at runtime (never a literal secret).
+        let token_prefix = ["gh", "p_"].concat();
+        let fake_token = format!("{token_prefix}{}", "a1B2c3D4e5F6".repeat(3));
+        let long_section = "plan step detail line\n".repeat(600);
+        let full_plan = format!(
+            "## Plan\n1. Inspect targets\nToken: {fake_token}\n{long_section}END_SENTINEL_12345\x07\tkept"
+        );
+        assert!(
+            full_plan.len() > 12_000,
+            "plan must exceed MAX_LOCAL_NOTE_CHARS to prove it is never truncated"
+        );
+        let expected_sha = sha256_hex(full_plan.as_bytes());
+        let pending = PendingHuman::from_directive(
+            "run-plan-1",
+            AwaitHumanDirective {
+                wait_id: "w-plan".into(),
+                step_seq: 3,
+                stage_id: "plan".into(),
+                kind: HumanWaitKind::PlanDecision,
+                reason_code: Some("plan.confirm".into()),
+                question: "Approve this plan?".into(),
+                options: vec![WaitOption {
+                    id: "approve".into(),
+                    label: "Approve".into(),
+                }],
+                action_key: None,
+                assumed: None,
+                assumption_reason: None,
+                expires_at_ms: 0,
+                questions: Vec::new(),
+                binds: Some("plan".into()),
+                evidence_stage_id: Some("plan".into()),
+            },
+        )
+        .with_plan_evidence(Some(WaitPlanEvidence {
+            stage_id: "plan".into(),
+            body: full_plan.clone(),
+            sha256: expected_sha.clone(),
+            truncated: false,
+        }));
+
+        assert_eq!(pending.binds.as_deref(), Some("plan"));
+        assert_eq!(pending.plan_stage_id.as_deref(), Some("plan"));
+        assert_eq!(pending.plan_sha256.as_deref(), Some(expected_sha.as_str()));
+        assert!(!pending.plan_truncated);
+        let body = pending.plan_body.as_deref().expect("plan_body attached");
+        assert!(
+            body.contains("END_SENTINEL_12345"),
+            "full plan body must never be truncated"
+        );
+        assert!(
+            body.contains("\tkept") && !body.contains('\x07'),
+            "tabs/newlines preserved; other control chars stripped"
+        );
+        assert!(
+            !body.contains(&fake_token),
+            "known token patterns must be redacted from plan_body"
+        );
+        assert!(
+            body.len() > 12_000,
+            "redacted plan must remain untruncated (len={})",
+            body.len()
+        );
+        let dbg = format!("{pending:?}");
+        assert!(
+            !dbg.contains("END_SENTINEL_12345") && !dbg.contains(&fake_token),
+            "Debug must never leak plan_body: {dbg}"
+        );
+        assert!(dbg.contains("has_plan_body: true"), "{dbg}");
+
+        // Invalid sha256 or stage_id is refused.
+        let rejected = PendingHuman::from_directive(
+            "run-plan-2",
+            AwaitHumanDirective {
+                wait_id: "w-plan-2".into(),
+                step_seq: 3,
+                stage_id: "plan".into(),
+                kind: HumanWaitKind::PlanDecision,
+                reason_code: None,
+                question: "Approve?".into(),
+                options: vec![],
+                action_key: None,
+                assumed: None,
+                assumption_reason: None,
+                expires_at_ms: 0,
+                questions: Vec::new(),
+                binds: Some("bad\nbinds".into()),
+                evidence_stage_id: None,
+            },
+        )
+        .with_plan_evidence(Some(WaitPlanEvidence {
+            stage_id: "plan".into(),
+            body: "plan text".into(),
+            sha256: "not-a-sha".into(),
+            truncated: false,
+        }));
+        assert_eq!(rejected.binds, None);
+        assert_eq!(rejected.plan_body, None);
+        assert_eq!(rejected.plan_sha256, None);
     }
 }
