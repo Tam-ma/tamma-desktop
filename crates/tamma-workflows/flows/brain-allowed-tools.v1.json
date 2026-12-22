@@ -2873,6 +2873,17 @@
       ]
     },
     {
+      "action_id": "process.stop.recorded",
+      "aliases": [
+        "effect:process.stop.recorded",
+        "effect:process_stop_recorded"
+      ],
+      "name": "process_stop_recorded",
+      "reason": "no_executable_tool",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
       "action_id": "project.create",
       "aliases": [
         "tool:project.clone",
@@ -2882,6 +2893,17 @@
       ],
       "name": "project_create",
       "reason": "agent_token_required",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "project.processes.list",
+      "aliases": [
+        "platform-task:project.processes.list",
+        "platform-task:project_processes_list"
+      ],
+      "name": "project_processes_list",
+      "reason": "no_executable_tool",
       "status": "no_tool_yet",
       "tools": []
     },
@@ -3989,7 +4011,7 @@
       ]
     }
   ],
-  "matrix_version": 5,
+  "matrix_version": 6,
   "no_tool_yet_names": [
     "access.change",
     "access_change",
@@ -4505,7 +4527,9 @@
     "effect:orchestrator_config_delete",
     "effect:orchestrator_config_set",
     "effect:process.spawn",
+    "effect:process.stop.recorded",
     "effect:process_spawn",
+    "effect:process_stop_recorded",
     "effect:project.repos.record",
     "effect:project_repos_record",
     "effect:repo.commit",
@@ -4789,7 +4813,9 @@
     "pkg_publish_public",
     "platform-task:governance.policy.update",
     "platform-task:governance_policy_update",
+    "platform-task:project.processes.list",
     "platform-task:project.repos.find",
+    "platform-task:project_processes_list",
     "platform-task:project_repos_find",
     "platform-task:provider.account.switch",
     "platform-task:provider_account_switch",
@@ -4809,12 +4835,16 @@
     "preview_run",
     "process.kill.other",
     "process.long",
+    "process.stop.recorded",
     "process_kill_other",
     "process_long",
+    "process_stop_recorded",
     "project.create",
+    "project.processes.list",
     "project.repos.find",
     "project.repos.record",
     "project_create",
+    "project_processes_list",
     "project_repos_find",
     "project_repos_record",
     "provider.cli.install",
