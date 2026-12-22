@@ -1548,7 +1548,10 @@ fn directive_is_mutating(directive: &tamma_brain_client::protocol::StepDirective
             role,
             allowed_tools,
             ..
-        } => TurnPermissions::for_call(*role, allowed_tools).is_none_or(|p| p.is_mutating()),
+        } => match TurnPermissions::for_call(*role, allowed_tools) {
+            Ok(p) => p.is_mutating(),
+            Err(_) => true,
+        },
         ExactCall::GitAction { action_key } => {
             !matches!(action_key.as_str(), "status" | "diff_stat")
         }
@@ -1708,7 +1711,7 @@ impl TurnPermissions {
     /// Includes `shell` (`bash`, `run_tests`, `run_lint`) because every shell tool invokes the
     /// harness `Bash` tool.
     fn is_mutating(&self) -> bool {
-        self.write || self.shell
+        self.write || self.shell || self.has_non_readonly_matrix_action
     }
     /// The policy the hub routes the turn by: it may edit the worktree exactly when its
     /// tools may (as the approvals that check each call say), so a step that may write is

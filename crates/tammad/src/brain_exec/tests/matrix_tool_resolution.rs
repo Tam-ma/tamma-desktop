@@ -54,6 +54,7 @@ fn step_directive(
         review_vote: None,
         output_schema: None,
         labels: Vec::new(),
+        reads_stages: Vec::new(),
     }
 }
 
