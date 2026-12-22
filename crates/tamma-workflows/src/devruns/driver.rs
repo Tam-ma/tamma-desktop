@@ -4960,6 +4960,12 @@ impl Workflows {
                             }
                         }
                     }
+                    // Never retain a cached pass that ran against an unapproved or refused edit
+                    // to the frozen/tracked test suite.
+                    if tracked_refused || (hash_changed && !already_approved) {
+                        facts.cached_test_run = None;
+                        facts.cached_lint_run = None;
+                    }
                     facts.red_edit_approvable = c.red_tests_sha256.clone().filter(|_| {
                         !tracked_refused && facts.changed_tracked_test_files.is_empty()
                     });
@@ -6005,6 +6011,12 @@ impl Workflows {
                     });
                 }
             }
+        }
+        // Never retain a cached pass that ran against an unapproved or refused edit to the
+        // frozen/tracked test suite.
+        if tracked_refused || (hash_changed && !already_approved) {
+            facts.cached_test_run = None;
+            facts.cached_lint_run = None;
         }
         facts.red_edit_approvable = c
             .head_red_tests_sha256

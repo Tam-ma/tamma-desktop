@@ -414,9 +414,9 @@ fn script_debug_hunt_taking(f: &Fx, question: bool, fix_ms: i64) {
         debug::REVIEW,
         json!({"status": "succeeded", "document": "Approved.", "review_approved": true}),
     );
-    // Its fix and verify steps run the tests: they pass.
+    // Its fix step runs the tests (passing); verify reuses that verified pass on the unchanged
+    // worktree instead of running the test command a second time.
     f.runner.push_taking(0, PASS, fix_ms);
-    f.runner.push(0, PASS);
 }
 
 // ---------------------------------------------------------------------------------------
