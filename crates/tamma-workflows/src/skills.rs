@@ -100,22 +100,16 @@ const PROJECT_MANAGEMENT_ROLES: &[CanonicalRole] = &[
     CanonicalRole::Architect,
     CanonicalRole::Researcher,
     CanonicalRole::TechWriter,
-    CanonicalRole::ScrumMaster,
-    CanonicalRole::Orchestrator,
-    CanonicalRole::Reviewer,
 ];
 const UX_ACCESSIBILITY_ROLES: &[CanonicalRole] = &[
     CanonicalRole::UxDesigner,
     CanonicalRole::Tester,
-    CanonicalRole::Reviewer,
     CanonicalRole::Developer,
-    CanonicalRole::Architect,
 ];
 const UX_DESIGN_ROLES: &[CanonicalRole] = &[
     CanonicalRole::UxDesigner,
     CanonicalRole::ProductOwner,
     CanonicalRole::Reviewer,
-    CanonicalRole::Architect,
 ];
 
 /// Registered built-in skills (`prompts/skills/<id>.md`).
@@ -450,32 +444,61 @@ mod tests {
 
     #[test]
     fn project_management_and_ux_skills_resolve_for_their_roles_and_reject_incompatible_ones() {
-        let pm = resolve(CanonicalRole::ProductOwner, "project-management").unwrap();
-        assert_eq!(pm.output_schema_id, "skill.project-management.v1");
-        assert!(resolve(CanonicalRole::Architect, "project-management").is_ok());
-        assert!(resolve(CanonicalRole::Researcher, "project-management").is_ok());
-        assert!(resolve(CanonicalRole::TechWriter, "project-management").is_ok());
-        assert!(matches!(
-            resolve(CanonicalRole::Pentester, "project-management"),
-            Err(SkillError::IncompatibleRole { .. })
-        ));
+        let cases: &[(&str, &str, &[CanonicalRole], &str)] = &[
+            (
+                "project-management",
+                "skill.project-management.v1",
+                &[
+                    CanonicalRole::ProductOwner,
+                    CanonicalRole::Architect,
+                    CanonicalRole::Researcher,
+                    CanonicalRole::TechWriter,
+                ],
+                "critical-path risks",
+            ),
+            (
+                "ux-accessibility",
+                "skill.ux-accessibility.v1",
+                &[
+                    CanonicalRole::UxDesigner,
+                    CanonicalRole::Tester,
+                    CanonicalRole::Developer,
+                ],
+                "WCAG 2.1 AA",
+            ),
+            (
+                "ux-design",
+                "skill.ux-design.v1",
+                &[
+                    CanonicalRole::UxDesigner,
+                    CanonicalRole::ProductOwner,
+                    CanonicalRole::Reviewer,
+                ],
+                "token-grounded user flows",
+            ),
+        ];
 
-        let a11y = resolve(CanonicalRole::Tester, "ux-accessibility").unwrap();
-        assert_eq!(a11y.output_schema_id, "skill.ux-accessibility.v1");
-        assert!(resolve(CanonicalRole::UxDesigner, "ux-accessibility").is_ok());
-        assert!(resolve(CanonicalRole::Developer, "ux-accessibility").is_ok());
-        assert!(matches!(
-            resolve(CanonicalRole::Dba, "ux-accessibility"),
-            Err(SkillError::IncompatibleRole { .. })
-        ));
-
-        let ux = resolve(CanonicalRole::UxDesigner, "ux-design").unwrap();
-        assert_eq!(ux.output_schema_id, "skill.ux-design.v1");
-        assert!(resolve(CanonicalRole::ProductOwner, "ux-design").is_ok());
-        assert!(resolve(CanonicalRole::Reviewer, "ux-design").is_ok());
-        assert!(matches!(
-            resolve(CanonicalRole::Sre, "ux-design"),
-            Err(SkillError::IncompatibleRole { .. })
-        ));
+        for &(skill_id, schema_id, expected_roles, body_snippet) in cases {
+            let mut permitted = BTreeSet::new();
+            for role in CanonicalRole::ALL {
+                match resolve(role, skill_id) {
+                    Ok(spec) => {
+                        assert_eq!(spec.output_schema_id, schema_id);
+                        assert!(
+                            spec.prompt.contains(body_snippet),
+                            "skill `{skill_id}` missing body snippet `{body_snippet}`"
+                        );
+                        permitted.insert(role);
+                    }
+                    Err(SkillError::IncompatibleRole { .. }) => {}
+                    Err(other) => panic!("unexpected error for ({role:?}, {skill_id}): {other:?}"),
+                }
+            }
+            let expected: BTreeSet<CanonicalRole> = expected_roles.iter().copied().collect();
+            assert_eq!(
+                permitted, expected,
+                "exact allowed roles mismatch for skill `{skill_id}`"
+            );
+        }
     }
 }

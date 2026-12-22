@@ -2036,14 +2036,25 @@ async fn d15_5_skill_attaches_prompt_ignores_model_tier_and_rejects_unregistered
 
     // 5. Newly registered skills (`project-management`, `ux-accessibility`, `ux-design`)
     //    attach cleanly for their permitted roles and stay bound to the step's canonical role.
-    for (role, skill, schema) in [
+    for (role, skill, schema, body_snippet) in [
         (
             Role::ProductOwner,
             "project-management",
             "skill.project-management.v1",
+            "critical-path risks",
         ),
-        (Role::Tester, "ux-accessibility", "skill.ux-accessibility.v1"),
-        (Role::UxDesigner, "ux-design", "skill.ux-design.v1"),
+        (
+            Role::Tester,
+            "ux-accessibility",
+            "skill.ux-accessibility.v1",
+            "WCAG 2.1 AA",
+        ),
+        (
+            Role::UxDesigner,
+            "ux-design",
+            "skill.ux-design.v1",
+            "token-grounded user flows",
+        ),
     ] {
         let call = ExactCall::ProviderTurn {
             role,
@@ -2067,6 +2078,11 @@ async fn d15_5_skill_attaches_prompt_ignores_model_tier_and_rejects_unregistered
             .next_turn_from(|_| reply(r#"{"summary":"ok"}"#.to_owned()));
         let out = tokio::task::block_in_place(|| exec.execute(&ctx_skill, &call));
         assert_eq!(out.status, CallStatus::Succeeded, "skill `{skill}` failed: {out:?}");
+        assert_eq!(
+            out.executed_role,
+            Some(role.canonical()),
+            "skill `{skill}` must keep executed_role on the step's canonical role"
+        );
         let reqs = w.account.requests();
         assert_eq!(reqs.len(), before + 1);
         let prompt = &reqs.last().unwrap().input;
@@ -2077,6 +2093,10 @@ async fn d15_5_skill_attaches_prompt_ignores_model_tier_and_rejects_unregistered
         assert!(
             prompt.contains(schema),
             "prompt missing schema `{schema}`: {prompt}"
+        );
+        assert!(
+            prompt.contains(body_snippet),
+            "prompt missing markdown body snippet `{body_snippet}` for `{skill}`: {prompt}"
         );
     }
 }
