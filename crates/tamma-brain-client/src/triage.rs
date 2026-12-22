@@ -421,6 +421,8 @@ pub fn sanitize_desktop_triage_receipt(stage_id: &str, receipt: &StepReceipt) ->
         coding: None,
         review_issues: None,
         executed_role,
+        acceptance: None,
+        result: None,
     }
 }
 
@@ -462,6 +464,8 @@ pub fn sanitize_desktop_triage_receipt_json(stage_id: &str, raw: &Value) -> Step
             coding: None,
             review_issues: None,
             executed_role,
+            acceptance: None,
+            result: None,
         },
     )
 }
@@ -520,6 +524,8 @@ pub fn build_desktop_triage_receipt(stage_id: &str, outcomes: Vec<CallOutcome>) 
         coding: None,
         review_issues: None,
         executed_role,
+        acceptance: None,
+        result: None,
     };
     sanitize_desktop_triage_receipt(stage_id, &candidate)
 }
@@ -691,6 +697,8 @@ mod tests {
             coding: None,
             review_issues: None,
             executed_role: None,
+            acceptance: None,
+            result: None,
         };
         let wire = serde_json::to_value(&receipt).unwrap();
         assert_eq!(wire, json!({"status": "succeeded"}));

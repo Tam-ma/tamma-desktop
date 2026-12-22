@@ -546,6 +546,12 @@ fn step_with(
         review_vote,
         output_schema: output_schema.map(str::to_owned),
         labels: labels.into_iter().map(str::to_owned).collect(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
     };
     let cancel = tokio_util::sync::CancellationToken::new();
     let ctx = StepContext {
@@ -641,6 +647,12 @@ async fn ct3_three_to_one_majority_approve_writes_brain_labels_without_dropping_
         review_vote,
         output_schema: output_schema.map(str::to_owned),
         labels: labels.into_iter().map(str::to_owned).collect(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
     };
 
     w.mock.set_playbook_directives(

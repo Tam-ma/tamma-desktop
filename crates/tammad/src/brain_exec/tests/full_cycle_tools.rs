@@ -30,6 +30,7 @@ fn plan_directive() -> StepDirective {
             allowed_tools: tools(&["read", "grep", "glob"]),
             max_turns: Some(24),
             skill: None,
+            timeout_ms: None,
         }],
         max_retries: 2,
         directive_hash: "0".repeat(64),
@@ -38,6 +39,12 @@ fn plan_directive() -> StepDirective {
         review_vote: None,
         output_schema: None,
         labels: Vec::new(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
     }
 }
 
@@ -292,6 +299,7 @@ async fn lite_plan_directive_selects_codex_only_account_end_to_end() {
         allowed_tools: tools(&["read_file", "search"]),
         max_turns: None,
         skill: None,
+        timeout_ms: None,
     }];
     let cancel = tokio_util::sync::CancellationToken::new();
     let ctx = StepContext {
@@ -325,6 +333,7 @@ async fn brain_step_without_max_turns_forwards_none_so_no_turn_cap_is_passed() {
         allowed_tools: tools(&["read", "grep", "glob"]),
         max_turns: None,
         skill: None,
+        timeout_ms: None,
     }];
     let cancel = tokio_util::sync::CancellationToken::new();
     let ctx = StepContext {
@@ -1910,6 +1919,7 @@ async fn d15_5_skill_attaches_prompt_ignores_model_tier_and_rejects_unregistered
         allowed_tools: tools(&["read", "grep", "glob"]),
         max_turns: Some(12),
         skill: Some("network-architecture".into()),
+        timeout_ms: None,
     };
     directive.exact_calls = vec![call_fast.clone()];
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -1935,6 +1945,7 @@ async fn d15_5_skill_attaches_prompt_ignores_model_tier_and_rejects_unregistered
         allowed_tools: tools(&["read", "grep", "glob"]),
         max_turns: Some(12),
         skill: Some("network-architecture".into()),
+        timeout_ms: None,
     };
     directive.recommended_tier = ModelTier::Frontier;
     directive.exact_calls = vec![call_frontier.clone()];
@@ -1976,6 +1987,7 @@ async fn d15_5_skill_attaches_prompt_ignores_model_tier_and_rejects_unregistered
         allowed_tools: tools(&["read"]),
         max_turns: Some(4),
         skill: Some("unregistered-skill".into()),
+        timeout_ms: None,
     };
     directive.exact_calls = vec![bad_call.clone()];
     let ctx_bad = StepContext {
@@ -2000,6 +2012,7 @@ async fn d15_5_skill_attaches_prompt_ignores_model_tier_and_rejects_unregistered
         allowed_tools: tools(&["read"]),
         max_turns: Some(4),
         skill: Some("network-architecture".into()),
+        timeout_ms: None,
     };
     let blocked_role = tokio::task::block_in_place(|| exec.execute(&ctx_bad, &wrong_role_call));
     assert_eq!(blocked_role.status, CallStatus::Blocked);

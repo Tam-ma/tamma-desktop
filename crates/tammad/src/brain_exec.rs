@@ -126,6 +126,9 @@ pub(crate) struct DaemonExecutor {
     /// The issue a `desktop-triage` run triages, and what its earlier steps decided.
     triage: Option<triage::TriageTarget>,
     triage_state: Mutex<triage::TriageLocal>,
+    /// Single-use approvals granted by the person through a Brain `action_approval` wait
+    /// (`(run_id, canonical_matrix_action_id)`), consumed on first matching `tracker_action`.
+    approved_actions: Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 impl std::fmt::Debug for DaemonExecutor {
@@ -157,6 +160,7 @@ impl DaemonExecutor {
             delivery: Mutex::default(),
             triage,
             triage_state: Mutex::default(),
+            approved_actions: Mutex::default(),
         }
     }
 
@@ -1339,6 +1343,56 @@ impl DaemonExecutor {
             .filter(|argv| confirmed.contains(argv))
     }
 
+    /// Resolves a `tracker_action` key against the shipped action matrix, checks local
+    /// governance/approval (consuming a single-use `action_approval` grant from the same run
+    /// when `params` are absent), and returns a closed blocked reason if unknown, denied, or
+    /// not yet implemented on Desktop (never silently succeeding).
+    fn tracker_action(
+        &self,
+        ctx: &StepContext<'_>,
+        action: &str,
+        params: Option<&Value>,
+    ) -> CallOutcome {
+        let Some(matrix_id) = resolve_tracker_matrix_id(action) else {
+            return CallOutcome {
+                local_detail: Some(format!(
+                    "unknown tracker_action key `{action}`: not in the shipped action matrix"
+                )),
+                ..CallOutcome::blocked("tracker_action.unknown_action")
+            };
+        };
+        // A prior `action_approval` human wait in this same run counts ONCE for the exact
+        // parameterless action key so the person is not asked twice. If `params` are present
+        // (dynamic target/command), always run the local governance gate until plan-hash
+        // binding lands.
+        let pre_approved =
+            params.is_none()
+                && self.approved_actions.lock().ok().is_some_and(|mut set| {
+                    set.remove(&(ctx.run_id.to_owned(), matrix_id.to_owned()))
+                });
+        if !pre_approved
+            && !self.allowed(
+                ctx,
+                matrix_id,
+                &format!("Allow tracker action `{matrix_id}`?"),
+            )
+        {
+            return CallOutcome {
+                action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
+                ..CallOutcome::blocked("tracker_action.denied")
+            };
+        }
+        // Known matrix key, approved (or auto-allowed), but Desktop has no generic tracker
+        // mutation executor for `tracker_action` yet: return blocked with a closed reason,
+        // NEVER as done.
+        CallOutcome {
+            local_detail: Some(format!(
+                "tracker action `{matrix_id}` is recognized in the action matrix but has no Desktop executor yet"
+            )),
+            ..CallOutcome::blocked("tracker_action.unsupported")
+        }
+    }
+
     /// Drives an issue cycle's `desktop-coding` child through the coding driver here.
     fn run_coding_child(
         &self,
@@ -1431,6 +1485,21 @@ impl DaemonExecutor {
     }
 }
 
+/// Resolves a `tracker_action` key (canonical matrix id, underscore form, or matrix alias) to
+/// its canonical shipped action matrix id.
+fn resolve_tracker_matrix_id(action: &str) -> Option<&'static str> {
+    let trimmed = action.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(entry) = tamma_workflows::brain_tools::lookup_matrix_action(trimmed) {
+        return Some(entry.action_id.as_str());
+    }
+    tamma_decide::matrix::shipped_matrix()
+        .resolve_action(trimmed)
+        .map(|a| a.id.as_str())
+}
+
 impl ExactCallExecutor for DaemonExecutor {
     /// Under the Brain's `done_checks_failed` question (it follows a delivery whose done
     /// checks failed), what failed. No other question gets a note.
@@ -1443,6 +1512,15 @@ impl ExactCallExecutor for DaemonExecutor {
         }
         let delivery = self.delivery.lock().ok()?;
         delivery.done_checks.as_ref().map(|n| n.to_string())
+    }
+
+    fn on_action_approved(&self, run_id: &str, action_key: &str) {
+        let Some(canonical) = resolve_tracker_matrix_id(action_key) else {
+            return;
+        };
+        if let Ok(mut set) = self.approved_actions.lock() {
+            set.insert((run_id.to_owned(), canonical.to_owned()));
+        }
     }
 
     fn takes_child(&self, workflow_id: &str) -> bool {
@@ -1511,7 +1589,9 @@ impl ExactCallExecutor for DaemonExecutor {
             ExactCall::VerifyGate {
                 required_checks, ..
             } => self.verify_gate(ctx, required_checks, &mut delivery),
-            ExactCall::GitAction { action_key } => self.git_action(ctx, action_key, &mut delivery),
+            ExactCall::GitAction { action_key, .. } => {
+                self.git_action(ctx, action_key, &mut delivery)
+            }
             ExactCall::McpTool { server, tool, .. }
                 if server == "github" && tool == "get_pull_request_diff" =>
             {
@@ -1530,6 +1610,12 @@ impl ExactCallExecutor for DaemonExecutor {
             }
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
             ExactCall::FileIssue(f) => return self.file_issue(ctx, f),
+            ExactCall::TrackerAction { action, params } => {
+                self.tracker_action(ctx, action, params.as_ref())
+            }
+            ExactCall::ProjectProbe { .. } => CallOutcome::blocked("project_probe.unsupported"),
+            ExactCall::HygieneAction { .. } => CallOutcome::blocked("hygiene_action.unsupported"),
+            ExactCall::DoneFacts { .. } => CallOutcome::blocked("done_facts.unsupported"),
         };
         // A delivery action reported `denied` leaves the review standing: the run's fallback
         // (the local merge) delivers that same reviewed change.
@@ -5442,6 +5528,12 @@ mod tests {
             review_vote: None,
             output_schema: None,
             labels: Vec::new(),
+            step_kind: None,
+            narration: None,
+            timeout_ms: None,
+            poll_interval_ms: None,
+            retry_policy: None,
+            approval_policy: None,
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -5453,6 +5545,8 @@ mod tests {
             &ctx,
             &ExactCall::GitAction {
                 action_key: "sync".into(),
+                base_ref: None,
+                allow_detached: None,
             },
         );
         assert_eq!(outcome.status, CallStatus::Blocked);
@@ -5469,6 +5563,8 @@ mod tests {
         assert!(!exec.takes_child(tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID));
         let status = ExactCall::GitAction {
             action_key: "status".into(),
+            base_ref: None,
+            allow_detached: None,
         };
         assert_eq!(
             exec.execute(&ctx, &status).note.as_deref(),
@@ -5485,7 +5581,9 @@ mod tests {
                 exec.execute(
                     &ctx,
                     &ExactCall::GitAction {
-                        action_key: key.into()
+                        action_key: key.into(),
+                        base_ref: None,
+                        allow_detached: None,
                     }
                 )
                 .status,
@@ -5513,6 +5611,12 @@ mod tests {
             review_vote: None,
             output_schema: None,
             labels: Vec::new(),
+            step_kind: None,
+            narration: None,
+            timeout_ms: None,
+            poll_interval_ms: None,
+            retry_policy: None,
+            approval_policy: None,
         }
     }
 
@@ -5571,6 +5675,8 @@ mod tests {
                 &ctx,
                 &ExactCall::GitAction {
                     action_key: key.into(),
+                    base_ref: None,
+                    allow_detached: None,
                 },
             );
             assert_eq!(exec.wait_note(&wait("done_checks_failed")), None, "{key}");
@@ -5603,6 +5709,7 @@ mod tests {
             &ExactCall::VerifyGate {
                 gate_id: "g1".into(),
                 required_checks: vec!["tests".into()],
+                checks: vec![],
             },
         );
         assert_eq!(outcome.status, CallStatus::Blocked);
@@ -5772,6 +5879,12 @@ mod tests {
             review_vote: None,
             output_schema: None,
             labels: Vec::new(),
+            step_kind: None,
+            narration: None,
+            timeout_ms: None,
+            poll_interval_ms: None,
+            retry_policy: None,
+            approval_policy: None,
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -5781,6 +5894,8 @@ mod tests {
         };
         let call = |key: &str| ExactCall::GitAction {
             action_key: key.into(),
+            base_ref: None,
+            allow_detached: None,
         };
         let repo_json = |p: &Path| serde_json::json!(p.to_str().unwrap());
 
@@ -6295,6 +6410,150 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(15), drive)
             .await
             .expect("workflow drive completes after child wait is answered");
+    }
+
+    #[test]
+    fn tracker_action_checks_matrix_honors_single_use_grant_and_never_reports_done() {
+        use tamma_brain_client::protocol::ActionOutcome;
+        let dir = tempfile::tempdir().unwrap();
+        let wf = Arc::new(
+            tamma_workflows::Workflows::open(
+                tamma_workflows::WorkflowsConfig::new(
+                    dir.path().into(),
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                ),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap(),
+        );
+        tamma_workflows::tutorial::testing::seed_finished(dir.path()).unwrap();
+        // Dial 0 refuses non-zero actions when no workflow/card is attached.
+        wf.governance_dial_set(serde_json::json!({"value": 0}), "test")
+            .unwrap();
+        let exec = DaemonExecutor::new(
+            None,
+            None,
+            Arc::downgrade(&wf),
+            None,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let directive = lone_step("bookkeep");
+        let ctx = StepContext {
+            run_id: "run-tracker-1",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+
+        // 1. Unknown action key -> closed unknown_action, never done.
+        let unknown = exec.execute(
+            &ctx,
+            &ExactCall::TrackerAction {
+                action: "made_up.not_in_matrix".into(),
+                params: None,
+            },
+        );
+        assert_eq!(unknown.status, CallStatus::Blocked);
+        assert_eq!(
+            unknown.note.as_deref(),
+            Some("tracker_action.unknown_action")
+        );
+        assert_eq!(unknown.action_outcome, None);
+
+        // 2. Known matrix action refused at dial 0 -> denied, never needs_approval.
+        let denied = exec.execute(
+            &ctx,
+            &ExactCall::TrackerAction {
+                action: "tracker.issue.label".into(),
+                params: None,
+            },
+        );
+        assert_eq!(denied.status, CallStatus::Blocked);
+        assert_eq!(denied.note.as_deref(), Some("tracker_action.denied"));
+        assert_eq!(denied.action_outcome, Some(ActionOutcome::Denied));
+
+        // 3. Single-use approval from the step's human wait (via alias or canonical id):
+        //    - skipped when `params` is present (target/command changed -> must re-ask)
+        //    - consumed ONCE when `params` is absent -> blocked with `tracker_action.unsupported`
+        //    - second call on the same run is denied again.
+        exec.on_action_approved("run-tracker-1", "effect:git.issue.labels.set");
+        let with_params = exec.execute(
+            &ctx,
+            &ExactCall::TrackerAction {
+                action: "tracker.issue.label".into(),
+                params: Some(serde_json::json!({"label": "urgent"})),
+            },
+        );
+        assert_eq!(with_params.status, CallStatus::Blocked);
+        assert_eq!(with_params.note.as_deref(), Some("tracker_action.denied"));
+        assert_eq!(with_params.action_outcome, Some(ActionOutcome::Denied));
+
+        let once = exec.execute(
+            &ctx,
+            &ExactCall::TrackerAction {
+                action: "tracker.issue.label".into(),
+                params: None,
+            },
+        );
+        assert_eq!(once.status, CallStatus::Blocked);
+        assert_eq!(once.note.as_deref(), Some("tracker_action.unsupported"));
+        assert_eq!(once.action_outcome, None);
+
+        let twice = exec.execute(
+            &ctx,
+            &ExactCall::TrackerAction {
+                action: "tracker.issue.label".into(),
+                params: None,
+            },
+        );
+        assert_eq!(twice.status, CallStatus::Blocked);
+        assert_eq!(twice.note.as_deref(), Some("tracker_action.denied"));
+        assert_eq!(twice.action_outcome, Some(ActionOutcome::Denied));
+
+        // 4. Even at dial 100 (fully automated), a known tracker_action Desktop cannot yet
+        //    perform comes back as blocked (`tracker_action.unsupported`), never succeeded.
+        wf.governance_dial_set(serde_json::json!({"value": 100}), "test")
+            .unwrap();
+        let unsupported = exec.execute(
+            &ctx,
+            &ExactCall::TrackerAction {
+                action: "tracker.issue.label".into(),
+                params: None,
+            },
+        );
+        assert_eq!(unsupported.status, CallStatus::Blocked);
+        assert_eq!(
+            unsupported.note.as_deref(),
+            Some("tracker_action.unsupported")
+        );
+        assert_eq!(unsupported.action_outcome, None);
+
+        // 5. Cell-only call variants return closed unsupported reasons.
+        for (call, expected) in [
+            (
+                ExactCall::ProjectProbe {
+                    probes: vec!["git_status".into()],
+                },
+                "project_probe.unsupported",
+            ),
+            (
+                ExactCall::HygieneAction {
+                    action: tamma_brain_client::protocol::HygieneActionKind::Scan,
+                },
+                "hygiene_action.unsupported",
+            ),
+            (
+                ExactCall::DoneFacts {
+                    checks: vec!["tests_passed".into()],
+                },
+                "done_facts.unsupported",
+            ),
+        ] {
+            let o = exec.execute(&ctx, &call);
+            assert_eq!(o.status, CallStatus::Blocked, "{expected}");
+            assert_eq!(o.note.as_deref(), Some(expected));
+        }
     }
     mod check_results;
     mod file_issue_run;

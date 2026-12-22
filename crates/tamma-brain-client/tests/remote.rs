@@ -52,6 +52,10 @@ impl ExactCallExecutor for Recorder {
                 ..Default::default()
             },
             ExactCall::FileIssue(_) => CallOutcome::blocked("unsupported"),
+            ExactCall::ProjectProbe { .. }
+            | ExactCall::HygieneAction { .. }
+            | ExactCall::DoneFacts { .. }
+            | ExactCall::TrackerAction { .. } => CallOutcome::blocked("unsupported"),
         }
     }
 }
@@ -1791,7 +1795,7 @@ async fn delivery_receipts_carry_each_action_outcome() {
     impl ExactCallExecutor for Delivery {
         fn execute(&self, _ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
             match call {
-                ExactCall::GitAction { action_key } => match action_key.as_str() {
+                ExactCall::GitAction { action_key, .. } => match action_key.as_str() {
                     "push" => CallOutcome::default(),
                     "open_pull_request" => CallOutcome::blocked("git_action.requires_approval"),
                     "merge" => CallOutcome::blocked("governance.denied"),
@@ -1804,6 +1808,8 @@ async fn delivery_receipts_carry_each_action_outcome() {
     let git = |k: &str| {
         vec![ExactCall::GitAction {
             action_key: k.into(),
+            base_ref: None,
+            allow_detached: None,
         }]
     };
     let fixture = "h.e30.s";
@@ -1921,6 +1927,8 @@ async fn v2_requests_and_events_never_carry_paths_names_or_emails() {
                 Role::Orchestrator,
                 vec![ExactCall::GitAction {
                     action_key: "push".into(),
+                    base_ref: None,
+                    allow_detached: None,
                 }],
             ),
         ],

@@ -190,6 +190,8 @@ pub(crate) fn wire_receipt(r: &ReqReceipt) -> StepReceipt {
         debug: None,
         coding: None,
         review_issues: None,
+        acceptance: None,
+        result: None,
     }
 }
 
