@@ -7200,6 +7200,13 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
             "Approve: merge the pull request",
         ),
         ("approve-merge-pr-number", "Approve: merge PR #42."),
+        ("approve-deployment", "Approve: deployment to production"),
+        (
+            "approve-publishing-release",
+            "Approve: publishing the release",
+        ),
+        ("approve-rotating-secret", "Approve: rotating the secret"),
+        ("approve-filing-issue", "Approve: filing the issue"),
         (
             "approve-with-reservations",
             "Approve with reservations, but wait",

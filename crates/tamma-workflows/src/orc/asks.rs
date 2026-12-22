@@ -612,28 +612,12 @@ fn matches_requirements_approve(norm: &str) -> bool {
         "اعتمد:",
     ];
     const BLOCKED_SUFFIX_WORDS: &[&str] = &[
-        "merge",
-        "deploy",
-        "publish",
-        "push",
-        "rotate",
-        "abort",
-        "cancel",
-        "reject",
-        "skip",
-        "instead",
-        "wait",
-        "hold",
-        "reservation",
-        "reservations",
-        "however",
-        "except",
-        "unless",
-        "but",
-        "pr",
-        "pull",
-        "issue",
-        "ticket",
+        "instead", "wait", "waiting", "hold", "holding", "however", "except", "unless", "but",
+        "pr", "pull", "issue", "issues", "ticket", "tickets", "file", "filing", "filed",
+    ];
+    const BLOCKED_SUFFIX_PREFIXES: &[&str] = &[
+        "merg", "deploy", "publish", "push", "rotat", "releas", "rollback", "abort", "cancel",
+        "reject", "skip", "reservat", "delet",
     ];
     CLAUSE_PREFIXES.iter().any(|p| {
         norm.strip_prefix(p).is_some_and(|rest| {
@@ -649,7 +633,12 @@ fn matches_requirements_approve(norm: &str) -> bool {
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|w| !w.is_empty())
                 .collect();
-            !words.iter().any(|w| BLOCKED_SUFFIX_WORDS.contains(w))
+            !words.iter().any(|w| {
+                BLOCKED_SUFFIX_WORDS.contains(w)
+                    || BLOCKED_SUFFIX_PREFIXES
+                        .iter()
+                        .any(|pref| w.starts_with(pref))
+            })
         })
     })
 }
