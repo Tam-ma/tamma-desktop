@@ -285,9 +285,10 @@ fn capabilities_and_item_outcome_invariants_hold() {
 
 #[tokio::test]
 async fn for_each_executes_targets_handles_denial_and_preserves_indices_on_undo() {
+    type SeenCall = (String, String, String, Vec<(String, ItemOutcome)>);
     struct TargetExec {
         source: Mutex<ForEachTargetSource>,
-        seen: Mutex<Vec<(String, String, String)>>,
+        seen: Mutex<Vec<SeenCall>>,
     }
     impl ExactCallExecutor for TargetExec {
         fn execute(&self, ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
@@ -295,12 +296,19 @@ async fn for_each_executes_targets_handles_denial_and_preserves_indices_on_undo(
                 ctx.directive.stage_id.clone(),
                 "single".into(),
                 String::new(),
+                Vec::new(),
             ));
             CallOutcome::default()
         }
 
-        fn for_each_targets(&self, _run_id: &str, _from_stage: &str) -> ForEachTargetSource {
-            self.source.lock().unwrap().clone()
+        fn for_each_targets(&self, _run_id: &str, from_stage: &str) -> ForEachTargetSource {
+            if from_stage == "find" {
+                self.source.lock().unwrap().clone()
+            } else {
+                // `from_stage == "apply"` has no separate listing-stage output; driver must
+                // inherit the exact ordered targets and prior outcomes recorded for `apply`.
+                ForEachTargetSource::Missing
+            }
         }
 
         fn execute_for_target(
@@ -313,6 +321,7 @@ async fn for_each_executes_targets_handles_denial_and_preserves_indices_on_undo(
                 ctx.directive.stage_id.clone(),
                 target.id.to_owned(),
                 target.value.to_owned(),
+                target.prior_outcomes.to_vec(),
             ));
             // On forward stage `apply`, target-0 succeeds and target-1 is denied governance approval.
             if ctx.directive.stage_id == "apply" && target.index == 1 {
@@ -322,15 +331,23 @@ async fn for_each_executes_targets_handles_denial_and_preserves_indices_on_undo(
         }
     }
 
-    let spec = ForEachSpec {
+    let spec_find = ForEachSpec {
         from_stage: "find".into(),
         max: 5,
         mode: ForEachMode::Sequential,
         on_error: ForEachOnError::Stop,
     };
+    let spec_from_apply = ForEachSpec {
+        from_stage: "apply".into(),
+        max: 5,
+        mode: ForEachMode::Sequential,
+        on_error: ForEachOnError::Stop,
+    };
     let find_dir = make_directive("find", 1, None);
-    let apply_dir = make_directive("apply", 2, Some(spec.clone()));
-    let undo_dir = make_directive("undo_apply", 3, Some(spec));
+    let apply_dir = make_directive("apply", 2, Some(spec_find));
+    // Arbitrary stage name (`restore`, no `"undo"`/`"rollback"`/`"revert"` in name) referencing
+    // the earlier `for_each` stage itself (`from_stage: "apply"`).
+    let restore_dir = make_directive("restore", 3, Some(spec_from_apply));
 
     let brain = ScriptedBrain::start(vec![
         json!({
@@ -349,7 +366,7 @@ async fn for_each_executes_targets_handles_denial_and_preserves_indices_on_undo(
         json!({
             "protocol_version": "v2",
             "run_token": "tok-3",
-            "decision": { "kind": "execute", "body": undo_dir }
+            "decision": { "kind": "execute", "body": restore_dir }
         }),
         json!({
             "protocol_version": "v2",
@@ -401,27 +418,58 @@ async fn for_each_executes_targets_handles_denial_and_preserves_indices_on_undo(
         ])
     );
 
-    // Step 3 (`undo_apply`, for_each): preserves original target-0..2 numbering; ONLY target-0
-    // (which changed) ran; untouched target-1 & target-2 are reported as `skipped`.
+    // Step 3 (`restore`, arbitrary stage name, `from_stage: "apply"`): runs every target in order
+    // without guessing from stage names, passing each target's exact recorded prior outcomes locally,
+    // and reports the full target-0..2 list.
     let undo_receipt = &reqs[3].1["receipt"];
+    assert_eq!(undo_receipt["status"], "succeeded", "{undo_receipt}");
     assert_eq!(
         undo_receipt["items"],
         json!([
             {"id": "target-0", "status": "succeeded"},
-            {"id": "target-1", "status": "skipped", "reason_code": "skipped_after_failure"},
-            {"id": "target-2", "status": "skipped", "reason_code": "skipped_after_failure"}
+            {"id": "target-1", "status": "succeeded"},
+            {"id": "target-2", "status": "succeeded"}
         ])
     );
 
     let seen = exec.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 6);
+    assert_eq!(seen[0].0, "find");
     assert_eq!(
-        seen,
-        vec![
-            ("find".into(), "single".into(), String::new()),
-            ("apply".into(), "target-0".into(), "svc-a".into()),
-            ("apply".into(), "target-1".into(), "svc-b".into()),
-            ("undo_apply".into(), "target-0".into(), "svc-a".into()),
-        ]
+        (seen[1].0.as_str(), seen[1].1.as_str(), seen[1].2.as_str()),
+        ("apply", "target-0", "svc-a")
+    );
+    assert!(seen[1].3.is_empty());
+    assert_eq!(
+        (seen[2].0.as_str(), seen[2].1.as_str(), seen[2].2.as_str()),
+        ("apply", "target-1", "svc-b")
+    );
+    assert_eq!(
+        (seen[3].0.as_str(), seen[3].1.as_str(), seen[3].2.as_str()),
+        ("restore", "target-0", "svc-a")
+    );
+    assert_eq!(seen[3].3, vec![("apply".into(), ItemOutcome::succeeded(0))]);
+    assert_eq!(
+        (seen[4].0.as_str(), seen[4].1.as_str(), seen[4].2.as_str()),
+        ("restore", "target-1", "svc-b")
+    );
+    assert_eq!(
+        seen[4].3,
+        vec![(
+            "apply".into(),
+            ItemOutcome::with_reason(1, ItemStatus::Failed, "governance_denied")
+        )]
+    );
+    assert_eq!(
+        (seen[5].0.as_str(), seen[5].1.as_str(), seen[5].2.as_str()),
+        ("restore", "target-2", "svc-c")
+    );
+    assert_eq!(
+        seen[5].3,
+        vec![(
+            "apply".into(),
+            ItemOutcome::with_reason(2, ItemStatus::Skipped, "skipped_after_failure")
+        )]
     );
 
     // `Decision::NotDelivered` with `reason_code: "undo_failed"` records the plain-language message.
@@ -560,5 +608,340 @@ async fn for_each_empty_list_sends_explicit_empty_items_and_error_cases_fail_clo
     assert_eq!(
         r4["items"],
         json!([{"id": "target-0", "status": "unknown", "reason_code": "truncated_stage_output"}])
+    );
+}
+
+#[tokio::test]
+async fn for_each_rejects_reordered_empty_or_oversized_target_list_mutation_with_plan_changed() {
+    struct MutatingExec {
+        calls: Mutex<VecDeque<ForEachTargetSource>>,
+        ran: Mutex<usize>,
+    }
+    impl ExactCallExecutor for MutatingExec {
+        fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            *self.ran.lock().unwrap() += 1;
+            CallOutcome::default()
+        }
+        fn for_each_targets(&self, _run_id: &str, _from_stage: &str) -> ForEachTargetSource {
+            self.calls
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(ForEachTargetSource::Missing)
+        }
+    }
+
+    let spec = ForEachSpec {
+        from_stage: "find".into(),
+        max: 2,
+        mode: ForEachMode::Sequential,
+        on_error: ForEachOnError::Stop,
+    };
+
+    for (case_name, mutated) in [
+        (
+            "reordered equal length",
+            ForEachTargetSource::Targets(vec!["svc-b".into(), "svc-a".into()]),
+        ),
+        (
+            "replaced equal length",
+            ForEachTargetSource::Targets(vec!["svc-a".into(), "svc-z".into()]),
+        ),
+        ("became empty", ForEachTargetSource::Targets(Vec::new())),
+        (
+            "became oversized",
+            ForEachTargetSource::Targets(vec!["svc-a".into(), "svc-b".into(), "svc-c".into()]),
+        ),
+    ] {
+        let d1 = make_directive("apply", 1, Some(spec.clone()));
+        let d2 = make_directive("restore", 2, Some(spec.clone()));
+        let brain = ScriptedBrain::start(vec![
+            json!({
+                "protocol_version": "v2",
+                "run_id": "run-mut",
+                "pack_version": "sample@1.0.0",
+                "workflow_version": "1.0.0",
+                "run_token": "tok-1",
+                "directive": d1
+            }),
+            json!({
+                "protocol_version": "v2",
+                "run_token": "tok-2",
+                "decision": { "kind": "execute", "body": d2 }
+            }),
+        ])
+        .await;
+        let exec = Arc::new(MutatingExec {
+            calls: Mutex::new(VecDeque::from([
+                ForEachTargetSource::Targets(vec!["svc-a".into(), "svc-b".into()]),
+                mutated,
+            ])),
+            ran: Mutex::new(0),
+        });
+        let (_tmp, driver, _store) = new_driver(&brain.url, exec.clone());
+        start_and_drive(&driver, v2_start_req("sample-mut")).await;
+        assert_eq!(
+            *exec.ran.lock().unwrap(),
+            2,
+            "{case_name}: second stage must not run any mutated target"
+        );
+        let r2 = &brain.take_requests()[2].1["receipt"];
+        assert_eq!(r2["status"], "failed", "{case_name}: {r2}");
+        assert_eq!(
+            r2["items"],
+            json!([
+                {"id": "target-0", "status": "failed", "reason_code": "plan_changed"},
+                {"id": "target-1", "status": "failed", "reason_code": "plan_changed"}
+            ]),
+            "{case_name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn structured_binds_blocks_approval_before_respond_and_allows_rejection() {
+    use tamma_brain_client::driver::{HumanAnswer, HumanWaits, WaitPlanEvidence};
+    use tamma_brain_client::protocol::{
+        AnsweredBy, AwaitHumanDirective, HumanWaitKind, WaitBinds, WaitOption,
+    };
+
+    struct InvalidBindExec;
+    impl ExactCallExecutor for InvalidBindExec {
+        fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            CallOutcome::default()
+        }
+        fn wait_plan_evidence(
+            &self,
+            _run_id: &str,
+            _wait: &AwaitHumanDirective,
+        ) -> Option<WaitPlanEvidence> {
+            Some(WaitPlanEvidence {
+                stage_id: "draft".into(),
+                body: String::new(),
+                sha256: String::new(),
+                truncated: false,
+                invalid: true,
+            })
+        }
+    }
+
+    let d1 = make_directive("draft", 1, None);
+    let bound_wait = AwaitHumanDirective {
+        wait_id: "w-struct".into(),
+        step_seq: 2,
+        stage_id: "confirm".into(),
+        kind: HumanWaitKind::PlanDecision,
+        reason_code: None,
+        question: "Go ahead with the draft?".into(),
+        options: vec![
+            WaitOption {
+                id: "yes".into(),
+                label: "Go ahead".into(),
+            },
+            WaitOption {
+                id: "edit".into(),
+                label: "Change it".into(),
+            },
+        ],
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: 0,
+        questions: Vec::new(),
+        timeout: None,
+        binds: Some(WaitBinds::Structured {
+            name: "draft".into(),
+            sha256: "a".repeat(64),
+        }),
+        evidence_stage_id: None,
+        question_fill: None,
+        questions_from: None,
+        reads_stages: Vec::new(),
+        answer_stays_local: None,
+    };
+
+    let brain = ScriptedBrain::start(vec![
+        json!({
+            "protocol_version": "v2",
+            "run_id": "run-struct-gate",
+            "pack_version": "sample@1.0.0",
+            "workflow_version": "1.0.0",
+            "run_token": "tok-1",
+            "directive": d1
+        }),
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-2",
+            "decision": { "kind": "await_human", "body": bound_wait }
+        }),
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-3",
+            "decision": { "kind": "not_delivered" }
+        }),
+    ])
+    .await;
+
+    let waits = HumanWaits::default();
+    let (_tmp, driver, _store) = new_driver(&brain.url, Arc::new(InvalidBindExec));
+    let driver = driver.with_human_waits(waits.clone());
+
+    let drive_task =
+        tokio::spawn(
+            async move { start_and_drive(&driver, v2_start_req("sample-struct-bind")).await },
+        );
+
+    // Wait for the bound wait to register.
+    for _ in 0..50 {
+        if !waits.all().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(waits.all().len(), 1);
+    assert!(waits.all()[0].is_structured_bind_unapprovable());
+
+    // Approval choice MUST be rejected locally BEFORE `/respond` ever hits Brain.
+    let err = waits
+        .answer(
+            "run-struct-gate",
+            HumanAnswer {
+                wait_id: "w-struct".into(),
+                choice: "yes".into(),
+                answer: None,
+                answered_by: AnsweredBy::User,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrainClientError::Invalid(_)), "{err:?}");
+    assert_eq!(
+        waits.all().len(),
+        1,
+        "wait must stay open after local approval refusal"
+    );
+    assert!(
+        !brain
+            .take_requests()
+            .iter()
+            .any(|(path, _)| path == "/v1/workflows/respond"),
+        "invalid bound approval must never reach /respond"
+    );
+
+    // Rejection/edit choice MUST still be permitted and reach Brain.
+    waits
+        .answer(
+            "run-struct-gate",
+            HumanAnswer {
+                wait_id: "w-struct".into(),
+                choice: "edit".into(),
+                answer: None,
+                answered_by: AnsweredBy::User,
+            },
+        )
+        .await
+        .unwrap();
+    let outcome = drive_task.await.unwrap();
+    assert_eq!(outcome.status(), "completed");
+    let respond_req = brain
+        .take_requests()
+        .into_iter()
+        .find(|(path, _)| path == "/v1/workflows/respond")
+        .expect("rejection reaches /respond");
+    assert_eq!(respond_req.1["choice"], "edit");
+}
+
+#[tokio::test]
+async fn outbound_next_step_enforces_for_each_item_invariants() {
+    use tamma_brain_client::protocol::{NextStepRequest, ReceiptStatus, StepReceipt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(BrainStore::open(&dir.path().join("brain.sqlite")).unwrap());
+    store.accept_workflow_consent().unwrap();
+    let device = Arc::new(DeviceIdentity::ephemeral().unwrap());
+    let http = reqwest::Client::builder().build().unwrap();
+    // Unused address: validation must reject BEFORE opening any connection.
+    let brain = RemoteWorkflowBrain::new(
+        http,
+        "http://127.0.0.1:1".to_owned(),
+        device,
+        Some(zeroize::Zeroizing::new("h.e30.s".to_owned())),
+        store,
+    );
+
+    let send = |items: Vec<ItemOutcome>| {
+        let mut receipt: StepReceipt = serde_json::from_value(json!({"status": "failed"})).unwrap();
+        receipt.items = Some(items);
+        let req = NextStepRequest {
+            run_token: "tok".into(),
+            step_seq: 1,
+            stage_id: "tidy".into(),
+            receipt,
+        };
+        let brain = brain.clone();
+        async move { brain.next_step(&req).await }
+    };
+
+    let bad_cases = vec![
+        // Succeeded with reason_code
+        vec![ItemOutcome {
+            id: "target-0".into(),
+            status: ItemStatus::Succeeded,
+            reason_code: Some("failed".into()),
+        }],
+        // Failed without reason_code
+        vec![ItemOutcome {
+            id: "target-0".into(),
+            status: ItemStatus::Failed,
+            reason_code: None,
+        }],
+        // Unknown-class reason with wrong status (`failed` instead of `unknown`)
+        vec![ItemOutcome {
+            id: "target-0".into(),
+            status: ItemStatus::Failed,
+            reason_code: Some("cancelled".into()),
+        }],
+        // Gap in sequential IDs
+        vec![ItemOutcome::succeeded(0), ItemOutcome::succeeded(2)],
+        // Duplicate IDs
+        vec![ItemOutcome::succeeded(0), ItemOutcome::succeeded(0)],
+        // Leading zero ID
+        vec![ItemOutcome {
+            id: "target-00".into(),
+            status: ItemStatus::Succeeded,
+            reason_code: None,
+        }],
+        // Free-text reason_code
+        vec![ItemOutcome {
+            id: "target-0".into(),
+            status: ItemStatus::Failed,
+            reason_code: Some("arbitrary user text".into()),
+        }],
+    ];
+
+    for (idx, bad) in bad_cases.into_iter().enumerate() {
+        let err = send(bad).await.unwrap_err();
+        assert!(
+            matches!(err, BrainClientError::Invalid(_)),
+            "case #{idx} must fail validation before network: {err:?}"
+        );
+    }
+
+    // Sanity check: valid receipt passes outbound validator (reaches transport/connect error).
+    let mut ok_receipt: StepReceipt =
+        serde_json::from_value(json!({"status": "succeeded"})).unwrap();
+    ok_receipt.status = ReceiptStatus::Succeeded;
+    ok_receipt.items = Some(vec![ItemOutcome::succeeded(0)]);
+    let res = brain
+        .next_step(&NextStepRequest {
+            run_token: "tok".into(),
+            step_seq: 1,
+            stage_id: "tidy".into(),
+            receipt: ok_receipt,
+        })
+        .await;
+    assert!(
+        matches!(res, Err(BrainClientError::Transport(_))),
+        "valid items must pass local validator: {res:?}"
     );
 }
