@@ -682,6 +682,10 @@ pub struct Facts {
     /// change the flow steps, bounds, or routing of an active run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declarative_flow: Option<crate::shared_flows::SharedFlow>,
+    /// Pinned SHA-256 digest of `declarative_flow` (persisted explicitly because
+    /// `SharedFlow::sha256` is `#[serde(skip)]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declarative_flow_sha256: Option<String>,
     /// Step metadata of the currently active declarative/Brain 2.0.0 step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_meta: Option<super::StepMeta>,

@@ -366,10 +366,20 @@ impl DevBackend for DeclarativeFlowBackend {
         state.steps_taken = state.steps_taken.saturating_add(1);
         let outcome = Self::outcome_key(current, receipt);
 
+        // Any step (model, review, or action) that actually changed the worktree invalidates
+        // prior verification and propagates UI change tracking (never derived from stage name
+        // or tool flag).
+        if receipt.worktree_changed {
+            state.last_verify_passed = false;
+        }
+        if receipt.ui_changed {
+            state.ui_changed = true;
+        }
+
         // Update tracked flow facts from Tamma's own receipt (never from stage names).
         match current {
             StageDef::Action { action, .. } if action == "verify_gate" => {
-                state.last_verify_passed = outcome == "passed";
+                state.last_verify_passed = outcome == "passed" && !receipt.worktree_changed;
             }
             StageDef::Model { review: true, .. } => {
                 state.review_rounds = state.review_rounds.saturating_add(1);
@@ -383,16 +393,6 @@ impl DevBackend for DeclarativeFlowBackend {
                         .flatten()
                         .map(|i| format!("[{}/{}] {}", i.severity, i.category, i.id))
                         .collect();
-                }
-            }
-            StageDef::Model { .. } => {
-                // Any step that actually changed the worktree invalidates the prior verify pass
-                // (never derived from stage name or tool flag).
-                if receipt.worktree_changed {
-                    state.last_verify_passed = false;
-                }
-                if receipt.ui_changed {
-                    state.ui_changed = true;
                 }
             }
             _ => {}

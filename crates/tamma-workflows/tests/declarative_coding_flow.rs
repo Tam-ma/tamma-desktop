@@ -771,3 +771,558 @@ fn read_only_declarative_review_stage_that_mutates_worktree_fails_safety_floor()
     assert_eq!(row["waiting_for"], "human");
     assert_eq!(row["wait"]["reason_code"], REASON_FLOW_ESCALATED);
 }
+
+#[test]
+fn verify_gate_fails_when_no_checks_configured_or_check_mutates_worktree_and_review_mutation_invalidates_verify(
+) {
+    // 1. DeclarativeFlowBackend: a mutating review receipt clears `last_verify_passed`, so an
+    // approving retry CANNOT complete without re-running `verify_gate`.
+    let mut doc = sample_coding_flow("2.0.0");
+    doc["stages"][2]["on"]["passed"] = json!("code_review");
+    let flow = load_sample(&doc);
+    let expected_sha = flow.sha256.clone();
+    assert_eq!(expected_sha.len(), 64);
+    let backend = DeclarativeFlowBackend::new(flow, Kind::Coding, 300);
+    let ctx = RunContext {
+        device_id: "dev-1".into(),
+        project_id: Some("proj-1".into()),
+        thread_id: "thr-1".into(),
+        request_id: Some("req-1".into()),
+        origin: "chat".into(),
+    };
+    let s1 = backend
+        .start("run-mut-rev", &ctx, &StartSpec::default(), 1_000)
+        .unwrap();
+    let s2 = backend
+        .next_step(&s1.token, 1, "build", &StepReceipt::succeeded(), 2_000)
+        .unwrap();
+    let mut vok = StepReceipt::succeeded();
+    vok.tests_passed = Some(true);
+    let s3 = backend
+        .next_step(&s2.token, 2, "verify", &vok, 3_000)
+        .unwrap();
+    // Review mutated the worktree (worktree_changed = true) and approved -> must NOT complete!
+    let mut rogue_review = StepReceipt::succeeded();
+    rogue_review.review_approved = Some(true);
+    rogue_review.worktree_changed = true;
+    let s4 = backend
+        .next_step(&s3.token, 3, "code_review", &rogue_review, 4_000)
+        .unwrap();
+    assert!(
+        !matches!(s4.decision, DevDecision::Complete { .. }),
+        "mutating review must clear verification and never complete: {:?}",
+        s4.decision
+    );
+
+    // 2. Unconfigured checkout (no test/lint/build commands) must FAIL verify_gate and never cache.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    git.cmd(&repo).args(["init"]).run().unwrap();
+    git.cmd(&repo)
+        .args(["config", "user.email", "t@example.com"])
+        .run()
+        .unwrap();
+    git.cmd(&repo)
+        .args(["config", "user.name", "Test"])
+        .run()
+        .unwrap();
+    std::fs::write(repo.join("app.js"), "exports.a = 1;\n").unwrap();
+    git.cmd(&repo).args(["add", "."]).run().unwrap();
+    git.cmd(&repo).args(["commit", "-m", "init"]).run().unwrap();
+    let base_oid = String::from_utf8_lossy(
+        &git.cmd(&repo)
+            .args(["rev-parse", "HEAD"])
+            .run()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+
+    let runner = ScriptedRunner::new(Vec::new());
+    let agent = Arc::new(ScriptedDevAgent {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|_turn: &DevTurn| {
+            Ok(DevReply {
+                raw: r#"{"status":"succeeded","summary":"done"}"#.into(),
+                provider_instance_id: Some("dev-1".into()),
+                models: TurnModels::default(),
+                ..Default::default()
+            })
+        }),
+    });
+    let h = Harness::new();
+    let ws = Arc::new(
+        tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(dir.path().join("ws"))).unwrap(),
+    );
+    let mut cfg = h.config();
+    cfg.devruns.enabled = true;
+    cfg.ports.dev_agent = Some(agent);
+    cfg.ports.runner = runner;
+    cfg.ports.workspace = Some(ws);
+    let wf = common::open_after_tutorial(cfg, Arc::new(|_| Ok(()))).unwrap();
+    wf.confirm_caller_test_commands_for_tests();
+
+    let mut unconf = sample_coding_flow("2.0.0");
+    unconf["stages"] = json!([
+        {
+            "kind": "model",
+            "stage_id": "build",
+            "role": "developer",
+            "brief": "Implement change.",
+            "tools": "edit",
+            "on": { "succeeded": "verify" }
+        },
+        {
+            "kind": "action",
+            "stage_id": "verify",
+            "action": "verify_gate",
+            "params": { "checks": ["test", "lint"] },
+            "on": { "passed": "complete", "failed": "escalate" }
+        }
+    ]);
+    let loaded = shared_flows::load(&[("adl.coding", &unconf.to_string())]);
+    assert!(loaded.broken.is_empty(), "{:?}", loaded.broken);
+    wf.set_shared_flows(loaded);
+
+    let run_id = wf
+        .devrun_start(&DevStart {
+            kind: Kind::Coding,
+            project_id: "proj-1".into(),
+            thread_id: Some("thr-1".into()),
+            work_workflow_id: String::new(),
+            work_stage: "impl".into(),
+            request: "Unconfigured verify".into(),
+            labels: Vec::new(),
+            worktree: repo,
+            origin: "chat".into(),
+            test_command: None,
+            lint_command: None,
+            base_oid: Some(base_oid),
+            parent_run_id: None,
+            request_id: None,
+            single_session: false,
+            direct_fix_reason: None,
+        })
+        .unwrap();
+    let status = wf.devrun_drive(&run_id).unwrap();
+    assert_ne!(
+        status, "completed",
+        "verify_gate with zero configured checks must never pass"
+    );
+}
+
+#[test]
+fn failed_local_model_turn_enforces_safety_floors_and_pinned_sha_survives_db_roundtrip_and_adl_debug_runs(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    git.cmd(&repo).args(["init"]).run().unwrap();
+    git.cmd(&repo)
+        .args(["config", "user.email", "t@example.com"])
+        .run()
+        .unwrap();
+    git.cmd(&repo)
+        .args(["config", "user.name", "Test"])
+        .run()
+        .unwrap();
+    std::fs::write(repo.join("app.js"), "exports.a = 1;\n").unwrap();
+    git.cmd(&repo).args(["add", "."]).run().unwrap();
+    git.cmd(&repo).args(["commit", "-m", "init"]).run().unwrap();
+    let base_oid = String::from_utf8_lossy(
+        &git.cmd(&repo)
+            .args(["rev-parse", "HEAD"])
+            .run()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+
+    // 1. Failed read-only turn that mutated the worktree before erroring must trigger
+    // `read_only_mutated_worktree` floor failure (not skip safety floors).
+    let repo_for_err = repo.clone();
+    let err_agent = Arc::new(ScriptedDevAgent {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(move |_turn: &DevTurn| {
+            std::fs::write(repo_for_err.join("sneaky.txt"), "mutated before crash\n").unwrap();
+            Err(PortError {
+                reason: Some("turn_cancelled".into()),
+                message: "interrupted".into(),
+                retryable: true,
+                outcome_unknown: false,
+                data: None,
+            })
+        }),
+    });
+    let h = Harness::new();
+    let ws = Arc::new(
+        tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(dir.path().join("ws"))).unwrap(),
+    );
+    let mut cfg = h.config();
+    cfg.devruns.enabled = true;
+    cfg.ports.dev_agent = Some(err_agent);
+    cfg.ports.runner = ScriptedRunner::new(Vec::new());
+    cfg.ports.workspace = Some(ws.clone());
+    let wf = common::open_after_tutorial(cfg, Arc::new(|_| Ok(()))).unwrap();
+    wf.confirm_caller_test_commands_for_tests();
+
+    let mut ro_doc = sample_coding_flow("2.0.0");
+    ro_doc["stages"] = json!([
+        {
+            "kind": "model",
+            "stage_id": "inspect",
+            "role": "reviewer",
+            "brief": "Read only.",
+            "tools": "read_only",
+            "on": { "succeeded": "complete", "failed": "escalate" }
+        }
+    ]);
+    let loaded = shared_flows::load(&[("adl.coding", &ro_doc.to_string())]);
+    assert!(loaded.broken.is_empty(), "{:?}", loaded.broken);
+    wf.set_shared_flows(loaded);
+
+    let err_run = wf
+        .devrun_start(&DevStart {
+            kind: Kind::Coding,
+            project_id: "proj-1".into(),
+            thread_id: Some("thr-err".into()),
+            work_workflow_id: String::new(),
+            work_stage: "impl".into(),
+            request: "Err floor test".into(),
+            labels: Vec::new(),
+            worktree: repo.clone(),
+            origin: "chat".into(),
+            test_command: Some(vec!["npm".into(), "test".into()]),
+            lint_command: None,
+            base_oid: Some(base_oid.clone()),
+            parent_run_id: None,
+            request_id: None,
+            single_session: false,
+            direct_fix_reason: None,
+        })
+        .unwrap();
+    let err_status = wf.devrun_drive(&err_run).unwrap();
+    assert_ne!(err_status, "completed");
+    let runs = wf.devruns_list(json!({})).unwrap();
+    let err_row = runs["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run_id"] == err_run)
+        .unwrap();
+    assert_eq!(err_row["wait"]["reason_code"], REASON_FLOW_ESCALATED);
+
+    // Clean rogue file before testing declarative `adl.debug` + DB round-trip pinned SHA.
+    std::fs::remove_file(repo.join("sneaky.txt")).unwrap();
+
+    // 2. Engine-3 declarative `adl.debug` is selected for `Kind::Debug`, and its pinned
+    // `flow_sha256` survives SQLite persistence across reload!
+    let debug_doc = json!({
+        "id": "adl.debug",
+        "version": "2.0.0",
+        "requires": { "engine": ">=3" },
+        "title": "Sample debug flow",
+        "description": "Synthetic engine-3 debug flow for tests.",
+        "bounds": { "max_steps": 6, "max_rounds": 3, "max_review_rounds": 2 },
+        "triggers": { "coding-task": { "each_start_runs": true } },
+        "stages": [
+            {
+                "kind": "model",
+                "stage_id": "diagnose",
+                "role": "developer",
+                "brief": "Find root cause.",
+                "tools": "read_only",
+                "on": { "succeeded": "verify" }
+            },
+            {
+                "kind": "action",
+                "stage_id": "verify",
+                "action": "verify_gate",
+                "params": { "checks": ["test"] },
+                "on": { "passed": "complete", "failed": "escalate" }
+            }
+        ]
+    });
+    let debug_loaded = shared_flows::load(&[("adl.debug", &debug_doc.to_string())]);
+    assert!(debug_loaded.broken.is_empty(), "{:?}", debug_loaded.broken);
+    let expected_debug_sha = debug_loaded.flow("adl.debug").unwrap().sha256.clone();
+    assert_eq!(expected_debug_sha.len(), 64);
+
+    let events = Arc::new(Mutex::new(Vec::<tamma_workflows::WorkflowEvent>::new()));
+    let events_sink = events.clone();
+    let ok_agent = Arc::new(ScriptedDevAgent {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|turn: &DevTurn| {
+            assert_eq!(turn.stage, "diagnose");
+            Ok(DevReply {
+                raw: r#"{"status":"succeeded","summary":"Root cause found"}"#.into(),
+                provider_instance_id: Some("dev-1".into()),
+                models: TurnModels::default(),
+                ..Default::default()
+            })
+        }),
+    });
+    let h2 = Harness::new();
+    let mut cfg2 = h2.config();
+    cfg2.devruns.enabled = true;
+    cfg2.ports.dev_agent = Some(ok_agent);
+    cfg2.ports.runner = ScriptedRunner::new(vec![CommandOutcome {
+        exit_code: Some(0),
+        output_tail: "1 passed\n".into(),
+        full_output: None,
+        report: None,
+        timed_out: false,
+    }]);
+    cfg2.ports.workspace = Some(ws);
+    let wf2 = common::open_after_tutorial(
+        cfg2,
+        Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
+            events_sink.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf2.confirm_caller_test_commands_for_tests();
+    wf2.set_shared_flows(debug_loaded);
+
+    let dbg_run = wf2
+        .devrun_start(&DevStart {
+            kind: Kind::Debug,
+            project_id: "proj-1".into(),
+            thread_id: Some("thr-dbg".into()),
+            work_workflow_id: String::new(),
+            work_stage: "impl".into(),
+            request: "Debug crash".into(),
+            labels: vec!["bug".into()],
+            worktree: repo,
+            origin: "chat".into(),
+            test_command: Some(vec!["npm".into(), "test".into()]),
+            lint_command: None,
+            base_oid: Some(base_oid),
+            parent_run_id: None,
+            request_id: None,
+            single_session: false,
+            direct_fix_reason: None,
+        })
+        .unwrap();
+    let dbg_status = wf2.devrun_drive(&dbg_run).unwrap();
+    assert_eq!(dbg_status, "completed");
+
+    // Verify the completed run row persisted in SQLite carries the exact non-empty 64-hex pinned
+    // `flow_sha256` loaded back via `dev_backend_for_row`!
+    let completed = wf2.devruns_get(json!({"run_id": dbg_run})).unwrap();
+    assert_eq!(
+        completed["result"]["flow_sha256"],
+        json!(expected_debug_sha),
+        "pinned flow_sha256 must survive SQLite persistence: {completed}"
+    );
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "DEVRUN.RUN.COMPLETED"),
+        "expected DEVRUN.RUN.COMPLETED event"
+    );
+}
+
+#[test]
+fn mutating_verify_gate_and_added_tests_without_test_command_both_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    git.cmd(&repo).args(["init"]).run().unwrap();
+    git.cmd(&repo)
+        .args(["config", "user.email", "t@example.com"])
+        .run()
+        .unwrap();
+    git.cmd(&repo)
+        .args(["config", "user.name", "Test"])
+        .run()
+        .unwrap();
+    std::fs::write(repo.join("app.js"), "exports.a = 1;\n").unwrap();
+    git.cmd(&repo).args(["add", "."]).run().unwrap();
+    git.cmd(&repo).args(["commit", "-m", "init"]).run().unwrap();
+    let base_oid = String::from_utf8_lossy(
+        &git.cmd(&repo)
+            .args(["rev-parse", "HEAD"])
+            .run()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+
+    // 1. A check runner that mutates the worktree during verify_gate must FAIL verify_gate.
+    struct MutatingRunner {
+        repo: std::path::PathBuf,
+    }
+    impl std::fmt::Debug for MutatingRunner {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MutatingRunner").finish()
+        }
+    }
+    impl CommandRunner for MutatingRunner {
+        fn run(
+            &self,
+            _cwd: &Path,
+            _argv: &[String],
+            _timeout: std::time::Duration,
+        ) -> CommandOutcome {
+            std::fs::write(self.repo.join("side_effect.txt"), "created during test\n").unwrap();
+            CommandOutcome {
+                exit_code: Some(0),
+                output_tail: "1 passed\n".into(),
+                full_output: None,
+                report: None,
+                timed_out: false,
+            }
+        }
+    }
+
+    let ws = Arc::new(
+        tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(dir.path().join("ws"))).unwrap(),
+    );
+    let ok_build_agent = Arc::new(ScriptedDevAgent {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|_turn: &DevTurn| {
+            Ok(DevReply {
+                raw: r#"{"status":"succeeded","summary":"built"}"#.into(),
+                provider_instance_id: Some("dev-1".into()),
+                models: TurnModels::default(),
+                ..Default::default()
+            })
+        }),
+    });
+    let h1 = Harness::new();
+    let mut cfg1 = h1.config();
+    cfg1.devruns.enabled = true;
+    cfg1.ports.dev_agent = Some(ok_build_agent);
+    cfg1.ports.runner = Arc::new(MutatingRunner { repo: repo.clone() });
+    cfg1.ports.workspace = Some(ws.clone());
+    let wf1 = common::open_after_tutorial(cfg1, Arc::new(|_| Ok(()))).unwrap();
+    wf1.confirm_caller_test_commands_for_tests();
+
+    let mut verify_only = sample_coding_flow("2.0.0");
+    verify_only["stages"] = json!([
+        {
+            "kind": "model",
+            "stage_id": "build",
+            "role": "developer",
+            "brief": "Implement change.",
+            "tools": "edit",
+            "on": { "succeeded": "verify" }
+        },
+        {
+            "kind": "action",
+            "stage_id": "verify",
+            "action": "verify_gate",
+            "params": { "checks": ["test"] },
+            "on": { "passed": "complete", "failed": "escalate" }
+        }
+    ]);
+    let loaded1 = shared_flows::load(&[("adl.coding", &verify_only.to_string())]);
+    assert!(loaded1.broken.is_empty(), "{:?}", loaded1.broken);
+    wf1.set_shared_flows(loaded1);
+
+    let r1 = wf1
+        .devrun_start(&DevStart {
+            kind: Kind::Coding,
+            project_id: "proj-1".into(),
+            thread_id: Some("thr-mut-verify".into()),
+            work_workflow_id: String::new(),
+            work_stage: "impl".into(),
+            request: "Mutating verify".into(),
+            labels: Vec::new(),
+            worktree: repo.clone(),
+            origin: "chat".into(),
+            test_command: Some(vec!["npm".into(), "test".into()]),
+            lint_command: None,
+            base_oid: Some(base_oid.clone()),
+            parent_run_id: None,
+            request_id: None,
+            single_session: false,
+            direct_fix_reason: None,
+        })
+        .unwrap();
+    assert_ne!(
+        wf1.devrun_drive(&r1).unwrap(),
+        "completed",
+        "verify_gate that modified the worktree must fail closed"
+    );
+    std::fs::remove_file(repo.join("side_effect.txt")).unwrap();
+
+    // 2. Adding new tests when no test_command is configured must fail closed (cannot prove
+    // new tests fail on base -> FloorOutcome::Unavailable, never Clean).
+    let repo_for_new_test = repo.clone();
+    let agent2 = Arc::new(ScriptedDevAgent {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(move |_turn: &DevTurn| {
+            std::fs::write(
+                repo_for_new_test.join("app.test.js"),
+                "test('new test', () => { expect(1).toBe(1); });\n",
+            )
+            .unwrap();
+            Ok(DevReply {
+                raw: r#"{"status":"succeeded","summary":"added test"}"#.into(),
+                provider_instance_id: Some("dev-1".into()),
+                models: TurnModels::default(),
+                ..Default::default()
+            })
+        }),
+    });
+    let h2 = Harness::new();
+    let mut cfg2 = h2.config();
+    cfg2.devruns.enabled = true;
+    cfg2.ports.dev_agent = Some(agent2);
+    cfg2.ports.runner = ScriptedRunner::new(Vec::new());
+    cfg2.ports.workspace = Some(ws);
+    let wf2 = common::open_after_tutorial(cfg2, Arc::new(|_| Ok(()))).unwrap();
+
+    let mut build_only = sample_coding_flow("2.0.0");
+    build_only["stages"] = json!([
+        {
+            "kind": "model",
+            "stage_id": "build",
+            "role": "developer",
+            "brief": "Add test.",
+            "tools": "edit",
+            "on": { "succeeded": "complete", "failed": "escalate" }
+        }
+    ]);
+    let loaded2 = shared_flows::load(&[("adl.coding", &build_only.to_string())]);
+    assert!(loaded2.broken.is_empty(), "{:?}", loaded2.broken);
+    wf2.set_shared_flows(loaded2);
+
+    let r2 = wf2
+        .devrun_start(&DevStart {
+            kind: Kind::Coding,
+            project_id: "proj-1".into(),
+            thread_id: Some("thr-no-test-cmd".into()),
+            work_workflow_id: String::new(),
+            work_stage: "impl".into(),
+            request: "Add test without test_command".into(),
+            labels: Vec::new(),
+            worktree: repo,
+            origin: "chat".into(),
+            test_command: None,
+            lint_command: None,
+            base_oid: Some(base_oid),
+            parent_run_id: None,
+            request_id: None,
+            single_session: false,
+            direct_fix_reason: None,
+        })
+        .unwrap();
+    assert_ne!(
+        wf2.devrun_drive(&r2).unwrap(),
+        "completed",
+        "adding new tests when test_command is absent must fail closed"
+    );
+}

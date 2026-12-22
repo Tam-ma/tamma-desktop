@@ -105,6 +105,22 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
         .expect("the runtime's StepReceipt has the Brain client's StepReceipt shape")
 }
 
+/// True when `version` is a semantic version with major >= 2 (e.g. `"2.0.0"`), identifying
+/// declarative Brain 2.x flows without switching on stage names.
+fn is_semver_v2_or_higher(version: &str) -> bool {
+    let mut parts = version.trim().split('.');
+    let (Some(maj), Some(min), Some(pat), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(major) = maj.parse::<u32>() else {
+        return false;
+    };
+    let pat_num = pat.split('-').next().unwrap_or(pat);
+    major >= 2 && min.parse::<u32>().is_ok() && pat_num.parse::<u32>().is_ok()
+}
+
 /// The server's decision in the runtime's terms. A directive's brief goes to the runtime,
 /// which keeps it in memory only.
 pub(crate) fn decision(d: Decision) -> DevDecision {
@@ -121,6 +137,36 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
                 } => Some(required_checks.clone()),
                 _ => None,
             });
+            let mut has_provider_turn = false;
+            let mut provider_turn_allows_write = true;
+            for call in &step.exact_calls {
+                if let ExactCall::ProviderTurn {
+                    role,
+                    allowed_tools,
+                    ..
+                } = call
+                {
+                    has_provider_turn = true;
+                    match crate::brain_exec::TurnPermissions::for_call(*role, allowed_tools) {
+                        Ok(perms) => {
+                            provider_turn_allows_write &= perms.write;
+                        }
+                        Err(err) => {
+                            return DevDecision::Halt {
+                                code: err.receipt_reason().to_owned(),
+                                message: err.to_string(),
+                            };
+                        }
+                    }
+                }
+            }
+            let declarative = verify_checks.is_some()
+                || has_provider_turn
+                || is_review_vote
+                || is_semver_v2_or_higher(&step.workflow_version);
+            let read_only = is_review_vote
+                || verify_checks.is_some()
+                || (has_provider_turn && !provider_turn_allows_write);
             DevDecision::Execute {
                 stage_id: step.stage_id.clone(),
                 step_seq: step.step_seq,
@@ -132,13 +178,13 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
                     ExactCall::FileIssue(f) => Some(crate::brain_exec::deferred_issue(f)),
                     _ => None,
                 }),
-                step_meta: Some(tamma_workflows::devruns::StepMeta {
+                step_meta: declarative.then(|| tamma_workflows::devruns::StepMeta {
                     role: Some(step.role.canonical().as_str().to_owned()),
                     prompt_role: None,
                     prompt_action: None,
                     reads_stages: step.reads_stages.clone(),
                     is_review: is_review_vote,
-                    read_only: is_review_vote || verify_checks.is_some(),
+                    read_only,
                     reuse_session: !is_review_vote && verify_checks.is_none(),
                     verify_checks,
                 }),
@@ -1078,5 +1124,93 @@ mod tests {
         assert_eq!(seen, ["halt:cancelled"]);
         assert_eq!(mock.count("/v1/workflows/cancel"), 1);
         assert_eq!(mock.dev_runs()[0].3, None);
+    }
+
+    #[test]
+    fn decision_preserves_provider_turn_read_only_and_v2_declarative_meta_without_stage_names() {
+        let make_decision = |stage: &str, version: &str, calls: serde_json::Value| -> Decision {
+            serde_json::from_value(json!({
+                "kind": "execute",
+                "body": {
+                    "step_id": "s-1",
+                    "step_seq": 1,
+                    "stage_id": stage,
+                    "pack_version": "core@2026.12",
+                    "workflow_version": version,
+                    "role": "developer",
+                    "recommended_tier": "balanced",
+                    "compiled_brief": "Do the step.",
+                    "acceptance_checks": [],
+                    "exact_calls": calls,
+                    "max_retries": 2,
+                    "directive_hash": "h",
+                    "expires_at_ms": 9_999_999_999_999u64,
+                    "watermark_id": "wm"
+                }
+            }))
+            .unwrap()
+        };
+
+        // 1. ProviderTurn with allowed_tools: ["read"] MUST preserve read_only = true!
+        let ro = decision(make_decision(
+            "inspect",
+            "2.0.0",
+            json!([{"type": "provider_turn", "role": "developer", "allowed_tools": ["read"], "max_turns": 3}]),
+        ));
+        match ro {
+            DevDecision::Execute {
+                step_meta: Some(meta),
+                ..
+            } => {
+                assert!(
+                    meta.read_only,
+                    "allowed_tools=[\"read\"] must keep read_only=true"
+                );
+                assert!(!meta.is_review);
+            }
+            other => panic!("expected Execute with read_only StepMeta, got {other:?}"),
+        }
+
+        // 2. ProviderTurn with allowed_tools: ["read", "edit"] allows edits.
+        let rw = decision(make_decision(
+            "design",
+            "2.0.0",
+            json!([{"type": "provider_turn", "role": "developer", "allowed_tools": ["read", "edit"]}]),
+        ));
+        match rw {
+            DevDecision::Execute {
+                step_meta: Some(meta),
+                ..
+            } => {
+                assert!(!meta.read_only, "edit tool must allow worktree edits");
+            }
+            other => {
+                panic!("expected Execute with StepMeta even on stage_id=design, got {other:?}")
+            }
+        }
+
+        // 3. Invalid tool allowlist halts closed instead of dropping restrictions.
+        let bad = decision(make_decision(
+            "inspect",
+            "2.0.0",
+            json!([{"type": "provider_turn", "role": "developer", "allowed_tools": ["not_a_real_tool_key"]}]),
+        ));
+        assert!(
+            matches!(bad, DevDecision::Halt { .. }),
+            "invalid allowlist must fail closed: {bad:?}"
+        );
+
+        // 4. Semver 2.0.0 directive emits StepMeta regardless of legacy stage name (`gather`).
+        let v2_debug = decision(make_decision("gather", "2.0.0", json!([])));
+        assert!(
+            matches!(
+                v2_debug,
+                DevDecision::Execute {
+                    step_meta: Some(_),
+                    ..
+                }
+            ),
+            "2.0.0 Brain directive must get declarative StepMeta regardless of stage name: {v2_debug:?}"
+        );
     }
 }

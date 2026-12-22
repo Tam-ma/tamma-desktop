@@ -780,6 +780,10 @@ Return a JSON object with:
             (Some(g), Some(r)) => tamma_workflows::devruns::trusted::dirty_files(g, r),
             _ => Vec::new(),
         };
+        let tracked_tests_before = match (&floor_git, &floor_root) {
+            (Some(g), Some(r)) => tamma_workflows::devruns::trusted::tracked_test_files(g, r),
+            _ => Vec::new(),
+        };
         let before_fp = match (&floor_git, &floor_root) {
             (Some(g), Some(r)) => {
                 tamma_workflows::devruns::worktree_floors::worktree_fingerprint(Some(g), r)
@@ -787,124 +791,133 @@ Return a JSON object with:
             _ => None,
         };
         let result = hub.run_turn_streaming(spec, &execution);
+        // Enforce shared worktree safety floors after EVERY worktree turn (completed, failed,
+        // or errored) so partial edits before an error/abort can never survive uninspected or
+        // leave a stale verify_gate cache behind.
+        let floor_rejection: Option<CallOutcome> =
+            if let (Some(g), Some(r)) = (&floor_git, &floor_root) {
+                let after_fp =
+                    tamma_workflows::devruns::worktree_floors::worktree_fingerprint(Some(g), r);
+                let base_ref = self
+                    .workflow
+                    .as_ref()
+                    .and_then(|wf| wf.params["base_oid"].as_str())
+                    .unwrap_or("HEAD");
+                let mut tracked_tests = tracked_tests_before;
+                tracked_tests.extend(tamma_workflows::devruns::trusted::tracked_test_files(g, r));
+                tracked_tests.sort();
+                tracked_tests.dedup();
+                let test_cmd: Option<Vec<String>> = self.workflow.as_ref().and_then(|wf| {
+                    serde_json::from_value::<Vec<String>>(wf.params["test_command"].clone())
+                        .ok()
+                        .filter(|c| !c.is_empty())
+                });
+                let prove_workflows = self.workflows.upgrade();
+                let run_id_for_floor = self
+                    .workflow
+                    .as_ref()
+                    .map(|wf| wf.workflow_id.clone())
+                    .unwrap_or_else(|| ctx.run_id.to_string());
+                let step_seq_for_floor = d.step_seq;
+                let prove_on_base = |new_test_files: &[String]| -> Result<bool, String> {
+                    let Some(wf_svc) = prove_workflows.as_ref() else {
+                        return Err(
+                        "cannot prove newly added tests fail on base: workflow service unavailable"
+                            .into(),
+                    );
+                    };
+                    let Some(cmd) = test_cmd.as_ref() else {
+                        return Err(
+                        "cannot prove newly added tests fail on base: no configured test command"
+                            .into(),
+                    );
+                    };
+                    wf_svc.prove_new_tests_fail_on_base(
+                        r,
+                        &run_id_for_floor,
+                        step_seq_for_floor,
+                        Some(g),
+                        base_ref,
+                        new_test_files,
+                        cmd,
+                    )
+                };
+                let floor = tamma_workflows::devruns::worktree_floors::enforce_post_turn_floors(
+                    &tamma_workflows::devruns::worktree_floors::FloorCheck {
+                        git: Some(g),
+                        root: r,
+                        base_ref,
+                        dirty_before: &dirty_before,
+                        before_fp: before_fp.as_deref(),
+                        after_fp: after_fp.as_deref(),
+                        read_only: is_review_vote || !permissions.write,
+                        tracked_test_files: &tracked_tests,
+                        base_tracked_snapshot: &[],
+                        base_tracked_snapshot_incomplete: false,
+                    },
+                    Some(prove_on_base),
+                );
+                match floor {
+                tamma_workflows::devruns::worktree_floors::FloorOutcome::Clean {
+                    worktree_changed: true,
+                    ..
+                } => {
+                    delivery.invalidate_verification();
+                    None
+                }
+                tamma_workflows::devruns::worktree_floors::FloorOutcome::Clean {
+                    worktree_changed: false,
+                    ..
+                } => None,
+                tamma_workflows::devruns::worktree_floors::FloorOutcome::ReadOnlyMutated {
+                    ..
+                } => {
+                    delivery.invalidate_verification();
+                    Some(CallOutcome::failed("read_only.mutated_worktree"))
+                }
+                tamma_workflows::devruns::worktree_floors::FloorOutcome::ExistingTestsEdited {
+                    detail,
+                    ..
+                } => {
+                    delivery.invalidate_verification();
+                    Some(CallOutcome {
+                        status: CallStatus::NeedsRevision,
+                        note: Some("existing_tests.edited".into()),
+                        local_detail: Some(detail),
+                        ..Default::default()
+                    })
+                }
+                tamma_workflows::devruns::worktree_floors::FloorOutcome::NewTestsPassOnBase {
+                    detail,
+                    ..
+                } => {
+                    delivery.invalidate_verification();
+                    Some(CallOutcome {
+                        status: CallStatus::NeedsRevision,
+                        note: Some("new_tests.pass_on_base".into()),
+                        local_detail: Some(detail),
+                        ..Default::default()
+                    })
+                }
+                tamma_workflows::devruns::worktree_floors::FloorOutcome::Unavailable { reason } => {
+                    delivery.invalidate_verification();
+                    Some(CallOutcome {
+                        status: CallStatus::Failed,
+                        note: Some("worktree_floors.unavailable".into()),
+                        local_detail: Some(reason),
+                        ..Default::default()
+                    })
+                }
+            }
+            } else {
+                None
+            };
+        if let Some(rejected) = floor_rejection {
+            return rejected;
+        }
         match result {
             Ok(v) => match v.get("status").and_then(Value::as_str) {
                 Some("completed") => {
-                    // Enforce shared worktree safety floors whenever a step actually changed the
-                    // worktree: read-only / review_vote mutation ALWAYS fails, any actual mutation
-                    // invalidates cached verify_gate passes, checks existing tracked tests, and
-                    // proves newly added tests fail on base.
-                    if let (Some(g), Some(r)) = (&floor_git, &floor_root) {
-                        let after_fp =
-                            tamma_workflows::devruns::worktree_floors::worktree_fingerprint(
-                                Some(g),
-                                r,
-                            );
-                        let base_ref = self
-                            .workflow
-                            .as_ref()
-                            .and_then(|wf| wf.params["base_oid"].as_str())
-                            .unwrap_or("HEAD");
-                        let tracked_tests =
-                            tamma_workflows::devruns::trusted::tracked_test_files(g, r);
-                        let test_cmd: Option<Vec<String>> = self.workflow.as_ref().and_then(|wf| {
-                            serde_json::from_value::<Vec<String>>(wf.params["test_command"].clone())
-                                .ok()
-                                .filter(|c| !c.is_empty())
-                        });
-                        let prove_workflows = self.workflows.upgrade();
-                        let run_id_for_floor = self
-                            .workflow
-                            .as_ref()
-                            .map(|wf| wf.workflow_id.clone())
-                            .unwrap_or_else(|| ctx.run_id.to_string());
-                        let step_seq_for_floor = d.step_seq;
-                        let prove_on_base = |new_test_files: &[String]| -> Result<bool, String> {
-                            let (Some(wf_svc), Some(cmd)) =
-                                (prove_workflows.as_ref(), test_cmd.as_ref())
-                            else {
-                                return Ok(true);
-                            };
-                            wf_svc.prove_new_tests_fail_on_base(
-                                r,
-                                &run_id_for_floor,
-                                step_seq_for_floor,
-                                Some(g),
-                                base_ref,
-                                new_test_files,
-                                cmd,
-                            )
-                        };
-                        let floor =
-                            tamma_workflows::devruns::worktree_floors::enforce_post_turn_floors(
-                                &tamma_workflows::devruns::worktree_floors::FloorCheck {
-                                    git: Some(g),
-                                    root: r,
-                                    base_ref,
-                                    dirty_before: &dirty_before,
-                                    before_fp: before_fp.as_deref(),
-                                    after_fp: after_fp.as_deref(),
-                                    read_only: is_review_vote || !permissions.write,
-                                    tracked_test_files: &tracked_tests,
-                                    base_tracked_snapshot: &[],
-                                    base_tracked_snapshot_incomplete: false,
-                                },
-                                Some(prove_on_base),
-                            );
-                        match floor {
-                            tamma_workflows::devruns::worktree_floors::FloorOutcome::Clean {
-                                worktree_changed: true,
-                                ..
-                            } => {
-                                delivery.invalidate_verification();
-                            }
-                            tamma_workflows::devruns::worktree_floors::FloorOutcome::Clean {
-                                worktree_changed: false,
-                                ..
-                            } => {}
-                            tamma_workflows::devruns::worktree_floors::FloorOutcome::ReadOnlyMutated {
-                                ..
-                            } => {
-                                delivery.invalidate_verification();
-                                return CallOutcome::failed("read_only.mutated_worktree");
-                            }
-                            tamma_workflows::devruns::worktree_floors::FloorOutcome::ExistingTestsEdited {
-                                detail,
-                                ..
-                            } => {
-                                delivery.invalidate_verification();
-                                return CallOutcome {
-                                    status: CallStatus::NeedsRevision,
-                                    note: Some("existing_tests.edited".into()),
-                                    local_detail: Some(detail),
-                                    ..Default::default()
-                                };
-                            }
-                            tamma_workflows::devruns::worktree_floors::FloorOutcome::NewTestsPassOnBase {
-                                detail,
-                                ..
-                            } => {
-                                delivery.invalidate_verification();
-                                return CallOutcome {
-                                    status: CallStatus::NeedsRevision,
-                                    note: Some("new_tests.pass_on_base".into()),
-                                    local_detail: Some(detail),
-                                    ..Default::default()
-                                };
-                            }
-                            tamma_workflows::devruns::worktree_floors::FloorOutcome::Unavailable {
-                                reason,
-                            } => {
-                                delivery.invalidate_verification();
-                                return CallOutcome {
-                                    status: CallStatus::Failed,
-                                    note: Some("worktree_floors.unavailable".into()),
-                                    local_detail: Some(reason),
-                                    ..Default::default()
-                                };
-                            }
-                        }
-                    }
                     let output = Zeroizing::new(
                         v.get("output")
                             .and_then(Value::as_str)
@@ -3202,10 +3215,10 @@ Return a JSON object with:
 /// action matrix keys (`tracker_read`, `forge_read`, `fs_write_ci`, ...) — into concrete
 /// harness/MCP tools, upfront governance gates, and per-channel runtime scoping.
 #[derive(Default)]
-struct TurnPermissions {
+pub(crate) struct TurnPermissions {
     actions: Vec<(&'static str, &'static str)>,
     tools: Vec<String>,
-    write: bool,
+    pub(crate) write: bool,
     /// True when the step asked for unscoped harness shell (`bash`, `run_tests`, `run_lint`).
     harness_shell: bool,
     /// True when the step asked for unscoped harness read (`read`, `grep`, `glob`, `search`).
@@ -3276,7 +3289,7 @@ impl TurnPermissions {
         }
     }
 
-    fn for_call(
+    pub(crate) fn for_call(
         role: Role,
         names: &[String],
     ) -> Result<Self, tamma_workflows::brain_tools::ToolAllowlistError> {

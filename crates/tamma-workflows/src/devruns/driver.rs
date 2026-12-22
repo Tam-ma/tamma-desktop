@@ -1287,26 +1287,27 @@ impl Workflows {
 
     fn dev_backend_for_row(&self, row: &DevRunRow, kind: Kind) -> Result<Arc<dyn DevBackend>> {
         if row.engine == "local" {
-            if let Some(flow) = self
-                .read(|c| store::data(c, &row.run_id))
-                .ok()
-                .and_then(|d| d.facts.declarative_flow)
-            {
-                let wait_secs = match kind {
-                    Kind::Debug => self.cfg.devruns.debug_wait_secs,
-                    Kind::Coding => self.cfg.devruns.coding_wait_secs,
-                };
-                return Ok(Arc::new(super::flow_backend::DeclarativeFlowBackend::new(
-                    flow, kind, wait_secs,
-                )));
+            if let Ok(d) = self.read(|c| store::data(c, &row.run_id)) {
+                if let Some(mut flow) = d.facts.declarative_flow {
+                    if let Some(sha) = d.facts.declarative_flow_sha256 {
+                        flow.sha256 = sha;
+                    }
+                    let wait_secs = match kind {
+                        Kind::Debug => self.cfg.devruns.debug_wait_secs,
+                        Kind::Coding => self.cfg.devruns.coding_wait_secs,
+                    };
+                    return Ok(Arc::new(super::flow_backend::DeclarativeFlowBackend::new(
+                        flow, kind, wait_secs,
+                    )));
+                }
             }
         }
         self.dev_backend(kind, &row.engine)
     }
 
-    fn local_declarative_coding_flow(&self) -> Option<crate::shared_flows::SharedFlow> {
+    fn local_declarative_flow(&self, kind: Kind) -> Option<crate::shared_flows::SharedFlow> {
         lock(&self.shared_flows)
-            .startable(coding::LOCAL_WORKFLOW_ID)
+            .startable(kind.local_workflow_id())
             .filter(|f| f.has_model_stages())
             .cloned()
     }
@@ -1486,9 +1487,10 @@ impl Workflows {
             && start.single_session
             && backend.engine() == "local"
             && (start.direct_fix_reason.is_none() || direct_fix_reason.is_some());
-        let declarative_flow = (kind == Kind::Coding && backend.engine() == "local")
-            .then(|| self.local_declarative_coding_flow())
+        let declarative_flow = (backend.engine() == "local")
+            .then(|| self.local_declarative_flow(kind))
             .flatten();
+        let declarative_flow_sha256 = declarative_flow.as_ref().map(|f| f.sha256.clone());
         let facts = Facts {
             test_command: start.test_command.clone(),
             lint_command: start.lint_command.clone(),
@@ -1497,6 +1499,7 @@ impl Workflows {
             direct_fix_reason: direct_fix_reason.clone(),
             base_oid: start.base_oid.clone(),
             declarative_flow,
+            declarative_flow_sha256,
             ..Facts::default()
         };
         let worktree = start.worktree.to_string_lossy().into_owned();
@@ -1744,20 +1747,11 @@ impl Workflows {
                             let step_data = self.read(|c| store::data(c, &row.run_id)).ok();
                             let step_meta =
                                 step_data.as_ref().and_then(|d| d.facts.step_meta.clone());
-                            let is_declarative_flow = step_data
-                                .as_ref()
-                                .is_some_and(|d| d.facts.declarative_flow.is_some());
-                            let is_generic_stage = kind == Kind::Coding
-                                && !coding::STAGE_IDS.contains(&row.stage.as_str())
-                                && row.stage != coding::SESSION
-                                && row.stage != super::file_issue::STAGE;
                             let step = if let Some(checks) =
                                 step_meta.as_ref().and_then(|m| m.verify_checks.as_deref())
                             {
                                 self.devrun_verify_gate_step(&row, checks)
-                            } else if let Some(meta) =
-                                step_meta.filter(|_| is_declarative_flow || is_generic_stage)
-                            {
+                            } else if let Some(meta) = step_meta {
                                 self.devrun_declarative_model_stage(&row, &meta)
                             } else {
                                 let deterministic_verify = kind == Kind::Coding
@@ -3394,9 +3388,8 @@ impl Workflows {
                             out.full_text()
                         ));
                     } else {
-                        check_families.push("tests".into());
-                        tests_ok = Some(true);
-                        report.push_str("tests: not configured\n");
+                        tests_ok = Some(false);
+                        report.push_str("tests: not configured (required)\n");
                     }
                 }
                 "lint" => {
@@ -3422,12 +3415,11 @@ impl Workflows {
                         ));
                     } else {
                         check_families.push("lint".into());
-                        lint_ok = Some(true);
                         report.push_str("lint: not configured\n");
                     }
                 }
                 "build" => {
-                    if let Some(cmd) = facts.build_command.clone().filter(|c| !c.is_empty()) {
+                    if let Some(cmd) = confirmed_build_command(work.as_ref(), &facts) {
                         ran_any = true;
                         check_families.push("build".into());
                         let out = self.heavy_step(
@@ -3464,9 +3456,23 @@ impl Workflows {
             (Some(a), Some(b)) => a == b,
             _ => false,
         };
-        let all_passed = build_ok && tests_ok.unwrap_or(true) && lint_ok.unwrap_or(true);
+        if !ran_any {
+            report.push_str(
+                "verify_gate: no checks ran (no configured test, lint, or build command)\n",
+            );
+        }
+        if !unchanged_during_verify {
+            report.push_str(
+                "verify_gate: worktree changed during verification (or fingerprint unavailable)\n",
+            );
+        }
+        let all_passed = ran_any
+            && unchanged_during_verify
+            && build_ok
+            && tests_ok.unwrap_or(true)
+            && lint_ok.unwrap_or(true);
         facts.last_test_output = (!report.trim().is_empty()).then_some(report.clone());
-        if all_passed && unchanged_during_verify {
+        if all_passed {
             if let Some(fp) = fp_after {
                 facts.verify_cache = Some(super::worktree_floors::VerifyCache::new(
                     fp,
@@ -3482,8 +3488,9 @@ impl Workflows {
         } else {
             Status::Failed
         });
-        receipt.tests_passed = Some(tests_ok.unwrap_or(true) && build_ok);
-        receipt.lint_passed = lint_ok;
+        receipt.worktree_changed = !unchanged_during_verify;
+        receipt.tests_passed = tests_ok.map(|ok| ok && build_ok && unchanged_during_verify);
+        receipt.lint_passed = lint_ok.map(|ok| ok && unchanged_during_verify);
         if !all_passed {
             facts.notes = Some(clip(&report, coding::MAX_NOTES_CHARS));
         }
@@ -3567,6 +3574,14 @@ impl Workflows {
             });
         }
         let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+        let dirty_before_turn = git
+            .as_ref()
+            .map(|g| trusted::dirty_files(g, &root))
+            .unwrap_or_default();
+        let tracked_tests_before = git
+            .as_ref()
+            .map(|g| trusted::tracked_test_files(g, &root))
+            .unwrap_or_default();
         let before_fp = super::worktree_floors::worktree_fingerprint(git.as_ref(), &root);
 
         let raw_brief = if !facts.brief.is_empty() {
@@ -3699,55 +3714,25 @@ impl Workflows {
                 .is_ok_and(|r| r.status != status::ACTIVE)
         };
         let started_ms = self.now_ms();
-        let reply = match agent.turn_unless(&turn, &cancelled) {
-            Ok(reply) => reply,
-            Err(e) if e.reason.as_deref() == Some(crate::ports::DAEMON_STOPPING) => {
-                return Err(WorkflowError::coded(
-                    tamma_core::ErrorCode::Conflict,
-                    crate::ports::DAEMON_STOPPING,
-                    "Tamma is stopping; the step runs again after the restart.",
-                ));
-            }
-            Err(e) if e.reason.as_deref() == Some(crate::ports::WAITING_FOR_LIMITS) => {
-                return Err(WorkflowError::coded(
-                    tamma_core::ErrorCode::Conflict,
-                    crate::ports::WAITING_FOR_LIMITS,
-                    e.message,
-                ));
-            }
-            Err(e) => {
-                let mut receipt = StepReceipt::with_status(Status::Failed);
-                receipt.notes = Some(clip(&e.message, coding::MAX_NOTES_CHARS));
-                return Ok(Some(receipt));
-            }
-        };
-        if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
-            return Ok(None);
-        }
+        let turn_result = agent.turn_unless(&turn, &cancelled);
 
-        // Record authoring provider/model so subsequent review stages pick a different model/vendor.
-        if !meta.is_review {
-            if let Some(pid) = &reply.provider_instance_id {
-                let author = crate::ports::TurnAuthor {
-                    provider_instance_id: pid.clone(),
-                    models: reply.models.clone(),
-                };
-                if !facts.turn_authors.iter().any(|a| a.same(&author)) {
-                    facts.turn_authors.push(author);
-                }
-            }
-        }
-
-        // Ensure baseline tracked-test discovery has run before checking post-turn floors.
+        // Capture worktree safety floors AFTER EVERY turn outcome (success, provider error,
+        // interruption, daemon stopping, or quota limit) so edits made before a failure can
+        // never survive uninspected or leave a stale verify_gate cache behind.
         let dirty_now = git
             .as_ref()
             .map(|g| trusted::dirty_files(g, &root))
             .unwrap_or_default();
-        let changed_since_start = trusted::changed_between(&facts.dirty_before, &dirty_now);
-        let mut guarded = git
-            .as_ref()
-            .map(|g| trusted::tracked_test_files(g, &root))
-            .unwrap_or_default();
+        let mut changed_since_start = trusted::changed_between(&facts.dirty_before, &dirty_now);
+        for p in trusted::changed_between(&dirty_before_turn, &dirty_now) {
+            if !changed_since_start.contains(&p) {
+                changed_since_start.push(p);
+            }
+        }
+        let mut guarded = tracked_tests_before;
+        if let Some(g) = git.as_ref() {
+            guarded.extend(trusted::tracked_test_files(g, &root));
+        }
         guarded.sort();
         guarded.dedup();
         let discovery_err = ensure_base_discovery_if_needed(
@@ -3765,7 +3750,7 @@ impl Workflows {
             git: git.as_ref(),
             root: &root,
             base_ref: &base_ref,
-            dirty_before: &facts.dirty_before,
+            dirty_before: &dirty_before_turn,
             before_fp: before_fp.as_deref(),
             after_fp: after_fp.as_deref(),
             read_only: meta.read_only,
@@ -3777,7 +3762,10 @@ impl Workflows {
         let prove_new_tests_fail_on_base =
             |new_test_files: &[String]| -> std::result::Result<bool, String> {
                 let Some(cmd) = test_cmd.as_ref().filter(|c| !c.is_empty()) else {
-                    return Ok(true);
+                    return Err(
+                        "cannot prove newly added tests fail on base: no configured test command"
+                            .into(),
+                    );
                 };
                 self.prove_new_tests_fail_on_base(
                     &root,
@@ -3796,6 +3784,72 @@ impl Workflows {
                 &floor_check,
                 Some(prove_new_tests_fail_on_base),
             )
+        };
+
+        let floor_failed = !matches!(
+            floor_outcome,
+            super::worktree_floors::FloorOutcome::Clean { .. }
+        );
+        let turn_mutated = matches!(
+            floor_outcome,
+            super::worktree_floors::FloorOutcome::Clean {
+                worktree_changed: true,
+                ..
+            }
+        ) || floor_failed;
+        if turn_mutated {
+            facts.verify_cache = None;
+        }
+
+        let (reply_raw, turn_err) = match turn_result {
+            Ok(reply) => {
+                if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
+                    return Ok(None);
+                }
+                if !meta.is_review {
+                    if let Some(pid) = &reply.provider_instance_id {
+                        let author = crate::ports::TurnAuthor {
+                            provider_instance_id: pid.clone(),
+                            models: reply.models.clone(),
+                        };
+                        if !facts.turn_authors.iter().any(|a| a.same(&author)) {
+                            facts.turn_authors.push(author);
+                        }
+                    }
+                }
+                (Some(reply.raw), None)
+            }
+            Err(e)
+                if !floor_failed && e.reason.as_deref() == Some(crate::ports::DAEMON_STOPPING) =>
+            {
+                if turn_mutated {
+                    let _ = self.tx(|tx| store::save_facts(tx, &row.run_id, &facts));
+                }
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    crate::ports::DAEMON_STOPPING,
+                    "Tamma is stopping; the step runs again after the restart.",
+                ));
+            }
+            Err(e)
+                if !floor_failed
+                    && e.reason.as_deref() == Some(crate::ports::WAITING_FOR_LIMITS) =>
+            {
+                if turn_mutated {
+                    let _ = self.tx(|tx| store::save_facts(tx, &row.run_id, &facts));
+                }
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    crate::ports::WAITING_FOR_LIMITS,
+                    e.message,
+                ));
+            }
+            Err(e) => {
+                if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
+                    return Ok(None);
+                }
+                (None, Some(e))
+            }
         };
 
         let mut receipt = StepReceipt::succeeded();
@@ -3841,38 +3895,42 @@ impl Workflows {
                     receipt.worktree_changed = true;
                     receipt.ui_changed = super::worktree_floors::has_ui_changes(&changed_files);
                 }
-                if meta.is_review {
-                    let parsed = Self::extract_json_object(&reply.raw);
-                    if let Some(obj) = parsed {
-                        let approved = obj.get("approved").and_then(Value::as_bool).or_else(|| {
-                            obj.get("verdict").and_then(Value::as_str).map(|v| {
-                                v.eq_ignore_ascii_case("approve")
-                                    || v.eq_ignore_ascii_case("approved")
-                            })
-                        });
-                        let issues = obj
-                            .get("issues")
-                            .or_else(|| obj.get("review_issues"))
-                            .and_then(super::receipt::read_review_issues);
-                        let has_blocking = issues
-                            .as_ref()
-                            .is_some_and(|list| list.iter().any(|i| i.is_blocking()));
-                        receipt.review_approved = approved;
-                        receipt.review_issues = issues;
-                        if approved == Some(true) && !has_blocking {
-                            receipt.status = Status::Succeeded;
+                if let Some(err) = turn_err {
+                    receipt.status = Status::Failed;
+                    receipt.notes = Some(clip(&err.message, coding::MAX_NOTES_CHARS));
+                    facts.notes = Some(clip(&err.message, coding::MAX_NOTES_CHARS));
+                } else if let Some(raw) = reply_raw.as_deref() {
+                    if meta.is_review {
+                        let parsed = Self::extract_json_object(raw);
+                        if let Some(obj) = parsed {
+                            let approved =
+                                obj.get("approved").and_then(Value::as_bool).or_else(|| {
+                                    obj.get("verdict").and_then(Value::as_str).map(|v| {
+                                        v.eq_ignore_ascii_case("approve")
+                                            || v.eq_ignore_ascii_case("approved")
+                                    })
+                                });
+                            let issues = obj
+                                .get("issues")
+                                .or_else(|| obj.get("review_issues"))
+                                .and_then(super::receipt::read_review_issues);
+                            let has_blocking = issues
+                                .as_ref()
+                                .is_some_and(|list| list.iter().any(|i| i.is_blocking()));
+                            receipt.review_approved = approved;
+                            receipt.review_issues = issues;
+                            if approved == Some(true) && !has_blocking {
+                                receipt.status = Status::Succeeded;
+                            } else {
+                                receipt.status = Status::NeedsRevision;
+                            }
                         } else {
                             receipt.status = Status::NeedsRevision;
+                            receipt.review_approved = Some(false);
+                            facts.notes =
+                                Some("Review reply did not contain a valid JSON object.".into());
                         }
-                    } else {
-                        receipt.status = Status::NeedsRevision;
-                        receipt.review_approved = Some(false);
-                        facts.notes =
-                            Some("Review reply did not contain a valid JSON object.".into());
-                    }
-                } else {
-                    // Check if a non-review model stage reported blocked/failed/needs_revision in JSON.
-                    if let Some(obj) = Self::extract_json_object(&reply.raw) {
+                    } else if let Some(obj) = Self::extract_json_object(raw) {
                         match obj.get("status").and_then(Value::as_str) {
                             Some("blocked") => receipt.status = Status::Blocked,
                             Some("failed") => receipt.status = Status::Failed,
@@ -3890,13 +3948,13 @@ impl Workflows {
             if r.status != status::ACTIVE || r.phase != phase::STEP || r.step_seq != row.step_seq {
                 return Ok(None);
             }
-            if !reply.raw.trim().is_empty() {
+            if let Some(raw) = reply_raw.as_deref().filter(|s| !s.trim().is_empty()) {
                 let doc_kind = if meta.is_review {
                     DocKind::Review
                 } else {
                     DocKind::Summary
                 };
-                let summary = DocSummary::of(doc_kind, &reply.raw);
+                let summary = DocSummary::of(doc_kind, raw);
                 store::add_doc(
                     tx,
                     &row.run_id,
@@ -3906,7 +3964,7 @@ impl Workflows {
                         kind: doc_kind.as_str().into(),
                         sha256: summary.sha256.clone(),
                         byte_len: summary.byte_len,
-                        body: reply.raw.clone(),
+                        body: raw.to_owned(),
                     },
                     now_ms,
                 )?;
