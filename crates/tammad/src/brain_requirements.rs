@@ -272,6 +272,10 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
 /// The server's decision in the runtime's terms.
 pub(crate) fn decision(d: Decision) -> ReqDecision {
     match d {
+        Decision::Execute(step) if !step.reads_stages.is_empty() => ReqDecision::Halt {
+            code: "unsupported_reads_stages".into(),
+            message: "Tamma AI asked for reads_stages in a requirements run.".into(),
+        },
         Decision::Execute(step) => ReqDecision::Execute {
             stage_id: step.stage_id.clone(),
             step_seq: step.step_seq,
@@ -355,11 +359,7 @@ impl RequirementsBackend for BrainRequirements {
             .map_err(remote_error)?;
         Ok(Advance {
             token: started.run_token,
-            decision: ReqDecision::Execute {
-                stage_id: started.directive.stage_id.clone(),
-                step_seq: started.directive.step_seq,
-                brain_role: Some(started.directive.role.as_str().to_owned()),
-            },
+            decision: decision(Decision::Execute(started.directive)),
             remote_run_id: Some(started.run_id),
         })
     }

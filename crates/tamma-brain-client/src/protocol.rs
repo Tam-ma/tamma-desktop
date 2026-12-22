@@ -88,6 +88,8 @@ pub mod limits {
     /// Root runs have depth 0; a child may be spawned only while
     /// `child_depth <= MAX_WORKFLOW_DEPTH`.
     pub const MAX_WORKFLOW_DEPTH: u8 = 3;
+    /// Earlier stage ids one step directive may declare in `reads_stages`.
+    pub const MAX_READS_STAGES: usize = 8;
 }
 
 /// Commercial seat tier, carried in the verified seat token.
@@ -512,15 +514,25 @@ pub const CAPABILITY_FILE_ISSUE: &str = "file_issue";
 /// turn limit). Older clients that do not declare this capability keep receiving a legacy integer
 /// `max_turns` from the gateway so strict older decoders do not break.
 pub const CAPABILITY_OPTIONAL_MAX_TURNS: &str = "optional_max_turns";
+/// The client honours `StepDirective.reads_stages` by assembling those earlier stages' latest
+/// completed local outputs on the device (stopping mutating steps on missing or truncated output
+/// and noting them on read-only steps). Older clients without this capability receive HTTP 426
+/// for workflows that declare `reads_stages`.
+pub const CAPABILITY_READS_STAGES: &str = "reads_stages";
+/// Comma-separated client capabilities advertised in [`CLIENT_CAPABILITIES_HEADER`] on every
+/// start request.
+pub const HEADER_CLIENT_CAPABILITIES: &str = "optional_max_turns,reads_stages";
 
-/// The capabilities a v2 start body declares: `file_issue` and `optional_max_turns` on v2 runs
-/// only (a v1 start body never sends the v2 `capabilities` field so strict v1-only servers still
-/// accept it; every start also advertises `optional_max_turns` via [`CLIENT_CAPABILITIES_HEADER`]).
+/// The capabilities a v2 start body declares: `file_issue`, `optional_max_turns`, and
+/// `reads_stages` on v2 runs only (a v1 start body never sends the v2 `capabilities` field so
+/// strict v1-only servers still accept it; every start also advertises
+/// [`HEADER_CLIENT_CAPABILITIES`] via [`CLIENT_CAPABILITIES_HEADER`]).
 pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
     (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| {
         vec![
             CAPABILITY_FILE_ISSUE.to_owned(),
             CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
+            CAPABILITY_READS_STAGES.to_owned(),
         ]
     })
 }
@@ -615,6 +627,11 @@ pub struct StepDirective {
     /// `ALLOWED_TAMMA_LABELS`). Empty on older Brain servers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    /// Earlier stage ids of the same workflow whose latest completed local outputs this step
+    /// reads (`MAX_READS_STAGES = 8`, no duplicates, no self-reference). Outputs stay on the
+    /// device and never travel through Brain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads_stages: Vec<String>,
 }
 
 impl StepDirective {
@@ -897,6 +914,10 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         "cancelled"
         | "review.missing_verdict"
         | "governance.denied"
+        | "inputs.missing"
+        | "inputs.stage_missing"
+        | "inputs.stage_truncated"
+        | "inputs.invalid_reads_stages"
         | "provider_turn.no_provider_hub"
         | "provider_turn.no_workspace"
         | "provider_turn.failed"
@@ -2046,6 +2067,7 @@ mod tests {
             review_vote: None,
             output_schema: None,
             labels: Vec::new(),
+            reads_stages: Vec::new(),
         };
         let shown = format!("{d:?}");
         assert!(!shown.contains("MARKER"), "{shown}");
@@ -2153,6 +2175,7 @@ mod tests {
             Some(vec![
                 "file_issue".to_owned(),
                 CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
+                CAPABILITY_READS_STAGES.to_owned(),
             ])
         );
         assert_eq!(capabilities_for(Some("v1")), None);

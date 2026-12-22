@@ -29,6 +29,7 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         review_vote: None,
         output_schema: None,
         labels: Vec::new(),
+        reads_stages: Vec::new(),
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -256,6 +257,7 @@ fn coding_child(stage: &str) -> tamma_brain_client::protocol::SubWorkflowSpawn {
         review_vote: None,
         output_schema: None,
         labels: Vec::new(),
+        reads_stages: Vec::new(),
     };
     tamma_brain_client::protocol::SubWorkflowSpawn {
         child_run_id: "coding".into(),

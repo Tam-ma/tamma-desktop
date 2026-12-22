@@ -62,6 +62,7 @@ async fn verify_in(
         review_vote: None,
         output_schema: None,
         labels: Vec::new(),
+        reads_stages: Vec::new(),
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
