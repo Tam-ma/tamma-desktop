@@ -1907,7 +1907,10 @@ async fn d15_5_skill_attaches_prompt_ignores_model_tier_and_rejects_unregistered
                         ]
                     },
                     {"role": "reviewer", "entries": [{"instance_id": "local", "model": "opus"}]},
-                    {"role": "orchestrator", "entries": [{"instance_id": "local", "model": "opus"}]}
+                    {"role": "orchestrator", "entries": [{"instance_id": "local", "model": "opus"}]},
+                    {"role": "product_owner", "entries": [{"instance_id": "local", "model": "opus"}]},
+                    {"role": "tester", "entries": [{"instance_id": "local", "model": "opus"}]},
+                    {"role": "ux_designer", "entries": [{"instance_id": "local", "model": "opus"}]}
                 ]
             }))
             .unwrap(),
@@ -2030,4 +2033,74 @@ async fn d15_5_skill_attaches_prompt_ignores_model_tier_and_rejects_unregistered
         Some("provider_turn.unknown_skill")
     );
     assert_eq!(w.account.requests().len(), 2);
+
+    // 5. Newly registered skills (`project-management`, `ux-accessibility`, `ux-design`)
+    //    attach cleanly for their permitted roles and stay bound to the step's canonical role.
+    for (role, skill, schema, body_snippet) in [
+        (
+            Role::ProductOwner,
+            "project-management",
+            "skill.project-management.v1",
+            "critical-path risks",
+        ),
+        (
+            Role::Tester,
+            "ux-accessibility",
+            "skill.ux-accessibility.v1",
+            "WCAG 2.1 AA",
+        ),
+        (
+            Role::UxDesigner,
+            "ux-design",
+            "skill.ux-design.v1",
+            "token-grounded user flows",
+        ),
+    ] {
+        let call = ExactCall::ProviderTurn {
+            role,
+            tier: ModelTier::Balanced,
+            allowed_tools: tools(&["read"]),
+            max_turns: Some(4),
+            skill: Some(skill.into()),
+            timeout_ms: None,
+        };
+        let mut dir = directive.clone();
+        dir.role = role;
+        dir.exact_calls = vec![call.clone()];
+        let ctx_skill = StepContext {
+            run_id: "run-d15-5-new-skills",
+            depth: 0,
+            directive: &dir,
+            cancel: &cancel,
+        };
+        let before = w.account.requests().len();
+        w.account
+            .next_turn_from(|_| reply(r#"{"summary":"ok"}"#.to_owned()));
+        let out = tokio::task::block_in_place(|| exec.execute(&ctx_skill, &call));
+        assert_eq!(
+            out.status,
+            CallStatus::Succeeded,
+            "skill `{skill}` failed: {out:?}"
+        );
+        assert_eq!(
+            out.executed_role,
+            Some(role.canonical()),
+            "skill `{skill}` must keep executed_role on the step's canonical role"
+        );
+        let reqs = w.account.requests();
+        assert_eq!(reqs.len(), before + 1);
+        let prompt = &reqs.last().unwrap().input;
+        assert!(
+            prompt.contains(&format!("Attached skill: `{skill}`")),
+            "prompt missing attached skill `{skill}`: {prompt}"
+        );
+        assert!(
+            prompt.contains(schema),
+            "prompt missing schema `{schema}`: {prompt}"
+        );
+        assert!(
+            prompt.contains(body_snippet),
+            "prompt missing markdown body snippet `{body_snippet}` for `{skill}`: {prompt}"
+        );
+    }
 }

@@ -95,6 +95,22 @@ const INCIDENT_DIAGNOSE_ROLES: &[CanonicalRole] = &[
     CanonicalRole::Dba,
     CanonicalRole::Support,
 ];
+const PROJECT_MANAGEMENT_ROLES: &[CanonicalRole] = &[
+    CanonicalRole::ProductOwner,
+    CanonicalRole::Architect,
+    CanonicalRole::Researcher,
+    CanonicalRole::TechWriter,
+];
+const UX_ACCESSIBILITY_ROLES: &[CanonicalRole] = &[
+    CanonicalRole::UxDesigner,
+    CanonicalRole::Tester,
+    CanonicalRole::Developer,
+];
+const UX_DESIGN_ROLES: &[CanonicalRole] = &[
+    CanonicalRole::UxDesigner,
+    CanonicalRole::ProductOwner,
+    CanonicalRole::Reviewer,
+];
 
 /// Registered built-in skills (`prompts/skills/<id>.md`).
 pub const REGISTERED_SKILLS: &[SkillSpec] = &[
@@ -218,6 +234,40 @@ pub const REGISTERED_SKILLS: &[SkillSpec] = &[
             "summary",
             "hypotheses",
             "mitigation_options",
+            "verification",
+        ],
+    },
+    // Project management & UX skills
+    SkillSpec {
+        id: "project-management",
+        allowed_roles: PROJECT_MANAGEMENT_ROLES,
+        prompt: include_str!("../prompts/skills/project-management.md"),
+        output_schema_id: "skill.project-management.v1",
+        required_output_fields: &[
+            "summary",
+            "milestones",
+            "risks",
+            "dependencies",
+            "next_actions",
+        ],
+    },
+    SkillSpec {
+        id: "ux-accessibility",
+        allowed_roles: UX_ACCESSIBILITY_ROLES,
+        prompt: include_str!("../prompts/skills/ux-accessibility.md"),
+        output_schema_id: "skill.ux-accessibility.v1",
+        required_output_fields: &["summary", "standard", "findings", "verification"],
+    },
+    SkillSpec {
+        id: "ux-design",
+        allowed_roles: UX_DESIGN_ROLES,
+        prompt: include_str!("../prompts/skills/ux-design.md"),
+        output_schema_id: "skill.ux-design.v1",
+        required_output_fields: &[
+            "summary",
+            "user_flows",
+            "states",
+            "tokens_and_components",
             "verification",
         ],
     },
@@ -390,5 +440,65 @@ mod tests {
                 allowed: "architect".into(),
             })
         );
+    }
+
+    #[test]
+    fn project_management_and_ux_skills_resolve_for_their_roles_and_reject_incompatible_ones() {
+        let cases: &[(&str, &str, &[CanonicalRole], &str)] = &[
+            (
+                "project-management",
+                "skill.project-management.v1",
+                &[
+                    CanonicalRole::ProductOwner,
+                    CanonicalRole::Architect,
+                    CanonicalRole::Researcher,
+                    CanonicalRole::TechWriter,
+                ],
+                "critical-path risks",
+            ),
+            (
+                "ux-accessibility",
+                "skill.ux-accessibility.v1",
+                &[
+                    CanonicalRole::UxDesigner,
+                    CanonicalRole::Tester,
+                    CanonicalRole::Developer,
+                ],
+                "WCAG 2.1 AA",
+            ),
+            (
+                "ux-design",
+                "skill.ux-design.v1",
+                &[
+                    CanonicalRole::UxDesigner,
+                    CanonicalRole::ProductOwner,
+                    CanonicalRole::Reviewer,
+                ],
+                "token-grounded user flows",
+            ),
+        ];
+
+        for &(skill_id, schema_id, expected_roles, body_snippet) in cases {
+            let mut permitted = BTreeSet::new();
+            for role in CanonicalRole::ALL {
+                match resolve(role, skill_id) {
+                    Ok(spec) => {
+                        assert_eq!(spec.output_schema_id, schema_id);
+                        assert!(
+                            spec.prompt.contains(body_snippet),
+                            "skill `{skill_id}` missing body snippet `{body_snippet}`"
+                        );
+                        permitted.insert(role);
+                    }
+                    Err(SkillError::IncompatibleRole { .. }) => {}
+                    Err(other) => panic!("unexpected error for ({role:?}, {skill_id}): {other:?}"),
+                }
+            }
+            let expected: BTreeSet<CanonicalRole> = expected_roles.iter().copied().collect();
+            assert_eq!(
+                permitted, expected,
+                "exact allowed roles mismatch for skill `{skill_id}`"
+            );
+        }
     }
 }
