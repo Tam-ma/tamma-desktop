@@ -122,7 +122,7 @@ struct Delivery {
     authors: Vec<tamma_providers::model_kinds::TurnAuthor>,
     verified: bool,
     /// Outcome of the most recent `verify_gate` on the current unmutated revision (`None` before
-    /// any verify gate runs or after a mutating turn invalidates verification).
+    /// any verify gate runs or after verification is invalidated).
     last_verify_passed: Option<bool>,
     approved: bool,
     /// Set when the person (or governance) explicitly refused a delivery gate in this review
@@ -137,6 +137,17 @@ struct Delivery {
     /// `done_checks_failed` question (see [`DaemonExecutor::wait_note`]), which follows that
     /// failed attempt.
     done_checks: Option<Zeroizing<String>>,
+}
+
+impl Delivery {
+    /// Clears verification, approval, and cached check state whenever the revision changes or a
+    /// new verification gate begins so stale outcomes can never bleed into later review rounds.
+    fn invalidate_verification(&mut self) {
+        self.verified = false;
+        self.approved = false;
+        self.checked_tree = None;
+        self.last_verify_passed = None;
+    }
 }
 
 pub(crate) struct DaemonExecutor {
@@ -459,10 +470,7 @@ impl DaemonExecutor {
             || (role.canonical() == CanonicalRole::Developer && !is_review && !is_triage)
         {
             delivery.change = None;
-            delivery.approved = false;
-            delivery.verified = false;
-            delivery.checked_tree = None;
-            delivery.last_verify_passed = None;
+            delivery.invalidate_verification();
             if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
                 let _ = w.record_cloud_review(wf, false, &[]);
             }
@@ -918,9 +926,7 @@ Return a JSON object with:
         checks: &[String],
         delivery: &mut Delivery,
     ) -> CallOutcome {
-        delivery.verified = false;
-        delivery.approved = false;
-        delivery.checked_tree = None;
+        delivery.invalidate_verification();
         // What an earlier check or a failed delivery said is stale from here, even when these
         // checks do not run: a later reviewer or repairer never reads it as this round's.
         delivery.check_output.clear();
@@ -1234,8 +1240,7 @@ Return a JSON object with:
                     delivery.change = Some(change);
                 }
                 if changed {
-                    delivery.verified = false;
-                    delivery.approved = false;
+                    delivery.invalidate_verification();
                     let _ = w.record_cloud_review(wf, false, &[]);
                 }
                 CallOutcome {
@@ -1454,8 +1459,7 @@ Return a JSON object with:
                 "Commit the changes in this worktree?",
             ) && self.ensure_worktree(ctx)
             {
-                delivery.approved = false;
-                delivery.verified = false;
+                delivery.invalidate_verification();
                 let committed = w.cloud_commit(
                     wf,
                     &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),

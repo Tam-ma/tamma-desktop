@@ -176,4 +176,37 @@ async fn catalog_review_reports_progress_stuck_and_approved_across_rounds() {
     assert_eq!(run_fresh(1, "issue_a").result.as_deref(), Some("progress"));
     assert_eq!(run_fresh(2, "issue_b").result.as_deref(), Some("progress"));
     assert_eq!(run_fresh(3, "issue_c").result.as_deref(), Some("progress"));
+
+    // An early-exit `verify_gate` (e.g., empty check list / governance refusal) must clear any
+    // prior `last_verify_passed = Some(false)` and `checked_tree` so subsequent review rounds do
+    // not accumulate false `TESTS_REGRESSED` strikes from a previous revision's failure.
+    {
+        let mut del = exec.delivery.lock().unwrap();
+        del.last_verify_passed = Some(false);
+        del.checked_tree = Some("stale-tree-oid".into());
+        del.verified = false;
+    }
+    let gate_dir = review_directive(10, false);
+    let gate_ctx = StepContext {
+        run_id: "run-qd3-stale-guard",
+        depth: 0,
+        directive: &gate_dir,
+        cancel: &cancel,
+    };
+    let gate_out = exec.execute(
+        &gate_ctx,
+        &ExactCall::VerifyGate {
+            gate_id: "g1".into(),
+            required_checks: Vec::new(),
+            checks: Vec::new(),
+        },
+    );
+    assert_eq!(gate_out.status, CallStatus::Blocked);
+    {
+        let del = exec.delivery.lock().unwrap();
+        assert_eq!(del.last_verify_passed, None);
+        assert_eq!(del.checked_tree, None);
+    }
+    assert_eq!(run_fresh(4, "issue_d").result.as_deref(), Some("progress"));
+    assert_eq!(run_fresh(5, "issue_e").result.as_deref(), Some("progress"));
 }
