@@ -184,6 +184,11 @@ struct State {
     full_catalog_not_found: bool,
     /// Per-workflow overrides for `StartRunResponse.delivers_changes`.
     start_delivers_changes: HashMap<String, Option<bool>>,
+    /// When `true`, `POST /workflows/start` replays the original response (including its `run_id`)
+    /// whenever the same `client_request_id` is sent again.
+    idempotent_start_replay: bool,
+    /// Cached `StartRunResponse` per `client_request_id` when `idempotent_start_replay` is enabled.
+    start_responses_by_client_request_id: HashMap<String, Value>,
 }
 
 /// How the cell's compiled workflow leaves the playbook's straight path, as far as the mock
@@ -332,6 +337,15 @@ impl MockBrain {
             .expect("mock state")
             .start_delivers_changes
             .insert(workflow_id.to_owned(), delivers_changes);
+    }
+
+    /// Makes `/workflows/start` replay the original `StartRunResponse` (same `run_id`) when a
+    /// client reuses an earlier `client_request_id`, matching an idempotent Brain gateway.
+    pub fn enable_idempotent_start_replay(&self) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .idempotent_start_replay = true;
     }
 
     /// Install custom [`StepDirective`]s for a playbook (e.g. D15-2 `review_vote` /
@@ -777,6 +791,7 @@ fn handle_with_headers(ctx: &Ctx, req: &Request) -> (u16, Value, Option<String>)
                 return (s, b, None);
             }
         };
+        st.request_bodies.push(Value::Null);
         st.request_paths.push(req.path.clone());
         st.request_headers.push(
             req.headers
@@ -1285,6 +1300,13 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
     let Some(workflow) = body["workflow_id"].as_str() else {
         return err(400, ErrorCode::BadRequest, "workflow_id");
     };
+    if st.idempotent_start_replay {
+        if let Some(cid) = body["client_request_id"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(prev) = st.start_responses_by_client_request_id.get(cid) {
+                return (200, prev.clone());
+            }
+        }
+    }
     let v2_body = body["protocol_version"] == PROTOCOL_VERSION_V2;
     if body.get("run_context").is_some() && !v2_body {
         return err(400, ErrorCode::BadRequest, "run_context needs v2");
@@ -1421,6 +1443,12 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
     });
     if let Some(dc) = delivers_changes {
         out["delivers_changes"] = json!(dc);
+    }
+    if st.idempotent_start_replay {
+        if let Some(cid) = body["client_request_id"].as_str().filter(|s| !s.is_empty()) {
+            st.start_responses_by_client_request_id
+                .insert(cid.to_owned(), out.clone());
+        }
     }
     (200, out)
 }

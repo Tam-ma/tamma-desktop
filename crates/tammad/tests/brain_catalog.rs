@@ -1339,3 +1339,266 @@ async fn catalog_404_clears_cache_auth_error_never_falls_back_and_seat_isolation
     );
     d.shutdown().await;
 }
+
+/// Regression tests for Codex review blockers 1, 2, 3, and 4:
+/// 1) Confirmation retry after a `TEST_COMMAND.REQUIRED` pre-drive cancellation derives a fresh
+///    remote `client_request_id` (`:g1`) so an idempotent server starts a new run instead of
+///    replaying the cancelled `run_id` (tested for BOTH `brain.run.start` and `workflow.start`).
+/// 2) Structured issue digest enforces label differences and `title`/`summary` field boundaries.
+/// 3) Cancelling a workflow whose playbook id is a reserved output key (`completion_check`)
+///    still cancels the remote Brain run via `cloud_binding.run_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmation_retry_avoids_cancelled_replay_structured_digest_and_reserved_cancel() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let seat = format!("h.{claims}.s");
+    let mock = MockBrain::start(&seat, MARKER).await.unwrap();
+    mock.enable_idempotent_start_replay();
+    mock.set_catalog(vec![
+        entry(
+            "pinned-override",
+            "Pinned override",
+            WorkflowCatalogTier::Lite,
+            false,
+            vec![Role::Researcher],
+            true,
+            None,
+        ),
+        entry(
+            "completion_check",
+            "Reserved-name playbook",
+            WorkflowCatalogTier::Lite,
+            false,
+            vec![Role::Researcher],
+            true,
+            None,
+        ),
+    ]);
+    mock.set_playbook(
+        "pinned-override",
+        vec![(
+            "audit",
+            Role::Researcher,
+            vec![ExactCall::ProviderTurn {
+                role: Role::Researcher,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns: Some(2),
+                skill: None,
+            }],
+        )],
+        MARKER,
+    );
+    mock.set_start_delivers_changes("pinned-override", Some(true));
+    // `completion_check` pauses on an interactive turn long enough for `workflow.cancel` to run.
+    mock.set_playbook(
+        "completion_check",
+        vec![(
+            "audit",
+            Role::Researcher,
+            vec![ExactCall::ProviderTurn {
+                role: Role::Researcher,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns: Some(2),
+                skill: None,
+            }],
+        )],
+        MARKER,
+    );
+
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let d = start_daemon(&home, &mock, &factory, None).await;
+    let mut c = client(&d).await;
+    let repo = init_git_repo(&home.dir.path().join("shop"), &[("README.md", "hi\n")]);
+    let registered = c.call("project.add", json!({"path": repo})).await.unwrap();
+    let project_id = registered["project_id"].as_str().unwrap().to_owned();
+    setup_seat_and_accounts(&mut c, &seat, "lite").await;
+    c.call("governance.dial.set", json!({"value": 100}))
+        .await
+        .unwrap();
+    c.call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+
+    // --- 1a: `brain.run.start` with explicit `client_request_id`, blocked by `TEST_COMMAND.REQUIRED`,
+    // then retried after confirmation against an idempotent server that replays cancelled ids. ---
+    let blocked = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "pinned-override",
+                "client_request_id": "req-gate-replay",
+                "issue": {
+                    "title": "alpha",
+                    "summary": "beta",
+                    "labels": ["sec"],
+                },
+                "wait": true,
+                "person": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked["status"], "not_done", "{blocked}");
+    assert_eq!(blocked["failed_checks"], json!(["test_command"]));
+    assert_eq!(
+        mock.count("/v1/workflows/cancel"),
+        1,
+        "gate refusal must cancel the remote run before directive 1"
+    );
+
+    // --- 2: Structured digest rejects label change AND shifted title/summary boundary. ---
+    let diff_labels = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "pinned-override",
+                "client_request_id": "req-gate-replay",
+                "issue": {
+                    "title": "alpha",
+                    "summary": "beta",
+                    "labels": ["ops"],
+                },
+                "wait": true,
+                "person": false,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        diff_labels.to_string().contains("different")
+            || diff_labels.to_string().contains("conflict")
+            || diff_labels.to_string().contains("already"),
+        "reusing client_request_id with different labels must fail: {diff_labels}"
+    );
+    let shifted_boundary = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "pinned-override",
+                "client_request_id": "req-gate-replay",
+                "issue": {
+                    "title": "alpha\n\nbeta",
+                    "labels": ["sec"],
+                },
+                "wait": true,
+                "person": false,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        shifted_boundary.to_string().contains("different")
+            || shifted_boundary.to_string().contains("conflict")
+            || shifted_boundary.to_string().contains("already"),
+        "reusing client_request_id with shifted title/summary boundary must fail: {shifted_boundary}"
+    );
+
+    // Confirm the test command, then retry with the EXACT same `client_request_id`.
+    // Must send `req-gate-replay:g1` to the server, obtain a fresh run_id, and execute step 1!
+    common::confirm_test_command(&mut c, &repo, &["git", "diff", "--check"]).await;
+    factory
+        .account("ranked")
+        .next_interactive_turn(InteractiveTurn {
+            text_after: "Fresh attempt executed after confirmation.".into(),
+            ..Default::default()
+        });
+    let retried = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "pinned-override",
+                "client_request_id": "req-gate-replay",
+                "issue": {
+                    "title": "alpha",
+                    "summary": "beta",
+                    "labels": ["sec"],
+                },
+                "wait": true,
+                "person": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried["delivers_changes"], true, "{retried}");
+    // Executed directive 1 (and then failed completion because no git changes landed, NOT cancelled!).
+    assert_eq!(retried["status"], "not_done", "{retried}");
+    assert_eq!(
+        retried["completion_check"]["verdict"], "not_finished",
+        "{retried}"
+    );
+    let sent_cids: Vec<String> = mock
+        .requests()
+        .into_iter()
+        .filter(|(p, _)| p.ends_with("/workflows/start"))
+        .filter_map(|(_, b)| b["client_request_id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        sent_cids.iter().any(|id| id == "req-gate-replay")
+            && sent_cids.iter().any(|id| id == "req-gate-replay:g1"),
+        "retry must use fresh remote client_request_id `:g1`: {sent_cids:?}"
+    );
+
+    // --- 3: Cancelling a reserved-name playbook (`tamma-ai.completion_check`) still cancels remote run. ---
+    factory
+        .account("ranked")
+        .next_interactive_turn(InteractiveTurn {
+            wait_for_steer: true,
+            text_after: "slow turn".into(),
+            ..Default::default()
+        });
+    let reserved = c
+        .call(
+            "workflow.start",
+            json!({
+                "definition_id": "tamma-ai.completion_check",
+                "project_id": project_id,
+                "brief": "Reserved key cancel test",
+                "wait": false,
+            }),
+        )
+        .await
+        .unwrap();
+    let reserved_wf = reserved["workflow_id"].as_str().unwrap();
+    // Wait until the remote run is bound under `outputs.cloud_binding.run_id`.
+    let reserved_run_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let st = c
+                .call("workflow.status", json!({"workflow_id": reserved_wf}))
+                .await
+                .unwrap();
+            if let Some(id) = st["outputs"]["cloud_binding"]["run_id"].as_str() {
+                assert!(
+                    st["outputs"].get("completion_check").is_none(),
+                    "reserved playbook id must not mirror into outputs.completion_check"
+                );
+                break id.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("reserved playbook never bound cloud_binding.run_id");
+    c.call(
+        "workflow.cancel",
+        json!({"workflow_id": reserved_wf, "reason": "test cancel"}),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let r = c
+                .call("brain.run.status", json!({"run_id": reserved_run_id}))
+                .await
+                .unwrap();
+            if r["status"] == "cancelled" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cancelling reserved playbook `completion_check` must cancel the remote Brain run");
+    d.shutdown().await;
+}

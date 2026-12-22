@@ -2194,10 +2194,19 @@ fn cloud_request_id(
                 .and_then(|v| v["continuations"].as_u64())
         })
         .unwrap_or(0);
-    if continuations == 0 {
+    let gate_attempts = outputs
+        .get("cloud_binding")
+        .and_then(|v| v["gate_attempts"].as_u64())
+        .unwrap_or(0);
+    let base = if continuations == 0 {
         workflow_id.to_owned()
     } else {
         format!("{workflow_id}:c{continuations}")
+    };
+    if gate_attempts == 0 {
+        base
+    } else {
+        format!("{base}:g{gate_attempts}")
     }
 }
 
@@ -2441,14 +2450,13 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             .flatten()
             .and_then(|c| c.workflows.into_iter().find(|e| e.id == playbook))
             .map(|e| e.delivers_changes);
-        let prelim_delivers = cached_dc.unwrap_or(true);
         let on_started: Option<tamma_brain_client::service::RunStartedObserver> =
             workflows.clone().map(|w| {
                 let wf_clone = workflow.clone();
                 let playbook_owned = playbook.to_owned();
                 Arc::new(move |run_id: &str, started_dc: Option<bool>| {
                     let effective_dc = started_dc.or(cached_dc).unwrap_or(true);
-                    if !prelim_delivers && effective_dc {
+                    if effective_dc {
                         let ready = w
                             .cloud_test_command_ready(&wf_clone)
                             .map_err(|e| tamma_brain_client::BrainClientError::Local(e.message))?;
