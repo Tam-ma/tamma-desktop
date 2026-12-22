@@ -1866,6 +1866,15 @@ struct LiteTwist {
     repair_files: Option<Value>,
     /// The project's test also writes a non-ignored file (like coverage output).
     check_writes_file: bool,
+    /// When set, lowers the dial so every delivery gate asks and rejects the card whose
+    /// `action_key` matches this value.
+    deny_action_key: Option<&'static str>,
+    /// When true, do not stop polling early on `governance.denied` so the test proves the run
+    /// reaches terminal status without falling back to a local merge.
+    run_denied_to_terminal: bool,
+    /// When true, leave a dirty tracked modification in the person's root checkout on `main`
+    /// so local landing returns `merged: false, ready_to_merge: true`.
+    dirty_root: bool,
 }
 
 /// The run worktrees under a test home (`worktrees/<id>/wf-…`).
@@ -1939,6 +1948,9 @@ async fn lite_delivery_run(
     } else {
         assert_eq!(git(&repo, &["remote"]), "", "the project has no git remote");
     }
+    if twist.dirty_root {
+        std::fs::write(repo.join("change.txt"), "dirty-uncommitted").unwrap();
+    }
     let review_rule = if twist.late_edit {
         json!({"match":"## review","reply":review,"files":{"late.txt":"NOT REVIEWED"}})
     } else {
@@ -1977,7 +1989,8 @@ async fn lite_delivery_run(
         json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
-    let dial = if twist.deny_commit || twist.edit_at_commit_card {
+    let dial = if twist.deny_commit || twist.edit_at_commit_card || twist.deny_action_key.is_some()
+    {
         20
     } else {
         94
@@ -1989,12 +2002,16 @@ async fn lite_delivery_run(
         "wait":false, "test_command":["node","verify.js"], "lint_command":["git","diff","--check"]
     })).await;
     let workflow = started["workflow_id"].as_str().unwrap();
-    // Every card the run puts before the person is accepted; the run must still end.
+    let mut seen_action_keys: Vec<String> = Vec::new();
+    // Every card the run puts before the person is accepted unless `twist` denies it.
     let ended = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
             if let Some(task) = acceptable(&inbox) {
                 let id = task["task_id"].as_str().unwrap();
+                if let Some(ak) = task["action_key"].as_str() {
+                    seen_action_keys.push(ak.to_owned());
+                }
                 let commit_card = task
                     .to_string()
                     .contains("Commit the changes in this worktree?");
@@ -2005,7 +2022,11 @@ async fn lite_delivery_run(
                         std::fs::write(w.join("late.txt"), "NOT CHECKED").unwrap();
                     }
                 }
-                if twist.deny_commit && commit_card {
+                let deny_this = (twist.deny_commit && commit_card)
+                    || twist
+                        .deny_action_key
+                        .is_some_and(|want| task["action_key"].as_str() == Some(want));
+                if deny_this {
                     call(
                         &mut c,
                         "task.respond",
@@ -2022,7 +2043,7 @@ async fn lite_delivery_run(
             // A change that failed its done checks is sent back to repair: not a stop.
             let stopped = mock.receipts().iter().any(|r| {
                 (r["status"] == "failed" && r["notes"] != "git_action.premerge_failed")
-                    || r["notes"] == "governance.denied"
+                    || (!twist.run_denied_to_terminal && r["notes"] == "governance.denied")
             });
             let pending = call(&mut c, "brain.run.pending", json!({})).await;
             let waiting = pending["count"].as_u64().unwrap_or(0) > 0;
@@ -2042,9 +2063,32 @@ async fn lite_delivery_run(
         }
     })
     .await;
+    let mut chat_messages: Vec<String> = Vec::new();
+    let mut after = json!("0");
+    loop {
+        let page = call(
+            &mut c,
+            "events.replay",
+            json!({"after_seq": after, "limit": 128}),
+        )
+        .await;
+        for ev in page["events"].as_array().into_iter().flatten() {
+            if ev["type"] == "ORC.MESSAGE.APPENDED" || ev["event_type"] == "ORC.MESSAGE.APPENDED" {
+                if let Some(t) = ev["payload"]["text"].as_str() {
+                    chat_messages.push(t.to_owned());
+                }
+            }
+        }
+        if page["has_more"] != true {
+            break;
+        }
+        after = page["next_after_seq"].clone();
+    }
     let receipts = mock.receipts();
     daemon.shutdown().await;
-    let run = ended.unwrap_or_else(|_| panic!("the run hung at delivery: {receipts:?}"));
+    let mut run = ended.unwrap_or_else(|_| panic!("the run hung at delivery: {receipts:?}"));
+    run["test_seen_action_keys"] = json!(seen_action_keys);
+    run["test_chat_messages"] = json!(chat_messages);
     (run, receipts, repo, home)
 }
 
@@ -2056,41 +2100,43 @@ fn delivery_receipts(receipts: &[Value]) -> Vec<&Value> {
         .collect()
 }
 
-/// Tamma AI Lite (`issue-to-pr` 1.1.0) delivers in stages: `push`, then `open_pr`, with a local
-/// merge as the fallback. In a project with no git remote the push cannot run, so it is
-/// reported `denied` (not `needs_approval`): the run falls back to the local merge and the
-/// change lands on main. It never waits silently on an approval that cannot help.
+/// In a project with no git remote, `push` reports `done` with `git_action.no_remote` (nothing
+/// pushed) so the run continues to `open_pull_request`, which asks for the normal
+/// `effect:forge.pr.merge` approval, merges locally, reports `git_action.merged_locally_no_pr`,
+/// and posts an honest chat notice that no pull request was opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lite_push_with_no_remote_is_denied_and_falls_back_to_a_local_merge() {
+async fn a_lite_push_with_no_remote_reports_no_remote_and_lands_via_approved_local_merge() {
     let (run, receipts, repo, _home) =
         lite_delivery_run(false, json!({"verdict":"approve"}), LiteTwist::default()).await;
     let delivery = delivery_receipts(&receipts);
-    assert!(
-        delivery
-            .iter()
-            .all(|r| r["action_outcome"] != "needs_approval"),
-        "{delivery:?}"
-    );
-    let push = delivery
-        .iter()
-        .find(|r| r["action_key"] == "push")
-        .unwrap_or_else(|| panic!("no push receipt: {receipts:?}"));
-    assert_eq!(push["action_outcome"], "denied", "{push}");
+    let keys: Vec<_> = delivery.iter().map(|r| &r["action_key"]).collect();
+    assert_eq!(keys, ["push", "open_pull_request"], "{delivery:?}");
+    let push = delivery[0];
+    assert_eq!(push["action_outcome"], "done", "{push}");
     assert_eq!(push["notes"], "git_action.no_remote", "{push}");
-    let merge = delivery
-        .iter()
-        .find(|r| r["action_key"] == "merge")
-        .unwrap_or_else(|| panic!("no local merge receipt: {receipts:?}"));
-    assert_eq!(merge["action_outcome"], "done", "{merge}");
+    let open_pr = delivery[1];
+    assert_eq!(open_pr["action_outcome"], "done", "{open_pr}");
+    assert_eq!(
+        open_pr["notes"], "git_action.merged_locally_no_pr",
+        "{open_pr}"
+    );
     assert!(
         receipts.iter().all(|r| r["status"] != "failed"),
         "no delivery step fails: {receipts:?}"
     );
+    let seen_actions = run["test_seen_action_keys"].as_array().unwrap();
     assert!(
-        delivery
-            .iter()
-            .all(|r| r["action_key"] != "open_pull_request"),
-        "a denied push skips the pull request: {delivery:?}"
+        seen_actions.iter().any(|k| k == "effect:forge.pr.merge"),
+        "local merge must still ask for the normal merge approval: {seen_actions:?}"
+    );
+    let chat = run["test_chat_messages"].as_array().unwrap();
+    assert!(
+        chat.iter().any(|m| {
+            m.as_str().is_some_and(|s| {
+                s.contains("Merged locally") && s.contains("no pull request was opened")
+            })
+        }),
+        "expected honest local-merge chat notice: {chat:?}"
     );
     assert_eq!(
         git(&repo, &["show", "main:change.txt"]),
@@ -2099,10 +2145,9 @@ async fn a_lite_push_with_no_remote_is_denied_and_falls_back_to_a_local_merge() 
     );
 }
 
-/// With an `origin` remote the Lite push stage runs the push effect and reports `done`, so the
-/// run goes on to `open_pr` and never takes the local-merge fallback. The remote here is a
-/// plain (non-GitHub) bare repository: the push effect records it as `mode: local`, as before,
-/// and the pull request stage lands the change locally.
+/// With an unbound `origin` remote (plain bare repo, not bound to GitHub), `push` runs the
+/// local push effect and reports `done` with `git_action.no_remote`, and `open_pull_request`
+/// lands via the approved local merge with `git_action.merged_locally_no_pr` and a chat notice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lite_push_with_an_origin_runs_the_push_and_goes_on_to_the_pull_request() {
     let (run, receipts, repo, _home) =
@@ -2110,9 +2155,21 @@ async fn a_lite_push_with_an_origin_runs_the_push_and_goes_on_to_the_pull_reques
     let delivery = delivery_receipts(&receipts);
     let keys: Vec<_> = delivery.iter().map(|r| &r["action_key"]).collect();
     assert_eq!(keys, ["push", "open_pull_request"], "{delivery:?}");
-    assert!(
-        delivery.iter().all(|r| r["action_outcome"] == "done"),
+    assert_eq!(delivery[0]["action_outcome"], "done", "{delivery:?}");
+    assert_eq!(delivery[0]["notes"], "git_action.no_remote", "{delivery:?}");
+    assert_eq!(delivery[1]["action_outcome"], "done", "{delivery:?}");
+    assert_eq!(
+        delivery[1]["notes"], "git_action.merged_locally_no_pr",
         "{delivery:?}"
+    );
+    let chat = run["test_chat_messages"].as_array().unwrap();
+    assert!(
+        chat.iter().any(|m| {
+            m.as_str().is_some_and(|s| {
+                s.contains("Merged locally") && s.contains("no pull request was opened")
+            })
+        }),
+        "expected honest local-merge chat notice: {chat:?}"
     );
     // The push stage ran the push effect itself (not a skip for a missing remote).
     let push = &run["outputs"]["push"];
@@ -2125,23 +2182,123 @@ async fn a_lite_push_with_an_origin_runs_the_push_and_goes_on_to_the_pull_reques
     );
 }
 
+/// Refusing push, pull request, merge, or review approval returns `denied` (`governance.denied`)
+/// and NEVER falls back to a local merge — even when run all the way to terminal status against
+/// a server that attempts a fallback `merge_local` stage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declined_delivery_gate_returns_denied_and_never_merges_locally() {
+    for (label, origin, deny_key, expected_action) in [
+        (
+            "merge_no_remote",
+            false,
+            "effect:forge.pr.merge",
+            "open_pull_request",
+        ),
+        ("push_unbound_origin", true, "effect:git.push", "push"),
+        (
+            "pr_create_unbound_origin",
+            true,
+            "effect:forge.pr.create",
+            "open_pull_request",
+        ),
+        ("review_no_remote", false, "document-type:review", "push"),
+    ] {
+        let (run, receipts, repo, _home) = lite_delivery_run(
+            origin,
+            json!({"verdict":"approve"}),
+            LiteTwist {
+                deny_action_key: Some(deny_key),
+                run_denied_to_terminal: true,
+                ..LiteTwist::default()
+            },
+        )
+        .await;
+        assert_ne!(
+            run["status"], "running",
+            "{label}: run must reach terminal state without merging: {run}"
+        );
+        let delivery = delivery_receipts(&receipts);
+        let denied = delivery
+            .iter()
+            .find(|r| r["action_key"] == expected_action && r["action_outcome"] == "denied")
+            .unwrap_or_else(|| panic!("{label}: expected denied {expected_action}: {receipts:?}"));
+        assert_eq!(denied["notes"], "governance.denied", "{label}: {denied}");
+        assert!(
+            delivery
+                .iter()
+                .all(|r| r["action_key"] != "merge" || r["action_outcome"] == "denied"),
+            "{label}: fallback merge must never succeed after refusal: {delivery:?}"
+        );
+        assert_eq!(
+            git(&repo, &["show", "main:change.txt"]),
+            "before",
+            "{label}: main must stay unchanged after refusal: {run}"
+        );
+    }
+}
+
+/// When the person's root checkout is dirty on `main`, automatic local landing is blocked
+/// (`merged: false, ready_to_merge: true`). Desktop must report `git_action.local_branch_ready`
+/// (NEVER `git_action.merged_locally_no_pr`) and must NOT claim "Merged locally" in chat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lite_blocked_local_landing_never_claims_merged_locally() {
+    let (run, receipts, repo, _home) = lite_delivery_run(
+        false,
+        json!({"verdict":"approve"}),
+        LiteTwist {
+            dirty_root: true,
+            ..LiteTwist::default()
+        },
+    )
+    .await;
+    let delivery = delivery_receipts(&receipts);
+    let open_pr = delivery
+        .iter()
+        .find(|r| r["action_key"] == "open_pull_request")
+        .unwrap_or_else(|| panic!("expected open_pull_request receipt: {receipts:?}"));
+    assert_eq!(open_pr["action_outcome"], "done", "{open_pr}");
+    assert_eq!(
+        open_pr["notes"], "git_action.local_branch_ready",
+        "blocked local landing must not claim merged_locally_no_pr: {open_pr}"
+    );
+    let chat = run["test_chat_messages"].as_array().unwrap();
+    assert!(
+        chat.iter().any(|m| {
+            m.as_str().is_some_and(|s| {
+                s.contains("No pull request was opened") && !s.contains("Merged locally")
+            })
+        }),
+        "blocked local landing must not claim Merged locally in chat: {chat:?}"
+    );
+    assert_eq!(
+        git(&repo, &["show", "main:change.txt"]),
+        "before",
+        "dirty root checkout keeps main unmerged until person merges branch"
+    );
+}
+
 /// The benchmark's review: approved, with two open (non-blocking) comments. The Lite run with
-/// no remote reaches the local merge and must end there, never stall. Like the real pack, the
-/// fixture's implement stage never commits, so the merge commits the tree the verify gate
-/// checked; before that the merge had no change, failed (`git_action.failed`) and the cell
-/// parked the run on an escalation.
+/// no remote reaches `open_pull_request` (approved local merge) and ends cleanly, never stalling.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lite_local_merge_after_an_approval_with_open_comments_ends() {
     let review = json!({"verdict":"approve","issues":[
         {"id":"c-1","severity":"minor","description":"Rename the helper."},
         {"id":"c-2","severity":"major","description":"Handle an empty list."}
     ]});
-    let (run, receipts, _repo, _home) =
-        lite_delivery_run(false, review, LiteTwist::default()).await;
+    let (run, receipts, repo, _home) = lite_delivery_run(false, review, LiteTwist::default()).await;
     let delivery = delivery_receipts(&receipts);
     assert!(
-        delivery.iter().any(|r| r["action_key"] == "merge"),
+        delivery.iter().any(|r| {
+            r["action_key"] == "open_pull_request"
+                && r["action_outcome"] == "done"
+                && r["notes"] == "git_action.merged_locally_no_pr"
+        }),
         "{delivery:?} {run}"
+    );
+    assert_eq!(
+        git(&repo, &["show", "main:change.txt"]),
+        "LITE-DELIVERY-MARKER",
+        "{run}"
     );
 }
 
@@ -2184,12 +2341,12 @@ async fn a_lite_commit_the_person_refuses_is_not_delivered() {
     let (run, receipts, repo, _home) =
         lite_delivery_run(false, json!({"verdict":"approve"}), twist).await;
     let delivery = delivery_receipts(&receipts);
-    let merge = delivery
+    let refused = delivery
         .iter()
-        .find(|r| r["action_key"] == "merge")
-        .unwrap_or_else(|| panic!("no local merge receipt: {receipts:?}"));
-    assert_eq!(merge["action_outcome"], "denied", "{merge}");
-    assert_eq!(merge["notes"], "governance.denied", "{merge}");
+        .find(|r| r["action_key"] == "push")
+        .unwrap_or_else(|| panic!("no push receipt: {receipts:?}"));
+    assert_eq!(refused["action_outcome"], "denied", "{refused}");
+    assert_eq!(refused["notes"], "governance.denied", "{refused}");
     assert_eq!(git(&repo, &["show", "main:change.txt"]), "before", "{run}");
 }
 
@@ -2253,8 +2410,12 @@ async fn a_lite_change_that_fails_its_done_checks_is_repaired_then_merged() {
     );
     let delivery = delivery_receipts(&receipts);
     let last = delivery.last().unwrap();
-    assert_eq!(last["action_key"], "merge", "{receipts:?}");
+    assert_eq!(last["action_key"], "open_pull_request", "{receipts:?}");
     assert_eq!(last["action_outcome"], "done", "{receipts:?}");
+    assert_eq!(
+        last["notes"], "git_action.merged_locally_no_pr",
+        "{receipts:?}"
+    );
     assert_eq!(
         git(&repo, &["show", "main:change.txt"]),
         "LITE-DELIVERY-MARKER",
