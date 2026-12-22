@@ -3822,39 +3822,108 @@ fn is_substantive_open_point_answer(text: &str) -> bool {
 }
 
 /// Maps a substantive approval reply onto ONLY the open points it actually settles:
-/// - Single open point: settled by any substantive reply.
+/// Returns true when a clause expresses deferral or indecision rather than an affirmative
+/// resolution of an open point (e.g. `"Leave the calendar client undecided."`, `"TBD"`, `"decide
+/// later"`, `"not sure yet"`).
+fn is_deferred_clause(clause_lower: &str) -> bool {
+    const DEFERRAL_PHRASES: &[&str] = &[
+        "undecided",
+        "not decided",
+        "haven't decided",
+        "havent decided",
+        "still open",
+        "keep open",
+        "leave open",
+        "left open",
+        "open for now",
+        "decide later",
+        "for later",
+        "deferred",
+        "not sure",
+        "unsure",
+        "don't know",
+        "dont know",
+        "do not know",
+        "unanswered",
+        "need to think",
+        "no answer",
+        "skip this",
+        "skip that",
+    ];
+    if DEFERRAL_PHRASES.iter().any(|p| clause_lower.contains(p)) {
+        return true;
+    }
+    if clause_lower.contains("leave ")
+        && (clause_lower.contains(" open") || clause_lower.contains(" undecided"))
+    {
+        return true;
+    }
+    clause_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "tbd" | "tbc" | "defer"))
+}
+
+/// Splits an approval reply into clause segments so an explicit deferral on one point
+/// (`"Leave the calendar client undecided."`) never rides on an affirmative answer to another.
+fn split_reply_clauses(text: &str) -> Vec<&str> {
+    let mut clauses = Vec::new();
+    for part in text.split(['.', ';', '\n']) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            clauses.push(trimmed);
+        }
+    }
+    if clauses.is_empty() && !text.trim().is_empty() {
+        clauses.push(text.trim());
+    }
+    clauses
+}
+
+/// Maps a substantive approval reply onto ONLY the open points it affirmatively resolves:
+/// - Any explicit deferral/indecision clause (`"undecided"`, `"leave … open"`, `"TBD"`, etc.)
+///   never settles a point (and vetoes settlement of any point it names).
+/// - Single open point: settled by a substantive reply with no deferral wording.
 /// - Multiple open points:
 ///   1. Explicit all-points settlement (`"both choices"` / `"both options"` / `"both points"`
 ///      when there are 2 points, or `"all choices"` / `"all options"` / `"all open points"` /
-///      `"all defaults"` for any count).
-///   2. Otherwise, settle ONLY the specific open points that share distinctive topic keywords
-///      with the reply, leaving every unaddressed open point open for the person.
+///      `"all defaults"` for any count) when no clause defers a point.
+///   2. Otherwise, settle ONLY the specific open points that match a non-deferral clause by
+///      distinctive topic keywords AND are not matched by any deferral clause.
 fn settled_open_points_from_reply(open: &[String], text: &str) -> Vec<(String, String)> {
     if open.is_empty() || !is_substantive_open_point_answer(text) {
         return Vec::new();
     }
+    let clauses = split_reply_clauses(text);
+    let has_any_deferral = clauses
+        .iter()
+        .any(|c| is_deferred_clause(&c.to_lowercase()));
+
     if open.len() == 1 {
+        if has_any_deferral {
+            return Vec::new();
+        }
         return vec![(open[0].clone(), text.to_owned())];
     }
     let lower = text.to_lowercase();
-    let settles_all = [
-        "all choices",
-        "all options",
-        "all open points",
-        "all points",
-        "all defaults",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
-        || (open.len() == 2
-            && [
-                "both choices",
-                "both options",
-                "both points",
-                "both defaults",
-            ]
-            .iter()
-            .any(|p| lower.contains(p)));
+    let settles_all = !has_any_deferral
+        && ([
+            "all choices",
+            "all options",
+            "all open points",
+            "all points",
+            "all defaults",
+        ]
+        .iter()
+        .any(|p| lower.contains(p))
+            || (open.len() == 2
+                && [
+                    "both choices",
+                    "both options",
+                    "both points",
+                    "both defaults",
+                ]
+                .iter()
+                .any(|p| lower.contains(p))));
     if settles_all {
         return open.iter().map(|p| (p.clone(), text.to_owned())).collect();
     }
@@ -3870,13 +3939,28 @@ fn settled_open_points_from_reply(open: &[String], text: &str) -> Vec<(String, S
             .filter(|w| w.len() >= 4 && !STOP.contains(&w.as_str()))
             .collect()
     };
-    let reply_tokens = tokens(text);
+    let mut affirmative_clauses: Vec<(&str, std::collections::BTreeSet<String>)> = Vec::new();
+    let mut deferred_tokens: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for clause in &clauses {
+        let clause_lower = clause.to_lowercase();
+        let toks = tokens(clause);
+        if is_deferred_clause(&clause_lower) {
+            deferred_tokens.extend(toks);
+        } else if is_substantive_open_point_answer(clause) {
+            affirmative_clauses.push((clause, toks));
+        }
+    }
     open.iter()
-        .filter(|point| {
+        .filter_map(|point| {
             let pt = tokens(point);
-            pt.iter().any(|tok| reply_tokens.contains(tok))
+            if pt.iter().any(|tok| deferred_tokens.contains(tok)) {
+                return None;
+            }
+            let matched = affirmative_clauses
+                .iter()
+                .find(|(_, toks)| pt.iter().any(|tok| toks.contains(tok)))?;
+            Some((point.clone(), matched.0.to_owned()))
         })
-        .map(|p| (p.clone(), text.to_owned()))
         .collect()
 }
 

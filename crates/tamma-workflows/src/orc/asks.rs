@@ -556,9 +556,35 @@ fn matches_requirements_approve(norm: &str) -> bool {
         "other proposal",
         "different proposal",
         "wrong proposal",
+        "other plan",
+        "different plan",
+        "wrong plan",
+        "another plan",
+        "another proposal",
+        "other requirements",
+        "different requirements",
+        "previous plan",
+        "previous draft",
+        "earlier plan",
+        "earlier draft",
+        "old plan",
+        "old draft",
+        "other draft",
+        "other version",
         "instead",
         "file the issue",
+        "file an issue",
         "file it",
+        "create the issue",
+        "create an issue",
+        "create issue",
+        "open the issue",
+        "open an issue",
+        "merge the pr",
+        "merge it",
+        "push the branch",
+        "deploy",
+        "publish",
         "skip",
         "abort",
         "cancel",
@@ -610,8 +636,13 @@ fn matches_requirements_approve(norm: &str) -> bool {
         "اعتمد:",
     ];
     CLAUSE_PREFIXES.iter().any(|p| {
-        norm.strip_prefix(p)
-            .is_some_and(|rest| !rest.trim().is_empty())
+        norm.strip_prefix(p).is_some_and(|rest| {
+            let rest = rest.trim();
+            !rest.is_empty()
+                && !rest.starts_with("the other ")
+                && !rest.starts_with("other ")
+                && !rest.starts_with("another ")
+        })
     })
 }
 
