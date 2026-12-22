@@ -212,6 +212,7 @@ fn step(w: &World, repo: &std::path::Path, workflow: Option<WorkflowRow>) -> Bra
         inherited_env: Arc::new(std::sync::Mutex::new(Some(
             tamma_decide::matrix::InheritedEnv::empty_known(),
         ))),
+        step_scope: StepToolScope::default(),
     }
 }
 

@@ -162,7 +162,11 @@ fn parse_mcp_double_underscore(name: &str) -> Option<(String, String)> {
     Some((server.to_owned(), tool.to_owned()))
 }
 
-fn classify_by_tool(set: Option<ToolSet>, name: &str, input: &serde_json::Value) -> ToolCategory {
+pub fn classify_by_tool(
+    set: Option<ToolSet>,
+    name: &str,
+    input: &serde_json::Value,
+) -> ToolCategory {
     match set {
         Some(ToolSet::Claude) => {
             if let Some((server, tool)) = parse_mcp_double_underscore(name) {
@@ -402,28 +406,54 @@ pub fn permits(allowed_tools: &[String], raw_tool_name: &str, category: &ToolCat
         }),
         ToolCategory::Mcp { server, tool } => {
             let claude_exact = format!("mcp__{server}__{tool}");
-            let claude_wild = format!("mcp__{server}__*");
             let codex_exact = format!("mcp:{server}/{tool}");
-            let codex_wild = format!("mcp:{server}/*");
             allowed_tools.iter().any(|t| {
                 t == "mcp"
                     || t == "mcp__*"
-                    || t == &claude_exact
-                    || t == &claude_wild
-                    || t == &codex_exact
-                    || t == &codex_wild
+                    || mcp_glob_matches(t, &claude_exact)
+                    || mcp_glob_matches(t, &codex_exact)
             })
         }
         ToolCategory::Other => false,
     }
 }
 
-/// Whether `allowed` lets `req` through. Claude's tools match by exact name only: a category
-/// would widen the allowlist silently (`Edit` would let `Write`, `MultiEdit` and `NotebookEdit`
-/// through; `Read` would let `LS` and `BashOutput` through). An alias a step needs must be
-/// listed itself. Other harnesses name tools their own way and match by category.
+/// `*`-only glob match for MCP tool patterns (`mcp__*`, `mcp__tamma__*`,
+/// `mcp__tamma__tamma_*_read`, `mcp:tamma/*`). Exact strings match verbatim.
+fn mcp_glob_matches(pattern: &str, candidate: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == candidate;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rest = candidate;
+    for (idx, part) in parts.iter().enumerate() {
+        if idx == 0 {
+            let Some(after) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = after;
+        } else if idx + 1 == parts.len() {
+            return rest.ends_with(part);
+        } else if !part.is_empty() {
+            let Some(pos) = rest.find(part) else {
+                return false;
+            };
+            rest = &rest[pos + part.len()..];
+        }
+    }
+    true
+}
+
+/// Whether `allowed` lets `req` through. Claude's built-in tools match by exact name only: a
+/// category would widen the allowlist silently (`Edit` would let `Write`, `MultiEdit` and
+/// `NotebookEdit` through; `Read` would let `LS` and `BashOutput` through). An alias a step
+/// needs must be listed itself. MCP entries still honor `mcp__*` / `mcp__<server>__<glob>`
+/// patterns. Other harnesses name tools their own way and match by category.
 fn permitted(allowed: &[String], req: &ApprovalRequest, category: &ToolCategory) -> bool {
     if req.tool_set == Some(ToolSet::Claude) {
+        if matches!(category, ToolCategory::Mcp { .. }) {
+            return permits(allowed, &req.tool_name, category);
+        }
         return allowed.iter().any(|t| t == &req.tool_name);
     }
     permits(allowed, &req.tool_name, category)

@@ -420,8 +420,11 @@ impl DaemonExecutor {
         };
         // Triage reads the project; it never edits it or runs commands.
         match TurnPermissions::for_call(role, allowed_tools) {
-            Some(p) if !p.write && !p.shell => {}
-            _ => return CallOutcome::blocked("provider_turn.invalid_tool_allowlist"),
+            Ok(p) if !p.write && !p.shell => {}
+            Err(err) => {
+                return CallOutcome::blocked_with_detail(err.receipt_reason(), err.to_string())
+            }
+            Ok(_) => return CallOutcome::blocked("provider_turn.invalid_tool_allowlist"),
         }
         // Every triage turn runs in the run's own checkout, never the person's.
         if !self.ensure_worktree(ctx) {

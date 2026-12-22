@@ -284,19 +284,39 @@ impl DaemonExecutor {
         delivery: &mut Delivery,
         extra_input: Option<&str>,
     ) -> CallOutcome {
-        let Some(permissions) = TurnPermissions::for_call(role, allowed_tools) else {
-            return CallOutcome::blocked("provider_turn.invalid_tool_allowlist");
+        let permissions = match TurnPermissions::for_call(role, allowed_tools) {
+            Ok(p) => p,
+            Err(err) => {
+                let detail = err.to_string();
+                tracing::warn!(
+                    stage = %ctx.directive.stage_id,
+                    reason = err.receipt_reason(),
+                    detail = %detail,
+                    "refused Brain step tool allowlist"
+                );
+                if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+                    let _ = w.keep_live_evidence(
+                        &wf.workflow_id,
+                        &format!("step:{}:tool_allowlist", ctx.directive.stage_id),
+                        &detail,
+                    );
+                }
+                return CallOutcome::blocked_with_detail(err.receipt_reason(), detail);
+            }
         };
         let confirmed = self.commands();
         let commands = permissions.commands(&confirmed, self.workflow.as_ref());
-        if permissions.shell && commands.is_empty() {
+        // Only harness shell (`bash`, `run_tests`, `run_lint`) requires confirmed project checks
+        // up front: a matrix-scoped shell action such as `tracker_read` or `git_read` must not
+        // require a confirmed test command.
+        if permissions.harness_shell && commands.is_empty() {
             return CallOutcome::blocked("verify_gate.unknown_check");
         }
         if permissions
             .actions
             .iter()
             .any(|(action, title)| !self.allowed(ctx, action, title))
-            || ((permissions.write || permissions.shell) && !self.ensure_worktree(ctx))
+            || (permissions.needs_worktree() && !self.ensure_worktree(ctx))
             || ctx.cancel.is_cancelled()
         {
             return CallOutcome::blocked("governance.denied");
@@ -467,6 +487,7 @@ Return a JSON object with:
         // The turn routes, ranks and records as the step's canonical role; `brain_role` keeps
         // the name the Brain sent.
         let routed = role.canonical().as_str();
+        let step_scope = StepToolScope::from_permissions(&permissions);
         let spec = TurnSpec {
             stage_id: Some(d.stage_id.clone()),
             place: tamma_providers::hub::TurnPlace {
@@ -525,6 +546,8 @@ Return a JSON object with:
             // tool argument against the same path and command rules as local implementation.
             worktree_edits: permissions.write,
             commands,
+            allowed_matrix_actions: permissions.allowed_matrix_actions.clone(),
+            allows_mcp_proxy: permissions.allows_mcp_proxy,
             // The project's checks pinned at the run's base commit, as a local stage turn pins
             // them: a confirmed check whose script the agent changed is no longer `test.run`.
             project_checks: self.check_pin(),
@@ -562,6 +585,7 @@ Return a JSON object with:
                 cancel,
                 confined_turn,
                 inherited_env,
+                step_scope,
             }))
             .with_control(tamma_providers::driver::TurnControl::from_token(
                 ctx.cancel.clone(),
@@ -1498,16 +1522,33 @@ impl ExactCallExecutor for DaemonExecutor {
     }
 }
 
-/// Translate only recognized remote tool names, and collect all local actions that one turn
-/// can exercise. Generic forge, Git, MCP and unknown capabilities never enter the harness.
+/// Translate recognized remote tool names — harness tools (`read`, `edit`, `bash`, ...) and
+/// action matrix keys (`tracker_read`, `forge_read`, `fs_write_ci`, ...) — into concrete
+/// harness/MCP tools, upfront governance gates, and per-channel runtime scoping.
 #[derive(Default)]
 struct TurnPermissions {
     actions: Vec<(&'static str, &'static str)>,
     tools: Vec<String>,
     write: bool,
+    /// True when the step asked for unscoped harness shell (`bash`, `run_tests`, `run_lint`).
+    harness_shell: bool,
+    /// True when the step asked for unscoped harness read (`read`, `grep`, `glob`, `search`).
+    harness_read: bool,
+    /// True when the step asked for unscoped harness write (`edit`, `write`, `MultiEdit`).
+    harness_write: bool,
+    /// True when any matrix action in `allowed_tools` grants shell execution (`Bash`), scoped to
+    /// `allowed_matrix_actions` only.
+    matrix_shell: bool,
+    /// True when any matrix-scoped shell action carries `Mutating` or `Destructive` flags.
+    mutating_matrix_shell: bool,
+    /// Compatibility aggregate (`harness_shell || matrix_shell`).
     shell: bool,
     tests: bool,
     lint: bool,
+    /// Canonical matrix `action_id`s explicitly listed by the step.
+    allowed_matrix_actions: std::collections::BTreeSet<String>,
+    /// True when any listed matrix action enables external MCP proxy (`mcp(...)`).
+    allows_mcp_proxy: bool,
 }
 
 impl TurnPermissions {
@@ -1528,6 +1569,10 @@ impl TurnPermissions {
             .any(|t| matches!(t.as_str(), "Read" | "Grep" | "Glob"))
     }
 
+    fn needs_worktree(&self) -> bool {
+        self.write || self.harness_shell || self.mutating_matrix_shell
+    }
+
     /// The implement gate: an implementing role's step, and any step with write tools.
     const IMPLEMENT: (&'static str, &'static str) = (
         "agent-action:implement-task",
@@ -1540,22 +1585,12 @@ impl TurnPermissions {
         }
     }
 
-    /// Harness read tools: they need the file-read gate.
-    fn read_tools(&mut self, tools: &'static [&'static str]) -> &'static [&'static str] {
-        self.require(("tool:file_read", "Read project files?"));
-        tools
-    }
-
-    /// Harness write tools: the step writes, and needs the implement and file-write gates.
-    fn write_tools(&mut self, tools: &'static [&'static str]) -> &'static [&'static str] {
-        self.write = true;
-        self.require(Self::IMPLEMENT);
-        self.require(("tool:file_write", "Edit files in the project worktree?"));
-        tools
-    }
-
-    fn for_call(role: Role, names: &[String]) -> Option<Self> {
+    fn for_call(
+        role: Role,
+        names: &[String],
+    ) -> Result<Self, tamma_workflows::brain_tools::ToolAllowlistError> {
         const TEST: (&str, &str) = ("tool:test_run", "Run project checks?");
+        let resolved = tamma_workflows::brain_tools::resolve_step_tools(names)?;
         let mut p = Self::default();
         p.require(match role {
             Role::Implementer | Role::Repairer | Role::Developer => Self::IMPLEMENT,
@@ -1576,38 +1611,32 @@ impl TurnPermissions {
             | Role::ScrumMaster
             | Role::Support => ("agent-action:plan-work", "Plan the requested work?"),
         });
-        // The Lite pack names tools `read_file` / `search` / `edit_file`; the full Brain's
-        // Elsa cells name them `read` / `grep` / `glob` / `edit` / `write` / `bash`. Both map
-        // to the same harness tools (`search` covers both `Grep` and `Glob`); any other name
-        // fails closed.
-        for name in names {
-            let mapped: &[&str] = match name.as_str() {
-                "read_file" | "read" | "Read" => p.read_tools(&["Read"]),
-                "search" => p.read_tools(&["Grep", "Glob"]),
-                "grep" | "Grep" => p.read_tools(&["Grep"]),
-                "glob" | "Glob" => p.read_tools(&["Glob"]),
-                "edit_file" | "edit" | "Edit" => p.write_tools(&["Edit"]),
-                "write" | "Write" => p.write_tools(&["Write"]),
-                "MultiEdit" => p.write_tools(&["MultiEdit"]),
-                "bash" | "Bash" | "run_tests" | "run_lint" => {
-                    p.shell = true;
-                    p.tests |= name != "run_lint";
-                    p.lint |= name != "run_tests";
-                    // Each command the step runs is decided at its own level when it asks
-                    // (`decide_tool_call`): a blanket `shell.run` (85) gate here would ask the
-                    // person before every step that may run the confirmed checks (`test.run`).
-                    p.require(TEST);
-                    &["Bash"]
-                }
-                _ => return None,
-            };
-            for tool in mapped {
-                if !p.tools.iter().any(|t| t == tool) {
-                    p.tools.push((*tool).to_owned());
-                }
-            }
+        if resolved.has_read() {
+            p.require(("tool:file_read", "Read project files?"));
         }
-        Some(p)
+        if resolved.write {
+            p.require(Self::IMPLEMENT);
+            p.require(("tool:file_write", "Edit files in the project worktree?"));
+        }
+        // Only harness shell (`bash`, `run_tests`, `run_lint`) requires the `tool:test_run`
+        // upfront gate. Matrix-scoped shell actions (e.g. `tracker_read`, `git_read`) are judged
+        // per call at their own matrix action level.
+        if resolved.harness_shell {
+            p.require(TEST);
+        }
+        p.write = resolved.write;
+        p.harness_read = resolved.harness_read;
+        p.harness_write = resolved.harness_write;
+        p.harness_shell = resolved.harness_shell;
+        p.matrix_shell = resolved.matrix_shell;
+        p.mutating_matrix_shell = resolved.mutating_matrix_shell;
+        p.shell = resolved.has_shell();
+        p.tests = resolved.tests;
+        p.lint = resolved.lint;
+        p.allowed_matrix_actions = resolved.allowed_matrix_actions;
+        p.allows_mcp_proxy = resolved.allows_mcp_proxy;
+        p.tools = resolved.tools;
+        Ok(p)
     }
 
     fn commands(&self, confirmed: &[Vec<String>], wf: Option<&WorkflowRow>) -> Vec<Vec<String>> {
@@ -2356,8 +2385,103 @@ fn pending_sandbox_handshake_deny(
     )
 }
 
+/// Per-channel runtime scope for one Brain step: distinguishes harness-granted channels
+/// (`read`, `edit`, `bash`) from channels granted only for specific matrix action keys
+/// (`tracker_read`, `fs_write_ci`, `web_fetch`, ...).
+#[derive(Debug, Clone)]
+struct StepToolScope {
+    harness_read: bool,
+    harness_write: bool,
+    harness_shell: bool,
+    allowed_matrix_actions: std::collections::BTreeSet<String>,
+    allows_mcp_proxy: bool,
+    allowed_tools: Vec<String>,
+}
+
+impl Default for StepToolScope {
+    fn default() -> Self {
+        Self {
+            harness_read: true,
+            harness_write: true,
+            harness_shell: true,
+            allowed_matrix_actions: std::collections::BTreeSet::new(),
+            allows_mcp_proxy: false,
+            allowed_tools: Vec::new(),
+        }
+    }
+}
+
+impl StepToolScope {
+    fn from_permissions(p: &TurnPermissions) -> Self {
+        Self {
+            harness_read: p.harness_read,
+            harness_write: p.harness_write,
+            harness_shell: p.harness_shell,
+            allowed_matrix_actions: p.allowed_matrix_actions.clone(),
+            allows_mcp_proxy: p.allows_mcp_proxy,
+            allowed_tools: p.tools.clone(),
+        }
+    }
+
+    /// True when the harness tool channel is granted unscoped by a harness tool name.
+    fn is_channel_unscoped(&self, canonical_tool_name: &str) -> bool {
+        match canonical_tool_name {
+            "Read" | "Grep" | "Glob" => self.harness_read,
+            "Write" | "Edit" | "MultiEdit" | "apply_patch" => self.harness_write,
+            "Bash" | "shell" => self.harness_shell,
+            _ => false,
+        }
+    }
+
+    /// True when a call on a matrix-scoped channel classified to an action the step allowed.
+    fn permits_classified_action(&self, canonical_tool_name: &str, action_id: &str) -> bool {
+        if self.allowed_matrix_actions.contains(action_id) {
+            return true;
+        }
+        // `fs.write` covers normal worktree edits classified as `fs.write.worktree`.
+        if action_id == "fs.write.worktree" && self.allowed_matrix_actions.contains("fs.write") {
+            return true;
+        }
+        // Steps with external MCP actions (`mcp(...)`) may list and invoke added MCP servers via
+        // Tamma's own MCP proxy tools; each proxied `mcp__<server>__<tool>` call is still judged
+        // separately on the daemon's MCP bridge.
+        if self.allows_mcp_proxy
+            && ((matches!(
+                canonical_tool_name,
+                "mcp__tamma__tamma_mcp_list_servers" | "mcp__tamma__tamma_mcp_list_tools"
+            ) && action_id == "mcp.servers.read")
+                || (canonical_tool_name == "mcp__tamma__tamma_mcp_call"
+                    && action_id == "mcp.servers.call"))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn refusal_message(&self, step: &str, action_id: &str) -> String {
+        if self.allowed_matrix_actions.is_empty() {
+            format!(
+                "Step '{step}' does not permit action '{action_id}' on this tool. \
+                 Continue without using it."
+            )
+        } else {
+            let listed = self
+                .allowed_matrix_actions
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "Step '{step}' only permits [{listed}] on this tool, not '{action_id}'. \
+                 Continue without using it."
+            )
+        }
+    }
+}
+
 /// Approval handler for one Brain step: in-allowlist calls go through [`decide_tool_call`];
-/// out-of-allowlist calls are held pre-execution and routed through the orchestrator's rules-only
+/// out-of-allowlist calls (including calls on matrix-scoped channels that classify to an action
+/// the step did not list) are held pre-execution and routed through the orchestrator's rules-only
 /// decider ([`Workflows::authorize_held_tool_call`], <= 100 ms, no model call).
 struct BrainStepApprovals {
     step: String,
@@ -2375,6 +2499,8 @@ struct BrainStepApprovals {
     /// The environment the hub launched the agent with, once it did
     /// ([`tamma_providers::driver::TurnExecutionContext::record_inherited_env`]).
     inherited_env: tamma_providers::driver::InheritedEnvSlot,
+    /// Per-channel matrix-action scope derived from [`TurnPermissions`].
+    step_scope: StepToolScope,
 }
 
 impl BrainStepApprovals {
@@ -2452,6 +2578,102 @@ impl BrainStepApprovals {
         }
         Ok((turn_policy, confinement))
     }
+    fn decide_in_allowlist(
+        &self,
+        request: &ApprovalRequest,
+        gate_ctx: Option<&tamma_providers::tool_allowlist::AllowlistGateContext>,
+    ) -> ApprovalDecision {
+        let (turn_policy, confinement) = match self.live_context(request) {
+            Ok(v) => v,
+            Err(reason) => return ApprovalDecision::deny(reason),
+        };
+        let bounded_policy = match gate_ctx {
+            Some(ctx) => std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
+                walk_cap: Some(ctx.remaining_walk_cap()),
+                ..turn_policy.into_owned()
+            }),
+            None => turn_policy,
+        };
+        let canonical = tamma_providers::tool_actions::canonical(request);
+        if !self.step_scope.is_channel_unscoped(&canonical.tool_name) {
+            let preclassified = gate_ctx.and_then(|ctx| ctx.preclassified.as_ref());
+            let classified = match preclassified {
+                Some(c) => std::borrow::Cow::Borrowed(c),
+                None => std::borrow::Cow::Owned(bounded_policy.classify(
+                    "",
+                    "",
+                    self.scope.as_deref(),
+                    request,
+                )),
+            };
+            let winning = tamma_decide::decision::DecisionModule::with_rules(bounded_policy.dial)
+                .preview(&classified.request);
+            if !self
+                .step_scope
+                .permits_classified_action(&canonical.tool_name, &winning.action_id)
+            {
+                let category = tamma_providers::tool_allowlist::classify_by_tool(
+                    request.tool_set,
+                    &request.tool_name,
+                    &request.input,
+                );
+                let violation = tamma_providers::tool_allowlist::AllowlistViolation {
+                    tool_name: request.tool_name.clone(),
+                    category,
+                    allowed_tools: self.step_scope.allowed_tools.clone(),
+                };
+                let mut held_ctx = gate_ctx
+                    .cloned()
+                    .unwrap_or_else(tamma_providers::tool_allowlist::AllowlistGateContext::start);
+                if held_ctx.preclassified.is_none() {
+                    held_ctx.preclassified = Some(classified.into_owned());
+                }
+                let gate = tamma_providers::driver::ApprovalGate::new();
+                let refusal = self
+                    .step_scope
+                    .refusal_message(&self.step, &winning.action_id);
+                return decide_outside_allowlist_call(
+                    &self.step,
+                    self.role,
+                    self.in_worktree,
+                    self.policy.worktree_edits,
+                    &self.workflows,
+                    self.workflow.as_ref(),
+                    &bounded_policy,
+                    self.scope.as_deref(),
+                    &self.cancel,
+                    &gate,
+                    request,
+                    &violation,
+                    confinement,
+                    &held_ctx,
+                    Some(&refusal),
+                );
+            }
+            return decide_tool_call_with_preclassified(
+                &self.step,
+                &self.workflows,
+                self.workflow.as_ref(),
+                &bounded_policy,
+                self.scope.as_deref(),
+                &self.cancel,
+                request,
+                confinement,
+                Some(classified.as_ref()),
+            );
+        }
+        decide_tool_call_with_preclassified(
+            &self.step,
+            &self.workflows,
+            self.workflow.as_ref(),
+            &bounded_policy,
+            self.scope.as_deref(),
+            &self.cancel,
+            request,
+            confinement,
+            gate_ctx.and_then(|ctx| ctx.preclassified.as_ref()),
+        )
+    }
 }
 
 impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
@@ -2464,21 +2686,7 @@ impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
     }
 
     fn decide(&self, request: &ApprovalRequest) -> ApprovalDecision {
-        let (turn_policy, confinement) = match self.live_context(request) {
-            Ok(v) => v,
-            Err(reason) => return ApprovalDecision::deny(reason),
-        };
-        decide_tool_call_with_preclassified(
-            &self.step,
-            &self.workflows,
-            self.workflow.as_ref(),
-            &turn_policy,
-            self.scope.as_deref(),
-            &self.cancel,
-            request,
-            confinement,
-            None,
-        )
+        self.decide_in_allowlist(request, None)
     }
 
     fn decide_judged_with_gate_ctx(
@@ -2486,25 +2694,7 @@ impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
         request: &ApprovalRequest,
         gate_ctx: &tamma_providers::tool_allowlist::AllowlistGateContext,
     ) -> (ApprovalDecision, bool) {
-        let (turn_policy, confinement) = match self.live_context(request) {
-            Ok(v) => v,
-            Err(reason) => return (ApprovalDecision::deny(reason), false),
-        };
-        let bounded_policy = tamma_providers::approvals::ReadPolicy {
-            walk_cap: Some(gate_ctx.remaining_walk_cap()),
-            ..turn_policy.into_owned()
-        };
-        let decision = decide_tool_call_with_preclassified(
-            &self.step,
-            &self.workflows,
-            self.workflow.as_ref(),
-            &bounded_policy,
-            self.scope.as_deref(),
-            &self.cancel,
-            request,
-            confinement,
-            gate_ctx.preclassified.as_ref(),
-        );
+        let decision = self.decide_in_allowlist(request, Some(gate_ctx));
         let may_change = decision.is_allow() && !tamma_providers::driver::reads_files_only(request);
         (decision, may_change)
     }
@@ -2565,6 +2755,7 @@ impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
             violation,
             confinement,
             gate_ctx,
+            None,
         );
         let may_change = decision.is_allow() && !tamma_providers::driver::reads_files_only(request);
         (decision, may_change)
@@ -2743,6 +2934,7 @@ fn decide_outside_allowlist_call(
     violation: &tamma_providers::tool_allowlist::AllowlistViolation,
     confinement: CheckConfinement,
     gate_ctx: &tamma_providers::tool_allowlist::AllowlistGateContext,
+    matrix_scope_refusal: Option<&str>,
 ) -> ApprovalDecision {
     use tamma_workflows::engine::{HeldDenial, HeldToolCall, HeldToolDecision};
 
@@ -3033,8 +3225,26 @@ fn decide_outside_allowlist_call(
         }
     };
 
-    // Enforce the step's allowed-tools boundary for writes regardless of worktree or role:
-    // no exception unless the step itself permits writes (`step_allows_writes == true`).
+    if let Some(reason) = matrix_scope_refusal {
+        if hard_refusal.is_none() {
+            hard_refusal = Some(reason.to_owned());
+        }
+    }
+
+    // Enforce the step's allowed-tools boundary for writes and mutating/destructive actions
+    // regardless of worktree or role: no exception unless the step itself permits writes
+    // (`step_allows_writes == true`).
+    let call_is_mutating_matrix_action = tamma_decide::matrix::shipped_matrix()
+        .action_by_id(&action)
+        .is_some_and(|a| {
+            a.traits.flags.iter().any(|f| {
+                matches!(
+                    f,
+                    tamma_decide::matrix::MatrixFlag::Mutating
+                        | tamma_decide::matrix::MatrixFlag::Destructive
+                )
+            })
+        });
     let call_is_write = matches!(
         violation.category,
         tamma_providers::tool_allowlist::ToolCategory::Write
@@ -3045,9 +3255,12 @@ fn decide_outside_allowlist_call(
         || action.starts_with("fs.delete")
         || action.starts_with("config.")
         || action.starts_with("deps.");
-    if !step_allows_writes && call_is_write && hard_refusal.is_none() {
+    if !step_allows_writes
+        && (call_is_write || call_is_mutating_matrix_action)
+        && hard_refusal.is_none()
+    {
         hard_refusal = Some(format!(
-            "Step '{}' does not allow file edits ({}). Continue without modifying files.",
+            "Step '{}' does not allow mutating action '{}'. Continue without modifying state.",
             step, action,
         ));
     }
@@ -4726,9 +4939,19 @@ mod tests {
             ]
         );
         assert!(p.write && p.tests && !p.lint);
-        for name in ["git.push", "forge.pr.create", "forge.pr.merge", "*", "Task"] {
-            assert!(TurnPermissions::for_call(Role::Implementer, &[name.into()]).is_none());
+        for name in ["forge.pr.merge", "*", "Task", "not_a_real_tool"] {
+            assert!(
+                matches!(
+                    TurnPermissions::for_call(Role::Implementer, &[name.into()]),
+                    Err(tamma_workflows::brain_tools::ToolAllowlistError::UnknownTool { .. })
+                ),
+                "expected UnknownTool for {name}"
+            );
         }
+        assert!(matches!(
+            TurnPermissions::for_call(Role::Implementer, &["secret_rotate".into()]),
+            Err(tamma_workflows::brain_tools::ToolAllowlistError::NoToolYet { .. })
+        ));
     }
 
     #[test]
@@ -5870,6 +6093,7 @@ mod tests {
     mod full_cycle_tools;
     mod held_inherited_env;
     mod held_secret_write;
+    mod matrix_tool_resolution;
     mod out_of_time;
     mod probe816;
     mod role_floor;

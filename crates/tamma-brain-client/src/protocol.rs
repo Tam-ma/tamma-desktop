@@ -904,6 +904,7 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "provider_turn.restrictions_unenforced"
         | "provider_turn.invalid_turn_budget"
         | "provider_turn.invalid_tool_allowlist"
+        | "provider_turn.tool_unavailable"
         | "provider_turn.unknown_skill"
         | "verify_gate.no_workspace"
         | "verify_gate.unknown_check"

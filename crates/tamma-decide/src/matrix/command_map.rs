@@ -2417,6 +2417,15 @@ impl CommandMap {
         self.forms_by_command.get(cmd0).map(Vec::as_slice)
     }
 
+    /// Distinct canonical matrix `action_id`s that have at least one valid shell form in this
+    /// command map.
+    pub fn action_ids(&self) -> BTreeSet<String> {
+        self.forms_by_command
+            .values()
+            .flat_map(|forms| forms.iter().map(|f| f.action_id.clone()))
+            .collect()
+    }
+
     /// Matches a normalized segment `argv` against this map using `host` for typed arg & guard
     /// validation. Returns the first matching form (in declaration order) or the most specific
     /// rejection reason for [`CommandShape`].

@@ -1,0 +1,4744 @@
+{
+  "accepted_names": [
+    "Bash",
+    "Edit",
+    "Glob",
+    "Grep",
+    "MultiEdit",
+    "Read",
+    "Write",
+    "account.credentials.change",
+    "account_credentials_change",
+    "agent-action:peer.message",
+    "agent-action:peer_message",
+    "agent-action:thread.agent_message.cross_project",
+    "agent-action:thread_agent_message_cross_project",
+    "bash",
+    "browser.input.local",
+    "browser.input.public",
+    "browser.open.local",
+    "browser.open.public",
+    "browser.screenshot",
+    "browser_input_local",
+    "browser_input_public",
+    "browser_open_local",
+    "browser_open_public",
+    "browser_screenshot",
+    "checks.bypass.required",
+    "checks.skip.local",
+    "checks_bypass_required",
+    "checks_skip_local",
+    "ci.workflow.dispatch",
+    "ci_workflow_dispatch",
+    "cloud.env.set.nonprod",
+    "cloud.read.nonprod",
+    "cloud.read.production",
+    "cloud.resource.restart.nonprod",
+    "cloud.resource.restart.production",
+    "cloud_env_set_nonprod",
+    "cloud_read_nonprod",
+    "cloud_read_production",
+    "cloud_resource_restart_nonprod",
+    "cloud_resource_restart_production",
+    "code.upload.public",
+    "code.upload.unlisted",
+    "code_upload_public",
+    "code_upload_unlisted",
+    "container.prune.global",
+    "container.run",
+    "container.run.host",
+    "container.volume.delete.project",
+    "container_prune_global",
+    "container_run",
+    "container_run_host",
+    "container_volume_delete_project",
+    "data.read",
+    "data_read",
+    "db.drop.local",
+    "db.drop.shared",
+    "db.migrate.local",
+    "db.migrate.production",
+    "db.migrate.shared",
+    "db.read.local",
+    "db.read.production",
+    "db.read.shared",
+    "db.write.local",
+    "db.write.production",
+    "db.write.shared",
+    "db_drop_local",
+    "db_drop_shared",
+    "db_migrate_local",
+    "db_migrate_production",
+    "db_migrate_shared",
+    "db_read_local",
+    "db_read_production",
+    "db_read_shared",
+    "db_write_local",
+    "db_write_production",
+    "db_write_shared",
+    "deploy.dev",
+    "deploy.production",
+    "deploy.qa",
+    "deploy.rollback.nonprod",
+    "deploy.rollback.production",
+    "deploy.staging",
+    "deploy.uat",
+    "deploy_dev",
+    "deploy_production",
+    "deploy_qa",
+    "deploy_rollback_nonprod",
+    "deploy_rollback_production",
+    "deploy_staging",
+    "deploy_uat",
+    "deps.add",
+    "deps.install",
+    "deps_add",
+    "deps_install",
+    "design.generation.cancel",
+    "design.generation.create",
+    "design.generation.delete",
+    "design.generation.share",
+    "design.generation.unshare",
+    "design.read",
+    "design_generation_cancel",
+    "design_generation_create",
+    "design_generation_delete",
+    "design_generation_share",
+    "design_generation_unshare",
+    "design_read",
+    "edit",
+    "edit_file",
+    "effect:ci.workflow.dispatch",
+    "effect:ci_workflow_dispatch",
+    "effect:deploy.dev",
+    "effect:deploy.prod",
+    "effect:deploy.production",
+    "effect:deploy.qa",
+    "effect:deploy.rollback",
+    "effect:deploy.staging",
+    "effect:deploy.uat",
+    "effect:deploy_dev",
+    "effect:deploy_prod",
+    "effect:deploy_production",
+    "effect:deploy_qa",
+    "effect:deploy_rollback",
+    "effect:deploy_staging",
+    "effect:deploy_uat",
+    "effect:external.message.send",
+    "effect:external_message_send",
+    "effect:forge.pr.create",
+    "effect:forge.pr.merge",
+    "effect:forge_pr_create",
+    "effect:forge_pr_merge",
+    "effect:git.branch.create",
+    "effect:git.branch.delete",
+    "effect:git.checks.bypass",
+    "effect:git.issue.comment",
+    "effect:git.issue.create",
+    "effect:git.issue.patch",
+    "effect:git.merge.dev",
+    "effect:git.merge.main",
+    "effect:git.merge.qa",
+    "effect:git.pull-request.comment",
+    "effect:git.pull-request.create",
+    "effect:git.push",
+    "effect:git.push.force",
+    "effect:git.release.create",
+    "effect:git_branch_create",
+    "effect:git_branch_delete",
+    "effect:git_checks_bypass",
+    "effect:git_issue_comment",
+    "effect:git_issue_create",
+    "effect:git_issue_patch",
+    "effect:git_merge_dev",
+    "effect:git_merge_main",
+    "effect:git_merge_qa",
+    "effect:git_pull-request_comment",
+    "effect:git_pull-request_create",
+    "effect:git_push",
+    "effect:git_push_force",
+    "effect:git_release_create",
+    "effect:governance.action-level.delete",
+    "effect:governance.action-level.set",
+    "effect:governance.policy.group-enforce.set",
+    "effect:governance_action-level_delete",
+    "effect:governance_action-level_set",
+    "effect:governance_policy_group-enforce_set",
+    "effect:jira.ticket.patch",
+    "effect:jira_ticket_patch",
+    "effect:mentorship.session.resume",
+    "effect:mentorship.session.start",
+    "effect:mentorship_session_resume",
+    "effect:mentorship_session_start",
+    "effect:notify.email.send",
+    "effect:notify.slack.queue",
+    "effect:notify_email_send",
+    "effect:notify_slack_queue",
+    "effect:repo.delete",
+    "effect:repo.push.default",
+    "effect:repo_delete",
+    "effect:repo_push_default",
+    "effect:schedule.create",
+    "effect:schedule_create",
+    "effect:secret.file.read",
+    "effect:secret_file_read",
+    "effect:tracker.issue.update",
+    "effect:tracker.work-item.create",
+    "effect:tracker.work-item.delete",
+    "effect:tracker.work-item.update",
+    "effect:tracker_issue_update",
+    "effect:tracker_work-item_create",
+    "effect:tracker_work-item_delete",
+    "effect:tracker_work-item_update",
+    "effect:worktree.create",
+    "effect:worktree_create",
+    "file_issue",
+    "forge.pr.approve.others",
+    "forge.pr.close.others",
+    "forge.pr.comment",
+    "forge.pr.create",
+    "forge.pr.edit",
+    "forge.pr.merge.default",
+    "forge.pr.merge.non_default",
+    "forge.pr.merge.others",
+    "forge.pr.review.approve",
+    "forge.read",
+    "forge.repo.create",
+    "forge.repo.fork",
+    "forge_pr_approve_others",
+    "forge_pr_close_others",
+    "forge_pr_comment",
+    "forge_pr_create",
+    "forge_pr_edit",
+    "forge_pr_merge_default",
+    "forge_pr_merge_non_default",
+    "forge_pr_merge_others",
+    "forge_pr_review_approve",
+    "forge_read",
+    "forge_repo_create",
+    "forge_repo_fork",
+    "fs.delete",
+    "fs.delete.outside",
+    "fs.delete.project_other",
+    "fs.delete.repo_data",
+    "fs.delete.untracked",
+    "fs.read",
+    "fs.read.outside",
+    "fs.read.secrets",
+    "fs.read.toolchain",
+    "fs.write",
+    "fs.write.agent_instructions",
+    "fs.write.agent_permissions",
+    "fs.write.ci",
+    "fs.write.env",
+    "fs.write.git_hooks",
+    "fs.write.infra",
+    "fs.write.lockfile",
+    "fs.write.project_other",
+    "fs_delete",
+    "fs_delete_outside",
+    "fs_delete_project_other",
+    "fs_delete_repo_data",
+    "fs_delete_untracked",
+    "fs_read",
+    "fs_read_outside",
+    "fs_read_secrets",
+    "fs_read_toolchain",
+    "fs_write",
+    "fs_write_agent_instructions",
+    "fs_write_agent_permissions",
+    "fs_write_ci",
+    "fs_write_env",
+    "fs_write_git_hooks",
+    "fs_write_infra",
+    "fs_write_lockfile",
+    "fs_write_project_other",
+    "git.branch.create",
+    "git.branch.create.remote",
+    "git.branch.delete.local",
+    "git.branch.delete.local.unmerged",
+    "git.branch.delete.remote",
+    "git.cherry_pick",
+    "git.commit",
+    "git.commit.amend",
+    "git.config.global",
+    "git.config.local",
+    "git.fetch",
+    "git.init",
+    "git.merge.local",
+    "git.pull",
+    "git.push",
+    "git.push.default",
+    "git.push.force.own",
+    "git.push.force.shared",
+    "git.read",
+    "git.rebase",
+    "git.release.draft",
+    "git.release.publish",
+    "git.reset.hard",
+    "git.restore.file",
+    "git.stash",
+    "git.switch.ref",
+    "git.tag.local",
+    "git.tag.push",
+    "git_branch_create",
+    "git_branch_create_remote",
+    "git_branch_delete_local",
+    "git_branch_delete_local_unmerged",
+    "git_branch_delete_remote",
+    "git_cherry_pick",
+    "git_commit",
+    "git_commit_amend",
+    "git_config_global",
+    "git_config_local",
+    "git_fetch",
+    "git_init",
+    "git_merge_local",
+    "git_pull",
+    "git_push",
+    "git_push_default",
+    "git_push_force_own",
+    "git_push_force_shared",
+    "git_read",
+    "git_rebase",
+    "git_release_draft",
+    "git_release_publish",
+    "git_reset_hard",
+    "git_restore_file",
+    "git_stash",
+    "git_switch_ref",
+    "git_tag_local",
+    "git_tag_push",
+    "glob",
+    "governance.change",
+    "governance_change",
+    "grep",
+    "infra.apply",
+    "infra.destroy",
+    "infra_apply",
+    "infra_destroy",
+    "mcp.servers.call",
+    "mcp.servers.read",
+    "mcp_servers_call",
+    "mcp_servers_read",
+    "message.read",
+    "message.send.outside",
+    "message.send.team",
+    "message_read",
+    "message_send_outside",
+    "message_send_team",
+    "net.download",
+    "net.download.run",
+    "net.expose",
+    "net.request.caller_blocked",
+    "net.request.caller_warned",
+    "net.request.credentials.ambient",
+    "net.request.local",
+    "net.request.local.control",
+    "net.request.local.other",
+    "net.request.local.project",
+    "net.request.local.service",
+    "net.request.local.tamma",
+    "net.request.local.write",
+    "net.request.metadata",
+    "net.request.secret.known",
+    "net.request.secret.unknown",
+    "net.request.secret_in_url",
+    "net.request.send",
+    "net.request.tamma_token",
+    "net_download",
+    "net_download_run",
+    "net_expose",
+    "net_request_caller_blocked",
+    "net_request_caller_warned",
+    "net_request_credentials_ambient",
+    "net_request_local",
+    "net_request_local_control",
+    "net_request_local_other",
+    "net_request_local_project",
+    "net_request_local_service",
+    "net_request_local_tamma",
+    "net_request_local_write",
+    "net_request_metadata",
+    "net_request_secret_in_url",
+    "net_request_secret_known",
+    "net_request_secret_unknown",
+    "net_request_send",
+    "net_request_tamma_token",
+    "orc.ask",
+    "orc_ask",
+    "pkg.publish.private",
+    "pkg.publish.public",
+    "pkg_publish_private",
+    "pkg_publish_public",
+    "platform-task:governance.policy.update",
+    "platform-task:governance_policy_update",
+    "platform-task:schedule.control",
+    "platform-task:schedule_control",
+    "platform-task:workflow.control",
+    "platform-task:workflow_control",
+    "process.kill.other",
+    "process.server",
+    "process.stop.own",
+    "process_kill_other",
+    "process_server",
+    "process_stop_own",
+    "project.create",
+    "project.read",
+    "project_create",
+    "project_read",
+    "purchase.make",
+    "purchase_make",
+    "read",
+    "read_file",
+    "release.publish",
+    "release_publish",
+    "repo.commit_push.request",
+    "repo.delete",
+    "repo.settings.minor",
+    "repo.settings.protection",
+    "repo_commit_push_request",
+    "repo_delete",
+    "repo_settings_minor",
+    "repo_settings_protection",
+    "resilience.env_gate",
+    "resilience_env_gate",
+    "run_lint",
+    "run_tests",
+    "schedule.create",
+    "schedule.os",
+    "schedule_create",
+    "schedule_os",
+    "search",
+    "secret.write",
+    "secret_write",
+    "shell.opaque",
+    "shell.run.local",
+    "shell.run.sandboxed",
+    "shell_opaque",
+    "shell_run_local",
+    "shell_run_sandboxed",
+    "system.package.install",
+    "system.service.control",
+    "system.settings.change",
+    "system_package_install",
+    "system_service_control",
+    "system_settings_change",
+    "test.run",
+    "test_run",
+    "thread.message",
+    "thread.message.cross_project",
+    "thread_message",
+    "thread_message_cross_project",
+    "tool:browser.click",
+    "tool:browser.open",
+    "tool:browser.screenshot",
+    "tool:browser.type",
+    "tool:browser_click",
+    "tool:browser_open",
+    "tool:browser_screenshot",
+    "tool:browser_type",
+    "tool:chat.history",
+    "tool:chat_history",
+    "tool:context.recall",
+    "tool:context.search",
+    "tool:context_recall",
+    "tool:context_search",
+    "tool:document_get",
+    "tool:document_lineage",
+    "tool:file_read",
+    "tool:file_write",
+    "tool:get_acceptance_rules",
+    "tool:git.commit_push",
+    "tool:git.init",
+    "tool:git_commit_push",
+    "tool:git_init",
+    "tool:git_operations.read",
+    "tool:git_operations.write",
+    "tool:git_operations_read",
+    "tool:git_operations_write",
+    "tool:git_read",
+    "tool:git_status",
+    "tool:issue.create",
+    "tool:issue.find",
+    "tool:issue.read",
+    "tool:issue.update",
+    "tool:issue.work",
+    "tool:issue_create",
+    "tool:issue_find",
+    "tool:issue_read",
+    "tool:issue_update",
+    "tool:issue_work",
+    "tool:kb_search",
+    "tool:mcp.call",
+    "tool:mcp.list_servers",
+    "tool:mcp.list_tools",
+    "tool:mcp_call",
+    "tool:mcp_list_servers",
+    "tool:mcp_list_tools",
+    "tool:orc.ask",
+    "tool:orc_ask",
+    "tool:project.clone",
+    "tool:project.create",
+    "tool:project.list",
+    "tool:project_clone",
+    "tool:project_create",
+    "tool:project_list",
+    "tool:providers.limits",
+    "tool:providers.models",
+    "tool:providers_limits",
+    "tool:providers_models",
+    "tool:rag_query",
+    "tool:run_tests",
+    "tool:search_code",
+    "tool:test_run",
+    "tool:thread.history",
+    "tool:thread.launch",
+    "tool:thread.read",
+    "tool:thread.send",
+    "tool:thread.wait",
+    "tool:thread_history",
+    "tool:thread_launch",
+    "tool:thread_read",
+    "tool:thread_send",
+    "tool:thread_wait",
+    "tool:wake.schedule",
+    "tool:wake_schedule",
+    "tool:watch.alert",
+    "tool:watch.cancel",
+    "tool:watch.file",
+    "tool:watch.list",
+    "tool:watch_alert",
+    "tool:watch_cancel",
+    "tool:watch_file",
+    "tool:watch_list",
+    "tool:workflow_control",
+    "tracker.doc.publish",
+    "tracker.issue.close",
+    "tracker.issue.comment",
+    "tracker.issue.create",
+    "tracker.issue.update",
+    "tracker.item.archive",
+    "tracker.item.delete",
+    "tracker.read",
+    "tracker.share.link",
+    "tracker_doc_publish",
+    "tracker_issue_close",
+    "tracker_issue_comment",
+    "tracker_issue_create",
+    "tracker_issue_update",
+    "tracker_item_archive",
+    "tracker_item_delete",
+    "tracker_read",
+    "tracker_share_link",
+    "watch.cancel",
+    "watch.create.local",
+    "watch.create.remote",
+    "watch_cancel",
+    "watch_create_local",
+    "watch_create_remote",
+    "web.fetch",
+    "web.search",
+    "web_fetch",
+    "web_search",
+    "workflow.start",
+    "workflow_start",
+    "worktree.create",
+    "worktree.remove.clean",
+    "worktree.remove.dirty",
+    "worktree_create",
+    "worktree_remove_clean",
+    "worktree_remove_dirty",
+    "write",
+    "xcode.build",
+    "xcode.signing.change",
+    "xcode_build",
+    "xcode_signing_change"
+  ],
+  "format": 1,
+  "harness_tools": [
+    {
+      "kind": "harness_shell",
+      "name": "Bash",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "kind": "harness_write",
+      "name": "Edit",
+      "tools": [
+        "Edit"
+      ]
+    },
+    {
+      "kind": "harness_read",
+      "name": "Glob",
+      "tools": [
+        "Glob"
+      ]
+    },
+    {
+      "kind": "harness_read",
+      "name": "Grep",
+      "tools": [
+        "Grep"
+      ]
+    },
+    {
+      "kind": "harness_write",
+      "name": "MultiEdit",
+      "tools": [
+        "MultiEdit"
+      ]
+    },
+    {
+      "kind": "harness_read",
+      "name": "Read",
+      "tools": [
+        "Read"
+      ]
+    },
+    {
+      "kind": "harness_write",
+      "name": "Write",
+      "tools": [
+        "Write"
+      ]
+    },
+    {
+      "kind": "harness_shell",
+      "name": "bash",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "kind": "harness_write",
+      "name": "edit",
+      "tools": [
+        "Edit"
+      ]
+    },
+    {
+      "kind": "harness_write",
+      "name": "edit_file",
+      "tools": [
+        "Edit"
+      ]
+    },
+    {
+      "kind": "harness_read",
+      "name": "glob",
+      "tools": [
+        "Glob"
+      ]
+    },
+    {
+      "kind": "harness_read",
+      "name": "grep",
+      "tools": [
+        "Grep"
+      ]
+    },
+    {
+      "kind": "harness_read",
+      "name": "read",
+      "tools": [
+        "Read"
+      ]
+    },
+    {
+      "kind": "harness_read",
+      "name": "read_file",
+      "tools": [
+        "Read"
+      ]
+    },
+    {
+      "kind": "harness_lint",
+      "name": "run_lint",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "kind": "harness_tests",
+      "name": "run_tests",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "kind": "harness_read",
+      "name": "search",
+      "tools": [
+        "Grep",
+        "Glob"
+      ]
+    },
+    {
+      "kind": "harness_write",
+      "name": "write",
+      "tools": [
+        "Write"
+      ]
+    }
+  ],
+  "matrix_actions": [
+    {
+      "action_id": "access.change",
+      "aliases": [
+        "effect:access.repo.grant.revoke-by-grantee",
+        "effect:access.repo.grant.revoke-by-id",
+        "effect:access.repo.grant.upsert",
+        "effect:access.repo.register",
+        "effect:access.repo.visibility.update",
+        "effect:access.team.create",
+        "effect:access.team.delete",
+        "effect:access.team.member.add",
+        "effect:access.team.member.remove",
+        "effect:access.team.member.role.update",
+        "effect:access.team.update",
+        "effect:access_repo_grant_revoke-by-grantee",
+        "effect:access_repo_grant_revoke-by-id",
+        "effect:access_repo_grant_upsert",
+        "effect:access_repo_register",
+        "effect:access_repo_visibility_update",
+        "effect:access_team_create",
+        "effect:access_team_delete",
+        "effect:access_team_member_add",
+        "effect:access_team_member_remove",
+        "effect:access_team_member_role_update",
+        "effect:access_team_update"
+      ],
+      "name": "access_change",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "account.credentials.change",
+      "aliases": [],
+      "name": "account_credentials_change",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "account.switch",
+      "aliases": [
+        "platform-task:provider.account.switch",
+        "platform-task:provider_account_switch",
+        "tool:provider.switch",
+        "tool:provider_switch"
+      ],
+      "name": "account_switch",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "account.switch.outside_fallback",
+      "aliases": [
+        "tool:provider.switch.outside_fallback",
+        "tool:provider_switch_outside_fallback"
+      ],
+      "name": "account_switch_outside_fallback",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.analyze",
+      "aliases": [
+        "agent-action:assess-ambiguity",
+        "agent-action:assess-technical-risk",
+        "agent-action:audit-accessibility",
+        "agent-action:clarify-requirements",
+        "agent-action:context-scan",
+        "agent-action:coordinate-release",
+        "agent-action:create-tasks",
+        "agent-action:debug-rootcause",
+        "agent-action:decompose-issue",
+        "agent-action:define-acceptance-criteria",
+        "agent-action:diagnose-failure",
+        "agent-action:facilitate-retro",
+        "agent-action:manage-regression",
+        "agent-action:plan-debugging",
+        "agent-action:plan-deployment",
+        "agent-action:plan-incident-response",
+        "agent-action:plan-roadmap",
+        "agent-action:plan-scope",
+        "agent-action:plan-test-strategy",
+        "agent-action:prioritize-backlog",
+        "agent-action:research",
+        "agent-action:research-context",
+        "agent-action:resolve-blocker",
+        "agent-action:score-ambiguity",
+        "agent-action:track-impediments",
+        "agent-action:triage-context-scan",
+        "agent-action:triage-defect",
+        "agent-action:triage-intake",
+        "agent-action:triage-issue",
+        "agent-action:triage-pr",
+        "agent-action:triage-tech-debt",
+        "agent-action:triage-technical"
+      ],
+      "name": "agent_analyze",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.analyze.ops",
+      "aliases": [
+        "agent-action:analyze-security-incident",
+        "agent-action:assess-capacity",
+        "agent-action:diagnose-incident",
+        "agent-action:incident-rootcause",
+        "agent-action:monitor-health"
+      ],
+      "name": "agent_analyze_ops",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.analyze.security",
+      "aliases": [
+        "agent-action:assess-vulnerability",
+        "agent-action:audit-dependencies",
+        "agent-action:threat-model"
+      ],
+      "name": "agent_analyze_security",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.ask.person",
+      "aliases": [],
+      "name": "agent_ask_person",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.assess.person",
+      "aliases": [
+        "agent-action:analyze-assessment-response",
+        "agent-action:generate-assessment-questions"
+      ],
+      "name": "agent_assess_person",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.audit.secrets",
+      "aliases": [
+        "agent-action:audit-secrets",
+        "platform-task:repo.hygiene.check",
+        "platform-task:repo_hygiene_check"
+      ],
+      "name": "agent_audit_secrets",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.configure_cicd",
+      "aliases": [
+        "agent-action:configure-cicd"
+      ],
+      "name": "agent_configure_cicd",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.debug",
+      "aliases": [
+        "agent-action:debug"
+      ],
+      "name": "agent_debug",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.delegate",
+      "aliases": [],
+      "name": "agent_delegate",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.deploy",
+      "aliases": [
+        "agent-action:deploy"
+      ],
+      "name": "agent_deploy",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.design",
+      "aliases": [
+        "agent-action:author-ui-spec",
+        "agent-action:design-api-contract",
+        "agent-action:design-data-model",
+        "agent-action:design-integration",
+        "agent-action:design-system",
+        "agent-action:design-ux",
+        "agent-action:draft-user-flow",
+        "agent-action:plan-system-design",
+        "agent-action:propose-design"
+      ],
+      "name": "agent_design",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.dispatch.remote",
+      "aliases": [
+        "effect:agent-dispatch.run",
+        "effect:agent-dispatch_run"
+      ],
+      "name": "agent_dispatch_remote",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.implement",
+      "aliases": [
+        "agent-action:address-review-comments",
+        "agent-action:implement-feature",
+        "agent-action:implement-fix",
+        "agent-action:implement-task",
+        "agent-action:refactor"
+      ],
+      "name": "agent_implement",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.implement.infra",
+      "aliases": [
+        "agent-action:implement-infrastructure"
+      ],
+      "name": "agent_implement_infra",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.mode.switch",
+      "aliases": [],
+      "name": "agent_mode_switch",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.parallel",
+      "aliases": [],
+      "name": "agent_parallel",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.plan",
+      "aliases": [
+        "agent-action:incorporate-answers",
+        "agent-action:plan-fix",
+        "agent-action:plan-implementation",
+        "agent-action:plan-migration-strategy",
+        "agent-action:plan-refactor",
+        "agent-action:plan-sprint",
+        "agent-action:plan-work"
+      ],
+      "name": "agent_plan",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.review.acceptance",
+      "aliases": [
+        "agent-action:review-acceptance",
+        "agent-action:verify-acceptance"
+      ],
+      "name": "agent_review_acceptance",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.review.code",
+      "aliases": [
+        "agent-action:code-review",
+        "agent-action:code-review-architecture",
+        "agent-action:code-review-coverage",
+        "agent-action:review-diff"
+      ],
+      "name": "agent_review_code",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.review.mentor",
+      "aliases": [
+        "agent-action:mentor-feedback"
+      ],
+      "name": "agent_review_mentor",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.review.plan",
+      "aliases": [
+        "agent-action:plan-review",
+        "agent-action:review-design",
+        "agent-action:review-docs",
+        "agent-action:review-feasibility",
+        "agent-action:review-operability",
+        "agent-action:review-scope",
+        "agent-action:review-testability"
+      ],
+      "name": "agent_review_plan",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.review.security",
+      "aliases": [
+        "agent-action:code-review-security",
+        "agent-action:plan-review-security",
+        "agent-action:review-compliance"
+      ],
+      "name": "agent_review_security",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.review.self",
+      "aliases": [
+        "agent-action:self-review"
+      ],
+      "name": "agent_review_self",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.rollback",
+      "aliases": [
+        "agent-action:rollback"
+      ],
+      "name": "agent_rollback",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.test.exploratory",
+      "aliases": [
+        "agent-action:exploratory-test"
+      ],
+      "name": "agent_test_exploratory",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.turn.sandboxed",
+      "aliases": [],
+      "name": "agent_turn_sandboxed",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.verify.visual",
+      "aliases": [
+        "agent-action:visual-verify"
+      ],
+      "name": "agent_verify_visual",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.write_docs",
+      "aliases": [
+        "agent-action:report-status",
+        "agent-action:summarize-changes",
+        "agent-action:summarize-stakeholder",
+        "agent-action:summarize-technical",
+        "agent-action:synthesize-standup",
+        "agent-action:update-changelog",
+        "agent-action:write-adr",
+        "agent-action:write-api-docs",
+        "agent-action:write-postmortem",
+        "agent-action:write-release-notes",
+        "agent-action:write-retro-narrative",
+        "agent-action:write-runbook",
+        "agent-action:write-user-docs"
+      ],
+      "name": "agent_write_docs",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "agent.write_tests",
+      "aliases": [
+        "agent-action:write-regression-test",
+        "agent-action:write-test-cases",
+        "agent-action:write-tests"
+      ],
+      "name": "agent_write_tests",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "api.paid.call",
+      "aliases": [],
+      "name": "api_paid_call",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "billing.change",
+      "aliases": [
+        "effect:billing.subscription.cancel",
+        "effect:billing.subscription.change",
+        "effect:billing.subscription.checkout",
+        "effect:billing.subscription.seats",
+        "effect:billing_subscription_cancel",
+        "effect:billing_subscription_change",
+        "effect:billing_subscription_checkout",
+        "effect:billing_subscription_seats"
+      ],
+      "name": "billing_change",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "browser.attach.external",
+      "aliases": [],
+      "name": "browser_attach_external",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "browser.input.local",
+      "aliases": [
+        "tool:browser.click",
+        "tool:browser.type",
+        "tool:browser_click",
+        "tool:browser_type"
+      ],
+      "name": "browser_input_local",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "browser.input.public",
+      "aliases": [],
+      "name": "browser_input_public",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "browser.open.local",
+      "aliases": [
+        "tool:browser.open",
+        "tool:browser_open"
+      ],
+      "name": "browser_open_local",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "browser.open.public",
+      "aliases": [],
+      "name": "browser_open_public",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "browser.screenshot",
+      "aliases": [
+        "tool:browser.screenshot",
+        "tool:browser_screenshot"
+      ],
+      "name": "browser_screenshot",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "cache.clear.package_global",
+      "aliases": [],
+      "name": "cache_clear_package_global",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "cache.clear.rebuildable",
+      "aliases": [],
+      "name": "cache_clear_rebuildable",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "cert.renew",
+      "aliases": [],
+      "name": "cert_renew",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "change_freeze.toggle",
+      "aliases": [],
+      "name": "change_freeze_toggle",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "charter.accept",
+      "aliases": [],
+      "name": "charter_accept",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "checks.bypass.required",
+      "aliases": [
+        "effect:git.checks.bypass",
+        "effect:git_checks_bypass"
+      ],
+      "name": "checks_bypass_required",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "checks.skip.local",
+      "aliases": [],
+      "name": "checks_skip_local",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "checks.weaken",
+      "aliases": [],
+      "name": "checks_weaken",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "ci.rerun",
+      "aliases": [
+        "effect:ci.run.trigger",
+        "effect:ci.tests.trigger",
+        "effect:ci_run_trigger",
+        "effect:ci_tests_trigger"
+      ],
+      "name": "ci_rerun",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "ci.workflow.dispatch",
+      "aliases": [
+        "effect:ci.workflow.dispatch",
+        "effect:ci_workflow_dispatch"
+      ],
+      "name": "ci_workflow_dispatch",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "cloud.env.set.nonprod",
+      "aliases": [],
+      "name": "cloud_env_set_nonprod",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "cloud.read.nonprod",
+      "aliases": [],
+      "name": "cloud_read_nonprod",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "cloud.read.production",
+      "aliases": [],
+      "name": "cloud_read_production",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "cloud.resource.restart.nonprod",
+      "aliases": [
+        "resilience.env_gate",
+        "resilience_env_gate"
+      ],
+      "name": "cloud_resource_restart_nonprod",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "cloud.resource.restart.production",
+      "aliases": [],
+      "name": "cloud_resource_restart_production",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "code.upload.public",
+      "aliases": [],
+      "name": "code_upload_public",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "code.upload.unlisted",
+      "aliases": [],
+      "name": "code_upload_unlisted",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "computer.use.input",
+      "aliases": [],
+      "name": "computer_use_input",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "container.prune.global",
+      "aliases": [],
+      "name": "container_prune_global",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "container.run",
+      "aliases": [],
+      "name": "container_run",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "container.run.host",
+      "aliases": [],
+      "name": "container_run_host",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "container.volume.delete.project",
+      "aliases": [],
+      "name": "container_volume_delete_project",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "coverage.approve_threshold",
+      "aliases": [],
+      "name": "coverage_approve_threshold",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "data.read",
+      "aliases": [
+        "tool:chat.history",
+        "tool:chat_history",
+        "tool:context.recall",
+        "tool:context.search",
+        "tool:context_recall",
+        "tool:context_search",
+        "tool:document_get",
+        "tool:document_lineage",
+        "tool:get_acceptance_rules",
+        "tool:kb_search",
+        "tool:providers.limits",
+        "tool:providers.models",
+        "tool:providers_limits",
+        "tool:providers_models",
+        "tool:rag_query",
+        "tool:thread.history",
+        "tool:thread_history",
+        "tool:watch.list",
+        "tool:watch_list"
+      ],
+      "name": "data_read",
+      "status": "supported",
+      "tools": [
+        "mcp__tamma__tamma_*_list",
+        "mcp__tamma__tamma_*_read",
+        "mcp__tamma__tamma_*_status",
+        "mcp__tamma__tamma_chat_history",
+        "mcp__tamma__tamma_providers_limits",
+        "mcp__tamma__tamma_providers_models",
+        "mcp__tamma__tamma_thread_history",
+        "mcp__tamma__tamma_thread_messages"
+      ]
+    },
+    {
+      "action_id": "data.read.logs",
+      "aliases": [
+        "tool:event_store_query",
+        "tool:log_search"
+      ],
+      "name": "data_read_logs",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "db.drop.local",
+      "aliases": [],
+      "name": "db_drop_local",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "db.drop.scratch",
+      "aliases": [],
+      "name": "db_drop_scratch",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "db.drop.shared",
+      "aliases": [],
+      "name": "db_drop_shared",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "db.migrate.local",
+      "aliases": [],
+      "name": "db_migrate_local",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "db.migrate.production",
+      "aliases": [],
+      "name": "db_migrate_production",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "db.migrate.shared",
+      "aliases": [],
+      "name": "db_migrate_shared",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "db.read.local",
+      "aliases": [],
+      "name": "db_read_local",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "db.read.production",
+      "aliases": [],
+      "name": "db_read_production",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "db.read.shared",
+      "aliases": [],
+      "name": "db_read_shared",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "db.restore.scratch",
+      "aliases": [],
+      "name": "db_restore_scratch",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "db.write.local",
+      "aliases": [],
+      "name": "db_write_local",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "db.write.production",
+      "aliases": [],
+      "name": "db_write_production",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "db.write.shared",
+      "aliases": [],
+      "name": "db_write_shared",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "deploy.dev",
+      "aliases": [
+        "effect:deploy.dev",
+        "effect:deploy_dev"
+      ],
+      "name": "deploy_dev",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "deploy.production",
+      "aliases": [
+        "effect:deploy.prod",
+        "effect:deploy.production",
+        "effect:deploy_prod",
+        "effect:deploy_production"
+      ],
+      "name": "deploy_production",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "deploy.qa",
+      "aliases": [
+        "effect:deploy.qa",
+        "effect:deploy_qa"
+      ],
+      "name": "deploy_qa",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "deploy.rollback.nonprod",
+      "aliases": [],
+      "name": "deploy_rollback_nonprod",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "deploy.rollback.production",
+      "aliases": [
+        "effect:deploy.rollback",
+        "effect:deploy_rollback"
+      ],
+      "name": "deploy_rollback_production",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "deploy.staging",
+      "aliases": [
+        "effect:deploy.staging",
+        "effect:deploy_staging"
+      ],
+      "name": "deploy_staging",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "deploy.uat",
+      "aliases": [
+        "effect:deploy.uat",
+        "effect:deploy_uat"
+      ],
+      "name": "deploy_uat",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "deps.add",
+      "aliases": [],
+      "name": "deps_add",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "deps.change",
+      "aliases": [],
+      "name": "deps_change",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "deps.install",
+      "aliases": [],
+      "name": "deps_install",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "deps.install.locked",
+      "aliases": [],
+      "name": "deps_install_locked",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "deps.install.scripts",
+      "aliases": [],
+      "name": "deps_install_scripts",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "deps.share",
+      "aliases": [],
+      "name": "deps_share",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "deps.upgrade.major",
+      "aliases": [],
+      "name": "deps_upgrade_major",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "design.generation.cancel",
+      "aliases": [],
+      "name": "design_generation_cancel",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_juice_cancel_generation",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "design.generation.create",
+      "aliases": [],
+      "name": "design_generation_create",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_juice_create_generation",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "design.generation.delete",
+      "aliases": [],
+      "name": "design_generation_delete",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_juice_delete_generation",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "design.generation.share",
+      "aliases": [],
+      "name": "design_generation_share",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_juice_share_generation",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "design.generation.unshare",
+      "aliases": [],
+      "name": "design_generation_unshare",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_juice_unshare_generation",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "design.read",
+      "aliases": [],
+      "name": "design_read",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_juice_get_account",
+        "mcp__tamma__tamma_juice_get_generation",
+        "mcp__tamma__tamma_juice_get_generation_download_url",
+        "mcp__tamma__tamma_juice_get_generation_html",
+        "mcp__tamma__tamma_juice_get_generation_share",
+        "mcp__tamma__tamma_juice_list_generations",
+        "mcp__tamma__tamma_juice_list_models",
+        "mcp__tamma__tamma_juice_wait_for_generation",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "design_principles.confirm",
+      "aliases": [],
+      "name": "design_principles_confirm",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "device.simulator.input",
+      "aliases": [],
+      "name": "device_simulator_input",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "diagram.render",
+      "aliases": [],
+      "name": "diagram_render",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "dns.apply",
+      "aliases": [],
+      "name": "dns_apply",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.acceptance_criteria",
+      "aliases": [
+        "document-type:acceptance-criteria",
+        "document-type:epic",
+        "document-type:stories"
+      ],
+      "name": "doc_accept_acceptance_criteria",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.ambiguity_assessment",
+      "aliases": [
+        "document-type:ambiguity-assessment"
+      ],
+      "name": "doc_accept_ambiguity_assessment",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.backlog_ordering",
+      "aliases": [
+        "document-type:backlog-ordering"
+      ],
+      "name": "doc_accept_backlog_ordering",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.clarification",
+      "aliases": [
+        "document-type:clarification"
+      ],
+      "name": "doc_accept_clarification",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.decomposition",
+      "aliases": [
+        "document-type:decomposition"
+      ],
+      "name": "doc_accept_decomposition",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.design",
+      "aliases": [
+        "document-type:design"
+      ],
+      "name": "doc_accept_design",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.diagnosis",
+      "aliases": [
+        "document-type:diagnosis"
+      ],
+      "name": "doc_accept_diagnosis",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.findings",
+      "aliases": [
+        "document-type:findings"
+      ],
+      "name": "doc_accept_findings",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.plan",
+      "aliases": [
+        "document-type:plan",
+        "document-type:work-brief"
+      ],
+      "name": "doc_accept_plan",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.prose",
+      "aliases": [
+        "document-type:prose"
+      ],
+      "name": "doc_accept_prose",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.review",
+      "aliases": [
+        "document-type:review"
+      ],
+      "name": "doc_accept_review",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.sprint_plan",
+      "aliases": [
+        "document-type:sprint-plan"
+      ],
+      "name": "doc_accept_sprint_plan",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.test_plan",
+      "aliases": [
+        "document-type:test-plan"
+      ],
+      "name": "doc_accept_test_plan",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.test_spec",
+      "aliases": [
+        "document-type:test-spec"
+      ],
+      "name": "doc_accept_test_spec",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.threat_model",
+      "aliases": [
+        "document-type:threat-model"
+      ],
+      "name": "doc_accept_threat_model",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.triage_decision",
+      "aliases": [
+        "document-type:triage-decision"
+      ],
+      "name": "doc_accept_triage_decision",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "doc.accept.ux_spec",
+      "aliases": [
+        "document-type:ux-spec"
+      ],
+      "name": "doc_accept_ux_spec",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "env.config.change",
+      "aliases": [
+        "effect:env.config.change",
+        "effect:env_config_change"
+      ],
+      "name": "env_config_change",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "env.db.read",
+      "aliases": [
+        "effect:env.db.read",
+        "effect:env_db_read"
+      ],
+      "name": "env_db_read",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "env.db.write",
+      "aliases": [
+        "effect:env.db.write",
+        "effect:env_db_write"
+      ],
+      "name": "env_db_write",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "env.debug.attach",
+      "aliases": [
+        "effect:env.debug.attach",
+        "effect:env_debug_attach"
+      ],
+      "name": "env_debug_attach",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "env.observe.read",
+      "aliases": [
+        "effect:env.observe.read",
+        "effect:env_observe_read"
+      ],
+      "name": "env_observe_read",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "env.shell",
+      "aliases": [
+        "effect:env.shell",
+        "effect:env_shell"
+      ],
+      "name": "env_shell",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "env.userdata.read",
+      "aliases": [
+        "effect:env.userdata.read",
+        "effect:env_userdata_read"
+      ],
+      "name": "env_userdata_read",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "flag.ramp",
+      "aliases": [],
+      "name": "flag_ramp",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "forge.pr.approve.others",
+      "aliases": [],
+      "name": "forge_pr_approve_others",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "forge.pr.close.others",
+      "aliases": [],
+      "name": "forge_pr_close_others",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "forge.pr.close.own",
+      "aliases": [
+        "effect:git.pull-request.close",
+        "effect:git_pull-request_close"
+      ],
+      "name": "forge_pr_close_own",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "forge.pr.comment",
+      "aliases": [
+        "effect:git.pull-request.comment",
+        "effect:git_pull-request_comment"
+      ],
+      "name": "forge_pr_comment",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "forge.pr.create",
+      "aliases": [
+        "effect:forge.pr.create",
+        "effect:forge_pr_create",
+        "effect:git.pull-request.create",
+        "effect:git_pull-request_create"
+      ],
+      "name": "forge_pr_create",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "forge.pr.draft.set",
+      "aliases": [
+        "effect:git.pull-request.set-draft",
+        "effect:git_pull-request_set-draft"
+      ],
+      "name": "forge_pr_draft_set",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "forge.pr.edit",
+      "aliases": [],
+      "name": "forge_pr_edit",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "forge.pr.label",
+      "aliases": [
+        "effect:git.pull-request.label",
+        "effect:git_pull-request_label"
+      ],
+      "name": "forge_pr_label",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "forge.pr.merge.default",
+      "aliases": [
+        "effect:forge.pr.merge",
+        "effect:forge_pr_merge",
+        "effect:git.merge.main",
+        "effect:git_merge_main"
+      ],
+      "name": "forge_pr_merge_default",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "forge.pr.merge.non_default",
+      "aliases": [
+        "effect:git.merge.dev",
+        "effect:git.merge.qa",
+        "effect:git_merge_dev",
+        "effect:git_merge_qa"
+      ],
+      "name": "forge_pr_merge_non_default",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "forge.pr.merge.others",
+      "aliases": [],
+      "name": "forge_pr_merge_others",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "forge.pr.reopen",
+      "aliases": [
+        "effect:git.pull-request.reopen",
+        "effect:git_pull-request_reopen"
+      ],
+      "name": "forge_pr_reopen",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "forge.pr.review.approve",
+      "aliases": [],
+      "name": "forge_pr_review_approve",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "forge.pr.review.comment",
+      "aliases": [
+        "effect:git.pull-request.review-comment",
+        "effect:git_pull-request_review-comment"
+      ],
+      "name": "forge_pr_review_comment",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "forge.pr.review.request_changes",
+      "aliases": [],
+      "name": "forge_pr_review_request_changes",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "forge.pr.reviewers.request",
+      "aliases": [
+        "effect:git.pull-request.request-reviewers",
+        "effect:git_pull-request_request-reviewers"
+      ],
+      "name": "forge_pr_reviewers_request",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "forge.read",
+      "aliases": [
+        "tool:git_read"
+      ],
+      "name": "forge_read",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "forge.repo.create",
+      "aliases": [],
+      "name": "forge_repo_create",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "forge.repo.fork",
+      "aliases": [],
+      "name": "forge_repo_fork",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "forge.runner.install",
+      "aliases": [
+        "effect:git.runner.install",
+        "effect:git_runner_install"
+      ],
+      "name": "forge_runner_install",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "fs.delete",
+      "aliases": [],
+      "name": "fs_delete",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "fs.delete.outside",
+      "aliases": [],
+      "name": "fs_delete_outside",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "fs.delete.project_other",
+      "aliases": [],
+      "name": "fs_delete_project_other",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "fs.delete.repo_data",
+      "aliases": [],
+      "name": "fs_delete_repo_data",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "fs.delete.untracked",
+      "aliases": [],
+      "name": "fs_delete_untracked",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "fs.read",
+      "aliases": [
+        "tool:file_read",
+        "tool:search_code"
+      ],
+      "name": "fs_read",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "Glob",
+        "Grep",
+        "Read"
+      ]
+    },
+    {
+      "action_id": "fs.read.outside",
+      "aliases": [],
+      "name": "fs_read_outside",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "fs.read.secrets",
+      "aliases": [
+        "effect:secret.file.read",
+        "effect:secret_file_read"
+      ],
+      "name": "fs_read_secrets",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "Glob",
+        "Grep",
+        "Read"
+      ]
+    },
+    {
+      "action_id": "fs.read.toolchain",
+      "aliases": [],
+      "name": "fs_read_toolchain",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "Glob",
+        "Grep",
+        "Read"
+      ]
+    },
+    {
+      "action_id": "fs.write",
+      "aliases": [
+        "tool:file_write"
+      ],
+      "name": "fs_write",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "Edit",
+        "MultiEdit",
+        "Write"
+      ]
+    },
+    {
+      "action_id": "fs.write.agent_instructions",
+      "aliases": [],
+      "name": "fs_write_agent_instructions",
+      "status": "supported",
+      "tools": [
+        "Edit",
+        "MultiEdit",
+        "Write"
+      ]
+    },
+    {
+      "action_id": "fs.write.agent_permissions",
+      "aliases": [],
+      "name": "fs_write_agent_permissions",
+      "status": "supported",
+      "tools": [
+        "Edit",
+        "MultiEdit",
+        "Write"
+      ]
+    },
+    {
+      "action_id": "fs.write.ci",
+      "aliases": [],
+      "name": "fs_write_ci",
+      "status": "supported",
+      "tools": [
+        "Edit",
+        "MultiEdit",
+        "Write"
+      ]
+    },
+    {
+      "action_id": "fs.write.env",
+      "aliases": [],
+      "name": "fs_write_env",
+      "status": "supported",
+      "tools": [
+        "Edit",
+        "MultiEdit",
+        "Write"
+      ]
+    },
+    {
+      "action_id": "fs.write.git_hooks",
+      "aliases": [],
+      "name": "fs_write_git_hooks",
+      "status": "supported",
+      "tools": [
+        "Edit",
+        "MultiEdit",
+        "Write"
+      ]
+    },
+    {
+      "action_id": "fs.write.infra",
+      "aliases": [],
+      "name": "fs_write_infra",
+      "status": "supported",
+      "tools": [
+        "Edit",
+        "MultiEdit",
+        "Write"
+      ]
+    },
+    {
+      "action_id": "fs.write.lockfile",
+      "aliases": [],
+      "name": "fs_write_lockfile",
+      "status": "supported",
+      "tools": [
+        "Edit",
+        "MultiEdit",
+        "Write"
+      ]
+    },
+    {
+      "action_id": "fs.write.outside",
+      "aliases": [],
+      "name": "fs_write_outside",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "fs.write.project_other",
+      "aliases": [],
+      "name": "fs_write_project_other",
+      "status": "supported",
+      "tools": [
+        "Edit",
+        "MultiEdit",
+        "Write"
+      ]
+    },
+    {
+      "action_id": "git.branch.create",
+      "aliases": [],
+      "name": "git_branch_create",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.branch.create.remote",
+      "aliases": [
+        "effect:git.branch.create",
+        "effect:git_branch_create"
+      ],
+      "name": "git_branch_create_remote",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "git.branch.delete.local",
+      "aliases": [],
+      "name": "git_branch_delete_local",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.branch.delete.local.unmerged",
+      "aliases": [],
+      "name": "git_branch_delete_local_unmerged",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.branch.delete.remote",
+      "aliases": [
+        "effect:git.branch.delete",
+        "effect:git_branch_delete"
+      ],
+      "name": "git_branch_delete_remote",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "git.branch.delete.remote.own_merged",
+      "aliases": [],
+      "name": "git_branch_delete_remote_own_merged",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "git.cherry_pick",
+      "aliases": [],
+      "name": "git_cherry_pick",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.commit",
+      "aliases": [
+        "tool:git_operations.write",
+        "tool:git_operations_write"
+      ],
+      "name": "git_commit",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.commit.amend",
+      "aliases": [],
+      "name": "git_commit_amend",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.commit.shell",
+      "aliases": [],
+      "name": "git_commit_shell",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "git.config.global",
+      "aliases": [],
+      "name": "git_config_global",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.config.local",
+      "aliases": [],
+      "name": "git_config_local",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.fetch",
+      "aliases": [],
+      "name": "git_fetch",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.history.rewrite",
+      "aliases": [],
+      "name": "git_history_rewrite",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "git.init",
+      "aliases": [
+        "tool:git.init",
+        "tool:git_init"
+      ],
+      "name": "git_init",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.merge.local",
+      "aliases": [],
+      "name": "git_merge_local",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.pull",
+      "aliases": [],
+      "name": "git_pull",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.push",
+      "aliases": [
+        "effect:git.push",
+        "effect:git_push"
+      ],
+      "name": "git_push",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "git.push.default",
+      "aliases": [
+        "effect:repo.push.default",
+        "effect:repo_push_default"
+      ],
+      "name": "git_push_default",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.push.force.own",
+      "aliases": [],
+      "name": "git_push_force_own",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.push.force.shared",
+      "aliases": [
+        "effect:git.push.force",
+        "effect:git_push_force"
+      ],
+      "name": "git_push_force_shared",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.push.shell",
+      "aliases": [],
+      "name": "git_push_shell",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "git.read",
+      "aliases": [
+        "tool:git_operations.read",
+        "tool:git_operations_read",
+        "tool:git_status"
+      ],
+      "name": "git_read",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.rebase",
+      "aliases": [],
+      "name": "git_rebase",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.release.draft",
+      "aliases": [],
+      "name": "git_release_draft",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.release.publish",
+      "aliases": [
+        "effect:git.release.create",
+        "effect:git_release_create",
+        "release.publish",
+        "release_publish"
+      ],
+      "name": "git_release_publish",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "git.reset.hard",
+      "aliases": [],
+      "name": "git_reset_hard",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.restore.file",
+      "aliases": [],
+      "name": "git_restore_file",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.stash",
+      "aliases": [],
+      "name": "git_stash",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.switch.ref",
+      "aliases": [],
+      "name": "git_switch_ref",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.tag.local",
+      "aliases": [],
+      "name": "git_tag_local",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "git.tag.push",
+      "aliases": [],
+      "name": "git_tag_push",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "golden.approve_each_file",
+      "aliases": [],
+      "name": "golden_approve_each_file",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "governance.change",
+      "aliases": [
+        "effect:governance.action-level.delete",
+        "effect:governance.action-level.set",
+        "effect:governance.policy.group-enforce.set",
+        "effect:governance_action-level_delete",
+        "effect:governance_action-level_set",
+        "effect:governance_policy_group-enforce_set",
+        "platform-task:governance.policy.update",
+        "platform-task:governance_policy_update"
+      ],
+      "name": "governance_change",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "host.patch.production",
+      "aliases": [],
+      "name": "host_patch_production",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "infra.apply",
+      "aliases": [],
+      "name": "infra_apply",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "infra.apply.production",
+      "aliases": [
+        "iac.state.apply",
+        "iac_state_apply"
+      ],
+      "name": "infra_apply_production",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "infra.destroy",
+      "aliases": [],
+      "name": "infra_destroy",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "lawh.publish.external",
+      "aliases": [],
+      "name": "lawh_publish_external",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "lawh.publish.own",
+      "aliases": [],
+      "name": "lawh_publish_own",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "load_test.env_gate",
+      "aliases": [],
+      "name": "load_test_env_gate",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "mcp.destructive.unverified",
+      "aliases": [],
+      "name": "mcp_destructive_unverified",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "mcp.read.unverified",
+      "aliases": [],
+      "name": "mcp_read_unverified",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "mcp.server.start",
+      "aliases": [
+        "tool:mcp.server.start",
+        "tool:mcp_server_start"
+      ],
+      "name": "mcp_server_start",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "mcp.servers.call",
+      "aliases": [
+        "tool:mcp.call",
+        "tool:mcp_call"
+      ],
+      "name": "mcp_servers_call",
+      "status": "supported",
+      "tools": [
+        "mcp__tamma__tamma_mcp_call"
+      ]
+    },
+    {
+      "action_id": "mcp.servers.read",
+      "aliases": [
+        "tool:mcp.list_servers",
+        "tool:mcp.list_tools",
+        "tool:mcp_list_servers",
+        "tool:mcp_list_tools"
+      ],
+      "name": "mcp_servers_read",
+      "status": "supported",
+      "tools": [
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "mcp.unclassified",
+      "aliases": [
+        "effect:mcp.tool.invoke",
+        "effect:mcp_tool_invoke"
+      ],
+      "name": "mcp_unclassified",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "mcp.write.unverified",
+      "aliases": [],
+      "name": "mcp_write_unverified",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "message.read",
+      "aliases": [],
+      "name": "message_read",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "message.send.outside",
+      "aliases": [],
+      "name": "message_send_outside",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "message.send.team",
+      "aliases": [
+        "effect:external.message.send",
+        "effect:external_message_send",
+        "effect:notify.email.send",
+        "effect:notify.slack.queue",
+        "effect:notify_email_send",
+        "effect:notify_slack_queue"
+      ],
+      "name": "message_send_team",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "model.turn",
+      "aliases": [
+        "effect:llm.call",
+        "effect:llm.task.execute",
+        "effect:llm_call",
+        "effect:llm_task_execute",
+        "effect:model.turn.run",
+        "effect:model_turn_run"
+      ],
+      "name": "model_turn",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "net.download",
+      "aliases": [],
+      "name": "net_download",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.download.run",
+      "aliases": [],
+      "name": "net_download_run",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.expose",
+      "aliases": [],
+      "name": "net_expose",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.listen.local",
+      "aliases": [],
+      "name": "net_listen_local",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "net.request.caller_blocked",
+      "aliases": [],
+      "name": "net_request_caller_blocked",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.caller_warned",
+      "aliases": [],
+      "name": "net_request_caller_warned",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.credentials.ambient",
+      "aliases": [],
+      "name": "net_request_credentials_ambient",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.internal",
+      "aliases": [],
+      "name": "net_request_internal",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "net.request.lan.approved",
+      "aliases": [],
+      "name": "net_request_lan_approved",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "net.request.local",
+      "aliases": [],
+      "name": "net_request_local",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.local.control",
+      "aliases": [],
+      "name": "net_request_local_control",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.local.other",
+      "aliases": [],
+      "name": "net_request_local_other",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.local.project",
+      "aliases": [],
+      "name": "net_request_local_project",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.local.service",
+      "aliases": [],
+      "name": "net_request_local_service",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.local.tamma",
+      "aliases": [],
+      "name": "net_request_local_tamma",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.local.write",
+      "aliases": [],
+      "name": "net_request_local_write",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.metadata",
+      "aliases": [],
+      "name": "net_request_metadata",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.secret.known",
+      "aliases": [],
+      "name": "net_request_secret_known",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.secret.unknown",
+      "aliases": [],
+      "name": "net_request_secret_unknown",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.secret_in_url",
+      "aliases": [],
+      "name": "net_request_secret_in_url",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.send",
+      "aliases": [],
+      "name": "net_request_send",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "net.request.tamma_token",
+      "aliases": [],
+      "name": "net_request_tamma_token",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "oncall.approve_rotation",
+      "aliases": [],
+      "name": "oncall_approve_rotation",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "orc.answer.fact",
+      "aliases": [],
+      "name": "orc_answer_fact",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "orc.answer.preference",
+      "aliases": [],
+      "name": "orc_answer_preference",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "orc.answer.scope",
+      "aliases": [],
+      "name": "orc_answer_scope",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "orc.ask",
+      "aliases": [
+        "tool:orc.ask",
+        "tool:orc_ask"
+      ],
+      "name": "orc_ask",
+      "status": "supported",
+      "tools": [
+        "mcp__tamma__tamma_ask_orchestrator",
+        "mcp__tamma__tamma_ask_orchestrator_reply"
+      ]
+    },
+    {
+      "action_id": "orc.raise_limits",
+      "aliases": [],
+      "name": "orc_raise_limits",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "orc.resolve.ambiguity",
+      "aliases": [],
+      "name": "orc_resolve_ambiguity",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "orc.unblock.replan",
+      "aliases": [],
+      "name": "orc_unblock_replan",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "orc.unblock.retry",
+      "aliases": [],
+      "name": "orc_unblock_retry",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "orchestrator.config.change",
+      "aliases": [
+        "effect:orchestrator.config.delete",
+        "effect:orchestrator.config.set",
+        "effect:orchestrator_config_delete",
+        "effect:orchestrator_config_set"
+      ],
+      "name": "orchestrator_config_change",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "peer.message.remote",
+      "aliases": [],
+      "name": "peer_message_remote",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "pkg.publish.private",
+      "aliases": [],
+      "name": "pkg_publish_private",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "pkg.publish.public",
+      "aliases": [],
+      "name": "pkg_publish_public",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "preview.run",
+      "aliases": [
+        "tool:visual_verify.preview_command",
+        "tool:visual_verify_preview_command"
+      ],
+      "name": "preview_run",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "process.kill.other",
+      "aliases": [],
+      "name": "process_kill_other",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "process.long",
+      "aliases": [],
+      "name": "process_long",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "process.server",
+      "aliases": [],
+      "name": "process_server",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "process.stop.own",
+      "aliases": [],
+      "name": "process_stop_own",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "project.create",
+      "aliases": [
+        "tool:project.clone",
+        "tool:project.create",
+        "tool:project_clone",
+        "tool:project_create"
+      ],
+      "name": "project_create",
+      "status": "supported",
+      "tools": [
+        "mcp__tamma__tamma_project_clone",
+        "mcp__tamma__tamma_project_create"
+      ]
+    },
+    {
+      "action_id": "project.read",
+      "aliases": [
+        "tool:project.list",
+        "tool:project_list",
+        "tool:thread.read",
+        "tool:thread.wait",
+        "tool:thread_read",
+        "tool:thread_wait"
+      ],
+      "name": "project_read",
+      "status": "supported",
+      "tools": [
+        "mcp__tamma__tamma_project_list",
+        "mcp__tamma__tamma_thread_read",
+        "mcp__tamma__tamma_thread_wait"
+      ]
+    },
+    {
+      "action_id": "project.repos.find",
+      "aliases": [
+        "platform-task:project.repos.find",
+        "platform-task:project_repos_find"
+      ],
+      "name": "project_repos_find",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "project.repos.record",
+      "aliases": [
+        "effect:project.repos.record",
+        "effect:project_repos_record"
+      ],
+      "name": "project_repos_record",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "provider.cli.install",
+      "aliases": [
+        "tool:provider.cli.install",
+        "tool:provider_cli_install"
+      ],
+      "name": "provider_cli_install",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "purchase.make",
+      "aliases": [],
+      "name": "purchase_make",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "release_train.go_no_go",
+      "aliases": [],
+      "name": "release_train_go_no_go",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "repo.commit",
+      "aliases": [
+        "effect:repo.commit",
+        "effect:repo_commit"
+      ],
+      "name": "repo_commit",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "repo.commit.hooks_changed",
+      "aliases": [
+        "effect:repo.commit.hooks_changed",
+        "effect:repo_commit_hooks_changed"
+      ],
+      "name": "repo_commit_hooks_changed",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "repo.commit_push.request",
+      "aliases": [
+        "tool:git.commit_push",
+        "tool:git_commit_push"
+      ],
+      "name": "repo_commit_push_request",
+      "status": "supported",
+      "tools": [
+        "mcp__tamma__tamma_git_commit",
+        "mcp__tamma__tamma_git_push"
+      ]
+    },
+    {
+      "action_id": "repo.delete",
+      "aliases": [
+        "effect:repo.delete",
+        "effect:repo_delete"
+      ],
+      "name": "repo_delete",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "repo.ignore.add",
+      "aliases": [
+        "effect:repo.ignore.add",
+        "effect:repo_ignore_add"
+      ],
+      "name": "repo_ignore_add",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "repo.push",
+      "aliases": [
+        "effect:repo.push",
+        "effect:repo_push"
+      ],
+      "name": "repo_push",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "repo.settings.minor",
+      "aliases": [],
+      "name": "repo_settings_minor",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "repo.settings.protection",
+      "aliases": [],
+      "name": "repo_settings_protection",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "repo.untrack",
+      "aliases": [
+        "effect:repo.untrack",
+        "effect:repo_untrack"
+      ],
+      "name": "repo_untrack",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "review.settle.accept_major",
+      "aliases": [],
+      "name": "review_settle_accept_major",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "review.settle.accept_minor",
+      "aliases": [],
+      "name": "review_settle_accept_minor",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "review.settle.accept_protected",
+      "aliases": [],
+      "name": "review_settle_accept_protected",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "review.settle.diff.accept_major",
+      "aliases": [],
+      "name": "review_settle_diff_accept_major",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "review.settle.diff.accept_minor",
+      "aliases": [],
+      "name": "review_settle_diff_accept_minor",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "review.settle.diff.accept_protected",
+      "aliases": [],
+      "name": "review_settle_diff_accept_protected",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "review.settle.revise",
+      "aliases": [],
+      "name": "review_settle_revise",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "roadmap.accept",
+      "aliases": [],
+      "name": "roadmap_accept",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "roles.ranking.change",
+      "aliases": [
+        "platform-task:roles.ranking.update",
+        "platform-task:roles_ranking_update"
+      ],
+      "name": "roles_ranking_change",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "roles.switching.change",
+      "aliases": [
+        "platform-task:roles.switching.update",
+        "platform-task:roles_switching_update"
+      ],
+      "name": "roles_switching_change",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "runbook.step_gate",
+      "aliases": [],
+      "name": "runbook_step_gate",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "schedule.create",
+      "aliases": [
+        "effect:schedule.create",
+        "effect:schedule_create",
+        "platform-task:schedule.control",
+        "platform-task:schedule_control",
+        "tool:wake.schedule",
+        "tool:wake_schedule"
+      ],
+      "name": "schedule_create",
+      "status": "supported",
+      "tools": [
+        "mcp__tamma__tamma_wake_schedule"
+      ]
+    },
+    {
+      "action_id": "schedule.delete",
+      "aliases": [
+        "effect:schedule.delete",
+        "effect:schedule_delete"
+      ],
+      "name": "schedule_delete",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "schedule.dispatch",
+      "aliases": [
+        "automation:schedule.dispatch",
+        "automation:schedule_dispatch",
+        "automation:tenant-scheduled-trigger-service"
+      ],
+      "name": "schedule_dispatch",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "schedule.os",
+      "aliases": [],
+      "name": "schedule_os",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "Edit",
+        "MultiEdit",
+        "Write"
+      ]
+    },
+    {
+      "action_id": "schedule.update",
+      "aliases": [
+        "effect:schedule.update",
+        "effect:schedule_update"
+      ],
+      "name": "schedule_update",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "secret.gitignore.add",
+      "aliases": [
+        "effect:secret.gitignore.add",
+        "effect:secret_gitignore_add"
+      ],
+      "name": "secret_gitignore_add",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "secret.request",
+      "aliases": [
+        "effect:secret.request",
+        "effect:secret_request"
+      ],
+      "name": "secret_request",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "secret.reveal",
+      "aliases": [
+        "effect:secret.read",
+        "effect:secret_read"
+      ],
+      "name": "secret_reveal",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "secret.rotate",
+      "aliases": [
+        "effect:secret.rotate",
+        "effect:secret_rotate"
+      ],
+      "name": "secret_rotate",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "secret.store.cloudflare_secret",
+      "aliases": [
+        "effect:secret.store.cloudflare_secret",
+        "effect:secret_store_cloudflare_secret"
+      ],
+      "name": "secret_store_cloudflare_secret",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "secret.store.file",
+      "aliases": [
+        "effect:secret.store.file",
+        "effect:secret_store_file"
+      ],
+      "name": "secret_store_file",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "secret.store.github_env_secret",
+      "aliases": [
+        "effect:secret.store.github_env_secret",
+        "effect:secret_store_github_env_secret"
+      ],
+      "name": "secret_store_github_env_secret",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "secret.store.github_secret",
+      "aliases": [
+        "effect:secret.store.github_secret",
+        "effect:secret_store_github_secret"
+      ],
+      "name": "secret_store_github_secret",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "secret.store.keychain",
+      "aliases": [
+        "effect:secret.store.keychain",
+        "effect:secret_store_keychain"
+      ],
+      "name": "secret_store_keychain",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "secret.write",
+      "aliases": [],
+      "name": "secret_write",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "shell.invalid",
+      "aliases": [],
+      "name": "shell_invalid",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "shell.opaque",
+      "aliases": [],
+      "name": "shell_opaque",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "shell.oversize",
+      "aliases": [],
+      "name": "shell_oversize",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "shell.run",
+      "aliases": [
+        "effect:process.spawn",
+        "effect:process_spawn",
+        "tool:shell_execute"
+      ],
+      "name": "shell_run",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "shell.run.elevated",
+      "aliases": [],
+      "name": "shell_run_elevated",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "shell.run.local",
+      "aliases": [],
+      "name": "shell_run_local",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "shell.run.sandboxed",
+      "aliases": [],
+      "name": "shell_run_sandboxed",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "shell.run.unsandboxed",
+      "aliases": [],
+      "name": "shell_run_unsandboxed",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "shift_handover.ack",
+      "aliases": [],
+      "name": "shift_handover_ack",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "slo.approve_policy",
+      "aliases": [],
+      "name": "slo_approve_policy",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "spend.over_limit",
+      "aliases": [],
+      "name": "spend_over_limit",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "storage.clear.evidence",
+      "aliases": [],
+      "name": "storage_clear_evidence",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "storage.clear.logs",
+      "aliases": [],
+      "name": "storage_clear_logs",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "storage.clear.provider_cache",
+      "aliases": [],
+      "name": "storage_clear_provider_cache",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "storage.clear.sandbox",
+      "aliases": [],
+      "name": "storage_clear_sandbox",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "storage.clear.scratch",
+      "aliases": [],
+      "name": "storage_clear_scratch",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "storage.clear.worktree",
+      "aliases": [],
+      "name": "storage_clear_worktree",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "storage.read",
+      "aliases": [],
+      "name": "storage_read",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "system.package.install",
+      "aliases": [],
+      "name": "system_package_install",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "system.service.control",
+      "aliases": [],
+      "name": "system_service_control",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "system.settings.change",
+      "aliases": [],
+      "name": "system_settings_change",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "test.run",
+      "aliases": [
+        "tool:run_tests",
+        "tool:test_run"
+      ],
+      "name": "test_run",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "thread.message",
+      "aliases": [],
+      "name": "thread_message",
+      "status": "supported",
+      "tools": [
+        "mcp__tamma__tamma_thread_send"
+      ]
+    },
+    {
+      "action_id": "thread.message.cross_project",
+      "aliases": [
+        "agent-action:peer.message",
+        "agent-action:peer_message",
+        "agent-action:thread.agent_message.cross_project",
+        "agent-action:thread_agent_message_cross_project",
+        "tool:thread.launch",
+        "tool:thread.send",
+        "tool:thread_launch",
+        "tool:thread_send"
+      ],
+      "name": "thread_message_cross_project",
+      "status": "supported",
+      "tools": [
+        "mcp__tamma__tamma_thread_send"
+      ]
+    },
+    {
+      "action_id": "tracker.backlog.apply",
+      "aliases": [
+        "effect:tracker.backlog.apply-ordering",
+        "effect:tracker_backlog_apply-ordering"
+      ],
+      "name": "tracker_backlog_apply",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.doc.draft",
+      "aliases": [],
+      "name": "tracker_doc_draft",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.doc.publish",
+      "aliases": [],
+      "name": "tracker_doc_publish",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "tracker.issue.assign",
+      "aliases": [
+        "effect:tracker.work-item.assign",
+        "effect:tracker_work-item_assign"
+      ],
+      "name": "tracker_issue_assign",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.issue.close",
+      "aliases": [],
+      "name": "tracker_issue_close",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "tracker.issue.comment",
+      "aliases": [
+        "effect:git.issue.comment",
+        "effect:git_issue_comment"
+      ],
+      "name": "tracker_issue_comment",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "tracker.issue.create",
+      "aliases": [
+        "effect:git.issue.create",
+        "effect:git_issue_create",
+        "effect:tracker.work-item.create",
+        "effect:tracker_work-item_create",
+        "file_issue",
+        "tool:issue.create",
+        "tool:issue_create"
+      ],
+      "name": "tracker_issue_create",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "tracker.issue.label",
+      "aliases": [
+        "effect:git.issue.labels.remove",
+        "effect:git.issue.labels.set",
+        "effect:git_issue_labels_remove",
+        "effect:git_issue_labels_set"
+      ],
+      "name": "tracker_issue_label",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.issue.rank",
+      "aliases": [
+        "effect:tracker.work-item.move",
+        "effect:tracker_work-item_move"
+      ],
+      "name": "tracker_issue_rank",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.issue.reparent",
+      "aliases": [
+        "effect:tracker.work-item.reparent",
+        "effect:tracker_work-item_reparent"
+      ],
+      "name": "tracker_issue_reparent",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.issue.status",
+      "aliases": [
+        "effect:tracker.work-item.set-status",
+        "effect:tracker_work-item_set-status"
+      ],
+      "name": "tracker_issue_status",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.issue.update",
+      "aliases": [
+        "effect:git.issue.patch",
+        "effect:git_issue_patch",
+        "effect:jira.ticket.patch",
+        "effect:jira_ticket_patch",
+        "effect:tracker.issue.update",
+        "effect:tracker.work-item.update",
+        "effect:tracker_issue_update",
+        "effect:tracker_work-item_update",
+        "tool:issue.update",
+        "tool:issue_update"
+      ],
+      "name": "tracker_issue_update",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_issue_update",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "tracker.item.archive",
+      "aliases": [],
+      "name": "tracker_item_archive",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "tracker.item.delete",
+      "aliases": [
+        "effect:tracker.work-item.delete",
+        "effect:tracker_work-item_delete"
+      ],
+      "name": "tracker_item_delete",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "tracker.item.delete.own",
+      "aliases": [],
+      "name": "tracker_item_delete_own",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.iteration.apply_plan",
+      "aliases": [
+        "effect:tracker.iteration.apply-plan",
+        "effect:tracker_iteration_apply-plan"
+      ],
+      "name": "tracker_iteration_apply_plan",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.iteration.create",
+      "aliases": [
+        "effect:tracker.iteration.create",
+        "effect:tracker_iteration_create"
+      ],
+      "name": "tracker_iteration_create",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.iteration.delete",
+      "aliases": [
+        "effect:tracker.iteration.delete",
+        "effect:tracker_iteration_delete"
+      ],
+      "name": "tracker_iteration_delete",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.iteration.scope",
+      "aliases": [
+        "effect:tracker.iteration.commit",
+        "effect:tracker.iteration.uncommit",
+        "effect:tracker_iteration_commit",
+        "effect:tracker_iteration_uncommit"
+      ],
+      "name": "tracker_iteration_scope",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.iteration.update",
+      "aliases": [
+        "effect:tracker.iteration.update",
+        "effect:tracker_iteration_update"
+      ],
+      "name": "tracker_iteration_update",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.preferences.change",
+      "aliases": [
+        "effect:tracker.preferences.delete",
+        "effect:tracker.preferences.set",
+        "effect:tracker_preferences_delete",
+        "effect:tracker_preferences_set"
+      ],
+      "name": "tracker_preferences_change",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.project.create",
+      "aliases": [
+        "effect:tracker.project.create",
+        "effect:tracker_project_create"
+      ],
+      "name": "tracker_project_create",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.project.delete",
+      "aliases": [
+        "effect:tracker.project.delete",
+        "effect:tracker_project_delete"
+      ],
+      "name": "tracker_project_delete",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.project.update",
+      "aliases": [
+        "effect:tracker.project.update",
+        "effect:tracker_project_update"
+      ],
+      "name": "tracker_project_update",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "tracker.read",
+      "aliases": [
+        "tool:issue.find",
+        "tool:issue.read",
+        "tool:issue_find",
+        "tool:issue_read"
+      ],
+      "name": "tracker_read",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "mcp__*",
+        "mcp__tamma__tamma_issue_read",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "tracker.share.link",
+      "aliases": [],
+      "name": "tracker_share_link",
+      "status": "supported",
+      "tools": [
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "vendor.first_use",
+      "aliases": [],
+      "name": "vendor_first_use",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "verify.blocking.accept",
+      "aliases": [
+        "agent-action:visual-verify-accept-blocking"
+      ],
+      "name": "verify_blocking_accept",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "watch.cancel",
+      "aliases": [
+        "tool:watch.cancel",
+        "tool:watch_cancel"
+      ],
+      "name": "watch_cancel",
+      "status": "supported",
+      "tools": [
+        "mcp__tamma__tamma_watch_cancel"
+      ]
+    },
+    {
+      "action_id": "watch.create.local",
+      "aliases": [
+        "tool:watch.file",
+        "tool:watch_file"
+      ],
+      "name": "watch_create_local",
+      "status": "supported",
+      "tools": [
+        "mcp__tamma__tamma_watch_file"
+      ]
+    },
+    {
+      "action_id": "watch.create.remote",
+      "aliases": [
+        "tool:watch.alert",
+        "tool:watch_alert"
+      ],
+      "name": "watch_create_remote",
+      "status": "supported",
+      "tools": [
+        "mcp__tamma__tamma_watch_alert"
+      ]
+    },
+    {
+      "action_id": "web.fetch",
+      "aliases": [],
+      "name": "web_fetch",
+      "status": "supported",
+      "tools": [
+        "Bash",
+        "WebFetch"
+      ]
+    },
+    {
+      "action_id": "web.search",
+      "aliases": [],
+      "name": "web_search",
+      "status": "supported",
+      "tools": [
+        "WebSearch",
+        "mcp__*",
+        "mcp__tamma__tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_list_servers",
+        "mcp__tamma__tamma_mcp_list_tools"
+      ]
+    },
+    {
+      "action_id": "workflow.cancel",
+      "aliases": [
+        "effect:mentorship.session.cancel",
+        "effect:mentorship_session_cancel"
+      ],
+      "name": "workflow_cancel",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "workflow.pause",
+      "aliases": [
+        "effect:mentorship.session.pause",
+        "effect:mentorship_session_pause"
+      ],
+      "name": "workflow_pause",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "workflow.start",
+      "aliases": [
+        "effect:mentorship.session.resume",
+        "effect:mentorship.session.start",
+        "effect:mentorship_session_resume",
+        "effect:mentorship_session_start",
+        "platform-task:workflow.control",
+        "platform-task:workflow_control",
+        "tool:issue.work",
+        "tool:issue_work",
+        "tool:workflow_control"
+      ],
+      "name": "workflow_start",
+      "status": "supported",
+      "tools": [
+        "mcp__tamma__tamma_issue_work"
+      ]
+    },
+    {
+      "action_id": "worktree.create",
+      "aliases": [
+        "effect:worktree.create",
+        "effect:worktree_create"
+      ],
+      "name": "worktree_create",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "worktree.merge_back",
+      "aliases": [],
+      "name": "worktree_merge_back",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "worktree.remove.clean",
+      "aliases": [],
+      "name": "worktree_remove_clean",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "worktree.remove.dirty",
+      "aliases": [],
+      "name": "worktree_remove_dirty",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "worktree.restore",
+      "aliases": [],
+      "name": "worktree_restore",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "worktree.status",
+      "aliases": [
+        "platform-task:worktree.status",
+        "platform-task:worktree_status"
+      ],
+      "name": "worktree_status",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
+      "action_id": "xcode.build",
+      "aliases": [],
+      "name": "xcode_build",
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
+    },
+    {
+      "action_id": "xcode.signing.change",
+      "aliases": [],
+      "name": "xcode_signing_change",
+      "status": "supported",
+      "tools": [
+        "Edit",
+        "MultiEdit",
+        "Write"
+      ]
+    }
+  ],
+  "matrix_version": 5,
+  "no_tool_yet_names": [
+    "access_change",
+    "account_switch",
+    "account_switch_outside_fallback",
+    "agent_analyze",
+    "agent_analyze_ops",
+    "agent_analyze_security",
+    "agent_ask_person",
+    "agent_assess_person",
+    "agent_audit_secrets",
+    "agent_configure_cicd",
+    "agent_debug",
+    "agent_delegate",
+    "agent_deploy",
+    "agent_design",
+    "agent_dispatch_remote",
+    "agent_implement",
+    "agent_implement_infra",
+    "agent_mode_switch",
+    "agent_parallel",
+    "agent_plan",
+    "agent_review_acceptance",
+    "agent_review_code",
+    "agent_review_mentor",
+    "agent_review_plan",
+    "agent_review_security",
+    "agent_review_self",
+    "agent_rollback",
+    "agent_test_exploratory",
+    "agent_turn_sandboxed",
+    "agent_verify_visual",
+    "agent_write_docs",
+    "agent_write_tests",
+    "api_paid_call",
+    "billing_change",
+    "browser_attach_external",
+    "cache_clear_package_global",
+    "cache_clear_rebuildable",
+    "cert_renew",
+    "change_freeze_toggle",
+    "charter_accept",
+    "checks_weaken",
+    "ci_rerun",
+    "computer_use_input",
+    "coverage_approve_threshold",
+    "data_read_logs",
+    "db_drop_scratch",
+    "db_restore_scratch",
+    "deps_change",
+    "deps_install_locked",
+    "deps_install_scripts",
+    "deps_share",
+    "deps_upgrade_major",
+    "design_principles_confirm",
+    "device_simulator_input",
+    "diagram_render",
+    "dns_apply",
+    "doc_accept_acceptance_criteria",
+    "doc_accept_ambiguity_assessment",
+    "doc_accept_backlog_ordering",
+    "doc_accept_clarification",
+    "doc_accept_decomposition",
+    "doc_accept_design",
+    "doc_accept_diagnosis",
+    "doc_accept_findings",
+    "doc_accept_plan",
+    "doc_accept_prose",
+    "doc_accept_review",
+    "doc_accept_sprint_plan",
+    "doc_accept_test_plan",
+    "doc_accept_test_spec",
+    "doc_accept_threat_model",
+    "doc_accept_triage_decision",
+    "doc_accept_ux_spec",
+    "env_config_change",
+    "env_db_read",
+    "env_db_write",
+    "env_debug_attach",
+    "env_observe_read",
+    "env_shell",
+    "env_userdata_read",
+    "flag_ramp",
+    "forge_pr_close_own",
+    "forge_pr_draft_set",
+    "forge_pr_label",
+    "forge_pr_reopen",
+    "forge_pr_review_comment",
+    "forge_pr_review_request_changes",
+    "forge_pr_reviewers_request",
+    "forge_runner_install",
+    "fs_write_outside",
+    "git_branch_delete_remote_own_merged",
+    "git_commit_shell",
+    "git_history_rewrite",
+    "git_push_shell",
+    "golden_approve_each_file",
+    "host_patch_production",
+    "infra_apply_production",
+    "lawh_publish_external",
+    "lawh_publish_own",
+    "load_test_env_gate",
+    "mcp_destructive_unverified",
+    "mcp_read_unverified",
+    "mcp_server_start",
+    "mcp_unclassified",
+    "mcp_write_unverified",
+    "model_turn",
+    "net_listen_local",
+    "net_request_internal",
+    "net_request_lan_approved",
+    "oncall_approve_rotation",
+    "orc_answer_fact",
+    "orc_answer_preference",
+    "orc_answer_scope",
+    "orc_raise_limits",
+    "orc_resolve_ambiguity",
+    "orc_unblock_replan",
+    "orc_unblock_retry",
+    "orchestrator_config_change",
+    "peer_message_remote",
+    "preview_run",
+    "process_long",
+    "project_repos_find",
+    "project_repos_record",
+    "provider_cli_install",
+    "release_train_go_no_go",
+    "repo_commit",
+    "repo_commit_hooks_changed",
+    "repo_ignore_add",
+    "repo_push",
+    "repo_untrack",
+    "review_settle_accept_major",
+    "review_settle_accept_minor",
+    "review_settle_accept_protected",
+    "review_settle_diff_accept_major",
+    "review_settle_diff_accept_minor",
+    "review_settle_diff_accept_protected",
+    "review_settle_revise",
+    "roadmap_accept",
+    "roles_ranking_change",
+    "roles_switching_change",
+    "runbook_step_gate",
+    "schedule_delete",
+    "schedule_dispatch",
+    "schedule_update",
+    "secret_gitignore_add",
+    "secret_request",
+    "secret_reveal",
+    "secret_rotate",
+    "secret_store_cloudflare_secret",
+    "secret_store_file",
+    "secret_store_github_env_secret",
+    "secret_store_github_secret",
+    "secret_store_keychain",
+    "shell_invalid",
+    "shell_oversize",
+    "shell_run",
+    "shell_run_elevated",
+    "shell_run_unsandboxed",
+    "shift_handover_ack",
+    "slo_approve_policy",
+    "spend_over_limit",
+    "storage_clear_evidence",
+    "storage_clear_logs",
+    "storage_clear_provider_cache",
+    "storage_clear_sandbox",
+    "storage_clear_scratch",
+    "storage_clear_worktree",
+    "storage_read",
+    "tracker_backlog_apply",
+    "tracker_doc_draft",
+    "tracker_issue_assign",
+    "tracker_issue_label",
+    "tracker_issue_rank",
+    "tracker_issue_reparent",
+    "tracker_issue_status",
+    "tracker_item_delete_own",
+    "tracker_iteration_apply_plan",
+    "tracker_iteration_create",
+    "tracker_iteration_delete",
+    "tracker_iteration_scope",
+    "tracker_iteration_update",
+    "tracker_preferences_change",
+    "tracker_project_create",
+    "tracker_project_delete",
+    "tracker_project_update",
+    "vendor_first_use",
+    "verify_blocking_accept",
+    "workflow_cancel",
+    "workflow_pause",
+    "worktree_merge_back",
+    "worktree_restore",
+    "worktree_status"
+  ],
+  "schema": "tamma.brain-allowed-tools.v1"
+}

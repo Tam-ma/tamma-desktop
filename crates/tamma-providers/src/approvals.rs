@@ -332,6 +332,16 @@ pub struct ReadPolicy {
     /// Orchestrator's model's to map ([`tamma_decide::orchestrator::route::unknown_folder_only`]).
     #[serde(default, skip)]
     pub shell_oldpwd: Option<PathBuf>,
+    /// Canonical action matrix IDs explicitly listed by a Brain step's `allowed_tools` (e.g.
+    /// `tracker.read`, `forge.read`, `web.fetch`). Grants in-scope status only to calls whose
+    /// classified action(s) match this set (never bypassing `out_of_scope` guards, secret
+    /// guards, `ACTION.MISSING`, or `ALWAYS_HUMAN`).
+    #[serde(default, skip)]
+    pub allowed_matrix_actions: std::collections::BTreeSet<String>,
+    /// True when the Brain step's listed matrix actions permit Tamma's external MCP proxy tools
+    /// (`tamma_mcp_list_servers`, `tamma_mcp_list_tools`, `tamma_mcp_call`).
+    #[serde(default, skip)]
+    pub allows_mcp_proxy: bool,
     /// The turn's last "clean at its pinned commit" answer for declared checks on a read-only
     /// turn, so one approval does not start `git` for each place that asks it.
     #[serde(default, skip)]
@@ -1206,7 +1216,8 @@ impl ReadPolicy {
                 // as the command it carries.
                 shape_parts = cls.part_decisions.clone();
                 net_target = cls.net_target.clone();
-                shell_stays_in = shell_stays_in_folder(&cls);
+                shell_stays_in = shell_stays_in_folder(&cls)
+                    || shell_matches_allowed_matrix_actions(&cls, &self.allowed_matrix_actions);
                 let mut abs = AbstractContext::from_classification(&cls);
                 // A read-only turn runs a shell part that changes or runs something in the
                 // folder only as Edit would: it asks. The confirmed test command still runs.
@@ -1430,6 +1441,19 @@ impl ReadPolicy {
             spend.as_ref(),
             self.dial,
         );
+        let matrix_non_shell_in_scope = own.is_none()
+            && !matches!(req.tool_name.as_str(), "Bash" | "shell")
+            && (self.allowed_matrix_actions.contains(&entry.action_id)
+                || (self.allows_mcp_proxy
+                    && ((matches!(
+                        req.tool_name.as_str(),
+                        "mcp__tamma__tamma_mcp_list_servers" | "mcp__tamma__tamma_mcp_list_tools"
+                    ) && entry.action_id == "mcp.servers.read")
+                        || (req.tool_name == "mcp__tamma__tamma_mcp_call"
+                            && entry.action_id == "mcp.servers.call"))))
+            && !missing_mounted_scratch
+            && !reads_secret_file(eff_req, &self.shell_env())
+            && !entry.out_of_scope;
         let request_in_scope =
             if own.is_none() && matches!(req.tool_name.as_str(), "Bash" | "shell") {
                 !missing_mounted_scratch
@@ -1437,7 +1461,7 @@ impl ReadPolicy {
                     && !entry.out_of_scope
                     && shell_stays_in
             } else {
-                in_scope()
+                in_scope() || matrix_non_shell_in_scope
             };
         let request = DecisionRequest {
             project_id: project_id.to_owned(),
@@ -3904,6 +3928,20 @@ fn shell_stays_in_folder(cls: &Classification) -> bool {
                         !a.where_.is_empty() && a.where_.iter().all(|w| *w == ActionWhere::In)
                     }))
         })
+}
+
+/// Every shell part is a known action explicitly listed by the Brain step's matrix allowlist
+/// (e.g. `tracker.read`, `forge.read`). Never admits `ACTION.MISSING`, `shell.opaque`, or
+/// `unknown`, and never bypasses `out_of_scope` guards, secret guards, or `ALWAYS_HUMAN`.
+fn shell_matches_allowed_matrix_actions(
+    cls: &Classification,
+    allowed: &std::collections::BTreeSet<String>,
+) -> bool {
+    !cls.action_missing()
+        && !allowed.is_empty()
+        && shell_part_ids(cls)
+            .into_iter()
+            .all(|id| id != SHELL_OPAQUE && id != UNKNOWN_ACTION && allowed.contains(id))
 }
 
 // The governance check is shared with `tamma-shell-reader`: `tamma_decide::governance`.
