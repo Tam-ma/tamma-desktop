@@ -653,6 +653,9 @@ Return a JSON object with:
                         }
                         if output_unsaved {
                             delivery.approved = false;
+                            if is_review && !is_triage {
+                                let _ = w.record_cloud_review(wf, false, &open_issues);
+                            }
                         } else if is_review && !is_triage {
                             let _ = w.record_cloud_review(wf, delivery.approved, &open_issues);
                         } else if role == Role::Repairer {
