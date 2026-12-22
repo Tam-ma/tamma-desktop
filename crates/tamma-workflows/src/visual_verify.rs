@@ -20512,9 +20512,9 @@ mod probes_r6 {
     }
 
     /// R6-C: auto-detected preview command still waits for approval below its governed level
-    /// (`AUTO_DETECTED_PREVIEW_LEVEL = 30`, e.g. at dial 25) and spawns nothing without approval.
+    /// (`process.server`, level 45, e.g. at dial 25) and spawns nothing without approval.
     /// At default autonomy (dial 75), previewing the project's app runs automatically (see
-    /// `auto_detected_preview_runs_without_asking_at_default_autonomy`).
+    /// `fake_broker_auto_detected_preview_script_runs_at_default_dial_75_and_gates_at_dial_40`).
     #[test]
     fn r6_auto_detected_waits_below_preview_level() {
         let tmp = tempfile::tempdir().unwrap();
