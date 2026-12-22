@@ -37,6 +37,12 @@ pub(crate) const REQUIREMENTS: &str = "requirements";
 pub(crate) const ESCALATION: &str = "escalation";
 /// Who answered, as events and receipts record it.
 pub(crate) const BY: &str = "orchestrator";
+/// Who answered when the Orchestrator forwards a verified person chat reply.
+pub(crate) const PERSON: &str = "person";
+/// Where each wait's "shown to person" sequence (and optional version digest) is kept.
+const SHOWN_SCOPE: &str = "orc.wait_shown";
+/// Person chat message ids already consumed to answer a wait (single-use).
+const USED_PERSON_REPLY_SCOPE: &str = "orc.used_person_reply";
 /// The wake-up's kind.
 pub(crate) const WAKE_KIND: &str = "run.asks";
 /// Why the woken turn cannot start another run for the same work.
@@ -343,9 +349,565 @@ pub(crate) fn resume_after_stop(
     Ok(())
 }
 
+/// Formats a wait's main-chat note so the person sees the question text, structured questions,
+/// suggested options, and available choices right away (not only a generic headline).
+/// `include_question_body` can be set `false` for waits whose `wait.question` holds raw shell
+/// output or diff text that stays on the card rather than in `ORC.MESSAGE.APPENDED`.
+pub(crate) fn format_wait_chat_note(
+    headline: &str,
+    wait: &crate::requirements::ReqWait,
+    include_question_body: bool,
+) -> String {
+    let mut out = headline.trim().to_owned();
+    if include_question_body {
+        if !wait.questions.is_empty() {
+            for q in &wait.questions {
+                let text = tamma_core::redact::sanitize_history_text(&q.text, MAX_TEXT);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                out.push_str(&format!("\n- {}: {}", q.id, text.trim()));
+                let opts: Vec<String> = q
+                    .options
+                    .iter()
+                    .map(|o| tamma_core::redact::sanitize_history_text(o, 200))
+                    .map(|o| o.trim().to_owned())
+                    .filter(|o| !o.is_empty())
+                    .collect();
+                if !opts.is_empty() {
+                    out.push_str(&format!(" ({})", opts.join(" | ")));
+                }
+            }
+        } else {
+            let q_text = tamma_core::redact::sanitize_history_text(&wait.question, MAX_TEXT);
+            let trimmed = q_text.trim();
+            if !trimmed.is_empty() && !out.contains(trimmed) {
+                out.push_str(&format!("\n{trimmed}"));
+            }
+        }
+    }
+    if !wait.options.is_empty() {
+        let choices: Vec<String> = wait
+            .options
+            .iter()
+            .map(|o| {
+                let label = o.label.trim();
+                if label.is_empty() || label.eq_ignore_ascii_case(&o.id) {
+                    o.id.clone()
+                } else {
+                    format!("{label} ({})", o.id)
+                }
+            })
+            .collect();
+        out.push_str(&format!("\nChoices: {}", choices.join(", ")));
+    }
+    out
+}
+
+/// Records the `orc_messages` sequence at which `(kind, id, wait_id)` (and, for hash-bound
+/// approvals, its exact `document_sha256` / approval key) became visibly shown in `project_id`'s
+/// main chat (`shown_message_id`). Never fabricates a shown record when no message was posted.
+pub(crate) fn record_wait_shown(
+    tx: &Connection,
+    kind: &str,
+    id: &str,
+    wait_id: &str,
+    project_id: &str,
+    shown_message_id: &str,
+    document_sha256: Option<&str>,
+) -> Result<()> {
+    let Some(shown_seq): Option<i64> = tx
+        .query_row(
+            "SELECT seq FROM orc_messages WHERE message_id = ?1 AND project_id = ?2",
+            params![shown_message_id, project_id],
+            |r| r.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let mut entry = json!({
+        "wait_id": wait_id,
+        "project_id": project_id,
+        "shown_message_id": shown_message_id,
+        "shown_seq": shown_seq,
+    });
+    if let Some(sha) = document_sha256.filter(|s| !s.is_empty()) {
+        entry["document_sha256"] = json!(sha);
+    }
+    crate::inputs::keep(tx, SHOWN_SCOPE, &key(kind, id), &entry)
+}
+
+/// What kind of wait decision a forwarded person chat message is being used to authorize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PersonReplyIntent {
+    /// Answering clarifying questions or providing requested changes/guidance.
+    Answer,
+    /// Approving a hash-bound requirements document (`requirements` `approve`).
+    RequirementsApprove,
+    /// Approving a hash-bound deferred issue filing (`devruns` `file_issue` `approve`).
+    FileIssueApprove,
+    /// Declining a deferred issue filing (`devruns` `file_issue` `skip`).
+    FileIssueSkip,
+    /// Stopping/cancelling an open run (`devruns` `abort`).
+    StopRun,
+    /// Retrying after a person-only stop (`shell::CANNOT_RUN_COMMANDS` / `base_verification_unavailable`).
+    RetryRun,
+}
+
+impl PersonReplyIntent {
+    /// Whether this intent authorizes a discrete decision (approval/stop/retry/skip) that must
+    /// match an unambiguous, action-specific phrase and cannot be guessed when multiple waits
+    /// are open concurrently in the same project.
+    fn requires_unambiguous_decision(self) -> bool {
+        !matches!(self, PersonReplyIntent::Answer)
+    }
+}
+
+fn normalize_chat_phrase(text: &str) -> String {
+    text.trim()
+        .trim_end_matches(['.', '!', '،', ','])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Pure courtesies / greetings that never answer a question or authorize any action.
+fn is_pure_courtesy_or_greeting(norm: &str) -> bool {
+    const NON_ANSWERS: &[&str] = &[
+        "ok",
+        "okay",
+        "ok thanks",
+        "ok, thanks",
+        "okay thanks",
+        "okay, thanks",
+        "thanks",
+        "thank you",
+        "thx",
+        "got it",
+        "noted",
+        "cool",
+        "nice",
+        "great",
+        "cheers",
+        "hello",
+        "hi",
+        "hey",
+        "مرحبا",
+        "شكرا",
+        "شكراً",
+    ];
+    NON_ANSWERS.contains(&norm)
+}
+
+/// Strict, action-specific intent check on a person's chat message. Rejects unrelated remarks
+/// ("ok, thanks", greetings, questions, new requests, negations) and cross-action phrasing
+/// (e.g. "file the issue" never approves requirements; "I never approved this" or "I approve
+/// the other proposal" never matches exact allowlisted phrases).
+fn matches_person_reply_intent(text: &str, intent: PersonReplyIntent) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || crate::intake::parse_work_request(trimmed).is_some() {
+        return false;
+    }
+    let norm = normalize_chat_phrase(trimmed);
+    if is_pure_courtesy_or_greeting(&norm) {
+        return false;
+    }
+    if intent == PersonReplyIntent::Answer {
+        return true;
+    }
+    if trimmed.contains('?') || trimmed.contains('؟') {
+        return false;
+    }
+    match intent {
+        PersonReplyIntent::Answer => true,
+        PersonReplyIntent::RequirementsApprove => matches!(
+            norm.as_str(),
+            "approve"
+                | "approved"
+                | "i approve"
+                | "approve it"
+                | "approve them"
+                | "approve this"
+                | "approve the requirements"
+                | "approve these requirements"
+                | "approve the plan"
+                | "yes approve"
+                | "yes, approve"
+                | "yes approve it"
+                | "yes, approve it"
+                | "yes approve them"
+                | "yes, approve them"
+                | "yes approve these requirements"
+                | "yes, approve these requirements"
+                | "yes approve the requirements"
+                | "yes, approve the requirements"
+                | "yes, go ahead"
+                | "yes go ahead"
+                | "go ahead and approve"
+                | "looks good"
+                | "looks good to me"
+                | "lgtm"
+                | "ship it"
+                | "agreed"
+                | "موافق"
+                | "أوافق"
+                | "اعتمد"
+        ),
+        PersonReplyIntent::FileIssueApprove => matches!(
+            norm.as_str(),
+            "file it"
+                | "file the issue"
+                | "yes, file it"
+                | "yes file it"
+                | "yes, file the issue"
+                | "yes file the issue"
+                | "go ahead and file it"
+                | "go ahead and file the issue"
+                | "approve filing"
+                | "approve the issue"
+                | "approve"
+                | "approved"
+                | "i approve"
+                | "موافق"
+                | "أوافق"
+                | "اعتمد"
+        ),
+        PersonReplyIntent::FileIssueSkip => matches!(
+            norm.as_str(),
+            "skip"
+                | "skip it"
+                | "skip filing"
+                | "don't file it"
+                | "dont file it"
+                | "do not file it"
+                | "don't file the issue"
+                | "do not file the issue"
+                | "no, don't file it"
+                | "no, skip"
+                | "تخطي"
+        ),
+        PersonReplyIntent::StopRun => matches!(
+            norm.as_str(),
+            "stop"
+                | "stop it"
+                | "stop the run"
+                | "stop this run"
+                | "stop this run for now"
+                | "abort"
+                | "abort it"
+                | "abort the run"
+                | "cancel"
+                | "cancel it"
+                | "cancel the run"
+                | "cancel this run"
+                | "yes, stop"
+                | "yes stop"
+                | "yes, stop it"
+                | "yes, cancel"
+                | "yes cancel"
+                | "توقف"
+                | "أوقف"
+                | "إلغاء"
+        ),
+        PersonReplyIntent::RetryRun => matches!(
+            norm.as_str(),
+            "retry"
+                | "retry it"
+                | "try again"
+                | "yes, retry"
+                | "yes retry"
+                | "yes, try again"
+                | "yes try again"
+                | "fixed, try again"
+                | "fixed, retry"
+                | "i fixed it, try again"
+                | "أعد المحاولة"
+        ),
+    }
+}
+
+/// Marks a person's inbound chat message as consumed when applied through direct
+/// `requirements_chat` or `route_held_answer`, so the same chat message cannot be reused on a
+/// concurrent wait via `workflow.answer`.
+pub(crate) fn consume_person_message_if_chat(
+    tx: &Connection,
+    kind: &str,
+    id: &str,
+    wait_id: &str,
+    choice: &str,
+    project_id: &str,
+    message_id: &str,
+) -> Result<()> {
+    let found: Option<(String, String, String, String, String)> = tx
+        .query_row(
+            "SELECT project_id, channel, direction, kind, body
+             FROM orc_messages WHERE message_id = ?1",
+            [message_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((msg_project, channel, direction, msg_kind, body_raw)) = found else {
+        return Ok(());
+    };
+    let body: Value = serde_json::from_str(&body_raw).unwrap_or(Value::Null);
+    if msg_project != project_id
+        || channel != "chat"
+        || direction != "inbound"
+        || msg_kind != "user"
+        || body["person"] != true
+    {
+        return Ok(());
+    }
+    if crate::inputs::kept(tx, USED_PERSON_REPLY_SCOPE, message_id)?.is_some() {
+        return Err(WorkflowError::invalid(
+            "That chat message was already used to answer a question.",
+        ));
+    }
+    let exact_words = body["text"].as_str().unwrap_or_default();
+    crate::inputs::keep(
+        tx,
+        USED_PERSON_REPLY_SCOPE,
+        message_id,
+        &json!({
+            "kind": kind,
+            "id": id,
+            "wait_id": wait_id,
+            "choice": choice,
+            "project_id": project_id,
+            "message_id": message_id,
+            "person_words": exact_words,
+        }),
+    )
+}
+
+/// Atomically verifies inside the answer transaction that `message_id` is a real inbound
+/// person chat message in `project_id` written strictly after `(kind, id, wait_id)` was
+/// visibly shown in main chat (and, when `required_document_sha256` is `Some`, that exact
+/// version), satisfies `intent`, is unambiguous when multiple waits are open, and has not
+/// already been consumed by any route. Persists an independent local audit record with the
+/// unmodified exact words and returns a sanitized outward projection for the tool receipt.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_and_consume_person_reply(
+    tx: &Connection,
+    kind: &str,
+    id: &str,
+    wait_id: &str,
+    choice: &str,
+    project_id: &str,
+    message_id: &str,
+    intent: PersonReplyIntent,
+    required_document_sha256: Option<&str>,
+) -> Result<String> {
+    let msg_id = message_id.trim();
+    if msg_id.is_empty() {
+        return Err(WorkflowError::invalid(
+            "person_message_id must name a real chat message from the person.",
+        ));
+    }
+    let found: Option<(i64, String, String, String, String, String)> = tx
+        .query_row(
+            "SELECT seq, project_id, channel, direction, kind, body
+             FROM orc_messages WHERE message_id = ?1",
+            [msg_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((msg_seq, msg_project, channel, direction, msg_kind, body_raw)) = found else {
+        return Err(WorkflowError::invalid(
+            "person_message_id does not match any chat message. Only a real reply from the person in this project's chat can be recorded as their answer.",
+        ));
+    };
+    let body: Value = serde_json::from_str(&body_raw).unwrap_or(Value::Null);
+    if msg_project != project_id
+        || channel != "chat"
+        || direction != "inbound"
+        || msg_kind != "user"
+        || body["person"] != true
+    {
+        return Err(WorkflowError::invalid(
+            "person_message_id must refer to an inbound chat message from the person in this project.",
+        ));
+    }
+    let person_text = body["text"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            WorkflowError::invalid(
+                "That chat message has no text from the person, so it cannot answer this question.",
+            )
+        })?;
+    let Some(shown) = crate::inputs::kept(tx, SHOWN_SCOPE, &key(kind, id))?
+        .filter(|e| e["wait_id"].as_str() == Some(wait_id))
+    else {
+        return Err(WorkflowError::invalid(
+            "This question has not been shown to the person in main chat yet, so a chat message cannot answer it for them.",
+        ));
+    };
+    let shown_seq = shown["shown_seq"].as_i64().unwrap_or(i64::MAX);
+    let seen_seq = body["seen_seq"].as_i64();
+    let after_shown = msg_seq > shown_seq && seen_seq.is_none_or(|s| s >= shown_seq);
+    if !after_shown {
+        return Err(WorkflowError::invalid(
+            "That chat message was sent before this question (or this version) was shown to the person, so it cannot answer it.",
+        ));
+    }
+    if let Some(expected_sha) = required_document_sha256 {
+        let shown_sha = shown["document_sha256"].as_str();
+        if expected_sha.is_empty() || shown_sha != Some(expected_sha) {
+            return Err(WorkflowError::invalid(
+                "That chat message does not approve the current version. Show the current version to the person and wait for a fresh reply.",
+            ));
+        }
+    }
+    if intent.requires_unambiguous_decision() {
+        let target_key = wait_key(kind, id, wait_id);
+        // Check ambiguity BOTH at message creation time (`seen_waits`, which captures every wait
+        // visible to the person when they wrote — including held questions already asked in chat
+        // and any sibling wait that may have closed before consumption) AND at consumption time
+        // (`with_person`).
+        let created_waits = body["seen_waits"].as_array().ok_or_else(|| {
+            WorkflowError::invalid(
+                "Cannot verify which open question this chat message answered. Ask the person to confirm on the card directly.",
+            )
+        })?;
+        let created_unambiguous = body["seen_waits_ambiguous"] != true
+            && created_waits.len() == 1
+            && created_waits[0].as_str() == Some(target_key.as_str());
+        let current_waits = with_person(tx, project_id)?;
+        let current_unambiguous =
+            current_waits.len() == 1 && current_waits[0].as_str() == target_key.as_str();
+        if !created_unambiguous || !current_unambiguous {
+            return Err(WorkflowError::invalid(
+                "More than one question or approval was open in this project when the person wrote (or is open now), so a chat message cannot unambiguously authorize this decision. Ask the person to confirm on the card directly.",
+            ));
+        }
+    }
+    if !matches_person_reply_intent(person_text, intent) {
+        return Err(WorkflowError::invalid(
+            "That chat message does not clearly authorize or answer this decision. Ask the person again instead of citing an unrelated, negative, or ambiguous message.",
+        ));
+    }
+    if crate::inputs::kept(tx, USED_PERSON_REPLY_SCOPE, msg_id)?.is_some() {
+        return Err(WorkflowError::invalid(
+            "That chat message was already used to answer a question.",
+        ));
+    }
+    // Preserve the person's exact unmodified words in the local audit record alongside the
+    // decision, and return a separately sanitized projection for the outward tool receipt.
+    crate::inputs::keep(
+        tx,
+        USED_PERSON_REPLY_SCOPE,
+        msg_id,
+        &json!({
+            "kind": kind,
+            "id": id,
+            "wait_id": wait_id,
+            "choice": choice,
+            "project_id": project_id,
+            "message_id": msg_id,
+            "person_words": person_text,
+        }),
+    )?;
+    Ok(tamma_core::redact::sanitize_history_text(
+        person_text,
+        MAX_TEXT,
+    ))
+}
+
+/// Open requirements and devrun questions of `workflow_id` that are already with the person
+/// (not held for the Orchestrator). Used by `workflow.ask_person` so it says the question is
+/// already with the person and names it instead of returning an error that loops back to
+/// `workflow.answer`.
+pub(crate) fn open_person_questions(conn: &Connection, workflow_id: &str) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT run_id FROM requirements_runs WHERE work_workflow_id = ?1 AND status = 'active'
+         ORDER BY updated_at_ms DESC",
+    )?;
+    let req_runs = stmt
+        .query_map([workflow_id], |r| r.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for id in req_runs {
+        let row = crate::requirements::store::load(conn, &id)?;
+        let Some(wait) = row
+            .wait
+            .as_ref()
+            .filter(|_| row.phase == crate::requirements::store::phase::HUMAN)
+        else {
+            continue;
+        };
+        if held(conn, REQUIREMENTS, &id, &wait.wait_id)? {
+            continue;
+        }
+        let questions: Vec<Value> = wait
+            .questions
+            .iter()
+            .map(|q| json!({"id": q.id, "text": clip(&q.text), "options": q.options}))
+            .collect();
+        let choices: Vec<String> = wait.options.iter().map(|o| o.id.clone()).collect();
+        out.push(json!({
+            "kind": REQUIREMENTS,
+            "run_id": id,
+            "wait_id": wait.wait_id,
+            "stage": row.stage,
+            "question": clip(&wait.question),
+            "questions": questions,
+            "choices": choices,
+        }));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT run_id FROM dev_runs WHERE work_workflow_id = ?1 AND status = 'active'
+         ORDER BY updated_at_ms DESC",
+    )?;
+    let dev_runs = stmt
+        .query_map([workflow_id], |r| r.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for id in dev_runs {
+        let row = crate::devruns::store::load(conn, &id)?;
+        let Some(wait) = row.wait.as_ref().filter(|_| {
+            row.phase == crate::requirements::store::phase::HUMAN && row.waiting_for == "human"
+        }) else {
+            continue;
+        };
+        if held(conn, DEVRUN, &id, &wait.wait_id)? {
+            continue;
+        }
+        let questions: Vec<Value> = wait
+            .questions
+            .iter()
+            .map(|q| json!({"id": q.id, "text": clip(&q.text), "options": q.options}))
+            .collect();
+        let choices: Vec<String> = wait.options.iter().map(|o| o.id.clone()).collect();
+        out.push(json!({
+            "kind": DEVRUN,
+            "run_id": id,
+            "wait_id": wait.wait_id,
+            "stage": row.stage,
+            "reason_code": wait.reason_code,
+            "question": clip(&wait.question),
+            "questions": questions,
+            "choices": choices,
+        }));
+    }
+    Ok(out)
+}
+
 /// Drops the hold on `(kind, id)`: it was answered.
 pub(crate) fn settled(conn: &Connection, kind: &str, id: &str) -> Result<()> {
-    crate::inputs::forget(conn, SCOPE, &key(kind, id))
+    let k = key(kind, id);
+    crate::inputs::forget(conn, SCOPE, &k)?;
+    crate::inputs::forget(conn, SHOWN_SCOPE, &k)
 }
 
 /// The held asks whose `field` is `value`.
@@ -387,12 +949,38 @@ impl Target {
     }
 }
 
+fn parse_person_message_id(args: &Value) -> Result<Option<String>> {
+    let raw = match (args.get("person_message_id"), args.get("message_id")) {
+        (Some(v), _) if !v.is_null() => Some(v),
+        (_, Some(v)) if !v.is_null() => Some(v),
+        _ => None,
+    };
+    let Some(v) = raw else {
+        return Ok(None);
+    };
+    let s = v
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            WorkflowError::invalid(
+                "person_message_id must be a non-empty string naming the person's chat message.",
+            )
+        })?;
+    Ok(Some(s.to_owned()))
+}
+
 /// The one ask of `workflow_id` the Orchestrator may answer (`run_id` picks among several):
 /// a coding or debugging run's wait (not a hand-off to debugging, which answers itself), a
 /// requirements wait, or the card of a coding or debugging run that stopped, held for it or
 /// already shown to the person. Nothing else: no governance change, peer message, not-done
 /// confirmation or `always_escalate` gate is ever found here.
-fn target(conn: &Connection, workflow_id: &str, run_id: Option<&str>) -> Result<Option<Target>> {
+fn target(
+    conn: &Connection,
+    workflow_id: &str,
+    run_id: Option<&str>,
+    allow_shell_stop: bool,
+) -> Result<Option<Target>> {
     let picks = |id: &str| run_id.is_none_or(|r| r == id);
     let mut stmt = conn.prepare(
         "SELECT run_id FROM dev_runs WHERE work_workflow_id = ?1 AND status = 'active'
@@ -403,11 +991,13 @@ fn target(conn: &Connection, workflow_id: &str, run_id: Option<&str>) -> Result<
         .collect::<std::result::Result<Vec<_>, _>>()?;
     for id in runs.iter().filter(|id| picks(id)) {
         let row = crate::devruns::store::load(conn, id)?;
-        // A broken agent shell is the person's to check before trying again.
+        // A broken agent shell is the person's to check before trying again (only answerable
+        // via a verified person chat reply or the card).
         if let Some(wait) = row.wait.as_ref().filter(|w| {
             row.phase == crate::requirements::store::phase::HUMAN
                 && row.waiting_for == "human"
-                && w.reason_code.as_deref() != Some(crate::devruns::shell::CANNOT_RUN_COMMANDS)
+                && (allow_shell_stop
+                    || w.reason_code.as_deref() != Some(crate::devruns::shell::CANNOT_RUN_COMMANDS))
         }) {
             return Ok(Some(Target::Devrun(id.clone(), wait.wait_id.clone())));
         }
@@ -600,16 +1190,37 @@ impl Workflows {
         let choice = args["choice"]
             .as_str()
             .map(|c| c.trim().to_ascii_lowercase());
+        let person_message_id = parse_person_message_id(args)?;
         let found = self.read(|c| {
-            // Only the Orchestrator's own run, never a person's or a schedule's occurrence.
-            let Some(wf) = mediating_run(c, true, Some(workflow_id))? else {
-                return Err(WorkflowError::invalid(
-                    "This run is not yours: its questions are the person's to answer.",
-                ));
+            // Without a verified person chat message, only the Orchestrator's own run can be
+            // answered here (never a person's or a schedule's occurrence). With a verified
+            // `person_message_id`, any non-schedule run in the project can receive the person's
+            // own chat reply (still checked inside the answer transaction against the run's
+            // project, wait, sequence, and document hash).
+            let project_id = if person_message_id.is_some() {
+                let wf = crate::engine::load_workflow(c, workflow_id)?;
+                if wf.occurrence_id.is_some() {
+                    return Err(WorkflowError::invalid(
+                        "Scheduled run questions cannot be answered here.",
+                    ));
+                }
+                wf.project_id
+            } else {
+                let Some(wf) = mediating_run(c, true, Some(workflow_id))? else {
+                    return Err(WorkflowError::invalid(
+                        "This run is not yours: its questions are the person's to answer.",
+                    ));
+                };
+                wf.project_id
             };
-            let found = target(c, workflow_id, args["run_id"].as_str())?;
+            let found = target(
+                c,
+                workflow_id,
+                args["run_id"].as_str(),
+                person_message_id.is_some(),
+            )?;
             if let (Some(found), Some(written)) = (&found, written) {
-                written_before(c, &wf.project_id, written, found.wait())?;
+                written_before(c, &project_id, written, found.wait())?;
             }
             Ok(found)
         })?;
@@ -628,29 +1239,64 @@ impl Workflows {
                     "answers": args["answers"].as_array().cloned().unwrap_or_default(),
                     "note": note,
                 });
-                let v = self.devruns_answer(raw, principal, BY)?;
-                Ok(json!({"answered": DEVRUN, "run_id": run_id, "answered_by": BY, "run": v}))
+                if let Some(msg_id) = person_message_id.as_deref() {
+                    let (v, person_words) =
+                        self.devruns_answer_from_person_chat(raw, principal, msg_id)?;
+                    Ok(json!({
+                        "answered": DEVRUN,
+                        "run_id": run_id,
+                        "answered_by": PERSON,
+                        "message_id": msg_id,
+                        "person_words": person_words,
+                        "run": v
+                    }))
+                } else {
+                    let v = self.devruns_answer(raw, principal, BY)?;
+                    Ok(json!({"answered": DEVRUN, "run_id": run_id, "answered_by": BY, "run": v}))
+                }
             }
             Target::Requirements(run_id, wait_id) => {
                 let choice = choice.ok_or_else(|| WorkflowError::invalid("choice is required"))?;
-                // Requirements ask-stage questions are gated by `orc.resolve.ambiguity`
-                // (never applies to devrun waits or escalations). Check here as well as
-                // inside `requirements_answer` so a stale hold cannot be answered by the
-                // Orchestrator when the policy keeps it for the person.
-                self.read(|c| {
-                    let row = crate::requirements::store::load(c, &run_id)?;
-                    if row.stage == crate::requirements::policy::ASK
-                        && (choice == crate::requirements::policy::CHOICE_ANSWER
-                            || choice == crate::requirements::policy::CHOICE_PROCEED)
-                    {
-                        person_only(c, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
-                    }
-                    Ok(())
-                })?;
-                let v = self.requirements_answer_by(&run_id, &wait_id, &choice, args, note, BY)?;
-                Ok(json!({"answered": REQUIREMENTS, "run_id": run_id, "answered_by": BY, "run": v}))
+                if let Some(msg_id) = person_message_id.as_deref() {
+                    let (v, person_words) = self.requirements_answer_from_person_chat(
+                        &run_id, &wait_id, &choice, args, note, msg_id,
+                    )?;
+                    Ok(json!({
+                        "answered": REQUIREMENTS,
+                        "run_id": run_id,
+                        "answered_by": PERSON,
+                        "message_id": msg_id,
+                        "person_words": person_words,
+                        "run": v
+                    }))
+                } else {
+                    // Requirements ask-stage questions are gated by `orc.resolve.ambiguity`
+                    // (never applies to devrun waits or escalations). Check here as well as
+                    // inside `requirements_answer` so a stale hold cannot be answered by the
+                    // Orchestrator when the policy keeps it for the person.
+                    self.read(|c| {
+                        let row = crate::requirements::store::load(c, &run_id)?;
+                        if row.stage == crate::requirements::policy::ASK
+                            && (choice == crate::requirements::policy::CHOICE_ANSWER
+                                || choice == crate::requirements::policy::CHOICE_PROCEED)
+                        {
+                            person_only(c, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
+                        }
+                        Ok(())
+                    })?;
+                    let v =
+                        self.requirements_answer_by(&run_id, &wait_id, &choice, args, note, BY)?;
+                    Ok(
+                        json!({"answered": REQUIREMENTS, "run_id": run_id, "answered_by": BY, "run": v}),
+                    )
+                }
             }
             Target::Escalation(bookmark) => {
+                if person_message_id.is_some() {
+                    return Err(WorkflowError::invalid(
+                        "Forwarding a person chat reply with person_message_id is supported for requirements and coding/debugging questions; stopped-run cards are decided on the card or by the Orchestrator within policy.",
+                    ));
+                }
                 let choice = choice.unwrap_or_else(|| "request_revision".into());
                 self.answer_escalation(workflow_id, &bookmark, &choice, note, principal)
             }
@@ -794,6 +1440,7 @@ mod resume_tests {
         let stale = Written {
             seen_seq: 0,
             waits: vec![],
+            ambiguous_when_written: false,
         };
         let mut n = 0;
         let mut refused = |escalation: Value| -> bool {

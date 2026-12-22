@@ -161,6 +161,43 @@ describe("cards in the main chat", () => {
     expect(pick).toHaveAttribute("aria-pressed", "true");
   });
 
+  it("shows waiting requirements and devrun cards on flow sub-threads (wf-...) immediately without waiting for chat input", () => {
+    daemon.state.threads["p"] = [message(0, T0)];
+    requirements.runs = [requirementsRun({
+      run_id: "req-wf",
+      thread_id: "wf-01a29de0-1234",
+      work_workflow_id: "wf-01a29de0-1234",
+      project_id: "p",
+      started_at_ms: T0 + 1_000,
+      updated_at_ms: T0 + 2_000,
+      waiting_for_you: true,
+      wait: {
+        wait_id: "w-ask-1",
+        stage_id: "ask",
+        kind: "question",
+        question: "Tamma has 2 questions about this request.",
+        options: [{ id: "answer", label: "Answer" }],
+        questions: [{ id: "r1q1", text: "Move only this occurrence or this and following?", options: ["This one", "This and following"] }],
+      },
+    })!];
+    devruns.runs = [devRun({
+      run_id: "dbg-wf",
+      kind: "debug",
+      thread_id: "wf-01a29de0-1234",
+      work_workflow_id: "wf-01a29de0-1234",
+      project_id: "p",
+      started_at_ms: T0 + 3_000,
+      updated_at_ms: T0 + 4_000,
+      waiting_for_you: true,
+    })!];
+    render(OrcThread);
+    const stream = screen.getByTestId("orc-stream");
+    expect(rowIds()).toEqual(["m0", "card:requirements:req-wf", "card:devrun:dbg-wf"]);
+    const reqCard = within(stream).getByTestId("requirements-card");
+    expect(reqCard).toHaveTextContent("Move only this occurrence or this and following?");
+    expect(within(stream).getByTestId("devrun-card")).toBeInTheDocument();
+  });
+
   it("an arriving approval scrolls the chat to it, even after the person scrolled up", async () => {
     vi.useFakeTimers();
     mockLayout();
