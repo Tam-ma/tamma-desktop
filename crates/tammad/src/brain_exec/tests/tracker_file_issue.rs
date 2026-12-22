@@ -159,7 +159,13 @@ async fn tracker_action_file_issue_validates_files_reuses_and_honors_governance(
         Some(json!({"title": "   ", "body": "Blank title"})),
         Some(json!({"title": "Blank body", "body": "   "})),
         Some(json!({"title": "x".repeat(201), "body": "Title too long"})),
+        Some(
+            json!({"title": format!(" {} ", "x".repeat(199)), "body": "201 raw chars with spaces"}),
+        ),
+        Some(json!({"title": "\tLeading tab", "body": "Control char in raw title"})),
+        Some(json!({"title": "Trailing newline\n", "body": "Newline in raw title"})),
         Some(json!({"title": "Body too long", "body": "y".repeat(4_001)})),
+        Some(json!({"title": "Null labels", "body": "Explicit null labels", "labels": null})),
         Some(json!({"title": "Bad label", "body": "Body", "labels": ["urgent"]})),
         Some(json!({"title": "Dup label", "body": "Body", "labels": ["tech-debt", "tech-debt"]})),
         Some(json!({"title": "Extra key", "body": "Body", "extra": true})),

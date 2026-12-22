@@ -62,15 +62,13 @@ impl TrackerFileIssue {
 
     /// True iff title, body, and optional labels all satisfy the Engine 12 closed bounds.
     pub fn is_valid(&self) -> bool {
-        let title = self.title.trim();
-        let body = self.body.trim();
-        if title.is_empty()
-            || title.chars().count() > MAX_TITLE_CHARS
-            || title.chars().any(char::is_control)
+        if self.title.trim().is_empty()
+            || self.title.chars().count() > MAX_TITLE_CHARS
+            || self.title.chars().any(char::is_control)
         {
             return false;
         }
-        if body.is_empty()
+        if self.body.trim().is_empty()
             || self.body.chars().count() > TRACKER_FILE_ISSUE_MAX_BODY_CHARS
             || self
                 .body

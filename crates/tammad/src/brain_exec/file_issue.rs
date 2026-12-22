@@ -45,7 +45,7 @@ pub(super) fn parse_tracker_file_issue_params(
         return Err("file_issue.invalid_call");
     };
     let labels = match map.get("labels") {
-        None | Some(Value::Null) => Vec::new(),
+        None => Vec::new(),
         Some(Value::Array(arr)) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {

@@ -349,3 +349,142 @@ async fn cancelled_halt_propagates_as_cancelled_across_child_and_parent_while_ot
         status::HALTED
     );
 }
+
+#[tokio::test]
+async fn trailing_tracker_file_issue_after_calls_preserve_done_and_denied_action_outcome() {
+    use tamma_brain_client::driver::CallStatus;
+    use tamma_brain_client::protocol::{ActionOutcome, FiledIssue};
+
+    struct TrailingTrackerExec {
+        deny: bool,
+    }
+
+    impl ExactCallExecutor for TrailingTrackerExec {
+        fn execute(&self, _ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+            match call {
+                ExactCall::ProviderTurn { .. } => CallOutcome::default(),
+                ExactCall::TrackerAction { action, .. } if action == "file_issue" => {
+                    if self.deny {
+                        CallOutcome {
+                            action_outcome: Some(ActionOutcome::Denied),
+                            ..CallOutcome::blocked("tracker_action.denied")
+                        }
+                    } else {
+                        CallOutcome {
+                            status: CallStatus::Succeeded,
+                            action_outcome: Some(ActionOutcome::Done),
+                            filed_issue: Some(FiledIssue {
+                                number: 42,
+                                url: Some("https://github.com/acme/app/issues/42".into()),
+                                reused: false,
+                                doc_location: "none".into(),
+                            }),
+                            ..CallOutcome::default()
+                        }
+                    }
+                }
+                other => panic!("unexpected call {other:?}"),
+            }
+        }
+    }
+
+    for (deny, expected_outcome, expected_call_status, expected_receipt_status) in [
+        (false, "done", "done", "succeeded"),
+        (true, "denied", "denied", "failed"),
+    ] {
+        let mut d = plain_directive("review_and_file", 1);
+        d.exact_calls = vec![
+            ExactCall::ProviderTurn {
+                role: Role::Reviewer,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns: None,
+                timeout_ms: None,
+                skill: None,
+            },
+            ExactCall::TrackerAction {
+                action: "file_issue".into(),
+                params: Some(json!({
+                    "title": "Follow-up task",
+                    "body": "Details of the follow-up task."
+                })),
+            },
+        ];
+        d.after_calls = Some(1);
+
+        let brain = ScriptedBrain::start(vec![
+            json!({
+                "protocol_version": "v2",
+                "run_id": format!("run-trailing-{deny}"),
+                "pack_version": "sample@1.0.0",
+                "workflow_version": "1.0.0",
+                "run_token": "tok-0",
+                "directive": d,
+                "delivers_changes": false
+            }),
+            json!({
+                "protocol_version": "v2",
+                "run_token": "tok-end",
+                "decision": {
+                    "kind": "complete",
+                    "body": {
+                        "run_id": format!("run-trailing-{deny}"),
+                        "steps_executed": 1,
+                        "receipt_chain_hash": "b".repeat(64)
+                    }
+                }
+            }),
+        ])
+        .await;
+
+        let store = Arc::new(BrainStore::open_in_memory().unwrap());
+        let (_dir, client) = new_client(&brain.url, store.clone());
+        let driver = RemoteRunDriver::new(
+            client,
+            store,
+            Arc::new(TrailingTrackerExec { deny }),
+            CancellationToken::new(),
+        )
+        .with_retry(RetryPolicy {
+            attempts: 1,
+            base: std::time::Duration::from_millis(1),
+            max: std::time::Duration::from_millis(1),
+        });
+        let req = StartRunRequest {
+            workflow_id: "sample-flow".into(),
+            issue: IssueContext {
+                title: "Trailing file_issue".into(),
+                summary: String::new(),
+                labels: Vec::new(),
+                language: None,
+            },
+            client_request_id: Some(format!("req-trailing-{deny}")),
+            protocol_version: Some(PROTOCOL_VERSION_V2.into()),
+            run_context: None,
+            capabilities: capabilities_for(Some(PROTOCOL_VERSION_V2)),
+            follow_up_of: None,
+            client_facts: None,
+            inputs: BTreeMap::new(),
+        };
+        let (started, _) = driver.start(&req).await.unwrap();
+        let _ = driver
+            .drive(started.run_id, started.run_token, started.directive, 0)
+            .await;
+
+        let reqs = brain.take_requests();
+        assert_eq!(reqs.len(), 2);
+        let receipt = &reqs[1].1["receipt"];
+        assert_eq!(receipt["status"], expected_receipt_status);
+        assert_eq!(receipt["action_outcome"], expected_outcome);
+        assert!(receipt.get("action_key").is_none());
+        assert_eq!(
+            receipt["calls"],
+            json!([{"id": "call-0", "status": expected_call_status}])
+        );
+        if deny {
+            assert!(receipt.get("filed_issue").is_none());
+        } else {
+            assert_eq!(receipt["filed_issue"]["number"], 42);
+        }
+    }
+}
