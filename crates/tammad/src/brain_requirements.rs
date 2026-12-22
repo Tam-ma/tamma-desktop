@@ -588,6 +588,18 @@ mod tests {
         .unwrap();
         assert!(matches!(decision(d), ReqDecision::Halt { code, .. } if code == "cancelled"));
     }
+
+    #[test]
+    fn remote_error_maps_workflow_not_available_to_plain_copy() {
+        let err = remote_error(BrainClientError::Api {
+            status: 409,
+            code: Some(ErrorCode::WorkflowNotAvailable),
+            message: "internal hold reason must not leak".into(),
+            retry_after_ms: None,
+        });
+        assert_eq!(err.stable_code(), Some("WORKFLOW.NOT_AVAILABLE"));
+        assert_eq!(err.message, "This flow is not available yet.");
+    }
     #[tokio::test]
     async fn a_failed_backend_task_propagates_its_error_and_leaves_the_runtime_usable() {
         let dir = tempfile::tempdir().unwrap();

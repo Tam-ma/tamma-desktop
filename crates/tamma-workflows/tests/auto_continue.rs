@@ -317,7 +317,7 @@ fn a_prompt_too_big_for_every_model_stops_at_once_with_the_hub_words() {
 }
 
 #[test]
-fn workflow_not_available_stops_at_once_without_waking_orchestrator_to_retry() {
+fn workflow_not_available_stops_at_once_with_must_ask_wake() {
     let (h, repo) = Harness::new().with_git();
     let wf = opened(&h);
     h.agent.push(

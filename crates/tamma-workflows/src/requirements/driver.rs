@@ -2974,25 +2974,29 @@ impl Workflows {
     /// Settles a requirements run and its work run that a crash left half-ended: a run that
     /// ended without its work being cancelled, or work that ended while its run is open.
     fn requirements_settle_pairs(&self, project: Option<&str>) {
-        let pairs: Result<Vec<(String, String, String, bool)>> = self.read(|c| {
+        type PairRow = (String, String, String, Option<String>);
+        let pairs: Result<Vec<PairRow>> = self.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT r.run_id, r.status, w.workflow_id, w.status
+                "SELECT r.run_id, r.status, w.workflow_id, r.outcome_code
                  FROM requirements_runs r JOIN workflows w ON w.workflow_id = r.work_workflow_id
                  WHERE (?1 IS NULL OR r.project_id = ?1)
                    AND ((r.status = 'active'
                          AND w.status IN ('cancelled', 'completed', 'dry_run_completed'))
                      OR (r.status = 'cancelled'
                          AND w.status IN ('waiting', 'running', 'escalated')
+                         AND json_extract(w.params, '$.requirements.state') = 'gathering')
+                     OR (r.status = 'halted'
+                         AND r.outcome_code = 'workflow_not_available'
+                         AND w.status IN ('waiting', 'running', 'escalated')
                          AND json_extract(w.params, '$.requirements.state') = 'gathering'))",
             )?;
             let rows = stmt
                 .query_map(params![project], |r| {
-                    let run_status: String = r.get(1)?;
                     Ok((
                         r.get::<_, String>(0)?,
-                        run_status.clone(),
+                        r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
-                        run_status == status::ACTIVE,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3005,10 +3009,23 @@ impl Workflows {
                 return;
             }
         };
-        for (run_id, _, work, run_open) in pairs {
-            if run_open {
+        for (run_id, run_status, work, outcome_code) in pairs {
+            if run_status == status::ACTIVE {
                 if let Err(e) = self.requirements_cancel_run(&run_id, "work", false) {
                     tracing::warn!(run_id, error = %e, "requirements cancel failed");
+                }
+            } else if run_status == status::HALTED
+                && outcome_code.as_deref() == Some("workflow_not_available")
+            {
+                if let Ok(row) = self.read(|c| store::load(c, &run_id)) {
+                    let err = WorkflowError::coded(
+                        tamma_core::ErrorCode::InvalidRequest,
+                        crate::inputs::WORKFLOW_NOT_AVAILABLE,
+                        crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE,
+                    );
+                    if let Err(e) = self.stop_work_run(&row, &err) {
+                        tracing::warn!(run_id, work, error = %e, "failed to stop parent work for held requirements run");
+                    }
                 }
             } else {
                 self.requirements_after(WorkAfter::Cancel(

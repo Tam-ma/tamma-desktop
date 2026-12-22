@@ -14154,4 +14154,102 @@ fn workflow_not_available_halts_devrun_without_retrying_on_resume() {
             "devruns_resume must not retry a WORKFLOW.NOT_AVAILABLE {kind:?} run"
         );
     }
+
+    // Parent Orchestrator-owned work run: a held coding devrun must fail the parent work run
+    // immediately (1 start call, 0 `/c1` auto-continuations, 1 plain thread note, must_ask wake).
+    {
+        use tamma_workflows::documents::DocumentTypeKey::Review;
+        let f = fx();
+        let wf = open_completable(&f);
+        let held = Arc::new(HeldDevBrain {
+            kind: Kind::Coding,
+            starts: AtomicUsize::new(0),
+        });
+        wf.set_dev_brain(held.clone());
+        f.h.agent.push(
+            Review,
+            Scripted::Review {
+                verdict: "approve".into(),
+                issues: vec![],
+            },
+        );
+        let started = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "ISSUE-HELD-1",
+                    "project_id": "proj",
+                    "repo_path": f.repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "title": "Add greeting",
+                    "brief": "Add greeting",
+                }),
+                "orc:proj:orc-test",
+            )
+            .unwrap();
+        let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+        let st = status(&wf, &work_id);
+        assert_eq!(st["status"], "failed", "{st}");
+        assert_eq!(
+            held.starts.load(Ordering::SeqCst),
+            1,
+            "parent work run must not auto-continue a held devrun"
+        );
+        let coding_runs: Vec<Value> = devruns(&wf)
+            .into_iter()
+            .filter(|r| r["kind"] == "coding")
+            .collect();
+        assert_eq!(
+            coding_runs.len(),
+            1,
+            "no /c1 continuation devrun may be created: {coding_runs:?}"
+        );
+        assert_eq!(coding_runs[0]["status"], "halted");
+        assert_eq!(coding_runs[0]["outcome_code"], "workflow_not_available");
+
+        let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+        let notes: Vec<String> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT body FROM orc_messages
+                     WHERE project_id = 'proj' AND channel = 'chat' ORDER BY seq",
+                )
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .filter_map(|raw| {
+                    let v: Value = serde_json::from_str(&raw.ok()?).ok()?;
+                    let text = v["text"].as_str()?.to_owned();
+                    text.contains("not available yet").then_some(text)
+                })
+                .collect()
+        };
+        assert_eq!(
+            notes,
+            vec!["This flow is not available yet.".to_owned()],
+            "expected exactly one plain note in the thread: {notes:?}"
+        );
+
+        let wakes: Vec<Value> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT body FROM orc_messages
+                     WHERE project_id = 'proj' AND channel = 'trigger' AND kind = 'run.failed' ORDER BY seq",
+                )
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|raw| serde_json::from_str(&raw.unwrap()).unwrap())
+                .collect()
+        };
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert_eq!(wakes[0]["must_ask"], true, "{wakes:?}");
+        assert!(
+            wakes[0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Do not resume or start it again"),
+            "{wakes:?}"
+        );
+    }
 }

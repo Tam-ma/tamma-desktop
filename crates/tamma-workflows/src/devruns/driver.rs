@@ -1392,7 +1392,12 @@ impl Workflows {
         if row.status == status::HALTED
             && matches!(
                 row.outcome_code.as_deref(),
-                Some("step_lost" | "run_token_rejected" | "protocol_error")
+                Some(
+                    "step_lost"
+                        | "run_token_rejected"
+                        | "protocol_error"
+                        | "workflow_not_available"
+                )
             )
         {
             return Err(WorkflowError::coded(
@@ -6549,12 +6554,19 @@ impl Workflows {
                         let ty = if cancelled { "DEVRUN.RUN.CANCELLED" } else { "DEVRUN.RUN.HALTED" };
                         devrun_event(tx, ty, &row, json!({"code": code}))?;
                         if !cancelled {
-                            let note = if code == "workflow_not_available" {
-                                crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE
-                            } else {
-                                "The run stopped before it finished."
-                            };
-                            thread_note(tx, &row, note, &now)?;
+                            let parent_will_stop = code == "workflow_not_available"
+                                && row.work_workflow_id.as_deref().is_some_and(|id| {
+                                    crate::engine::load_workflow(tx, id)
+                                        .is_ok_and(|w| crate::orc::orc_run(&w))
+                                });
+                            if !parent_will_stop {
+                                let note = if code == "workflow_not_available" {
+                                    crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE
+                                } else {
+                                    "The run stopped before it finished."
+                                };
+                                thread_note(tx, &row, note, &now)?;
+                            }
                         }
                         after = wake;
                     }
