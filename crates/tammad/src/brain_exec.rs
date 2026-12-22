@@ -1555,9 +1555,13 @@ impl ExactCallExecutor for DaemonExecutor {
                 status_str,
                 outcome.note.as_deref(),
             ) {
-                // Fail closed if step execution evidence cannot be persisted.
+                // Fail closed if a succeeding step's execution evidence cannot be persisted,
+                // while preserving an already-blocked or already-failed outcome (never
+                // downgrading a governance refusal into a retryable failure).
                 tracing::warn!(error = %e, "could not persist cloud step outcome");
-                outcome = CallOutcome::failed("step.failed");
+                if outcome.status == CallStatus::Succeeded {
+                    outcome = CallOutcome::failed("step.failed");
+                }
             }
         }
         // A delivery action reported `denied` leaves the review standing: the run's fallback
