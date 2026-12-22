@@ -233,6 +233,7 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
         review_vote: None,
         output_schema: None,
         labels: Vec::new(),
+        reads_stages: Vec::new(),
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -942,6 +943,7 @@ print(json.dumps({
             review_vote: None,
             output_schema: None,
             labels: Vec::new(),
+            reads_stages: Vec::new(),
         };
         let mut delivery = Delivery::default();
         let (outcome, gated) = tokio::task::block_in_place(|| {

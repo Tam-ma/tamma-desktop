@@ -142,6 +142,7 @@ impl std::fmt::Display for FlowVersion {
 
 /// What a definition needs to run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Requires {
     /// The lowest engine API version, written `>=N`.
     pub engine: EngineAtLeast,
@@ -348,6 +349,13 @@ triggers! {
     CHAT_REQUEST = "chat-request", "A status question was asked in chat", since 2;
     /// Desktop's Overview asks for the project's status. #967b fires it (engine 2).
     OVERVIEW_REQUEST = "overview-request", "The project overview asked for status", since 2;
+    /// `load.leftovers`, or the gate holding a heavy step, starts the stop flow.
+    LOAD_LEFTOVERS = "load-leftovers", "A machine load check found leftover processes", since 2;
+    /// The gate holds a heavy step. Only in `load.leftovers`'s `stop_on`: the gate then starts
+    /// the stop flow for the asking project's leftovers, once per hold.
+    HEAVY_HOLD = "heavy-hold", "A heavy step was held by the load gate", since 2;
+    /// A person asks how busy the computer is, in chat or from the status bar.
+    STATUS_REQUEST = "status-request", "The person asked for machine status", since 2;
 }
 
 impl Trigger {
@@ -398,6 +406,10 @@ pub const PRIMITIVES: &[Primitive] = &[
     crate::status_answer::RECONCILE,
     crate::status_answer::ANSWER,
     crate::status_answer::FIX_STALE,
+    crate::machine::READ,
+    crate::machine::JUDGE,
+    crate::machine::LEFTOVERS,
+    crate::machine::REPORT,
 ];
 
 const FIND: Primitive = Primitive {
@@ -566,7 +578,7 @@ impl Loaded {
     }
 
     /// Why there is no flow `id`, as a start answers it.
-    fn absent(&self, id: &str) -> &'static str {
+    pub(crate) fn absent(&self, id: &str) -> &'static str {
         if self.downloading.contains(id) {
             DOWNLOADING
         } else if self.no_index {
@@ -671,7 +683,48 @@ pub fn load_dir(dir: &Path) -> Loaded {
             }
         }
     }
+    refuse_cycles(&mut loaded);
     loaded
+}
+
+/// Sets aside each flow whose `load.leftovers` start leads, through other loaded flows, back
+/// to itself: flows that start each other would never end. (A flow starting itself is refused
+/// by its own check.)
+pub(crate) fn refuse_cycles(loaded: &mut Loaded) {
+    let starts: Vec<(String, String)> = loaded
+        .flows
+        .iter()
+        .filter_map(|f| crate::machine::leftovers_flow(f).map(|to| (f.id.clone(), to)))
+        .collect();
+    let leads_back = |id: &str| {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut next: Vec<&str> = vec![id];
+        while let Some(at) = next.pop() {
+            for (_, to) in starts.iter().filter(|(from, _)| from == at) {
+                if to == id {
+                    return true;
+                }
+                if seen.insert(to.as_str()) {
+                    next.push(to);
+                }
+            }
+        }
+        false
+    };
+    for flow in std::mem::take(&mut loaded.flows) {
+        match crate::machine::leftovers_flow(&flow) {
+            Some(to) if leads_back(&flow.id) => loaded.broken.push(Broken {
+                reason: format!(
+                    "load.leftovers starts {to}, which leads back to {}: the flows start each \
+                     other in a cycle",
+                    flow.id
+                ),
+                version: Some(flow.version.to_string()),
+                id: flow.id,
+            }),
+            _ => loaded.flows.push(flow),
+        }
+    }
 }
 
 /// Loads `files` (`(id, definition)`), checking each one; a bad one is set aside with its
@@ -699,6 +752,7 @@ pub fn load_for_engine(files: &[(&str, &str)], engine: u32) -> Loaded {
             }),
         }
     }
+    refuse_cycles(&mut loaded);
     loaded
 }
 
@@ -768,7 +822,7 @@ fn steps_fit(flow: &SharedFlow, doc: &Value) -> std::result::Result<(), String> 
     for stage in stages {
         let stage_id = stage["stage_id"].as_str().expect(read);
         let action = stage["action"].as_str().expect(read);
-        let (at, p) = check_params(runs, action, &stage["params"])
+        let (at, p) = check_params(flow.runs, action, &stage["params"])
             .map_err(|e| format!("step {stage_id}: {e}"))?;
         in_the_matrix(p).map_err(|e| format!("step {stage_id}: {e}"))?;
         if !named.insert(p.id) {
@@ -808,6 +862,7 @@ fn steps_fit(flow: &SharedFlow, doc: &Value) -> std::result::Result<(), String> 
             ));
         }
     }
+    crate::machine::check_leftovers(flow)?;
     if runs == Runs::Inline {
         if let Some(missing) = WORKTREE_PRIMITIVES.iter().find(|p| !named.contains(p.id)) {
             return Err(format!("the flow has no {} step", missing.id));
@@ -819,7 +874,7 @@ fn steps_fit(flow: &SharedFlow, doc: &Value) -> std::result::Result<(), String> 
 /// Whether `params` are what the primitive `action` takes, in a flow that runs as `runs`. A
 /// worktree primitive runs only inside a checkout (an inline flow); the others only in a run.
 /// Gives the primitive and the step's place in its flow: a flow's steps run in this order
-/// (find, record, report; list, stop, report; classify, gather, reconcile, answer, fix_stale; status, reuse, create).
+/// (find, record, report; list, stop, report; classify, gather, reconcile, answer, fix_stale; read, judge or leftovers, report; status, reuse, create).
 fn check_params(runs: Runs, action: &str, params: &Value) -> Result<(usize, &'static Primitive)> {
     use crate::status_answer as st;
     use crate::worktree_flow as wt;
@@ -859,6 +914,19 @@ fn check_params(runs: Runs, action: &str, params: &Value) -> Result<(usize, &'st
             .map(|()| (3, &st::ANSWER)),
         (Runs::Workflow, "status.fix_stale") => {
             params_of::<st::NoParams>(action, params).map(|_| (4, &st::FIX_STALE))
+        }
+        (Runs::Workflow, "load.read") => params_of::<crate::machine::ReadParams>(action, params)
+            .map(|_| (0, &crate::machine::READ)),
+        // A judgement and a stop of leftovers both read the reading: either may come first.
+        (Runs::Workflow, "load.judge") => params_of::<crate::machine::JudgeParams>(action, params)
+            .map(|_| (1, &crate::machine::JUDGE)),
+        (Runs::Workflow, "load.leftovers") => {
+            params_of::<crate::machine::LeftoverParams>(action, params)
+                .map(|_| (1, &crate::machine::LEFTOVERS))
+        }
+        (Runs::Workflow, "load.report") => {
+            params_of::<crate::machine::ReportParams>(action, params)
+                .map(|_| (2, &crate::machine::REPORT))
         }
         (Runs::Inline, "worktree.status") => {
             params_of::<wt::StatusParams>(action, params).map(|_| (0, &WORKTREE_PRIMITIVES[0]))
@@ -1067,6 +1135,19 @@ impl Workflows {
                 &output_of(wf, "processes.list"),
                 &output_of(wf, "processes.stop"),
             ),
+            "load.read" => self.load_read(wf, &params_of(action, params)?),
+            "load.judge" => {
+                self.load_judge(&output_of(wf, "load.read"), &params_of(action, params)?)
+            }
+            "load.leftovers" => self.load_leftovers(wf, &stamp(wf), &params_of(action, params)?),
+            "load.report" => self.load_report(
+                wf,
+                stage_id,
+                &stamp(wf),
+                &output_of(wf, "load.read"),
+                &output_of(wf, "load.judge"),
+                &output_of(wf, "load.leftovers"),
+            ),
             "repos.report" => self.repos_report(wf, stage_id),
             "status.classify" => self.status_classify(wf, stage_id),
             "status.gather" => self.status_gather(wf, params_of(action, params)?),
@@ -1254,22 +1335,23 @@ impl Workflows {
     /// ships none, so until the host provides them every start says the flow is unavailable.
     /// Flows that come after [`Self::recover`] also start what it could not: the stop of what
     /// ended runs left, once.
-    pub fn set_shared_flows(&self, flows: Loaded) {
+    pub fn set_shared_flows(&self, mut flows: Loaded) {
+        refuse_cycles(&mut flows);
         *crate::service::lock(&self.shared_flows) = Arc::new(flows);
         self.stop_left_processes_when_provided();
     }
 
-    /// Records that the engine would have started `flow_id` and no definition of it is
-    /// provided (`reason` is one of [`Loaded::absent`]'s values).
+    /// Records that the engine would have used `flow_id`, and why it cannot (`reason`: one of
+    /// [`Loaded::absent`]'s values, or why a referenced stop flow could not be used).
     pub(crate) fn say_flow_unavailable(
         &self,
         flow_id: &str,
-        project_id: &str,
+        project_id: Option<&str>,
         trigger: &str,
         reason: &str,
     ) -> Result<()> {
         self.tx(|tx| {
-            ev(
+            let mut e = ev(
                 UNAVAILABLE_EVENT,
                 json!({
                     "flowId": flow_id,
@@ -1277,9 +1359,12 @@ impl Workflows {
                     "trigger": trigger,
                     "reason": reason,
                 }),
-            )
-            .tag("projectId", project_id)
-            .emit(tx)
+            );
+            // A machine-wide flow (no project) is tagged with none.
+            if let Some(project) = project_id {
+                e = e.tag("projectId", project);
+            }
+            e.emit(tx)
         })
     }
 

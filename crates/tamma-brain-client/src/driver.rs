@@ -83,6 +83,10 @@ impl std::fmt::Debug for Artifact {
     }
 }
 
+/// The note of a call that did not run because Tamma is stopping: the step runs again after
+/// the restart, so the driver sends no receipt for it and the run stops as at any shutdown.
+pub const STOPPING: &str = "daemon.stopping";
+
 /// What one executed call reports back.
 #[derive(Debug, Default)]
 pub struct CallOutcome {
@@ -325,6 +329,8 @@ pub enum RunOutcome {
         code: String,
     },
     Cancelled,
+    /// A step did not run because Tamma is stopping: left as at a hard stop.
+    Interrupted,
     Failed {
         code: String,
     },
@@ -337,6 +343,7 @@ impl RunOutcome {
             RunOutcome::Escalated { .. } => status::ESCALATED,
             RunOutcome::Halted { .. } => status::HALTED,
             RunOutcome::Cancelled => status::CANCELLED,
+            RunOutcome::Interrupted => status::INTERRUPTED,
             RunOutcome::Failed { .. } => status::FAILED,
         }
     }
@@ -364,6 +371,7 @@ impl Default for RetryPolicy {
 pub fn status_for_error(e: &BrainClientError) -> &'static str {
     match (e, e.code()) {
         (BrainClientError::Cancelled, _) => status::CANCELLED,
+        (BrainClientError::Stopping, _) => status::INTERRUPTED,
         (_, Some(ErrorCode::EntitlementTammaAiRequired)) => status::ENTITLEMENT_REQUIRED,
         (_, Some(ErrorCode::WorkflowVersionRetired)) => status::RETIRED,
         (_, Some(ErrorCode::CellUnavailable)) => status::SUSPENDED,
@@ -746,10 +754,10 @@ impl RemoteRunDriver {
                         },
                     );
                     tracing::debug!(run_id = %run_id, error_code = %code, "brain run stopped");
-                    if matches!(e, BrainClientError::Cancelled) {
-                        RunOutcome::Cancelled
-                    } else {
-                        RunOutcome::Failed { code }
+                    match e {
+                        BrainClientError::Cancelled => RunOutcome::Cancelled,
+                        BrainClientError::Stopping => RunOutcome::Interrupted,
+                        _ => RunOutcome::Failed { code },
                     }
                 }
             }
@@ -984,6 +992,7 @@ impl RemoteRunDriver {
                 RunOutcome::Escalated { run_token, .. } => (ChildOutcome::Escalated, run_token),
                 RunOutcome::Halted { run_token, .. } => (ChildOutcome::Halted, run_token),
                 RunOutcome::Cancelled => return Err(BrainClientError::Cancelled),
+                RunOutcome::Interrupted => return Err(BrainClientError::Stopping),
                 RunOutcome::Failed { code } => {
                     if code == BrainClientError::RestrictionsUnenforced.stable_code() {
                         return Err(BrainClientError::RestrictionsUnenforced);
@@ -1109,6 +1118,8 @@ impl RemoteRunDriver {
                 })
             };
             let unsupported = has_outcome_note("provider_turn.restrictions_unenforced");
+            // A call that did not run because Tamma is stopping: no receipt, as at a cancel.
+            let stopping = outcomes.iter().any(|o| o.note.as_deref() == Some(STOPPING));
             let no_workspace = has_outcome_note("provider_turn.no_workspace")
                 || has_outcome_note("verify_gate.no_workspace")
                 || has_outcome_note("git_action.no_workspace");
@@ -1125,13 +1136,23 @@ impl RemoteRunDriver {
             if is_sync && receipt.changed.is_none() {
                 receipt.changed = Some(false);
             }
-            (receipt, unsupported, no_workspace, cancel.is_cancelled())
+            (
+                receipt,
+                unsupported,
+                no_workspace,
+                cancel.is_cancelled(),
+                stopping,
+            )
         });
-        let (receipt, unsupported, no_workspace, cancelled) = task
+        let (receipt, unsupported, no_workspace, cancelled, stopping) = task
             .await
             .map_err(|_| BrainClientError::Local("step executor task failed".into()))?;
         if cancelled {
             return Err(BrainClientError::Cancelled);
+        }
+        // No receipt, as at a cancel; but the run is left as a hard stop leaves it.
+        if stopping {
+            return Err(BrainClientError::Stopping);
         }
         Ok((receipt, unsupported, no_workspace))
     }

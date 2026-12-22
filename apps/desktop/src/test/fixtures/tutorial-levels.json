@@ -367,6 +367,12 @@
       "locked": false
     },
     {
+      "about": "Read how busy this computer is: CPU load, memory, free disk on Tamma's volume and the project's, and the busiest processes, each tied to the Tamma run that started it or marked not Tamma's.",
+      "id": "machine.load.read",
+      "level": 0,
+      "locked": false
+    },
+    {
       "about": "Cancel one of the project's watchers or wake-ups.",
       "id": "watch.cancel",
       "level": 25,

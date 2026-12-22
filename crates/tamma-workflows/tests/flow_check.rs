@@ -649,7 +649,8 @@ fn an_unknown_triggers_outcomes_are_not_looked_at_so_its_name_is_never_shown() {
 #[test]
 fn a_well_formed_trigger_nothing_fires_is_refused_by_both() {
     let known = "one of project-added, project-opened, person-request, workflow-checkout, \
-                 thread-checkout, run-ended, chat-request, overview-request";
+                 thread-checkout, run-ended, chat-request, overview-request, load-leftovers, \
+                 heavy-hold, status-request";
     for name in ["project-opend", "future-trigger"] {
         let mut bad = sample("sample.one", "1.0.0");
         bad["triggers"] = json!({"person-request": {}, name: {}});
@@ -683,7 +684,10 @@ fn a_well_formed_trigger_nothing_fires_is_refused_by_both() {
             "thread-checkout",
             "run-ended",
             "chat-request",
-            "overview-request"
+            "overview-request",
+            "load-leftovers",
+            "heavy-hold",
+            "status-request"
         ]
     );
 }

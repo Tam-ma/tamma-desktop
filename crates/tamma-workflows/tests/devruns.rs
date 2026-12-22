@@ -3000,6 +3000,102 @@ fn a_turn_ended_by_the_shutdown_is_not_counted_or_run_again_until_the_restart() 
     assert_ne!(get(&wf, &id)["stage"], "design");
 }
 
+/// #966 review: a test run the load gate turned away because Tamma is shutting down is not
+/// a failed or skipped step: the run stays as it is, nothing is recorded, and the step runs
+/// after the restart.
+#[test]
+fn a_step_the_gate_turned_away_at_shutdown_runs_after_the_restart() {
+    let f = fx();
+    let wf = f.open();
+    wf.set_load_gate(Arc::new(CalmMachine));
+    wf.close_load_gate();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after red
+    let id = start_coding(&f, &wf);
+    assert_eq!(wf.devrun_drive(&id).unwrap(), "active");
+    assert!(
+        f.runner.calls.lock().unwrap().is_empty(),
+        "the gate let a test run in"
+    );
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert!(
+        !r.to_string().contains("shutting down"),
+        "the refusal was recorded: {r}"
+    );
+    drop(wf);
+
+    let wf = f.open();
+    wf.devruns_resume(json!({})).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert!(!f.runner.calls.lock().unwrap().is_empty());
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    // Counted from the runs after the restart: 2 of 6 failed after red.
+    assert_eq!(r["summary"]["tests_written"], 2, "{r}");
+}
+
+/// The run stopped by the shutdown inside a test run the gate turned away: `active`, no test
+/// run after the one the gate closed on, and nothing measured for `stage`.
+fn left_for_the_restart(f: &Fx, wf: &Workflows, id: &str, machine: &ClosingMachine, ran: usize) {
+    assert_eq!(wf.devrun_drive(id).unwrap(), "active");
+    machine.disarm();
+    assert_eq!(machine.reads(), ran + 1, "the gate read for one more step");
+    assert_eq!(
+        f.runner.calls.lock().unwrap().len(),
+        ran,
+        "a test run went on"
+    );
+    let r = get(wf, id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert!(
+        !r.to_string().contains("shutting"),
+        "the refusal was recorded: {r}"
+    );
+}
+
+/// #966 review: the re-run at baseline the gate turned away at shutdown skips nothing: red is
+/// not measured without it, and the step runs after the restart.
+#[test]
+fn a_baseline_rerun_the_gate_turned_away_at_shutdown_is_not_skipped() {
+    let f = fx();
+    let wf = f.open();
+    script_old_test_failing_at_baseline(&f);
+    // Before red, red, then the re-run: the gate closes on the third.
+    let machine = ClosingMachine::install(&wf, 3);
+    let id = start_coding(&f, &wf);
+    left_for_the_restart(&f, &wf, &id, &machine, 2);
+    let red: Vec<Value> =
+        f.h.events_of("DEVRUN.TESTS.MEASURED")
+            .into_iter()
+            .filter(|e| e["measuredStage"] == coding::RED)
+            .collect();
+    assert!(
+        red.is_empty(),
+        "red was measured without the re-run: {red:?}"
+    );
+}
+
+/// #966 review: the base verification the gate turned away at shutdown is not one that could
+/// not run: the updated test is kept as green left it, and the check runs after the restart.
+#[test]
+fn a_base_verification_the_gate_turned_away_at_shutdown_keeps_the_change() {
+    let f = fx();
+    let spec = script_ics_contract_change(&f);
+    let wf = f.open();
+    // Before red, red, green, then the base verification: the gate closes on the fourth.
+    let machine = ClosingMachine::install(&wf, 4);
+    let id = wf.devrun_start(&spec).unwrap();
+    left_for_the_restart(&f, &wf, &id, &machine, 3);
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        ICS_UPDATED,
+        "the updated test was put back to base"
+    );
+}
+
 #[test]
 fn no_step_starts_once_tamma_is_stopping() {
     let f = fx();
@@ -4894,12 +4990,9 @@ fn a_program_that_cannot_be_installed_is_asked_about_once() {
 /// Red's run names a failing test red did not declare: Tamma reads it as an old test red broke.
 const RED_BROKE_OLD: &str = "failures:\n    greet_test::greets\n    greet_test::greets_twice\n    totals::existing_total\n\ntest result: FAILED. 3 passed; 3 failed; 0 ignored";
 
-/// The old test red never touched fails in the re-run at baseline too (in a scratch clone of
-/// the base commit, not the run worktree): it is the environment's, and red is not refused.
-#[test]
-fn an_old_test_failing_at_baseline_too_is_the_environment_s_not_red_s() {
-    let f = fx();
-    let wf = f.open();
+/// Red breaks an old test it never touched; the third test run, the re-run at baseline, fails
+/// it too.
+fn script_old_test_failing_at_baseline(f: &Fx) {
     design_ok(&f.agent);
     f.agent.on_with_files(
         Kind::Coding,
@@ -4913,6 +5006,15 @@ fn an_old_test_failing_at_baseline_too_is_the_environment_s_not_red_s() {
         101,
         "failures:\n    totals::existing_total\n\ntest result: FAILED. 3 passed; 1 failed; 0 ignored",
     );
+}
+
+/// The old test red never touched fails in the re-run at baseline too (in a scratch clone of
+/// the base commit, not the run worktree): it is the environment's, and red is not refused.
+#[test]
+fn an_old_test_failing_at_baseline_too_is_the_environment_s_not_red_s() {
+    let f = fx();
+    let wf = f.open();
+    script_old_test_failing_at_baseline(&f);
     let id = wf
         .devrun_start(&start_spec(
             &f,
@@ -8822,11 +8924,14 @@ fn remote_green_keeps_reasoned_red_fix_across_failed_attempt() {
     );
 }
 
-#[test]
-fn requested_behaviour_change_updates_existing_test_via_red_review_and_records_approval() {
-    let f = fx();
+/// The ICS contract change: red adds a failing test, green updates the existing tracked
+/// `tests/ics.test.js` citing AC-5, and the base verification (the fourth test run) shows the
+/// updated test fails on the base implementation.
+const ICS_UPDATED: &str = "test('ics_title', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+
+fn script_ics_contract_change(f: &Fx) -> DevStart {
     const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
-    const UPDATED_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const UPDATED_ICS: &str = ICS_UPDATED;
     const NEW_RED: &str =
         "test('ac5_escape_semicolons', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
     std::fs::create_dir_all(f.repo.join("tests")).unwrap();
@@ -8837,7 +8942,6 @@ fn requested_behaviour_change_updates_existing_test_via_red_review_and_records_a
         &["commit", "-q", "--no-verify", "-m", "add existing ics test"],
     );
 
-    let wf = f.open();
     const BASELINE_OUT: &str =
         "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
     const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape_semicolons ... FAILED\nfailures:\nac5_escape_semicolons\ntest result: FAILED. 1 passed; 1 failed;\n";
@@ -8904,8 +9008,17 @@ fn requested_behaviour_change_updates_existing_test_via_red_review_and_records_a
     f.runner.push(0, PASS_OUT); // refactor
     f.runner.push(0, PASS_OUT); // verify
 
-    let mut spec = coding_spec(&f);
+    let mut spec = coding_spec(f);
     spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.".into();
+    spec
+}
+
+#[test]
+fn requested_behaviour_change_updates_existing_test_via_red_review_and_records_approval() {
+    let f = fx();
+    let spec = script_ics_contract_change(&f);
+    let wf = f.open();
+    const UPDATED_ICS: &str = ICS_UPDATED;
     let id = wf.devrun_start(&spec).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);

@@ -160,6 +160,8 @@ pub struct Harness {
     pub clock: Arc<ManualClock>,
     pub faults: Arc<Faults>,
     pub events: Arc<Mutex<Vec<WorkflowEvent>>>,
+    /// Notified each time `events` gains one (see [`Harness::wait_for_events`]).
+    pub events_changed: Arc<std::sync::Condvar>,
     pub workspace: Option<Arc<tamma_git::Workspace>>,
     pub native: Option<Arc<tamma_computer_use::NativeRuntime>>,
     /// Debug and coding stage turns (`None`: implement stages keep their own loop).
@@ -183,6 +185,7 @@ impl Harness {
             clock: Arc::new(ManualClock::new(T0)),
             faults: Faults::new(),
             events: Arc::new(Mutex::new(Vec::new())),
+            events_changed: Arc::new(std::sync::Condvar::new()),
             workspace: None,
             native: None,
             dev_agent: None,
@@ -270,10 +273,12 @@ impl Harness {
     /// tutorial: a test command passed by the caller is never treated as confirmed.
     pub fn open_without_confirmed_test_commands(&self) -> Workflows {
         let events = self.events.clone();
+        let changed = self.events_changed.clone();
         let wf = Workflows::open(
             self.config(),
             Arc::new(move |e: &WorkflowEvent| {
                 events.lock().unwrap().push(e.clone());
+                changed.notify_all();
                 Ok(())
             }),
         )
@@ -288,6 +293,18 @@ impl Harness {
             .iter()
             .map(|e| e.event_type.clone())
             .collect()
+    }
+
+    /// Waits, without a timer, until the recorded events satisfy `done`; returns its value.
+    #[allow(dead_code)]
+    pub fn wait_for_events<T>(&self, done: impl Fn(&[WorkflowEvent]) -> Option<T>) -> T {
+        let mut events = self.events.lock().unwrap();
+        loop {
+            if let Some(found) = done(&events) {
+                return found;
+            }
+            events = self.events_changed.wait(events).unwrap();
+        }
     }
 
     pub fn events_of(&self, ty: &str) -> Vec<Value> {
@@ -718,10 +735,11 @@ pub fn sample_stop() -> Value {
         "requires": {"engine": ">=2"},
         "title": "Sample stop",
         "description": "A sample flow for tests.",
-        "triggers": {"run-ended": {}, "person-request": {}},
+        "triggers": {"run-ended": {}, "person-request": {}, "load-leftovers": {}},
         "stages": [
             {"kind": "action", "stage_id": "a", "action": "processes.list",
-             "params": {"kinds": ["preview", "browser", "test_runner"], "max_processes": 7}},
+             "params": {"kinds": ["preview", "browser", "test_runner"], "max_processes": 7,
+                        "kept_by_thread": ["preview"]}},
             {"kind": "action", "stage_id": "b", "action": "processes.stop",
              "params": {"grace_ms": 300, "kill_after_grace": true, "kill_confirm_ms": 400,
                         "unverifiable_max_age_ms": 7_200_000, "max_passes": 2,
@@ -729,4 +747,130 @@ pub fn sample_stop() -> Value {
             {"kind": "action", "stage_id": "c", "action": "processes.report", "params": {}}
         ]
     })
+}
+
+/// A made-up load check (the app ships no definition). Its steps are named as their actions'
+/// last part.
+#[allow(dead_code)]
+pub fn sample_check() -> Value {
+    json!({
+        "id": tamma_workflows::machine::CHECK_FLOW,
+        "version": "1.0.0",
+        "requires": {"engine": ">=2", "flows": {tamma_workflows::processes::STOP_FLOW: "^1.0"}},
+        "title": "Sample load check",
+        "description": "A sample flow for tests.",
+        "triggers": {"person-request": {}, "project-opened": {}, "status-request": {}},
+        "stages": [
+            {"kind": "action", "stage_id": "read", "action": "load.read",
+             "params": {"top_processes": 6, "volumes": ["tamma_home", "project"],
+                        "read_timeout_ms": 1_500, "cpu_window_ms": 60_000}},
+            {"kind": "action", "stage_id": "judge", "action": "load.judge",
+             "params": {
+                "max_load_per_cpu": 2.5, "max_cpu_percent": 90, "min_free_memory_mb": 700, "min_free_disk_mb": 1_500,
+                "max_heavy_steps": 5,
+                "heavy": {"test_run": {"max": 4}, "build": {"max": 3},
+                          "mutation_run": {"max": 2}, "browser": {"max": 3}},
+                "checks": {"tests": "test_run", "lint": "test_run"},
+                "queue_wait_ms": 90_000, "recheck_ms": 3_000,
+                "on_unknown": {"cpu": "proceed", "memory": "proceed", "disk": "proceed"},
+                "on_timeout": {"cpu": "proceed", "memory": "proceed", "disk": "fail",
+                               "heavy_steps": "proceed"}}},
+            {"kind": "action", "stage_id": "leftovers", "action": "load.leftovers",
+             "params": {"flow": tamma_workflows::processes::STOP_FLOW,
+                        "stop_on": ["person-request", "heavy-hold"]}},
+            {"kind": "action", "stage_id": "report", "action": "load.report", "params": {}}
+        ]
+    })
+}
+
+/// A machine the load gate reads as calm, with room on every volume it asks for.
+#[derive(Debug)]
+pub struct CalmMachine;
+
+impl tamma_workflows::machine::LoadSource for CalmMachine {
+    fn read(
+        &self,
+        volumes: &[(tamma_workflows::machine::VolumeRole, PathBuf)],
+        _processes: tamma_workflows::machine::ProcessAsk,
+    ) -> tamma_workflows::machine::LoadReading {
+        const MB: u64 = 1024 * 1024;
+        tamma_workflows::machine::LoadReading {
+            cpus: 8,
+            cpu_share: Ok(10.0),
+            load_1m: Ok(1.0),
+            memory: Ok(tamma_workflows::machine::Memory {
+                total_bytes: 16_384 * MB,
+                available_bytes: 8_192 * MB,
+            }),
+            volumes: volumes
+                .iter()
+                .map(|(role, _)| {
+                    (
+                        *role,
+                        Ok(tamma_workflows::machine::VolumeFree {
+                            free_bytes: 100_000 * MB,
+                            total_bytes: 500_000 * MB,
+                        }),
+                    )
+                })
+                .collect(),
+            busiest: Ok(Vec::new()),
+        }
+    }
+}
+
+/// A calm machine that closes the load gate, as a shutdown does, while the gate reads it for
+/// the `at`th heavy step (counted from 1): that step and every one after it are turned away.
+pub struct ClosingMachine {
+    reads: std::sync::atomic::AtomicUsize,
+    at: usize,
+    wf: Mutex<Option<Workflows>>,
+}
+
+impl std::fmt::Debug for ClosingMachine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClosingMachine")
+            .field("at", &self.at)
+            .finish()
+    }
+}
+
+impl ClosingMachine {
+    /// Installs it as `wf`'s load gate.
+    pub fn install(wf: &Workflows, at: usize) -> Arc<ClosingMachine> {
+        let machine = Arc::new(ClosingMachine {
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            at,
+            wf: Mutex::new(Some(wf.clone())),
+        });
+        wf.set_load_gate(machine.clone());
+        machine
+    }
+
+    /// Lets go of the workflows it would close (they hold it as their gate's source: kept,
+    /// the two would never be dropped, nor their database and folder).
+    pub fn disarm(&self) {
+        self.wf.lock().unwrap().take();
+    }
+
+    /// How many heavy steps the gate read for.
+    pub fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl tamma_workflows::machine::LoadSource for ClosingMachine {
+    fn read(
+        &self,
+        volumes: &[(tamma_workflows::machine::VolumeRole, PathBuf)],
+        processes: tamma_workflows::machine::ProcessAsk,
+    ) -> tamma_workflows::machine::LoadReading {
+        let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if n == self.at {
+            if let Some(wf) = self.wf.lock().unwrap().take() {
+                wf.close_load_gate();
+            }
+        }
+        tamma_workflows::machine::LoadSource::read(&CalmMachine, volumes, processes)
+    }
 }

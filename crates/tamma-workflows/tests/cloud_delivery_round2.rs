@@ -361,7 +361,7 @@ fn a_development_turn_reads_the_latest_plan_spec_and_unresolved_review_after_res
         (4, "reviewer", "review", "Handle receipts with no VAT."),
     ] {
         run.wf
-            .keep_cloud_output(&run.row, role, stage, seq, text)
+            .keep_cloud_output(&run.row, "run-1", role, stage, seq, text)
             .unwrap();
     }
     let db = rusqlite::Connection::open(run.h.config().dir.join("workflows.sqlite")).unwrap();
