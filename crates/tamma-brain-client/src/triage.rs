@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::driver::{CallOutcome, CallStatus};
-use crate::protocol::{IssueContext, ReceiptStatus, StepReceipt};
+use crate::protocol::{ActionOutcome, IssueContext, ReceiptStatus, StepReceipt};
 
 /// Brain cell workflow ID for Desktop triage (`DesktopTriagePolicy.WorkflowId`).
 pub const DESKTOP_TRIAGE_WORKFLOW_ID: &str = "desktop-triage";
@@ -47,8 +47,13 @@ pub const DESKTOP_TRIAGE_STAGES: &[&str] = &[
 ];
 
 /// Top-level `StepReceipt` fields allowed for `desktop-triage`.
-pub const ALLOWED_RECEIPT_FIELDS: &[&str] =
-    &["status", "review_approved", "triage", "executed_role"];
+pub const ALLOWED_RECEIPT_FIELDS: &[&str] = &[
+    "status",
+    "review_approved",
+    "triage",
+    "executed_role",
+    "action_outcome",
+];
 
 /// Nested `triage` fields allowed inside a `desktop-triage` receipt.
 pub const ALLOWED_TRIAGE_FIELDS: &[&str] = &[
@@ -403,6 +408,9 @@ pub fn sanitize_desktop_triage_receipt(stage_id: &str, receipt: &StepReceipt) ->
         } else {
             None
         };
+    let action_outcome = receipt
+        .action_outcome
+        .filter(|o| matches!(o, ActionOutcome::Done | ActionOutcome::Denied));
     StepReceipt {
         filed_issue: None,
         status: receipt.status,
@@ -414,7 +422,7 @@ pub fn sanitize_desktop_triage_receipt(stage_id: &str, receipt: &StepReceipt) ->
         child_summaries: Vec::new(),
         triage,
         changed: None,
-        action_outcome: None,
+        action_outcome,
         action_key: None,
         requirements: None,
         debug: None,
@@ -444,6 +452,9 @@ pub fn sanitize_desktop_triage_receipt_json(stage_id: &str, raw: &Value) -> Step
     let executed_role = obj
         .and_then(|m| m.get("executed_role"))
         .and_then(|v| serde_json::from_value::<crate::protocol::CanonicalRole>(v.clone()).ok());
+    let action_outcome = obj
+        .and_then(|m| m.get("action_outcome"))
+        .and_then(|v| serde_json::from_value::<ActionOutcome>(v.clone()).ok());
     sanitize_desktop_triage_receipt(
         stage_id,
         &StepReceipt {
@@ -457,7 +468,7 @@ pub fn sanitize_desktop_triage_receipt_json(stage_id: &str, raw: &Value) -> Step
             child_summaries: Vec::new(),
             triage,
             changed: None,
-            action_outcome: None,
+            action_outcome,
             action_key: None,
             requirements: None,
             debug: None,
@@ -895,5 +906,32 @@ mod tests {
             serde_json::to_value(&bookkeeping).unwrap(),
             json!({"status": "succeeded"})
         );
+    }
+
+    #[test]
+    fn triage_sanitizer_preserves_done_and_denied_outcomes_and_strips_needs_approval() {
+        for (raw_outcome, expected) in [
+            ("denied", Some(json!("denied"))),
+            ("done", Some(json!("done"))),
+            ("needs_approval", None),
+        ] {
+            let safe = sanitize_desktop_triage_receipt_json(
+                "triage.mark",
+                &json!({
+                    "status": "blocked",
+                    "action_outcome": raw_outcome,
+                    "action_key": "push",
+                    "notes": "tracker_action.denied"
+                }),
+            );
+            let wire = serde_json::to_value(&safe).unwrap();
+            assert_eq!(
+                wire.get("action_outcome"),
+                expected.as_ref(),
+                "{raw_outcome}"
+            );
+            assert!(wire.get("action_key").is_none(), "{wire}");
+            assert!(wire.get("notes").is_none(), "{wire}");
+        }
     }
 }

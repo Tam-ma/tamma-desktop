@@ -2343,6 +2343,18 @@ async fn tracker_action_denial_never_attributes_to_delivery_action_and_overrides
         )],
         MARKER,
     );
+    mock.set_playbook(
+        "tracker-on-triage.v2",
+        vec![(
+            "triage.mark",
+            Role::Orchestrator,
+            vec![ExactCall::TrackerAction {
+                action: "tracker.issue.label".into(),
+                params: None,
+            }],
+        )],
+        MARKER,
+    );
     let dir = tempfile::tempdir().unwrap();
     let svc = BrainService::open(config(dir.path()), Arc::new(MixedExec)).unwrap();
     svc.configure(ConfigureParams {
@@ -2356,13 +2368,17 @@ async fn tracker_action_denial_never_attributes_to_delivery_action_and_overrides
     svc.register_device(RegisterParams::default())
         .await
         .unwrap();
-    for wf in ["tracker-on-push.v2", "tracker-mixed.v2"] {
+    for wf in [
+        "tracker-on-push.v2",
+        "tracker-mixed.v2",
+        "tracker-on-triage.v2",
+    ] {
         let v = svc.run_start(start_params(wf, true)).await.unwrap();
         assert_eq!(v["status"], "completed", "{wf}: {v}");
     }
     let receipts = mock.receipts();
-    assert_eq!(receipts.len(), 2, "{receipts:?}");
-    for (idx, r) in receipts.iter().enumerate() {
+    assert_eq!(receipts.len(), 3, "{receipts:?}");
+    for (idx, r) in receipts[..2].iter().enumerate() {
         assert_eq!(
             *r,
             json!({
@@ -2373,4 +2389,14 @@ async fn tracker_action_denial_never_attributes_to_delivery_action_and_overrides
             "receipt[{idx}] must carry tracker denial with no delivery action_key"
         );
     }
+    // On a triage stage, `client.rs` runs `sanitize_desktop_triage_receipt` before posting:
+    // `notes` is stripped, `action_key` is absent, and `action_outcome: "denied"` is preserved.
+    assert_eq!(
+        receipts[2],
+        json!({
+            "status": "blocked",
+            "action_outcome": "denied"
+        }),
+        "triage stage receipt must preserve tracker denial on the wire"
+    );
 }
