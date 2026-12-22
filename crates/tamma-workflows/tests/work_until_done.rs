@@ -1144,6 +1144,7 @@ impl DevBackend for RecoveryDevBackend {
         _wait_id: &str,
         choice: &str,
         answer: Option<&str>,
+        _answered_by: Option<&str>,
         _now_ms: i64,
     ) -> Result<DevAdvance> {
         self.respond_answers
@@ -1803,6 +1804,7 @@ impl DevBackend for PersistentUnknownInstanceDevBackend {
         _wait_id: &str,
         _choice: &str,
         _answer: Option<&str>,
+        _answered_by: Option<&str>,
         _now_ms: i64,
     ) -> Result<DevAdvance> {
         unreachable!("respond not called in persistent unknown_instance test")

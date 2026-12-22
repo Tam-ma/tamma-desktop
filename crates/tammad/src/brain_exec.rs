@@ -6362,6 +6362,7 @@ mod tests {
                     "run_id": child_id,
                     "wait_id": wait_id,
                     "choice": "approve",
+                    "answered_by": "user",
                 }))
                 .unwrap(),
             )

@@ -67,7 +67,7 @@ fn late_answers_to_ended_local_runs_replay_the_stored_outcome_including_legacy_d
                 wait_secs: 60,
                 review_round_cap: tamma_workflows::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
             }
-            .respond(&token, "old-question", "proceed", None, 0)
+            .respond(&token, "old-question", "proceed", None, Some("person"), 0)
             .unwrap();
             assert!(dev.decision.is_terminal());
             assert_eq!(

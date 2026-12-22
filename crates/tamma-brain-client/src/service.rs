@@ -277,9 +277,9 @@ pub struct RunRespondParams {
     pub choice: String,
     #[serde(default)]
     pub answer: Option<String>,
-    /// `user` (default) or `auto` (answered by an automation on the person's behalf).
-    #[serde(default)]
-    pub answered_by: Option<AnsweredBy>,
+    /// Who gave the answer: `user` (a person) or `auto` (an automation). Required; never
+    /// defaults to `user`.
+    pub answered_by: AnsweredBy,
 }
 
 impl std::fmt::Debug for RunRespondParams {
@@ -1890,7 +1890,7 @@ impl BrainService {
                 limits::MAX_ANSWER_CHARS
             )));
         }
-        let answered_by = p.answered_by.unwrap_or(AnsweredBy::User);
+        let answered_by = p.answered_by;
         self.waits
             .answer(
                 &p.run_id,

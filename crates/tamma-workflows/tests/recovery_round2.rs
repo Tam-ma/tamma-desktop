@@ -444,7 +444,7 @@ fn unreadable_local_checkpoints_report_a_store_error_for_every_incoming_operatio
                 )
                 .unwrap_err(),
             policy
-                .respond(token, "wait", "answer", None, 0)
+                .respond(token, "wait", "answer", None, Some("person"), 0)
                 .unwrap_err(),
             policy.cancel(token).unwrap_err(),
         ] {

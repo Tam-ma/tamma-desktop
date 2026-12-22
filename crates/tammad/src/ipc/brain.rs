@@ -13,7 +13,7 @@
 //! | `brain.run.start` | Server-side `workflow_id` + issue context only (no custom workflows), plus `person: false` when nobody can answer a card |
 //! | `brain.run.status` / `list` / `cancel` | Opaque run metadata (never directive content) |
 //! | `brain.run.pending` | `{ run_id }`: questions / approvals the run (or a child) waits on |
-//! | `brain.run.respond` | `{ run_id, wait_id, choice, answer?, answered_by? }`: answer one (sent to `/v1/workflows/respond` only) |
+//! | `brain.run.respond` | `{ run_id, wait_id, choice, answered_by, answer? }`: answer one (sent to `/v1/workflows/respond` only) |
 //! | `brain.run.events` | `{ run_id, after_seq? }`: the run's ids-only events from the Brain |
 //! | `brain.github.status` | Tamma Desktop GitHub App: connected, bound repos, last update, problem |
 //! | `brain.github.connect.start` / `status` / `cancel` | Browser install; the ticket comes back to a loopback port |

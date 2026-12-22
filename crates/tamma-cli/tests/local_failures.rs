@@ -150,6 +150,8 @@ async fn unreadable_answer_inputs_and_invalid_cursors_return_usage_errors() {
                 "run",
                 "wait",
                 "yes",
+                "--answered-by",
+                "user",
                 "--answer-file",
                 home.path().to_str().unwrap(),
             ],
@@ -173,6 +175,8 @@ async fn unreadable_answer_inputs_and_invalid_cursors_return_usage_errors() {
                 "run",
                 "wait",
                 "yes",
+                "--answered-by",
+                "user",
                 "--answer-stdin",
             ],
         );
