@@ -21,7 +21,20 @@ async fn adding_a_project_fires_the_project_added_trigger() {
         "title": "Sample",
         "description": "A made-up flow for a test.",
         "triggers": {trigger::PROJECT_ADDED: {}},
-        "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}],
+        "stages": [{
+            "kind": "action",
+            "stage_id": "find",
+            "action": "repos.find",
+            "params": {
+                "roots": ["."],
+                "max_depth": 1,
+                "skip": [],
+                "skip_case": "platform",
+                "descend_into_repos": false,
+                "max_entries": 10,
+                "deadline_ms": 100
+            }
+        }],
     });
     let loaded = shared_flows::load(&[(REPOS_DISCOVER, &sample.to_string())]);
     assert!(loaded.broken.is_empty(), "{:?}", loaded.broken);

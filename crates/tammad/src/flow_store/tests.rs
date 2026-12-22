@@ -180,7 +180,20 @@ impl Publisher {
                 "id": ONE, "version": version, "requires": {"engine": ">=1"},
                 "title": "Sample", "description": "A made-up flow for a test.",
                 "triggers": {"person-request": {}},
-                "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}],
+                "stages": [{
+                    "kind": "action",
+                    "stage_id": "find",
+                    "action": "repos.find",
+                    "params": {
+                        "roots": ["."],
+                        "max_depth": 1,
+                        "skip": [],
+                        "skip_case": "platform",
+                        "descend_into_repos": false,
+                        "max_entries": 10,
+                        "deadline_ms": 100
+                    }
+                }],
             });
             let bytes = serde_json::to_vec(&doc).unwrap();
             let path = format!("flows/{ONE}/{version}.json");

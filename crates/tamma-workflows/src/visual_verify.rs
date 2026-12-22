@@ -1085,16 +1085,24 @@ pub struct PreviewProcessGuard {
     child: Child,
     pid: u32,
     _pid_guard: tamma_core::agent_pids::AgentPidGuard,
+    /// Its record for the run: dropped after the group is ended, which closes it. A record
+    /// left open (a crash) is what `project.processes.stop` stops.
+    _recorded: tamma_core::long_lived::Recorded,
 }
 
 impl PreviewProcessGuard {
-    fn new(child: Child, agent_pids: &tamma_core::agent_pids::AgentPidRegistry) -> Self {
+    fn new(
+        child: Child,
+        agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+        recorded: tamma_core::long_lived::Recorded,
+    ) -> Self {
         let pid = child.id();
         let _pid_guard = agent_pids.register(pid);
         PreviewProcessGuard {
             child,
             pid,
             _pid_guard,
+            _recorded: recorded,
         }
     }
 
@@ -10330,13 +10338,15 @@ fn start_preview_command_with_probe(
         cmd.env("HOST", "127.0.0.1");
     }
     cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
-    let child = cmd
-        .spawn_retrying()
+    // Recorded for the run right after it starts (`project.processes.stop` finds it by its id
+    // and start time if a crash leaves it running).
+    let (child, recorded) = cmd
+        .spawn_retrying_long_lived(tamma_core::long_lived::LongLived::Preview)
         .map_err(|e| format!("failed to start preview_command: {e}"))?;
 
     // Wrap immediately in PreviewProcessGuard so the PID is registered in `agent_pids` before
     // any further work and any early return/timeout kills the whole group and unregisters it.
-    let mut guard = PreviewProcessGuard::new(child, agent_pids);
+    let mut guard = PreviewProcessGuard::new(child, agent_pids, recorded);
     let anchor = tamma_providers::run_ports::ProcessAnchor::capture_with(guard.pid(), probe);
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();

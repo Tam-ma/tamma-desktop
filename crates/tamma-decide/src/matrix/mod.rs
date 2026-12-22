@@ -1031,7 +1031,7 @@ mod tests {
     fn shipped_matrix_loads_and_validates_cleanly() {
         let m = shipped_matrix();
         assert_eq!(m.schema, EXPECTED_SCHEMA);
-        assert_eq!(m.version, 5);
+        assert_eq!(m.version, 6);
         assert_eq!(m.dial.min, 0);
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
@@ -1041,8 +1041,9 @@ mod tests {
         // `mcp.server.start`) + `orc.resolve.ambiguity`; 347 with the repository discovery
         // primitives `project.repos.find` and `project.repos.record`; 348 with the worktree
         // flow's read `worktree.status`; 369 with the 21 flow decision/action keys (including
-        // `git.history.rewrite`).
-        assert_eq!(m.actions.len(), 369);
+        // `git.history.rewrite`); 371 with the process stop primitives
+        // `project.processes.list` and `process.stop.recorded`.
+        assert_eq!(m.actions.len(), 371);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 

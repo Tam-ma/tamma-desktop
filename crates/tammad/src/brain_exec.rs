@@ -722,6 +722,17 @@ Return a JSON object with:
         }
     }
 
+    /// Runs `f` with every long-lived program it starts recorded for this step's run, so a
+    /// check left running after the run ends is stopped with the rest (#958).
+    fn for_run<T>(&self, f: impl FnOnce() -> T) -> T {
+        match (self.workflows.upgrade(), &self.workflow) {
+            (Some(w), Some(wf)) => {
+                tamma_core::long_lived::recording(w.run_recorder(&wf.workflow_id), f)
+            }
+            _ => f(),
+        }
+    }
+
     fn verify_gate(
         &self,
         ctx: &StepContext<'_>,
@@ -875,15 +886,17 @@ Return a JSON object with:
                 ran = true;
                 match (confinement, &sandbox, &scratch) {
                     (CheckConfinement::Sandboxed, Some(sandbox), Some(scratch)) => {
-                        match run_check_confined(
-                            sandbox,
-                            scratch,
-                            local_servers,
-                            root,
-                            &argv,
-                            ctx,
-                            &self.agent_pids,
-                        ) {
+                        match self.for_run(|| {
+                            run_check_confined(
+                                sandbox,
+                                scratch,
+                                local_servers,
+                                root,
+                                &argv,
+                                ctx,
+                                &self.agent_pids,
+                            )
+                        }) {
                             Ok(output) => break output,
                             // It never started: asked again as the same command unconfirmed
                             // (`shell.run.local`), and run only if that is allowed. Never run
@@ -899,7 +912,7 @@ Return a JSON object with:
                     }
                     // No sandbox on this host (gated as above), or the sandbox failed and the
                     // check was allowed as an unconfirmed command.
-                    _ => break run_bounded(root, &argv, ctx, &self.agent_pids),
+                    _ => break self.for_run(|| run_bounded(root, &argv, ctx, &self.agent_pids)),
                 }
             };
             let passed = output.passed();

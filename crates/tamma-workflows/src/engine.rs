@@ -3728,6 +3728,9 @@ impl Workflows {
         // removal until the driver exits.
         self.wait_for_drivers_to_exit(&p.workflow_id, std::time::Duration::from_secs(2));
         self.cancel_cleanup(&p.workflow_id);
+        // The run's own guards have ended what they hold by now; what is still open is left.
+        self.stop_left_processes(&p.workflow_id);
+        self.stop_rerun_after(&p.workflow_id);
         if let Some(err) = cloud_err {
             return Err(err);
         }
@@ -3761,8 +3764,29 @@ impl Workflows {
     }
 
     /// Drives a workflow until it waits, finishes or fails. Single driver per workflow: a
-    /// concurrent call requests another pass and waits for the active driver.
+    /// concurrent call requests another pass and waits for the active driver. The id says
+    /// which engine runs it; a caller that knows the engine uses [`Self::recorded_drive`].
     pub fn drive(&self, workflow_id: &str) -> Result<String> {
+        self.recorded_drive(workflow_id, || self.drive_until_settled(workflow_id))
+    }
+
+    /// Runs `drive`, a drive of `run_id` by whichever engine runs it. Every long-lived program
+    /// the run starts meanwhile is recorded for it ([`tamma_core::long_lived`]), and a run that
+    /// ended leaving processes it recorded open starts `project.processes.stop`.
+    pub(crate) fn recorded_drive(
+        &self,
+        run_id: &str,
+        drive: impl FnOnce() -> Result<String>,
+    ) -> Result<String> {
+        // Looked at however the drive ends, an error included.
+        let _left_processes = AfterDrive {
+            wf: self,
+            workflow_id: run_id,
+        };
+        tamma_core::long_lived::recording(self.run_recorder(run_id), drive)
+    }
+
+    fn drive_until_settled(&self, workflow_id: &str) -> Result<String> {
         if workflow_id.starts_with(crate::requirements::driver::RUN_PREFIX) {
             return self.requirements_drive(workflow_id);
         }
@@ -12170,6 +12194,33 @@ impl Workflows {
             wf_event(tx, "WORKFLOW.EFFECT.COMPLETED", wf, "running", json!({"stage_id": stage_id, "action_key": action_key, "effect_key": effect_key, "reconciled": row.is_some(), "local_merge_base": if result["mode"] == "local" && result["merged"] == true {result["base"].as_str()} else {None}, "root_fast_forward": result.get("root_fast_forward")}))
         })?;
         self.finish_effect(&wf.workflow_id, result)
+    }
+}
+
+/// When a drive ends, by any path: a run that ended leaving processes it recorded open starts
+/// `project.processes.stop`.
+struct AfterDrive<'a> {
+    wf: &'a Workflows,
+    workflow_id: &'a str,
+}
+
+impl Drop for AfterDrive<'_> {
+    fn drop(&mut self) {
+        // A drive unwinding from a panic is left to the panic: a second one here would abort.
+        if std::thread::panicking() {
+            return;
+        }
+        match self.wf.run_is_live(self.workflow_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.wf.stop_left_processes(self.workflow_id);
+                self.wf.stop_rerun_after(self.workflow_id);
+            }
+            Err(e) => tracing::warn!(
+                code = e.stable_code().unwrap_or("internal"),
+                "whether the run ended was not read"
+            ),
+        }
     }
 }
 
