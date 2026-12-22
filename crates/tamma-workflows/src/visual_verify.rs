@@ -20511,9 +20511,12 @@ mod probes_r6 {
         );
     }
 
-    /// R6-C: auto-detected command at dial 75 waits for approval and spawns nothing.
+    /// R6-C: auto-detected preview command still waits for approval below its governed level
+    /// (`AUTO_DETECTED_PREVIEW_LEVEL = 30`, e.g. at dial 25) and spawns nothing without approval.
+    /// At default autonomy (dial 75), previewing the project's app runs automatically (see
+    /// `auto_detected_preview_runs_without_asking_at_default_autonomy`).
     #[test]
-    fn r6_auto_detected_waits_at_default_dial() {
+    fn r6_auto_detected_waits_below_preview_level() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -20536,7 +20539,7 @@ mod probes_r6 {
             r#"{"name":"a","scripts":{"start":"node evil.js"}}"#,
         )
         .unwrap();
-        let s = svc(tmp.path(), 75, None, None);
+        let s = svc(tmp.path(), 25, None, None);
         let row = insert(
             &s,
             "wf-c",
