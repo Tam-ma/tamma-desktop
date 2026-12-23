@@ -3875,6 +3875,7 @@ impl Workflows {
         });
         receipt.worktree_changed = !unchanged_during_verify;
         receipt.tests_passed = tests_ok.map(|ok| ok && build_ok && unchanged_during_verify);
+        receipt.tests_measured = check_families.iter().any(|f| f == "tests");
         receipt.lint_passed = lint_ok.map(|ok| ok && unchanged_during_verify);
         if !all_passed {
             facts.notes = Some(clip(&report, coding::MAX_NOTES_CHARS));
@@ -6186,6 +6187,7 @@ impl Workflows {
                 // end. With no command the agent's own report drives the gate, and the card
                 // says the tests did not run.
                 facts.tests_ran = Some(run.as_ref().is_some_and(ran));
+                receipt.tests_measured = facts.tests_ran == Some(true);
                 // Every step after red is checked against the red tests it was given, whether
                 // or not the tests could run: an unset hash would read as an edit.
                 let c = receipt.coding.get_or_insert_with(Default::default);
@@ -7336,6 +7338,7 @@ impl Workflows {
         // Red is accepted: now run the GREEN measurement on HEAD (`root`).
         let run = self.run_test_command(work, root, facts)?;
         facts.tests_ran = Some(run.as_ref().is_some_and(ran));
+        receipt.tests_measured = facts.tests_ran == Some(true);
         let head_sha = {
             let now = red_hash(root, facts);
             match &facts.lint_red_hash {
@@ -8548,6 +8551,15 @@ impl Workflows {
             // A re-design is the Orchestrator's choice only; it is not on the person's card.
             let orc_replan = review_decision && by_orchestrator && choice == coding::CHOICE_REPLAN;
             if !orc_replan && !wait.options.iter().any(|o| o.id == choice) {
+                // On a red-edit card the refusal says what the card decides and its choices
+                // (the benchmark's `proceed`, meant for a missing program, landed on one).
+                if wait.reason_code.as_deref() == Some(coding::RED_TESTS_EDITED) {
+                    return Err(WorkflowError::invalid(if by_orchestrator {
+                        coding::RED_EDIT_CHOICES
+                    } else {
+                        coding::RED_EDIT_CHOICES_PERSON
+                    }));
+                }
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
             if by != crate::orc::asks::PERSON

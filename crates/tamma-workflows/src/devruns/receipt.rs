@@ -345,6 +345,10 @@ pub struct StepReceipt {
     /// True when Tamma's own worktree inspection observed UI/frontend file changes (local only).
     #[serde(default, skip_serializing)]
     pub ui_changed: bool,
+    /// True when `tests_passed` is Tamma's own measurement: it ran the test command and saw it
+    /// end. Otherwise it is the agent's report, or nothing ran. Set by the driver only (local).
+    #[serde(default, skip_serializing)]
+    pub tests_measured: bool,
 }
 
 impl StepReceipt {
@@ -365,6 +369,7 @@ impl StepReceipt {
             missing_tool: None,
             worktree_changed: false,
             ui_changed: false,
+            tests_measured: false,
         }
     }
 

@@ -755,6 +755,7 @@ mod tests {
                 }),
                 worktree_changed: true,
                 ui_changed: true,
+                tests_measured: true,
             };
             let wire = wire_receipt(&r);
             assert!(serde_json::to_value(&wire)

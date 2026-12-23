@@ -4183,10 +4183,10 @@ fn stopping_at_a_broken_shell_ends_the_run() {
     assert_eq!(get(&wf, &id)["status"], "cancelled");
 }
 
-/// Verify failed three times while every test Tamma ran passed: the hand-off says what failed
-/// (verification, with its reasons) and never that the tests failed.
+/// Verify failed three times while every test Tamma ran passed: no debug run starts, and the
+/// person is told what failed (verification, with its reasons), never that the tests failed.
 #[test]
-fn the_debug_hand_off_says_what_failed_and_agrees_with_the_test_results() {
+fn verify_failing_while_every_test_passes_goes_to_the_person_not_to_debugging() {
     let f = fx();
     let wf = f.open();
     script_coding_design_red(&f.agent);
@@ -4226,21 +4226,28 @@ fn the_debug_hand_off_says_what_failed_and_agrees_with_the_test_results() {
             green();
         }
     }
-    park_debug_intake(&f.agent);
     let id = wf.devrun_start(&coding_spec(&f)).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], coding::NEEDS_DEBUG, "{r}");
+    // Tamma's last run passed every test: no debug run looks for a failure there is not (the
+    // 0.1.70 benchmark's `dbg-01a2a39f`); the person decides, told what failed.
+    assert_eq!(r["status"], "escalated", "{r}");
+    assert_eq!(r["outcome_code"], coding::NON_DEBUGGABLE_FAILURE, "{r}");
     assert_eq!(r["summary"]["tests_passed"], true, "{r}");
-    let question = r["wait"]["question"].as_str().unwrap();
-    assert!(!question.contains("against its tests"), "{question}");
     assert!(
-        question.contains("verification") && question.contains("lint"),
-        "{question}"
+        !devruns(&wf).iter().any(|c| c["kind"] == "debug"),
+        "no debug run started"
     );
-    assert!(question.contains("The tests passed"), "{question}");
-    for note in thread_notes(&f.h) {
+    let notes = thread_notes(&f.h);
+    assert!(
+        notes.iter().any(|n| n.contains("verification")
+            && n.contains("lint")
+            && n.contains("passed every test")),
+        "{notes:?}"
+    );
+    for note in &notes {
         assert!(!note.contains("failed its tests"), "{note}");
+        assert!(!note.contains("against its tests"), "{note}");
     }
     // Verify ran again twice, each time because its evidence fell short (the roombook case:
     // verify ran twice and the store could not say why).

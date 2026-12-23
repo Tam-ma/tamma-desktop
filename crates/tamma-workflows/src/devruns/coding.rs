@@ -759,6 +759,10 @@ pub const NA_RULE: &str = "An n/a on error_handling, logging, logs or data needs
 pub const DEBUG_NOTE: &str = "Debugging found the root cause of the failing runs (the root cause is given below). Fix that cause; do not edit the red tests.";
 const VERIFY_FAILED_NOTE: &str = "Verification failed (build, full suite, lint, or the run checks). Fix the cause without editing the red tests.";
 const DESIGN_NOTES_MISSING_NOTE: &str = "The reply had no design notes. Give the notes in full in `document`; later steps get only what is there.";
+/// Why the Orchestrator's answer to a red-edit card is no choice it has.
+pub const RED_EDIT_CHOICES: &str = "That is not one of the choices: this card decides an edit of the failing tests written first. Answer restore_red_tests with your direction, approve_red_edit with the reason the change is right, or give it to the person with workflow.ask_person.";
+/// The same for the person's answer.
+pub const RED_EDIT_CHOICES_PERSON: &str = "That is not one of the choices: this card decides an edit of the failing tests written first. Restore the tests and try again, approve the change with its reason, or stop the run.";
 pub const RED_TESTS_EDITED_NOTE: &str = "The red tests were edited without a stated reason. Restore them and make them pass by changing the code.";
 /// How the note starts when Tamma put the red tests back before a step itself.
 pub const RED_TESTS_RESTORED: &str = "Tamma restored the frozen red test file(s)";
@@ -1258,7 +1262,9 @@ impl State {
         }
         if matches!(stage.as_str(), GREEN | SESSION | VERIFY) {
             if let Some(r) = receipt {
-                next.last_tests_passed = r.tests_passed;
+                // Only Tamma's own run counts; the agent's word or no run at all is no
+                // measurement.
+                next.last_tests_passed = r.tests_passed.filter(|_| r.tests_measured);
             }
         }
         let fix_stage = if self.single_session { SESSION } else { GREEN };
@@ -1268,7 +1274,10 @@ impl State {
                 // to decide, not a program to install (whatever the reply named).
                 let standing = next.standing_red_edit(&stage, receipt);
                 if standing.is_none() {
-                    if let Some(t) = receipt.and_then(|r| r.missing_tool.as_ref()) {
+                    if let Some(t) = receipt
+                        .and_then(|r| r.missing_tool.as_ref())
+                        .filter(|t| missing_tool::is_program(t))
+                    {
                         return next.missing_tool(t);
                     }
                 }
@@ -2701,11 +2710,10 @@ impl State {
         }
         let c = r.coding.as_ref()?;
         let (sha, accepted) = match stage {
+            // Only a red Tamma judged holds the run: an unjudged one is no record to edit.
             SESSION => (
                 c.head_red_tests_sha256.as_ref()?,
-                self.red_tests_sha256
-                    .as_ref()
-                    .or(c.red_tests_sha256.as_ref())?,
+                self.red_tests_sha256.as_ref()?,
             ),
             GREEN => (
                 c.red_tests_sha256.as_ref()?,
@@ -2856,7 +2864,7 @@ impl State {
                 "The review of a test change rejected this same change before: restore the tests (if you have not already) or give it to the person with workflow.ask_person.".into(),
             ),
             CHOICE_RESTORE_RED_TESTS | CHOICE_APPROVE_RED_EDIT => Ok(()),
-            _ => Err("That is not one of the choices.".into()),
+            _ => Err(RED_EDIT_CHOICES.into()),
         }
     }
 
@@ -2929,7 +2937,10 @@ impl State {
                 let why = if other.is_empty() {
                     "No option was chosen. ".to_owned()
                 } else {
-                    format!("\"{}\" is not one of the options. ", truncate(other, 40))
+                    format!(
+                        "\"{}\" is not one of the options: this card decides the change to the failing tests written first. Restore them, approve the change, or stop. ",
+                        truncate(other, 40)
+                    )
                 };
                 self.red_edit_wait(&why)
             }
@@ -6169,6 +6180,7 @@ mod tests {
     fn benchmark_session(status: Status) -> StepReceipt {
         let mut r = session_receipt(17, 17, "assertion", SHA, Some(SHA2), true, None);
         r.status = status;
+        r.tests_measured = true;
         r
     }
 
@@ -6198,7 +6210,7 @@ mod tests {
         // reason, never accepted and then ignored.
         assert_eq!(
             s.orchestrator_may_decide_red_edit("proceed", Some("skip only the edit comparison")),
-            Err("That is not one of the choices.".into())
+            Err(RED_EDIT_CHOICES.into())
         );
         let again = decide(
             &s,
@@ -6250,6 +6262,7 @@ mod tests {
         s = s.advance(Some(&green(false, SHA)), 0);
         let mut passed = green(true, SHA);
         passed.status = Status::Failed;
+        passed.tests_measured = true;
         s = s.advance(Some(&passed), 0);
         assert!(s.pending.is_none(), "no hand-off wait");
         assert_eq!(
@@ -6266,6 +6279,85 @@ mod tests {
         for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
             s = s.advance(Some(&green(false, SHA)), 0);
         }
+        assert_eq!(
+            s.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(NEEDS_DEBUG)
+        );
+    }
+
+    /// One session whose red Tamma never judged (every attempt failed): a passing suite with
+    /// a hash unlike the unjudged red's is no edit of a record, so no red-edit card. Nothing
+    /// fails, so no debug run either: the person decides.
+    #[test]
+    fn an_unjudged_red_is_no_record_to_edit_and_the_person_decides() {
+        let mut s = State::initial_session(&[], 0);
+        for _ in 0..s.max_green_attempts {
+            s = s.advance(Some(&benchmark_session(Status::Failed)), 0);
+        }
+        assert_eq!(s.red_tests_sha256, None, "red was never judged");
+        assert_eq!(s.failures[GREEN], ["step_failed"; 3]);
+        assert_eq!(s.unreasoned_red_tests_sha256, None);
+        assert!(
+            s.pending.is_none(),
+            "neither the red-edit card nor a hand-off"
+        );
+        assert_eq!(
+            (s.stage.as_str(), s.reason_code.as_deref()),
+            (ESCALATE, Some(NON_DEBUGGABLE_FAILURE))
+        );
+    }
+
+    /// Tamma refused the attempt itself (red: an old test went missing, and the suite fails)
+    /// and the reply says it is blocked by Tamma's check: that is no program, so no missing-tool
+    /// card to answer `proceed` on. The session runs again with the refusal.
+    #[test]
+    fn a_reply_blocked_by_tamma_s_old_test_missing_refusal_opens_no_missing_tool_card() {
+        let mut blocked = session_receipt(17, 17, "old_test_missing", SHA, Some(SHA), false, None);
+        blocked.status = Status::Blocked;
+        blocked.tests_measured = true;
+        blocked.missing_tool = Some(super::super::receipt::MissingTool {
+            tool: "read access to Tamma's red-test record".into(),
+            why: "Tamma says an old test is missing".into(),
+        });
+        let s = State::initial_session(&[], 0).advance(Some(&blocked), 0);
+        assert!(s.pending.is_none(), "no card");
+        assert!(s.tools.asked.is_empty(), "no program was asked about");
+        assert_eq!(s.stage, SESSION);
+        assert_eq!(rerun(&s).0, Some("blocked"));
+        // A real program is still asked about once.
+        let mut wrangler = blocked.clone();
+        wrangler.missing_tool = Some(super::super::receipt::MissingTool {
+            tool: "wrangler".into(),
+            why: "offline".into(),
+        });
+        let asked = State::initial_session(&[], 0).advance(Some(&wrangler), 0);
+        assert_eq!(
+            asked.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(MISSING_TOOL)
+        );
+    }
+
+    /// With no test command the agent's word is no measurement: the run never says every test
+    /// passed, and the floor that needs Tamma's own passing run does not apply.
+    #[test]
+    fn a_pass_tamma_did_not_measure_is_never_called_one() {
+        let mut s = at_green();
+        s = s.advance(Some(&green(false, SHA)), 0);
+        s = s.advance(Some(&green(false, SHA)), 0);
+        let mut said = green(true, SHA);
+        said.status = Status::Failed;
+        said.tests_measured = false;
+        s = s.advance(Some(&said), 0);
+        assert_eq!(s.last_tests_passed, None, "nothing Tamma ran");
+        let text = format!(
+            "{} {}",
+            s.message.clone().unwrap_or_default(),
+            s.pending
+                .as_ref()
+                .map(|w| w.question.clone())
+                .unwrap_or_default()
+        );
+        assert!(!text.contains("passed every test"));
         assert_eq!(
             s.pending.as_ref().map(|w| w.reason_code.as_str()),
             Some(NEEDS_DEBUG)
