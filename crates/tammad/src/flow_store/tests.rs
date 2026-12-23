@@ -516,6 +516,17 @@ async fn a_hashed_prompt_is_fetched_and_a_refused_one_is_logged_once() {
         loaded.refused,
         std::collections::BTreeSet::from(["developer/implement".to_owned()])
     );
+    // Saved where the index names it, one folder per part on every OS (the path is joined with
+    // `/`, which Windows takes as a separator too).
+    let saved = std::fs::read_dir(dir.path().join("flows")).unwrap();
+    let saved: Vec<_> = saved.flatten().map(|e| e.path()).collect();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let file = saved[0]
+        .join("prompts")
+        .join("architect")
+        .join("plan-work")
+        .join(format!("{}.md", sha(text)));
+    assert_eq!(std::fs::read(&file).unwrap(), text, "{}", file.display());
 
     // The check logged the refusal: nothing is left to log, after a second check too. As in
     // `a_flow_that_is_off_is_logged_once`, the log itself is not read (tests in other threads
@@ -525,10 +536,14 @@ async fn a_hashed_prompt_is_fetched_and_a_refused_one_is_logged_once() {
     assert!(flows.prompts_not_logged(&chosen).is_empty());
     assert!(flows.check().await);
     assert!(flows.prompts_not_logged(&chosen).is_empty());
-    // A new Flows (a restart) logs it again, once.
+    // A restart logs it again, once: opening gives the workflows the saved set, and logs it.
     let again = Flows::open(&config, dir.path().join("flows"), wf.clone());
     let again = again.await.unwrap();
-    assert_eq!(again.prompts_not_logged(&chosen).len(), 1);
+    let key = (
+        "prompt developer/implement".to_owned(),
+        "path_not_for_key_and_sha256".to_owned(),
+    );
+    assert!(lock(&again.logged).contains(&key));
     assert!(again.prompts_not_logged(&chosen).is_empty());
 }
 
