@@ -17,7 +17,7 @@ use tamma_brain_client::seat_vault::{DEVICE_SEED_ITEM, SESSION_ITEM};
 use tamma_brain_client::{
     BrainClientError, BrainConfig, BrainService, CallOutcome, ConfigureParams, ExactCallExecutor,
     LoginIdParams, LoginStartParams, MemorySeatVault, RegisterParams, RetryPolicy, RevokeParams,
-    RunStartParams, SeatVault, StepContext, BORROWED_SEAT,
+    RunPendingParams, RunRespondParams, RunStartParams, SeatVault, StepContext, BORROWED_SEAT,
 };
 
 const MARKER: &str = "SENTINEL-16b-device-flow";
@@ -426,6 +426,64 @@ async fn seats_refresh_silently_before_expiry_and_after_a_401() {
     );
     assert_eq!(r.svc.status().unwrap()["seat_tier"], "pro");
     assert_no_secrets(&r.auth, &r.svc.status().unwrap());
+}
+
+/// An expired run token is the run's refusal, not the seat's: no seat refresh (which would
+/// spend the single-use refresh value) and no second request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_run_token_is_not_retried_after_a_seat_refresh() {
+    let r = rig(MockAuthOptions::default(), true).await;
+    signed_in(&r).await;
+    let started = r
+        .svc
+        .run_start(
+            serde_json::from_value(json!({
+                "workflow_id": "await-human.v1",
+                "issue": {"title": "Fix retry loop", "summary": ""},
+                "wait": false,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let run = started["run_id"].as_str().unwrap().to_owned();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let wait = loop {
+        let p = r
+            .svc
+            .run_pending(RunPendingParams {
+                run_id: Some(run.clone()),
+            })
+            .unwrap();
+        if let Some(w) = p["pending"].as_array().and_then(|a| a.first()).cloned() {
+            break w;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never asked");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let refreshes = r.auth.count(auth_paths::TOKEN_REFRESH);
+    let responds = r.brain.count("/v1/workflows/respond");
+    r.brain.inject(
+        "/v1/workflows/respond",
+        401,
+        tamma_brain_client::protocol::ErrorCode::RunTokenExpired,
+    );
+    let answer: RunRespondParams = serde_json::from_value(json!({
+        "run_id": run, "wait_id": wait["wait_id"], "choice": "reject", "answered_by": "user",
+    }))
+    .unwrap();
+    let e = r.svc.run_respond(answer).await.unwrap_err();
+    assert_eq!(e.http_status(), Some(401));
+    assert_eq!(
+        r.auth.count(auth_paths::TOKEN_REFRESH),
+        refreshes,
+        "no seat refresh"
+    );
+    assert_eq!(
+        r.brain.count("/v1/workflows/respond"),
+        responds + 1,
+        "sent once"
+    );
 }
 
 #[tokio::test]
