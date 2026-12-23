@@ -12486,14 +12486,16 @@ const OWN_TURN_FOLDERS: &str = "turn-scratch";
 /// the command sandbox can confine it. Removed, with whatever the turn left in it, when the
 /// returned guard drops. `None` (logged) when it cannot be made: the turn then runs without a
 /// sandbox, exactly as before, and with write roots set the driver refuses it.
-fn own_turn_folder(state_root: &std::path::Path) -> Option<tamma_core::private_dir::PrivateDirGuard> {
+fn own_turn_folder(
+    state_root: &std::path::Path,
+) -> Option<tamma_core::private_dir::PrivateDirGuard> {
     let made = tamma_core::private_dir::ensure_private_dir(state_root, &[OWN_TURN_FOLDERS])
-    .and_then(|parent| {
-        tamma_core::private_dir::PrivateDirGuard::create_new(
-            &parent,
-            &format!("turn-{}", uuid::Uuid::now_v7()),
-        )
-    });
+        .and_then(|parent| {
+            tamma_core::private_dir::PrivateDirGuard::create_new(
+                &parent,
+                &format!("turn-{}", uuid::Uuid::now_v7()),
+            )
+        });
     match made {
         Ok(guard) => Some(guard),
         Err(err) => {
@@ -12521,8 +12523,7 @@ pub fn sweep_own_turn_folders(state_root: &std::path::Path) -> usize {
     let Ok(root) = tamma_core::paths::canonicalize(state_root) else {
         return 0;
     };
-    let names = match tamma_core::private_dir::list_real_child_names(&root, &[OWN_TURN_FOLDERS])
-    {
+    let names = match tamma_core::private_dir::list_real_child_names(&root, &[OWN_TURN_FOLDERS]) {
         Ok(names) => names,
         Err(_) => {
             tracing::warn!("could not read the folder of turns that name none; left as it is");
@@ -12579,7 +12580,10 @@ mod own_turn_folder_tests {
     fn names_are_turn_and_a_uuid7_in_its_usual_form() {
         let id = uuid::Uuid::now_v7();
         assert!(is_own_turn_folder_name(&format!("turn-{id}")));
-        assert!(!is_own_turn_folder_name(&format!("turn-{}", uuid::Uuid::new_v4())));
+        assert!(!is_own_turn_folder_name(&format!(
+            "turn-{}",
+            uuid::Uuid::new_v4()
+        )));
         assert!(!is_own_turn_folder_name(&format!("turn-{}", id.simple())));
         assert!(!is_own_turn_folder_name(&format!(
             "turn-{}",
@@ -12594,8 +12598,8 @@ mod own_turn_folder_tests {
     fn a_leftover_turn_folder_is_removed_and_nothing_else() {
         let tmp = tempfile::tempdir().unwrap();
         let state = tamma_core::paths::canonicalize(tmp.path()).unwrap();
-        let parent = tamma_core::private_dir::ensure_private_dir(&state, &[OWN_TURN_FOLDERS])
-            .unwrap();
+        let parent =
+            tamma_core::private_dir::ensure_private_dir(&state, &[OWN_TURN_FOLDERS]).unwrap();
         let left = parent.join(turn_name());
         std::fs::create_dir_all(left.join("nested")).unwrap();
         std::fs::write(left.join("nested").join("file"), b"x").unwrap();
@@ -12623,13 +12627,16 @@ mod own_turn_folder_tests {
         let outside = base.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("keep"), b"x").unwrap();
-        let parent = tamma_core::private_dir::ensure_private_dir(&state, &[OWN_TURN_FOLDERS])
-            .unwrap();
+        let parent =
+            tamma_core::private_dir::ensure_private_dir(&state, &[OWN_TURN_FOLDERS]).unwrap();
         let link = parent.join(turn_name());
         std::os::unix::fs::symlink(&outside, &link).unwrap();
 
         assert_eq!(sweep_own_turn_folders(&state), 1);
-        assert!(std::fs::symlink_metadata(&link).is_err(), "the link is gone");
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "the link is gone"
+        );
         assert!(outside.join("keep").is_file(), "its target is untouched");
     }
 
@@ -12641,7 +12648,13 @@ mod own_turn_folder_tests {
         let state = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let made = own_turn_folder(&state).unwrap();
         let parent = state.join(OWN_TURN_FOLDERS);
-        let name = made.path().file_name().unwrap().to_str().unwrap().to_owned();
+        let name = made
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
         assert!(is_own_turn_folder_name(&name));
         std::mem::forget(made); // as a daemon that stopped mid-turn leaves it
         assert_eq!(sweep_own_turn_folders(&state), 1);

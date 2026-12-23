@@ -1187,10 +1187,9 @@ async fn open_sandbox(
     // stopped mid-turn. Here, under the single-instance lock and before the hub opens, no turn
     // can hold one.
     let root = config.state_root.path().to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || {
-        tamma_providers::hub::sweep_own_turn_folders(&root)
-    })
-    .await;
+    let _ =
+        tokio::task::spawn_blocking(move || tamma_providers::hub::sweep_own_turn_folders(&root))
+            .await;
     let (Some(probe), Some(home)) = (config.sandbox_probe.clone(), config.sandbox_home.clone())
     else {
         return None;
