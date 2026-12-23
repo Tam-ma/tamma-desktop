@@ -29,6 +29,7 @@ agent: claude-code
   - `keep_cloud_for_each_child_result` now builds the result up by target in `cloud.child_results`, up to `MAX_TEXT`, for at most 16 stages at a time.
   - A child for a target the result already holds starts the stage again.
   - A target with no child yet marks the result incomplete.
+- Merging main brought in #1083's own child fan-in, which overlapped this one: it copied parent stages into the child run and kept a joined JSON result through `record_child_fan_in`. It was untested and dropped children that saved nothing. Its stage copies could also come back as a child's "result". One mechanism stays, this PR's. From #1083, two things are kept: the parent's fixed inputs pass to the child, and a child whose last step says `failed`/`blocked` makes the stage's receipt say so (`child_final_status`, now tested, never a person's answer).
 - Left as is:
   - The `desktop-coding` child's refusal of `reads_stages`. It runs on the devruns driver, which reads the work run's plan and spec itself and never goes through `cloud_turn_inputs`.
   - Requirements runs halting on `spawn_sub_workflows` (`unsupported_decision`).
@@ -42,6 +43,8 @@ agent: claude-code
 
 - Any prompt text that comes from a step output or a target list must be fenced, including text that "only" labels the current item. A raw `value` next to the heading was an injection path that the stage-output fences did not cover.
 - For a sequential for_each, one `spawn_sub_workflows` answer is not the whole stage. Code that sees one answer at a time must build up across answers, keyed by target, not by spawn position.
+
+- Two PRs that build the same protocol piece in parallel meet only at merge time. Before building a protocol gap, look at open PRs that touch the same driver hook, not only at main.
 
 ## Keep doing
 - Start a protocol gap with a component test through the real driver and executor, with made-up flows on MockBrain, before reading code to fix it. This reading of main was right, but the test turned it into a red/green fact.
