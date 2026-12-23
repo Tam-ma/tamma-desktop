@@ -3819,6 +3819,8 @@ impl Workflows {
                     note: Some(clipped.clone()),
                     busy: true,
                     unwritten,
+                    // The person's own held message: `requirements_route` refuses an agent.
+                    by: None,
                 });
                 row.updated_at_ms = now_ms;
                 store::save(tx, &row)?;
