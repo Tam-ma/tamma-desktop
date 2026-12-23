@@ -230,7 +230,7 @@ impl DeclarativeFlowBackend {
             question: open_summary,
             options: vec![
                 WaitChoice::new(coding::CHOICE_RETRY, "Continue with direction"),
-                WaitChoice::new(coding::CHOICE_ABORT, "Stop"),
+                coding::abort_choice(),
             ],
             questions: Vec::new(),
             action_key: None,

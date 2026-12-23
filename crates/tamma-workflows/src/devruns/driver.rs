@@ -5510,7 +5510,7 @@ impl Workflows {
                 question: shell::question(seen),
                 options: vec![
                     crate::requirements::WaitChoice::new(coding::CHOICE_RETRY, "Try again"),
-                    crate::requirements::WaitChoice::new(coding::CHOICE_ABORT, "Stop"),
+                    coding::abort_choice(),
                 ],
                 questions: Vec::new(),
                 action_key: None,
@@ -5584,7 +5584,7 @@ impl Workflows {
                 ),
                 options: vec![
                     crate::requirements::WaitChoice::new(coding::CHOICE_RETRY, "Try again"),
-                    crate::requirements::WaitChoice::new(coding::CHOICE_ABORT, "Stop"),
+                    coding::abort_choice(),
                 ],
                 questions: Vec::new(),
                 action_key: None,

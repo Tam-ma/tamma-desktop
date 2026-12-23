@@ -138,6 +138,33 @@ export class DemoDevruns {
     };
   }
 
+  /**
+   * The coding run waits on the person instead: its last attempt passed but changed the frozen
+   * failing tests, so it offers to restore them, approve the change, or stop the run (the
+   * `devrun-abort` screenshot scene).
+   */
+  waitOnRedEdit(): void {
+    this.coding = {
+      ...this.coding,
+      status: "active",
+      phase: "human",
+      stage: "green",
+      waiting_for: "human",
+      outcome_code: null,
+      wait: {
+        wait_id: "w-cod-red-1",
+        stage_id: "green",
+        kind: "escalation",
+        reason_code: "red_tests_edited",
+        question: "The last attempt passed the tests but changed the failing tests written first, which are frozen, without saying why.",
+        options: [{ id: "restore_red_tests" }, { id: "approve_red_edit" }, { id: "abort" }],
+        questions: [],
+        expires_at_ms: null,
+      },
+      updated_at_ms: this.now(),
+    };
+  }
+
   private view(row: Row): Record<string, unknown> {
     return {
       ...row,
