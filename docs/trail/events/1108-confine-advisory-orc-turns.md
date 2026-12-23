@@ -31,10 +31,19 @@ per-caller fix would have meant five callers, each of which could forget, so the
 hub. `allowed_tools: Some([])` is not free: drivers that can't enforce a tool list (Codex, ACP)
 drop out of routing, and an advisory check then reports "not done" more often. The flow planner
 and fix sizing keep `None`, and the sandbox is what keeps them safe. The judge's deny reason used
-to drop the turn's error, so an unattended deny gave no cause.
+to drop the turn's error, so an unattended deny gave no cause. Only macOS's Seatbelt backend can hold
+write roots (#895). Linux's backends refuse such a policy (`PolicyNotExpressible`), so on Linux
+with write roots set no Claude turn is confined and every one is refused, with or without a
+folder. The first version of this test expected macOS behaviour everywhere and failed in the
+Linux escape-test job.
 
 ## Keep doing
 
 Look for the place that decides confinement before patching each caller. Replay the exact
 recorded request (key shape, `cwd`, policy, tools) in a hub test with a driver that records what
 it was handed.
+
+## Open
+
+Write roots on Linux (bwrap / Landlock) are not implemented; until they are, a Linux run with
+TAMMA_SANDBOX_WRITE_ROOTS set refuses every Claude Code turn.

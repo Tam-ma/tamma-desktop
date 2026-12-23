@@ -3,7 +3,9 @@
 //! set, Claude Code refuses a turn the hub prepared no sandbox for, and the hub prepared none
 //! for a turn without a folder, so in a benchmark run every judge turn failed and its ask was
 //! denied (even a plain `git ls-files`), and the flow check never ran. Each such turn now gets
-//! an empty folder of its own for the attempt, confined with the write roots and removed after.
+//! an empty folder of its own for the attempt, confined (with the write roots where the backend
+//! can hold them: macOS's Seatbelt; Linux's backends refuse such a policy, so there the turn is
+//! refused, as every turn with write roots is) and removed after.
 //!
 //! The test executable also serves as the sandbox's probe and exec entry points, and sets this
 //! process's environment, so it holds its cases in one `main` (no libtest harness).
@@ -207,48 +209,125 @@ fn own_folders(state: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-fn confines_to_the_write_roots(turn: TurnSpec) {
-    let f = folders();
-    let Some(sb) = sandbox(&f) else { return };
+/// Whether this host's backend can confine commands to write roots. Only macOS's Seatbelt can
+/// (#895); Linux's backends refuse such a policy (`PolicyNotExpressible`) rather than drop the
+/// roots, so there a turn with write roots set is never confined and the driver refuses it.
+fn expresses_write_roots(f: &Folders, sb: &CommandSandbox) -> bool {
+    let run = f.state.join("roots-probe-run");
+    let scratch = f.state.join("roots-probe-scratch");
+    for d in [&run, &scratch] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let (policy, _) = sb
+        .build_turn_policy(&run, &scratch, Some(std::slice::from_ref(&f.out)))
+        .unwrap();
+    let verified = sb.verify_turn(&policy);
+    for d in [&run, &scratch] {
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    if cfg!(target_os = "macos") {
+        // Seatbelt takes them: a refusal here would let the macOS case below pass vacuously.
+        verified.unwrap();
+        return true;
+    }
+    match verified {
+        Ok(_) => true,
+        Err(reason) => {
+            assert_eq!(reason, tamma_sandbox::Unavailable::PolicyNotExpressible);
+            println!("advisory_turn_confinement: this backend cannot express write roots");
+            false
+        }
+    }
+}
+
+/// One dispatch of `turn` with `roots` set (or not), on a fresh hub: what it was handed.
+fn dispatch(f: &Folders, sb: &Arc<CommandSandbox>, turn: TurnSpec, roots: bool) -> Seen {
+    let dir = f.home.join(if roots { "roots" } else { "plain" });
+    std::fs::create_dir_all(&dir).unwrap();
     let factory = ScriptedFactory::new();
-    let hub = hub(&f.home, factory.clone(), scripted_instance());
+    let hub = hub(&dir, factory.clone(), scripted_instance());
     let account = factory.account("first");
     account.set_command_sandbox(true);
-    hub.set_sandbox(Some(sb));
-
-    std::env::set_var(ENV, std::env::join_paths([f.out.as_path()]).unwrap());
+    hub.set_sandbox(Some(sb.clone()));
+    if roots {
+        std::env::set_var(ENV, std::env::join_paths([f.out.as_path()]).unwrap());
+    }
     let exec = TurnExecutionContext::new(Arc::new(NullSink));
     let result = hub.run_turn_streaming(turn, &exec);
     std::env::remove_var(ENV);
     let v = result.unwrap();
     assert_eq!(v["status"], "completed", "{v}");
-
     let seen = account.sandbox_seen();
     assert_eq!(seen.len(), 1, "{seen:?}");
-    let confined = seen[0]
+    let cwd = account.cwd_seen();
+    assert_eq!(cwd.len(), 1, "{cwd:?}");
+    Seen {
+        sandbox: seen[0].clone(),
+        cwd: cwd[0].clone(),
+    }
+}
+
+struct Seen {
+    sandbox: Option<tamma_providers::drivers::SeenSandbox>,
+    cwd: Option<PathBuf>,
+}
+
+/// The turn ran in an empty folder of its own under `turn-scratch`, removed afterwards.
+fn ran_in_its_own_folder(f: &Folders, seen: &Seen) -> PathBuf {
+    let cwd = seen
+        .cwd
         .clone()
-        .expect("a turn with no folder still gets a prepared sandbox");
-    assert_eq!(confined.write_roots, Some(vec![f.out.clone()]));
-    assert_eq!(confined.run_root, confined.scratch, "one folder for both");
+        .expect("the turn is handed a folder of its own");
+    assert!(cwd.starts_with(f.state.join("turn-scratch")), "{cwd:?}");
     assert!(
-        confined.run_root.starts_with(f.state.join("turn-scratch")),
-        "{confined:?}"
-    );
-    assert!(confined.cwd_was_empty, "the turn starts in an empty folder");
-    assert_eq!(account.cwd_seen(), vec![Some(confined.run_root.clone())]);
-    assert!(
-        !confined.run_root.exists(),
+        !cwd.exists(),
         "the turn's folder is removed when the turn ends"
     );
     assert!(own_folders(&f.state).is_empty());
+    cwd
+}
+
+fn confined_with_and_without_write_roots(turn: fn() -> TurnSpec) {
+    let f = folders();
+    let Some(sb) = sandbox(&f) else { return };
+
+    // No write roots: confined on every backend, in its own folder.
+    let plain = dispatch(&f, &sb, turn(), false);
+    let cwd = ran_in_its_own_folder(&f, &plain);
+    let confined = plain
+        .sandbox
+        .expect("a turn with no folder still gets a prepared sandbox");
+    assert_eq!(confined.run_root, cwd);
+    assert_eq!(confined.scratch, cwd, "one folder for both");
+    assert_eq!(confined.write_roots, None);
+    assert!(confined.cwd_was_empty, "the turn starts in an empty folder");
+
+    // Write roots set: confined to them where the backend can say so; elsewhere nothing is
+    // prepared, so the driver refuses the turn (the case below shows the refusal).
+    let with_roots = dispatch(&f, &sb, turn(), true);
+    let cwd = ran_in_its_own_folder(&f, &with_roots);
+    if expresses_write_roots(&f, &sb) {
+        let confined = with_roots
+            .sandbox
+            .expect("a turn with no folder still gets a prepared sandbox");
+        assert_eq!(confined.write_roots, Some(vec![f.out.clone()]));
+        assert_eq!(confined.run_root, cwd);
+        assert_eq!(confined.scratch, cwd, "one folder for both");
+        assert!(confined.cwd_was_empty, "the turn starts in an empty folder");
+    } else {
+        assert!(
+            with_roots.sandbox.is_none(),
+            "a backend that cannot hold the roots never gets a policy with them"
+        );
+    }
 }
 
 fn a_judge_turn_with_no_folder_is_confined_to_the_write_roots() {
-    confines_to_the_write_roots(judge_turn());
+    confined_with_and_without_write_roots(judge_turn);
 }
 
 fn a_flow_planner_turn_with_no_folder_is_confined_to_the_write_roots() {
-    confines_to_the_write_roots(flow_planner_turn());
+    confined_with_and_without_write_roots(flow_planner_turn);
 }
 
 /// No sandbox backend: no folder is made, and Claude Code's own check still refuses the turn
