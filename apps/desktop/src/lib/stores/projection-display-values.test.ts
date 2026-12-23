@@ -2,7 +2,7 @@ import { commandText } from "../lawh/test-command";
 import { expect, it } from "vitest";
 import {
   codingStatusLines, codingWaitText, formatStartProposalDetails, limitsWaitNow, limitsWaitText,
-  parseQuotaOffer, plainDecisionTitle, runApprovalCount, startProposalCommands,
+  parseQuotaOffer, plainDecisionTitle, runApprovalCount, runNoticeLines, startProposalCommands,
 } from "./projection";
 
 it("presents the executable arguments in a start proposal without losing argument boundaries", () => {
@@ -68,4 +68,11 @@ it("writes a command so the daemon reads back exactly its arguments", () => {
     "sh -c 'a b' 'x\\y' 'l1\nl2' 'it'\\''s' '$HOME'",
   );
   expect(startProposalCommands({ test_command: [], lint_command: ["npm", 7] })).toEqual({ test: null, lint: null });
+});
+
+it("shows a run's notice from its status, and nothing without one", () => {
+  expect(runNoticeLines({ notice: " nothing was delivered " })).toEqual(["nothing was delivered"]);
+  expect(runNoticeLines({ notice: " " })).toEqual([]);
+  expect(runNoticeLines({ notice: null })).toEqual([]);
+  expect(runNoticeLines({})).toEqual([]);
 });

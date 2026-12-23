@@ -769,6 +769,7 @@ async fn stopped_around_review(during: bool) {
         review["prompt"].as_str().unwrap().contains("change.txt"),
         "the review saw the change"
     );
+    assert!(ended["notice"].is_null(), "nothing was dropped: {ended}");
     assert_one_resumed_line(&mut c, &run).await;
     d.shutdown().await;
 }
@@ -859,6 +860,14 @@ async fn stopped_before_push_and_checkout_lost(deleted: bool) {
             brain_trail(&mock)
         );
     }
+    // The person is told why, not only the step's code.
+    let shown = status(&mut c, &workflow).await;
+    let notice = shown["notice"].as_str().unwrap_or_default();
+    assert!(
+        notice.contains("removed or changed while Tamma was stopped")
+            && notice.contains("nothing was delivered"),
+        "{shown}"
+    );
     assert_eq!(
         worktrees(&repo),
         after_edit,

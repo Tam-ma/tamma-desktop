@@ -617,3 +617,33 @@ fn only_the_person_approves_a_file_issue_card() {
     assert!(handled.get());
     assert!(allowed);
 }
+
+#[test]
+fn a_run_notice_shows_only_for_the_bound_run_until_it_is_cleared() {
+    let run = Run::new(false);
+    let id = run.row.workflow_id.clone();
+    run.wf
+        .bind_cloud_workflow_run(&id, "issue-to-pr", "run-now", true)
+        .unwrap();
+    let shown = || status(&run.h.open(), &id)["notice"].clone();
+    assert!(shown().is_null(), "no notice before one is kept");
+
+    run.wf
+        .keep_cloud_notice(&run.row, "run-before", Some("an earlier run's notice"))
+        .unwrap();
+    assert!(shown().is_null(), "another run's notice is not shown");
+    assert_eq!(run.wf.cloud_notice(&id, "run-now").unwrap(), None);
+
+    run.wf
+        .keep_cloud_notice(&run.row, "run-now", Some("nothing was delivered"))
+        .unwrap();
+    assert_eq!(shown(), "nothing was delivered");
+    assert_eq!(
+        run.wf.cloud_notice(&id, "run-now").unwrap().as_deref(),
+        Some("nothing was delivered")
+    );
+
+    run.wf.keep_cloud_notice(&run.row, "run-now", None).unwrap();
+    assert!(shown().is_null(), "a cleared notice is gone");
+    assert_eq!(run.wf.cloud_notice(&id, "run-now").unwrap(), None);
+}

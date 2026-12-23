@@ -747,6 +747,11 @@ function syncCodingStageSubThread(state: DaemonState, run: WorkflowRunState): vo
   if (sub && sub.status !== "done" && sub.status !== "error") sub.status = waitingStageStatus(run);
 }
 
+/** The `workflow.status` notice of a Tamma AI run (why nothing was delivered, say), if any. */
+export function runNoticeLines(status: { notice?: unknown }): string[] {
+  return typeof status.notice === "string" && status.notice.trim() ? [status.notice.trim()] : [];
+}
+
 /**
  * The `workflow.status` lines about the run's coding run: busy (not waiting for you), stalled,
  * or waiting for you on a question or tool approvals. Nothing when it has no active coding run.

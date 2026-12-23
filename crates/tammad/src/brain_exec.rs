@@ -568,6 +568,13 @@ impl DaemonExecutor {
         if let Some(path) = held_in {
             let _ = self.worktree.set(path);
         }
+        // The step that stops at the dropped change reports only a code; the person is told
+        // here why nothing is delivered until the change is checked again.
+        if kept.change.is_some() && !holds_change {
+            if let Err(e) = w.keep_cloud_notice(wf, run_id, Some(CHANGE_DROPPED)) {
+                tracing::warn!(error = %e, "could not save the run's notice");
+            }
+        }
         {
             let mut d = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
             d.authors = kept.authors.clone();
@@ -598,6 +605,19 @@ impl DaemonExecutor {
         // Kept as read: the first call after the resume writes only what changes.
         if holds_change {
             *self.kept_delivery.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept);
+        }
+    }
+
+    /// Clears the run's notice once its change is checked again.
+    fn clear_notice(&self, run_id: &str) {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return;
+        };
+        if !matches!(w.cloud_notice(&wf.workflow_id, run_id), Ok(Some(_))) {
+            return;
+        }
+        if let Err(e) = w.keep_cloud_notice(wf, run_id, None) {
+            tracing::warn!(error = %e, "could not clear the run's notice");
         }
     }
 
@@ -1802,6 +1822,9 @@ Return a JSON object with:
                 .as_ref()
                 .is_none_or(|wf| wf.params["lint_command"].is_null())
                 || lint == Some(true));
+        if delivery.verified {
+            self.clear_notice(ctx.run_id);
+        }
         // The tree the checks ran on, for a later delivery to commit; nothing is committed
         // here, so a checks-only playbook never commits or asks to. A check that changed the
         // worktree (a non-ignored coverage file, say) leaves it unequal to this tree, so that
@@ -2493,6 +2516,11 @@ impl DaemonExecutor {
         }
     }
 }
+
+/// What the person is told when the change a run checked is gone after a restart.
+pub(crate) const CHANGE_DROPPED: &str = "The checkout that held this run's change was removed \
+or changed while Tamma was stopped, so nothing was delivered. The change has to be made and \
+checked again before it can be pushed.";
 
 /// The local result of a check gate, kept for later steps' `reads_stages`: its outcome with
 /// Tamma's own check output. `None` for a call whose result is kept elsewhere (a provider

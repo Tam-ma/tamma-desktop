@@ -829,6 +829,7 @@ pub(crate) fn is_reserved_cloud_output_key(key: &str) -> bool {
             | "cloud_result_shown"
             | "cloud_step_outcomes"
             | "cloud_delivers_changes"
+            | "cloud_notice"
             | "completion_check"
             | "completion_test_cache"
             | "completion_remediation"
@@ -3237,6 +3238,22 @@ impl Workflows {
             v["coding"] = json!(coding);
             if let Some(req) = requirements {
                 v["requirements"] = req;
+            }
+            // What the bound run's step codes do not tell the person (a change dropped after a
+            // restart, say); a notice of an earlier run is not shown.
+            if let Some(text) = wf
+                .outputs
+                .get("cloud_notice")
+                .filter(|n| {
+                    n["run_id"].is_string()
+                        && wf
+                            .outputs
+                            .get("cloud_binding")
+                            .is_some_and(|b| b["run_id"] == n["run_id"])
+                })
+                .and_then(|n| n["text"].as_str())
+            {
+                v["notice"] = json!(text);
             }
             v["completion_check"] = v["outputs"]["completion_check"].clone();
             v["review_history"] = crate::review_history::read(c, &wf)?;
@@ -10485,6 +10502,33 @@ impl Workflows {
     /// executor after every call) so the run has it again when it goes on after a restart.
     pub fn keep_cloud_delivery(&self, wf: &WorkflowRow, state: &Value) -> Result<()> {
         self.save_stage_state(&wf.workflow_id, "cloud_delivery", state)
+    }
+
+    /// Keeps what the person is told about `run_id` that its steps' codes do not say (`None`
+    /// clears it). `workflow.status` shows it as `notice`, and only while it names the run
+    /// the workflow is bound to.
+    pub fn keep_cloud_notice(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        notice: Option<&str>,
+    ) -> Result<()> {
+        let state = match notice {
+            Some(text) => json!({"run_id": run_id, "text": text}),
+            None => Value::Null,
+        };
+        self.save_stage_state(&wf.workflow_id, "cloud_notice", &state)
+    }
+
+    /// The notice [`Self::keep_cloud_notice`] kept for `run_id`, if any.
+    pub fn cloud_notice(&self, workflow_id: &str, run_id: &str) -> Result<Option<String>> {
+        let wf = self.read(|c| load_workflow(c, workflow_id))?;
+        Ok(wf
+            .outputs
+            .get("cloud_notice")
+            .filter(|n| n["run_id"] == run_id)
+            .and_then(|n| n["text"].as_str())
+            .map(str::to_owned))
     }
 
     /// The delivery state [`Self::keep_cloud_delivery`] kept last, if any.

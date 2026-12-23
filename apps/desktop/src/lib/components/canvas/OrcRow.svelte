@@ -14,7 +14,7 @@
   import { usage } from "../../stores/usage.svelte";
   import type { WorkflowRunState } from "../../ipc/types";
   import TryAgainButton from "../usage/TryAgainButton.svelte";
-  import { codingStatusLines, limitsWaitNow, limitsWaitText, plainDecisionTitle, runApprovalCount, runChipText } from "../../stores/projection";
+  import { codingStatusLines, limitsWaitNow, runNoticeLines, limitsWaitText, plainDecisionTitle, runApprovalCount, runChipText } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
   import { updates } from "../../stores/updates.svelte";
   import { plainRepairNotice } from "../../workflows/not-done";
@@ -68,8 +68,8 @@
     if (item.kind !== "activity" || !item.runId || busy) return;
     busy = true;
     try {
-      const run = await daemon.call({op:"workflow_status", workflow_id:item.runId}) as {status:string; stages:{stage_id:string;state:string}[]; waiting_on?: unknown; coding?: unknown};
-      actionText = [formatStatusLabel(run.status), ...codingStatusLines(run), ...run.stages.map(s => s.stage_id + " · " + formatStatusLabel(s.state))].join("\n");
+      const run = await daemon.call({op:"workflow_status", workflow_id:item.runId}) as {status:string; stages:{stage_id:string;state:string}[]; waiting_on?: unknown; coding?: unknown; notice?: unknown};
+      actionText = [formatStatusLabel(run.status), ...runNoticeLines(run), ...codingStatusLines(run), ...run.stages.map(s => s.stage_id + " · " + formatStatusLabel(s.state))].join("\n");
     } catch (cause) {
       actionText = startFailureMessage(cause, "Could not confirm the result. Try again.");
     }
