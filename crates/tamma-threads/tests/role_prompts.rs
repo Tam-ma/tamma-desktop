@@ -1,7 +1,8 @@
 //! The R2 role+action prompt store (no vendored fallback): resolution through Tamma-owned layers
 //! only (project override in Tamma's state → user folder → R2 store action → `_system` → loud
-//! error), repository files ignored, offline empty store error ("go online once"), rendering, the
-//! stage map, and the Settings → Automation → Prompts methods.
+//! error), repository files ignored, a stage that waits while its prompt downloads
+//! (`PROMPT.DOWNLOADING`), rendering, the stage map, and the Settings → Automation → Prompts
+//! methods.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -158,29 +159,38 @@ fn project_row(role: &str, action: &str, body: &str) -> (String, Value) {
     )
 }
 
+/// Nothing downloaded yet (a first start, offline or still downloading): a stage waits for its
+/// prompts, never runs without one or on another. A role that does not exist waits for nothing.
 #[test]
-fn empty_offline_store_fails_loudly_without_vendored_fallback() {
+fn an_empty_store_makes_a_stage_wait_without_vendored_fallback() {
     let empty = Layers::load(None, &[], BTreeMap::new());
     let err = role_prompts::resolve(&empty, "developer", "implement-feature").unwrap_err();
-    assert!(matches!(
+    assert_eq!(
         err,
-        PromptError::NotFound {
-            store: StoreState::NotDownloaded,
-            ..
+        PromptError::Downloading {
+            role: "developer".into(),
+            action: "implement-feature".into(),
+            keys: vec![
+                "developer/implement-feature".into(),
+                "developer/_system".into()
+            ],
         }
-    ));
-    assert!(
-        err.to_string().contains("go online once"),
-        "expected offline download hint, got: {err}"
     );
+    assert!(role_prompts::render(&empty, "developer", "implement-feature").is_err());
 
     let fx = Fx::new();
     let t = fx.threads();
     let rpc_err = t
         .role_prompt(None, "developer", "implement-feature")
         .unwrap_err();
-    assert_eq!(rpc_err.stable_code(), Some("PROMPT.NOT_FOUND"));
-    assert!(rpc_err.message.contains("go online once"));
+    assert_eq!(rpc_err.stable_code(), Some("PROMPT.DOWNLOADING"));
+    assert_eq!(
+        rpc_err.data.as_ref().unwrap()["keys"],
+        json!(["developer/implement-feature", "developer/_system"])
+    );
+    let err = t.role_prompt(None, "nobody", "plan").unwrap_err();
+    assert_eq!(err.stable_code(), Some("PROMPT.NOT_FOUND"));
+    assert!(err.message.contains("go online once"), "{}", err.message);
 }
 
 /// Index keys like the live store's: `architect/_system`, `architect/plan-work` and `n` more.
@@ -219,8 +229,8 @@ fn a_downloaded_store_whose_prompts_were_refused_says_so_and_not_go_online() {
     assert!(!err.message.contains("could not use"), "{}", err.message);
 }
 
-/// A refusal says "update" only for the prompt that was refused, and "still downloading" only
-/// for one still downloading: with both in one index, each lookup gets its own reason.
+/// A refusal says "update" only for the prompt that was refused, and a lookup waits only for the
+/// prompts it needs that are still downloading: with both in one index, each gets its own.
 #[test]
 fn refused_and_downloading_entries_each_explain_only_their_own_prompt() {
     let status = StoreStatus {
@@ -243,37 +253,36 @@ fn refused_and_downloading_entries_each_explain_only_their_own_prompt() {
         layers.store_state(Some("architect"), "review"),
         StoreState::Loaded
     );
-    // Still downloading: its action, or its role's `_system` it would fall back to.
-    for action in ["write-tests", "plan-tests"] {
-        assert_eq!(
-            layers.store_state(Some("tester"), action),
-            StoreState::Downloading { missing: 2 },
-            "{action}"
-        );
-    }
-    // A role that does not exist gets no update or download advice.
+    // A role that does not exist gets no update advice.
     assert_eq!(layers.store_state(None, "plan-work"), StoreState::Loaded);
 
-    let err = role_prompts::resolve(&layers, "tester", "write-tests").unwrap_err();
-    assert!(
-        err.to_string().contains("not been downloaded yet")
-            && !err.to_string().contains("could not use"),
-        "{err}"
+    // Still downloading: the lookup waits for its action and the role's `_system` it is sent
+    // with, or only for the `_system` it falls back to.
+    let waits = |action: &str| match role_prompts::resolve(&layers, "tester", action) {
+        Err(PromptError::Downloading { keys, .. }) => keys,
+        other => panic!("{action}: {other:?}"),
+    };
+    assert_eq!(
+        waits("write-tests"),
+        ["tester/write-tests", "tester/_system"]
     );
+    assert_eq!(waits("plan-tests"), ["tester/_system"]);
     let err = role_prompts::resolve(&layers, "nobody", "plan-work").unwrap_err();
     let text = err.to_string();
     assert!(
-        !text.contains("could not use") && !text.contains("not been downloaded"),
+        matches!(err, PromptError::NotFound { .. }) && !text.contains("could not use"),
         "{text}"
     );
 }
 
-/// Shepherd ruling on #1105: an action whose store entry was refused, or has not downloaded,
-/// does not stop the work. The stage uses its role's general (`_system`) prompt, and that is
-/// never quiet: the daemon logs it once per action and reason, and Settings shows the action as
-/// using the general prompt with the reason, where the person can give it their own edit.
+/// Shepherd ruling on #1105: an action whose store entry was refused does not stop the work.
+/// The stage uses its role's general (`_system`) prompt, and that is never quiet: the daemon
+/// logs it once per action and reason, and Settings shows the action as using the general
+/// prompt with the reason, where the person can give it their own edit. One that has not
+/// downloaded yet is waited for instead (supervisor ruling on the download wait): never the
+/// general prompt in its place.
 #[test]
-fn a_refused_or_downloading_action_uses_the_general_prompt_and_says_why() {
+fn a_refused_action_uses_the_general_prompt_and_says_why_and_a_downloading_one_waits() {
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Default)]
@@ -333,12 +342,17 @@ fn a_refused_or_downloading_action_uses_the_general_prompt_and_says_why() {
         (
             t.role_prompt(None, "architect", "plan-work").unwrap(),
             t.role_prompt(None, "architect", "plan-work").unwrap(),
-            t.role_prompt(None, "tester", "write-tests").unwrap(),
+            t.role_prompt(None, "tester", "write-tests").unwrap_err(),
         )
     });
     assert_eq!(plan, ARCHITECT);
     assert_eq!(again, ARCHITECT);
-    assert_eq!(tests, TESTER);
+    assert_eq!(tests.stable_code(), Some("PROMPT.DOWNLOADING"));
+    assert_eq!(
+        tests.data.as_ref().unwrap()["keys"],
+        json!(["tester/write-tests"])
+    );
+    assert!(!tests.message.contains(TESTER), "{}", tests.message);
     let layers = Layers::load(None, &[], t.store_prompts().to_role_map()).with_store(StoreStatus {
         downloaded: true,
         listed: 4,
@@ -348,8 +362,10 @@ fn a_refused_or_downloading_action_uses_the_general_prompt_and_says_why() {
     let p = role_prompts::resolve(&layers, "architect", "plan-work").unwrap();
     assert!(p.system_fallback);
     assert_eq!(p.fallback, Some(FallbackReason::Refused));
-    let p = role_prompts::resolve(&layers, "tester", "write-tests").unwrap();
-    assert_eq!(p.fallback, Some(FallbackReason::Downloading));
+    assert!(matches!(
+        role_prompts::resolve(&layers, "tester", "write-tests"),
+        Err(PromptError::Downloading { .. })
+    ));
     // An action the store does not list falls back as before, with no reason to report.
     let p = role_prompts::resolve(&layers, "architect", "not-listed").unwrap();
     assert!(p.system_fallback);
@@ -361,23 +377,17 @@ fn a_refused_or_downloading_action_uses_the_general_prompt_and_says_why() {
         .lines()
         .filter(|l| l.contains("general prompt"))
         .collect();
-    assert_eq!(lines.len(), 2, "{logs}");
+    assert_eq!(lines.len(), 1, "{logs}");
     assert!(
         lines.iter().any(|l| l.contains("role=architect")
             && l.contains("action=plan-work")
             && l.contains("reason=\"refused\"")),
         "{logs}"
     );
-    assert!(
-        lines.iter().any(|l| l.contains("role=tester")
-            && l.contains("action=write-tests")
-            && l.contains("reason=\"downloading\"")),
-        "{logs}"
-    );
     assert!(!logs.contains("General rules"), "{logs}");
 
-    // Settings lists each action as using the general prompt, with its reason, and the prompt
-    // status names the refused entry beside the downloading one.
+    // Settings lists the refused action as using the general prompt, with its reason, and not
+    // the downloading one, which uses no prompt yet; the prompt status names both.
     let list = ok(&t, "config.prompts", json!({}));
     let listed = |key: &str| {
         list["prompts"]
@@ -391,8 +401,7 @@ fn a_refused_or_downloading_action_uses_the_general_prompt_and_says_why() {
     assert_eq!(plan["fallback"], "refused");
     assert_eq!(plan["body"], ARCHITECT);
     assert_eq!(plan["builtin_body"], "");
-    let tests = listed("roles/tester/write-tests").expect("the downloading action is listed");
-    assert_eq!(tests["fallback"], "downloading");
+    assert!(listed("roles/tester/write-tests").is_none());
     assert!(listed("roles/architect/_system")
         .unwrap()
         .get("fallback")
@@ -422,18 +431,20 @@ fn a_refused_or_downloading_action_uses_the_general_prompt_and_says_why() {
 }
 
 #[test]
-fn only_a_failed_download_says_go_online() {
+fn a_download_that_has_not_finished_makes_a_stage_wait() {
     let fx = Fx::new();
     let t = fx.threads();
-    // No index downloaded: go online.
+    let keys = json!(["architect/plan-work", "architect/_system"]);
+    // No index downloaded: the stage waits for both prompts it needs.
     t.set_store_prompts(LoadedPrompts {
         no_index: true,
         ..LoadedPrompts::default()
     });
     let err = t.role_prompt(None, "architect", "plan-work").unwrap_err();
-    assert!(err.message.contains("go online once"), "{}", err.message);
+    assert_eq!(err.stable_code(), Some("PROMPT.DOWNLOADING"));
+    assert_eq!(err.data.as_ref().unwrap()["keys"], keys);
 
-    // The index is here; its prompt files did not download: says how many, still needs online.
+    // The index is here, as the live store lists them; the files are still downloading.
     t.set_store_prompts(LoadedPrompts {
         seq: Some(96),
         listed: 2,
@@ -445,12 +456,8 @@ fn only_a_failed_download_says_go_online() {
         ..LoadedPrompts::default()
     });
     let err = t.role_prompt(None, "architect", "plan-work").unwrap_err();
-    assert!(
-        err.message
-            .contains("2 of the prompt store's prompts have not been downloaded yet"),
-        "{}",
-        err.message
-    );
+    assert_eq!(err.stable_code(), Some("PROMPT.DOWNLOADING"));
+    assert_eq!(err.data.as_ref().unwrap()["keys"], keys);
     assert!(!err.message.contains("could not use"), "{}", err.message);
 
     // Everything here; the store has no such prompt: neither hint.

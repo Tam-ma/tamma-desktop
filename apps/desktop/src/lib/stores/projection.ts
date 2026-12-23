@@ -1696,6 +1696,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // So do the messages that no flow can run: none was downloaded yet, or Tamma is too old.
       const notice = p["kind"];
       const flows = orc && (notice === "flows.missing" || notice === "flows.unusable") ? i18n.t(notice) : null;
+      // And why a request waits for Tamma's prompts: they are coming, the computer seems offline,
+      // or the prompt store is not answering.
+      const prompts = orc && (notice === "prompts.downloading" || notice === "prompts.offline" || notice === "prompts.failing")
+        ? i18n.t(notice)
+        : null;
       const updateNotice = orc && notice === "run.update_required" ? i18n.t("tammaAi.guide.updateRequired") : null;
       const updateRequired = orc && (notice === "run.update_required" || notice === "flows.unusable");
       const asks = orc && p["asks"] === true;
@@ -1731,7 +1736,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
         ...(orc && p["kind"] === "run.fixing" && !health ? { repairNotice: true } : {}),
         ...(updateRequired ? { updateRequired: true } : {}),
-        text: health ?? flows ?? updateNotice ?? text ?? "",
+        text: health ?? flows ?? prompts ?? updateNotice ?? text ?? "",
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         at: timestamp,
         streaming: false,

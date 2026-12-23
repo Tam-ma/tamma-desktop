@@ -804,7 +804,7 @@ describe("live projection", () => {
     expect(providerHealthText({ event: "tools_back", account: kimi })).toBe("Tamma's tools reach kimi-code again.");
   });
 
-  it.each(["flows.missing", "flows.unusable"] as const)("says %s in the person's language", (kind) => {
+  it.each(["flows.missing", "flows.unusable", "prompts.downloading", "prompts.offline", "prompts.failing"] as const)("says %s in the person's language", (kind) => {
     const said = (messageId: string) => ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind, messageId, text: "From the daemon." });
     const s = live();
     try {

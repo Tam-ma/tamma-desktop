@@ -371,6 +371,65 @@ fn red_is_measured_on_the_tests_only_commit_a() {
     );
 }
 
+/// A coding run started while Tamma's prompts download waits for its session prompt: no turn
+/// without it, never stalled or failed, one line in the chat. When the prompt comes it goes on by
+/// itself, on that prompt, with nothing more said.
+#[test]
+fn a_coding_run_started_during_the_download_waits_then_goes_on_by_itself() {
+    let (h, repo, agent, _runner, wf, base_oid) = setup(false);
+    let kicks = common::record_kicks(&wf);
+    let keys = ["developer/implement-tdd", "developer/_system"];
+    let store = common::DownloadingStore::install(&wf, &keys);
+    agent.push(|turn| {
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/greet_test.rs"), RED_TEST).unwrap();
+        git_commit(root, "test: add failing greet tests");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+        git_commit(root, "feat: implement greet");
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+
+    let id = start_session(&wf, &repo, &base_oid, None);
+    assert_eq!(wf.devrun_drive(&id).unwrap(), "active");
+    common::drive_kicked(&wf, &kicks);
+    assert!(agent.turns().is_empty(), "no turn without its prompt");
+    let run = wf.devruns_get(json!({"run_id": id})).unwrap();
+    assert_eq!(run["status"], "active", "{run}");
+    assert!(run["last_error"].is_null(), "not stalled: {run}");
+    let downloading = [(
+        "prompts.downloading".to_owned(),
+        tamma_workflows::prompt_wait::PromptStoreLink::Downloading
+            .text()
+            .to_owned(),
+    )];
+    assert_eq!(common::prompt_lines(&h), downloading);
+
+    store.arrive(&wf, &keys);
+    assert!(common::drive_kicked(&wf, &kicks).contains(&id));
+    let turns = agent.turns();
+    assert_eq!(turns.len(), 1);
+    assert!(
+        turns[0]
+            .prompt
+            .starts_with("ROLE PROMPT developer/implement-tdd"),
+        "{}",
+        turns[0].prompt
+    );
+    let run = wf.devruns_get(json!({"run_id": id})).unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(common::prompt_lines(&h), downloading);
+}
+
 #[test]
 fn red_falls_back_to_overlay_when_there_is_no_tests_only_commit() {
     let (h, repo, agent, runner, wf, base_oid) = setup(false);

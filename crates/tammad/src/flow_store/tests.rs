@@ -1,7 +1,7 @@
 //! The flow check against a server in this test; the live store is never asked.
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -545,6 +545,112 @@ async fn a_hashed_prompt_is_fetched_and_a_refused_one_is_logged_once() {
     );
     assert!(lock(&again.logged).contains(&key));
     assert!(again.prompts_not_logged(&chosen).is_empty());
+}
+
+/// A run waiting for prompts has its own fetched first; the rest follow in the index's order.
+#[test]
+fn the_prompts_a_waiting_run_needs_are_fetched_first() {
+    let wanted = |key: &str| WantedPrompt {
+        key: key.to_owned(),
+        role: key.split('/').next().unwrap().to_owned(),
+        action: key.split('/').nth(1).unwrap().to_owned(),
+        path: format!("prompts/{key}/{}.md", sha(key.as_bytes())),
+        sha256: sha(key.as_bytes()),
+        size: 1,
+    };
+    let all = [
+        wanted("architect/_system"),
+        wanted("architect/plan-work"),
+        wanted("developer/_system"),
+        wanted("developer/implement-feature"),
+    ];
+    let needs = BTreeSet::from(["developer/implement-feature".to_owned()]);
+    let mut tried = BTreeSet::new();
+    let mut order = Vec::new();
+    while let Some(next) = next_prompt(&all, &tried, &needs) {
+        tried.insert(all[next].clone());
+        order.push(all[next].key.as_str());
+    }
+    assert_eq!(
+        order,
+        [
+            "developer/implement-feature",
+            "architect/_system",
+            "architect/plan-work",
+            "developer/_system"
+        ]
+    );
+    assert_eq!(
+        next_prompt(&all, &BTreeSet::new(), &BTreeSet::new()),
+        Some(0)
+    );
+}
+
+/// What the chat tells a waiting person comes from how the store answered: not reached at all
+/// (the computer may be offline), or reached and not giving the file (the store is failing).
+#[test]
+fn a_failure_says_whether_the_store_was_reached() {
+    for offline in [Lost::Dns, Lost::Timeout, Lost::Refused, Lost::Other] {
+        assert_eq!(
+            Failed::Lost(offline).link(),
+            PromptStoreLink::Offline,
+            "{offline:?}"
+        );
+    }
+    let failing = [
+        Failed::Lost(Lost::Http(503)),
+        Failed::Lost(Lost::Http(404)),
+        Failed::Lost(Lost::TooLarge(10)),
+        Failed::Lost(Lost::Tls),
+        Failed::Read(std::io::ErrorKind::PermissionDenied),
+    ];
+    for failed in failing {
+        assert_eq!(failed.link(), PromptStoreLink::Failing, "{failed:?}");
+    }
+}
+
+/// A check tells the workflows how the store answered: a prompt the store does not give makes
+/// it failing, a store that cannot be reached offline, and a check that gets everything puts
+/// it back to downloading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_says_how_the_store_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, p) = (Server::start(), Publisher::new());
+    let text = b"---\nversion: 1\n---\nPlan the work.\n";
+    let path = format!("prompts/architect/plan-work/{}.md", sha(text));
+    let index = p.publish_prompts(
+        1,
+        json!({"architect/plan-work": {"path": path, "sha256": sha(text), "size": text.len(),
+                                       "version": 1}}),
+    );
+    server.put("index.json", 200, None, &index);
+    server.put(&path, 503, None, b"");
+    let wf = workflows(dir.path());
+    let config = p.config(&server.address);
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let flows = flows.await.unwrap();
+    assert!(!flows.check().await);
+    assert_eq!(wf.prompt_store_link(), PromptStoreLink::Failing);
+    assert!(wf
+        .store_prompts()
+        .downloading
+        .contains("architect/plan-work"));
+    server.put(&path, 200, None, text);
+    assert!(flows.check().await);
+    assert_eq!(wf.prompt_store_link(), PromptStoreLink::Downloading);
+
+    // Nothing listens there: not reached.
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let config = p.config(&format!("http://127.0.0.1:{closed}/production/"));
+    let other = tempfile::tempdir().unwrap();
+    let wf = workflows(other.path());
+    let flows = Flows::open(&config, other.path().join("flows"), wf.clone());
+    let flows = flows.await.unwrap();
+    assert!(!flows.check().await);
+    assert_eq!(wf.prompt_store_link(), PromptStoreLink::Offline);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

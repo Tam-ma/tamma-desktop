@@ -75,13 +75,18 @@ fn scope_of(raw: Option<&str>, repo: Option<&Path>) -> Result<Scope> {
 fn known(layers: &role_prompts::Layers, role: &str, action: &str) -> Result<()> {
     let k = role_prompts::key(role, action);
     // An action the store lists but whose text this app could not use can get an edit too:
-    // that is how the person replaces the general prompt it falls back to.
+    // that is how the person replaces the general prompt it falls back to. So can one whose
+    // file is still downloading: the person's own text answers without waiting for it.
     let ok = role_prompts::valid_name(role)
         && role_prompts::valid_name(action)
         && (layers.builtin.contains_key(&k)
             || layers.user.contains_key(&k)
             || layers.project.contains_key(&k)
-            || layers.store_gap(role, action).is_some());
+            || layers.store_gap(role, action).is_some()
+            || layers
+                .store
+                .downloading
+                .contains(&format!("{role}/{action}")));
     if ok {
         return Ok(());
     }
@@ -92,9 +97,6 @@ fn known(layers: &role_prompts::Layers, role: &str, action: &str) -> Result<()> 
         role_prompts::StoreState::Refused { refused, listed } => format!(
             " (Tamma downloaded its prompt store, but this version of Tamma could not use {refused} of its {listed} prompts)"
         ),
-        role_prompts::StoreState::Downloading { missing } => {
-            format!(" ({missing} of the prompt store's prompts have not been downloaded yet)")
-        }
         role_prompts::StoreState::Loaded => String::new(),
     };
     Err(ThreadsError::invalid_coded(
@@ -349,7 +351,9 @@ impl Threads {
 
     /// The rendered prompt a stage's turn receives for `role` + `action`, from this project's
     /// Tamma-owned layers. Fails loudly: `PROMPT.NOT_FOUND` when nothing answers,
-    /// `PROMPT.TEMPLATE_INVALID` when the prompt that answered does not render.
+    /// `PROMPT.DOWNLOADING` (detail `keys`: the store's keys it waits for) when the prompt store
+    /// may still bring what it needs, `PROMPT.TEMPLATE_INVALID` when the prompt that answered
+    /// does not render.
     pub fn role_prompt(&self, repo: Option<&Path>, role: &str, action: &str) -> Result<String> {
         let layers = self.prompt_layers(repo)?;
         if let Ok(p) = role_prompts::resolve(&layers, role, action) {
@@ -357,12 +361,23 @@ impl Threads {
                 self.log_fallback_once(&p.role, &p.action, reason);
             }
         }
-        role_prompts::render(&layers, role, action).map_err(|e| {
-            let code = match e {
-                role_prompts::PromptError::NotFound { .. } => codes::PROMPT_NOT_FOUND,
-                role_prompts::PromptError::Template { .. } => codes::PROMPT_TEMPLATE,
-            };
-            ThreadsError::coded(tamma_core::ErrorCode::Internal, code, e.to_string())
+        role_prompts::render(&layers, role, action).map_err(|e| match &e {
+            role_prompts::PromptError::Downloading { keys, .. } => ThreadsError::coded(
+                tamma_core::ErrorCode::Conflict,
+                codes::PROMPT_DOWNLOADING,
+                e.to_string(),
+            )
+            .with_detail(serde_json::json!({ "keys": keys })),
+            role_prompts::PromptError::NotFound { .. } => ThreadsError::coded(
+                tamma_core::ErrorCode::Internal,
+                codes::PROMPT_NOT_FOUND,
+                e.to_string(),
+            ),
+            role_prompts::PromptError::Template { .. } => ThreadsError::coded(
+                tamma_core::ErrorCode::Internal,
+                codes::PROMPT_TEMPLATE,
+                e.to_string(),
+            ),
         })
     }
 }

@@ -892,3 +892,110 @@ impl tamma_workflows::machine::LoadSource for ClosingMachine {
         tamma_workflows::machine::LoadSource::read(&CalmMachine, volumes, processes)
     }
 }
+
+/// The prompt store while it downloads, answering as the daemon's resolver does: a lookup of a
+/// role+action waits (`PROMPT.DOWNLOADING`, with the store keys it waits for) while the action's
+/// prompt or its role's `_system` prompt is listed and not downloaded yet; then it answers
+/// `ROLE PROMPT <role>/<action>`. The store's index is here, as the live one gives it (`seq` 96,
+/// 403 entries listed, keys `<wire role>/<action>`).
+#[derive(Clone, Default)]
+pub struct DownloadingStore {
+    downloading: Arc<Mutex<std::collections::BTreeSet<String>>>,
+}
+
+impl DownloadingStore {
+    /// Installs the store on `wf` with `keys` still downloading.
+    pub fn install(wf: &Workflows, keys: &[&str]) -> DownloadingStore {
+        let store = DownloadingStore::default();
+        store
+            .downloading
+            .lock()
+            .unwrap()
+            .extend(keys.iter().map(|k| (*k).to_owned()));
+        let source = store.clone();
+        wf.set_role_prompts(Arc::new(move |_, role, action| {
+            source.resolve(role, action)
+        }));
+        wf.set_store_prompts(store.loaded());
+        store
+    }
+
+    fn resolve(&self, role: &str, action: &str) -> tamma_workflows::Result<String> {
+        let downloading = self.downloading.lock().unwrap();
+        let keys: Vec<String> = [format!("{role}/{action}"), format!("{role}/_system")]
+            .into_iter()
+            .filter(|k| downloading.contains(k))
+            .collect();
+        if keys.is_empty() {
+            return Ok(format!("ROLE PROMPT {role}/{action}"));
+        }
+        Err(tamma_workflows::WorkflowError::new(
+            tamma_core::ErrorCode::Conflict,
+            format!("the prompt for role `{role}` action `{action}` is still downloading"),
+        )
+        .with_data(json!({"code": "PROMPT.DOWNLOADING", "keys": keys})))
+    }
+
+    /// What the daemon publishes: the index's prompts, `downloading` still to come.
+    pub fn loaded(&self) -> tamma_workflows::flow_store::LoadedPrompts {
+        tamma_workflows::flow_store::LoadedPrompts {
+            downloading: self.downloading.lock().unwrap().clone(),
+            seq: Some(96),
+            listed: 403,
+            ..Default::default()
+        }
+    }
+
+    /// `keys` came: the daemon publishes the store's prompts again, as after each file.
+    pub fn arrive(&self, wf: &Workflows, keys: &[&str]) {
+        {
+            let mut downloading = self.downloading.lock().unwrap();
+            for k in keys {
+                downloading.remove(*k);
+            }
+        }
+        wf.set_store_prompts(self.loaded());
+    }
+}
+
+/// Records each background drive asked for, as the daemon's kicker would start it.
+pub fn record_kicks(wf: &Workflows) -> Arc<Mutex<Vec<String>>> {
+    let kicks: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = kicks.clone();
+    wf.set_kicker(Arc::new(move |id: String| log.lock().unwrap().push(id)));
+    kicks
+}
+
+/// Drives each run a background drive was asked for, as the daemon's kicker does, until none is
+/// asked for any more. The ids driven, in order.
+pub fn drive_kicked(wf: &Workflows, kicks: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+    let mut driven = Vec::new();
+    loop {
+        let next: Vec<String> = std::mem::take(&mut *kicks.lock().unwrap());
+        if next.is_empty() {
+            return driven;
+        }
+        for id in next {
+            let _ = wf.drive(&id);
+            driven.push(id);
+        }
+    }
+}
+
+/// The chat lines said while runs waited for prompts, as `(kind, text)`.
+pub fn prompt_lines(h: &Harness) -> Vec<(String, String)> {
+    h.events_of("ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter(|p| {
+            p["kind"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("prompts."))
+        })
+        .map(|p| {
+            (
+                p["kind"].as_str().unwrap().to_owned(),
+                p["text"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
