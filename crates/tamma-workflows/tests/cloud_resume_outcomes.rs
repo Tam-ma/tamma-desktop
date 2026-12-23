@@ -380,3 +380,91 @@ fn a_run_the_cell_had_finished_ends_as_it_ended_and_says_nothing_went_on() {
     let saved = common::status(&next, &id);
     assert!(saved["outputs"]["cloud_binding"]["resume_retries"].is_null());
 }
+
+/// The cell halts the bound run; a continuation's run escalates (so the work stops there).
+/// `at_resume`: Tamma finds the halt at its resume, after the restart (else it sees it live).
+struct Halting {
+    at_resume: bool,
+    resumed: Mutex<bool>,
+    /// The `cloud_binding` each continuation started with.
+    starts: Mutex<Vec<Value>>,
+}
+
+impl Halting {
+    fn new(at_resume: bool) -> Arc<Self> {
+        Arc::new(Self {
+            at_resume,
+            resumed: Mutex::new(false),
+            starts: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl CloudPlanner for Halting {
+    fn enabled(&self) -> Result<bool> {
+        Ok(true)
+    }
+    fn validate_request(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn start(&self, row: &WorkflowRow, _: &str) -> Result<String> {
+        let binding = row.outputs.get("cloud_binding").cloned().unwrap();
+        self.starts.lock().unwrap().push(binding);
+        Ok("continuation-run".into())
+    }
+    fn status(&self, run_id: &str) -> Result<String> {
+        if run_id == "continuation-run" {
+            return Ok("escalated".into());
+        }
+        assert_eq!(run_id, "server-run");
+        if self.at_resume && !*self.resumed.lock().unwrap() {
+            return Ok("interrupted".into());
+        }
+        Ok("halted".into())
+    }
+    fn cancel(&self, _: &str) -> Result<()> {
+        panic!("cancelled the halted run")
+    }
+    fn resume(&self, _: &WorkflowRow, run_id: &str) -> Result<CloudResume> {
+        assert!(self.at_resume, "resumed a run that was never interrupted");
+        assert_eq!(run_id, "server-run");
+        *self.resumed.lock().unwrap() = true;
+        Ok(CloudResume::Ended {
+            reason: "run_expired".into(),
+        })
+    }
+}
+
+/// A halt Tamma finds at its resume goes on as the same halt seen live: one line says it
+/// ended, then the same continuation starts. When Tamma noticed changes nothing; the halt
+/// policy itself is the same for both.
+#[test]
+fn a_halt_found_at_the_resume_goes_on_as_the_same_halt_seen_live() {
+    let mut continued = Vec::new();
+    for at_resume in [false, true] {
+        let (h, id) = interrupted();
+        let planner = Halting::new(at_resume);
+        let next = h.open();
+        next.set_cloud_planner(planner.clone());
+        assert_eq!(
+            next.drive(&id).unwrap(),
+            "escalated",
+            "at_resume {at_resume}"
+        );
+        let lines = chat_lines(&h);
+        if at_resume {
+            assert_eq!(
+                lines,
+                ["Tamma restarted. This work ran past its time limit while Tamma was stopped, so it ended."]
+            );
+        } else {
+            assert!(lines.is_empty());
+        }
+        let starts = planner.starts.lock().unwrap().clone();
+        assert_eq!(starts.len(), 1, "one continuation, at_resume {at_resume}");
+        continued.push(starts);
+    }
+    assert_eq!(continued[0], continued[1], "the same continuation");
+    assert_eq!(continued[0][0]["run_id"], "server-run");
+    assert_eq!(continued[0][0]["continuations"], 1);
+}
