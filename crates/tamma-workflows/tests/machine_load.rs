@@ -620,7 +620,7 @@ fn a_stop_flow_turned_off_mid_run_refuses_at_the_step_and_then_up_front() {
         refused,
         json!({"flow_id": CHECK_FLOW, "skipped": true, "reason": "flow_turned_off",
                "turned_off": STOP_FLOW,
-               "why": format!("it needs {STOP_FLOW}, which is turned off in the flow store"),
+               "why": "a flow it starts is turned off in the flow store",
                "workflow_id": null})
     );
     assert_eq!(h.events_of(CHECKED_EVENT).len(), 1);

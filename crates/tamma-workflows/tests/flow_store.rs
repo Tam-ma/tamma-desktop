@@ -556,6 +556,37 @@ fn a_flow_turned_off_whose_version_fails_to_load_stays_off() {
     );
 }
 
+/// `enabled` is read before anything else in an entry: an exact JSON `false` keeps the flow off
+/// even when the rest of its entry is unusable (its `active` is not listed, or a path is not the
+/// contract's). The string `"false"` is no switch: that entry is broken, and not off.
+#[test]
+fn an_unusable_entry_that_says_false_is_off_and_one_that_says_the_string_is_only_broken() {
+    const CODING: &str = tamma_workflows::devruns::coding::LOCAL_WORKFLOW_ID;
+    const DEBUG: &str = tamma_workflows::devruns::debug::LOCAL_WORKFLOW_ID;
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::with(&[(CODING, "1.0.0"), (DEBUG, "1.0.0"), (ONE, "1.0.0")]);
+    let flows = &mut p.payload["flows"];
+    flows[CODING]["enabled"] = json!(false);
+    flows[CODING]["active"] = json!("9.0.0");
+    flows[DEBUG]["enabled"] = json!(false);
+    flows[DEBUG]["versions"]["1.0.0"]["path"] = json!("elsewhere.json");
+    flows[ONE]["enabled"] = json!("false");
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = store.choose();
+    for id in [CODING, DEBUG, ONE] {
+        assert_eq!(
+            chosen.loaded.broken(id).unwrap().reason,
+            "its entry in the flow index is not usable",
+            "{id}"
+        );
+    }
+    assert_eq!(
+        chosen.loaded.turned_off,
+        BTreeSet::from([CODING.to_owned(), DEBUG.to_owned()])
+    );
+}
+
 #[test]
 fn a_version_that_is_not_text_gives_way_to_the_next_older_one() {
     let root = tempfile::tempdir().unwrap();

@@ -194,6 +194,7 @@ it.each([
   ["is still downloading", () => ({ ...OFF_REPLY, reason: "flow_downloading" }), en["repos.scanDownloading"]],
   ["has a definition that did not load", refusedAsOff, en["repos.scanDisabled"]],
   ["is turned off in the flow store", () => ({ ...OFF_REPLY, reason: "flow_turned_off", turned_off: "project.repos.discover" }), en["repos.scanTurnedOff"]],
+  ["starts flows that nest too deep", () => ({ ...OFF_REPLY, reason: "flow_too_deep", turned_off: null }), en["repos.scanTooDeep"]],
 ])("when the search flow %s, opening and Scan again say only that, never that nothing was found", async (_, discover, words) => {
   host({ project_repos_list: () => ({ repos: [] }), project_repos_discover: discover });
   openShop();

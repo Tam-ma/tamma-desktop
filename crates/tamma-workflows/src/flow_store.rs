@@ -138,9 +138,6 @@ struct Listed {
 struct Entry {
     active: FlowVersion,
     versions: BTreeMap<FlowVersion, Listed>,
-    /// The store's on/off switch for the whole flow (`enabled`, not per version). Off, no new
-    /// run starts; its version is still chosen and kept, so runs already going finish.
-    enabled: bool,
 }
 
 /// One published prompt as the index lists it (`prompts["<role>/<action>"]`).
@@ -276,6 +273,10 @@ struct Index {
     seq: u64,
     payload_sha256: String,
     flows: BTreeMap<String, Option<Entry>>,
+    /// The flows the store switched off (`enabled` exactly JSON `false`), read before anything
+    /// else in their entry: off stays off however broken the rest of the entry is. No new run
+    /// starts; a usable version is still chosen and kept, so runs already going finish.
+    off: BTreeSet<String>,
     prompts: BTreeMap<String, ListedPrompt>,
 }
 
@@ -512,14 +513,10 @@ impl FlowStore {
             return out;
         };
         out.prompts.seq = Some(index.seq);
+        out.loaded.turned_off = index.off.clone();
         for (id, entry) in &index.flows {
             match entry {
-                Some(entry) => {
-                    if !entry.enabled {
-                        out.loaded.turned_off.insert(id.clone());
-                    }
-                    self.choose_one(id, entry, &mut out);
-                }
+                Some(entry) => self.choose_one(id, entry, &mut out),
                 None => out.loaded.broken.push(Broken {
                     id: id.clone(),
                     version: None,
@@ -747,6 +744,11 @@ impl FlowStore {
                 .iter()
                 .map(|(id, e)| (id.clone(), entry(id, e)))
                 .collect(),
+            off: flows
+                .iter()
+                .filter(|(_, e)| e.get("enabled") == Some(&Value::Bool(false)))
+                .map(|(id, _)| id.clone())
+                .collect(),
             prompts,
         })
     }
@@ -902,18 +904,15 @@ fn entry(id: &str, e: &Value) -> Option<Entry> {
         );
     }
     let active = version(e["active"].as_str()?)?;
-    // A JSON boolean; one not written counts as on. Anything else is not the contract's, and
-    // never turns a flow on.
-    let enabled = match e.get("enabled") {
-        None => true,
-        Some(Value::Bool(on)) => *on,
-        Some(_) => return None,
-    };
-    versions.contains_key(&active).then_some(Entry {
-        active,
-        versions,
-        enabled,
-    })
+    // `enabled` is a JSON boolean (read into `Index::off`); one not written counts as on.
+    // Anything else, such as the string "false", is not the contract's: the entry is broken,
+    // and not off.
+    if !matches!(e.get("enabled"), None | Some(Value::Bool(_))) {
+        return None;
+    }
+    versions
+        .contains_key(&active)
+        .then_some(Entry { active, versions })
 }
 
 /// One prompt's entry in the signed index (`prompts["<role>/<action>"]`), or `None` if malformed.

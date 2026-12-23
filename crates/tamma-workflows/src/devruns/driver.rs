@@ -1503,26 +1503,12 @@ impl Workflows {
     /// Records a new run (or returns the one this attempt already started). The caller records
     /// the id, then drives it with [`Workflows::devrun_kick`].
     ///
-    /// A run on this computer whose flow the store turned off is refused
-    /// ([`super::FLOW_TURNED_OFF`]), never replaced by the built-in one. A hand-off inside a
-    /// run already going (`parent_run_id`) is part of that run, and goes on.
+    /// A new run on this computer while the flow store turned a flow of its tree off is refused
+    /// ([`super::FLOW_TURNED_OFF`], [`super::flow_off`]), never replaced by the built-in one.
+    /// The run this attempt already started is still found, and a hand-off inside a run
+    /// already going (`parent_run_id`) is part of that run: both go on.
     pub fn devrun_start(&self, start: &DevStart) -> Result<String> {
         let backend = self.dev_backend_for_new(start.kind);
-        let id = start.kind.local_workflow_id();
-        if backend.engine() == "local"
-            && start.parent_run_id.is_none()
-            && lock(&self.shared_flows).is_turned_off(id)
-        {
-            tracing::info!(flow = ?id, "a new run was refused: its flow is turned off in the flow store");
-            return Err(WorkflowError::coded(
-                tamma_core::ErrorCode::Conflict,
-                super::FLOW_TURNED_OFF,
-                match start.kind {
-                    Kind::Debug => "Debugging is switched off in Tamma's flow store at the moment.",
-                    Kind::Coding => "Coding is switched off in Tamma's flow store at the moment.",
-                },
-            ));
-        }
         self.devrun_start_with(start, backend)
     }
 
@@ -1688,6 +1674,9 @@ impl Workflows {
             }
             init
         });
+        let refused = (backend.engine() == "local" && start.parent_run_id.is_none())
+            .then(|| super::flow_off(&self.shared_flows(), kind))
+            .flatten();
         let made = self.tx(|tx| {
             // One run per attempt: the work run's stage reuses the run it started (a crash
             // between starting it and recording it starts no second one), and a hand-off
@@ -1723,6 +1712,11 @@ impl Workflows {
                         store::for_work_stage(tx, &start.work_workflow_id, &start.work_stage)?
                     {
                         return Ok((existing.run_id, false));
+                    }
+                    // Only a new row is refused: the run found above goes on.
+                    if let Some(off) = &refused {
+                        tracing::info!(flow = ?off, "a new run was refused: a flow it needs is turned off in the flow store");
+                        return Err(super::flow_turned_off(kind, off));
                     }
                     if let Some(explicit) = &start.thread_id {
                         explicit.clone()

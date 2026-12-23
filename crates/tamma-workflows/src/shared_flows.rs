@@ -671,7 +671,8 @@ impl Refusal {
     pub fn text(&self, id: &str) -> String {
         match self {
             Refusal::TurnedOff(off) if off == id => TURNED_OFF_TEXT.to_owned(),
-            Refusal::TurnedOff(off) => format!("it needs {off}, which is {TURNED_OFF_TEXT}"),
+            // The flow is named in the answer's `turned_off`, never in what a person reads.
+            Refusal::TurnedOff(_) => format!("a flow it starts is {TURNED_OFF_TEXT}"),
             Refusal::TooDeep => {
                 format!(
                     "the flows it starts nest deeper than {} levels",
@@ -2672,7 +2673,7 @@ mod tests {
             assert!(loaded.startable("s.root").is_none(), "{off}");
             assert_eq!(
                 Refusal::TurnedOff(off.into()).text("s.root"),
-                format!("it needs {off}, which is turned off in the flow store")
+                "a flow it starts is turned off in the flow store"
             );
         }
         assert_eq!(tree(chain, &[]).start_refused("s.root"), None);
@@ -2770,7 +2771,7 @@ mod tests {
                     "s.parent".to_owned(),
                     v(),
                     TURNED_OFF,
-                    "it needs s.off, which is turned off in the flow store".to_owned()
+                    "a flow it starts is turned off in the flow store".to_owned()
                 ),
             ]
         );

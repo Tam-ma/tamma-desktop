@@ -56,6 +56,34 @@ pub const FLOW_TURNED_OFF: &str = "DEVRUN.FLOW.TURNED_OFF";
 /// off: its request is kept, and it goes on by itself once the flow is on again.
 pub const FLOW_OFF_GATE: &str = "flow_off";
 
+/// The flow that keeps a new `kind` run on this computer from starting: the first one the flow
+/// store turned off in its tree, as a shared flow's start walks `requires.flows`. A coding run
+/// hands off to debug, so debug is in coding's tree. `None` when the whole tree is on.
+pub(crate) fn flow_off(flows: &crate::shared_flows::Loaded, kind: Kind) -> Option<String> {
+    let tree: &[Kind] = match kind {
+        Kind::Coding => &[Kind::Coding, Kind::Debug],
+        Kind::Debug => &[Kind::Debug],
+    };
+    tree.iter()
+        .find_map(|k| match flows.start_refused(k.local_workflow_id()) {
+            Some(crate::shared_flows::Refusal::TurnedOff(off)) => Some(off),
+            _ => None,
+        })
+}
+
+/// [`FLOW_TURNED_OFF`] for a new `kind` run held back by `off` (named in the error's data as
+/// `flow_id`, which the work run's wait records).
+pub(crate) fn flow_turned_off(kind: Kind, off: &str) -> crate::WorkflowError {
+    crate::WorkflowError::new(
+        tamma_core::ErrorCode::Conflict,
+        match kind {
+            Kind::Debug => "Debugging is switched off in Tamma's flow store at the moment.",
+            Kind::Coding => "Coding is switched off in Tamma's flow store at the moment.",
+        },
+    )
+    .with_data(serde_json::json!({"code": FLOW_TURNED_OFF, "flow_id": off}))
+}
+
 /// Every choice a debug or coding run's wait offers (`devruns.respond`). Desktop's shell checks
 /// the same list, and `tests/shell_contract.rs` keeps both equal to the waits' own choices.
 pub const RESPOND_CHOICES: &[&str] = &[

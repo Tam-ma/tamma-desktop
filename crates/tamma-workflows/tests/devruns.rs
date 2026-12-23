@@ -15946,7 +15946,13 @@ fn restarting_work_while_coding_is_still_off_waits_again_on_the_same_request() {
 
 /// Work started while coding is off: it waits on `flow_off`, said once.
 fn waiting_on_coding_off(f: &Fx, wf: &Workflows) -> String {
-    wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
+    waiting_on_off(f, wf, &[coding::LOCAL_WORKFLOW_ID])
+}
+
+/// Feature work started while the flows `off` are off: it waits on `flow_off`, said once, and
+/// its stage never reads "Waiting on you" (the person can only cancel).
+fn waiting_on_off(f: &Fx, wf: &Workflows, off: &[&str]) -> String {
+    wf.set_shared_flows(turned_off(off));
     script_coding_design_red(&f.agent);
     script_coding_rest(&f.agent, 1);
     f.runner.push(0, PASS4);
@@ -15954,7 +15960,207 @@ fn waiting_on_coding_off(f: &Fx, wf: &Workflows) -> String {
     let work = f.start(wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
     assert_eq!(work_status(wf, &work), "waiting");
     assert_eq!(flow_off_said(&f.h, &work), (1, 1));
+    assert_eq!(stage_says(&f.h, &work), "running");
     work
+}
+
+/// What the work run's implement stage last said of itself (its sub-thread status).
+fn stage_says(h: &Harness, work: &str) -> String {
+    let id = format!("{work}:implement");
+    h.events_of("SUBTHREAD.STATUS.CHANGED")
+        .iter()
+        .rev()
+        .find(|e| e["subThreadId"] == id.as_str())
+        .map(|e| e["status"].as_str().unwrap().to_owned())
+        .unwrap()
+}
+
+const CODING_OFF_TEXT: &str = "Coding is switched off in Tamma's flow store at the moment. Your \
+     request is kept: it goes on by itself once coding is switched back on.";
+const DEBUG_OFF_TEXT: &str = "Debugging is switched off in Tamma's flow store at the moment. \
+     Your request is kept: it goes on by itself once debugging is switched back on.";
+
+/// The wait's last `WORKFLOW.RUN.WAITING` message for the flow store's switch.
+fn flow_off_message(h: &Harness, work: &str) -> String {
+    h.events_of("WORKFLOW.RUN.WAITING")
+        .iter()
+        .rev()
+        .find(|e| e["gate"] == "flow_off" && e["workflow_id"] == work)
+        .map(|e| e["message"].as_str().unwrap().to_owned())
+        .unwrap()
+}
+
+#[test]
+fn coding_needs_debug_too_so_debug_off_keeps_new_coding_work_waiting_until_debug_is_on() {
+    let f = fx();
+    let wf = f.open();
+    let work = waiting_on_off(&f, &wf, &[debug::LOCAL_WORKFLOW_ID]);
+    let parked = status(&wf, &work);
+    assert_eq!(
+        parked["escalation"],
+        json!({"flow_off": {"run": "coding", "flow_id": debug::LOCAL_WORKFLOW_ID}})
+    );
+    assert_eq!(flow_off_message(&f.h, &work), DEBUG_OFF_TEXT);
+    assert!(devruns(&wf).is_empty());
+    // A new coding run is refused at its start too, naming debug.
+    let err = wf
+        .devrun_start(&start_spec(&f, Kind::Coding, Some(vec!["cargo".into()])))
+        .unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.FLOW.TURNED_OFF"));
+    assert_eq!(err.data.unwrap()["flow_id"], debug::LOCAL_WORKFLOW_ID);
+    // Debug on again: the whole tree is on, and the coding run starts.
+    wf.set_shared_flows(Default::default());
+    wf.drive(&work).unwrap();
+    assert_past_implement(&wf, &work);
+    assert_eq!(devruns(&wf).len(), 1);
+    assert_eq!(flow_off_said(&f.h, &work), (1, 1));
+}
+
+#[test]
+fn debug_work_waits_on_debug_alone_and_coding_coming_on_does_not_release_it() {
+    let f = fx();
+    let wf = f.open();
+    wf.set_shared_flows(turned_off(&[
+        coding::LOCAL_WORKFLOW_ID,
+        debug::LOCAL_WORKFLOW_ID,
+    ]));
+    let work = f.start(&wf, "Fix crash on export", json!({"cause_unknown": true}));
+    assert_eq!(work_status(&wf, &work), "waiting");
+    let parked = status(&wf, &work);
+    assert_eq!(
+        parked["escalation"],
+        json!({"flow_off": {"run": "debug", "flow_id": debug::LOCAL_WORKFLOW_ID}})
+    );
+    assert_eq!(flow_off_message(&f.h, &work), DEBUG_OFF_TEXT);
+    assert_eq!(flow_off_said(&f.h, &work), (1, 1));
+    // Only coding on again: debug is still off, so it waits on, saying nothing new.
+    wf.set_shared_flows(turned_off(&[debug::LOCAL_WORKFLOW_ID]));
+    wf.drive(&work).unwrap();
+    assert_eq!(status(&wf, &work)["escalation"], parked["escalation"]);
+    assert_eq!(flow_off_said(&f.h, &work), (1, 1));
+    assert!(devruns(&wf).is_empty());
+    // Debug on again: the debug run starts (and asks its intake question).
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Export crashes.", "environment": "target_runtime",
+            "verdict": "clarify", "questions": [{"text": "Which export format crashes?", "options": ["CSV", "PDF"]}]}),
+    );
+    wf.set_shared_flows(Default::default());
+    wf.drive(&work).unwrap();
+    assert_eq!(
+        run_of(&wf, "debug")["workflow_id"],
+        debug::LOCAL_WORKFLOW_ID
+    );
+    assert!(devruns(&wf).iter().all(|r| r["kind"] != "coding"));
+}
+
+#[test]
+fn coding_off_and_broken_is_still_off_and_its_work_waits_without_saying_it_twice() {
+    let f = fx();
+    let wf = f.open();
+    let mut off = tamma_workflows::shared_flows::load(&[(coding::LOCAL_WORKFLOW_ID, "{")]);
+    off.turned_off.insert(coding::LOCAL_WORKFLOW_ID.to_owned());
+    assert!(off.broken(coding::LOCAL_WORKFLOW_ID).is_some());
+    wf.set_shared_flows(off.clone());
+    let err = wf
+        .devrun_start(&start_spec(&f, Kind::Coding, Some(vec!["cargo".into()])))
+        .unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.FLOW.TURNED_OFF"));
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    assert_eq!(work_status(&wf, &work), "waiting");
+    assert_eq!(flow_off_message(&f.h, &work), CODING_OFF_TEXT);
+    // The same store again (its next check): still off, nothing said again.
+    wf.set_shared_flows(off);
+    wf.drive(&work).unwrap();
+    assert_eq!(work_status(&wf, &work), "waiting");
+    assert_eq!(flow_off_said(&f.h, &work), (1, 1));
+    assert!(devruns(&wf).is_empty());
+    assert!(f.agent.calls().is_empty());
+}
+
+#[test]
+fn a_run_this_attempt_already_started_is_found_while_coding_is_off_and_only_a_new_one_is_refused() {
+    let f = fx();
+    let wf = f.open();
+    let spec = |stage: &str| DevStart {
+        work_stage: stage.to_owned(),
+        ..start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]))
+    };
+    // Started, then the daemon stopped before the work run recorded it.
+    let id = wf.devrun_start(&spec("implement/devrun")).unwrap();
+    wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
+    assert_eq!(wf.devrun_start(&spec("implement/devrun")).unwrap(), id);
+    let err = wf.devrun_start(&spec("implement/devrun_r1")).unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.FLOW.TURNED_OFF"));
+    assert_eq!(devruns(&wf).len(), 1);
+}
+
+#[test]
+fn an_automatic_continuation_parked_while_coding_is_off_is_counted_once() {
+    let f = fx();
+    let wf = f.open();
+    // Coding runs are driven in the background, as in the daemon.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    // The coding run stopped unfinished, as a crash of its own leaves it. Written directly:
+    // this end state is reached without a real crash.
+    state_db(&f)
+        .execute(
+            "UPDATE dev_runs SET status = 'halted', outcome_code = 'agent_failed', phase = 'done',
+                 waiting_for = 'none', wait = NULL WHERE run_id = ?1",
+            [&run_id],
+        )
+        .unwrap();
+    wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
+    wf.drive(&work).unwrap();
+    let parked = status(&wf, &work);
+    assert_eq!(parked["status"], "waiting", "{parked}");
+    let stage = &parked["outputs"]["implement"];
+    assert_eq!(stage["devrun_auto_continuations"], 1, "{parked}");
+    assert_eq!(
+        stage["devrun_continuation"],
+        json!({"attempt": 1, "guidance": null, "from_person_escalation": false})
+    );
+    // On again: the kept continuation starts, and is not counted a second time.
+    wf.set_shared_flows(Default::default());
+    wf.drive(&work).unwrap();
+    let resumed = status(&wf, &work);
+    let stage = &resumed["outputs"]["implement"];
+    assert_eq!(stage["devrun_auto_continuations"], 1, "{resumed}");
+    assert!(stage.get("devrun_continuation").is_none(), "{resumed}");
+    assert_eq!(devruns(&wf).len(), 2);
+}
+
+#[test]
+fn a_daemon_start_that_loads_no_store_lets_work_waiting_on_an_off_flow_go_on() {
+    let f = fx();
+    let wf = f.open();
+    let work = waiting_on_coding_off(&f, &wf);
+    drop(wf);
+    // No store this time (its address is unusable): nothing is published, nothing is off.
+    let wf = f.open();
+    let report = wf.recover().unwrap();
+    assert!(
+        report["resumed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["workflow_id"] == work.as_str()),
+        "{report}"
+    );
+    assert_past_implement(&wf, &work);
+    assert_eq!(devruns(&wf).len(), 1);
+    assert_eq!(flow_off_said(&f.h, &work), (1, 1));
 }
 
 #[test]
@@ -16005,7 +16211,12 @@ fn a_daemon_restart_while_coding_is_off_says_nothing_new() {
     // As the daemon does: the saved store index is published before recovery drives runs.
     let wf = f.open();
     wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
-    wf.recover().unwrap();
+    let report = wf.recover().unwrap();
+    assert_eq!(
+        report["resumed"],
+        json!([{"workflow_id": work, "status": "waiting"}]),
+        "{report}"
+    );
     let after = status(&wf, &work);
     assert_eq!(after["status"], "waiting", "{after}");
     assert_eq!(after["escalation"], before["escalation"]);

@@ -84,7 +84,8 @@ downloaded and kept, so:
 - No new run of it starts. `workflow.shared.run` answers `skipped: true`, `reason:
   "flow_turned_off"`, `turned_off` naming the flow, and `why` (`turned off in the flow store`).
 - A start is refused the same way, before any step runs, when any flow in its `requires.flows`
-  tree is off, at any depth; `turned_off` names that flow. The walk follows each flow once (flows
+  tree is off, at any depth; `turned_off` names that flow, and `why` says a flow it starts is
+  turned off without naming it. The walk follows each flow once (flows
   that start each other end it) and goes at most `tamma_core::MAX_WORKFLOW_DEPTH` (3) levels
   down, the depth a run may start child runs to; a deeper tree answers
   `reason: "flow_too_deep"`.
@@ -100,33 +101,44 @@ downloaded and kept, so:
 
 ### Coding and debug (`adl.coding`, `adl.debug`)
 
-Off means off for these too. A new local debug or coding run whose flow is explicitly
-`"enabled": false` is refused (`DEVRUN.FLOW.TURNED_OFF`). The built-in path does not run in
-its place.
+Off means off for these too, and for the whole tree a run needs, as a shared flow's start
+walks `requires.flows`. A coding run can hand off to debug, so coding's tree holds both
+`adl.coding` and `adl.debug` (and what a store definition of either starts); debug's holds
+`adl.debug`. A new local run while a flow of its tree is turned off is refused
+(`DEVRUN.FLOW.TURNED_OFF`, with `flow_id` naming the flow that is off). The built-in path does
+not run in its place.
 
 - The work run that asked for it waits: status `waiting`, escalation
-  `{"flow_off": {"flow_id", "stage_id", "generation"}}`, and `WORKFLOW.RUN.WAITING` with
-  `gate: "flow_off"`, `reason: "flow_turned_off"` and a plain `message`. The same text goes
-  to its chat thread as a `run.paused` note: the work is switched off at the moment and the
-  request is kept. It is neither done nor failed.
-- The request lives in that work run, also across a restart. When a later load of the flows
-  shows the flow on again (the next store check, or the daemon's start), the run goes on by
-  itself (`WORKFLOW.RUN.RESUMED`, `resumed_by: "flow_on"`) and starts its coding or debug
-  run then. A load where the entry is gone or broken releases it the same way, onto the
-  built-in path. The person can also cancel it: a cancelled run stays cancelled when the flow
-  comes back on.
-- A continuation that a person's escalation answer asked for keeps that answer with the
-  stage (`<key>_continuation`) before it waits. When it goes on, it uses the answer and asks
-  nothing again.
-- A person who restarts the work while the flow is still off, or a recovery drive after a
-  daemon restart, leaves it waiting: no step runs. Only the flow coming back on releases it.
-  The work waits on the same request, with no second wait event or note.
+  `{"flow_off": {"run": "coding" | "debug", "flow_id"}}` (`flow_id` names the flow that is off),
+  and `WORKFLOW.RUN.WAITING` with `gate: "flow_off"`, `reason: "flow_turned_off"` and a plain
+  `message` (coding's or debugging's, after the flow that is off). The same text goes to its
+  chat thread as a `run.paused` note: the work is switched off at the moment and the request is
+  kept. It is neither done nor failed. Its stage reads as working, never "Waiting on you": the
+  person can only cancel it.
+- The request lives in that work run, also across a restart. It goes on by itself
+  (`WORKFLOW.RUN.RESUMED`, `resumed_by: "flow_on"`) once its whole tree is on again, and starts
+  its coding or debug run then. That is checked on every publish of the flows (each store
+  check, and the daemon's start once its saved index is loaded), on every drive of the waiting
+  run (a person's restart, a recovery after a daemon start, also one that loaded no store at
+  all), and once more right after the wait is written. A flow whose entry is gone, or broken
+  without `"enabled": false`, is on: the built-in path runs. The person can also cancel it: a
+  cancelled run stays cancelled when the flow comes back on.
+- Only a new run is refused: the run a stage attempt already started (a crash between starting
+  it and recording it) is found and goes on.
+- A continuation (one a person's escalation answer asked for, or an automatic one) keeps what
+  it decided with the stage (`<key>_continuation`) before it waits. When it goes on, it uses
+  that, asks nothing again and counts nothing twice.
+- A person who restarts the work while its tree is still off, or a recovery drive after a
+  daemon restart, leaves it waiting: no step runs. The work waits on the same request, with no
+  second wait event or note.
 - A run already going finishes, and a debug hand-off inside a coding run already going is
   part of that run.
 - With no entry for these ids, or a broken one, the built-in path runs as before. Only an
-  explicit `false` refuses. `enabled: false` is the person's switch and wins: an entry that
-  says `false` but whose versions fail to load is listed as broken and stays off, so new work
-  is still refused and never falls back to the built-in path.
+  explicit JSON `false` refuses. `enabled` is read before anything else in an entry: an entry
+  that says `false` stays off however broken the rest of it is (its `active` not listed, a path
+  that is not the contract's, versions that fail to load). It is listed as broken and stays
+  off, so new work is still refused and never falls back to the built-in path. Any other value,
+  such as the string `"false"`, is no switch: that entry is broken, and not off.
 - A run on Tamma AI follows Tamma AI's own index, not this one.
 
 ## Which version runs

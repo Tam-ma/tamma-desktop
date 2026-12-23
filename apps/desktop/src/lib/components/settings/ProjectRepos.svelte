@@ -25,13 +25,14 @@
   };
 
   // Every reason a search is off has its words.
-  const OFF: Record<RepoSearchOff, "" | "repos.scanOff" | "repos.scanNotFetched" | "repos.scanDownloading" | "repos.scanDisabled" | "repos.scanTurnedOff"> = {
+  const OFF: Record<RepoSearchOff, "" | "repos.scanOff" | "repos.scanNotFetched" | "repos.scanDownloading" | "repos.scanDisabled" | "repos.scanTurnedOff" | "repos.scanTooDeep"> = {
     "": "",
     unavailable: "repos.scanOff",
     not_fetched: "repos.scanNotFetched",
     downloading: "repos.scanDownloading",
     disabled: "repos.scanDisabled",
     turned_off: "repos.scanTurnedOff",
+    too_deep: "repos.scanTooDeep",
   };
 
   /** A state this panel does not know is shown as missing: nothing is offered for it. */

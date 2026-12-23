@@ -2179,8 +2179,8 @@ fn sub_thread_waiting_on(
 }
 
 /// What the person is told while their work waits for a flow the store turned off.
-fn flow_off_text(flow_id: &str) -> &'static str {
-    if flow_id == crate::devruns::debug::LOCAL_WORKFLOW_ID {
+fn flow_off_text(off: Option<&str>) -> &'static str {
+    if off == Some(crate::devruns::debug::LOCAL_WORKFLOW_ID) {
         "Debugging is switched off in Tamma's flow store at the moment. Your request is kept: \
          it goes on by itself once debugging is switched back on."
     } else {
@@ -2195,6 +2195,9 @@ fn flow_off_text(flow_id: &str) -> &'static str {
 fn sub_thread_wait_status(gate: &str, waiting_on: Option<&str>) -> &'static str {
     match (gate, waiting_on) {
         ("devrun", Some("coding")) | ("cloud_backoff", _) | (_, Some("orchestrator")) => "running",
+        // Waiting for the flow store to switch a flow on again: nothing is the person's to
+        // answer (they can only cancel), so it never reads "Waiting on you".
+        (crate::devruns::FLOW_OFF_GATE, _) => "running",
         _ => "waiting",
     }
 }
@@ -4779,48 +4782,36 @@ impl Workflows {
         Ok(resumed)
     }
 
-    /// Work runs waiting for a flow the store turned off (`flow_off`) whose flow is not off any
-    /// more go on: running again (`WORKFLOW.RUN.RESUMED`, `resumed_by: flow_on`), and kicked.
-    /// Generation-checked. Returns the runs released.
+    /// Work runs waiting for a flow the store turned off (`flow_off`) whose run's whole tree is
+    /// on again ([`crate::devruns::flow_off`]) go on: running again (`WORKFLOW.RUN.RESUMED`,
+    /// `resumed_by: flow_on`), and kicked. Returns the runs released.
     pub fn resume_flow_off_waits(&self) -> Result<Vec<String>> {
         let flows = self.shared_flows();
         let now = self.now();
         let released = self.tx(|tx| {
             let mut stmt = tx.prepare(
-                "SELECT workflow_id, generation, escalation FROM workflows
+                "SELECT workflow_id, json_extract(escalation, '$.flow_off.run') FROM workflows
                  WHERE status = 'waiting' AND json_extract(escalation, '$.flow_off') IS NOT NULL
                  ORDER BY workflow_id",
             )?;
             let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             drop(stmt);
+            let on = rows.into_iter().filter(|(_, run)| {
+                crate::devruns::Kind::parse(run)
+                    .and_then(|kind| crate::devruns::flow_off(&flows, kind))
+                    .is_none()
+            });
             let mut released = Vec::new();
-            for (id, generation, escalation) in rows {
-                let wait = serde_json::from_str::<Value>(&escalation)
-                    .map(|v| v["flow_off"].clone())
-                    .unwrap_or(Value::Null);
-                let still_off = wait["flow_id"]
-                    .as_str()
-                    .is_none_or(|flow| flows.is_turned_off(flow));
-                if wait["generation"].as_i64() != Some(generation) || still_off {
-                    continue;
-                }
-                let changed = tx.execute(
-                    "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?3
-                     WHERE workflow_id = ?1 AND status = 'waiting' AND generation = ?2",
-                    params![id, generation, now],
+            for (id, _) in on {
+                tx.execute(
+                    "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2
+                     WHERE workflow_id = ?1",
+                    params![id, now],
                 )?;
-                if changed == 1 {
-                    emit_resumed_event(tx, &load_workflow(tx, &id)?, "flow_on")?;
-                    released.push(id);
-                }
+                emit_resumed_event(tx, &load_workflow(tx, &id)?, "flow_on")?;
+                released.push(id);
             }
             Ok(released)
         })?;
@@ -5750,21 +5741,26 @@ impl Workflows {
             self.cleanup_run_temp(&wf.workflow_id);
             return Ok(Some("dry_run_completed".into()));
         }
-        // Waiting for an account's usage to reset: it stays parked until the hub says one of
-        // its accounts can run (after Try again, a re-check or a reset). `workflow.resume`
-        // and every drive re-ask, so a successful Try again releases it here too.
-        // Waiting because its flow is turned off in the store: only turning the flow on again
-        // releases it (`resume_flow_off_waits`, from every `set_shared_flows`). A restart or
-        // recovery drive leaves it waiting on the same kept request; setting it running here
-        // would refuse it again and say "paused" a second time.
+        // Waiting because a flow its run needs is turned off in the store: only that tree being
+        // on again releases it ([`Self::resume_flow_off_waits`], from every `set_shared_flows`
+        // and here). A restart or recovery drive while it is still off leaves it waiting on the
+        // same kept request: setting it running would refuse it again and say "paused" a
+        // second time. One whose flows came on while no new index was published (a daemon start
+        // that loaded no store) goes on now.
         if wf.status == "waiting"
             && wf
                 .escalation
                 .as_ref()
                 .is_some_and(|e| e.get("flow_off").is_some())
         {
+            if self.resume_flow_off_waits()?.contains(&wf.workflow_id) {
+                return Ok(None);
+            }
             return Ok(Some("waiting".into()));
         }
+        // Waiting for an account's usage to reset: it stays parked until the hub says one of
+        // its accounts can run (after Try again, a re-check or a reset). `workflow.resume`
+        // and every drive re-ask, so a successful Try again releases it here too.
         if let Some(limits) = wf
             .escalation
             .as_ref()
@@ -6292,6 +6288,12 @@ impl Workflows {
                 Ok(None)
             }
             Step::Waiting { bookmark_id, kind } => {
+                let flow_off_id = if kind == crate::devruns::FLOW_OFF_GATE {
+                    crate::devruns::Kind::parse(&bookmark_id)
+                        .and_then(|run| crate::devruns::flow_off(&self.shared_flows(), run))
+                } else {
+                    None
+                };
                 let cloud_retry_after: Option<i64> = self.tx(|tx| {
                     let retry_after_ms = if kind == "cloud_backoff" {
                         let current = load_workflow(tx, &wf.workflow_id)?;
@@ -6328,13 +6330,10 @@ impl Workflows {
                         )?;
                         usize::from(was_running)
                     } else if kind == crate::devruns::FLOW_OFF_GATE {
-                        // What it waits for, so turning the flow on again finds it.
+                        // The run it waits to start (`bookmark_id`, its kind) and the flow of its
+                        // tree that is off, so turning the tree on again finds it.
                         let esc = serde_json::to_string(&json!({
-                            "flow_off": {
-                                "flow_id": bookmark_id,
-                                "stage_id": stage.id(),
-                                "generation": wf.generation,
-                            }
+                            "flow_off": {"run": bookmark_id, "flow_id": flow_off_id},
                         }))?;
                         tx.execute(
                             "UPDATE workflows SET status = 'waiting', escalation = ?2, updated_at = ?3
@@ -6354,7 +6353,7 @@ impl Workflows {
                         }
                         if kind == crate::devruns::FLOW_OFF_GATE {
                             // Said plainly: the work is not done and has not failed, it waits.
-                            let text = flow_off_text(&bookmark_id);
+                            let text = flow_off_text(flow_off_id.as_deref());
                             payload["reason"] = json!(crate::shared_flows::TURNED_OFF);
                             payload["message"] = json!(text);
                             crate::orc::thread_note_listing(tx, wf, "run.paused", stage.id(), text, None, &now)?;
@@ -6392,6 +6391,11 @@ impl Workflows {
                     let delay_ms =
                         u64::try_from(until.saturating_sub(self.now_ms()).max(0)).unwrap_or(0);
                     self.kick_after(&wf.workflow_id, delay_ms);
+                }
+                if kind == crate::devruns::FLOW_OFF_GATE {
+                    // Its flows may have come on since the start was refused: checked once more
+                    // now the wait is written (a release kicks it).
+                    self.resume_flow_off_waits()?;
                 }
                 Ok(Some("waiting".into()))
             }
@@ -11975,7 +11979,7 @@ impl Workflows {
         // flow is on again ([`Self::resume_flow_off_waits`]). Nothing runs in its place.
         let flow_off = |e: &WorkflowError| {
             (e.stable_code() == Some(crate::devruns::FLOW_TURNED_OFF)).then(|| Step::Waiting {
-                bookmark_id: run_kind.local_workflow_id().to_owned(),
+                bookmark_id: run_kind.as_str().to_owned(),
                 kind: crate::devruns::FLOW_OFF_GATE.into(),
             })
         };

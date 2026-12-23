@@ -1192,7 +1192,7 @@ fn a_flow_turned_off_deep_in_what_a_flow_starts_refuses_its_start_before_any_ste
         refused,
         json!({"flow_id": SAMPLE, "skipped": true, "reason": "flow_turned_off",
                "turned_off": "sample.leaf",
-               "why": "it needs sample.leaf, which is turned off in the flow store",
+               "why": "a flow it starts is turned off in the flow store",
                "workflow_id": null})
     );
     let list = wf.workflow_list(json!({})).unwrap();
@@ -1207,4 +1207,42 @@ fn a_flow_turned_off_deep_in_what_a_flow_starts_refuses_its_start_before_any_ste
     flows.turned_off.clear();
     let ran = wf.shared_flow_run_in(&flows, ask, "local:test").unwrap();
     assert_eq!(ran["status"], "completed", "{ran}");
+}
+
+/// Flows that start each other deeper than a run may start child runs are refused up front
+/// through `workflow.shared.run` (`flow_too_deep`), with no flow named and nothing run.
+#[test]
+fn a_flow_whose_starts_nest_too_deep_refuses_its_start_before_any_step() {
+    let h = harness();
+    let (wf, registry) = open(&h, &project(&h), false);
+    let range = FlowRange::try_from("^1.0".to_owned()).unwrap();
+    let mut flows = turned_off(&[]);
+    let base = flows.flow(SAMPLE).unwrap().clone();
+    let depth = usize::from(tamma_core::MAX_WORKFLOW_DEPTH);
+    let ids: Vec<String> = std::iter::once(SAMPLE.to_owned())
+        .chain((1..=depth + 1).map(|n| format!("sample.level{n}")))
+        .collect();
+    flows.flows.retain(|f| f.id != SAMPLE);
+    for (i, id) in ids.iter().enumerate() {
+        let mut flow = base.clone();
+        flow.id = id.clone();
+        flow.requires.flows = ids
+            .get(i + 1)
+            .map(|to| (to.clone(), range))
+            .into_iter()
+            .collect();
+        flows.flows.push(flow);
+    }
+    let ask = json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "person-request",
+                     "wait": true});
+    let refused = wf.shared_flow_run_in(&flows, ask, "local:test").unwrap();
+    assert_eq!(
+        refused,
+        json!({"flow_id": SAMPLE, "skipped": true, "reason": "flow_too_deep",
+               "turned_off": null,
+               "why": format!("the flows it starts nest deeper than {depth} levels"),
+               "workflow_id": null})
+    );
+    assert!(registry.calls.lock().unwrap().is_empty());
+    assert!(h.events_of(FOUND_EVENT).is_empty());
 }
