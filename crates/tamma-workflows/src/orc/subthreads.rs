@@ -1415,9 +1415,15 @@ mod tests {
             ..text.find("Sub-agents (live store state").unwrap()];
         assert!(events.contains("WORKFLOW.RUN.STARTED"), "{events}");
         assert!(events.contains("WORKFLOW.RUN.COMPLETED"), "{events}");
-        assert!(text.contains("- run wf-coding (adl.issue-to-pr):"), "{text}");
+        assert!(
+            text.contains("- run wf-coding (adl.issue-to-pr):"),
+            "{text}"
+        );
         assert!(text.contains("Fixed the redirect"), "{text}");
-        assert!(text.contains("- run wf-coding: Fix the login redirect"), "{text}");
+        assert!(
+            text.contains("- run wf-coding: Fix the login redirect"),
+            "{text}"
+        );
         let runs: Vec<&str> = text.lines().filter(|l| l.starts_with("- run ")).collect();
         assert_eq!(runs.len(), 2, "{runs:?}");
         assert!(runs.iter().all(|l| l.contains("wf-coding")), "{runs:?}");
@@ -1430,7 +1436,10 @@ mod tests {
     fn a_finished_runs_long_results_are_cut_with_where_to_read_them_all() {
         let dir = tempfile::tempdir().unwrap();
         let wfs = service(dir.path());
-        let long = format!(r#"{{"implement": {{"summary": "{}END"}}}}"#, "x".repeat(5_000));
+        let long = format!(
+            r#"{{"implement": {{"summary": "{}END"}}}}"#,
+            "x".repeat(5_000)
+        );
         coding_run(&wfs, &long);
         let text = prompt(&wfs);
         let line = text
@@ -1438,11 +1447,17 @@ mod tests {
             .find(|l| l.starts_with("- run wf-coding (adl.issue-to-pr):"))
             .unwrap();
         let kept: String = long.chars().take(MAX_QUEST_RESULT_SNIPPET_CHARS).collect();
-        let more: String = long.chars().take(MAX_QUEST_RESULT_SNIPPET_CHARS + 1).collect();
+        let more: String = long
+            .chars()
+            .take(MAX_QUEST_RESULT_SNIPPET_CHARS + 1)
+            .collect();
         assert!(line.contains(&kept), "{line}");
         assert!(!text.contains(&more), "more than the cut is in the prompt");
         assert!(
-            text.contains(&format!("(truncated; {} chars total)", long.chars().count())),
+            text.contains(&format!(
+                "(truncated; {} chars total)",
+                long.chars().count()
+            )),
             "{text}"
         );
         assert!(
@@ -1458,7 +1473,10 @@ mod tests {
             text.contains(r#"{"implement": {"summary": "Fixed the redirect"}}"#),
             "{text}"
         );
-        assert!(!text.contains("read them all with workflow.status"), "{text}");
+        assert!(
+            !text.contains("read them all with workflow.status"),
+            "{text}"
+        );
     }
 
     #[test]

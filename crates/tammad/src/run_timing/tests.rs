@@ -2796,7 +2796,13 @@ fn an_orchestrator_turn_shows_the_size_of_each_prompt_section() {
         )
     };
     let events = vec![
-        at(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"}), WFX),
+        at(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            0,
+            json!({"workflow_id": "wf-x"}),
+            WFX,
+        ),
         sized(2, 5_000, 40),
         turn_at(3, 20_000, 10_000, "orc-default", chat),
         sized(4, 25_000, 70),

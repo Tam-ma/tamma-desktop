@@ -1913,7 +1913,14 @@ fn every_orchestrator_turn_records_the_size_of_each_prompt_section_and_no_text()
             .collect();
         assert_eq!(
             items,
-            ["context", "history", "events", "sub_agents", "tasks", "other"]
+            [
+                "context",
+                "history",
+                "events",
+                "sub_agents",
+                "tasks",
+                "other"
+            ]
         );
         let sum: u64 = sections.iter().map(|s| s["chars"].as_u64().unwrap()).sum();
         let total = call.prompt.chars().count() as u64;

@@ -1021,10 +1021,17 @@ mod tests {
             .unwrap();
         };
         row("wf-check", "status-answer", "[]");
-        row("wf-flow", "some.flow", r#"[{"stage_id": "s", "action": "status.gather"}]"#);
+        row(
+            "wf-flow",
+            "some.flow",
+            r#"[{"stage_id": "s", "action": "status.gather"}]"#,
+        );
         row("wf-work", "adl.issue-to-pr", "[]");
-        conn.execute("UPDATE meta SET value = '23' WHERE key = 'schema_version'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '23' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
         drop(conn);
         let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
         assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);

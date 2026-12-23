@@ -530,7 +530,9 @@ fn a_shared_flow_with_status_check_loads_at_engine_4_and_its_runs_carry_the_mark
         .lock()
         .unwrap()
         .iter()
-        .filter(|e| e.event_type == "WORKFLOW.RUN.STARTED" && e.payload["definition_id"] == SAMPLE_ID)
+        .filter(|e| {
+            e.event_type == "WORKFLOW.RUN.STARTED" && e.payload["definition_id"] == SAMPLE_ID
+        })
         .map(|e| e.payload.clone())
         .collect();
     assert_eq!(starts.len(), 2, "{starts:?}");

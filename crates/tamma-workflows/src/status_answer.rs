@@ -27,9 +27,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{params, OptionalExtension};
-use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::engine::{StageDef, Step, WorkflowDefinition, WorkflowRow};
 use crate::error::Result;
@@ -2989,7 +2989,8 @@ impl Workflows {
             )
             .optional()?)
         })?;
-        if let Some((last_id, _)) = last.filter(|(_, f)| f.as_deref() == Some(fingerprint.as_str())) {
+        if let Some((last_id, _)) = last.filter(|(_, f)| f.as_deref() == Some(fingerprint.as_str()))
+        {
             let wf = self.read(|c| crate::engine::load_workflow(c, &last_id))?;
             return Ok(self.overview_answer(&project_id, &wf, true));
         }

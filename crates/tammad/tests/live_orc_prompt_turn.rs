@@ -54,8 +54,9 @@ impl Env {
             account: path("TAMMA_E2E_ACCOUNT")?,
             model: var("TAMMA_E2E_MODEL").ok_or("TAMMA_E2E_MODEL is not set")?,
             workdir: path("TAMMA_E2E_WORKDIR")?,
-            checks: var("TAMMA_E2E_CHECKS")
-                .map_or(Ok(1000), |n| n.parse().map_err(|e| format!("TAMMA_E2E_CHECKS: {e}")))?,
+            checks: var("TAMMA_E2E_CHECKS").map_or(Ok(1000), |n| {
+                n.parse().map_err(|e| format!("TAMMA_E2E_CHECKS: {e}"))
+            })?,
             label: var("TAMMA_E2E_LABEL").unwrap_or_else(|| "run".into()),
         };
         let status = Command::new("claude")
@@ -63,8 +64,8 @@ impl Env {
             .env("CLAUDE_CONFIG_DIR", &env.account)
             .output()
             .map_err(|e| format!("claude does not run: {e}"))?;
-        let signed_in = serde_json::from_slice::<Value>(&status.stdout)
-            .is_ok_and(|v| v["loggedIn"] == true);
+        let signed_in =
+            serde_json::from_slice::<Value>(&status.stdout).is_ok_and(|v| v["loggedIn"] == true);
         if !signed_in {
             return Err("the folder TAMMA_E2E_ACCOUNT names is not signed in".into());
         }
@@ -93,7 +94,10 @@ fn main() {
 
 async fn cell(env: &Env, checks: usize) -> Value {
     let dir = env.workdir.join(format!("{}-{checks}", env.label));
-    assert!(!dir.exists(), "the cell's folder under TAMMA_E2E_WORKDIR already exists");
+    assert!(
+        !dir.exists(),
+        "the cell's folder under TAMMA_E2E_WORKDIR already exists"
+    );
     let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
@@ -145,7 +149,11 @@ async fn cell(env: &Env, checks: usize) -> Value {
         .iter()
         .filter(|e| e["type"] == "COST.TURN.RECORDED")
         .map(|e| &e["payload"])
-        .filter(|p| p["agent_id"].as_str().is_some_and(|a| a.starts_with("orc-")))
+        .filter(|p| {
+            p["agent_id"]
+                .as_str()
+                .is_some_and(|a| a.starts_with("orc-"))
+        })
         .map(|p| {
             json!({"model": p["model"], "input": p["tokens"]["input"],
                    "cache_write": p["tokens"]["cache_write"],
@@ -170,7 +178,8 @@ async fn cell(env: &Env, checks: usize) -> Value {
 /// `n`, and says how big the real check's stored output was.
 fn copy_check(db: &Path, id: &str, n: usize) -> Value {
     let conn = rusqlite::Connection::open(db).unwrap();
-    conn.busy_timeout(std::time::Duration::from_secs(30)).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
     let (outputs, params): (i64, i64) = conn
         .query_row(
             "SELECT length(outputs), length(params) FROM workflows WHERE workflow_id = ?1",
@@ -323,7 +332,12 @@ async fn all_events(c: &mut Client) -> Vec<Value> {
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
-        .args(["-c", "user.name=live", "-c", "user.email=live@example.invalid"])
+        .args([
+            "-c",
+            "user.name=live",
+            "-c",
+            "user.email=live@example.invalid",
+        ])
         .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .output()
