@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use tamma_decide::approval_memory::{ApprovalMemorySource, MemoryDecision, MemorySource};
 use tamma_providers::approvals::ReadPolicy;
 use tamma_providers::driver::ApprovalRequest;
-use tamma_providers::turns::{AgentChannel, HeldCommandAsk};
+use tamma_providers::turns::{AgentChannel, HeldCommandAnswer, HeldCommandAsk};
 use tamma_workflows::approval_memory::DbApprovalMemory;
 use tamma_workflows::orc::agent::AgentChannelBridge;
 use tamma_workflows::ports::{
@@ -31,11 +31,12 @@ use tamma_workflows::{WorkflowEvent, Workflows};
 /// A program the command map does not list.
 const UNLISTED: &str = "acme-cloud push --all";
 
-/// The agent port, recording each resumed held command.
+/// The agent port, recording each resumed held command: whether it runs, and each answer.
 #[derive(Debug)]
 struct Resumes {
     inner: Arc<ScriptedAgent>,
     calls: Mutex<Vec<(String, String, bool)>>,
+    answers: Mutex<Vec<HeldCommandAnswer>>,
 }
 
 impl Agent for Resumes {
@@ -46,13 +47,14 @@ impl Agent for Resumes {
         &self,
         turn_id: &str,
         request_id: &str,
-        allow: bool,
-        _decided_by: &str,
+        answer: HeldCommandAnswer,
     ) -> bool {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((turn_id.into(), request_id.into(), allow));
+        self.calls.lock().unwrap().push((
+            turn_id.into(),
+            request_id.into(),
+            answer == HeldCommandAnswer::PersonAllows,
+        ));
+        self.answers.lock().unwrap().push(answer);
         true
     }
 }
@@ -60,6 +62,9 @@ impl Agent for Resumes {
 impl Resumes {
     fn calls(&self) -> Vec<(String, String, bool)> {
         self.calls.lock().unwrap().clone()
+    }
+    fn answers(&self) -> Vec<HeldCommandAnswer> {
+        self.answers.lock().unwrap().clone()
     }
 }
 
@@ -84,6 +89,7 @@ fn resumes(h: &Harness) -> Arc<Resumes> {
     Arc::new(Resumes {
         inner: h.agent.clone(),
         calls: Mutex::default(),
+        answers: Mutex::default(),
     })
 }
 
@@ -363,6 +369,65 @@ fn only_the_persons_own_reply_answers_a_steps_command() {
 
     assert!(remembered(&h, &key_of(&h, &req)).is_none());
     assert!(resumes.calls().is_empty());
+}
+
+/// The deny-only mark: the Orchestrator may refuse a step's command without the person's reply
+/// (it may never allow one, [`only_the_persons_own_reply_answers_a_steps_command`]). The
+/// waiting call is refused with the Orchestrator's own reason, not a step failure; nothing is
+/// remembered; the question stays with the person, so a new try of the same command waits on
+/// it without asking twice, and the person's later yes is still remembered and runs it.
+#[test]
+fn the_orchestrator_may_refuse_a_steps_command_and_remembers_nothing() {
+    let h = Harness::new();
+    let resumes = resumes(&h);
+    let wf = open(&h, &resumes);
+    let run = orchestrators_run(&h, &wf);
+    let bridge = AgentChannelBridge::start(&wf);
+    let req = bash("req-orc", UNLISTED);
+    assert!(bridge.held_command(&held(&h, &run, "turn-orc", &req)));
+
+    let out = orchestrator_calls(&h, &wf, answer(&run, "deny", None), "go on");
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(out["result"]["answered_by"], "orchestrator");
+    assert_eq!(out["result"]["remembered_as"], Value::Null);
+    assert_eq!(out["result"]["still_with_the_person"], true);
+    assert_eq!(resumes.answers(), [HeldCommandAnswer::OrchestratorRefuses]);
+    assert!(
+        remembered(&h, &key_of(&h, &req)).is_none(),
+        "the Orchestrator's refusal was kept"
+    );
+    let memory = wf
+        .governance_memory_list(json!({"project_id": "proj"}))
+        .unwrap();
+    assert_eq!(memory["entries"].as_array().map(Vec::len), Some(0));
+    let status: String = sql(&h)
+        .query_row(
+            "SELECT status FROM workflows WHERE workflow_id = ?1",
+            [&run],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "running");
+
+    // The step tries again: it waits on the same question, not a second one.
+    let retry = bash("req-orc-2", UNLISTED);
+    assert!(bridge.held_command(&held(&h, &run, "turn-orc", &retry)));
+    assert_eq!(step_question_messages(&h).len(), 1, "asked twice");
+    // The person's yes, later: remembered as theirs, and the new try runs.
+    let yes = person_replies(&h, &wf, "allow");
+    let out = orchestrator_calls(&h, &wf, answer(&run, "allow", Some(&yes)), "thanks");
+    assert_eq!(out["result"]["answered_by"], "person", "{out}");
+    assert_eq!(
+        resumes.answers(),
+        [
+            HeldCommandAnswer::OrchestratorRefuses,
+            HeldCommandAnswer::PersonAllows
+        ]
+    );
+    assert_eq!(resumes.calls()[1].1, "req-orc-2");
+    let r = remembered(&h, &key_of(&h, &req)).expect("remembered");
+    assert_eq!(r.decision, MemoryDecision::Allow);
+    assert_eq!(r.source, MemorySource::Person);
 }
 
 /// The question and its answer survive a restart: after reopening, the same step asking the

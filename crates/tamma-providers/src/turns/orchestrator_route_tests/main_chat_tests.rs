@@ -15,7 +15,9 @@ use super::*;
 use tamma_decide::approval_memory::{
     ApprovalMemory, ApprovalMemorySource, MemoryDecision, MemorySource, NewMemory, Remembered,
 };
-use tamma_decide::decision::{MAIN_CHAT_REFUSAL, MAIN_CHAT_WAITING, STEP_HELD_REFUSAL};
+use tamma_decide::decision::{
+    MAIN_CHAT_ORCHESTRATOR_REFUSAL, MAIN_CHAT_REFUSAL, MAIN_CHAT_WAITING, STEP_HELD_REFUSAL,
+};
 
 /// A program the command map does not list: the rules hold it for the person.
 const UNLISTED: &str = "acme-cloud push --all";
@@ -208,7 +210,7 @@ fn a_held_command_waits_for_the_person_in_the_main_chat_never_on_a_card() {
             .is_err());
         assert_eq!(turn.lock().status, LiveTurnStatus::Running);
         run.registry
-            .answer_in_main_chat(&turn.turn_id, "held", true, "person")
+            .answer_in_main_chat(&turn.turn_id, "held", HeldCommandAnswer::PersonAllows)
             .unwrap();
     });
     assert_eq!(decision, ApprovalDecision::AllowOnce);
@@ -230,7 +232,7 @@ fn a_held_command_waits_for_the_person_in_the_main_chat_never_on_a_card() {
     // Answering twice delivers once.
     assert!(run
         .registry
-        .answer_in_main_chat(&turn.turn_id, "held", true, "person")
+        .answer_in_main_chat(&turn.turn_id, "held", HeldCommandAnswer::PersonAllows)
         .is_err());
 }
 
@@ -241,13 +243,45 @@ fn the_persons_no_refuses_the_call_and_the_step_goes_on() {
     let (turn, exec) = run.held_step("wf-no", orc.clone(), Arc::default(), None);
     let decision = asked_then(&exec, &orc, &bash("no", UNLISTED), || {
         run.registry
-            .answer_in_main_chat(&turn.turn_id, "no", false, "person")
+            .answer_in_main_chat(&turn.turn_id, "no", HeldCommandAnswer::PersonRefuses)
             .unwrap();
     });
     assert_eq!(decision, ApprovalDecision::deny(MAIN_CHAT_REFUSAL));
     // Not a failure of the step: its turn runs on.
     assert_eq!(turn.lock().status, LiveTurnStatus::Running);
     assert!(!turn.control.is_cancelled());
+}
+
+/// The Orchestrator may refuse a held command (never allow it: no [`HeldCommandAnswer`] lets
+/// it). The call is refused with the Orchestrator's own reason, the turn writes no memory, and
+/// the step goes on.
+#[test]
+fn the_orchestrators_refusal_refuses_the_call_and_keeps_nothing() {
+    let run = Run::new();
+    let orc = Orchestrator::mediating();
+    let memory = Arc::new(Memory::default());
+    let (turn, exec) = run.held_step("wf-orc-no", orc.clone(), memory.clone(), None);
+    let decision = asked_then(&exec, &orc, &bash("orc-no", UNLISTED), || {
+        run.registry
+            .answer_in_main_chat(
+                &turn.turn_id,
+                "orc-no",
+                HeldCommandAnswer::OrchestratorRefuses,
+            )
+            .unwrap();
+    });
+    assert_eq!(
+        decision,
+        ApprovalDecision::deny(MAIN_CHAT_ORCHESTRATOR_REFUSAL)
+    );
+    assert_eq!(memory.writes(), 0);
+    assert_eq!(turn.lock().status, LiveTurnStatus::Running);
+    assert_eq!(
+        HeldCommandAnswer::OrchestratorRefuses.decided_by(),
+        "orchestrator"
+    );
+    assert_eq!(HeldCommandAnswer::PersonAllows.decided_by(), "person");
+    assert_eq!(HeldCommandAnswer::PersonRefuses.decided_by(), "person");
 }
 
 /// Once remembered (by the project's Tamma, from the person's reply), the same command runs at
@@ -272,7 +306,7 @@ fn the_remembered_answer_answers_the_next_try_of_exactly_that_command() {
         let other = bash("other", "acme-cloud push --only api");
         let got = asked_then(&exec, &orc, &other, || {
             run.registry
-                .answer_in_main_chat(&turn.turn_id, "other", false, "person")
+                .answer_in_main_chat(&turn.turn_id, "other", HeldCommandAnswer::PersonRefuses)
                 .unwrap();
         });
         assert!(!got.is_allow());
@@ -335,7 +369,7 @@ fn a_held_command_that_waits_its_bound_tells_the_agent_it_still_waits() {
     // next try.
     assert!(run
         .registry
-        .answer_in_main_chat(&turn.turn_id, "late", true, "person")
+        .answer_in_main_chat(&turn.turn_id, "late", HeldCommandAnswer::PersonAllows)
         .is_err());
 }
 
@@ -372,9 +406,11 @@ fn the_question_masks_secret_values_in_the_command_and_its_folder() {
     let mut req = bash("mask", &format!("acme-cloud login {secret}"));
     req.input["cwd"] = json!(folder);
     let _ = asked_then(&exec, &orc, &req, || {
-        let _ = run
-            .registry
-            .answer_in_main_chat(&turn.turn_id, "mask", false, "person");
+        let _ = run.registry.answer_in_main_chat(
+            &turn.turn_id,
+            "mask",
+            HeldCommandAnswer::PersonRefuses,
+        );
     });
     let asks = orc.asks();
     assert_eq!(asks.len(), 1, "the command was not offered");
