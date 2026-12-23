@@ -3364,7 +3364,13 @@ pub(crate) fn validate_tracked_test_changes(
     reason: Option<&str>,
     requirements_corpus: &str,
 ) -> std::result::Result<ValidatedTrackedEdits, TrackedGuardError> {
-    let base = facts.base_oid.as_deref().unwrap_or("HEAD");
+    // No base commit: the tests as they were cannot be told. HEAD is no stand-in, since the
+    // run may have committed its own edit there, so the check cannot run.
+    let Some(base) = facts.base_oid.as_deref() else {
+        return Err(TrackedGuardError::Unavailable(
+            "the run has no base commit".into(),
+        ));
+    };
     let tracked_paths: Vec<String> = if !facts.tracked_test_files.is_empty() {
         facts.tracked_test_files.clone()
     } else {

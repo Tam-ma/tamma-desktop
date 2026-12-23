@@ -464,6 +464,8 @@ struct Staged {
     id: String,
     status: Option<String>,
     greens: usize,
+    /// Every prompt the run's turns got.
+    prompts: Vec<String>,
 }
 
 impl Staged {
@@ -618,12 +620,14 @@ fn staged(
     edit_facts(&h, &id, |facts| edit(facts, &repo));
     let status = wf.devrun_drive(&id).ok();
     let greens = greens(&agent);
+    let prompts = agent.calls().into_iter().map(|c| c.prompt).collect();
     drop(wf);
     Staged {
         h,
         id,
         status,
         greens,
+        prompts,
     }
 }
 
@@ -684,6 +688,18 @@ fn a_wider_stored_list_with_unchanged_files_spends_no_attempt() {
         &[(SOURCE_FILE, SOURCE_CHANGED)],
     );
     r.assert_went_on();
+    // The hashes differ, but no file does: Tamma writes nothing back, and no brief says it
+    // restored anything.
+    assert!(
+        r.h.events_of("DEVRUN.RED.RESTORED").is_empty(),
+        "no file was written back"
+    );
+    assert!(
+        r.prompts
+            .iter()
+            .all(|p| !p.contains(coding::RED_TESTS_RESTORED)),
+        "no brief says Tamma restored the tests"
+    );
     let facts = facts_of(&r.h, &r.id);
     let faults = facts["refusal_faults"].as_array().unwrap();
     assert_eq!(faults.len(), 1);

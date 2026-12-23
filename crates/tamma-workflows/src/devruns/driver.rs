@@ -13073,8 +13073,15 @@ diff --git a/src/greet.rs b/src/greet.rs
             .run()
             .unwrap();
 
+        let base = git
+            .cmd(&repo)
+            .args(["rev-parse", "HEAD"])
+            .run()
+            .unwrap()
+            .text();
         // Corrupt a snapshot OID so `git cat-file --batch` reports `missing`.
         let facts = Facts {
+            base_oid: Some(base),
             tracked_test_files: vec!["tests/ics.test.js".into()],
             base_tracked_snapshot: vec![(
                 "tests/ics.test.js".into(),
@@ -13099,6 +13106,58 @@ diff --git a/src/greet.rs b/src/greet.rs
         assert!(
             matches!(err, tracked_guard::TrackedGuardError::Unavailable(_)),
             "missing baseline blob must return Unavailable (escalate), got: {err:?}"
+        );
+    }
+
+    /// With no base commit, an edit of an existing test is never compared with HEAD: the run
+    /// may have committed the edit there, and the edited test would read as unchanged. The
+    /// check cannot run, so the edit is not let through.
+    #[test]
+    fn an_edit_committed_with_no_base_commit_is_not_compared_with_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        let path = "tests/ics.test.js";
+        std::fs::write(
+            repo.join(path),
+            "test('ics_title', () => { assert.equal(1, 1); });\n",
+        )
+        .unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        git.cmd(&repo).args(["init", "-q"]).run().unwrap();
+        for (k, v) in [("user.email", "test@example.com"), ("user.name", "Test")] {
+            git.cmd(&repo).args(["config", k, v]).run().unwrap();
+        }
+        let commit = |msg: &str| {
+            git.cmd(&repo).args(["add", "-A"]).run().unwrap();
+            git.cmd(&repo)
+                .args(["commit", "-q", "--no-verify", "-m", msg])
+                .run()
+                .unwrap();
+        };
+        commit("base");
+        // The run weakens the test and commits it: HEAD now holds the edit.
+        std::fs::write(
+            repo.join(path),
+            "test('ics_title', () => { assert.ok(true); });\n",
+        )
+        .unwrap();
+        commit("the run's edit");
+        let facts = Facts {
+            tracked_test_files: vec![path.into()],
+            ..Default::default()
+        };
+        let err = tracked_guard::validate_tracked_test_changes(
+            Some(&git),
+            &repo,
+            &facts,
+            Some("AC-5: updated ics_title"),
+            "AC-5: Escape semicolons in ICS summaries.",
+        )
+        .expect_err("no base commit: the check cannot run");
+        assert!(
+            matches!(err, tracked_guard::TrackedGuardError::Unavailable(_)),
+            "{err:?}"
         );
     }
 
