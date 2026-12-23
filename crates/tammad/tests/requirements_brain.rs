@@ -836,7 +836,8 @@ async fn an_unmarked_approval_refused_by_the_cell_goes_back_to_the_person() {
 /// After the refusal, a restart picks the run up from the server and never sends the
 /// automatic answer again: the wait stays the person's, and their approval finishes it. The
 /// same on an engine-20 cell that marks nothing and on a Lite cell, which marks nothing and
-/// refuses an automatic approve whatever the client declared.
+/// refuses an automatic approve whatever the client declared, with the body it sends on the
+/// wire (`bad_request`, the refusal named at the end of the message).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_after_the_refusal_never_sends_the_automatic_answer_again() {
     for lite in [false, true] {

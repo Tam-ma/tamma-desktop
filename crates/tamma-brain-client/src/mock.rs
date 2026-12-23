@@ -430,9 +430,11 @@ impl MockBrain {
         self.state.lock().expect("mock state").dev_marks_only = true;
     }
 
-    /// A Lite cell for `desktop-requirements`: it sends no marks, whatever the client
-    /// declared, and refuses an answer that is not the person's to approve, decline, fall
-    /// back, abort or reset with `400 approval_requires_user`, the wait staying open.
+    /// A Lite cell: it sends no marks on `desktop-requirements` waits, whatever the client
+    /// declared, and on every run (requirements, debug, coding) refuses an answer that is
+    /// not the person's to approve, deny, use the fallback or abort with the body a Lite cell
+    /// sends, `400 {"code":"bad_request","message":"bad request: approval_requires_user"}`,
+    /// the wait staying open.
     pub fn lite_cell(&self) {
         self.state.lock().expect("mock state").lite = true;
     }
@@ -2615,6 +2617,10 @@ struct ReqRun {
     updated_at_ms: u64,
 }
 
+/// Choices a Lite cell takes only from the person, whatever the wait (its other refusals
+/// depend on the wait's reason: `retry` on a spent limit, `repair`, `reverify`).
+const LITE_PERSON_ONLY: [&str; 4] = ["approve", "deny", "use_fallback", "abort"];
+
 /// The marks an engine-20 cell puts on the waits of `desktop-requirements` runs, wait by wait.
 #[derive(Debug, Default)]
 struct MarkedCell {
@@ -2926,12 +2932,11 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
     let choice = req.choice.unwrap_or_default();
     let automatic = req.answered_by != Some(crate::protocol::AnsweredBy::User);
     // The engine-20 rule: only a marked option takes an answer that is not the person's.
-    // The Lite rule: no answer but the person's approves, declines, falls back, aborts or
-    // resets.
+    // The Lite rule: no answer but the person's approves, denies, uses the fallback or
+    // aborts.
     if automatic
         && ((r.marked && !r.wait_marks.contains(&choice))
-            || (lite
-                && ["approve", "decline", "fallback", "abort", "reset"].contains(&choice.as_str())))
+            || (lite && LITE_PERSON_ONLY.contains(&choice.as_str())))
     {
         return err(
             400,
@@ -3427,6 +3432,7 @@ fn dev_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
     let marks_only = st.dev_marks_only;
+    let lite = st.lite;
     let Some(r) = st.dev_runs.get_mut(&run_id) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
@@ -3439,10 +3445,11 @@ fn dev_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         .into_iter()
         .flatten()
         .any(|o| o["id"] == choice && o["orchestrator"] == true);
-    if marks_only
-        && r.marked
-        && req.answered_by != Some(crate::protocol::AnsweredBy::User)
-        && !marked_choice
+    // The engine-20 rule for a run that declared `marked_answers`, and the Lite rule.
+    let automatic = req.answered_by != Some(crate::protocol::AnsweredBy::User);
+    if automatic
+        && ((marks_only && r.marked && !marked_choice)
+            || (lite && LITE_PERSON_ONLY.contains(&choice)))
     {
         return err(
             400,

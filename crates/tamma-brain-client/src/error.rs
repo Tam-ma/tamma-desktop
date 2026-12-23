@@ -299,6 +299,26 @@ mod tests {
         assert_eq!(gw_426_untyped.stable_code(), PROTOCOL_UPDATE_REQUIRED);
     }
 
+    /// The bytes a cell sends (Lite, and Full through the gateway): the top-level code is the
+    /// generic `bad_request`; the refusal is named at the end of the message.
+    #[test]
+    fn a_cells_refusal_body_on_the_wire_is_approval_requires_user() {
+        for body in [
+            br#"{"code":"bad_request","message":"bad request: approval_requires_user"}"#.as_slice(),
+            br#"{"code":"bad_request","message":"bad request: accept_requires_user"}"#.as_slice(),
+        ] {
+            let e = crate::client::api_error(400, body);
+            assert!(e.is_approval_requires_user());
+            assert_eq!(e.stable_code(), APPROVAL_REQUIRES_USER);
+        }
+        let other = crate::client::api_error(
+            400,
+            br#"{"code":"bad_request","message":"bad request: invalid_choice"}"#,
+        );
+        assert!(!other.is_approval_requires_user());
+        assert_ne!(other.stable_code(), APPROVAL_REQUIRES_USER);
+    }
+
     #[test]
     fn only_a_400_naming_a_person_answer_is_approval_requires_user() {
         let api = |status: u16, code: Option<ErrorCode>, message: &str| BrainClientError::Api {
