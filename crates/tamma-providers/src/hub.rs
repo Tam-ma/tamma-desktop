@@ -4982,6 +4982,11 @@ impl ProviderHub {
         self.clock.now_ms()
     }
 
+    /// The hub's time (its clock), the one its events' reset times are on.
+    pub fn now_ms(&self) -> i64 {
+        self.now()
+    }
+
     /// Whether `project_id` has passed its monthly spend limit (B11): a paid action then
     /// becomes `spend.over_limit`, which always asks.
     pub fn project_spend_over_limit(&self, project_id: Option<&str>) -> bool {

@@ -653,12 +653,6 @@ impl Notifier {
     }
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
 /// Builds `(retry_notices, batch)` for one wakeup of [`run`]. Always flushes ALL pending
 /// unposted items — both restriction notices and pending health-issue accounts — on every
 /// signal so an unposted health warning is never starved by unrelated signals. On `Wake` or
@@ -753,7 +747,7 @@ fn run_with_recheck(
         post_retries(&mut tracker, &hub, &wf, retry_notices);
         for s in batch {
             if let Some(notice) = decide(&mut tracker, &hub, &wf, s) {
-                post(&mut tracker, &wf, &notice);
+                post(&mut tracker, &hub, &wf, &notice);
             }
         }
     }
@@ -770,14 +764,15 @@ fn post_retries(
     for notice in notices {
         let h = hub.account_health(&notice.account().account_id);
         if Tracker::still_true(h.as_ref(), &notice) {
-            post(tracker, wf, &notice);
+            post(tracker, hub, wf, &notice);
         }
     }
 }
 
-/// Posts `notice` and records it only once it is in the chat.
-fn post(tracker: &mut Tracker, wf: &Workflows, notice: &ProviderNotice) {
-    let now = now_ms();
+/// Posts `notice` and records it only once it is in the chat, at the hub's time (the one
+/// reset times are on).
+fn post(tracker: &mut Tracker, hub: &ProviderHub, wf: &Workflows, notice: &ProviderNotice) {
+    let now = hub.now_ms();
     match wf.post_provider_notice(notice) {
         Ok(Some(_)) => tracker.record_posted(notice, now),
         // The chat already says this (the store's own dedupe): the person knows.
@@ -806,7 +801,8 @@ fn decide(
     signal: Signal,
 ) -> Option<ProviderNotice> {
     let last = |id: &str| wf.provider_notice_last(id).ok().flatten();
-    let now = now_ms();
+    // The hub's time: reset times in its events and health are on its clock.
+    let now = hub.now_ms();
     match signal {
         Signal::Wake => None,
         Signal::Account { id, switched_back } => {
@@ -2323,11 +2319,12 @@ mod tests {
     fn a_move_is_news_again_once_the_window_it_ran_out_in_resets() {
         let mut t = Tracker::default();
         let claude = health("claude", None);
-        let out = |t: &mut Tracker, now: i64| {
+        // Sonnet ran out until `resets`, as of `now`.
+        let out = |t: &mut Tracker, resets: i64, now: i64| {
             let n = t.model_out(
                 &claude,
                 "sonnet".into(),
-                Some(1_000),
+                Some(resets),
                 mv("claude", "opus", "reviewer"),
                 none,
                 now,
@@ -2335,11 +2332,12 @@ mod tests {
             t.record_posted(&n, now);
             Some(n)
         };
-        assert!(out(&mut t, 0).is_some());
-        assert_eq!(out(&mut t, 999), None);
-        // Next window: Sonnet ran out again, and that is news.
-        assert!(out(&mut t, 1_000).is_some());
-        assert_eq!(out(&mut t, 1_001), None);
+        assert!(out(&mut t, 1_000, 0).is_some());
+        assert_eq!(out(&mut t, 1_000, 999), None);
+        // Next window: Sonnet ran out again, until the next reset, and that is news once.
+        assert!(out(&mut t, 2_000, 1_000).is_some());
+        assert_eq!(out(&mut t, 2_000, 1_001), None);
+        assert_eq!(out(&mut t, 2_000, 1_999), None);
     }
 
     #[test]
