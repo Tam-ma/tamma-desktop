@@ -879,6 +879,16 @@ fn stopped_only_by_tamma(
     err
 }
 
+/// The `status` of a failed turn's usage record. `kind` is the error as settled: a tool that
+/// stopped on its own is no longer `Cancelled` (see [`stopped_only_by_tamma`]).
+fn failed_turn_status(kind: ErrorKind) -> &'static str {
+    if kind == ErrorKind::Cancelled {
+        "cancelled"
+    } else {
+        "failed"
+    }
+}
+
 /// Why a pinned account could not run, in the words the chat shows.
 fn pin_fallback_phrase(reason: &str) -> &'static str {
     match reason {
@@ -10806,12 +10816,7 @@ impl ProviderHub {
                 },
                 now,
             );
-            let status = if err.kind == ErrorKind::Cancelled {
-                "cancelled"
-            } else {
-                "failed"
-            };
-            record.trace.status = Some(status.into());
+            record.trace.status = Some(failed_turn_status(err.kind).into());
             record.trace.error_code = Some(err.kind);
             // A resumed turn whose session numbers could not be split spent something unknown:
             // it is recorded (no cost, no tokens) so turn counts and audit stay complete.
@@ -12533,6 +12538,21 @@ mod turn_directory_tests {
             std::os::unix::fs::symlink(root.parent().unwrap(), &alias).unwrap();
             assert!(validated_turn_root(&alias).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod failed_turn_status_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_turn_tamma_stopped_is_recorded_as_cancelled() {
+        assert_eq!(failed_turn_status(ErrorKind::Cancelled), "cancelled");
+        // A tool that stopped on its own settles as Unknown, so it is a failure.
+        let stopped =
+            stopped_only_by_tamma(ProviderError::new(ErrorKind::Cancelled, "aborted"), None);
+        assert_eq!(failed_turn_status(stopped.kind), "failed");
+        assert_eq!(failed_turn_status(ErrorKind::Unavailable), "failed");
     }
 }
 

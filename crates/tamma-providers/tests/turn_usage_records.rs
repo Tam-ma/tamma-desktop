@@ -761,9 +761,18 @@ fn failed_resumed_turn_is_recorded(kind: ErrorKind, status: &str) {
         "claude-haiku-4-5".to_owned(),
         "dev".to_owned(),
     ));
-    let exec = TurnExecutionContext::new(Arc::new(FnSink(|_| {})));
+    // A cancel is Tamma's only when its control was cancelled; otherwise the tool stopped.
+    let control = TurnControl::new();
+    let cancel = control.clone();
+    let exec = TurnExecutionContext::new(Arc::new(FnSink(move |event| {
+        if kind == ErrorKind::Cancelled && matches!(event, TurnEvent::TurnFailed(_)) {
+            cancel.cancel();
+        }
+    })))
+    .with_control(control);
     let result = fx.hub.run_turn_streaming(turn, &exec).unwrap();
     assert_eq!(result["status"], "failed");
+    assert_eq!(result["error"]["kind"], json!(kind), "{result}");
     let records = fx.records();
     assert_eq!(records.len(), 1);
     let record = &records[0];
