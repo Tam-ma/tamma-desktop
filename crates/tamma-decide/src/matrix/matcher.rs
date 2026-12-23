@@ -7807,15 +7807,11 @@ fn collect_shell_git_writes(
 }
 
 /// Actions that run code the agent chose in the run folder. Without a verified sandbox they are
-/// raised to `shell.run` (H6); remove an id here to let it follow the dial again. A build runs
-/// the project's own build phases and scripts (`xcode.build`), and a container runs the image
-/// and the compose file's commands (`container.run`), so both count.
-pub(crate) const UNSANDBOXED_CODE: &[&str] = &[
-    "shell.run.local",
-    "process.server",
-    "xcode.build",
-    "container.run",
-];
+/// raised to `shell.run` (H6); remove an id here to let it follow the dial again. A local
+/// Xcode build (`xcode.build`) and a container whose compose file reads as local
+/// (`container.run`) are left out: running the project's own app never asks at the default
+/// dial (owner), and what reading shows to go further is a different action that asks.
+pub(crate) const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];
 
 /// Git map forms that may run a repository hook: anything that commits, moves `HEAD`,
 /// checks files out or updates a ref (`reference-transaction`). Plain reads run none.
@@ -24990,20 +24986,18 @@ mod tests {
         }
     }
 
-    /// A build and a container run the project's own code (build phases, the compose file's
-    /// commands): without a verified sandbox they ask like `node x.js` (H6); inside it they
-    /// follow the dial.
+    /// A local build and a plain local `docker compose up` run the way they did in v0.1.70,
+    /// sandbox or not (owner: running apps never asks at the default dial). Only what reading
+    /// shows to go further asks without a sandbox: a privileged service, a mount outside the
+    /// run, an archive export that can upload, or Apple's upload tools.
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn a_build_and_a_container_ask_until_the_sandbox_is_verified() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("x.js"), "1\n").unwrap();
-        std::fs::write(
-            tmp.path().join("compose.yaml"),
-            "services:\n  web:\n    image: nginx\n",
-        )
-        .unwrap();
-        let level = |command: &str, verified: bool| {
+    fn a_local_build_and_a_plain_compose_file_run_without_a_sandbox() {
+        let level = |files: &[(&str, &str)], command: &str, verified: bool| {
+            let tmp = tempfile::tempdir().unwrap();
+            for (file, text) in files {
+                std::fs::write(tmp.path().join(file), text).unwrap();
+            }
             let ctx = MatchContext::for_run(tmp.path())
                 .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
                 .with_sandbox_verified(verified)
@@ -25020,14 +25014,49 @@ mod tests {
             )
             .level
         };
-        let script = level("node x.js", false);
-        assert!(script >= 85, "node x.js: {script}");
-        for command in ["xcodebuild build", "docker compose up"] {
-            assert!(
-                level(command, false) >= script,
-                "{command} outside the sandbox"
-            );
-            assert!(level(command, true) < 85, "{command} inside the sandbox");
+        let plain = [("compose.yaml", "services:\n  web:\n    image: nginx\n")];
+        for (i, command) in [
+            "xcodebuild build",
+            "xcodebuild -scheme App -destination platform=macOS test",
+            "docker compose up",
+            "docker compose up -d --build web",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let outside = level(&plain, command, false);
+            assert!(outside < 75, "case {i} outside the sandbox: {outside}");
+            assert_eq!(outside, level(&plain, command, true), "case {i}");
+        }
+        for (i, (files, command)) in [
+            (
+                &[(
+                    "compose.yaml",
+                    "services:\n  web:\n    image: x\n    privileged: true\n",
+                )][..],
+                "docker compose up",
+            ),
+            (
+                &[(
+                    "compose.yaml",
+                    "services:\n  web:\n    image: x\n    volumes: [\"/:/host\"]\n",
+                )][..],
+                "docker compose up",
+            ),
+            (&[][..], "docker compose up"),
+            (
+                &plain[..],
+                "xcodebuild -exportArchive -archivePath App.xcarchive",
+            ),
+            (&plain[..], "xcodebuild -scheme App archive"),
+            (&plain[..], "xcrun altool --upload-app -f App.ipa"),
+            (&plain[..], "xcrun notarytool submit App.zip"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let asks = level(files, command, false);
+            assert!(asks > 75, "case {i}: {asks}");
         }
     }
 
