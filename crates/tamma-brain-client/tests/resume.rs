@@ -901,3 +901,32 @@ async fn a_run_whose_lists_cannot_be_read_fails_at_its_resume_and_never_goes_on(
     assert_eq!(mock.resumes(&run), 0);
     svc.shutdown(Duration::from_secs(1)).await;
 }
+
+/// A person's cancel stays a cancel: a cancelled run whose lists cannot be read is not
+/// resumed, and is not marked failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_run_with_unreadable_lists_stays_cancelled() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = stopped_at_question(dir.path(), &mock).await;
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    let v = svc
+        .run_cancel(RunIdParams {
+            run_id: run.clone(),
+        })
+        .unwrap();
+    assert_eq!(v["cancelled"], true, "{v}");
+    svc.store()
+        .set_for_each_history(&run, &"not a map")
+        .unwrap();
+    assert_eq!(
+        svc.resume_run(&run, Arc::new(Counting::default()))
+            .await
+            .unwrap(),
+        ResumeOutcome::NotResumable
+    );
+    let row = status(&svc, &run);
+    assert_eq!(row["status"], "cancelled", "{row}");
+    assert_ne!(row["last_error_code"], "BRAIN.LOCAL_STATE", "{row}");
+    svc.shutdown(Duration::from_secs(1)).await;
+}

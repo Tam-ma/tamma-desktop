@@ -90,12 +90,12 @@ pub enum BrainClientError {
     BorrowedSeat,
     /// The OS keychain, the only place the seat sign-in and the device key are kept, is
     /// locked or unavailable. Nothing is written to a file instead.
-    /// A run started before Tamma kept its `for_each` lists reached a stage chained to one:
-    /// it cannot tell which list is the right one, so it ends instead of guessing.
-    #[error("This work started before Tamma was updated, so it cannot go on. Start it again.")]
-    StartedBeforeUpdate,
     #[error("the OS keychain is locked or unavailable: Tamma AI keeps its sign-in and device key only there; unlock it and try again")]
     KeychainUnavailable,
+    /// A run started before Tamma kept its `for_each` lists reached its first `for_each`
+    /// stage: it cannot tell which list is the right one, so it ends instead of guessing.
+    #[error("This work started before Tamma was updated, so it cannot go on. Start it again.")]
+    StartedBeforeUpdate,
 }
 
 impl BrainClientError {

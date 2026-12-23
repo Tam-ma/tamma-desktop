@@ -348,6 +348,48 @@ fn workflow_not_available_stops_at_once_with_must_ask_wake() {
     );
 }
 
+/// A Tamma AI run from before the update cannot go on: resuming it fails the same way again,
+/// so the thread says so once and the Orchestrator neither resumes nor starts it again.
+#[test]
+fn a_run_from_before_the_update_stops_at_once_and_is_not_resumed() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = opened(&h);
+    h.agent.push(
+        DocumentTypeKey::Review,
+        fail(
+            Some(tamma_workflows::inputs::STARTED_BEFORE_UPDATE),
+            tamma_workflows::inputs::STARTED_BEFORE_UPDATE_MESSAGE,
+        ),
+    );
+
+    let run = start(&wf, &repo);
+
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(resumed_by(&h).is_empty());
+    assert!(notes(&h, "run.auto_continued").is_empty());
+    assert!(notes(&h, "run.stopped").is_empty());
+    let said = notes(&h, "run.started_before_update");
+    assert_eq!(
+        said,
+        vec![tamma_workflows::inputs::STARTED_BEFORE_UPDATE_MESSAGE.to_owned()]
+    );
+    let wakes = failed_wakes(&h);
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert_eq!(wakes[0]["must_ask"], true);
+    assert!(
+        wakes[0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Do not resume or start it again"),
+        "{wakes:?}"
+    );
+    assert_eq!(
+        h.events_of("WORKFLOW.RUN.STARTED").len(),
+        1,
+        "no run was started again"
+    );
+}
+
 /// Failures running the step again would not fix go to the Orchestrator as before: a turn
 /// that failed for one account's usage (the hub already failed over), and an error about the
 /// request itself.

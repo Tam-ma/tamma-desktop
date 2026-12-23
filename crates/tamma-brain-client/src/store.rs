@@ -97,6 +97,8 @@ pub enum KeptHistory<T> {
     NotKept,
     /// This store holds no such run.
     NoRun,
+    /// What is kept cannot be read as the history asked for.
+    Unreadable,
 }
 
 /// A value written as its JSON text: a value that cannot be written as JSON fails the write
@@ -532,7 +534,7 @@ impl BrainStore {
     /// target's earlier stages recorded), kept with the run so a resumed run checks a chained
     /// `for_each` stage against the list it ran on. A run starts with an empty one:
     /// [`KeptHistory::NotKept`] is a run started before Tamma kept it, [`KeptHistory::NoRun`]
-    /// a run this store does not hold. Refused when what is kept cannot be read.
+    /// a run this store does not hold, [`KeptHistory::Unreadable`] what cannot be read back.
     pub fn for_each_history<T: DeserializeOwned>(
         &self,
         run_id: &str,
@@ -548,11 +550,9 @@ impl BrainStore {
         match kept {
             None => Ok(KeptHistory::NoRun),
             Some(None) => Ok(KeptHistory::NotKept),
-            Some(Some(text)) => serde_json::from_str(&text)
+            Some(Some(text)) => Ok(serde_json::from_str(&text)
                 .map(KeptHistory::Kept)
-                .map_err(|_| {
-                    BrainClientError::Local("the run's for_each history cannot be read".into())
-                }),
+                .unwrap_or(KeptHistory::Unreadable)),
         }
     }
 
@@ -1058,12 +1058,13 @@ mod tests {
             s.for_each_history("run-1").unwrap(),
             KeptHistory::Kept(kept)
         );
-        // What cannot be read back is an error, never an empty history.
+        // What cannot be read back says so, never an empty history.
         s.set_for_each_history("run-1", &"not a map").unwrap();
-        assert!(matches!(
-            s.for_each_history::<std::collections::BTreeMap<String, u32>>("run-1"),
-            Err(BrainClientError::Local(_))
-        ));
+        assert_eq!(
+            s.for_each_history::<std::collections::BTreeMap<String, u32>>("run-1")
+                .unwrap(),
+            KeptHistory::Unreadable
+        );
     }
 
     #[test]

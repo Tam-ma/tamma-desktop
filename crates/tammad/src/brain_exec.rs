@@ -4719,7 +4719,7 @@ fn workflow_error_code(code: &str) -> tamma_workflows::WorkflowError {
         }
         "BRAIN.NO_WORKSPACE" => tamma_brain_client::BrainClientError::NoWorkspace.to_string(),
         "BRAIN.STARTED_BEFORE_UPDATE" => {
-            tamma_brain_client::BrainClientError::StartedBeforeUpdate.to_string()
+            tamma_workflows::inputs::STARTED_BEFORE_UPDATE_MESSAGE.to_owned()
         }
         tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE => {
             tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE.to_owned()

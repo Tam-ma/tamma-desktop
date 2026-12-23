@@ -800,7 +800,8 @@ enum Lost {
     Changed,
     /// It was removed; the run's branch is still there.
     Removed,
-    /// It was removed, and its branch and commit with it.
+    /// It was removed, and every commit of its change with it; the run's branch (at the
+    /// base) is kept.
     Gone,
 }
 
@@ -949,6 +950,13 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
         );
     }
 
+    let run_branches = || {
+        git(
+            &repo,
+            &["for-each-ref", "refs/heads/tamma/", "--format=%(refname)"],
+        )
+    };
+    let branches_before = run_branches();
     set_rules(&home, json!([implement, repair, approve]));
     let since = mock.requests().len();
     let (d, mut c) = boot(&home, &mock).await;
@@ -974,6 +982,15 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
         // Made again at the same path, without a card asking to create a worktree.
         assert_eq!(worktrees(&repo), before, "the checkout is back");
         assert!(checkout.join("change.txt").exists(), "with the change");
+    }
+    if lost == Lost::Gone {
+        // Made again from the run's branch, which is kept, at the same path.
+        assert!(
+            !branches_before.trim().is_empty(),
+            "the run's branch is kept"
+        );
+        assert_eq!(run_branches(), branches_before, "and still there");
+        assert_eq!(worktrees(&repo), before, "the checkout is back at its path");
     }
 
     let ended = drive_cards(&mut c, &mock, &workflow, || false).await;

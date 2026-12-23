@@ -163,7 +163,7 @@ fn new_driver(
     exec: Arc<dyn ExactCallExecutor>,
 ) -> (tempfile::TempDir, RemoteRunDriver, Arc<BrainStore>) {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(BrainStore::open(&dir.path().join("brain.sqlite")).unwrap());
+    let store = Arc::new(BrainStore::open(dir.path()).unwrap());
     store.accept_workflow_consent().unwrap();
     let device = Arc::new(DeviceIdentity::ephemeral().unwrap());
     let http = reqwest::Client::builder().build().unwrap();
@@ -858,7 +858,7 @@ async fn outbound_next_step_enforces_for_each_item_invariants() {
     use tamma_brain_client::protocol::{NextStepRequest, ReceiptStatus, StepReceipt};
 
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(BrainStore::open(&dir.path().join("brain.sqlite")).unwrap());
+    let store = Arc::new(BrainStore::open(dir.path()).unwrap());
     store.accept_workflow_consent().unwrap();
     let device = Arc::new(DeviceIdentity::ephemeral().unwrap());
     let http = reqwest::Client::builder().build().unwrap();
@@ -1034,7 +1034,7 @@ async fn a_run_resumed_between_chained_for_each_stages_uses_the_list_the_first_r
         }
     })])
     .await;
-    let store = Arc::new(BrainStore::open(&dir.path().join("brain.sqlite")).unwrap());
+    let store = Arc::new(BrainStore::open(dir.path()).unwrap());
     let brain = RemoteWorkflowBrain::new(
         reqwest::Client::builder().build().unwrap(),
         after.url.clone(),
@@ -1089,7 +1089,7 @@ fn driver_on(
     url: &str,
     exec: Arc<dyn ExactCallExecutor>,
 ) -> (RemoteRunDriver, Arc<BrainStore>) {
-    let store = Arc::new(BrainStore::open(&dir.path().join("brain.sqlite")).unwrap());
+    let store = Arc::new(BrainStore::open(dir.path()).unwrap());
     let brain = RemoteWorkflowBrain::new(
         reqwest::Client::builder().build().unwrap(),
         url.to_owned(),

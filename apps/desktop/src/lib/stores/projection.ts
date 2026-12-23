@@ -1713,7 +1713,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // So do the messages that no flow can run: none was downloaded yet, or Tamma is too old.
       const notice = p["kind"];
       const flows = orc && (notice === "flows.missing" || notice === "flows.unusable") ? i18n.t(notice) : null;
-      const updateNotice = orc && notice === "run.update_required" ? i18n.t("tammaAi.guide.updateRequired") : null;
+      const updateNotice = orc && notice === "run.update_required"
+        ? i18n.t("tammaAi.guide.updateRequired")
+        : orc && notice === "run.started_before_update"
+          ? i18n.t("tammaAi.guide.startedBeforeUpdate")
+          : null;
       const updateRequired = orc && (notice === "run.update_required" || notice === "flows.unusable");
       const asks = orc && p["asks"] === true;
       const askOptions = asks ? parseAskOptions(p["options"]) : [];

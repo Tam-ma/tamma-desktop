@@ -1825,22 +1825,6 @@ impl BrainService {
                 a.remove(run_id);
             }
         };
-        // Lists it cannot read would fail the run at its first step: it fails here instead,
-        // before anything says it went on.
-        if let Err(e) = crate::driver::ForEachLists::read(&self.store, run_id) {
-            let code = e.stable_code();
-            let failed = self.store.update_run(
-                run_id,
-                &RunUpdate {
-                    status: Some(status::FAILED),
-                    last_error_code: Some(&code),
-                    ..Default::default()
-                },
-            );
-            release();
-            failed?;
-            return Ok(ResumeOutcome::NotResumable);
-        }
         let picked = self.resume_decision(run_id).await;
         let (token, decision, listed) = match picked {
             _ if self.shutdown.is_cancelled() => {
@@ -1850,6 +1834,22 @@ impl BrainService {
             Ok(Pick::Go(token, decision, listed)) => (token, *decision, listed),
             Ok(Pick::Not) => {
                 release();
+                return Ok(ResumeOutcome::NotResumable);
+            }
+            // Lists it cannot read would fail the run at its first step: it fails here
+            // instead, before anything says it went on.
+            Ok(Pick::Unreadable) => {
+                let code = BrainClientError::Local(String::new()).stable_code();
+                let failed = self.store.update_run(
+                    run_id,
+                    &RunUpdate {
+                        status: Some(status::FAILED),
+                        last_error_code: Some(&code),
+                        ..Default::default()
+                    },
+                );
+                release();
+                failed?;
                 return Ok(ResumeOutcome::NotResumable);
             }
             Ok(Pick::Later) => {
@@ -1939,6 +1939,10 @@ impl BrainService {
         };
         if record.status != status::INTERRUPTED || record.depth != 0 || record.cancel_pending {
             return Ok(Pick::Not);
+        }
+        // A store that cannot be read now is tried again; lists that cannot be read never.
+        if !crate::driver::ForEachLists::readable(&self.store, run_id)? {
+            return Ok(Pick::Unreadable);
         }
         if let Err(e) = self.check_can_continue(Some(&token)) {
             tracing::info!(run_id, error_code = %e.stable_code(), "a brain run waits to go on");
@@ -2513,6 +2517,8 @@ enum Pick {
     Go(String, Box<Decision>, bool),
     Not,
     Later,
+    /// Its kept `for_each` lists cannot be read: the run cannot go on.
+    Unreadable,
 }
 
 /// Sends the cell the pending cancel of `run_id` with the run's newest token (a cancel is

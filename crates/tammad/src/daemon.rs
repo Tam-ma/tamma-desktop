@@ -1995,7 +1995,10 @@ async fn open_brain(
                         })
                         .and_then(|p| tamma_core::paths::canonicalize(p).ok());
                     if let Err(e) = workflows.standalone_completion(id, status, folder.as_deref()) {
-                        tracing::warn!(error = %e, "could not record local completion check");
+                        tracing::warn!(
+                            code = e.stable_code().unwrap_or("unknown"),
+                            "could not record local completion check"
+                        );
                     }
                 }
             })));

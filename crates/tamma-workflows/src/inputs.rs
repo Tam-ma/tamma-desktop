@@ -43,6 +43,12 @@ pub const PROTOCOL_UPDATE_REQUIRED: &str = "PROTOCOL.UPDATE_REQUIRED";
 pub const CLIENT_UPDATE_REQUIRED_MESSAGE: &str =
     "Tamma needs an update to run this workflow. Update Tamma and try again.";
 
+/// Stable code when a Tamma AI run started before this version of Tamma cannot go on.
+pub const STARTED_BEFORE_UPDATE: &str = "TAMMA_AI.STARTED_BEFORE_UPDATE";
+/// Plain message for [`STARTED_BEFORE_UPDATE`].
+pub const STARTED_BEFORE_UPDATE_MESSAGE: &str =
+    "This work started before Tamma was updated, so it cannot go on. Start it again.";
+
 /// Whether `code` indicates that a Brain cell or gateway refused to start because this Desktop
 /// release lacks a required capability or protocol version.
 pub fn is_update_required_code(code: Option<&str>) -> bool {

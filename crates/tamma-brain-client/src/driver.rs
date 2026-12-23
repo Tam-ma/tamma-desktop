@@ -719,8 +719,19 @@ impl ForEachLists {
             KeptHistory::Kept(stages) => (stages, true),
             KeptHistory::NotKept => (HashMap::new(), false),
             KeptHistory::NoRun => (HashMap::new(), true),
+            KeptHistory::Unreadable => {
+                return Err(BrainClientError::Local(
+                    "the run's for_each history cannot be read".into(),
+                ))
+            }
         };
         Ok(Self { stages, kept })
+    }
+
+    /// Whether the lists `run_id` keeps can be read; a store that cannot be read is an error.
+    pub(crate) fn readable(store: &BrainStore, run_id: &str) -> BrainResult<bool> {
+        let kept = store.for_each_history::<HashMap<String, ForEachStageHistory>>(run_id)?;
+        Ok(!matches!(kept, KeptHistory::Unreadable))
     }
 }
 
@@ -2497,9 +2508,9 @@ impl RemoteRunDriver {
         for_each_lists: &mut ForEachLists,
     ) -> BrainResult<(StepReceipt, bool, bool)> {
         // A run started before Tamma kept its lists may have run a `for_each` stage this one
-        // is chained to: with no list kept for `from_stage`, it cannot tell which list is the
-        // right one, so it stops with an error rather than run on a wrong one.
-        if !for_each_lists.kept && !for_each_lists.stages.contains_key(&spec.from_stage) {
+        // is chained to, and it cannot tell which list is the right one: it stops at its first
+        // `for_each` stage with an error rather than run on a wrong list.
+        if !for_each_lists.kept {
             return Err(BrainClientError::StartedBeforeUpdate);
         }
         let for_each_history = &mut for_each_lists.stages;

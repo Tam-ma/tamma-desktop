@@ -680,6 +680,11 @@ pub(crate) fn run_failed(
         )
     } else if failure.code == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE) {
         crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE.to_owned()
+    } else if failure.code == Some(crate::inputs::STARTED_BEFORE_UPDATE) {
+        // Resuming it fails the same way again, and starting it again is the person's call.
+        let stopped = crate::inputs::STARTED_BEFORE_UPDATE_MESSAGE;
+        thread_note(tx, wf, "run.started_before_update", stage, stopped, now)?;
+        return stop_told(tx, wf, stopped, failure.message, now);
     } else if crate::inputs::is_update_required_code(failure.code) {
         let stopped = crate::inputs::CLIENT_UPDATE_REQUIRED_MESSAGE;
         thread_note(tx, wf, "run.update_required", stage, stopped, now)?;
