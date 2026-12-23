@@ -220,6 +220,8 @@ struct State {
     waits_without_deadline: bool,
     /// The seat is on Tamma AI Lite (see [`MockBrain::lite`]).
     lite: bool,
+    /// Live runs `/workflows/active` leaves out (see [`MockBrain::unlist`]).
+    unlisted: HashSet<String>,
     /// How far the test moved the Lite clock past the real one.
     lite_clock_ms: u64,
     /// Lite: the reply a resume of a run not at a wait gave, by the token it was sent with,
@@ -694,6 +696,14 @@ impl MockBrain {
     pub fn lite(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.lite = true;
+        }
+    }
+
+    /// `/workflows/active` leaves out `run_id` while it is still live, as the gateway drops a
+    /// run it cannot read (tamma-brain #115).
+    pub fn unlist(&self, run_id: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            s.unlisted.insert(run_id.to_owned());
         }
     }
 
@@ -3048,6 +3058,7 @@ fn generic_active(st: &mut State, body: &Value) -> Vec<Value> {
             body.get(*k)
                 .is_none_or(|v| v.is_null() || context[*k] == *v)
         });
+        let unlisted = st.unlisted.contains(&id);
         let Some(r) = st.runs.get_mut(&id) else {
             continue;
         };
@@ -3064,6 +3075,9 @@ fn generic_active(st: &mut State, body: &Value) -> Vec<Value> {
             continue;
         };
         if !matches || r.parent.is_some() || r.ended.is_some() || is_terminal_decision(&current) {
+            continue;
+        }
+        if unlisted {
             continue;
         }
         let (waiting_for, stage, wait) = match current["kind"].as_str() {

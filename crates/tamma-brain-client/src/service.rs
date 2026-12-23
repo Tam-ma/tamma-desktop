@@ -1950,11 +1950,16 @@ impl BrainService {
                 // A run at its children's fan-in, or a listed wait without its question.
                 _ => Ok(Pick::Not),
             },
-            // The cell no longer lists it: it ended while Tamma was stopped.
-            Some(None) => match self.ended_on_cell(&client, &token).await {
-                Ok(Some(halt)) => Ok(Pick::Go(token, Decision::Halt(halt))),
-                Ok(None) => Ok(Pick::Not),
-                Err(()) => Ok(Pick::Later),
+            // Not listed: the gateway leaves out a run it cannot read, so this is no ending.
+            // Ask the run itself; only when the cell refuses that for good does its own
+            // ending (an expired wait or run) decide.
+            Some(None) => match self.resume_at_step(&client, token.clone()).await? {
+                Pick::Not => match self.ended_on_cell(&client, &token).await {
+                    Ok(Some(halt)) => Ok(Pick::Go(token, Decision::Halt(halt))),
+                    Ok(None) => Ok(Pick::Not),
+                    Err(()) => Ok(Pick::Later),
+                },
+                picked => Ok(picked),
             },
             None => self.resume_at_step(&client, token).await,
         }

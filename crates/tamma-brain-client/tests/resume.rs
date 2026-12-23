@@ -491,12 +491,17 @@ async fn a_question_with_no_deadline_shown_again_after_a_restart_still_needs_a_p
     let dir = tempfile::tempdir().unwrap();
     let run = stopped_at_question(dir.path(), &mock).await;
     let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
-    svc.resume_run(&run, Arc::new(Counting::default()))
-        .await
-        .unwrap();
+    // No deadline is never a deadline in the past: the run goes on, it is not ended.
+    assert_eq!(
+        svc.resume_run(&run, Arc::new(Counting::default()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Resumed
+    );
     until("the question again", || !pending(&svc, &run).is_empty()).await;
     let wait = pending(&svc, &run)[0].clone();
     assert_eq!(wait["expires_at_ms"], 0, "{wait}");
+    assert_ne!(status(&svc, &run)["status"], "halted");
     assert_eq!(wait["requires_user_answer"], true, "{wait}");
     let e = svc
         .run_respond(respond(&run, &wait, "reject", "auto"))
@@ -742,5 +747,63 @@ async fn on_lite_a_run_stopped_at_its_step_runs_it_once_after_the_restart() {
     .await;
     assert_eq!(exec.ran.load(Ordering::SeqCst), 1, "the step ran once");
     assert_eq!(mock.resumes(&run), 1, "one resume reached the cell");
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+// ── tamma-brain #115: `/workflows/active` leaves out a run the gateway cannot read ──────────
+
+/// A run left out of the cell's list is no ended run: it is asked where it is, and goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_left_out_of_the_open_list_goes_on_from_its_step() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let stopped = Arc::new(Counting {
+        stop_first: 1,
+        ..Default::default()
+    });
+    let svc = paid(dir.path(), &mock, stopped).await;
+    let started = svc
+        .run_start(start_params("provider_turn.v1"))
+        .await
+        .unwrap();
+    let run = started["run_id"].as_str().unwrap().to_owned();
+    until("the stop left the run", || {
+        status(&svc, &run)["status"] == "interrupted"
+    })
+    .await;
+    mock.unlist(&run);
+
+    let exec = Arc::new(Counting::default());
+    assert_eq!(
+        svc.resume_run(&run, exec.clone()).await.unwrap(),
+        ResumeOutcome::Resumed
+    );
+    until("the run finished", || status(&svc, &run)["status"] == "completed").await;
+    assert_eq!(exec.ran.load(Ordering::SeqCst), 1, "the step ran once");
+    assert_eq!(mock.resumes(&run), 1, "asked the run itself");
+    assert_eq!(mock.count("/v1/workflows/start"), 1, "no fresh run");
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+/// A run at a question left out of the list cannot be shown again from it (a full cell refuses
+/// a resume at a wait): it keeps its local state, `interrupted`, never ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_at_a_question_left_out_of_the_open_list_is_not_ended() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = stopped_at_question(dir.path(), &mock).await;
+    mock.unlist(&run);
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    assert_eq!(
+        svc.resume_run(&run, Arc::new(Counting::default()))
+            .await
+            .unwrap(),
+        ResumeOutcome::NotResumable
+    );
+    assert_eq!(resume_bodies(&mock).len(), 1, "asked the run itself");
+    let left = status(&svc, &run);
+    assert_eq!(left["status"], "interrupted", "{left}");
+    assert!(left["escalation_code"].is_null(), "{left}");
+    assert_eq!(mock.count("/v1/workflows/cancel"), 0);
     svc.shutdown(Duration::from_secs(1)).await;
 }
