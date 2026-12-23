@@ -15025,6 +15025,7 @@ fn person_chat_reply_answers_devrun_wait_and_shell_stop_via_orchestrator() {
     assert_no_leaks(&f.h, &["Exit code 1", "echo still broken"]);
     let shell_note = thread_notes(&f.h).pop().unwrap();
     assert!(shell_note.contains("Choices:"), "{shell_note}");
+    assert!(shell_note.contains("Stop this run (abort)"), "{shell_note}");
 
     // Without `person_message_id`, Orchestrator's `workflow.answer` MUST be refused!
     orc_says(

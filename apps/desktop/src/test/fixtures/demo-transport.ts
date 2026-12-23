@@ -206,13 +206,13 @@ export class DemoTransport implements Transport {
   }
 
   /** What the next `workflow.status_answer` answers (fields over the demo default). */
+  setStatusAnswer(answer: Record<string, unknown> | null): void {
+    this.ops.statusAnswer = answer;
+  }
+
   /** The demo coding run waits on the person over a change to its frozen tests. */
   waitOnRedEdit(): void {
     this.ops.devruns.waitOnRedEdit();
-  }
-
-  setStatusAnswer(answer: Record<string, unknown> | null): void {
-    this.ops.statusAnswer = answer;
   }
 
   /** What `orc.queue.list` answers (the demo reads every message at once, so it is empty). */

@@ -52,7 +52,7 @@ function devRun(w: (typeof DEV_WAITS)[number]) {
 }
 
 /** The Tamma AI waits that offer `abort`, with the labels the server sends today. */
-const BRAIN_ABORT_LABELS = ["Cancel request", "Cancel the run", "Stop the run", "Stop this work", "Stop triage"];
+const BRAIN_ABORT_LABELS = ["Cancel request", "Cancel the run", "Stop the run", "Stop this work", "Stop triage", "Abort run"];
 
 function brainWait(label: string) {
   const [wait] = normalizeBrainWaits({
@@ -67,6 +67,7 @@ function brainWait(label: string) {
         question: "Allow one more repair round?",
         options: [
           { id: "repair", label: "Allow one more repair round" },
+          { id: "deny", label: "Stop" },
           { id: "abort", label },
         ],
         expires_at_ms: 0,
@@ -122,6 +123,11 @@ describe("the choice that ends a run", () => {
         .getAllByTestId("brain-wait-option")
         .find((b) => b.dataset["choice"] === "repair")!;
       expect(repair.textContent!.trim()).toBe("Allow one more repair round");
+      // A choice that only says "Stop" but is not `abort` keeps the server's word.
+      const deny = within(card)
+        .getAllByTestId("brain-wait-option")
+        .find((b) => b.dataset["choice"] === "deny")!;
+      expect(deny.textContent!.trim()).toBe("Stop");
       unmount();
     }
   });

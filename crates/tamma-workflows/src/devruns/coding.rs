@@ -3266,9 +3266,8 @@ mod tests {
     use super::*;
 
     /// The choice that ends the run says so, on every wait that offers it.
-    fn assert_abort_says_stop_this_run(w: &ReqWait) {
-        let abort = w
-            .options
+    fn assert_abort_says_stop_this_run(options: &[WaitChoice]) {
+        let abort = options
             .iter()
             .find(|o| o.id == CHOICE_ABORT)
             .expect("offers abort");
@@ -4016,7 +4015,7 @@ mod tests {
         assert!(w.question.contains("3 times in a row"), "{}", w.question);
         let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, [CHOICE_MORE_INFO, CHOICE_ABORT]);
-        assert_abort_says_stop_this_run(&w);
+        assert_abort_says_stop_this_run(&w.options);
         // Retry with guidance: the stage runs again with the person's words and a fresh budget.
         let retry = s.apply_human(
             Some(CHOICE_MORE_INFO),
@@ -4072,7 +4071,7 @@ mod tests {
             ids,
             [missing_tool::CHOICE_PROCEED, CHOICE_MORE_INFO, CHOICE_ABORT]
         );
-        assert_abort_says_stop_this_run(&w);
+        assert_abort_says_stop_this_run(&w.options);
 
         // Skip: the step runs again, told to report the wrangler checks as n/a.
         let skipped = s.apply_human(Some(missing_tool::CHOICE_PROCEED), None, 0);
@@ -4165,7 +4164,7 @@ mod tests {
         );
         let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, [CHOICE_MORE_INFO, CHOICE_ABORT]);
-        assert_abort_says_stop_this_run(&w);
+        assert_abort_says_stop_this_run(&w.options);
         let retry = s.apply_human(
             Some(CHOICE_MORE_INFO),
             Some("Give the looped tests literal titles."),
@@ -4333,7 +4332,7 @@ mod tests {
         assert_eq!(w.reason_code.as_deref(), Some(NEEDS_DEBUG));
         let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, [CHOICE_RETRY, CHOICE_ABORT]);
-        assert_abort_says_stop_this_run(&w);
+        assert_abort_says_stop_this_run(&w.options);
         // A retry without the root cause asks again.
         let again = s.apply_human(Some(CHOICE_RETRY), Some("  "), 0);
         assert!(again.pending.is_some());
@@ -5613,6 +5612,7 @@ mod tests {
                 CHOICE_ABORT
             ]
         );
+        assert_abort_says_stop_this_run(&s.pending.as_ref().unwrap().options);
         let q = &s.pending.as_ref().unwrap().question;
         assert!(
             q.contains("cosmetic-x: impact cosmetic (IMPACT_WHY); probability rare (PROB_WHY)"),
@@ -6050,6 +6050,7 @@ mod tests {
                 CHOICE_ABORT
             ]
         );
+        assert_abort_says_stop_this_run(&w.options);
         assert!(w
             .question
             .contains("the failing tests were edited (3 times)"));

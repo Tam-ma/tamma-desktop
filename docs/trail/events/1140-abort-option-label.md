@@ -13,7 +13,9 @@ own Cancel button at the top. The label came from three places. The Desktop i18n
 `devruns.choice.abort` feeds DevRunCard. The English labels Tamma AI sends are shown as
 they are by BrainWaitCard. The daemon's own `WaitChoice` labels ("Stop", "Stop the run",
 "Cancel the run") reach the chat's `Choices:` line. All three now say "Stop this run" /
-«إيقاف هذا التشغيل». Option ids and behaviour are unchanged.
+«إيقاف هذا التشغيل». The chat's `Choices:` line (`format_wait_chat_note`) also shows
+`ABORT_LABEL` for `abort`, so a server-labelled wait reads the same as its card. Option ids
+and behaviour are unchanged.
 
 ## What we learned
 - DevRunCard ignores the daemon's option labels and reads only ids plus i18n. BrainWaitCard
