@@ -244,7 +244,7 @@ describe("status bar provider health", () => {
       [
         ev("1", "PROVIDER_FAILOVER.RESTRICTIONS.SKIPPED", {
           workflowId: "w-brain",
-          role: "planner",
+          role: "architect",
           fromAccountId: "codex",
           fromModel: "gpt-6.2-astra",
           toAccountId: "claude-msd",
@@ -263,7 +263,7 @@ describe("status bar provider health", () => {
             fromModel: "gpt-6.2-astra",
             to: { accountId: "claude-msd", provider: "claude", account: "claude-msd" },
             toModel: "opus",
-            role: "planner",
+            role: "architect",
             reason: "restrictions_unenforced",
           },
         }),
@@ -276,7 +276,7 @@ describe("status bar provider health", () => {
     ]);
     const msg = daemon.state.threads["default"]?.find((m) => m.kind === "message" && m.id === "r-2");
     expect(msg && msg.kind === "message" ? msg.text : "").toBe(
-      "codex (gpt-6.2-astra) was skipped for planner steps because it can't enforce tool allowlists or turn limits; I'm using claude-msd (opus) instead.",
+      "codex (gpt-6.2-astra) was skipped for architect steps because it can't enforce tool allowlists or turn limits; I'm using claude-msd (opus) instead.",
     );
   });
 

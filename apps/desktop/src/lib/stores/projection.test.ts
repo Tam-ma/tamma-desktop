@@ -872,6 +872,12 @@ describe("live projection", () => {
     const notice = (role: string) => providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: claude, toModel: "opus", role });
     const named = ROLE_IDS.filter((id) => id !== "orchestrator");
     expect(named).toHaveLength(14);
+    // Only canonical roles reach a notice (the daemon records the canonical name), so only they
+    // have an in-sentence name.
+    const inline = (catalog: Record<string, string>) => Object.keys(catalog).filter((k) => k.startsWith("roleInline.")).sort();
+    const expected = named.map((id) => `roleInline.${id}`).sort();
+    expect(inline(en)).toEqual(expected);
+    expect(inline(ar)).toEqual(expected);
     try {
       for (const locale of ["en", "ar"] as const) {
         i18n.setExperimental(["arabic"]);

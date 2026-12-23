@@ -38,7 +38,7 @@ In benchmark run s1 (orch-claude-opus), the chat said "kimi-code needs sign-in; 
 - One role can mix long and short tasks: a long one passes over a nearly used-up account, a short one runs it first. A move whose ranking just ran its first choice is not told again within the debounce.
 - A switch-back to a ranking's first choice ends its moves too (`SWITCHBACK.COMPLETED` now carries `position`).
 - The notifier must read the hub's clock, not the system's: reset times are on the hub's clock, and a test hub's clock is not now.
-- The Orchestrator's own work and a role id the Desktop has no name for are told without a role ("so I moved work to …"), never as "Tamma steps" or a raw id. Every canonical role has an in-sentence name.
+- The Orchestrator's own work and a role id the Desktop has no name for are told without a role ("so I moved work to …"), never as "Tamma steps" or a raw id. Every canonical role has an in-sentence name, and only those: since v0.1.66 every role-bearing event records the canonical name, so no stored notice carries an older one.
 - Role ids in the Desktop's text go through `roleInline.<id>`, so Arabic reads "المراجع", not "reviewer". The `role.<id>` names are capitalised headings ("Planner"): inside a sentence they read wrong, and lowercasing in code would break other languages.
 
 ## Keep doing
