@@ -744,11 +744,6 @@ impl SaqrHost {
     }
 }
 
-/// Bridges the workflow peer channel (`orc::peer::PeerTransport`) to the daemon's Saqr runtime,
-/// enforcing same-user ownership and transmitting real `Purpose::DesktopPeer` envelopes over
-/// the peer's direct WebSocket route or active relay connection. A message is only marked
-/// delivered after the peer returns a cryptographically authenticated receipt.
-#[derive(Debug)]
 /// Whether a kept flow start that `principal` asked for may still be made when its flow comes:
 /// a paired device's (`device:<id>`) only while that device is paired and not revoked; this
 /// computer's and Tamma's own always. A device's is not while remote access is closed (`opened`
@@ -763,6 +758,11 @@ pub(crate) fn kept_start_allowed(
     }
 }
 
+/// Bridges the workflow peer channel (`orc::peer::PeerTransport`) to the daemon's Saqr runtime,
+/// enforcing same-user ownership and transmitting real `Purpose::DesktopPeer` envelopes over
+/// the peer's direct WebSocket route or active relay connection. A message is only marked
+/// delivered after the peer returns a cryptographically authenticated receipt.
+#[derive(Debug)]
 pub(crate) struct SaqrPeerTransport {
     host: Arc<SaqrHost>,
     brain: Option<Arc<tamma_brain_client::BrainService>>,
