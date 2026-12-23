@@ -8095,7 +8095,10 @@ fn a_question_naming_no_wait_on_a_wake_up_that_holds_one_is_refused() {
             .any(|e| e["asks"] == true),
         "no question was posted: {out}"
     );
-    assert_eq!(get(&wf, &run)["status"], "active");
+    // The turn asked nothing in chat, so the approval goes to the person on its card.
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "the card is given: {r}");
 }
 
 /// #1109 review (Fable, MEDIUM 3): under a held approval the suggested answers offer the exact
@@ -8204,16 +8207,29 @@ fn an_approval_asked_in_arabic_tells_the_person_to_reply_with_the_arabic_word() 
 /// [`an_approval_answered_after_a_later_question_in_chat_is_never_taken_from_chat`].)
 #[test]
 fn a_chat_reply_approves_only_the_wait_and_document_it_was_asked_about() {
-    // A question naming no wait on the wake-up is refused, and "approve" after it approves
-    // nothing: the wait was never shown.
+    // A question about something else, asked in a turn on the person's message (on the
+    // wake-up itself a question naming no wait is refused, and the turn then gives the person
+    // the card, which is a real showing): "approve" answers it, never the held approval, which
+    // was never shown.
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
-    let (work, run, wake, _) = held_approval_wake(&h, &model, &wf);
-    orc_asks_in_wake(&h, &wf, &wake, &work, None, "Shall I also check the logs?");
+    let (work, run, _, _) = held_approval_wake(&h, &model, &wf);
+    tamma_says(
+        &h,
+        "",
+        vec![ToolCall {
+            tool: "chat.ask".into(),
+            args: json!({"question": "Shall I also check the logs?", "options": ["Yes", "No"]}),
+        }],
+    );
+    let asked = person_says(&wf, "Is anything else failing?");
+    assert_eq!(asked["tool_results"][0]["status"], "completed", "{asked}");
     let result = person_reply_passed_on(&h, &wf, &work, "approve", "approve");
     refused_because(&result, "not been shown");
-    assert_eq!(get(&wf, &run)["status"], "active");
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["waiting_for_you"], false, "still held, never shown: {r}");
 
     // A reply written before the question.
     let h = Harness::new();
