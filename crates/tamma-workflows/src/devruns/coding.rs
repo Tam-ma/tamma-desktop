@@ -708,6 +708,11 @@ pub struct State {
     /// Cleared by any other result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreasoned_red_tests_sha256: Option<String>,
+    /// Whether Tamma's last run of the suite (at green, the session or verify) passed it, as
+    /// the driver measured it (`None`: it could not tell). A hand-off when it passed has no
+    /// failure for debugging to reproduce.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tests_passed: Option<bool>,
     /// The hashes of the unreasoned edits restored so far, in order. An edit made again is no
     /// progress: the Orchestrator may restore only an edit not among them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1016,6 +1021,7 @@ impl State {
             review_orc_directions: 0,
             review_answer_by: None,
             unreasoned_red_tests_sha256: None,
+            last_tests_passed: None,
             red_edit_restored: Vec::new(),
             red_edit_rejected: Vec::new(),
             red_edit_resolutions: Vec::new(),
@@ -1250,12 +1256,23 @@ impl State {
                 }
             }
         }
+        if matches!(stage.as_str(), GREEN | SESSION | VERIFY) {
+            if let Some(r) = receipt {
+                next.last_tests_passed = r.tests_passed;
+            }
+        }
         let fix_stage = if self.single_session { SESSION } else { GREEN };
         match outcome {
             Outcome::Blocked => {
-                if let Some(t) = receipt.and_then(|r| r.missing_tool.as_ref()) {
-                    return next.missing_tool(t);
+                // Blocked by Tamma's own refusal of an edit of the red tests: that is the edit
+                // to decide, not a program to install (whatever the reply named).
+                let standing = next.standing_red_edit(&stage, receipt);
+                if standing.is_none() {
+                    if let Some(t) = receipt.and_then(|r| r.missing_tool.as_ref()) {
+                        return next.missing_tool(t);
+                    }
                 }
+                next.unreasoned_red_tests_sha256 = standing;
                 let note = format!(
                     "The {stage} step reported it is blocked. Investigate an alternative approach and keep working."
                 );
@@ -1299,6 +1316,11 @@ impl State {
                     (_, Outcome::NeedsRevision) => "needs_revision",
                     _ => "step_failed",
                 };
+                // A failed reply with the tests passing and the red tests still edited: the edit
+                // is what stands in the way, as at an attempt refused for it.
+                next.unreasoned_red_tests_sha256 = (code == "step_failed")
+                    .then(|| next.standing_red_edit(&stage, receipt))
+                    .flatten();
                 return match stage.as_str() {
                     GREEN => next.revise(GREEN, GREEN, None, true, code),
                     SESSION => {
@@ -2533,8 +2555,9 @@ impl State {
         code: &str,
     ) -> State {
         let key = Self::budget_key(from).to_owned();
-        // Only an attempt refused for this very edit leaves something to approve.
-        if code != RED_TESTS_EDITED {
+        // Only an attempt refused for this very edit leaves something to approve, or a blocked
+        // or failed one that left it standing (`advance_inner` sets it for those).
+        if !matches!(code, RED_TESTS_EDITED | "step_failed" | "blocked") {
             self.unreasoned_red_tests_sha256 = None;
         }
         let used = self.attempts.get(&key).copied().unwrap_or(0) + 1;
@@ -2631,6 +2654,14 @@ impl State {
     /// spent its debug rounds, or the last round was for this same failure (debugging it again
     /// would loop).
     fn debug_handoff(mut self) -> State {
+        // Nothing fails: a debug run would look for a failure there is not.
+        if self.last_tests_passed == Some(true) {
+            let m = format!(
+                "{} Tamma's last run of the tests passed every test, so there is no failure for a debug run to reproduce: Tamma escalated to you instead of starting one.",
+                self.green_failures_text(),
+            );
+            return self.terminal(ESCALATE, NON_DEBUGGABLE_FAILURE, &m);
+        }
         let failure = self.dominant_green_failure();
         if !Self::is_debuggable_failure(failure.as_deref()) {
             let code = failure.as_deref().unwrap_or("unknown");
@@ -2658,6 +2689,36 @@ impl State {
         }
         self.last_debug_failure = failure;
         self.needs_debug_wait("")
+    }
+
+    /// The edit of the red tests a green or session attempt left standing: Tamma's run of the
+    /// tests passed with it, it differs from the red tests the run is held to, and no reason
+    /// came with it. `None` at any other stage.
+    fn standing_red_edit(&self, stage: &str, receipt: Option<&StepReceipt>) -> Option<String> {
+        let r = receipt?;
+        if r.tests_passed != Some(true) {
+            return None;
+        }
+        let c = r.coding.as_ref()?;
+        let (sha, accepted) = match stage {
+            SESSION => (
+                c.head_red_tests_sha256.as_ref()?,
+                self.red_tests_sha256
+                    .as_ref()
+                    .or(c.red_tests_sha256.as_ref())?,
+            ),
+            GREEN => (
+                c.red_tests_sha256.as_ref()?,
+                self.red_tests_sha256.as_ref()?,
+            ),
+            _ => return None,
+        };
+        let reasoned = c
+            .red_change_reason
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty())
+            || self.proposed_red_tests_sha256.as_ref() == Some(sha);
+        (sha != accepted && !reasoned).then(|| sha.clone())
     }
 
     /// The failure most of green's spent attempts ended with (the latest on a tie), without
@@ -6094,6 +6155,120 @@ mod tests {
         assert_eq!(
             (s.stage.as_str(), s.unreasoned_red_tests_sha256.clone()),
             (REFACTOR, None)
+        );
+    }
+
+    // The 0.1.70 benchmark run `cod-01a2a395` (stage `tdd`, one session): every attempt passed
+    // the suite (40/40) and was refused as `red_tests_edited`. The third reported `blocked` with
+    // the missing tool "read access to Tamma's red-test record", the Orchestrator answered that
+    // card `proceed` at 15:56:32 and Tamma's comparison refused twice more, then a `failed` reply
+    // cleared the edit and the run went to a debug hunt with nothing failing.
+
+    /// A session attempt as the benchmark's: red 17 of 40 failing, the suite then passing, and
+    /// the red tests hashed differently at the head (`SHA2`) from red's record (`SHA`).
+    fn benchmark_session(status: Status) -> StepReceipt {
+        let mut r = session_receipt(17, 17, "assertion", SHA, Some(SHA2), true, None);
+        r.status = status;
+        r
+    }
+
+    fn refused_twice() -> State {
+        let mut s = State::initial_session(&[], 0);
+        for _ in 0..2 {
+            s = s.advance(Some(&benchmark_session(Status::Succeeded)), 0);
+        }
+        assert_eq!(s.failures[GREEN], ["red_tests_edited"; 2]);
+        s
+    }
+
+    #[test]
+    fn a_step_blocked_by_tamma_s_refusal_is_the_red_edit_decision_not_a_missing_program() {
+        let mut blocked = benchmark_session(Status::Blocked);
+        blocked.missing_tool = Some(super::super::receipt::MissingTool {
+            tool: "read access to Tamma's red-test record".into(),
+            why: "the finding was on Tamma's side".into(),
+        });
+        let s = refused_twice().advance(Some(&blocked), 0);
+        let w = s.pending.as_ref().expect("a decision");
+        assert_eq!(w.reason_code, RED_TESTS_EDITED, "not a missing-tool card");
+        assert!(s.tools.asked.is_empty(), "no program was asked about");
+        assert_eq!(s.unreasoned_red_tests_sha256.as_deref(), Some(SHA2));
+
+        // The 15:56:32 answer: `proceed` is no choice on this card, so it is refused with the
+        // reason, never accepted and then ignored.
+        assert_eq!(
+            s.orchestrator_may_decide_red_edit("proceed", Some("skip only the edit comparison")),
+            Err("That is not one of the choices.".into())
+        );
+        let again = decide(
+            &s,
+            BY_ORCHESTRATOR,
+            "proceed",
+            Some("skip only the edit comparison"),
+        );
+        let w = again.pending.as_ref().expect("asked again");
+        assert_eq!(w.reason_code, RED_TESTS_EDITED);
+        assert!(w.question.contains("is not one of the options"));
+        assert_eq!(again.stage, SESSION);
+        assert_eq!(again.attempts, s.attempts, "no attempt ran on that answer");
+        assert!(again.tools.skipped.is_empty(), "no check was skipped");
+        assert_eq!(again.unreasoned_red_tests_sha256.as_deref(), Some(SHA2));
+        assert!(again.red_edit_resolutions.is_empty());
+    }
+
+    #[test]
+    fn a_failed_reply_after_two_refused_edits_with_the_suite_passing_asks_for_the_red_edit_decision(
+    ) {
+        let s = refused_twice().advance(Some(&benchmark_session(Status::Failed)), 0);
+        assert_eq!(
+            s.failures[GREEN],
+            ["red_tests_edited", "red_tests_edited", "step_failed"]
+        );
+        let w = s.pending.as_ref().expect("a decision");
+        assert_eq!(
+            w.reason_code, RED_TESTS_EDITED,
+            "the edit is decided, not debugged"
+        );
+        assert_eq!(s.unreasoned_red_tests_sha256.as_deref(), Some(SHA2));
+        // A failed reply whose tests failed is no edit to decide.
+        let mut failing = benchmark_session(Status::Failed);
+        failing.tests_passed = Some(false);
+        let s = refused_twice().advance(Some(&failing), 0);
+        assert_eq!(s.unreasoned_red_tests_sha256, None);
+        assert_eq!(
+            s.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(NEEDS_DEBUG)
+        );
+    }
+
+    #[test]
+    fn a_hand_off_whose_last_run_passed_every_test_starts_no_debug_run() {
+        // Failing twice, then a failed reply with the suite passing and no edit: the last
+        // measurement is exit 0 with nothing failing.
+        let mut s = at_green();
+        s = s.advance(Some(&green(false, SHA)), 0);
+        s = s.advance(Some(&green(false, SHA)), 0);
+        let mut passed = green(true, SHA);
+        passed.status = Status::Failed;
+        s = s.advance(Some(&passed), 0);
+        assert!(s.pending.is_none(), "no hand-off wait");
+        assert_eq!(
+            (s.stage.as_str(), s.reason_code.as_deref()),
+            (ESCALATE, Some(NON_DEBUGGABLE_FAILURE)),
+            "the person decides"
+        );
+        assert!(s
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("passed every test")));
+        // Its last run failing, the same budget goes to debugging.
+        let mut s = at_green();
+        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
+            s = s.advance(Some(&green(false, SHA)), 0);
+        }
+        assert_eq!(
+            s.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(NEEDS_DEBUG)
         );
     }
 
