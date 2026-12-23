@@ -130,8 +130,21 @@ pub fn parsed_segments(
             .filter(|p| !p.argv.is_empty())
             .map(|p| {
                 // Quoted again where the shell would read a word as more than itself, so the
-                // command decided is the one the parser read.
-                let words = p.argv.iter().map(|w| quoted(w)).collect::<Vec<_>>();
+                // command decided is the one the parser read. A word whose value comes from a
+                // `$` or a substitution stays as written: quoted, `bash -c "$X"` would name a
+                // program called `$X`.
+                let words = p
+                    .argv
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| {
+                        if p.dynamic.get(i).copied().unwrap_or(true) {
+                            w.clone()
+                        } else {
+                            quoted(w)
+                        }
+                    })
+                    .collect::<Vec<_>>();
                 peel(&words.iter().map(String::as_str).collect::<Vec<_>>())
             })
             .collect(),
@@ -480,6 +493,14 @@ mod tests {
         assert!(
             two.iter().any(|s| matches!(s, Segment::Runs(r) if r.last().map(String::as_str) == Some("frobnicate a"))),
             "{two:?}"
+        );
+        // A word with a value nobody sees stays as written: the program is still `$X`'s.
+        assert_eq!(
+            segs(r#"bash -c "$X""#),
+            [Segment::Runs(vec![
+                "bash -c $X".to_owned(),
+                "$X".to_owned()
+            ])]
         );
         assert_eq!(quoted("it's"), r#"'it'\''s'"#);
         assert_eq!(quoted(""), "''");

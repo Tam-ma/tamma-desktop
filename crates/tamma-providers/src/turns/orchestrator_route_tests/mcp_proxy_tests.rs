@@ -491,3 +491,28 @@ fn calls_that_differ_only_in_their_words_are_each_judged() {
         );
     }
 }
+
+/// A refusal kept for a tool's shape stands: the model's read for the next call never turns
+/// it into a run, and nothing is written over it.
+#[test]
+fn a_kept_refusal_is_never_turned_into_a_run_by_the_models_read() {
+    let run = Run::new();
+    let kept = Arc::new(Kept::default());
+    let memory = ApprovalMemory::new(Some(kept.clone()));
+    let judge = FakeJudge::new(READS);
+    run.judged_by(judge.clone(), Duration::from_secs(5));
+    let (turn, _exec) = run.proxy_turn("wf-mcp-d1", 75, memory.clone());
+    let first = proxied("mcp-d1", "mcp__notes__list_notes", json!({"limit": 5}));
+    let (decision, _, audit) = run.proxy_ask(&turn, &first);
+    assert_eq!(decision, ApprovalDecision::AllowOnce, "{audit:#}");
+    // The kept entry for the tool is now a refusal.
+    kept.rows.lock().unwrap()[0].2 = MemoryDecision::Deny;
+
+    let (turn, _exec) = run.proxy_turn("wf-mcp-d2", 75, memory);
+    let second = proxied("mcp-d2", "mcp__notes__list_notes", json!({"limit": 9}));
+    let (decision, _, audit) = run.proxy_ask(&turn, &second);
+    assert!(!decision.is_allow(), "{audit:#}");
+    let rows = kept.rows.lock().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].2, MemoryDecision::Deny, "{rows:?}");
+}
