@@ -758,12 +758,11 @@ async fn stopped_around_review(during: bool) {
     // The review that ran again had the change to review.
     let review = fake_provider::calls(home.dir.path())
         .into_iter()
-        .filter(|c| {
+        .rfind(|c| {
             c["prompt"]
                 .as_str()
                 .is_some_and(|p| p.contains("## review"))
         })
-        .next_back()
         .unwrap();
     assert!(
         review["prompt"].as_str().unwrap().contains("change.txt"),
@@ -876,12 +875,11 @@ async fn stopped_before_push_and_checkout_lost(deleted: bool) {
     // The review that ran again had no change of the old checkout to read.
     let review = fake_provider::calls(home.dir.path())
         .into_iter()
-        .filter(|c| {
+        .rfind(|c| {
             c["prompt"]
                 .as_str()
                 .is_some_and(|p| p.contains("## review"))
         })
-        .next_back()
         .unwrap();
     let prompt = review["prompt"].as_str().unwrap();
     assert!(!prompt.contains("other.txt"), "another tree was reviewed");
