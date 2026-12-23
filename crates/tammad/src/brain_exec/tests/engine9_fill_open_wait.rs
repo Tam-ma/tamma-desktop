@@ -1,5 +1,5 @@
 //! Engine 9 (`calls_and_fill`) and open waits, run through the real brain-client driver
-//! (`BrainService::run_in_context` → `RemoteRunDriver`, a v2 start that declares
+//! (`BrainService::run_in_context_gated` → `RemoteRunDriver`, a v2 start that declares
 //! `calls_and_fill`, as the server requires) with the daemon's own executor
 //! ([`DaemonExecutor`]) against the mock Brain, on made-up flows in the contract's shapes
 //! (`tamma-brain` `schemas/contract/brain-protocol-contract.v1.json`, `steps[0]`, `steps[13]`,
@@ -193,7 +193,10 @@ async fn start_v2(
         request_id: None,
         origin: tamma_brain_client::protocol::RunOrigin::Chat,
     };
-    let out = ok(w.svc.run_in_context(p, context, exec).await, "the v2 start");
+    let out = ok(
+        w.svc.run_in_context_gated(p, context, exec, None).await,
+        "the v2 start",
+    );
     let start = bodies(w, "/v1/workflows/start");
     assert!(start.len() == 1, "expected one start request");
     assert!(
@@ -414,7 +417,7 @@ async fn a_plain_start_declares_calls_and_fill() {
     let exec = w.executor("acme/app#10");
     ok(
         w.svc
-            .run_from_chat(start_params("made-up-e9-caps", true), exec)
+            .run_from_chat_gated(start_params("made-up-e9-caps", true), None, exec, None)
             .await,
         "the plain start",
     );

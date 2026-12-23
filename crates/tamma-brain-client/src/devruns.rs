@@ -72,13 +72,10 @@ pub fn start_request(
         client_request_id: Some(client_request_id.to_owned()),
         protocol_version: Some(PROTOCOL_VERSION_V2.to_owned()),
         run_context: Some(context),
-        // A step sent back reads the newest saved result of each stage it names
-        // (`reads_stages`), read on this computer.
-        capabilities: Some(vec![
-            crate::protocol::CAPABILITY_FILE_ISSUE.to_owned(),
-            crate::protocol::CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
-            crate::protocol::CAPABILITY_READS_STAGES.to_owned(),
-        ]),
+        // Only what the devrun runtime runs (see `DEVRUN_CAPABILITIES`).
+        capabilities: Some(crate::protocol::capability_list(
+            &crate::protocol::DEVRUN_CAPABILITIES,
+        )),
         follow_up_of: None,
         client_facts: None,
         inputs: std::collections::BTreeMap::new(),

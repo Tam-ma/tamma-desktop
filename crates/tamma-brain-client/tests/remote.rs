@@ -660,7 +660,7 @@ async fn chat_consent_is_persistent_and_precedes_the_first_workflow_request() {
         .await
         .is_err());
     assert!(service
-        .run_from_chat(start_params("bugfix-fast", true), exec.clone())
+        .run_from_chat_gated(start_params("bugfix-fast", true), None, exec.clone(), None)
         .await
         .is_err());
     assert!(service
@@ -677,7 +677,7 @@ async fn chat_consent_is_persistent_and_precedes_the_first_workflow_request() {
     let service = BrainService::open(config(dir.path()), exec.clone()).unwrap();
     assert_eq!(service.status().unwrap()["workflow_consent"], true);
     service
-        .run_from_chat(start_params("bugfix-fast", true), exec)
+        .run_from_chat_gated(start_params("bugfix-fast", true), None, exec, None)
         .await
         .unwrap();
     assert_eq!(mock.count("/v1/workflows/start"), 1);

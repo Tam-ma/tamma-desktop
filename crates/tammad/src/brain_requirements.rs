@@ -110,33 +110,26 @@ impl BrainRequirements {
     }
 
     fn wire_context(&self, ctx: &RunContext) -> Result<WireContext> {
-        let origin = match ctx.origin.as_str() {
-            "chat" => RunOrigin::Chat,
-            "issue" => RunOrigin::Issue,
-            "connector" => RunOrigin::Connector,
-            _ => return Err(WorkflowError::invalid("unknown requirements origin")),
-        };
-        Ok(WireContext {
-            device_id: self.device_id()?,
-            thread_id: ctx.thread_id.clone(),
-            project_id: ctx.project_id.clone(),
-            request_id: ctx.request_id.clone(),
-            origin,
-        })
+        start_context(&self.service, ctx)
     }
 }
 
-/// The wire context a Tamma AI start sends, with this computer's device id: a chat start's
-/// thread context, or the one the work it hands off to (`desktop-issue-cycle`) continues.
-pub(crate) fn start_context(service: &BrainService, ctx: &RunContext) -> Option<WireContext> {
+/// The wire context a Tamma AI start sends, with this computer's device id: a requirements
+/// run's, a chat start's thread context, or the one the work it hands off to
+/// (`desktop-issue-cycle`) continues. An origin the wire does not know, or a device id that
+/// cannot be read, fails the start: it never goes out with another context.
+pub(crate) fn start_context(service: &BrainService, ctx: &RunContext) -> Result<WireContext> {
     let origin = match ctx.origin.as_str() {
         "chat" => RunOrigin::Chat,
         "issue" => RunOrigin::Issue,
         "connector" => RunOrigin::Connector,
-        _ => return None,
+        _ => return Err(WorkflowError::invalid("unknown run origin")),
     };
-    Some(WireContext {
-        device_id: service.device().ok()?.device_id().to_owned(),
+    Ok(WireContext {
+        device_id: service
+            .device()
+            .map(|d| d.device_id().to_owned())
+            .map_err(remote_error)?,
         thread_id: ctx.thread_id.clone(),
         project_id: ctx.project_id.clone(),
         request_id: ctx.request_id.clone(),
@@ -662,5 +655,30 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.downcast_ref::<u32>(), Some(&41));
         assert!(intake.active(None).unwrap().is_none());
+    }
+
+    /// A start's context is this device's and keeps the run's ids; a stored origin the wire
+    /// does not know fails the start instead of sending it without a context (#1099).
+    #[test]
+    fn a_start_context_has_this_device_and_an_unknown_origin_fails_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = BrainService::open(
+            tamma_brain_client::BrainConfig::new(dir.path().into()),
+            Arc::new(tamma_brain_client::service::RefusingExecutor),
+        )
+        .unwrap();
+        let mut ctx = RunContext {
+            device_id: "local".into(),
+            thread_id: "t-1".into(),
+            project_id: Some("p-1".into()),
+            request_id: None,
+            origin: "connector".into(),
+        };
+        let wire = start_context(&service, &ctx).unwrap();
+        assert_eq!(wire.device_id, service.device().unwrap().device_id());
+        assert_eq!(wire.thread_id, "t-1");
+        assert_eq!(wire.origin, RunOrigin::Connector);
+        ctx.origin = "webhook".into();
+        assert!(start_context(&service, &ctx).is_err());
     }
 }

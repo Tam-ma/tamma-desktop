@@ -132,13 +132,19 @@ fn start_bodies(mock: &MockBrain) -> Vec<Value> {
 /// The start is v2, with every capability and a run context of bounded opaque ids (no path,
 /// no folder or project name).
 fn assert_v2_start(body: &Value, names: &[&str]) {
+    assert_start(body, &START_CAPABILITIES, names);
+}
+
+/// The start is v2, declares exactly `capabilities` and has a run context of bounded opaque
+/// ids that both engines take.
+fn assert_start(body: &Value, capabilities: &[&str], names: &[&str]) {
     assert!(
         body["protocol_version"] == PROTOCOL_VERSION_V2,
         "the start is not v2"
     );
     assert!(
-        body["capabilities"] == serde_json::to_value(START_CAPABILITIES).unwrap(),
-        "the start does not declare every capability"
+        body["capabilities"] == serde_json::to_value(capabilities).unwrap(),
+        "the start does not declare its capabilities"
     );
     // What both engines take (Lite parses with `deny_unknown_fields`; the cell checks lengths):
     // at most 64 names of at most 32 characters, and only the five context fields.
@@ -397,7 +403,12 @@ async fn a_start_without_a_thread_sends_a_context_of_its_own() {
     let s = seat("pro", Engine::Full).await;
     s.svc.run_start(start("simple.v1", true)).await.unwrap();
     s.svc
-        .run_from_chat(start("simple.v1", true), Arc::new(Stages::default()))
+        .run_from_chat_gated(
+            start("simple.v1", true),
+            None,
+            Arc::new(Stages::default()),
+            None,
+        )
         .await
         .unwrap();
     let mut no_cid = start("simple.v1", true);
@@ -453,10 +464,11 @@ async fn a_lite_seat_starts_on_lite_and_only_the_hand_off_pins_full() {
     );
     // The full Brain needs this device too before the hand-off.
     s.svc
-        .run_in_context(
+        .run_in_context_gated(
             start("feature.v1", true),
             thread(),
             Arc::new(Stages::default()),
+            None,
         )
         .await
         .unwrap();
@@ -467,4 +479,105 @@ async fn a_lite_seat_starts_on_lite_and_only_the_hand_off_pins_full() {
     for b in start_bodies(&s.mock) {
         assert_v2_start(&b, &[]);
     }
+}
+
+/// Debug, coding and requirements starts are v2 with a run context both engines take, and
+/// declare only what their runtimes run (`DEVRUN_CAPABILITIES`, `REQUIREMENTS_CAPABILITIES`).
+#[tokio::test]
+async fn devrun_and_requirements_starts_declare_what_their_runtimes_run() {
+    let s = seat("pro", Engine::Full).await;
+    s.svc
+        .requirements_start(thread(), "req-shape-1")
+        .await
+        .unwrap();
+    for wf in [
+        tamma_brain_client::devruns::DESKTOP_DEBUG_WORKFLOW_ID,
+        tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID,
+    ] {
+        // The body is what is checked; the mock runs a devrun only with a policy set.
+        let _ = s
+            .svc
+            .devrun_start(wf, thread(), &[], &format!("dev-shape-{wf}"))
+            .await;
+    }
+    let bodies = start_bodies(&s.mock);
+    assert!(bodies.len() == 3, "expected three starts");
+    for b in &bodies {
+        let caps: &[&str] = if b["workflow_id"]
+            == tamma_brain_client::requirements::DESKTOP_REQUIREMENTS_WORKFLOW_ID
+        {
+            &REQUIREMENTS_CAPABILITIES
+        } else {
+            &DEVRUN_CAPABILITIES
+        };
+        assert_start(b, caps, &[]);
+    }
+}
+
+/// A start whose `client_request_id` an earlier version sent with another body (v1, no run
+/// context) and that ended before its run was bound gets `409 conflict`: it starts once more
+/// under an id derived from it, and a second refusal fails the start (no loop).
+#[tokio::test]
+async fn a_start_refused_for_a_reused_request_id_starts_once_under_a_derived_id() {
+    use tamma_brain_client::protocol::ErrorCode;
+    let s = seat("pro", Engine::Full).await;
+    s.mock
+        .inject("/v1/workflows/start", 409, ErrorCode::Conflict);
+    let v = s
+        .svc
+        .run_from_chat_gated(
+            start("simple.v1", true),
+            Some(thread()),
+            Arc::new(Stages::default()),
+            None,
+        )
+        .await;
+    let v = match v {
+        Ok(v) => v,
+        Err(e) => panic!("the start was not recovered: {}", e.stable_code()),
+    };
+    assert!(
+        v["status"] == "completed",
+        "the recovered start did not complete"
+    );
+    let bodies = start_bodies(&s.mock);
+    assert!(bodies.len() == 1, "expected one accepted start");
+    let cid = bodies[0]["client_request_id"].as_str().unwrap_or_default();
+    assert!(
+        cid != "cid-simple.v1" && cid.starts_with("v2-") && cid.len() == 35,
+        "the retry did not use a derived id"
+    );
+    assert_v2_start(&bodies[0], &[]);
+
+    // The same start again derives the same id.
+    s.mock
+        .inject("/v1/workflows/start", 409, ErrorCode::Conflict);
+    let mut again = start("simple.v1", true);
+    again.client_request_id = Some("cid-simple.v1".into());
+    s.svc
+        .run_from_chat_gated(again, Some(thread()), Arc::new(Stages::default()), None)
+        .await
+        .unwrap();
+    let bodies = start_bodies(&s.mock);
+    assert!(
+        bodies.last().unwrap()["client_request_id"] == cid,
+        "a repeat derived another id"
+    );
+
+    // Refused twice: the start fails.
+    s.mock
+        .inject("/v1/workflows/start", 409, ErrorCode::Conflict);
+    s.mock
+        .inject("/v1/workflows/start", 409, ErrorCode::Conflict);
+    let e = s
+        .svc
+        .run_from_chat_gated(
+            start("other.v1", true),
+            Some(thread()),
+            Arc::new(Stages::default()),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(e.code() == Some(ErrorCode::Conflict), "not the conflict");
 }

@@ -555,7 +555,7 @@ async fn start_brain_workflow_run(
         client_facts: None,
         inputs: p.inputs.clone(),
     };
-    tamma_brain_client::client::validate_start(&preview_req)?;
+    tamma_brain_client::client::validate_start_fields(&preview_req)?;
     let (project_id, repo_path) = match pinned_project {
         Some((proj, folder)) => (proj, Some(folder)),
         None => (tamma_workflows::orc::DEFAULT_PROJECT.to_owned(), None),

@@ -367,7 +367,7 @@ async fn a_hand_off_stays_on_the_full_brain() {
         .unwrap();
     let v = s
         .svc
-        .run_in_context(start("feature.v1"), context(), Arc::new(Ok))
+        .run_in_context_gated(start("feature.v1"), context(), Arc::new(Ok), None)
         .await
         .unwrap();
     assert_eq!(s.mock.count("/v1/workflows/start"), 1);
@@ -806,10 +806,10 @@ async fn plain_full_and_lite_starts_including_chat_advertise_optional_max_turns_
         let r1 = s.svc.run_start(start("feature.v1")).await.unwrap();
         assert_eq!(r1["status"], "completed", "{r1}");
 
-        // 2) Plain `run_from_chat` without handoff context:
+        // 2) A chat start (`run_from_chat_gated`) without a thread:
         let r2 = s
             .svc
-            .run_from_chat(start("feature.v1"), Arc::new(Ok))
+            .run_from_chat_gated(start("feature.v1"), None, Arc::new(Ok), None)
             .await
             .unwrap();
         assert_eq!(r2["status"], "completed", "{r2}");
@@ -829,7 +829,7 @@ async fn plain_full_and_lite_starts_including_chat_advertise_optional_max_turns_
         assert_eq!(
             start_requests.len(),
             2,
-            "expected run_start + run_from_chat on {start_path}"
+            "expected run_start + run_from_chat_gated on {start_path}"
         );
         assert_eq!(start_headers.len(), 2);
         for (idx, ((_, body), (_, headers))) in

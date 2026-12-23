@@ -660,3 +660,55 @@ fn orchestrator_commands_read_the_records_the_workflow_services_persist() {
         "The reviewer requested an additional check."
     );
 }
+
+/// A Tamma AI start of work sends the origin, thread and request its requirements came from,
+/// or else the origin its start had; never `chat` for an issue or a connector, and only salted
+/// ids (#1099).
+#[test]
+fn a_cloud_start_sends_the_origin_of_its_work_and_only_salted_ids() {
+    let (h, _, wf, mut row) = cloud_run();
+    let salted = |ctx: &tamma_workflows::requirements::RunContext| {
+        for (v, prefix) in [
+            (Some(&ctx.thread_id), "t-"),
+            (ctx.project_id.as_ref(), "p-"),
+            (ctx.request_id.as_ref(), "r-"),
+        ] {
+            let v = v.expect("a salted id");
+            assert!(v.starts_with(prefix) && v.len() == 34, "not a salted id");
+            assert!(
+                !v.contains("shop") && !v.contains("billing"),
+                "a name leaked"
+            );
+        }
+    };
+    // Started by `brain.run.start` (also when its run is started again): an issue.
+    row.params["started_by"] = json!("brain.run.start");
+    row.params["input"] = json!({"original_request": "Add greeting."});
+    let ctx = wf.cloud_run_context(&row).unwrap();
+    assert_eq!(ctx.origin, "issue");
+    salted(&ctx);
+    let own = ctx.thread_id.clone();
+    // Proposed by the Orchestrator in chat: chat.
+    row.params["started_by"] = json!("orc:shop:orc-1");
+    let ctx = wf.cloud_run_context(&row).unwrap();
+    assert_eq!(ctx.origin, "chat");
+    assert_eq!(ctx.thread_id, own, "the same flow thread, the same id");
+    // Requirements gathered from a connector: their origin, thread and request.
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute_batch(
+        "INSERT INTO requirements_runs
+        (run_id, workflow_id, engine, project_id, thread_id, wire_thread_id, origin, request_id,
+         status, phase, stage, waiting_for, max_rounds, started_at_ms, updated_at_ms)
+        VALUES ('req-c','desktop-requirements','local','shop','billing','opaque-thread','connector',
+         'ticket-7','completed','done','approve','none',1,0,0);",
+    )
+    .unwrap();
+    row.params["requirements"] = json!({"state":"accepted","run_id":"req-c","engine":"local"});
+    let ctx = wf.cloud_run_context(&row).unwrap();
+    assert_eq!(ctx.origin, "connector");
+    assert_ne!(
+        ctx.thread_id, own,
+        "the requirements' thread, not the flow's"
+    );
+    salted(&ctx);
+}

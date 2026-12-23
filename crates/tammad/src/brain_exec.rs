@@ -4504,14 +4504,17 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
         ));
         // Every start sends its thread's opaque run context; only the hand-off is pinned to the
         // full Brain. Without the workflow service, the client makes a context of its own.
+        // A context that cannot be made fails the start: the hand-off never goes out unpinned
+        // and a start never goes out with another context than its retry would.
         let handoff_context = handoff
             .as_ref()
-            .and_then(|h| crate::brain_requirements::start_context(&self.service, &h.context));
+            .map(|h| crate::brain_requirements::start_context(&self.service, &h.context))
+            .transpose()?;
         let thread_context = match (&handoff_context, &workflows) {
-            (None, Some(w)) => crate::brain_requirements::start_context(
+            (None, Some(w)) => Some(crate::brain_requirements::start_context(
                 &self.service,
                 &w.cloud_run_context(workflow)?,
-            ),
+            )?),
             _ => None,
         };
         let cached_dc = self

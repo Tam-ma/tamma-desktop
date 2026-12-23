@@ -16,16 +16,16 @@ pub use tamma_core::roles::CanonicalRole;
 pub const PROTOCOL_VERSION: &str = "v1";
 /// Protocol v2 adds the non-terminal `await_human` decision, the delivery stages (`push`,
 /// `open_pull_request`, `merge`), `halt(wait_expired)`, the `not_delivered` run outcome and
-/// `POST /v1/workflows/respond`. The Desktop asks for it on every run it starts, through
-/// [`PROTOCOL_VERSION_HEADER`] (never the start body: a v1-only server rejects unknown body
-/// fields but ignores the header, and runs the v1 cycle).
+/// `POST /v1/workflows/respond`. Every start the Desktop sends is v2: in the body (with a
+/// `run_context` and its capabilities) and in [`PROTOCOL_VERSION_HEADER`].
 pub const PROTOCOL_VERSION_V2: &str = "v2";
-/// Request header negotiating the protocol version on `POST /v1/workflows/start`.
+/// Request header negotiating the protocol version on `POST /v1/workflows/start` and the
+/// catalog.
 pub const PROTOCOL_VERSION_HEADER: &str = "x-tamma-protocol-version";
-/// Request header advertising comma-separated client capabilities (such as `optional_max_turns`)
-/// on every `POST /v1/workflows/start` and `POST /v1/lite/workflows/start`. Carried as a header
-/// (like [`PROTOCOL_VERSION_HEADER`]) so plain v1 start bodies stay compatible with strict v1-only
-/// servers that reject unknown body fields.
+/// Request header advertising comma-separated client capabilities on every
+/// `POST /v1/workflows/start` and `POST /v1/lite/workflows/start` (the start body's own list)
+/// and on the catalog ([`HEADER_CLIENT_CAPABILITIES`]). A gateway takes only the tokens it
+/// negotiates by header and ignores the rest.
 pub const CLIENT_CAPABILITIES_HEADER: &str = "x-tamma-client-capabilities";
 
 /// Header carrying the device-bound DPoP proof.
@@ -491,15 +491,16 @@ pub struct StartRunRequest {
     pub issue: IssueContext,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<String>,
-    /// `"v2"`: every start this client sends is v2 (with a `run_context` and
-    /// [`START_CAPABILITIES`] on a playbook start).
+    /// `"v2"`: every start this client sends is v2, with a `run_context` and its capabilities
+    /// ([`crate::client::validate_start`] refuses one without).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_version: Option<String>,
     /// Where the run comes from on this computer: opaque ids only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,
     /// What this client can do beyond its protocol version (Tamma #732, #745): a playbook start
-    /// declares [`START_CAPABILITIES`]; the cell ignores values it does not know.
+    /// declares [`START_CAPABILITIES`], a devrun [`DEVRUN_CAPABILITIES`], a requirements run
+    /// [`REQUIREMENTS_CAPABILITIES`]; the cell ignores values it does not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
     /// This run fixes an issue another run filed with `when: fix_next` (Tamma #745). Sent with
@@ -560,17 +561,16 @@ pub const MAX_STAGE_PROMPT_PARTS: usize = 8;
 pub const MAX_STAGE_PROMPT_PART_BYTES: usize = 65_536;
 /// Maximum combined UTF-8 byte length of all `StagePrompt.parts` texts (128 KiB).
 pub const MAX_STAGE_PROMPT_TOTAL_BYTES: usize = 131_072;
-/// Comma-separated client capabilities advertised in [`CLIENT_CAPABILITIES_HEADER`] on every
-/// start and catalog request.
+/// Comma-separated client capabilities advertised in [`CLIENT_CAPABILITIES_HEADER`] on a
+/// catalog request (a start's header names the start body's own list).
 pub const HEADER_CLIENT_CAPABILITIES: &str =
     "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts";
 
-/// The capabilities every start body declares (every start is v2): `file_issue`,
-/// `optional_max_turns`, `reads_stages`, `for_each`, `calls_and_fill`, `seats` and
-/// `stage_prompts`. Both engines take the same list: Lite refuses none of them and ignores a
-/// value it does not know (tamma-brain `merge_header_capabilities_all`, `new_run_allowed`).
-/// Every start also advertises [`HEADER_CLIENT_CAPABILITIES`] via
-/// [`CLIENT_CAPABILITIES_HEADER`].
+/// The capabilities a playbook start body declares (`brain.run.start`, chat, the hand-off):
+/// the playbook driver ([`crate::driver::RemoteRunDriver`]) runs every one of them. Both
+/// engines take the same list: Lite refuses none of them and ignores a value it does not know
+/// (tamma-brain `merge_header_capabilities_all`, `new_run_allowed`). The start's
+/// [`CLIENT_CAPABILITIES_HEADER`] names the same list.
 pub const START_CAPABILITIES: [&str; 7] = [
     CAPABILITY_FILE_ISSUE,
     CAPABILITY_OPTIONAL_MAX_TURNS,
@@ -581,9 +581,33 @@ pub const START_CAPABILITIES: [&str; 7] = [
     CAPABILITY_STAGE_PROMPTS,
 ];
 
+/// The capabilities a `desktop-debug` / `desktop-coding` start declares: only what the devrun
+/// runtime (`tamma-workflows` devruns, through `tammad` `brain_devruns::decision`) runs. It
+/// files deferred issues, takes a turn without `max_turns` and reads earlier stages; it does
+/// not run `for_each` steps, `after_calls` or fills (`calls_and_fill`), review `seats`, or
+/// stage `prompt` parts, so it never declares them, and a cell that needs one refuses the
+/// start (`422 client_update_required`) instead of the step running without it.
+pub const DEVRUN_CAPABILITIES: [&str; 3] = [
+    CAPABILITY_FILE_ISSUE,
+    CAPABILITY_OPTIONAL_MAX_TURNS,
+    CAPABILITY_READS_STAGES,
+];
+
+/// The capabilities a `desktop-requirements` start declares: only what the requirements
+/// runtime (`tammad` `brain_requirements::decision`) runs. It takes a turn without
+/// `max_turns` and reads its own earlier stages; it files no issues and runs none of
+/// `for_each`, `calls_and_fill`, `seats` or stage `prompt` parts.
+pub const REQUIREMENTS_CAPABILITIES: [&str; 2] =
+    [CAPABILITY_OPTIONAL_MAX_TURNS, CAPABILITY_READS_STAGES];
+
 /// [`START_CAPABILITIES`] as the start body's `capabilities` field.
 pub fn start_capabilities() -> Vec<String> {
-    START_CAPABILITIES.iter().map(|c| (*c).to_owned()).collect()
+    capability_list(&START_CAPABILITIES)
+}
+
+/// `capabilities` as a start body's `capabilities` field.
+pub fn capability_list(capabilities: &[&str]) -> Vec<String> {
+    capabilities.iter().map(|c| (*c).to_owned()).collect()
 }
 
 /// A start's link to the run whose deferred issue it fixes.
