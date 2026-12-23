@@ -792,7 +792,11 @@ export class DemoOps {
     const key = `${p.role}/${p.action}`;
     const edit = this.promptEdits.get(key);
     const projectEdit = repo ? this.projectPromptEdits.get(`${repo}\0${key}`) : undefined;
-    return { edit, projectEdit, body: projectEdit ?? edit ?? p.body };
+    return {
+      ...(edit !== undefined && { edit }),
+      ...(projectEdit !== undefined && { projectEdit }),
+      body: projectEdit ?? edit ?? p.body,
+    };
   }
 
   /** A list entry: no prompt text, as `config.prompts` gives it. */

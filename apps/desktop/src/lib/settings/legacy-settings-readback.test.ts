@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { normalizeImportStatus, normalizeProvenance, reauthProgress } from "../config/layers";
 import { parseNetHosts } from "./net-hosts";
-import { humanize, parseLibrary, stageEntries } from "./prompts";
+import { humanize, parsePage, stageEntries } from "./prompts";
 
 it("shows the effective setting and skips unrecognized source layers when reading a provenance chain", () => {
   const read = normalizeProvenance({ path: "config.studio.preset", found: true, winning_layer: "global", chain: [
@@ -20,10 +20,10 @@ it("keeps only actionable reauthorization requirements and uses the id as a miss
 
 it("keeps explicit tool settings when a restored prompt library is sorted into workflow stages", () => {
   const row = (role: string, stage: string, enableTools: boolean) => ({ role, action: "write", source: "project", stages: [stage], front_matter: { enableTools } });
-  const parsed = parseLibrary({ prompts: [row("author", "docs", false), row("planner", "plan", true)] });
+  const parsed = parsePage({ prompts: [row("author", "docs", false), row("planner", "plan", true)] });
   expect(stageEntries(parsed.prompts).map(p => [p.role, p.frontMatter.enableTools])).toEqual([["planner", true], ["author", false]]);
-  expect(parseLibrary(null)).toEqual({ prompts: [], commit: "" });
-  expect(parseLibrary({ commit: "old", prompts: "unavailable" })).toEqual({ prompts: [], commit: "old" });
+  expect(parsePage(null)).toEqual({ prompts: [], commit: "", nextAfter: null });
+  expect(parsePage({ commit: "old", prompts: "unavailable" })).toEqual({ prompts: [], commit: "old", nextAfter: null });
   expect(humanize("_")).toBe("_");
 });
 
