@@ -921,6 +921,7 @@ fn replay_saved_runs() {
             "allowed": decision.is_allow(),
             "to": a["routing"]["to"],
             "rule": a["routing"]["rule"],
+            "routing": a["routing"],
             "action": a["actionId"],
             "level": a["level"],
             "decider": a["decider"],

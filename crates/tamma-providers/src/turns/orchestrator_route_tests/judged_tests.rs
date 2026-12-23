@@ -143,7 +143,9 @@ pub(super) fn ask_at(
         }
         asked.join().unwrap()
     });
-    let audit = run.audits()[before].clone();
+    // A read the rules allow leaves no decision of its own (reads are summed up at the turn's
+    // end): then there is none, and a test that looks for one fails on what it finds.
+    let audit = run.audits().get(before).cloned().unwrap_or_default();
     (turn, decision, audit)
 }
 
