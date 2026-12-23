@@ -1733,6 +1733,12 @@ fn flow_child_report(st: &mut State, run_id: &str, req: &NextStepRequest) -> Opt
 
 /// When the run's next step is a `sub_flow` stage: starts its child and answers
 /// `spawn_sub_workflows`. `None` otherwise.
+///
+/// Only from `next-step`, never at the start: a run's first step is always an `execute`, as
+/// on the real path. The gateway refuses a cell start whose decision is not `execute` ("cell
+/// start must return an execute decision", TammaBrain `backend.rs`), the start answer carries
+/// one `StepDirective` ([`crate::protocol::StartRunResponse`]), and no published flow
+/// (Tam-ma/flows) opens with a `sub_flow` stage.
 fn flow_child_spawn(st: &mut State, run_id: &str) -> Option<(u16, Value)> {
     let r = st.runs.get_mut(run_id)?;
     let (stage, sub, mut left) = match r.pending_flow.take() {
