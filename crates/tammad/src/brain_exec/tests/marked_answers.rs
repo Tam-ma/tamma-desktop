@@ -90,6 +90,28 @@ async fn started(w: &World, issue: &str) -> String {
     out["run_id"].as_str().unwrap().to_owned()
 }
 
+/// The options of `card` the cell marked for the Orchestrator.
+fn marked_on(card: &Value) -> Vec<String> {
+    card["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["orchestrator"] == true)
+        .filter_map(|o| o["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The start declared `marked_answers` (old code did not, so the cell sent it no marks).
+fn declared(w: &World) {
+    let starts = bodies(w, "/v1/workflows/start");
+    assert_eq!(starts.len(), 1);
+    let caps = starts[0]["capabilities"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(caps.contains(&json!("marked_answers")));
+}
+
 async fn the_card(w: &World, run_id: &str) -> Value {
     let pending = pending_of(&w.svc, run_id).await;
     assert_eq!(pending.len(), 1, "the run does not show exactly one wait");
@@ -102,7 +124,10 @@ async fn an_older_cell_takes_the_automatic_answer_the_client_allows() {
     install(&w, vec![("plan", approval("wait-old", &[]))]);
     script_turns(&w, &["Planned.", "Applied.", "Finished."]);
     let run_id = started(&w, "acme/app#21").await;
-    until_pending(&w.svc, &run_id).await;
+    let card = until_pending(&w.svc, &run_id).await;
+    // An older cell marks nothing, and is still told this client reads marks.
+    assert_eq!(marked_on(&card), Vec::<String>::new());
+    declared(&w);
 
     ok(
         w.svc
@@ -248,7 +273,11 @@ async fn a_marked_option_is_answered_with_answered_by_auto() {
     install(&w, vec![("plan", marked)]);
     script_turns(&w, &["Planned.", "Applied.", "Finished."]);
     let run_id = started(&w, "acme/app#23").await;
-    until_pending(&w.svc, &run_id).await;
+    let card = until_pending(&w.svc, &run_id).await;
+    // The cell sends the mark only to a client that declared `marked_answers`: without it the
+    // card has no mark, and the automatic answer below is not allowed.
+    declared(&w);
+    assert_eq!(marked_on(&card), vec!["approve".to_owned()]);
 
     ok(
         w.svc
@@ -266,12 +295,14 @@ async fn the_marks_are_read_wait_by_wait() {
     w.mock.marks_only_cell();
     let mut first = approval("wait-one", &["approve"]);
     first.expires_at_ms = 0;
-    let mut second = approval("wait-two", &[]);
+    let mut second = approval("wait-two", &["decline"]);
     second.expires_at_ms = 0;
     install(&w, vec![("plan", first), ("apply", second)]);
     script_turns(&w, &["Planned.", "Applied.", "Finished."]);
     let run_id = started(&w, "acme/app#24").await;
-    until_pending(&w.svc, &run_id).await;
+    let card = until_pending(&w.svc, &run_id).await;
+    declared(&w);
+    assert_eq!(marked_on(&card), vec!["approve".to_owned()]);
 
     // The first wait marks `approve`: the automatic answer is taken.
     ok(
@@ -288,6 +319,8 @@ async fn the_marks_are_read_wait_by_wait() {
     }
     let card = the_card(&w, &run_id).await;
     assert_eq!(card["wait_id"], "wait-two");
+    // The second wait's own mark, not the first one's.
+    assert_eq!(marked_on(&card), vec!["decline".to_owned()]);
 
     // The same choice on the next wait, unmarked there, is the person's.
     let refused = w

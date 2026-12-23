@@ -145,6 +145,9 @@ struct RunState {
     /// The open wait is a scripted one: `respond` takes any choice and goes on with the
     /// playbook.
     scripted_open: bool,
+    /// Its start declared `marked_answers`: only then does the cell send its waits' marks,
+    /// and an engine-20 cell ([`MockBrain::marks_only_cell`]) hold it to them.
+    marked_answers: bool,
 }
 
 impl RunState {
@@ -1024,7 +1027,14 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
                 .headers
                 .get(PROTOCOL_VERSION_HEADER)
                 .is_some_and(|v| v == PROTOCOL_VERSION_V2);
-            start(ctx, &mut st, &body, asked_v2)
+            let declared = body["capabilities"]
+                .as_array()
+                .is_some_and(|c| c.contains(&json!(crate::protocol::CAPABILITY_MARKED_ANSWERS)));
+            let out = start(ctx, &mut st, &body, asked_v2);
+            if let Some(r) = out.1["run_id"].as_str().and_then(|id| st.runs.get_mut(id)) {
+                r.marked_answers = declared;
+            }
+            out
         }
         "/v1/workflows/next-step" if req_run_of(&st, &body).is_some() => {
             requirements_next(ctx, &mut st, &body)
@@ -1047,7 +1057,8 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
             cycle_cancel(&mut st, &id)
         }
         "/v1/workflows/next-step" => {
-            let out = next_step(ctx, &mut st, &body);
+            let mut out = next_step(ctx, &mut st, &body);
+            unmark_for_older_clients(&st, &mut out);
             note_wait(&mut st, &out);
             out
         }
@@ -2208,6 +2219,29 @@ enum AnswerRule {
     Orchestrator,
 }
 
+/// A client that did not declare `marked_answers` is sent no marks: the cell takes its waits'
+/// answers by the older rules.
+fn unmark_for_older_clients(st: &State, out: &mut (u16, Value)) {
+    let token = out.1["run_token"].as_str().unwrap_or_default();
+    let declared = st
+        .runs
+        .values()
+        .find(|r| r.token == token)
+        .is_some_and(|r| r.marked_answers);
+    if declared {
+        return;
+    }
+    for o in out.1["decision"]["body"]["options"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(o) = o.as_object_mut() {
+            o.remove("orchestrator");
+        }
+    }
+}
+
 /// Saves who may answer the wait a run was just sent, as the cell does when it asks.
 fn note_wait(st: &mut State, out: &(u16, Value)) {
     let (200, reply) = out else { return };
@@ -2219,7 +2253,13 @@ fn note_wait(st: &mut State, out: &(u16, Value)) {
         w.kind,
         HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
     );
-    let rule = if st.marks_only || w.options.iter().any(|o| o.orchestrator) {
+    let token = reply["run_token"].as_str().unwrap_or_default();
+    let declared = st
+        .runs
+        .values()
+        .find(|r| r.token == token)
+        .is_some_and(|r| r.marked_answers);
+    let rule = if (st.marks_only && declared) || w.options.iter().any(|o| o.orchestrator) {
         AnswerRule::Orchestrator
     } else if approval && st.unrouted_flows {
         AnswerRule::Unrouted
@@ -2228,7 +2268,6 @@ fn note_wait(st: &mut State, out: &(u16, Value)) {
     } else {
         AnswerRule::PersonOnly
     };
-    let token = reply["run_token"].as_str().unwrap_or_default();
     if let Some(r) = st.runs.values_mut().find(|r| r.token == token) {
         r.wait_rule = (rule, w.options);
     }

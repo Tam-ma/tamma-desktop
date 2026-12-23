@@ -633,6 +633,22 @@ fn answers_sent(mock: &MockBrain) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Every `desktop-requirements` start declared `marked_answers` (old code did not: an older
+/// cell is then told nothing, and an engine-20 cell sends it no marks).
+fn declared_marked_answers(mock: &MockBrain) {
+    let starts: Vec<Value> = mock
+        .requests()
+        .into_iter()
+        .filter(|(p, b)| p == "/v1/workflows/start" && b["workflow_id"] == "desktop-requirements")
+        .map(|(_, b)| b)
+        .collect();
+    assert!(!starts.is_empty());
+    for b in starts {
+        let caps = b["capabilities"].as_array().cloned().unwrap_or_default();
+        assert!(caps.contains(&json!("marked_answers")));
+    }
+}
+
 fn pair(choice: &str, by: &str) -> (String, String) {
     (choice.to_owned(), by.to_owned())
 }
@@ -729,6 +745,8 @@ async fn an_older_cell_takes_the_dial_s_approval_sent_as_auto() {
         answers_sent(&mock),
         vec![pair("answer", "user"), pair("approve", "auto")]
     );
+    // An older cell is still told this client reads marks.
+    declared_marked_answers(&mock);
     d.shutdown().await;
 }
 
@@ -867,6 +885,8 @@ async fn a_marked_approval_is_sent_as_auto_and_taken() {
         answers_sent(&mock),
         vec![pair("answer", "user"), pair("approve", "auto")]
     );
+    // The cell marks `approve` only for a client that declared `marked_answers`.
+    declared_marked_answers(&mock);
     assert!(
         !mock
             .seen()
