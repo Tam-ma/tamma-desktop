@@ -4352,7 +4352,7 @@ impl HubState {
                             out.push(
                                 ProviderEvent::new(
                                     ev::SWITCHBACK_COMPLETED,
-                                    json!({"provider_instance_id": to.instance_id, "status": self.status_of(&to.instance_id, now), "workflowId": wf, "from": from.instance_id, "to": to.instance_id, "model": to.model, "task": e.task, "chainId": e.chain_id, "chainRevision": e.chain_revision}),
+                                    json!({"provider_instance_id": to.instance_id, "status": self.status_of(&to.instance_id, now), "workflowId": wf, "from": from.instance_id, "to": to.instance_id, "model": to.model, "position": to.position, "task": e.task, "chainId": e.chain_id, "chainRevision": e.chain_revision}),
                                 )
                                 .tag(ev::TAG_WORKFLOW, wf)
                                 .tag(ev::TAG_INSTANCE, &to.instance_id),

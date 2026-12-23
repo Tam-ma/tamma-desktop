@@ -3,6 +3,7 @@ import { ar } from "../i18n/catalog.ar";
 import { en } from "../i18n/catalog.en";
 import { i18n } from "../i18n/i18n.svelte";
 import type { StoredEvent } from "../ipc/types";
+import { ROLE_IDS } from "../settings/roles";
 import { applyStoredEvents, codingStatusLines, codingWaitText, formatAccountDisplayName, MACHINE_LIMITS, machineLimitText, MAX_DCB_LOG, providerHealthText, runApprovalCount, runChipText, seqGreater, subThreadWaitsOnApproval } from "./projection";
 import { initialDaemonState, type Effect } from "./reducer";
 
@@ -810,9 +811,28 @@ describe("live projection", () => {
     expect(providerHealthText({ event: "switched", account: kimi, to: claude, toModel: "sonnet", reason: "preemptive", role: "reviewer" })).toBe(
       "kimi-code is nearly used up, so I moved reviewer steps to claude-msd (sonnet).",
     );
-    // A role id without a name of its own is shown as it is.
+    // A role this Desktop has no name for is never shown raw: the sentence names no role.
     expect(providerHealthText({ event: "switched", account: kimi, to: claude, reason: "error", role: "security_auditor" })).toBe(
-      "kimi-code ran into errors, so I moved security_auditor steps to claude-msd.",
+      "kimi-code ran into errors, so I moved work to claude-msd.",
+    );
+    // Nor does the Orchestrator's own work ("Tamma steps").
+    expect(providerHealthText({ event: "sign_in", account: kimi, to: claude, toModel: "sonnet", role: "orchestrator" })).toBe(
+      "kimi-code needs sign-in; I'll use claude-msd (sonnet) meanwhile.",
+    );
+    expect(providerHealthText({ event: "out", account: kimi, resetsAt: null, to: claude, toModel: "", role: "orchestrator" })).toBe(
+      "kimi-code is out of usage; I'll use claude-msd until it's back.",
+    );
+    expect(providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: claude, toModel: "opus", role: "orchestrator" })).toBe(
+      "claude-msd's sonnet model is out of usage, so I moved work to its opus model.",
+    );
+    expect(providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: kimi, toModel: "k2", role: "orchestrator" })).toBe(
+      "claude-msd's sonnet model is out of usage, so I moved work to kimi-code (k2).",
+    );
+    expect(providerHealthText({ event: "switched", account: claude, fromModel: "sonnet", to: claude, toModel: "opus", reason: "preemptive", role: "orchestrator" })).toBe(
+      "claude-msd's sonnet model is nearly used up, so I moved work to its opus model.",
+    );
+    expect(providerHealthText({ event: "switched", account: claude, fromModel: "sonnet", to: claude, toModel: "opus", reason: "error", role: "orchestrator" })).toBe(
+      "claude-msd's sonnet model ran into errors, so I moved work to its opus model.",
     );
     // A move to another model of the same account names both models.
     expect(providerHealthText({ event: "switched", account: claude, fromModel: "sonnet", to: claude, toModel: "opus", reason: "preemptive", role: "reviewer" })).toBe(
@@ -845,6 +865,29 @@ describe("live projection", () => {
     expect(hidden).toMatch(/^kimi-code's own plugins or settings are hiding Tamma's tools from the model/);
     expect(hidden).toMatch(/Tamma doesn't change that tool's own config/);
     expect(providerHealthText({ event: "tools_back", account: kimi })).toBe("Tamma's tools reach kimi-code again.");
+  });
+
+  it("names every canonical role in a provider notice by its in-sentence name, in English and Arabic", () => {
+    const claude = { accountId: "claude", provider: "claude", account: "claude" };
+    const notice = (role: string) => providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: claude, toModel: "opus", role });
+    const named = ROLE_IDS.filter((id) => id !== "orchestrator");
+    expect(named).toHaveLength(14);
+    try {
+      for (const locale of ["en", "ar"] as const) {
+        i18n.setExperimental(["arabic"]);
+        i18n.setLocale(locale);
+        const catalog: Record<string, string> = locale === "en" ? en : ar;
+        for (const id of named) {
+          const name = catalog[`roleInline.${id}`];
+          expect(name, id).toBeTruthy();
+          expect(notice(id)).toContain(name);
+        }
+      }
+    } finally {
+      i18n.setLocale("en");
+      i18n.setExperimental([]);
+    }
+    expect(notice("orchestrator")).toBe("claude's sonnet model is out of usage, so I moved work to its opus model.");
   });
 
   it("names the role and both models of a provider notice in Arabic too", () => {

@@ -146,9 +146,18 @@ pub(crate) fn signals(e: &ProviderEvent) -> Vec<Signal> {
             }],
             _ => Vec::new(),
         },
-        ev::SWITCHBACK_COMPLETED => s("to")
-            .map(|to| vec![account(to, true)])
-            .unwrap_or_default(),
+        ev::SWITCHBACK_COMPLETED => {
+            let mut out: Vec<Signal> = s("to").map(|to| account(to, true)).into_iter().collect();
+            // Back on the ranking's first choice: that ranking's moves are over.
+            if let (Some(0), Some(chain)) =
+                (p.get("position").and_then(Value::as_u64), s("chainId"))
+            {
+                out.push(Signal::FirstChoice {
+                    chain: chain.to_owned(),
+                });
+            }
+            out
+        }
         ev::QUOTA_RECOVERED => s("accountId")
             .map(|id| vec![account(id, s("switchedFrom").is_some())])
             .unwrap_or_default(),
@@ -374,7 +383,7 @@ impl Tracker {
             role: mv.role,
             chain: mv.chain,
         };
-        if self.told(&key, &chain, &notice, now) {
+        if self.quiet_move(&key, &chain, &notice, now) {
             // The chat already says this: an older queued move would overwrite it.
             self.unposted_notices
                 .retain(|n| !queued_move(n, &key, &chain));
@@ -383,12 +392,24 @@ impl Tracker {
         Some(notice)
     }
 
-    /// Whether the chat already says that the work `chain` ranks went off `key` as `notice`
-    /// says, and it is still true (the window it ran out in has not reset).
-    fn told(&self, key: &str, chain: &str, notice: &ProviderNotice, now: i64) -> bool {
-        self.last_moved
-            .get(&(key.to_owned(), chain.to_owned()))
-            .is_some_and(|m| m.state == notice.state() && m.until.is_none_or(|at| now < at))
+    /// Whether the move `notice` (of the work `chain` ranks, off `key`) is not news.
+    ///
+    /// While the chat's last move for that ranking stands, the same move in the same window
+    /// (its reset time) is not news, and a move anywhere else, or in a new window, is (A → B → A
+    /// tells the return; a block that outlives its reset time keeps that reset time, so it is
+    /// told once). Once its moves ended (the ranking ran its first choice, or the account was
+    /// back), the same move posted within [`DEBOUNCE_MS`] is not news again: a ranking whose
+    /// work keeps leaving and coming back (long and short tasks taking turns) says it once.
+    fn quiet_move(&mut self, key: &str, chain: &str, notice: &ProviderNotice, now: i64) -> bool {
+        if let Some(m) = self.last_moved.get(&(key.to_owned(), chain.to_owned())) {
+            return m.state == notice.state() && m.until == move_until(notice);
+        }
+        let recent = !self.fresh(key, &notice.state(), now);
+        if recent {
+            // The chat still says it, from a moment ago.
+            self.remember_move(key.to_owned(), chain, notice);
+        }
+        recent
     }
 
     /// `from`'s `from_model` ran out until `resets_at` (when known) but the account still
@@ -415,7 +436,7 @@ impl Tracker {
             role: mv.role,
             chain: mv.chain,
         };
-        (!self.told(&key, &chain, &notice, now)).then_some(notice)
+        (!self.quiet_move(&key, &chain, &notice, now)).then_some(notice)
     }
 
     /// Tamma moved work (`mv`) off `from` running `from_model` (whose health is given), an
@@ -423,7 +444,7 @@ impl Tracker {
     /// others). Only a move the person would not otherwise hear about: ahead of a limit or
     /// after errors. Not news while it is where that ranking's work last went.
     pub(crate) fn switched(
-        &self,
+        &mut self,
         from: &AccountHealth,
         from_model: String,
         mv: Move,
@@ -446,14 +467,17 @@ impl Tracker {
             role: mv.role,
             chain: mv.chain,
         };
-        (!self.told(&key, &chain, &notice, now)).then_some(notice)
+        (!self.quiet_move(&key, &chain, &notice, now)).then_some(notice)
     }
 
-    /// A new piece of work ranked by `chain` runs on its first choice: the moves told for that
-    /// ranking are over, so the next one is news, and a queued one is no longer true.
-    pub(crate) fn first_choice(&mut self, chain: &str) {
+    /// Work ranked by `chain` runs on its first choice: the moves told for that ranking are
+    /// over, so the next one is news, and a queued one is no longer true. Whether a told move
+    /// ended (the store keeps that for a restart).
+    pub(crate) fn first_choice(&mut self, chain: &str) -> bool {
+        let before = self.last_moved.len();
         self.last_moved.retain(|(_, c), _| c != chain);
         self.unposted_notices.retain(|n| n.chain() != Some(chain));
+        self.last_moved.len() < before
     }
 
     /// A higher-ranked chosen account/model was skipped because its driver cannot enforce
@@ -509,6 +533,7 @@ impl Tracker {
                     .retain(|n| !queued_move(n, &key, chain));
                 self.announced
                     .insert(key.clone(), issue.as_str().to_owned());
+                self.posted.insert((key.clone(), state), now);
                 self.remember_move(key, chain, notice);
             }
             ProviderNotice::Back { .. } | ProviderNotice::ToolsVisible { .. } => {
@@ -519,6 +544,7 @@ impl Tracker {
                 self.posted.insert((key, state), now);
             }
             ProviderNotice::Switched { chain, .. } | ProviderNotice::ModelOut { chain, .. } => {
+                self.posted.insert((key.clone(), state), now);
                 self.remember_move(key, chain, notice);
             }
             ProviderNotice::RestrictionsSkipped { .. } => {
@@ -775,13 +801,14 @@ fn post(tracker: &mut Tracker, hub: &ProviderHub, wf: &Workflows, notice: &Provi
     let now = hub.now_ms();
     match wf.post_provider_notice(notice) {
         Ok(Some(_)) => tracker.record_posted(notice, now),
-        // The chat already says this (the store's own dedupe): the person knows.
+        // The chat already says this (the store's own dedupe of issues): the person knows.
         Ok(None)
-            if wf
-                .provider_notice_last(&notice.account().account_id)
-                .ok()
-                .flatten()
-                == Some(notice.state()) =>
+            if notice.chain().is_none()
+                && wf
+                    .provider_notice_last(&notice.account().account_id)
+                    .ok()
+                    .flatten()
+                    == Some(notice.state()) =>
         {
             tracker.record_posted(notice, now);
         }
@@ -810,7 +837,11 @@ fn decide(
             tracker.observe(&h, switched_back, || last(&id), now)
         }
         Signal::FirstChoice { chain } => {
-            tracker.first_choice(&chain);
+            if tracker.first_choice(&chain) {
+                if let Err(e) = wf.provider_moves_ended(&chain) {
+                    tracing::warn!(error = %e, "could not keep that a ranking's moves ended");
+                }
+            }
             None
         }
         Signal::Switched {
@@ -1176,7 +1207,7 @@ mod tests {
 
     #[test]
     fn a_move_away_from_an_account_that_only_hides_tamma_tools_is_still_told() {
-        let t = Tracker::default();
+        let mut t = Tracker::default();
         let hidden = AccountHealth {
             other_ready: false,
             resets_at_ms: None,
@@ -1299,10 +1330,11 @@ mod tests {
         to: &str,
         model: &str,
         role: &str,
+        now: i64,
     ) -> Option<ProviderNotice> {
         let issue = from.issue.and_then(WorkStop::of).unwrap();
-        let n = t.moved_off(from, issue, mv(to, model, role), none, 0)?;
-        t.record_posted(&n, 0);
+        let n = t.moved_off(from, issue, mv(to, model, role), none, now)?;
+        t.record_posted(&n, now);
         Some(n)
     }
 
@@ -1312,20 +1344,26 @@ mod tests {
         let out = health("kimi-code", Some(HealthIssue::Out));
         // The issue was already told, without an account: where its work went is news.
         tell(&mut t, &out, false, none, 0).expect("issue");
-        let n = move_off(&mut t, &out, "claude", "sonnet", "reviewer").expect("news");
+        let n = move_off(&mut t, &out, "claude", "sonnet", "reviewer", 0).expect("news");
         assert_eq!(n.state(), "out:moved:reviewer:claude:sonnet");
-        assert_eq!(move_off(&mut t, &out, "claude", "sonnet", "reviewer"), None);
+        assert_eq!(
+            move_off(&mut t, &out, "claude", "sonnet", "reviewer", 0),
+            None
+        );
         // Another ranking (here another role's): where its work went is news too, and
         // repeating turns of both stay quiet.
-        assert!(move_off(&mut t, &out, "claude-3", "opus", "developer").is_some());
-        assert_eq!(move_off(&mut t, &out, "claude", "sonnet", "reviewer"), None);
+        assert!(move_off(&mut t, &out, "claude-3", "opus", "developer", 0).is_some());
         assert_eq!(
-            move_off(&mut t, &out, "claude-3", "opus", "developer"),
+            move_off(&mut t, &out, "claude", "sonnet", "reviewer", 0),
+            None
+        );
+        assert_eq!(
+            move_off(&mut t, &out, "claude-3", "opus", "developer", 0),
             None
         );
         // A → B → A: the return is told.
-        assert!(move_off(&mut t, &out, "claude", "opus", "reviewer").is_some());
-        assert!(move_off(&mut t, &out, "claude", "sonnet", "reviewer").is_some());
+        assert!(move_off(&mut t, &out, "claude", "opus", "reviewer", 0).is_some());
+        assert!(move_off(&mut t, &out, "claude", "sonnet", "reviewer", 0).is_some());
         // Still the same issue: no second issue notice, and its end is told.
         assert_eq!(tell(&mut t, &out, false, none, 4), None);
         assert!(matches!(
@@ -1334,7 +1372,15 @@ mod tests {
         ));
         // Out again later: the same move is news for the new issue.
         tell(&mut t, &out, false, none, DEBOUNCE_MS + 10).expect("issue again");
-        assert!(move_off(&mut t, &out, "claude", "sonnet", "reviewer").is_some());
+        assert!(move_off(
+            &mut t,
+            &out,
+            "claude",
+            "sonnet",
+            "reviewer",
+            DEBOUNCE_MS + 10
+        )
+        .is_some());
     }
 
     #[test]
@@ -1535,6 +1581,32 @@ mod tests {
             )),
             vec![Signal::Account {
                 id: "a".into(),
+                switched_back: true
+            }]
+        );
+        // Back on the ranking's first choice: that ranking's moves are over.
+        assert_eq!(
+            signals(&e(
+                ev::SWITCHBACK_COMPLETED,
+                json!({"from": "b", "to": "a", "position": 0, "chainId": "coding"})
+            )),
+            vec![
+                Signal::Account {
+                    id: "a".into(),
+                    switched_back: true
+                },
+                Signal::FirstChoice {
+                    chain: "coding".into()
+                }
+            ]
+        );
+        assert_eq!(
+            signals(&e(
+                ev::SWITCHBACK_COMPLETED,
+                json!({"from": "c", "to": "b", "position": 1, "chainId": "coding"})
+            )),
+            vec![Signal::Account {
+                id: "b".into(),
                 switched_back: true
             }]
         );
@@ -1791,7 +1863,7 @@ mod tests {
             }),
             false,
         );
-        assert_eq!(retry_notices.len(), 1, "{retry_notices:?}");
+        assert_eq!(retry_notices.len(), 1);
         assert!(matches!(
             &retry_notices[0],
             ProviderNotice::RestrictionsSkipped { to_model, .. } if to_model == "opus"
@@ -2334,33 +2406,44 @@ mod tests {
         };
         assert!(out(&mut t, 1_000, 0).is_some());
         assert_eq!(out(&mut t, 1_000, 999), None);
-        // Next window: Sonnet ran out again, until the next reset, and that is news once.
-        assert!(out(&mut t, 2_000, 1_000).is_some());
-        assert_eq!(out(&mut t, 2_000, 1_001), None);
-        assert_eq!(out(&mut t, 2_000, 1_999), None);
+        // The hub keeps a block until a read or a trial shows it lifted, past its reset time
+        // too: the same window is never told again, however late.
+        assert_eq!(out(&mut t, 1_000, 5_000), None);
+        // Next window (a new reset time): Sonnet ran out again, and that is news once.
+        assert!(out(&mut t, 2_000, 5_001).is_some());
+        assert_eq!(out(&mut t, 2_000, 5_002), None);
+        assert_eq!(out(&mut t, 2_000, 9_000), None);
     }
 
     #[test]
     fn a_ranking_back_on_its_first_choice_makes_its_next_move_news() {
         let mut t = Tracker::default();
         let kimi = health("kimi-code", None);
-        let nearly = |t: &mut Tracker, role: &str| {
+        let nearly = |t: &mut Tracker, role: &str, now: i64| {
             let n = t.switched(
                 &kimi,
                 String::new(),
                 mv("claude", "", role),
                 "preemptive",
-                0,
+                now,
             )?;
-            t.record_posted(&n, 0);
+            t.record_posted(&n, now);
             Some(n)
         };
-        assert!(nearly(&mut t, "reviewer").is_some());
-        assert!(nearly(&mut t, "developer").is_some());
-        t.first_choice("reviewer-ranking");
-        assert!(nearly(&mut t, "reviewer").is_some());
+        assert!(nearly(&mut t, "reviewer", 0).is_some());
+        assert!(nearly(&mut t, "developer", 0).is_some());
+        // Nothing told for a ranking that never moved.
+        assert!(!t.first_choice("tester-ranking"));
+        // Short and long tasks taking turns: the work leaves and comes back, but the same
+        // move is told once within the debounce.
+        assert!(t.first_choice("reviewer-ranking"));
+        assert_eq!(nearly(&mut t, "reviewer", 60_000), None);
+        assert_eq!(nearly(&mut t, "reviewer", 120_000), None);
+        // Later, it is news again.
+        assert!(t.first_choice("reviewer-ranking"));
+        assert!(nearly(&mut t, "reviewer", DEBOUNCE_MS + 1).is_some());
         // Another ranking's move is still the one the chat says.
-        assert_eq!(nearly(&mut t, "developer"), None);
+        assert_eq!(nearly(&mut t, "developer", DEBOUNCE_MS + 1), None);
         // A queued move of that ranking is no longer where its work goes.
         let signed_out = health("kimi-code", Some(HealthIssue::SignIn));
         let queued = t
@@ -2383,7 +2466,7 @@ mod tests {
         t.hydrate([
             told_row(
                 "kimi-code",
-                "switched:preemptive:developer:claude:",
+                "switched:preemptive:developer::claude:",
                 Some("developer-ranking"),
                 None,
             ),
@@ -2425,7 +2508,7 @@ mod tests {
             )
         };
         assert_eq!(out(&mut t, 0), None);
-        assert!(out(&mut t, 1_000).is_some());
+        assert_eq!(out(&mut t, 5_000), None);
         let signed_out = health("kimi-code", Some(HealthIssue::SignIn));
         assert_eq!(
             t.moved_off(
@@ -2513,7 +2596,7 @@ mod tests {
             );
         }
         // One line per ranking, never repeated as the projects take turns.
-        assert_eq!(moves.len(), 2, "{moves:?}");
+        assert_eq!(moves.len(), 2);
         assert!(moves[0]
             .text()
             .ends_with("I'll use claude (sonnet) for reviewer steps meanwhile."));
@@ -2583,7 +2666,7 @@ mod tests {
             (&json!("sonnet"), &json!("opus"))
         );
         let notices = told_with(&mut Tracker::default(), &r, &events);
-        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices.len(), 1);
         assert_eq!(
             notices[0].text(),
             "claude's sonnet model is nearly used up, so I moved reviewer steps to its opus model."
@@ -2662,6 +2745,175 @@ mod tests {
         assert!(signals(fell_back).is_empty());
         // Only the account's own issue can be news: the person chose where the work went.
         let notices = told_with(&mut Tracker::default(), &r, &events);
-        assert!(notices.iter().all(|n| n.chain().is_none()), "{notices:?}");
+        assert!(notices.iter().all(|n| n.chain().is_none()));
+    }
+
+    /// The texts of the provider notices `r`'s store holds that say where work moved.
+    fn stored_moves(r: &Recorded) -> Vec<String> {
+        r.wf.provider_notice_texts()
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.contains(" moved ") || t.contains(" meanwhile"))
+            .collect()
+    }
+
+    #[test]
+    fn a_model_out_again_in_a_new_window_reaches_the_chat_again() {
+        let r = Recorded::new();
+        r.wf.note_user_chat("shop").unwrap();
+        let claude = r.hub.account_health("claude").unwrap();
+        let mut t = Tracker::default();
+        let first = r.now() + HOUR;
+        let second = r.now() + 8 * HOUR;
+        // Each routing pass says it again; only a new window is news.
+        for resets in [first, first, second, second] {
+            let planned = t.model_out(
+                &claude,
+                "sonnet".into(),
+                Some(resets),
+                mv("claude", "opus", "reviewer"),
+                none,
+                r.now(),
+            );
+            if let Some(n) = planned {
+                post(&mut t, &r.hub, &r.wf, &n);
+            }
+            r.clock.advance(60_000);
+        }
+        let moved =
+            "claude's sonnet model is out of usage, so I moved reviewer steps to its opus model.";
+        assert_eq!(stored_moves(&r), vec![moved, moved]);
+    }
+
+    #[test]
+    fn a_move_after_its_ranking_ran_its_first_choice_reaches_the_chat_again() {
+        let r = Recorded::new();
+        r.wf.note_user_chat("shop").unwrap();
+        let kimi = r.hub.account_health("kimi-code").unwrap();
+        let mut t = Tracker::default();
+        let nearly = |t: &mut Tracker| {
+            let planned = t.switched(
+                &kimi,
+                String::new(),
+                mv("claude", "sonnet", "reviewer"),
+                "preemptive",
+                r.now(),
+            );
+            if let Some(n) = planned {
+                post(t, &r.hub, &r.wf, &n);
+            }
+        };
+        nearly(&mut t);
+        nearly(&mut t);
+        // A short task ran the first choice; the next long one leaves it again at once: the
+        // chat already says it.
+        assert!(t.first_choice("reviewer-ranking"));
+        r.clock.advance(60_000);
+        nearly(&mut t);
+        // Much later, after another first choice: news again.
+        assert!(t.first_choice("reviewer-ranking"));
+        r.clock.advance(DEBOUNCE_MS + 1);
+        nearly(&mut t);
+        nearly(&mut t);
+        let moved = "claude account kimi-code is nearly used up, so I moved reviewer steps to claude (sonnet).";
+        assert_eq!(stored_moves(&r), vec![moved, moved]);
+    }
+
+    #[test]
+    fn a_flapping_account_is_told_where_its_work_went_once() {
+        let r = Recorded::new();
+        r.wf.note_user_chat("shop").unwrap();
+        let signed_out = AccountHealth {
+            issue: Some(HealthIssue::SignIn),
+            resets_at_ms: None,
+            ..r.hub.account_health("kimi-code").unwrap()
+        };
+        let signed_in = r.hub.account_health("kimi-code").unwrap();
+        let mut t = Tracker::default();
+        for _ in 0..3 {
+            let planned = t.moved_off(
+                &signed_out,
+                WorkStop::SignIn,
+                mv("claude", "sonnet", "reviewer"),
+                none,
+                r.now(),
+            );
+            if let Some(n) = planned {
+                post(&mut t, &r.hub, &r.wf, &n);
+            }
+            r.clock.advance(60_000);
+            // It signs in again, for a moment.
+            if let Some(n) = t.observe(&signed_in, false, none, r.now()) {
+                post(&mut t, &r.hub, &r.wf, &n);
+            }
+            r.clock.advance(60_000);
+        }
+        assert_eq!(stored_moves(&r).len(), 1);
+    }
+
+    #[test]
+    fn a_switch_back_to_the_first_choice_ends_the_move_told() {
+        use tamma_providers::usage::{Provenance, UsageSnapshot, UsageWindow, WindowKind};
+        let r = Recorded::new();
+        r.rank(
+            "desktop-reviewer",
+            "reviewer",
+            None,
+            &json!([
+                {"instance_id": "kimi-code", "model": ""},
+                {"instance_id": "claude", "model": "sonnet"},
+            ]),
+        );
+        let resets = r.now() + 24 * HOUR;
+        let out = || {
+            tamma_providers::driver::ProviderError::quota(
+                "weekly",
+                WindowKind::Weekly,
+                Some(resets),
+            )
+        };
+        let mut t = Tracker::default();
+        let mut moves = 0;
+        let mut tell = |t: &mut Tracker, events: &[ProviderEvent]| {
+            moves += told_with(t, &r, events)
+                .iter()
+                .filter(|n| n.chain().is_some())
+                .count();
+        };
+        r.factory.account("kimi-code").fail_next_turn(out());
+        let (ran, events) = r.review("wf");
+        assert_eq!(ran["selected"]["instance_id"], "claude");
+        tell(&mut t, &events);
+        // `kimi-code` recovers while the review is idle: it switches back to its first choice.
+        let mut read = UsageSnapshot::new(r.now());
+        read.full = true;
+        read.windows = vec![UsageWindow {
+            id: "weekly".into(),
+            kind: WindowKind::Weekly,
+            label: "weekly".into(),
+            used_percent: 5.0,
+            resets_at_ms: Some(resets),
+            window_duration_mins: Some(10_080),
+            model_scope: None,
+            group: None,
+            provenance: Provenance::UpstreamProbe,
+        }];
+        r.factory.account("kimi-code").set_probe(Ok(read));
+        r.take_events();
+        r.hub.probe("kimi-code").unwrap();
+        let events = r.take_events();
+        let back = only(&events, tamma_providers::events::SWITCHBACK_COMPLETED);
+        assert_eq!(
+            (&back["position"], &back["chainId"]),
+            (&json!(0), &json!("desktop-reviewer"))
+        );
+        tell(&mut t, &events);
+        // It runs out again, later: where the work went is news again.
+        r.clock.advance(DEBOUNCE_MS + 1);
+        r.factory.account("kimi-code").fail_next_turn(out());
+        let (ran, events) = r.review("wf");
+        assert_eq!(ran["selected"]["instance_id"], "claude");
+        tell(&mut t, &events);
+        assert_eq!(moves, 2);
     }
 }

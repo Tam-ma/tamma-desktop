@@ -21,6 +21,10 @@ use crate::service::Workflows;
 /// The mailbox kind of these messages.
 pub const KIND: &str = "provider.health";
 
+/// The `meta` key prefix (then the chain id) of the last notice told before a ranking ran its
+/// first choice again ([`Workflows::provider_moves_ended`]).
+const MOVES_ENDED: &str = "provider_health.moves_ended:";
+
 /// What the Orchestrator tells the person about one account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderNotice {
@@ -102,6 +106,20 @@ fn model_or_default(model: &str) -> &str {
         "" => "default",
         m => m,
     }
+}
+
+/// The role whose steps moved, as a sentence names it: `None` for the Orchestrator's own work
+/// and for a name that is no canonical role (the sentence then names no role).
+fn steps_of(role: &str) -> Option<&str> {
+    let role = role.trim();
+    tamma_core::roles::CanonicalRole::parse(role)
+        .filter(|r| *r != tamma_core::roles::CanonicalRole::Orchestrator)
+        .map(|_| role)
+}
+
+/// What moved, in a sentence: `<role> steps`, or `work` ([`steps_of`]).
+fn moved_work(role: &str) -> String {
+    steps_of(role).map_or_else(|| "work".to_owned(), |r| format!("{r} steps"))
 }
 
 fn account_with_model(account: &NamedAccount, model: &str) -> String {
@@ -249,14 +267,16 @@ impl ProviderNotice {
             ),
             ProviderNotice::Back { .. } | ProviderNotice::ToolsVisible { .. } => "back".to_owned(),
             ProviderNotice::Switched {
+                from_model,
                 to,
                 to_model,
                 reason,
                 role,
                 ..
             } => format!(
-                "switched:{reason}:{}:{}:{}",
+                "switched:{reason}:{}:{}:{}:{}",
                 role.trim().to_ascii_lowercase(),
+                from_model.trim().to_ascii_lowercase(),
                 to.account_id.to_ascii_lowercase(),
                 to_model.trim().to_ascii_lowercase()
             ),
@@ -316,11 +336,12 @@ impl ProviderNotice {
             } => {
                 let what = issue_what(account, *issue, code.as_deref(), *resets_at_ms);
                 let to = account_with_model(to, model);
-                let role = role.trim();
+                let for_role =
+                    steps_of(role).map_or_else(String::new, |r| format!(" for {r} steps"));
                 if *issue == WorkStop::Out && resets_at_ms.is_none() {
-                    format!("{what}; I'll use {to} for {role} steps until it's back.")
+                    format!("{what}; I'll use {to}{for_role} until it's back.")
                 } else {
-                    format!("{what}; I'll use {to} for {role} steps meanwhile.")
+                    format!("{what}; I'll use {to}{for_role} meanwhile.")
                 }
             }
             ProviderNotice::ModelOut {
@@ -333,15 +354,15 @@ impl ProviderNotice {
             } => {
                 let name = account.display_name();
                 let from_model = model_or_default(from_model);
-                let role = role.trim();
+                let moved = moved_work(role);
                 if to.account_id.eq_ignore_ascii_case(&account.account_id) {
                     format!(
-                        "{name}'s {from_model} model is out of usage, so I moved {role} steps to its {} model.",
+                        "{name}'s {from_model} model is out of usage, so I moved {moved} to its {} model.",
                         model_or_default(to_model)
                     )
                 } else {
                     format!(
-                        "{name}'s {from_model} model is out of usage, so I moved {role} steps to {}.",
+                        "{name}'s {from_model} model is out of usage, so I moved {moved} to {}.",
                         account_with_model(to, to_model)
                     )
                 }
@@ -370,17 +391,17 @@ impl ProviderNotice {
                 } else {
                     "ran into errors"
                 };
-                let role = role.trim();
+                let moved = moved_work(role);
                 if to.account_id.eq_ignore_ascii_case(&from.account_id) {
                     format!(
-                        "{}'s {} model {what}, so I moved {role} steps to its {} model.",
+                        "{}'s {} model {what}, so I moved {moved} to its {} model.",
                         from.display_name(),
                         model_or_default(from_model),
                         model_or_default(to_model)
                     )
                 } else {
                     format!(
-                        "{} {what}, so I moved {role} steps to {}.",
+                        "{} {what}, so I moved {moved} to {}.",
                         from.display_name(),
                         account_with_model(to, to_model)
                     )
@@ -527,15 +548,27 @@ impl Workflows {
         self.read(|conn| last_state(conn, account_id))
     }
 
-    /// Every notice the Orchestrator posted, oldest first, so a restart replays what the
-    /// person was told: which accounts were left with an issue (to say when they are back)
-    /// and where each ranking's work last moved.
+    /// What a restart needs of the notices the Orchestrator posted, oldest first: per account,
+    /// its last issue (or end of one) and its last "back", and its last move per ranking that
+    /// is still current (a ranking that ran its first choice since ended its moves:
+    /// [`Workflows::provider_moves_ended`]).
     pub fn provider_notice_states(&self) -> Result<Vec<ToldNotice>> {
         self.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT correlation_id, body FROM orc_messages WHERE kind = ?1 ORDER BY seq",
+                "SELECT m.correlation_id, m.body FROM orc_messages m
+                 WHERE m.kind = ?1 AND m.seq IN (
+                     SELECT MAX(seq) FROM orc_messages WHERE kind = ?1
+                     GROUP BY correlation_id,
+                              json_extract(body, '$.providerHealth.chainId'),
+                              json_extract(body, '$.state') = 'back'
+                 )
+                 AND m.seq > COALESCE((
+                     SELECT CAST(value AS INTEGER) FROM meta
+                     WHERE key = ?2 || json_extract(m.body, '$.providerHealth.chainId')
+                 ), 0)
+                 ORDER BY m.seq",
             )?;
-            let rows = stmt.query_map(rusqlite::params![KIND], |r| {
+            let rows = stmt.query_map(rusqlite::params![KIND, MOVES_ENDED], |r| {
                 Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
             })?;
             let mut out = Vec::new();
@@ -561,15 +594,33 @@ impl Workflows {
         })
     }
 
-    /// Posts `notice` to the chat of the project the person last wrote in, unless the last
-    /// notice for that account reported the same state, or nobody has chatted yet. Returns
+    /// Work ranked by `chain` runs on its first choice again: the moves told for it so far are
+    /// over, after a restart too (the notices stay in the chat).
+    pub fn provider_moves_ended(&self, chain: &str) -> Result<()> {
+        self.tx(|tx| {
+            tx.execute(
+                "INSERT INTO meta (key, value)
+                 VALUES (?1, (SELECT COALESCE(MAX(seq), 0) FROM orc_messages WHERE kind = ?2))
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![format!("{MOVES_ENDED}{chain}"), KIND],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Posts `notice` to the chat of the project the person last wrote in, unless nobody has
+    /// chatted yet or the last notice for that account reported the same state. A move
+    /// ([`ProviderNotice::chain`]) is posted whenever the notifier finds it news (a window
+    /// reset, or its ranking ran its first choice since): the notifier dedupes moves. Returns
     /// the message id when posted.
     pub fn post_provider_notice(&self, notice: &ProviderNotice) -> Result<Option<String>> {
         let now = self.now();
         let state = notice.state();
         let account_id = notice.account().account_id.to_ascii_lowercase();
         self.tx(|tx| {
-            if last_state(tx, &account_id)?.as_deref() == Some(state.as_str()) {
+            if notice.chain().is_none()
+                && last_state(tx, &account_id)?.as_deref() == Some(state.as_str())
+            {
                 return Ok(None);
             }
             let Some(project) = chat_project(tx)? else {
@@ -600,6 +651,47 @@ impl Workflows {
             .tag("orcId", &orc_id)
             .emit(tx)?;
             Ok(Some(id))
+        })
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+impl Workflows {
+    /// Test fixture: the person wrote in `project`'s chat (nothing answers), so provider
+    /// notices have a chat to go to.
+    pub fn note_user_chat(&self, project: &str) -> Result<()> {
+        let now = self.now();
+        self.tx(|tx| {
+            ensure_orc(tx, project, &now)?;
+            record_message(
+                tx,
+                &OrcMessage {
+                    channel: "chat",
+                    direction: "inbound",
+                    project_id: project,
+                    kind: "user",
+                    body: json!({"text": "hello"}),
+                    correlation_id: None,
+                    causation_id: None,
+                },
+                &now,
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Test fixture: the text of every provider notice posted, oldest first.
+    pub fn provider_notice_texts(&self) -> Result<Vec<String>> {
+        self.read(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT body FROM orc_messages WHERE kind = ?1 ORDER BY seq")?;
+            let rows = stmt.query_map(rusqlite::params![KIND], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for body in rows {
+                let body: Value = serde_json::from_str(&body?)?;
+                out.push(body["text"].as_str().unwrap_or_default().to_owned());
+            }
+            Ok(out)
         })
     }
 }
@@ -717,12 +809,12 @@ mod tests {
             resets_at_ms: None,
             to: named("claude-msd", "claude", "claude-msd"),
             model: "opus".into(),
-            role: "planner".into(),
-            chain: "planner-ranking".into(),
+            role: "architect".into(),
+            chain: "architect-ranking".into(),
         };
         assert_eq!(
             refused.text(),
-            "kimi-code can't run: a payment is past due; I'll use claude-msd (opus) for planner steps meanwhile."
+            "kimi-code can't run: a payment is past due; I'll use claude-msd (opus) for architect steps meanwhile."
         );
         assert_eq!(refused.payload()["code"], "billing_past_due");
         let kimi = named("kimi", "kimi", "kimi-code");
@@ -752,7 +844,7 @@ mod tests {
         );
         assert_eq!(
             nearly.state(),
-            "switched:preemptive:developer:claude-msd:sonnet"
+            "switched:preemptive:developer:k2:claude-msd:sonnet"
         );
         let p = nearly.payload();
         assert_eq!(
@@ -803,6 +895,25 @@ mod tests {
         assert_eq!(p["role"], "reviewer");
         assert_eq!(p["resetsAt"], at);
         assert_eq!(p["chainId"], "reviewer-ranking");
+        // The Orchestrator's own work, or a name that is no role: no role is named.
+        let chat_move = moved(WorkStop::SignIn, None, "sonnet", "orchestrator");
+        assert_eq!(
+            chat_move.text(),
+            "kimi-code needs sign-in; I'll use claude-msd (sonnet) meanwhile."
+        );
+        let unknown = ProviderNotice::ModelOut {
+            account: named("claude", "claude", "claude"),
+            from_model: "sonnet".into(),
+            resets_at_ms: None,
+            to: named("claude-2", "claude", "claude-2"),
+            to_model: "sonnet".into(),
+            role: "security_auditor".into(),
+            chain: "audit-ranking".into(),
+        };
+        assert_eq!(
+            unknown.text(),
+            "claude's sonnet model is out of usage, so I moved work to claude-2 (sonnet)."
+        );
     }
 
     #[test]

@@ -331,12 +331,16 @@ function healthAccount(v: unknown): string | null {
   return formatAccountDisplayName(str(a, "provider"), str(a, "account")) || str(a, "accountId");
 }
 
-/** A role id in a provider notice, by its in-sentence name in the person's language when it has one. */
+/**
+ * The role whose steps a provider notice moved, by its in-sentence name in the person's
+ * language. `""` when the sentence names no role: the Orchestrator's own work, or a role this
+ * Desktop has no name for (never the raw id). `null` when the notice names no role at all.
+ */
 function healthRole(v: Payload): string | null {
   const role = str(v, "role");
   if (!role) return null;
   const key = `roleInline.${role}`;
-  return key in en ? i18n.t(key as MessageKey) : role;
+  return key in en ? i18n.t(key as MessageKey) : "";
 }
 
 /** Whether a notice's `to` account is its own account (by id). */
@@ -376,8 +380,9 @@ export function providerHealthText(v: unknown): string | null {
       const to = movedModel ? `${movedTo} (${movedModel})` : movedTo;
       // Each ranking orders one role's work: the move is for that role's steps.
       const role = healthRole(h);
-      if (!role) return null;
+      if (role === null) return null;
       const untilBack = issue === "out" && resetsAt === null;
+      if (!role) return i18n.t(untilBack ? "providerHealth.chat.useUntilBack" : "providerHealth.chat.useMeanwhile", { what, to });
       return i18n.t(untilBack ? "providerHealth.chat.useUntilBackRole" : "providerHealth.chat.useMeanwhileRole", { what, to, role });
     }
     // Notices stored before 0.1.71 carry a guessed `fallback` account: it is not named.
@@ -403,25 +408,32 @@ export function providerHealthText(v: unknown): string | null {
       if (!to) return null;
       const nearly = str(h, "reason") === "preemptive";
       const role = healthRole(h);
-      // Notices stored before 0.1.71 name no role.
-      if (!role) return i18n.t(nearly ? "providerHealth.chat.movedNearly" : "providerHealth.chat.movedErrors", { from: account, to });
       const toModel = str(h, "toModel");
       if (sameAccount(h)) {
-        const models = { account, fromModel: model(str(h, "fromModel")), toModel: model(toModel), role };
+        const models = { account, fromModel: model(str(h, "fromModel")), toModel: model(toModel), role: role ?? "" };
+        if (!role) return i18n.t(nearly ? "providerHealth.chat.movedNearlySameAny" : "providerHealth.chat.movedErrorsSameAny", models);
         return i18n.t(nearly ? "providerHealth.chat.movedNearlySame" : "providerHealth.chat.movedErrorsSame", models);
       }
-      return i18n.t(nearly ? "providerHealth.chat.movedNearlyRole" : "providerHealth.chat.movedErrorsRole", { from: account, to: toModel ? `${to} (${toModel})` : to, role });
+      const toLabel = toModel ? `${to} (${toModel})` : to;
+      // Notices stored before 0.1.71 name no role; the Orchestrator's own work names none either.
+      if (!role) return i18n.t(nearly ? "providerHealth.chat.movedNearly" : "providerHealth.chat.movedErrors", { from: account, to: toLabel });
+      return i18n.t(nearly ? "providerHealth.chat.movedNearlyRole" : "providerHealth.chat.movedErrorsRole", { from: account, to: toLabel, role });
     }
     // One model of the account ran out; the account itself still runs.
     case "model_out": {
       const to = healthAccount(h["to"]);
       if (!to) return null;
       const role = healthRole(h);
-      if (!role) return null;
+      if (role === null) return null;
       const fromModel = model(str(h, "fromModel"));
       const toModel = str(h, "toModel");
-      if (sameAccount(h)) return i18n.t("providerHealth.chat.modelOutSame", { account, fromModel, toModel: model(toModel), role });
-      return i18n.t("providerHealth.chat.modelOut", { account, fromModel, to: toModel ? `${to} (${toModel})` : to, role });
+      if (sameAccount(h)) {
+        if (!role) return i18n.t("providerHealth.chat.modelOutSameAny", { account, fromModel, toModel: model(toModel) });
+        return i18n.t("providerHealth.chat.modelOutSame", { account, fromModel, toModel: model(toModel), role });
+      }
+      const toLabel = toModel ? `${to} (${toModel})` : to;
+      if (!role) return i18n.t("providerHealth.chat.modelOutAny", { account, fromModel, to: toLabel });
+      return i18n.t("providerHealth.chat.modelOut", { account, fromModel, to: toLabel, role });
     }
     case "restrictions_skipped": {
       const to = healthAccount(h["to"]);

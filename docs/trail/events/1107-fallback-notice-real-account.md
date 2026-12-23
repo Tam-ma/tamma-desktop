@@ -31,7 +31,14 @@ In benchmark run s1 (orch-claude-opus), the chat said "kimi-code needs sign-in; 
 - A told move has to end, or the next week's identical move is never told. It ends when new work on that ranking runs its first choice again (`SELECT.SUCCEEDED` at position 0), or when the window it ran out in resets (`resetsAt`).
 - A switch the person picked (`FAILOVER_SWITCHED` kind `manual`) is not news, even off an account with an issue.
 - A move ahead of a limit or after errors can stay on one account, at another model: `FAILOVER_SWITCHED` now carries `fromModel` and `chainId`, and the notice names both models.
-- A restart replays every notice told, oldest first, with each move's ranking and reset time. The last state per account alone loses the moves of every other ranking.
+- A restart reads, oldest first, each account's last issue and last "back", and each ranking's last move that is still current. A `meta` row per ranking (`provider_health.moves_ended:<chain>`) marks where that ranking last ran its first choice. The last state per account alone loses the moves of every other ranking.
+- After upgrading to this version, each ranking's current move is told once more: the moves told before it carry no ranking, so nothing restores them.
+- The store's dedupe on the last state per account swallowed a move the notifier found news again (a new window, a first choice). For moves, the notifier decides and the store keeps every row.
+- The hub keeps a model's or account's block until a read or a trial shows it lifted, even past its reset time. A move is news again only in a new window (a new reset time), never by comparing the clock with the old one.
+- One role can mix long and short tasks: a long one passes over a nearly used-up account, a short one runs it first. A move whose ranking just ran its first choice is not told again within the debounce.
+- A switch-back to a ranking's first choice ends its moves too (`SWITCHBACK.COMPLETED` now carries `position`).
+- The notifier must read the hub's clock, not the system's: reset times are on the hub's clock, and a test hub's clock is not now.
+- The Orchestrator's own work and a role id the Desktop has no name for are told without a role ("so I moved work to …"), never as "Tamma steps" or a raw id. Every canonical role has an in-sentence name.
 - Role ids in the Desktop's text go through `roleInline.<id>`, so Arabic reads "المراجع", not "reviewer". The `role.<id>` names are capitalised headings ("Planner"): inside a sentence they read wrong, and lowercasing in code would break other languages.
 
 ## Keep doing

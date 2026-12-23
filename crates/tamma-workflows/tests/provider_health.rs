@@ -273,3 +273,120 @@ fn restrictions_skipped_posts_plain_notice_and_dedupes_across_roles() {
     assert!(text3.contains("claude-Hamza (opus)"), "{text3}");
     assert_eq!(msgs[2]["providerHealth"]["toModel"], "opus");
 }
+
+fn model_out(to_model: &str, chain: &str) -> ProviderNotice {
+    ProviderNotice::ModelOut {
+        account: named("claude"),
+        from_model: "sonnet".into(),
+        resets_at_ms: Some(1_797_620_400_000),
+        to: named("claude"),
+        to_model: to_model.into(),
+        role: "reviewer".into(),
+        chain: chain.into(),
+    }
+}
+
+#[test]
+fn a_move_told_again_is_posted_again_for_the_notifier_decides() {
+    let h = Harness::new();
+    let wf = h.open();
+    chat(&h, &wf, "proj");
+    // The same move twice in a row: the notifier found it news again (a new window, or its
+    // ranking ran its first choice since), so the store posts it.
+    assert!(wf
+        .post_provider_notice(&model_out("opus", "shop-reviewers"))
+        .unwrap()
+        .is_some());
+    assert!(wf
+        .post_provider_notice(&model_out("opus", "shop-reviewers"))
+        .unwrap()
+        .is_some());
+    assert_eq!(health_messages(&h).len(), 2);
+    // An issue is still posted once.
+    assert!(wf.post_provider_notice(&out()).unwrap().is_some());
+    assert!(wf.post_provider_notice(&out()).unwrap().is_none());
+}
+
+#[test]
+fn a_restart_reads_each_rankings_last_move_until_it_ran_its_first_choice() {
+    let h = Harness::new();
+    let wf = h.open();
+    chat(&h, &wf, "proj");
+    for n in [
+        model_out("haiku", "shop-reviewers"),
+        model_out("opus", "shop-reviewers"),
+        model_out("opus", "blog-reviewers"),
+    ] {
+        assert!(wf.post_provider_notice(&n).unwrap().is_some());
+    }
+    let chains = |wf: &Workflows| -> Vec<(Option<String>, String)> {
+        wf.provider_notice_states()
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.chain, t.state))
+            .collect()
+    };
+    let opus = "model_out:sonnet:reviewer:claude:opus".to_owned();
+    // Only each ranking's last move.
+    assert_eq!(
+        chains(&h.open()),
+        vec![
+            (Some("shop-reviewers".into()), opus.clone()),
+            (Some("blog-reviewers".into()), opus.clone()),
+        ]
+    );
+    // The shop ranking ran its first choice again: its moves are over, after a restart too.
+    wf.provider_moves_ended("shop-reviewers").unwrap();
+    assert_eq!(
+        chains(&h.open()),
+        vec![(Some("blog-reviewers".into()), opus.clone())]
+    );
+    // A move told after that is current again.
+    assert!(wf
+        .post_provider_notice(&model_out("opus", "shop-reviewers"))
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        chains(&h.open()),
+        vec![
+            (Some("blog-reviewers".into()), opus.clone()),
+            (Some("shop-reviewers".into()), opus),
+        ]
+    );
+}
+
+#[test]
+fn a_restart_keeps_an_accounts_back_after_its_older_moves() {
+    let h = Harness::new();
+    let wf = h.open();
+    chat(&h, &wf, "proj");
+    let moved = ProviderNotice::MovedOff {
+        account: named("kimi-code"),
+        issue: WorkStop::Out,
+        code: None,
+        resets_at_ms: None,
+        to: named("claude"),
+        model: "sonnet".into(),
+        role: "reviewer".into(),
+        chain: "shop-reviewers".into(),
+    };
+    let back = ProviderNotice::Back {
+        account: named("kimi-code"),
+        switched_back: false,
+    };
+    for n in [&moved, &back, &out()] {
+        assert!(wf.post_provider_notice(n).unwrap().is_some());
+    }
+    // The move, then the "back" that ended it, then the newer issue: in that order.
+    let states: Vec<String> = h
+        .open()
+        .provider_notice_states()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.state)
+        .collect();
+    assert_eq!(
+        states,
+        vec!["out:moved:reviewer:claude:sonnet", "back", "out"]
+    );
+}
