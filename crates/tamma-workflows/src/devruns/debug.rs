@@ -979,7 +979,7 @@ impl State {
             question,
             vec![
                 WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
-                super::coding::abort_choice(),
+                WaitChoice::new(CHOICE_ABORT, super::coding::ABORT_LABEL),
             ],
             Vec::new(),
             0,
