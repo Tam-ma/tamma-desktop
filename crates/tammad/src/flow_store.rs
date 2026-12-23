@@ -503,6 +503,7 @@ impl Flows {
             chosen.prompts.clone(),
         );
         self.run(move || {
+            let prompts = prompts.keeping_from(&workflows.store_prompts());
             workflows.set_store_prompts(prompts);
             workflows.set_shared_flows(loaded);
         })

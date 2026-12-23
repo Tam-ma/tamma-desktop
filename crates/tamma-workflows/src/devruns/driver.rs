@@ -874,14 +874,21 @@ fn stage_results_missing(stage: &str, missing: &[String]) -> WorkflowError {
     }))
 }
 
-/// The newest saved result of `stage` in a run: its newest document (a patch only when it has
-/// nothing else), or what it kept when it wrote none, whichever step is newer.
+/// The newest saved result of `stage` in a run: the newest step's document (a patch only when
+/// that step saved nothing else), or what it kept when it wrote none, whichever step is newer.
 fn newest_stage_result(all: &[LocalDoc], facts: &Facts, stage: &str) -> Option<(u32, String)> {
+    let newest_step = all
+        .iter()
+        .filter(|d| d.stage == stage)
+        .map(|d| d.step_seq)
+        .max();
+    let of_step = |d: &&LocalDoc| d.stage == stage && Some(d.step_seq) == newest_step;
     let doc = all
         .iter()
         .rev()
-        .find(|d| d.stage == stage && d.kind != DocKind::Patch.as_str())
-        .or_else(|| all.iter().rev().find(|d| d.stage == stage))
+        .filter(of_step)
+        .find(|d| d.kind != DocKind::Patch.as_str())
+        .or_else(|| all.iter().rev().find(of_step))
         .map(|d| (d.step_seq, d.body.clone()));
     let kept = facts
         .step_results
@@ -3640,15 +3647,16 @@ impl Workflows {
             .map(PathBuf::from);
         let source = lock(&self.role_prompts).clone();
         let role_prompt = match (crate::role_prompts::builtin_cell(&role, &action), source) {
-            (Some(builtin), Some(src)) => match src(repo.as_deref(), &role, &action) {
-                Ok(resolved)
-                    if resolved.contains("Implement the task test-first in a single session") =>
-                {
+            // The role prompt must resolve (from the store or an override), as for every other
+            // stage: no store means a loud error, never the built-in text alone.
+            (Some(builtin), Some(src)) => {
+                let resolved = src(repo.as_deref(), &role, &action)?;
+                if resolved.contains("Implement the task test-first in a single session") {
                     Some(resolved)
+                } else {
+                    Some(format!("{resolved}\n\n{builtin}"))
                 }
-                Ok(resolved) => Some(format!("{resolved}\n\n{builtin}")),
-                Err(_) => Some(builtin.to_owned()),
-            },
+            }
             (Some(builtin), None) => Some(builtin.to_owned()),
             (None, Some(src)) => Some(src(repo.as_deref(), &role, &action)?),
             (None, None) => None,
@@ -3686,7 +3694,8 @@ impl Workflows {
         let (documents, patch) = self.read(|c| {
             let all = store::docs(c, &row.run_id)?;
             let mut out = Vec::new();
-            let mut read = std::collections::BTreeSet::new();
+            // The step of each stage whose document the list below gave.
+            let mut read = std::collections::BTreeMap::new();
             for (st, label, input) in wanted {
                 let doc = all
                     .iter()
@@ -3715,19 +3724,18 @@ impl Workflows {
                         *input,
                         &format!("{st}:{}", &d.sha256[..d.sha256.len().min(16)]),
                     );
+                    read.insert(*st, d.step_seq);
                     out.push((effective_label, d.body));
-                    read.insert(*st);
                 }
             }
-            // The stages the step names (`reads_stages`): the newest saved result of each one
-            // the list above did not already give. An editing step never gets here without
-            // them; a read-only step is told which are missing.
+            // The stages the step names (`reads_stages`): the newest saved result of each one,
+            // unless the list above already gave that very step's document (a later step that
+            // kept a result without a document is newer, and is given too). An editing step
+            // never gets here without them; a read-only step is told which are missing.
             for st in &facts.reads_stages {
-                if read.contains(st.as_str()) {
-                    continue;
-                }
                 let label = format!("Result of the earlier stage `{st}`");
                 match newest_stage_result(&all, &facts, st) {
+                    Some((seq, _)) if read.get(st.as_str()).is_some_and(|r| *r >= seq) => {}
                     Some((seq, body)) => {
                         available.insert(InputKind::StageResult);
                         set.add(InputKind::StageResult, &format!("{st}:{seq}"));

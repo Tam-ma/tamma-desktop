@@ -240,6 +240,48 @@ fn without_reply_examples(prompt: &str) -> String {
     text.trim().to_owned()
 }
 
+/// Test support: with no downloaded prompt store, a test home has no role prompts. Writes a
+/// plain user-layer `_system` prompt for every SaaS wire role (`tamma_threads`'
+/// `KNOWN_WIRE_ROLES`) under `root` (`TAMMA_HOME`), so harnesses can run stages.
+#[doc(hidden)]
+pub mod testing {
+    use std::path::Path;
+
+    /// The SaaS wire roles, as `tamma_threads::config::role_prompts::KNOWN_WIRE_ROLES` lists
+    /// them (that crate's test checks the two lists agree).
+    pub const WIRE_ROLES: &[&str] = &[
+        "architect",
+        "dba",
+        "developer",
+        "devops",
+        "pentester",
+        "product_owner",
+        "project_manager",
+        "researcher",
+        "scrum_master",
+        "security",
+        "senior_developer",
+        "sre",
+        "support",
+        "tech_writer",
+        "tester",
+        "ux_designer",
+    ];
+
+    /// Writes `templates/prompts/roles/<role>/_system.md` for every wire role.
+    pub fn seed_system_prompts(root: &Path) -> std::io::Result<()> {
+        for role in WIRE_ROLES {
+            let dir = root.join("templates/prompts/roles").join(role);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(
+                dir.join("_system.md"),
+                format!("You are the {role}. Do the step you are given and answer as it asks.\n"),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

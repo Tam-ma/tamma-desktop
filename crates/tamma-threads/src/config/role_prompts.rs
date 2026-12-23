@@ -469,3 +469,15 @@ pub fn user_dir_rel(role: &str) -> PathBuf {
 pub fn user_file_name(action: &str) -> String {
     format!("{action}.md")
 }
+
+#[cfg(test)]
+mod wire_role_list_tests {
+    /// The test seeding helper in `tamma-workflows` lists the same wire roles.
+    #[test]
+    fn the_test_seeding_helper_lists_the_same_wire_roles() {
+        assert_eq!(
+            tamma_workflows::role_prompts::testing::WIRE_ROLES,
+            super::KNOWN_WIRE_ROLES
+        );
+    }
+}

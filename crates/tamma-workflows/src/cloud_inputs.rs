@@ -182,6 +182,11 @@ fn evict_excess(steps: &mut Vec<KeptStep>) -> Vec<(String, String)> {
 }
 
 /// The plan a planner step produced (its `clarify` step is a summary, not a plan).
+/// The role an app-run step's result (Tamma's own checks) is kept under: never a model role, so
+/// no step gets it in place of a model step's output (a test specification, a plan or a review);
+/// only a step that names its stage in `reads_stages` reads it.
+pub const APP_ROLE: &str = "app";
+
 fn is_plan(s: &KeptStep) -> bool {
     s.role == "planner" && s.stage_id != "clarify"
 }
@@ -402,7 +407,20 @@ impl Workflows {
             if !list.is_array() {
                 *list = serde_json::json!([]);
             }
-            list.as_array_mut().expect("array").push(filed);
+            // A step retried after its filing was saved files nothing new: the same issue (by
+            // number, or by where it was written down when it has none) is listed once.
+            let same = |e: &serde_json::Value| match filed["number"].as_u64().filter(|n| *n > 0) {
+                Some(n) => e["number"].as_u64() == Some(n),
+                None => {
+                    e["number"].as_u64().unwrap_or(0) == 0
+                        && e["doc_location"] == filed["doc_location"]
+                        && e["url"] == filed["url"]
+                }
+            };
+            let list = list.as_array_mut().expect("array");
+            if !list.iter().any(same) {
+                list.push(filed);
+            }
             tx.execute(
                 "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
                 rusqlite::params![wf.workflow_id, serde_json::to_string(&outputs)?, now],

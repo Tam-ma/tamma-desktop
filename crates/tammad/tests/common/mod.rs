@@ -60,6 +60,7 @@ impl Home {
             saqr_vault: Default::default(),
         };
         home.seed_finished_tutorial();
+        home.seed_role_prompts();
         home
     }
 
@@ -67,27 +68,21 @@ impl Home {
     /// downloaded the prompt store has one for each. Steps whose stage takes a role prompt fail
     /// without it (no prompts are built into the app).
     pub fn seed_role_prompts(&self) {
-        for role in tamma_threads::config::role_prompts::KNOWN_WIRE_ROLES {
-            let dir = self.root.path().join("templates/prompts/roles").join(role);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("_system.md"),
-                format!("You are the {role}. Do the step you are given and answer as it asks.\n"),
-            )
-            .unwrap();
-        }
+        tamma_workflows::role_prompts::testing::seed_system_prompts(self.root.path()).unwrap();
     }
 
     /// A home whose person has not finished the automation tutorial yet.
     pub fn before_tutorial() -> Self {
         let dir = tempfile::Builder::new().prefix("td").tempdir().unwrap();
         let root = StateRoot::open(dir.path()).unwrap();
-        Home {
+        let home = Home {
             dir,
             root,
             secrets: Self::memory_secrets(),
             saqr_vault: Default::default(),
-        }
+        };
+        home.seed_role_prompts();
+        home
     }
 
     /// Never the developer's real keychain or 1Password.

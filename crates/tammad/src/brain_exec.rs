@@ -3219,11 +3219,13 @@ Return a JSON object with:
             app_step_result(call, &outcome, &delivery.check_output),
         ) {
             // An app-run step's result is kept like a turn's, so a later step that names its
-            // stage in `reads_stages` (a fix sent back by failed checks) reads why.
+            // stage in `reads_stages` (a fix sent back by failed checks) reads why. It is kept
+            // under the app's own role: a step that reads by role never takes it for a model
+            // step's output.
             if let Err(e) = w.keep_cloud_output(
                 wf,
                 ctx.run_id,
-                ctx.directive.role.as_str(),
+                tamma_workflows::cloud_inputs::APP_ROLE,
                 &ctx.directive.stage_id,
                 ctx.directive.step_seq,
                 &text,

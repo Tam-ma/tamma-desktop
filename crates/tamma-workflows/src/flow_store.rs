@@ -178,6 +178,74 @@ impl LoadedPrompts {
             .map(|p| (format!("roles/{}/{}", p.role, p.action), p.raw.clone()))
             .collect()
     }
+
+    /// These prompts, keeping `previous`'s verified copy of each prompt still downloading: a
+    /// new index that changes a prompt never takes away the one in use before the new one has
+    /// arrived (offline, the earlier verified copy goes on answering).
+    pub fn keeping_from(mut self, previous: &LoadedPrompts) -> LoadedPrompts {
+        for key in &self.downloading {
+            if let Some(old) = previous.prompts.get(key) {
+                self.prompts
+                    .entry(key.clone())
+                    .or_insert_with(|| old.clone());
+            }
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod loaded_prompts_tests {
+    use super::*;
+
+    fn prompt(key: &str, raw: &str) -> StoredPrompt {
+        let (role, action) = key.split_once('/').unwrap();
+        StoredPrompt {
+            key: key.into(),
+            role: role.into(),
+            action: action.into(),
+            sha256: hex_sha256(raw.as_bytes()),
+            version: Some(1),
+            variables: Vec::new(),
+            raw: raw.into(),
+        }
+    }
+
+    #[test]
+    fn a_prompt_still_downloading_keeps_its_earlier_verified_copy() {
+        let previous = LoadedPrompts {
+            prompts: BTreeMap::from([
+                (
+                    "tester/write-tests".into(),
+                    prompt("tester/write-tests", "old tests"),
+                ),
+                (
+                    "planner/plan-work".into(),
+                    prompt("planner/plan-work", "old plan"),
+                ),
+                ("dropped/action".into(), prompt("dropped/action", "gone")),
+            ]),
+            seq: Some(1),
+            ..LoadedPrompts::default()
+        };
+        let next = LoadedPrompts {
+            prompts: BTreeMap::from([(
+                "planner/plan-work".into(),
+                prompt("planner/plan-work", "new plan"),
+            )]),
+            downloading: BTreeSet::from(["tester/write-tests".to_owned()]),
+            seq: Some(2),
+            ..LoadedPrompts::default()
+        }
+        .keeping_from(&previous);
+        // The changed prompt not downloaded yet answers with its earlier copy.
+        assert_eq!(next.prompts["tester/write-tests"].raw, "old tests");
+        // A prompt already downloaded is the new one; one the new index dropped is gone.
+        assert_eq!(next.prompts["planner/plan-work"].raw, "new plan");
+        assert!(!next.prompts.contains_key("dropped/action"));
+        assert!(next.downloading.contains("tester/write-tests"));
+        assert_eq!(next.seq, Some(2));
+    }
 }
 
 /// A prompt file the chosen set lacks and needs to download.

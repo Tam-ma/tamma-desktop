@@ -15444,8 +15444,9 @@ fn coding_sent_back(
         f.open()
     };
     script_coding_design_red(&f.agent);
-    agent_green_refactor(&f.agent);
-    agent_green_refactor(&f.agent);
+    for _ in 0..3 {
+        agent_green_refactor(&f.agent);
+    }
     for (i, v) in verifies.into_iter().enumerate() {
         if i == 0 && first_verify_edits {
             // A file the first verify writes changes the code it checks, so it runs the tests
@@ -15509,6 +15510,39 @@ fn a_self_review_that_sends_coding_back_reaches_the_next_green_prompt() {
                 && greens[1].contains("REVIEW-SAYS greet must trim the name"),
             "brain={brain}: {}",
             greens[1]
+        );
+    }
+}
+
+/// A review that saved a document and then, sent back again, only findings: the next green
+/// reads the newer findings, not the older document.
+#[test]
+fn a_second_review_without_a_document_reaches_green_over_the_first_reviews_document() {
+    for brain in [false, true] {
+        let reject_with_doc = json!({"status": "succeeded", "review_approved": false,
+            "document": "OLD-REVIEW greet must not panic",
+            "review_issues": [{"id": "no-panic", "severity": "blocking", "category": "security",
+                "issue": "OLD-REVIEW greet must not panic"}],
+            "checks": ok_checks_coding(coding::SELF_REVIEW)});
+        let reject_no_doc = json!({"status": "succeeded", "review_approved": false,
+            "review_issues": [{"id": "trim-input", "severity": "blocking", "category": "security",
+                "issue": "NEW-REVIEW greet must trim the name"}],
+            "checks": ok_checks_coding(coding::SELF_REVIEW)});
+        let approve = json!({"status": "succeeded", "review_approved": true,
+            "document": "Diff summary: greet trims.", "checks": ok_checks_coding(coding::SELF_REVIEW)});
+        let (run, greens) = coding_sent_back(
+            brain,
+            &[(0, PASS4), (101, RED2)],
+            vec![coding_verify_ok(), coding_verify_ok(), coding_verify_ok()],
+            vec![reject_with_doc, reject_no_doc, approve],
+            false,
+        );
+        assert_eq!(run["status"], "completed", "brain={brain}: {run}");
+        assert_eq!(greens.len(), 3, "brain={brain}");
+        assert!(
+            greens[2].contains("NEW-REVIEW greet must trim the name"),
+            "brain={brain}: {}",
+            greens[2]
         );
     }
 }

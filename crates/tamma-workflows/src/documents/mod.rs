@@ -1256,7 +1256,8 @@ Reply with one JSON object:\n\
 ```json\n\
 {\"decision\": \"APPROVE\", \"issues\": []}\n\
 ```\n\
-List concrete issues with file and line numbers.\n"
+List concrete issues with file and line numbers. Say what you checked in `summary.text`, and\n\
+count `filesReviewed` and `issuesBySeverity`.\n"
             .to_owned();
         let mut request: crate::ports::AgentRequest = serde_json::from_value(serde_json::json!({
             "op_id": "op", "workflow_id": "wf", "project_id": "p", "issue_id": "i",

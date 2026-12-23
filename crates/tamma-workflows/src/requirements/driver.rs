@@ -719,6 +719,8 @@ fn evaluate_approval_policy_with_warn(
 
 /// Where why a requirements write was sent back is kept for its next attempt.
 const RETRY_SCOPE: &str = "requirements.retry";
+/// The earlier stages the current step reads (`reads_stages`), kept until the next step.
+const READS_SCOPE: &str = "requirements.reads_stages";
 /// Where every change the person asked for at approval is kept, in order (keyed by the
 /// requirements run): the document's own copy is cleared once the writer applies it, but the
 /// change stays part of the request, and its asked items.
@@ -1656,6 +1658,12 @@ impl Workflows {
                         }
                     }
                 };
+                let mut prompt = stages::prompt(&row.stage, role_prompt.as_deref(), &inp);
+                let reads: Vec<String> = self
+                    .read(|c| crate::inputs::kept(c, READS_SCOPE, &row.run_id))?
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                prompt.push_str(&stages::read_stage_results(&reads, &inp));
                 let turn = RequirementsTurn {
                     op_id,
                     workflow_id,
@@ -1666,7 +1674,7 @@ impl Workflows {
                     action: action.into(),
                     brain_role,
                     live_turn_id: Some(live_turn_id),
-                    prompt: stages::prompt(&row.stage, role_prompt.as_deref(), &inp),
+                    prompt,
                 };
                 let reply = self.cfg.ports.requirements.turn(&turn);
                 if let Err(err) = &reply {
@@ -1881,7 +1889,13 @@ impl Workflows {
                     stage_id,
                     step_seq,
                     brain_role,
+                    reads_stages,
                 } => {
+                    if reads_stages.is_empty() {
+                        crate::inputs::forget(tx, READS_SCOPE, &row.run_id)?;
+                    } else {
+                        crate::inputs::keep(tx, READS_SCOPE, &row.run_id, &json!(reads_stages))?;
+                    }
                     match brain_role.as_deref().filter(|r| !r.is_empty()) {
                         Some(br) => {
                             lock(&self.req_brain_roles).insert(row.run_id.clone(), br.to_owned());

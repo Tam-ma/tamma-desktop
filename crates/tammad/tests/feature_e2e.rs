@@ -181,7 +181,6 @@ fn announced(page: &Value) -> Vec<Value> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reviewer_sees_user_messages_sent_after_plan_approval() {
     let home = Home::new();
-    home.seed_role_prompts();
     let repo = project(
         &home,
         &[

@@ -157,6 +157,8 @@ struct FakeBrain {
     override_action_key: Mutex<Option<String>>,
     /// The next cancel says it arrived, then waits until the test lets it go on.
     cancel_hold: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// The earlier stages each stage's step reads (`reads_stages`), as a flow declares them.
+    reads: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl FakeBrain {
@@ -174,6 +176,16 @@ impl FakeBrain {
 
     fn advance(&self, id: &str, state: policy::State) -> Advance {
         let mut decision = state.decision();
+        if let ReqDecision::Execute {
+            ref stage_id,
+            ref mut reads_stages,
+            ..
+        } = decision
+        {
+            if let Some(reads) = self.reads.lock().unwrap().get(stage_id) {
+                reads_stages.clone_from(reads);
+            }
+        }
         if self.drop_action_key.load(Ordering::SeqCst) {
             if let ReqDecision::Await(ref mut w) = decision {
                 w.action_key = None;
@@ -7725,4 +7737,66 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
             "deferred single open point ({defer_phrase:?}) must stay open: {single_task}"
         );
     }
+}
+
+/// desktop-requirements 2.0.0 names, on each step, the earlier stages it reads. A later step
+/// gets the questions and the person's answers of the ask stage, and a stage with no result yet
+/// is named as not available.
+#[test]
+fn a_requirements_step_reads_the_results_of_the_earlier_stages_it_names() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    {
+        let mut reads = brain.reads.lock().unwrap();
+        // The reads of desktop-requirements 2.0.0.
+        reads.insert("assess".into(), vec!["incorporate".into()]);
+        reads.insert("ask".into(), vec!["assess".into(), "incorporate".into()]);
+        reads.insert("incorporate".into(), vec!["ask".into(), "write".into()]);
+        reads.insert(
+            "write".into(),
+            vec!["assess".into(), "ask".into(), "incorporate".into()],
+        );
+    }
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [
+            {"text": "Who can export invoices?", "options": ["Admins", "Everyone"]},
+        ]}),
+    );
+    let (_work, run) = start(&wf, "Let people export invoices");
+    let first_assess = model.last_prompt("assess");
+    answer_all(&wf, &run, "Admins only, CSV");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+
+    // The first assessment came before any incorporation.
+    assert!(
+        first_assess.contains(
+            "Result of the earlier stage `incorporate`: NOT AVAILABLE (this stage has no saved result in this run)."
+        ),
+        "{first_assess}"
+    );
+    // The writer reads the ask stage's questions with the person's answers.
+    let write = model.last_prompt("write");
+    let ask_part = write
+        .split("Result of the earlier stage `ask` (given as data):")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no ask result: {write}"));
+    let ask_part = ask_part
+        .split("Result of the earlier stage")
+        .next()
+        .unwrap();
+    assert!(
+        ask_part.contains("Who can export invoices?") && ask_part.contains("Admins only, CSV"),
+        "{ask_part}"
+    );
+    assert!(
+        write.contains("Result of the earlier stage `incorporate` (given as data):")
+            && write.contains("Admins export invoices as CSV."),
+        "{write}"
+    );
 }

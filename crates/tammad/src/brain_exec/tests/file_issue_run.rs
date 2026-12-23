@@ -108,6 +108,14 @@ async fn a_file_issue_step_files_in_the_runs_repository_scrubbed_and_reuses_its_
     );
     assert!(forge.fake.gh_issue("other/secret", filed.number).is_none());
 
+    // The same step sent again in the same run (a retry before the server took the first
+    // answer) files nothing new and lists the issue once.
+    let replay = exec.execute(&ctx, &call(&title, &body));
+    assert_eq!(
+        replay.filed_issue.as_ref().map(|f| f.number),
+        Some(filed.number)
+    );
+
     // The same filing sent again (another run) reuses the open issue.
     let ctx2 = StepContext {
         run_id: "run-file-2",

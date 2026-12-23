@@ -594,13 +594,13 @@ async fn specialized_drivers_and_coding_child_reject_reads_stages_and_omit_capab
     };
     let req_start = tamma_brain_client::requirements::start_request(ctx.clone(), "r1");
     assert!(
-        !req_start
+        req_start
             .capabilities
             .as_deref()
             .unwrap_or_default()
             .iter()
             .any(|c| c == CAPABILITY_READS_STAGES),
-        "desktop-requirements must not advertise reads_stages"
+        "desktop-requirements advertises reads_stages"
     );
     for wf_id in [
         tamma_brain_client::devruns::DESKTOP_DEBUG_WORKFLOW_ID,
@@ -619,7 +619,7 @@ async fn specialized_drivers_and_coding_child_reject_reads_stages_and_omit_capab
     }
 
     // B3: Debug/coding pass valid `reads_stages` to the step and halt on invalid ones; the
-    // requirements mapper halts on any.
+    // requirements mapper passes its own earlier stages and halts on any other.
     let d_with_reads = directive_for(1, "step", Role::Developer, &["read"], &["prior"]);
     assert!(matches!(
         crate::brain_devruns::decision(Decision::Execute(d_with_reads.clone())),
@@ -635,7 +635,25 @@ async fn specialized_drivers_and_coding_child_reject_reads_stages_and_omit_capab
     assert!(matches!(
         crate::brain_requirements::decision(Decision::Execute(d_with_reads.clone())),
         tamma_workflows::requirements::ReqDecision::Halt { code, .. }
-            if code == "unsupported_reads_stages"
+            if code == "inputs.invalid_reads_stages"
+    ));
+    let write_reads = directive_for(
+        1,
+        "write",
+        Role::ProductOwner,
+        &["read"],
+        &["assess", "ask"],
+    );
+    assert!(matches!(
+        crate::brain_requirements::decision(Decision::Execute(write_reads)),
+        tamma_workflows::requirements::ReqDecision::Execute { reads_stages, .. }
+            if reads_stages == ["assess", "ask"]
+    ));
+    let write_reads_itself = directive_for(1, "write", Role::ProductOwner, &["read"], &["write"]);
+    assert!(matches!(
+        crate::brain_requirements::decision(Decision::Execute(write_reads_itself)),
+        tamma_workflows::requirements::ReqDecision::Halt { code, .. }
+            if code == "inputs.invalid_reads_stages"
     ));
 
     // B3: Coding child fails closed if parent's spawn directive carries `reads_stages`.
@@ -822,5 +840,22 @@ async fn a_review_or_a_failed_check_that_sends_the_issue_cycle_back_reaches_the_
         prompt.contains("\"status\": \"needs_revision\"")
             && prompt.contains("\"tests_passed\": false"),
         "{prompt}"
+    );
+
+    // The gate ran under the tester's role, but its result is the app's own: a step that names
+    // no stage never gets it as the test specification.
+    let seen = Arc::new(Mutex::new(String::new()));
+    let seen_c = Arc::clone(&seen);
+    w.account.next_turn_from(move |req| {
+        *seen_c.lock().unwrap() = req.input.clone();
+        reply("fixed".into())
+    });
+    let implement = directive_for(5, "implement", Role::Implementer, &["read", "edit"], &[]);
+    let out = run(&implement);
+    assert_eq!(out.status, CallStatus::Succeeded, "{:?}", out.note);
+    let prompt = seen.lock().unwrap().clone();
+    assert!(
+        !prompt.contains("\"tests_passed\": false"),
+        "the gate's result reached a step that did not ask for it: {prompt}"
     );
 }
