@@ -1637,6 +1637,8 @@ export const ar: Record<MessageKey, string> = {
   "merge.copied": "تم النسخ",
   "runCost.summary": "{tokens} رمز · نحو {cost} بأسعار الواجهة البرمجية",
   "runCost.turns": "{count} دورات",
+  "runCost.summaryUnknown": "{tokens} رمز · التكلفة غير معروفة",
+  "runCost.sessionUnknown": "بعض الدورات تابعت جلسة فُقدت مجاميعها السابقة، لذا تكلفتها غير معروفة.",
   "runCost.someMissing": "بعض الدورات لم تُبلغ عن استخدامها، لذا قد يكون المجموع أقل من الحقيقي.",
   "runCost.estimated": "بعض الأسعار تقديرية.",
   "runCost.priceUnknown": "بعض النماذج ليس لها سعر منشور بعد، لذا لم تُحتسب دوراتها في التكلفة.",

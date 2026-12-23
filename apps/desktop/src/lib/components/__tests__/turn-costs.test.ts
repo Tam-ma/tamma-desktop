@@ -95,6 +95,27 @@ describe("run summary beside the stamp", () => {
     expect(await screen.findByTestId("run-cost-unreported")).toBeTruthy();
   });
 
+  it("shows a turn whose session totals were lost as cost unknown, never $0.00", async () => {
+    const lost = { ...row("developer", 1, 0, { input: 0, output: 0 }), list_price_turns: 0, estimated_turns: 1, cost_known_turns: 0, session_baseline_unknown_turns: 1 };
+    vi.spyOn(daemon, "request").mockResolvedValue({ ...totals, total: { ...lost, key: "total" }, groups: { role: [lost] } } as never);
+    render(RunCompletionCard, { props: { completion } });
+    const summary = await screen.findByTestId("run-cost-summary");
+    expect(summary.textContent).toContain("cost unknown");
+    expect(summary.textContent).not.toContain("$0.00");
+    expect(screen.getByTestId("run-cost-roles").textContent).toContain("Developer · unknown");
+    expect(screen.getByTestId("run-cost-session-unknown").textContent).toBe(i18n.t("runCost.sessionUnknown"));
+    cleanup();
+    // Beside a turn with a known cost, the total says part of it is unknown.
+    const mixed = { ...row("total", 2, 646_595), cost_known_turns: 1, session_baseline_unknown_turns: 1 };
+    vi.spyOn(daemon, "request").mockResolvedValue({ ...totals, total: mixed } as never);
+    render(RunCompletionCard, { props: { completion } });
+    expect((await screen.findByTestId("run-cost-summary")).textContent).toContain("≥ $0.65, some unknown");
+    cleanup();
+    render(TurnCostsSection, { props: { since: null } });
+    expect((await screen.findByTestId("turn-costs-total")).textContent).toContain("≥ $0.65, some unknown");
+    expect(screen.getByTestId("turn-costs-session-unknown")).toBeTruthy();
+  });
+
   it("stays quiet when totals cannot be read", async () => {
     vi.spyOn(daemon, "request").mockRejectedValue(new Error("offline"));
     render(RunCompletionCard, { props: { completion } });

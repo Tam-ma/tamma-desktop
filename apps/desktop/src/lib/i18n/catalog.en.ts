@@ -1636,6 +1636,8 @@ export const en = {
   "merge.copied": "Copied",
   "runCost.summary": "{tokens} tokens · about {cost} at API prices",
   "runCost.turns": "{count} turns",
+  "runCost.summaryUnknown": "{tokens} tokens · cost unknown",
+  "runCost.sessionUnknown": "Some turns continued a session whose earlier totals were lost, so their cost is unknown.",
   "runCost.someMissing": "Some turns didn't report usage, so the total may be low.",
   "runCost.estimated": "Some prices are estimates.",
   "runCost.priceUnknown": "Some models have no published price yet, so their turns are left out of the cost.",

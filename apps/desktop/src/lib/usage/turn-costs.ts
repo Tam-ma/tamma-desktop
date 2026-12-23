@@ -9,6 +9,7 @@
  */
 import { arr, n, obj, s } from "../ipc/daemon-ops";
 import type { MessageKey } from "../i18n/catalog.en";
+import { fmtCost } from "./model";
 
 export type TotalsDimension = "run" | "role" | "agent" | "account" | "project" | "model" | "day" | "week";
 
@@ -34,6 +35,8 @@ export interface TurnTotals {
   incompletePricingTurns: number;
   /** Turns with an explicit known cost (reported or priced); 0 with turns > 0 renders "unknown". */
   costKnownTurns: number;
+  /** Turns that resumed a session whose earlier totals were lost: their cost is unknown. */
+  sessionBaselineUnknownTurns: number;
   unpricedModels: string[];
   durationMs: number;
   priceTableVersions: string[];
@@ -86,6 +89,7 @@ function totals(raw: unknown): TurnTotals {
     priceUnknownTurns,
     incompletePricingTurns: n(o["incomplete_pricing_turns"]),
     costKnownTurns,
+    sessionBaselineUnknownTurns: n(o["session_baseline_unknown_turns"]),
     unpricedModels: arr(o["unpriced_models"]).filter((v): v is string => typeof v === "string"),
     durationMs: n(o["duration_ms"]),
     priceTableVersions: arr(o["price_table_versions"]).filter((v): v is string => typeof v === "string"),
@@ -102,6 +106,20 @@ export function normalizeTotals(raw: unknown): TotalsResult {
   }
   const version = s(o["price_table_version"]);
   return { priceTableVersion: version || null, total: totals(o["total"]), groups };
+}
+
+/** True when the row has turns and none of them has a known cost. */
+export function costAllUnknown(t: TurnTotals): boolean {
+  return t.turns > 0 && t.costKnownTurns === 0;
+}
+
+/** The row's cost, never `$0.00` for turns whose cost is unknown: `"unknown"` when none has a
+ *  known cost, `"≥ $X, some unknown"` when some lack one; `withEstTilde` marks estimates. */
+export function fmtTotalsCost(t: TurnTotals, withEstTilde = false): string {
+  const hasUnknownTurn = t.turns > 0 && t.costKnownTurns < t.turns;
+  const incomplete = t.incompletePricingTurns > 0 || t.priceUnknownTurns > 0 || hasUnknownTurn;
+  const base = fmtCost(t.costUsd, { hasKnownCost: !costAllUnknown(t), incompletePricing: incomplete, hasRecords: t.turns > 0 });
+  return withEstTilde && !incomplete && !costAllUnknown(t) && t.estimatedTurns > 0 ? `${base} ~` : base;
 }
 
 /** Tokens the tools reported (input + output + cache read + cache write + separate reasoning). */

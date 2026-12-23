@@ -1,8 +1,9 @@
 //! Claude reports session-wide numbers: on a resumed session, `total_cost_usd` and every
 //! `modelUsage` entry (its tokens and its `costUSD`) span the session's earlier turns too. The
 //! hub keeps what each session had reported after its last settled turn (a [`ClaudeBaseline`])
-//! and turns the next turn's numbers into that turn's share. When the baseline is unknown, the
-//! turn's numbers are not its own, so none of them is recorded or priced as the turn's.
+//! and turns the next turn's numbers into that turn's share. Only a baseline that is really
+//! lost (evicted, cleared on a credential change, or overtaken by lower counters) leaves a
+//! turn's share unknown; then none of its numbers is recorded or priced as the turn's.
 
 use std::collections::BTreeMap;
 
@@ -12,59 +13,38 @@ use crate::cost::Micros;
 use crate::driver::{TokenUsage, TurnOutcome};
 use crate::turn_usage::SessionTotals;
 
-/// Sessions kept per account. Eviction takes the session whose last turn settled longest ago;
-/// the next turn of an evicted session is recorded with [`SessionTotals::BaselineUnknown`],
-/// never charged the session's total.
-pub(crate) const MAX_SESSIONS_PER_ACCOUNT: usize = 256;
+/// Sessions kept per account: a storage floor, not a policy. Eviction takes the session whose
+/// last turn was dispatched or settled longest ago; an evicted session's next turn is recorded
+/// with [`SessionTotals::BaselineUnknown`], never charged the session's total.
+pub(crate) const MAX_SESSIONS_PER_ACCOUNT: usize = 4096;
 
 /// What one Claude session had reported in total after its last settled turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "SavedBaseline")]
 pub(crate) struct ClaudeBaseline {
     pub(crate) cost_micros: Micros,
-    /// Per-model tokens (`modelUsage`); `None` when that turn reported no per-model split.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Per-model tokens (`modelUsage`); `None` when unknown (a turn with no per-model split, or
+    /// a baseline saved before tokens were kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) models: Option<BTreeMap<String, TokenUsage>>,
-    /// When the session's last turn settled, in the account's order of settled turns.
+    /// When the session's last turn was dispatched or settled, in the account's order.
     pub(crate) seq: u64,
-}
-
-/// State saved before per-model baselines kept only the cost total.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SavedBaseline {
-    CostOnly(Micros),
-    Full {
-        cost_micros: Micros,
-        #[serde(default)]
-        models: Option<BTreeMap<String, TokenUsage>>,
-        seq: u64,
-    },
-}
-
-impl From<SavedBaseline> for ClaudeBaseline {
-    fn from(saved: SavedBaseline) -> Self {
-        match saved {
-            // No per-model tokens: the session's next turn with `modelUsage` is unknown.
-            SavedBaseline::CostOnly(cost_micros) => ClaudeBaseline {
-                cost_micros,
-                models: None,
-                seq: 0,
-            },
-            SavedBaseline::Full {
-                cost_micros,
-                models,
-                seq,
-            } => ClaudeBaseline {
-                cost_micros,
-                models,
-                seq,
-            },
-        }
-    }
+    /// A turn was dispatched on the session after these totals and has not settled with a
+    /// total (interrupted, or failed with nothing reported): the next total includes its spend.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unsettled: bool,
 }
 
 impl ClaudeBaseline {
+    /// A baseline with only a cost total, as state saved before tokens were kept holds.
+    pub(crate) fn cost_only(cost_micros: Micros) -> Self {
+        ClaudeBaseline {
+            cost_micros,
+            models: None,
+            seq: 0,
+            unsettled: false,
+        }
+    }
+
     /// The session totals `outcome` reports, to keep as the session's baseline. A new session's
     /// numbers are its totals whichever way the cost was reported; a resumed session keeps only
     /// a reported `total_cost_usd`, since summed per-message costs do not say what came before.
@@ -80,17 +60,17 @@ impl ClaudeBaseline {
                 .collect()
         });
         Some(ClaudeBaseline {
-            cost_micros,
             models,
-            seq: 0,
+            ..ClaudeBaseline::cost_only(cost_micros)
         })
     }
 }
 
 /// Turns a continued session's numbers into this turn's share of them, given the session's
-/// baseline. The share needs a reported `total_cost_usd` at least the baseline's, and a
-/// per-model baseline whenever the turn reports per-model tokens; otherwise the turn is
-/// [`SessionTotals::BaselineUnknown`] and its numbers are dropped (see [`forget`]).
+/// baseline. The cost share needs a reported `total_cost_usd` at least the baseline's; the
+/// token share needs a per-model baseline that no counter has gone below. Without a cost share
+/// the turn is [`SessionTotals::BaselineUnknown`] (see [`forget`]); a cost share without a
+/// per-model baseline keeps the cost and drops only the tokens.
 pub(crate) fn take_share(
     prior: Option<&ClaudeBaseline>,
     outcome: &mut TurnOutcome,
@@ -98,47 +78,85 @@ pub(crate) fn take_share(
     let total = outcome
         .reported_cost_micros
         .filter(|_| !outcome.reported_cost_is_incremental);
-    let per_model = !outcome.model_usage.is_empty();
     let share = prior.zip(total).and_then(|(prior, total)| {
         let cost = total.checked_sub(prior.cost_micros).filter(|d| *d >= 0)?;
-        match (&prior.models, per_model) {
-            // Without a per-model split the turn's tokens are its own top-level `usage`.
-            (_, false) => Some((cost, None)),
-            (Some(models), true) => Some((cost, Some(models))),
-            (None, true) => None,
-        }
+        Some((prior, cost))
     });
-    let Some((cost, models)) = share else {
+    let Some((prior, cost)) = share else {
         forget(outcome);
         return SessionTotals::BaselineUnknown;
     };
-    outcome.reported_cost_micros = Some(cost);
-    if let Some(before) = models {
-        let mut sum = TokenUsage::default();
-        for entry in &mut outcome.model_usage {
-            entry.usage = minus(
-                entry.usage,
-                before.get(&entry.model).copied().unwrap_or_default(),
-            );
-            // A model's `costUSD` is its session total; the turn's cost goes on the turn.
-            entry.reported_cost_micros = None;
-            sum = plus(sum, entry.usage);
+    if !outcome.model_usage.is_empty() {
+        match &prior.models {
+            None => forget_tokens(outcome),
+            Some(before) if counters_restarted(before, outcome) => {
+                forget(outcome);
+                return SessionTotals::BaselineUnknown;
+            }
+            Some(before) => {
+                for entry in &mut outcome.model_usage {
+                    let earlier = before.get(&entry.model).copied().unwrap_or_default();
+                    entry.usage = minus(entry.usage, earlier);
+                    // A model's `costUSD` is its session total; the turn's cost goes on the turn.
+                    entry.reported_cost_micros = None;
+                }
+                // A model the turn did not use has no share.
+                outcome.model_usage.retain(|entry| entry.usage.total() > 0);
+                outcome.usage = outcome
+                    .model_usage
+                    .iter()
+                    .fold(TokenUsage::default(), |sum, entry| plus(sum, entry.usage));
+            }
         }
-        outcome.usage = sum;
     }
-    SessionTotals::Delta
+    outcome.reported_cost_micros = Some(cost);
+    SessionTotals::Delta {
+        includes_unsettled: prior.unsettled,
+    }
+}
+
+/// A session that answered under a new id (a fork or a reset) may carry its history: its total
+/// is never charged as exact. Its tokens stay, to be priced per model as an estimate.
+pub(crate) fn session_changed(outcome: &mut TurnOutcome) {
+    outcome.reported_cost_micros = None;
+    outcome.reported_cost_is_incremental = false;
+    for entry in &mut outcome.model_usage {
+        entry.reported_cost_micros = None;
+    }
 }
 
 /// Drops numbers that span earlier turns of the session: nothing of them is the turn's own.
 pub(crate) fn forget(outcome: &mut TurnOutcome) {
     outcome.reported_cost_micros = None;
     outcome.reported_cost_is_incremental = false;
+    forget_tokens(outcome);
+}
+
+fn forget_tokens(outcome: &mut TurnOutcome) {
     outcome.usage = TokenUsage::default();
     outcome.usage_reported = None;
     outcome.model_usage.clear();
 }
 
-/// Evicts the sessions whose last turn settled longest ago, down to the cap.
+/// Whether any per-model counter is below the baseline's (the session's counters started
+/// over), a model in the baseline missing included.
+fn counters_restarted(before: &BTreeMap<String, TokenUsage>, outcome: &TurnOutcome) -> bool {
+    before.iter().any(|(model, earlier)| {
+        let now = outcome
+            .model_usage
+            .iter()
+            .find(|entry| &entry.model == model)
+            .map(|entry| entry.usage)
+            .unwrap_or_default();
+        now.input_tokens < earlier.input_tokens
+            || now.output_tokens < earlier.output_tokens
+            || now.cached_input_tokens < earlier.cached_input_tokens
+            || now.cache_write_input_tokens < earlier.cache_write_input_tokens
+            || now.reasoning_tokens < earlier.reasoning_tokens
+    })
+}
+
+/// Evicts the sessions touched longest ago, down to the cap.
 pub(crate) fn cap(sessions: &mut BTreeMap<String, ClaudeBaseline>) {
     let mut by_age: Vec<(u64, String)> = sessions
         .iter()
@@ -176,116 +194,101 @@ fn plus(a: TokenUsage, b: TokenUsage) -> TokenUsage {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
-    fn baseline(seq: u64) -> ClaudeBaseline {
+    fn aged(seq: u64) -> ClaudeBaseline {
         ClaudeBaseline {
-            cost_micros: 1,
-            models: None,
             seq,
+            ..ClaudeBaseline::cost_only(1)
         }
     }
 
     #[test]
-    fn the_cap_evicts_the_session_settled_longest_ago_not_the_first_by_name() {
+    fn the_cap_evicts_the_session_touched_longest_ago_not_the_first_by_name() {
         let mut sessions: BTreeMap<String, ClaudeBaseline> = (0..MAX_SESSIONS_PER_ACCOUNT)
-            .map(|n| (format!("s-{n:03}"), baseline(n as u64 + 2)))
+            .map(|n| (format!("s-{n:04}"), aged(n as u64 + 2)))
             .collect();
         // The live session sorts first and is not the oldest: "zz-old" is.
-        sessions.insert(
-            "aa-live".into(),
-            baseline(MAX_SESSIONS_PER_ACCOUNT as u64 + 2),
-        );
-        sessions.insert("zz-old".into(), baseline(1));
+        sessions.insert("aa-live".into(), aged(MAX_SESSIONS_PER_ACCOUNT as u64 + 2));
+        sessions.insert("zz-old".into(), aged(1));
         cap(&mut sessions);
         assert_eq!(sessions.len(), MAX_SESSIONS_PER_ACCOUNT);
         assert!(sessions.contains_key("aa-live"));
         assert!(!sessions.contains_key("zz-old"));
-        assert!(!sessions.contains_key("s-000"));
+        assert!(!sessions.contains_key("s-0000"));
     }
 
-    #[test]
-    fn saved_cost_only_baselines_load_without_per_model_tokens() {
-        let loaded: BTreeMap<String, ClaudeBaseline> =
-            serde_json::from_value(serde_json::json!({"s1": 500_000})).unwrap();
-        assert_eq!(
-            loaded["s1"],
-            ClaudeBaseline {
-                cost_micros: 500_000,
-                models: None,
-                seq: 0
-            }
-        );
-        let saved = serde_json::to_value(&loaded).unwrap();
-        assert_eq!(
-            saved,
-            serde_json::json!({"s1": {"cost_micros": 500_000, "seq": 0}})
-        );
-        let again: BTreeMap<String, ClaudeBaseline> = serde_json::from_value(saved).unwrap();
-        assert_eq!(again, loaded);
-    }
-
-    fn resumed_result(total: Micros, output: u64) -> TurnOutcome {
-        TurnOutcome {
-            reported_cost_micros: Some(total),
-            usage: TokenUsage {
+    fn haiku(output: u64) -> BTreeMap<String, TokenUsage> {
+        let mut models = BTreeMap::new();
+        models.insert(
+            "claude-haiku-4-5".to_owned(),
+            TokenUsage {
                 output_tokens: output,
                 ..TokenUsage::default()
             },
-            model_usage: vec![crate::driver::ModelTokenUsage {
-                model: "claude-haiku-4-5".into(),
-                usage: TokenUsage {
-                    output_tokens: output,
-                    ..TokenUsage::default()
-                },
-                reported: None,
-                reported_cost_micros: Some(total),
-            }],
+        );
+        models
+    }
+
+    fn resumed_result(total: Micros, models: &BTreeMap<String, TokenUsage>) -> TurnOutcome {
+        TurnOutcome {
+            reported_cost_micros: Some(total),
+            model_usage: models
+                .iter()
+                .map(|(model, usage)| crate::driver::ModelTokenUsage {
+                    model: model.clone(),
+                    usage: *usage,
+                    reported: None,
+                    reported_cost_micros: Some(total),
+                })
+                .collect(),
             ..TurnOutcome::default()
         }
     }
 
     #[test]
-    fn a_cost_only_baseline_gives_no_share_of_per_model_tokens() {
-        let prior = ClaudeBaseline {
-            cost_micros: 500_000,
-            models: None,
-            seq: 1,
-        };
-        let mut outcome = resumed_result(800_000, 9_000);
+    fn a_cost_only_baseline_keeps_the_cost_share_and_drops_the_tokens() {
+        let prior = ClaudeBaseline::cost_only(500_000);
+        let mut outcome = resumed_result(800_000, &haiku(9_000));
         assert_eq!(
             take_share(Some(&prior), &mut outcome),
-            SessionTotals::BaselineUnknown
+            SessionTotals::Delta {
+                includes_unsettled: false
+            }
         );
-        assert_eq!(outcome.reported_cost_micros, None);
+        assert_eq!(outcome.reported_cost_micros, Some(300_000));
         assert!(outcome.model_usage.is_empty());
-        assert_eq!(outcome.usage, TokenUsage::default());
+        assert_eq!(outcome.usage_reported, None);
     }
 
     #[test]
-    fn a_total_below_the_baseline_gives_no_share() {
-        let mut models = BTreeMap::new();
-        models.insert(
-            "claude-haiku-4-5".to_owned(),
-            TokenUsage {
-                output_tokens: 1_000,
-                ..TokenUsage::default()
-            },
-        );
+    fn a_lower_total_or_counter_gives_no_share() {
         let prior = ClaudeBaseline {
-            cost_micros: 900_000,
-            models: Some(models),
-            seq: 1,
+            models: Some(haiku(1_000)),
+            ..ClaudeBaseline::cost_only(900_000)
         };
-        let mut outcome = resumed_result(800_000, 9_000);
+        for (total, output) in [(800_000, 9_000), (950_000, 999)] {
+            let mut outcome = resumed_result(total, &haiku(output));
+            assert_eq!(
+                take_share(Some(&prior), &mut outcome),
+                SessionTotals::BaselineUnknown,
+                "total {total}, output {output}"
+            );
+            assert_eq!(outcome.reported_cost_micros, None);
+            assert!(outcome.model_usage.is_empty());
+        }
+        let mut outcome = resumed_result(950_000, &haiku(9_000));
+        let unsettled = ClaudeBaseline {
+            unsettled: true,
+            ..prior
+        };
         assert_eq!(
-            take_share(Some(&prior), &mut outcome),
-            SessionTotals::BaselineUnknown
+            take_share(Some(&unsettled), &mut outcome),
+            SessionTotals::Delta {
+                includes_unsettled: true
+            }
         );
-        let mut outcome = resumed_result(950_000, 9_000);
-        assert_eq!(take_share(Some(&prior), &mut outcome), SessionTotals::Delta);
         assert_eq!(outcome.reported_cost_micros, Some(50_000));
         assert_eq!(outcome.usage.output_tokens, 8_000);
         assert_eq!(outcome.model_usage[0].reported_cost_micros, None);

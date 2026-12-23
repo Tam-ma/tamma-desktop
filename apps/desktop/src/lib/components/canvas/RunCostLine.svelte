@@ -7,8 +7,8 @@
 <script lang="ts">
   import { i18n } from "../../i18n/i18n.svelte";
   import { usage } from "../../stores/usage.svelte";
-  import { fmtTokens, fmtUsd } from "../../usage/model";
-  import { hasUnreported, reportedTokens, roleLabel, type TotalsResult } from "../../usage/turn-costs";
+  import { fmtTokens } from "../../usage/model";
+  import { costAllUnknown, fmtTotalsCost, hasUnreported, reportedTokens, roleLabel, type TotalsResult } from "../../usage/turn-costs";
 
   let { runId }: { runId: string } = $props();
 
@@ -45,15 +45,23 @@
       <p class="text-2xs text-faint">{i18n.t("runCost.none")}</p>
     {:else}
       <p class="text-xs tabular-nums" data-testid="run-cost-summary">
-        {i18n.t("runCost.summary", { tokens: fmtTokens(reportedTokens(result.total)), cost: fmtUsd(result.total.costUsd) })}
+        <!-- A turn whose cost is unknown never shows as $0.00. -->
+        {#if costAllUnknown(result.total)}
+          {i18n.t("runCost.summaryUnknown", { tokens: fmtTokens(reportedTokens(result.total)) })}
+        {:else}
+          {i18n.t("runCost.summary", { tokens: fmtTokens(reportedTokens(result.total)), cost: fmtTotalsCost(result.total) })}
+        {/if}
         · {i18n.t("runCost.turns", { count: result.total.turns })}
       </p>
       {#if roles.length > 1 || (roles[0] && roles[0].key !== "agent")}
         <ul class="flex flex-wrap gap-1.5" data-testid="run-cost-roles">
           {#each roles as r (r.key)}
-            <li class="chip !h-5 text-2xs tabular-nums" data-role={r.key}>{roleLabel(r.key, t)} · {fmtUsd(r.costUsd)}</li>
+            <li class="chip !h-5 text-2xs tabular-nums" data-role={r.key}>{roleLabel(r.key, t)} · {fmtTotalsCost(r)}</li>
           {/each}
         </ul>
+      {/if}
+      {#if result.total.sessionBaselineUnknownTurns > 0}
+        <p class="text-2xs text-faint" data-testid="run-cost-session-unknown">{i18n.t("runCost.sessionUnknown")}</p>
       {/if}
       {#if result.total.priceUnknownTurns > 0}
         <p class="text-2xs text-faint" data-testid="run-cost-unpriced">{i18n.t("runCost.priceUnknown")}</p>

@@ -25,11 +25,28 @@ were session totals too, so the estimate fallback inflated cost in another bucke
 resumed multi-model turns priced cumulative per-model tokens.
 
 Now each session keeps its cost total, its per-model tokens and the order in which its last
-turn settled. The cap evicts the oldest session. A resumed turn records the deltas, with its
-cost on the turn and no per-model pricing. A resumed turn with no known baseline, or with no
-`total_cost_usd`, records no tokens and no cost, carries the `session_baseline_unknown` note,
-and counts as estimated. That includes a failed turn: every failed turn's record now carries
-`status` and `error_code`, so no turn drops out of the ledger.
+turn was dispatched or settled. The cap (4096 per account, a storage floor) evicts the oldest
+session. A resumed turn records the deltas, with its cost on the turn and no per-model pricing;
+models with no share this turn are dropped, and its token shares are not "unpriced models".
+
+Round 2 (Fable) changed four things:
+- A dispatched resume no longer removes the baseline. It marks it `unsettled`. If the turn is
+  interrupted, or settles with no `total_cost_usd`, the next settled total minus the old
+  baseline goes to the turn that settles, with the `includes_interrupted_turn` note. The ledger
+  keeps all of the spend.
+- Only a really lost baseline makes a turn unknown (no tokens, no cost, the
+  `session_baseline_unknown` note, counted as estimated). That means an evicted baseline, one
+  cleared by a credential change, a lower total, or any per-model counter below the baseline.
+  A cost-only baseline (as builds up to 0.1.70 saved it) keeps the exact cost delta and drops
+  only the tokens.
+- A resume answered under another session id (a fork or a reset) may carry history. Its tokens
+  are priced per model as an estimate with the `session_changed` note, and the new id is
+  seeded.
+- Failed turns' records carry `status` (`failed`, or `cancelled` for a cancel) and
+  `error_code`. A failure with no outcome and no tokens records nothing.
+
+Desktop shows a run or row whose turns have no known cost as "cost unknown", never $0.00, and
+notes turns whose session totals were lost.
 
 ## What we learned
 - Claude's `result` is session-wide on a resumed session: `total_cost_usd` and every
@@ -39,11 +56,16 @@ and counts as estimated. That includes a failed turn: every failed turn's record
 - "Newest thread of the lineage" is not "the session that will be resumed". Workflow steps
   resume their own sessions (`resume_session_if_same`) while other roles start new ones in the
   same lineage. The hub has no signal that a run has finished.
+- `HubState` has no `deny_unknown_fields`, but a field whose value changes shape breaks the
+  whole file for older builds: 0.1.70 reads `claude_cost_totals` as plain costs, and
+  `serde_json::from_value` fails on objects, so the hub would not open after a downgrade. New
+  shapes go under a new key (`claude_session_totals`); the old key is read, migrated and never
+  written.
 - Cost tests should build outcomes with `claude_result_from_value` from a real `result` frame
   with cumulative numbers. Scripted outcomes with no `modelUsage` hid all of this.
 
 ## Open
 - Protecting the sessions of a still-active run from eviction needs a run-finished (or
   run-active) signal from tamma-workflows to the hub (TAM-152, 0.1.72). Today a session is
-  evicted only after 256 other sessions on its account have settled a turn since its own last
+  evicted only after 4096 other sessions on its account have had a turn since its own last
   turn.

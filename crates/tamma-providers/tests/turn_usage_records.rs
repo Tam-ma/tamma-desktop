@@ -197,7 +197,7 @@ impl Fixture {
             &std::fs::read(self.dir.path().join("providers/state.json")).unwrap(),
         )
         .unwrap();
-        saved["claude_cost_totals"].clone()
+        saved["claude_session_totals"].clone()
     }
 
     fn set_claude_price(&self) {
@@ -251,18 +251,22 @@ fn claude_resumes_record_no_cost_when_a_delta_is_unavailable() {
             Some(format_usd(50_000))
         );
     }
-    // After an unreported turn, the next cumulative total spans multiple turns.
+    // A turn that reported no total keeps the baseline: the next total holds both turns' spend.
     assert_eq!(fx.claude_cost_turn("wf", "s1", Some("s1"), None), None);
     assert_eq!(
         fx.claude_cost_turn("wf", "s1", Some("s1"), Some(400_000)),
-        None
+        Some(format_usd(150_000))
     );
+    assert!(has_note(
+        &fx.records().pop().unwrap(),
+        cost_note::INCLUDES_INTERRUPTED_TURN
+    ));
     let budget = fx.hub.budget_status(None).unwrap();
     // Only the first turn, a new session without a reported total, is priced from its tokens
     // ($1/MTok × 10k input). A resumed turn without a usable delta reported session-wide
     // numbers only: nothing of it is priced as the turn's.
     assert_eq!(budget["totals"]["estimated_usd"]["micros"], 10_000);
-    assert_eq!(budget["totals"]["actual_usd"]["micros"], 100_000);
+    assert_eq!(budget["totals"]["actual_usd"]["micros"], 250_000);
     let unknown = fx
         .records()
         .iter()
@@ -272,7 +276,7 @@ fn claude_resumes_record_no_cost_when_a_delta_is_unavailable() {
                 .any(|n| n == cost_note::SESSION_BASELINE_UNKNOWN)
         })
         .count();
-    assert_eq!(unknown, 4);
+    assert_eq!(unknown, 3);
 }
 
 #[test]
@@ -295,7 +299,8 @@ fn a_new_claude_session_on_the_same_account_records_its_full_cost() {
 }
 
 #[test]
-fn interrupted_claude_resumes_leave_the_next_turn_unknown_and_keep_only_the_uncertain_hold() {
+fn interrupted_claude_resumes_charge_their_spend_to_the_next_turn_and_keep_only_the_uncertain_hold()
+{
     for (kind, message, uncertain) in [
         (ErrorKind::Unknown, "Claude reported an error", false),
         (ErrorKind::Cancelled, "turn cancelled by the operator", true),
@@ -314,10 +319,12 @@ fn interrupted_claude_resumes_leave_the_next_turn_unknown_and_keep_only_the_unce
         let state_path = fx.dir.path().join("providers/state.json");
         let exec = TurnExecutionContext::new(Arc::new(FnSink(move |event| {
             if matches!(event, TurnEvent::TurnFailed(_)) {
-                // The state on disk already lacks the baseline while the hold is still live.
+                // On disk the baseline already says a turn is in flight while the hold is live.
                 let saved: Value =
                     serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-                assert!(saved["claude_cost_totals"]["claude-work"].is_null());
+                let kept = &saved["claude_session_totals"]["claude-work"]["s1"];
+                assert_eq!(kept["cost_micros"], 500_000);
+                assert_eq!(kept["unsettled"], true);
                 assert_eq!(saved["cost"]["reservations"].as_object().unwrap().len(), 1);
                 if kind == ErrorKind::Cancelled {
                     cancel.cancel();
@@ -339,7 +346,7 @@ fn interrupted_claude_resumes_leave_the_next_turn_unknown_and_keep_only_the_unce
                 .as_deref(),
             Some("s1")
         );
-        assert!(fx.watermarks()["claude-work"].is_null());
+        assert_eq!(fx.watermarks()["claude-work"]["s1"]["unsettled"], true);
 
         let failed = fx.hub.budget_status(None).unwrap();
         let holds = failed["reservations"].as_array().unwrap();
@@ -348,19 +355,29 @@ fn interrupted_claude_resumes_leave_the_next_turn_unknown_and_keep_only_the_unce
             assert_eq!(holds[0]["state"], "uncertain");
             assert_eq!(holds[0]["amount_micros"], 10_000);
         }
+        // The interrupted turn's spend is in the next total, charged to the turn that settles.
         assert_eq!(
             fx.claude_cost_turn("wf", "s1", Some("s1"), Some(900_000)),
-            None
+            Some(format_usd(400_000))
         );
+        assert!(has_note(
+            &fx.records().pop().unwrap(),
+            cost_note::INCLUDES_INTERRUPTED_TURN
+        ));
+        assert!(fx.watermarks()["claude-work"]["s1"]["unsettled"].is_null());
         assert_eq!(
             fx.claude_cost_turn("wf", "s1", Some("s1"), Some(950_000)),
             Some(format_usd(50_000))
         );
+        assert!(!has_note(
+            &fx.records().pop().unwrap(),
+            cost_note::INCLUDES_INTERRUPTED_TURN
+        ));
         let settled = fx.hub.budget_status(None).unwrap();
         assert_eq!(settled["reservations"], failed["reservations"]);
-        // The turn after the interruption had no baseline, so it has no cost at all.
+        // The ledger holds all of the session's spend.
         assert_eq!(settled["totals"]["estimated_usd"]["micros"], 0);
-        assert_eq!(settled["totals"]["actual_usd"]["micros"], 550_000);
+        assert_eq!(settled["totals"]["actual_usd"]["micros"], 950_000);
     }
 }
 
@@ -445,28 +462,32 @@ fn claude_watermarks_skip_review_and_ephemeral_turns_and_clear_on_auth_changes()
 }
 
 #[test]
-fn claude_watermarks_drop_replaced_sessions_and_are_capped_per_account() {
+fn a_claude_resume_answered_by_another_session_is_estimated_from_its_tokens() {
     let fx = Fixture::with_billing(Billing::Api);
+    fx.set_claude_price();
     fx.claude_cost_turn("wf", "s1", None, Some(500_000));
+    // Resumed s1, the result says s2: a fork may carry history, so its $0.10 total is never
+    // charged as exact. Its 10k input tokens at $1/MTok are the estimate.
     assert_eq!(
         fx.claude_cost_turn("wf", "s2", Some("s1"), Some(100_000)),
         None
     );
+    let changed = fx.records().pop().unwrap();
+    assert!(has_note(&changed, cost_note::SESSION_CHANGED));
+    assert_eq!(changed.cost_basis, CostBasis::Estimated);
+    assert_eq!(changed.tokens.input.0, Some(10_000));
+    assert_eq!(changed.equivalent_cost_micros, Some(10_000));
+    let summary = summarize(&[changed], &TotalsFilter::default(), &[]);
+    assert_eq!(summary.total.estimated_turns, 1);
+    // The resumed session's baseline is dropped; the new one is seeded with what it reported.
     assert_eq!(fx.watermark_costs(), json!({"s2": 100_000}));
-
-    for n in 0..256 {
-        let session = format!("thread-{n:03}");
-        fx.claude_cost_turn(&session, &session, None, Some(100_000));
-    }
-    let watermarks = fx.watermarks();
-    let account = watermarks["claude-work"].as_object().unwrap();
-    assert_eq!(account.len(), 256);
-    assert!(!account.contains_key("s2"));
     assert_eq!(
-        fx.claude_cost_turn("wf", "s2", Some("s2"), Some(200_000)),
-        None
+        fx.claude_cost_turn("wf", "s2", Some("s2"), Some(250_000)),
+        Some(format_usd(150_000))
     );
-    assert_eq!(fx.watermark_costs()["s2"], 200_000);
+    let budget = fx.hub.budget_status(None).unwrap();
+    assert_eq!(budget["totals"]["estimated_usd"]["micros"], 10_000);
+    assert_eq!(budget["totals"]["actual_usd"]["micros"], 650_000);
 }
 
 /// One model's line in a Claude `result`'s `modelUsage`: on a resumed session its tokens and
@@ -608,7 +629,12 @@ fn reported(v: Micros) -> (Option<Micros>, Option<String>) {
 fn a_resumed_claude_session_keeps_its_previous_total_across_other_sessions_of_the_run() {
     let mut fx = Fixture::with_billing(Billing::Api);
     let step = |fx: &Fixture, session: &str, resume, total: f64| {
-        fx.claude_step(claude_result(session, Some(total), &[line(total)]), resume)
+        // The session's output grows with its cost, so a turn that spent has a token share.
+        let session_line = ModelLine {
+            output: (total * 1_000.0) as u64,
+            ..line(total)
+        };
+        fx.claude_step(claude_result(session, Some(total), &[session_line]), resume)
     };
     assert_eq!(cost(&step(&fx, "dev", None, 3.399103)), reported(3_399_103));
     assert_eq!(
@@ -714,11 +740,19 @@ fn a_resumed_claude_session_without_a_previous_total_has_no_cost_or_tokens() {
 /// no tokens, the note, and how it ended. Its totals seed the session's next turn.
 #[test]
 fn a_failed_resumed_claude_turn_without_a_baseline_is_still_recorded() {
+    for (kind, status) in [
+        (ErrorKind::Unknown, "failed"),
+        (ErrorKind::Cancelled, "cancelled"),
+    ] {
+        failed_resumed_turn_is_recorded(kind, status);
+    }
+}
+
+fn failed_resumed_turn_is_recorded(kind: ErrorKind, status: &str) {
     let fx = Fixture::with_billing(Billing::Api);
     let partial = claude_result("dev", Some(4.045698), &[line(4.045698)]);
     fx.factory.account("claude-work").fail_next_turn(
-        ProviderError::new(ErrorKind::Unknown, "Claude reported an error")
-            .with_partial_outcome(partial),
+        ProviderError::new(kind, "the turn ended early").with_partial_outcome(partial),
     );
     let mut turn = Fixture::claude_turn_spec("wf-run");
     turn.fresh_session = true;
@@ -737,8 +771,8 @@ fn a_failed_resumed_claude_turn_without_a_baseline_is_still_recorded() {
     assert!(!record.tokens.any_reported());
     assert!(has_note(record, cost_note::SESSION_BASELINE_UNKNOWN));
     assert_eq!(record.cost_basis, CostBasis::Estimated);
-    assert_eq!(record.trace.status.as_deref(), Some("failed"));
-    assert_eq!(record.trace.error_code, Some(ErrorKind::Unknown));
+    assert_eq!(record.trace.status.as_deref(), Some(status));
+    assert_eq!(record.trace.error_code, Some(kind));
     let summary = summarize(&records, &TotalsFilter::default(), &[]);
     assert_eq!(summary.total.turns, 1);
     assert_eq!(summary.total.estimated_turns, 1);
@@ -763,16 +797,20 @@ fn a_resumed_claude_turn_without_a_session_total_is_unknown_not_its_model_costs(
     );
     assert_eq!(cost(&second), (None, None));
     assert!(has_note(&second, cost_note::SESSION_BASELINE_UNKNOWN));
-    // That turn kept no baseline, so the next total is not split either; the one after is.
-    for (total, expected) in [(0.4, None), (0.45, Some(50_000))] {
+    // The session's baseline stays: the next total holds that turn's spend too, and says so.
+    for (total, expected, includes) in [(0.4, 300_000, true), (0.45, 50_000, false)] {
         let record = fx.claude_step(
             claude_result("dev", Some(total), &[line(total)]),
             Some("dev"),
         );
-        assert_eq!(record.provider_reported_cost_usd, expected.map(format_usd));
+        assert_eq!(cost(&record), reported(expected));
+        assert_eq!(
+            has_note(&record, cost_note::INCLUDES_INTERRUPTED_TURN),
+            includes
+        );
     }
     let budget = fx.hub.budget_status(None).unwrap();
-    assert_eq!(budget["totals"]["actual_usd"]["micros"], 150_000);
+    assert_eq!(budget["totals"]["actual_usd"]["micros"], 450_000);
 }
 
 /// A resumed turn that ran two models (the main model and a helper) has its cost on the turn:
@@ -791,6 +829,12 @@ fn a_resumed_two_model_claude_turn_puts_its_cost_on_the_turn() {
                 model: "claude-haiku-4-5",
                 output: haiku.0,
                 ..line(haiku.1)
+            },
+            // A model the session used before but not in this turn.
+            ModelLine {
+                model: "claude-opus-4-5",
+                output: 70,
+                ..line(0.0)
             },
         ]
     };
@@ -823,43 +867,122 @@ fn a_resumed_two_model_claude_turn_puts_its_cost_on_the_turn() {
     assert_eq!(entry("claude-sonnet-4-5").cost_micros, None);
     assert_eq!(entry("claude-haiku-4-5").cost_micros, None);
     assert_eq!(entry("unknown").cost_micros, Some(230_000));
+    // A model with no share this turn is not one of its models.
+    assert!(!record
+        .trace
+        .model_usage
+        .iter()
+        .any(|e| e.model == "claude-opus-4-5"));
     let by_model = summarize([&record], &TotalsFilter::default(), &[GroupBy::Model]);
+    let groups = &by_model.groups[&GroupBy::Model];
     assert_eq!(
-        by_model.groups[&GroupBy::Model]
-            .iter()
-            .map(|g| g.equivalent_cost_micros)
-            .sum::<i64>(),
+        groups.iter().map(|g| g.equivalent_cost_micros).sum::<i64>(),
         230_000
     );
+    // The token shares are not unpriced models: the turn's cost is the provider's.
+    for group in groups {
+        assert_eq!(group.price_unknown_turns, 0, "{}", group.key);
+        assert_eq!(group.incomplete_pricing_turns, 0, "{}", group.key);
+        assert!(group.unpriced_models.is_empty(), "{}", group.key);
+        assert_eq!(group.turns, 1, "{}", group.key);
+        assert_eq!(
+            group.list_price_turns, 1,
+            "{} {:?}",
+            group.key, record.cost_basis
+        );
+    }
 }
 
-/// The cap on kept sessions evicts the one whose last turn settled longest ago. Here the live
-/// session sorts first by id but is not the oldest: it keeps its baseline.
+impl Fixture {
+    fn edit_state(&self, edit: impl FnOnce(&mut Value)) {
+        let path = self.dir.path().join("providers/state.json");
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        edit(&mut saved);
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    }
+}
+
+/// The cap on kept sessions (4096 per account) evicts the one touched longest ago. Here the
+/// live session sorts first by id but is not the oldest: it keeps its baseline.
 #[test]
 fn the_claude_session_cap_evicts_the_oldest_session_not_the_first_by_id() {
-    let fx = Fixture::with_billing(Billing::Api);
-    let new_session = |workflow: &str, session: &str| {
+    let mut fx = Fixture::with_billing(Billing::Api);
+    let new_session = |fx: &Fixture, workflow: &str, session: &str| {
         fx.claude_step_in(
             workflow,
             claude_result(session, Some(0.1), &[line(0.1)]),
             None,
         );
     };
-    new_session("wf-old", "zz-old");
-    new_session("wf-run", "00-live");
-    for n in 0..255 {
-        new_session(&format!("wf-{n:03}"), &format!("s-{n:03}"));
-    }
+    new_session(&fx, "wf-run", "00-live");
+    fx.edit_state(|saved| {
+        let account = saved["claude_session_totals"]["claude-work"]
+            .as_object_mut()
+            .unwrap();
+        account["00-live"]["seq"] = json!(10_000);
+        account.insert("zz-old".into(), json!({"cost_micros": 1, "seq": 0}));
+        for n in 0..4095 {
+            account.insert(format!("s-{n:04}"), json!({"cost_micros": 1, "seq": n + 2}));
+        }
+    });
+    let _before = fx.reopen();
+    new_session(&fx, "wf-new", "fresh");
     let kept = fx.watermark_costs();
     let kept = kept.as_object().unwrap();
-    assert_eq!(kept.len(), 256);
+    assert_eq!(kept.len(), 4096);
     assert!(kept.contains_key("00-live"));
+    assert!(kept.contains_key("fresh"));
     assert!(!kept.contains_key("zz-old"));
+    assert!(!kept.contains_key("s-0000"));
     let resumed = fx.claude_step(
         claude_result("00-live", Some(0.35), &[line(0.35)]),
         Some("00-live"),
     );
     assert_eq!(cost(&resumed), reported(250_000));
+}
+
+/// Builds up to 0.1.70 keep session totals as plain costs under `claude_cost_totals` and fail
+/// to load the whole state if those values are anything else. The totals now live under their
+/// own key: a saved state still loads in such a build, and its totals load here.
+#[test]
+fn claude_session_totals_load_from_and_stay_readable_by_older_builds() {
+    #[derive(serde::Deserialize)]
+    struct OlderState {
+        #[serde(default)]
+        claude_cost_totals:
+            std::collections::BTreeMap<String, std::collections::BTreeMap<String, Micros>>,
+    }
+    let mut fx = Fixture::with_billing(Billing::Api);
+    let dev = |total: f64| claude_result("dev", Some(total), &[line(total)]);
+    fx.claude_step(dev(3.399103), None);
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(fx.dir.path().join("providers/state.json")).unwrap())
+            .unwrap();
+    assert!(saved.get("claude_cost_totals").is_none());
+    let older: OlderState = serde_json::from_value(saved.clone()).unwrap();
+    assert!(older.claude_cost_totals.is_empty());
+    // The same totals under the old key would not load in an older build.
+    let mut under_old_key = saved;
+    under_old_key["claude_cost_totals"] = under_old_key["claude_session_totals"].clone();
+    assert!(serde_json::from_value::<OlderState>(under_old_key).is_err());
+
+    // An older build's totals become this build's baselines.
+    fx.edit_state(|saved| {
+        let totals = saved.as_object_mut().unwrap();
+        totals.remove("claude_session_totals");
+        totals.insert(
+            "claude_cost_totals".into(),
+            json!({"claude-work": {"dev": 3_399_103}}),
+        );
+    });
+    let _before = fx.reopen();
+    let resumed = fx.claude_step(dev(4.045698), Some("dev"));
+    assert_eq!(cost(&resumed), reported(646_595));
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(fx.dir.path().join("providers/state.json")).unwrap())
+            .unwrap();
+    assert!(saved.get("claude_cost_totals").is_none());
+    assert_eq!(fx.watermark_costs(), json!({"dev": 4_045_698}));
 }
 
 #[test]
