@@ -43,20 +43,29 @@ impl CommandRunner for Passing {
     }
 }
 
-/// Writes `first` over the test on its first turn (when given); every later turn changes
-/// nothing and says it succeeded.
+/// Writes `first` over [`TEST_FILE`] on its first turn (when given), or on every turn when
+/// `every_turn`; `adds` is a new test file written on the first turn. Every other turn changes
+/// nothing. Each turn says it succeeded.
 #[derive(Debug)]
 struct EditThenIdle {
     root: PathBuf,
     first: Option<&'static str>,
+    every_turn: bool,
+    adds: Option<(&'static str, &'static str)>,
     turns: AtomicUsize,
 }
 
 impl DevAgent for EditThenIdle {
     fn turn(&self, _turn: &DevTurn) -> std::result::Result<DevReply, PortError> {
-        if self.turns.fetch_add(1, Ordering::SeqCst) == 0 {
+        let n = self.turns.fetch_add(1, Ordering::SeqCst);
+        if n == 0 || self.every_turn {
             if let Some(text) = self.first {
                 std::fs::write(self.root.join(TEST_FILE), text).unwrap();
+            }
+        }
+        if n == 0 {
+            if let Some((rel, text)) = self.adds {
+                std::fs::write(self.root.join(rel), text).unwrap();
             }
         }
         Ok(DevReply {
@@ -93,12 +102,29 @@ struct Ran {
     status: String,
     turns: usize,
     test_now: String,
+    /// The run as the Desktop shows it (`devruns_get`).
+    view: Value,
+}
+
+/// What the agent does on its turns (see [`EditThenIdle`]).
+#[derive(Clone, Copy, Default)]
+struct Turns {
+    first: Option<&'static str>,
+    every_turn: bool,
+    adds: Option<(&'static str, &'static str)>,
+}
+
+fn first(text: &'static str) -> Turns {
+    Turns {
+        first: Some(text),
+        ..Turns::default()
+    }
 }
 
 /// A repo whose `test/app.test.js` holds [`ORIGINAL_TEST`] at its commit, `before_run` written
 /// over it (uncommitted) before the run starts, and a run of the flow `stages` whose agent
-/// writes `first` on its first turn.
-fn run(stages: Value, before_run: Option<&str>, first: Option<&'static str>) -> Ran {
+/// takes `turns`.
+fn run(stages: Value, before_run: Option<&str>, turns: Turns) -> Ran {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(repo.join("test")).unwrap();
@@ -130,7 +156,9 @@ fn run(stages: Value, before_run: Option<&str>, first: Option<&'static str>) -> 
 
     let agent = Arc::new(EditThenIdle {
         root: repo.clone(),
-        first,
+        first: turns.first,
+        every_turn: turns.every_turn,
+        adds: turns.adds,
         turns: AtomicUsize::new(0),
     });
     let h = Harness::new();
@@ -182,6 +210,7 @@ fn run(stages: Value, before_run: Option<&str>, first: Option<&'static str>) -> 
         status,
         turns: agent.turns.load(Ordering::SeqCst),
         test_now: std::fs::read_to_string(repo.join(TEST_FILE)).unwrap(),
+        view: wf.devruns_get(json!({"run_id": run_id})).unwrap(),
     }
 }
 
@@ -190,7 +219,7 @@ fn run(stages: Value, before_run: Option<&str>, first: Option<&'static str>) -> 
 /// the retry's own check against the base sees the test as it was.
 #[test]
 fn a_retry_that_changes_nothing_does_not_keep_an_edited_existing_test() {
-    let ran = run(build_then_verify(), None, Some(WEAKENED_TEST));
+    let ran = run(build_then_verify(), None, first(WEAKENED_TEST));
     assert!(
         !(ran.status == "completed" && ran.test_now != ORIGINAL_TEST),
         "the run completed (after {} turns) with the existing test still edited",
@@ -222,7 +251,7 @@ fn verify_never_passes_with_an_existing_test_edited() {
             "on": { "passed": "complete", "failed": "escalate" }
         }
     ]);
-    let ran = run(stages, None, Some(WEAKENED_TEST));
+    let ran = run(stages, None, first(WEAKENED_TEST));
     assert!(
         !(ran.status == "completed" && ran.test_now != ORIGINAL_TEST),
         "verify passed with the existing test still edited"
@@ -233,7 +262,7 @@ fn verify_never_passes_with_an_existing_test_edited() {
 /// change to the test is no edit, so the checks on every turn and at verify let it stand.
 #[test]
 fn the_persons_own_change_made_before_the_run_stands() {
-    let ran = run(build_then_verify(), Some(WEAKENED_TEST), None);
+    let ran = run(build_then_verify(), Some(WEAKENED_TEST), Turns::default());
     assert_eq!(ran.status, "completed");
     assert_eq!(ran.turns, 1, "never refused");
     assert_eq!(ran.test_now, WEAKENED_TEST, "the person's change is kept");
@@ -243,7 +272,7 @@ fn the_persons_own_change_made_before_the_run_stands() {
 /// the next turn goes on. It never loops on the same refusal.
 #[test]
 fn a_reformatted_test_is_put_back_once_and_the_run_goes_on() {
-    let ran = run(build_then_verify(), None, Some(REINDENTED_TEST));
+    let ran = run(build_then_verify(), None, first(REINDENTED_TEST));
     assert_eq!(ran.status, "completed");
     assert_eq!(ran.turns, 2, "refused once, then the run went on");
     assert_eq!(ran.test_now, ORIGINAL_TEST);
@@ -252,8 +281,82 @@ fn a_reformatted_test_is_put_back_once_and_the_run_goes_on() {
 /// (c) Line ends alone are not an edit: nothing is refused or asked again.
 #[test]
 fn line_ends_alone_are_no_edit() {
-    let ran = run(build_then_verify(), None, Some(CRLF_TEST));
+    let ran = run(build_then_verify(), None, first(CRLF_TEST));
     assert_eq!(ran.status, "completed");
     assert_eq!(ran.turns, 1, "never refused");
     assert_eq!(ran.test_now, CRLF_TEST);
+}
+
+/// Asserts that the run waits for the person at `reason` with the test as it was at the base,
+/// and never completed.
+fn assert_asks_the_person(ran: &Ran, reason: &str) {
+    assert_ne!(ran.status, "completed", "{}", ran.view);
+    assert_eq!(ran.status, "active", "{}", ran.view);
+    assert_eq!(ran.view["phase"], "human", "{}", ran.view);
+    assert_eq!(ran.view["wait"]["reason_code"], reason, "{}", ran.view);
+    assert_eq!(ran.view["waiting_for_you"], true, "{}", ran.view);
+    assert_eq!(ran.test_now, ORIGINAL_TEST, "the refused edit is put back");
+}
+
+/// An agent that edits the existing test on every turn never gets the edit approved by a
+/// retry, and never loops: the recorded flow sends `needs_revision` back to `build` by name, so
+/// the flow's `max_rounds` (4) ends it at a question to the person after four turns.
+#[test]
+fn an_edit_repeated_every_turn_ends_at_a_question_to_the_person() {
+    let ran = run(
+        build_then_verify(),
+        None,
+        Turns {
+            first: Some(WEAKENED_TEST),
+            every_turn: true,
+            adds: None,
+        },
+    );
+    assert_asks_the_person(&ran, "max_rounds");
+    assert_eq!(ran.turns, 4, "one turn per round, up to max_rounds");
+}
+
+/// The same with no route for `needs_revision`: the stage's attempts (3 by default) are spent
+/// and the step escalates to a question.
+#[test]
+fn an_edit_repeated_every_turn_spends_the_stages_attempts_then_asks() {
+    let mut stages = build_then_verify();
+    stages[0]["on"] = json!({ "succeeded": "verify", "failed": "escalate" });
+    let ran = run(
+        stages,
+        None,
+        Turns {
+            first: Some(WEAKENED_TEST),
+            every_turn: true,
+            adds: None,
+        },
+    );
+    assert_asks_the_person(&ran, "flow_escalated");
+    assert_eq!(ran.turns, 3, "the stage's three attempts");
+}
+
+const NEW_TEST_FILE: &str = "test/sub.test.js";
+/// A new test the base passes too: the test runner here passes everything.
+const NEW_TEST: &str = "test('sub', () => {\n  expect(1).toBe(1);\n});\n";
+
+/// A new test that passes on the base proves nothing. Turn 1 adds one and is refused
+/// (`new_tests_pass_on_base`); later turns change nothing. Verify runs the new tests on the
+/// base too, so the run never completes on them: it ends at the flow's `max_rounds`.
+#[test]
+fn a_retry_that_changes_nothing_never_completes_with_new_tests_that_pass_on_base() {
+    let ran = run(
+        build_then_verify(),
+        None,
+        Turns {
+            adds: Some((NEW_TEST_FILE, NEW_TEST)),
+            ..Turns::default()
+        },
+    );
+    assert_ne!(
+        ran.status, "completed",
+        "the run completed (after {} turns) with new tests that pass on the base",
+        ran.turns
+    );
+    assert_asks_the_person(&ran, "max_rounds");
+    assert_eq!(ran.turns, 4, "refused by the floor once, then by verify each round");
 }
