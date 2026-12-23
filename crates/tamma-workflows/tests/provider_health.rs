@@ -337,6 +337,10 @@ fn a_restart_reads_each_rankings_last_move_until_it_ran_its_first_choice() {
     );
     // The shop ranking ran its first choice again: its moves are over, after a restart too.
     wf.provider_moves_ended("shop-reviewers").unwrap();
+    let ended = h.events_of("PROVIDER_HEALTH.MOVES.ENDED");
+    assert_eq!(ended.len(), 1, "the end of the moves is recorded");
+    assert_eq!(ended[0]["chainId"], "shop-reviewers");
+    assert!(ended[0]["throughSeq"].as_i64().unwrap() > 0, "{}", ended[0]);
     assert_eq!(
         chains(&h.open()),
         vec![(Some("blog-reviewers".into()), opus.clone())]

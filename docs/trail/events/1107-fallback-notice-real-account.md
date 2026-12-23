@@ -41,6 +41,8 @@ In benchmark run s1 (orch-claude-opus), the chat said "kimi-code needs sign-in; 
 - The Orchestrator's own work and a role id the Desktop has no name for are told without a role ("so I moved work to …"), never as "Tamma steps" or a raw id. Every canonical role has an in-sentence name, and only those: since v0.1.66 every role-bearing event records the canonical name, so no stored notice carries an older one.
 - Role ids in the Desktop's text go through `roleInline.<id>`, so Arabic reads "المراجع", not "reviewer". The `role.<id>` names are capitalised headings ("Planner"): inside a sentence they read wrong, and lowercasing in code would break other languages.
 
+- Every durable write records an event in the same function (`tamma-store` act_sites test). Ending a ranking's moves writes a meta row, so it records `PROVIDER_HEALTH.MOVES.ENDED`, with the chain and the message seq it ends at.
+
 ## Keep doing
 - Put an account in a chat message only when an event says work actually ran there, and take the model and role from that event.
 - Feed the hub's real events through `signals()` and `decide()` in component tests. A hand-built `Signal` hid the missing `QUOTA_FELL_BACK` mapping.

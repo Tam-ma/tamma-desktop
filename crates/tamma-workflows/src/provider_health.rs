@@ -598,12 +598,22 @@ impl Workflows {
     /// over, after a restart too (the notices stay in the chat).
     pub fn provider_moves_ended(&self, chain: &str) -> Result<()> {
         self.tx(|tx| {
-            tx.execute(
-                "INSERT INTO meta (key, value)
-                 VALUES (?1, (SELECT COALESCE(MAX(seq), 0) FROM orc_messages WHERE kind = ?2))
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                rusqlite::params![format!("{MOVES_ENDED}{chain}"), KIND],
+            let through: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM orc_messages WHERE kind = ?1",
+                [KIND],
+                |r| r.get(0),
             )?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![format!("{MOVES_ENDED}{chain}"), through],
+            )?;
+            ev(
+                "PROVIDER_HEALTH.MOVES.ENDED",
+                json!({"chainId": chain, "throughSeq": through}),
+            )
+            .tag("chainId", chain)
+            .emit(tx)?;
             Ok(())
         })
     }
