@@ -1072,6 +1072,7 @@ impl DevBackend for RecoveryDevBackend {
                     round: 0,
                     brain_role: None,
                     file_issue: None,
+                    step_meta: None,
                 },
             })
         } else {
@@ -1775,6 +1776,7 @@ impl DevBackend for PersistentUnknownInstanceDevBackend {
                 round: 0,
                 brain_role: None,
                 file_issue: None,
+                step_meta: None,
             },
         })
     }

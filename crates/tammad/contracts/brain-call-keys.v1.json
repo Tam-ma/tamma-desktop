@@ -1,0 +1,95 @@
+{
+  "call_types": [
+    "file_issue",
+    "git_action",
+    "mcp_tool",
+    "provider_turn",
+    "tracker_action",
+    "verify_gate"
+  ],
+  "call_types_by_flow": {
+    "desktop-coding": [
+      "file_issue",
+      "git_action",
+      "provider_turn",
+      "tracker_action",
+      "verify_gate"
+    ],
+    "desktop-debug": [
+      "file_issue",
+      "git_action",
+      "provider_turn",
+      "tracker_action",
+      "verify_gate"
+    ],
+    "desktop-issue-cycle": [
+      "file_issue",
+      "git_action",
+      "mcp_tool",
+      "provider_turn",
+      "tracker_action",
+      "verify_gate"
+    ],
+    "desktop-requirements": [
+      "provider_turn"
+    ],
+    "desktop-subtask": [
+      "file_issue",
+      "git_action",
+      "mcp_tool",
+      "provider_turn",
+      "tracker_action",
+      "verify_gate"
+    ],
+    "desktop-triage": [
+      "file_issue",
+      "git_action",
+      "mcp_tool",
+      "provider_turn",
+      "tracker_action",
+      "verify_gate"
+    ]
+  },
+  "git_action_keys": [
+    "commit",
+    "commit_work_in_progress",
+    "diff_stat",
+    "merge",
+    "open_pull_request",
+    "push",
+    "status",
+    "sync"
+  ],
+  "git_action_keys_by_flow": {
+    "desktop-coding": [
+      "commit",
+      "commit_work_in_progress"
+    ],
+    "desktop-debug": [
+      "commit",
+      "commit_work_in_progress"
+    ]
+  },
+  "mcp_tools": [
+    {
+      "server": "github",
+      "tool": "get_pull_request_diff"
+    }
+  ],
+  "schema": "tamma.brain-call-keys.v1",
+  "source": "tamma-desktop",
+  "tracker_action_keys": [
+    "file_issue"
+  ],
+  "unsupported_call_types": [
+    "done_facts",
+    "hygiene_action",
+    "project_probe"
+  ],
+  "verify_gate_checks": [
+    "build",
+    "lint",
+    "test",
+    "tests"
+  ]
+}

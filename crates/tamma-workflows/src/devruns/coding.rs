@@ -1138,6 +1138,7 @@ impl State {
                 round: self.debug_rounds,
                 brain_role: None,
                 file_issue: None,
+                step_meta: None,
             },
         }
     }

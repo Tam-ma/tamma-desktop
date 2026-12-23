@@ -62,7 +62,10 @@ fn rpc_error(e: BrainClientError) -> RpcError {
         | BrainClientError::NotSignedIn
         | BrainClientError::DeviceNotRegistered
         | BrainClientError::BorrowedSeat => ErrorCode::InvalidRequest,
-        BrainClientError::Api { status: 409, .. } => ErrorCode::Conflict,
+        BrainClientError::Api {
+            status: 409 | 422 | 426,
+            ..
+        } => ErrorCode::Conflict,
         BrainClientError::Api { status: 404, .. } => ErrorCode::NotFound,
         _ => ErrorCode::Internal,
     };
@@ -78,11 +81,15 @@ fn rpc_error(e: BrainClientError) -> RpcError {
     if let Some(ms) = e.retry_after_ms() {
         data["retry_after_ms"] = json!(ms);
     }
-    let message = match e.code() {
-        Some(tamma_brain_client::protocol::ErrorCode::WorkflowNotAvailable) => {
-            tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE.to_owned()
+    let message = if e.is_update_required() {
+        tamma_brain_client::error::CLIENT_UPDATE_REQUIRED_MESSAGE.to_owned()
+    } else {
+        match e.code() {
+            Some(tamma_brain_client::protocol::ErrorCode::WorkflowNotAvailable) => {
+                tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE.to_owned()
+            }
+            _ => e.to_string(),
         }
-        _ => e.to_string(),
     };
     RpcError::new(kind, message).with_data(data)
 }
@@ -759,5 +766,39 @@ mod tests {
         let data = err.data.expect("structured error data");
         assert_eq!(data["code"], "WORKFLOW.NOT_AVAILABLE");
         assert_eq!(data["status"], 409);
+    }
+
+    #[test]
+    fn rpc_error_maps_client_update_required_422_and_426_to_plain_copy() {
+        let cell_422 = rpc_error(BrainClientError::Api {
+            status: 422,
+            code: Some(tamma_brain_client::protocol::ErrorCode::ClientUpdateRequired),
+            message: "internal capability list must not leak".into(),
+            retry_after_ms: None,
+        });
+        assert_eq!(cell_422.kind(), Some(ErrorCode::Conflict));
+        assert_eq!(
+            cell_422.message,
+            tamma_brain_client::error::CLIENT_UPDATE_REQUIRED_MESSAGE
+        );
+        assert!(!cell_422.message.contains("internal capability"));
+        let d422 = cell_422.data.expect("structured error data");
+        assert_eq!(d422["code"], "BRAIN.CLIENT_UPDATE_REQUIRED");
+        assert_eq!(d422["status"], 422);
+
+        let gw_426 = rpc_error(BrainClientError::Api {
+            status: 426,
+            code: Some(tamma_brain_client::protocol::ErrorCode::ProtocolUpdateRequired),
+            message: "raw upgrade details must not leak".into(),
+            retry_after_ms: None,
+        });
+        assert_eq!(gw_426.kind(), Some(ErrorCode::Conflict));
+        assert_eq!(
+            gw_426.message,
+            tamma_brain_client::error::CLIENT_UPDATE_REQUIRED_MESSAGE
+        );
+        let d426 = gw_426.data.expect("structured error data");
+        assert_eq!(d426["code"], "PROTOCOL.UPDATE_REQUIRED");
+        assert_eq!(d426["status"], 426);
     }
 }
