@@ -3241,19 +3241,15 @@ impl Workflows {
             }
             // What the bound run's step codes do not tell the person (a change dropped after a
             // restart, say); a notice of an earlier run is not shown.
-            if let Some(text) = wf
-                .outputs
-                .get("cloud_notice")
-                .filter(|n| {
-                    n["run_id"].is_string()
-                        && wf
-                            .outputs
-                            .get("cloud_binding")
-                            .is_some_and(|b| b["run_id"] == n["run_id"])
-                })
-                .and_then(|n| n["text"].as_str())
-            {
-                v["notice"] = json!(text);
+            if let Some(n) = wf.outputs.get("cloud_notice").filter(|n| {
+                n["run_id"].is_string()
+                    && wf
+                        .outputs
+                        .get("cloud_binding")
+                        .is_some_and(|b| b["run_id"] == n["run_id"])
+            }) {
+                v["notice"] = n["text"].clone();
+                v["notice_code"] = n["code"].clone();
             }
             v["completion_check"] = v["outputs"]["completion_check"].clone();
             v["review_history"] = crate::review_history::read(c, &wf)?;
@@ -10519,17 +10515,18 @@ impl Workflows {
         self.save_stage_state(&wf.workflow_id, "cloud_delivery", state)
     }
 
-    /// Keeps what the person is told about `run_id` that its steps' codes do not say (`None`
-    /// clears it). `workflow.status` shows it as `notice`, and only while it names the run
-    /// the workflow is bound to.
+    /// Keeps what the person is told about `run_id` that its steps' codes do not say, as a
+    /// stable `(code, English text)` (`None` clears it). `workflow.status` shows it as
+    /// `notice_code` (the app words it in the person's language) and `notice`, and only while
+    /// it names the run the workflow is bound to.
     pub fn keep_cloud_notice(
         &self,
         wf: &WorkflowRow,
         run_id: &str,
-        notice: Option<&str>,
+        notice: Option<(&str, &str)>,
     ) -> Result<()> {
         let state = match notice {
-            Some(text) => json!({"run_id": run_id, "text": text}),
+            Some((code, text)) => json!({"run_id": run_id, "code": code, "text": text}),
             None => Value::Null,
         };
         self.save_stage_state(&wf.workflow_id, "cloud_notice", &state)

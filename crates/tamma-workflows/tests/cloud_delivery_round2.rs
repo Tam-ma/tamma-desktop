@@ -629,15 +629,27 @@ fn a_run_notice_shows_only_for_the_bound_run_until_it_is_cleared() {
     assert!(shown().is_null(), "no notice before one is kept");
 
     run.wf
-        .keep_cloud_notice(&run.row, "run-before", Some("an earlier run's notice"))
+        .keep_cloud_notice(
+            &run.row,
+            "run-before",
+            Some(("earlier", "an earlier run's notice")),
+        )
         .unwrap();
     assert!(shown().is_null(), "another run's notice is not shown");
     assert_eq!(run.wf.cloud_notice(&id, "run-now").unwrap(), None);
 
     run.wf
-        .keep_cloud_notice(&run.row, "run-now", Some("nothing was delivered"))
+        .keep_cloud_notice(
+            &run.row,
+            "run-now",
+            Some(("checkout_changed", "nothing was delivered")),
+        )
         .unwrap();
     assert_eq!(shown(), "nothing was delivered");
+    assert_eq!(
+        status(&run.h.open(), &id)["notice_code"],
+        "checkout_changed"
+    );
     assert_eq!(
         run.wf.cloud_notice(&id, "run-now").unwrap().as_deref(),
         Some("nothing was delivered")

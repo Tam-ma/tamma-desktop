@@ -2566,15 +2566,24 @@ impl DaemonExecutor {
 
 /// What the person is told when a restart finds a run's checkout no longer holding its
 /// change: still there with other content, made again from the run's branch, or lost.
-pub(crate) const CHECKOUT_CHANGED: &str = "This run's checkout was changed while Tamma was \
+pub(crate) const CHECKOUT_CHANGED: (&str, &str) = (
+    "checkout_changed",
+    "This run's checkout was changed while Tamma was \
 stopped, so nothing was delivered. Tamma checks and reviews it again as it is now before \
-anything is delivered.";
-pub(crate) const CHECKOUT_MADE_AGAIN: &str = "This run's checkout was removed while Tamma was \
+anything is delivered.",
+);
+pub(crate) const CHECKOUT_MADE_AGAIN: (&str, &str) = (
+    "checkout_made_again",
+    "This run's checkout was removed while Tamma was \
 stopped, so nothing was delivered. Tamma made it again from the run's branch and checks and \
-reviews it again before anything is delivered.";
-pub(crate) const CHECKOUT_LOST: &str = "This run's checkout was removed while Tamma was \
+reviews it again before anything is delivered.",
+);
+pub(crate) const CHECKOUT_LOST: (&str, &str) = (
+    "change_lost",
+    "This run's checkout was removed while Tamma was \
 stopped, and its change could not be made again, so nothing was delivered. The work is done \
-and checked again before anything is delivered.";
+and checked again before anything is delivered.",
+);
 
 /// A delivery (push, pull request, merge) of a change that is not verified, or verified and
 /// not approved yet: `needs_revision` with `git_action.unverified_change` for the first (the

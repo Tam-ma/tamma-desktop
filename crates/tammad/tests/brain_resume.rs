@@ -914,6 +914,12 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
         "{notice}"
     );
     assert!(!notice.contains(not_said), "{notice}");
+    let code = match lost {
+        Lost::Changed => "checkout_changed",
+        Lost::Removed => "checkout_made_again",
+        Lost::Gone => "change_lost",
+    };
+    assert_eq!(status(&mut c, &workflow).await["notice_code"], code);
     if lost == Lost::Removed {
         // Made again at the same path, without a card asking to create a worktree.
         assert_eq!(worktrees(&repo), before, "the checkout is back");

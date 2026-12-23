@@ -68,7 +68,7 @@
     if (item.kind !== "activity" || !item.runId || busy) return;
     busy = true;
     try {
-      const run = await daemon.call({op:"workflow_status", workflow_id:item.runId}) as {status:string; stages:{stage_id:string;state:string}[]; waiting_on?: unknown; coding?: unknown; notice?: unknown};
+      const run = await daemon.call({op:"workflow_status", workflow_id:item.runId}) as {status:string; stages:{stage_id:string;state:string}[]; waiting_on?: unknown; coding?: unknown; notice?: unknown; notice_code?: unknown};
       actionText = [formatStatusLabel(run.status), ...runNoticeLines(run), ...codingStatusLines(run), ...run.stages.map(s => s.stage_id + " · " + formatStatusLabel(s.state))].join("\n");
     } catch (cause) {
       actionText = startFailureMessage(cause, "Could not confirm the result. Try again.");

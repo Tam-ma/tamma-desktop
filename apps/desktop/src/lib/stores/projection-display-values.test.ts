@@ -1,3 +1,4 @@
+import { en } from "../i18n/catalog.en";
 import { commandText } from "../lawh/test-command";
 import { expect, it } from "vitest";
 import {
@@ -71,6 +72,12 @@ it("writes a command so the daemon reads back exactly its arguments", () => {
 });
 
 it("shows a run's notice from its status, and nothing without one", () => {
+  expect(runNoticeLines({ notice_code: "checkout_made_again", notice: "daemon text" })).toEqual([en["runs.notice.checkout_made_again"]]);
+  expect(runNoticeLines({ notice_code: "change_lost" })).toEqual([en["runs.notice.change_lost"]]);
+  expect(runNoticeLines({ notice_code: "checkout_changed" })).toEqual([en["runs.notice.checkout_changed"]]);
+  // A code this app does not know yet: the daemon's own words.
+  expect(runNoticeLines({ notice_code: "later_reason", notice: " nothing was delivered " })).toEqual(["nothing was delivered"]);
+  expect(runNoticeLines({ notice_code: "toString" })).toEqual([]);
   expect(runNoticeLines({ notice: " nothing was delivered " })).toEqual(["nothing was delivered"]);
   expect(runNoticeLines({ notice: " " })).toEqual([]);
   expect(runNoticeLines({ notice: null })).toEqual([]);

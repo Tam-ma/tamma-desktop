@@ -747,8 +747,20 @@ function syncCodingStageSubThread(state: DaemonState, run: WorkflowRunState): vo
   if (sub && sub.status !== "done" && sub.status !== "error") sub.status = waitingStageStatus(run);
 }
 
-/** The `workflow.status` notice of a Tamma AI run (why nothing was delivered, say), if any. */
-export function runNoticeLines(status: { notice?: unknown }): string[] {
+const RUN_NOTICES = {
+  checkout_changed: "runs.notice.checkout_changed",
+  checkout_made_again: "runs.notice.checkout_made_again",
+  change_lost: "runs.notice.change_lost",
+} as const satisfies Record<string, MessageKey>;
+
+/**
+ * The `workflow.status` notice of a Tamma AI run (why nothing was delivered, say), if any: worded
+ * from its `notice_code` in the person's language, or the daemon's English for a code this app
+ * does not know yet.
+ */
+export function runNoticeLines(status: { notice?: unknown; notice_code?: unknown }): string[] {
+  const code = status.notice_code;
+  if (typeof code === "string" && Object.hasOwn(RUN_NOTICES, code)) return [i18n.t(RUN_NOTICES[code as keyof typeof RUN_NOTICES])];
   return typeof status.notice === "string" && status.notice.trim() ? [status.notice.trim()] : [];
 }
 
