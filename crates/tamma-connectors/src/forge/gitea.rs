@@ -36,7 +36,12 @@ fn map_pull(v: &Value) -> PullRequest {
         head_sha: s(&v["head"], "sha"),
         base_ref: s(&v["base"], "ref"),
         merged,
-        merge_sha: v["merge_commit_sha"].as_str().map(str::to_owned),
+        // An open pull request can carry a trial-merge SHA: only a merged one names its merge.
+        merge_sha: if merged {
+            v["merge_commit_sha"].as_str().map(str::to_owned)
+        } else {
+            None
+        },
         mergeable: match v["mergeable"].as_bool() {
             Some(true) => "clean",
             Some(false) => "conflicting",
@@ -251,5 +256,21 @@ impl ForgeConnector for Gitea {
 
     fn rerun_job(&self, _api: &Api<'_>, _repo: &str, _job_id: &str) -> Result<()> {
         Err(unsupported(self.kind(), "rerunning a single CI job"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_pull;
+    use serde_json::json;
+
+    /// An open pull request's trial-merge SHA is never taken for a merge.
+    #[test]
+    fn an_open_pull_request_has_no_merge_sha_even_with_a_trial_merge() {
+        let sha = "a".repeat(40);
+        let open = map_pull(&json!({"number": 1, "merged": false, "merge_commit_sha": sha}));
+        assert!(!open.merged && open.merge_sha.is_none(), "{open:?}");
+        let merged = map_pull(&json!({"number": 1, "merged": true, "merge_commit_sha": sha}));
+        assert!(merged.merged && merged.merge_sha.as_deref() == Some(sha.as_str()));
     }
 }

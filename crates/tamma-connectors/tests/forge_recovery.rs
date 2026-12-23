@@ -275,3 +275,85 @@ fn restack_previews_a_leg_with_a_missing_parent_using_its_recorded_base() {
     assert!(preview["dry_run"] == true && preview["plan"].as_array().is_some_and(Vec::is_empty));
     assert_eq!(common::rev(&repo, "feat-a"), tip);
 }
+
+/// A merge reply that says nothing merged is a refusal: the cache never marks the pull request
+/// merged and the call does not report success.
+#[test]
+fn a_merge_reply_that_did_not_merge_is_refused_and_leaves_the_pull_request_open() {
+    let fx = project();
+    let pr = fx.call("forge.pr.create", create());
+    let number = pr["pr"]["number"].as_u64().unwrap();
+    fx.fake
+        .gh_add_check(REPO, HEAD, "build", Some("success"), true, "");
+    fx.fake.gh_merge_answers_unmerged(true);
+    let err = fx.err("forge.pr.merge", merge(number));
+    assert_eq!(
+        err.stable_code(),
+        Some(tamma_connectors::error::codes::NOT_MERGEABLE)
+    );
+    fx.fake.set_offline(true);
+    let cached = fx.call("forge.pr.read", json!({"repo":REPO,"number":number}));
+    assert!(cached["pr"]["merged"] != true);
+}
+
+const OTHER_HEAD: &str = "2222222222222222222222222222222222222222";
+
+/// The reviewed head was replaced and the new head merged: that is not the reviewed change
+/// landing, so the merge is refused rather than reported as already merged.
+#[test]
+fn a_pull_request_merged_at_another_head_is_not_the_reviewed_merge() {
+    let fx = project();
+    let pr = fx.call("forge.pr.create", create());
+    let number = pr["pr"]["number"].as_u64().unwrap();
+    fx.fake.gh_set_branch(REPO, "fix", OTHER_HEAD);
+    fx.fake.gh_merge_externally(REPO, number);
+    let err = fx.err("forge.pr.merge", merge(number));
+    assert_eq!(
+        err.stable_code(),
+        Some(tamma_connectors::error::codes::HEAD_MISMATCH)
+    );
+}
+
+/// A lost merge reply is reconciled only when the pull request merged at the head the
+/// command asked for.
+#[test]
+fn a_lost_merge_reconciles_only_at_the_head_it_asked_for() {
+    let mut fx = project();
+    let pr = fx.call("forge.pr.create", create());
+    let number = pr["pr"]["number"].as_u64().unwrap();
+    fx.fake
+        .gh_add_check(REPO, HEAD, "build", Some("success"), true, "");
+    fx.fake.lose_after_apply("/merge");
+    assert!(fx.err("forge.pr.merge", merge(number)).is_uncertain());
+    fx.fake.gh_set_pr_head(REPO, number, OTHER_HEAD);
+    fx.restart();
+    let reconciled = fx.svc.reconcile_workflow_effect("merge-1");
+    assert!(reconciled.as_ref().is_none_or(|r| r["merged"] != true));
+}
+
+/// A receipt kept by an earlier version for an answer that merged nothing replays as a
+/// refusal, never as a successful merge.
+#[test]
+fn a_kept_receipt_that_did_not_merge_replays_as_a_refusal() {
+    let fx = project();
+    let pr = fx.call("forge.pr.create", create());
+    let number = pr["pr"]["number"].as_u64().unwrap();
+    fx.fake
+        .gh_add_check(REPO, HEAD, "build", Some("success"), true, "");
+    assert!(fx.call("forge.pr.merge", merge(number))["merged"] == true);
+    let db =
+        rusqlite::Connection::open(fx.dir.path().join("connectors/connectors.sqlite")).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE receipts SET response = json_set(response, '$.merged', json('false'))
+             WHERE scope = 'forge.pr.merge' AND command_id = 'merge-1'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let err = fx.err("forge.pr.merge", merge(number));
+    assert_eq!(
+        err.stable_code(),
+        Some(tamma_connectors::error::codes::NOT_MERGEABLE)
+    );
+}
