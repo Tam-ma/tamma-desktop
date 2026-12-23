@@ -96,7 +96,9 @@ impl CloudPlanner for Restarted {
         *self.resumes.lock().unwrap() += 1;
         let next = self.outcomes.lock().unwrap().pop_front().unwrap();
         match &next {
-            CloudResume::Resumed => *self.went_on.lock().unwrap() = Some(true),
+            CloudResume::Resumed | CloudResume::Finished => {
+                *self.went_on.lock().unwrap() = Some(true)
+            }
             CloudResume::Ended { .. } => *self.went_on.lock().unwrap() = Some(false),
             _ => {}
         }
@@ -231,19 +233,6 @@ fn a_run_the_cell_ended_for_another_reason_says_only_that_it_ended() {
     );
 }
 
-/// Sets the run's `cloud_resume` flow params, as a flow that bounds its resumes does.
-fn set_cloud_resume(h: &common::Harness, id: &str, cloud_resume: Value) {
-    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
-    let changed = db
-        .execute(
-            "UPDATE workflows SET params = json_set(params, '$.cloud_resume', json(?2))
-             WHERE workflow_id = ?1",
-            rusqlite::params![id, cloud_resume.to_string()],
-        )
-        .unwrap();
-    assert_eq!(changed, 1);
-}
-
 /// Drives `id` while the cell cannot answer its resume, each time once the wait is over, until
 /// the person is asked: how many tries that took.
 fn tries_until_asked(h: &common::Harness, next: &Workflows, id: &str) -> usize {
@@ -272,16 +261,16 @@ fn escalation(next: &Workflows, id: &str) -> Value {
     saved["escalation"].clone()
 }
 
-/// A cell that cannot answer the resume, as often in a row as the flow allows, asks the
-/// person: the run is neither started afresh nor left to try for ever.
+/// A cell that cannot answer the resume twelve times in a row (the code's floor until a flow
+/// sets it, TAM-155) asks the person: the run is neither started afresh nor left to try for
+/// ever.
 #[test]
-fn a_cell_that_cannot_answer_as_often_as_the_flow_allows_asks_the_person() {
+fn a_cell_that_cannot_answer_twelve_times_in_a_row_asks_the_person() {
     let (h, id) = interrupted();
-    set_cloud_resume(&h, &id, json!({"max_tries": 5}));
-    let planner = Restarted::new(cell_unavailable(5));
+    let planner = Restarted::new(cell_unavailable(12));
     let next = restarted(&h, &planner);
-    assert_eq!(tries_until_asked(&h, &next, &id), 5);
-    assert_eq!(planner.resumes(), 5);
+    assert_eq!(tries_until_asked(&h, &next, &id), 12);
+    assert_eq!(planner.resumes(), 12);
     let asked = escalation(&next, &id);
     assert_eq!(
         asked["reason_code"],
@@ -297,24 +286,31 @@ fn a_cell_that_cannot_answer_as_often_as_the_flow_allows_asks_the_person() {
     assert!(chat_lines(&h).is_empty());
 }
 
-/// The flow bounds the tries within the code's floor and ceiling; with no number of its own
-/// (none, or not a whole number) the default holds.
+/// Once the cell answers, the tries are forgotten: the next run of failures counts from one.
 #[test]
-fn the_flows_resume_tries_are_kept_between_three_and_three_hundred() {
-    for (cloud_resume, tries) in [
-        (None, 12),
-        (Some(json!({"max_tries": "lots"})), 12),
-        (Some(json!({"max_tries": 1})), 3),
-        (Some(json!({"max_tries": 1000})), 300),
-    ] {
-        let (h, id) = interrupted();
-        if let Some(cloud_resume) = &cloud_resume {
-            set_cloud_resume(&h, &id, cloud_resume.clone());
-        }
-        let planner = Restarted::new(cell_unavailable(tries));
-        let next = restarted(&h, &planner);
-        assert_eq!(tries_until_asked(&h, &next, &id), tries, "{cloud_resume:?}");
+fn the_tries_are_forgotten_once_the_cell_answers() {
+    let (h, id) = interrupted();
+    let mut outcomes = cell_unavailable(11);
+    outcomes.push(CloudResume::Resumed);
+    let planner = Restarted::new(outcomes);
+    let next = restarted(&h, &planner);
+    for _ in 0..11 {
+        assert_eq!(next.drive(&id).unwrap(), "waiting");
+        let due = common::status(&next, &id)["outputs"]["cloud_binding"]["retry_after_ms"]
+            .as_i64()
+            .unwrap();
+        h.clock.advance(due - h.clock_now());
+        assert!(next.resume_cloud_backoff(&id).unwrap());
     }
+    let binding = common::status(&next, &id)["outputs"]["cloud_binding"].clone();
+    assert_eq!(binding["cell_resume_tries"], 11, "{binding}");
+    // The cell answers and the run goes on (the planner then escalates it itself, with no
+    // reason): nothing is left of the count.
+    assert_eq!(next.drive(&id).unwrap(), "escalated");
+    let binding = common::status(&next, &id)["outputs"]["cloud_binding"].clone();
+    assert!(binding.get("cell_resume_tries").is_none(), "{binding}");
+    assert!(binding.get("resume_retries").is_none(), "{binding}");
+    assert!(escalation(&next, &id).get("reason_code").is_none());
 }
 
 /// What this computer cannot do now (signed out, a refused seat) never counts: the run waits
@@ -322,14 +318,13 @@ fn the_flows_resume_tries_are_kept_between_three_and_three_hundred() {
 #[test]
 fn tries_this_computer_could_not_make_never_ask_the_person() {
     let (h, id) = interrupted();
-    set_cloud_resume(&h, &id, json!({"max_tries": 3}));
-    let mut outcomes = vec![CloudResume::CellUnavailable, CloudResume::CellUnavailable];
+    let mut outcomes = cell_unavailable(11);
     outcomes.extend(vec![CloudResume::Retry; 6]);
     outcomes.push(CloudResume::Resumed);
     let planner = Restarted::new(outcomes);
     let next = restarted(&h, &planner);
     // Asked only once the run went on (the planner then escalates it itself, with no reason).
-    assert_eq!(tries_until_asked(&h, &next, &id), 9);
+    assert_eq!(tries_until_asked(&h, &next, &id), 18);
     let asked = escalation(&next, &id);
     assert!(asked.get("reason_code").is_none(), "{asked}");
     assert_eq!(
@@ -369,4 +364,19 @@ fn a_run_nothing_tells_where_it_stopped_asks_the_person_saying_why() {
         "history_incomplete"
     );
     assert!(chat_lines(&h).is_empty());
+}
+
+/// A run the cell had already ended when Tamma came back (engine 21 answers the resume with its
+/// ending) ends with the run's own ending: nothing says it went on, the tries are forgotten,
+/// and nothing starts afresh (the planner panics on a start).
+#[test]
+fn a_run_the_cell_had_finished_ends_as_it_ended_and_says_nothing_went_on() {
+    let (h, id) = interrupted();
+    let planner = Restarted::new([CloudResume::Finished]);
+    let next = restarted(&h, &planner);
+    assert_eq!(next.drive(&id).unwrap(), "escalated");
+    assert_eq!(planner.resumes(), 1);
+    assert!(chat_lines(&h).is_empty(), "nothing went on");
+    let saved = common::status(&next, &id);
+    assert!(saved["outputs"]["cloud_binding"]["resume_retries"].is_null());
 }

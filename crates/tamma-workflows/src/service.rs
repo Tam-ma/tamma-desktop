@@ -370,6 +370,9 @@ pub enum CloudResume {
     /// later, as often in a row as the flow's `cloud_resume.max_tries` allows; then the
     /// person is asked.
     CellUnavailable,
+    /// The cell had finished it while Tamma was stopped (completed, not delivered or
+    /// escalated): it ends as the run's own ending says, and nothing says it went on.
+    Finished,
     /// Nothing tells where the run stopped, for `reason` (`history_incomplete`): it is neither
     /// redone nor skipped, and the person is asked.
     Escalated { reason: String },

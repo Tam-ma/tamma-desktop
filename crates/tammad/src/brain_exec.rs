@@ -5060,6 +5060,7 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
         Ok(match outcome {
             ResumeOutcome::Resumed => CloudResume::Resumed,
             ResumeOutcome::AlreadyDriven => CloudResume::AlreadyDriven,
+            ResumeOutcome::Finished => CloudResume::Finished,
             ResumeOutcome::NotResumable => CloudResume::NotResumable,
             ResumeOutcome::Stopping => CloudResume::Stopping,
             ResumeOutcome::Retry => CloudResume::Retry,

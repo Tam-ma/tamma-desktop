@@ -2199,6 +2199,11 @@ pub struct NextStepResponse {
     pub protocol_version: String,
     pub run_token: String,
     pub decision: Decision,
+    /// Engine 21 (tamma #874): the cell itself ended the run (a cancel, a question or step that
+    /// ran out of time, its deadline), so no receipt or answer of Tamma's made this ending.
+    /// Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended_by_cell: bool,
 }
 
 /// Optional body of a `not_delivered` decision (`{"reason_code": "undo_failed"}`).

@@ -1410,7 +1410,7 @@ enum CellWait {
     /// The cell closed it (its timer expired it, or the run finished).
     Closed,
     /// The run went on past it: the driver goes on with this.
-    Moved(NextStepResponse),
+    Moved(Box<NextStepResponse>),
     /// Its history is incomplete and the run cannot say whether it still waits.
     CannotTell,
 }
@@ -3173,12 +3173,13 @@ impl RemoteRunDriver {
                     {
                         CellWait::Open => {}
                         CellWait::Closed => return Ok(None),
-                        CellWait::Moved(resp) => return Ok(Some(resp)),
+                        CellWait::Moved(resp) => return Ok(Some(*resp)),
                         // Neither ended nor left waiting on a guess: the person is asked.
                         CellWait::CannotTell => {
                             return Ok(Some(NextStepResponse {
                                 protocol_version: crate::protocol::PROTOCOL_VERSION.to_owned(),
                                 run_token: run_token.to_owned(),
+                                ended_by_cell: false,
                                 decision: Decision::Escalate(crate::protocol::EscalationDirective {
                                     stage_id: wait_stage_id.clone(),
                                     reason_code: crate::service::HISTORY_INCOMPLETE.to_owned(),
@@ -3347,7 +3348,7 @@ impl RemoteRunDriver {
                 Some(if waits {
                     CellWait::Open
                 } else {
-                    CellWait::Moved(resp)
+                    CellWait::Moved(Box::new(resp))
                 })
             }
             Err(e) if later(&e) => None,

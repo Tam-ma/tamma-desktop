@@ -815,15 +815,12 @@ pub struct BrainWorkflowStart<'a> {
 pub const CLOUD_PREFIX: &str = "tamma-ai.";
 
 /// Escalation `reason_code` of a Tamma AI run the cell could not answer about after a restart,
-/// as often in a row as its flow allows (`cloud_resume.max_tries`).
+/// [`CLOUD_RESUME_TRIES`] times in a row.
 pub const RESUME_TRIES_SPENT: &str = "resume_tries_spent";
-/// How often in a row a resume the cell could not answer is tried when the flow does not say
-/// (`cloud_resume.max_tries`): with [`cloud_backoff_ms`], about 25 minutes.
-const CLOUD_RESUME_TRIES: u64 = 12;
-/// The fewest a flow can set: one blip never asks the person.
-const CLOUD_RESUME_TRIES_FLOOR: u64 = 3;
-/// The most: at the backoff's cap, about a day.
-const CLOUD_RESUME_TRIES_CEILING: u64 = 300;
+/// How often in a row a resume the cell could not answer is tried before the person is asked:
+/// with [`cloud_backoff_ms`], about 25 minutes. A safety floor until a flow sets the bound
+/// (TAM-155: an inline `cloud.resume {max_tries}` step).
+pub(crate) const CLOUD_RESUME_TRIES: u64 = 12;
 /// The first wait before a Tamma AI run is asked about again; each try doubles it.
 const CLOUD_BACKOFF_BASE_MS: i64 = 1_000;
 /// The longest wait between two tries.
@@ -835,27 +832,6 @@ pub(crate) fn cloud_backoff_ms(tries: u64) -> i64 {
     // 2^9 s is past the cap already; a smaller shift keeps the shift in range.
     let shift = u32::try_from(tries.min(9)).unwrap_or(9);
     (CLOUD_BACKOFF_BASE_MS << shift).min(CLOUD_BACKOFF_CAP_MS)
-}
-
-/// How often in a row a run's resume may find the cell unable to answer: its flow's
-/// `cloud_resume.max_tries`, kept within [`CLOUD_RESUME_TRIES_FLOOR`] and
-/// [`CLOUD_RESUME_TRIES_CEILING`], or [`CLOUD_RESUME_TRIES`] when the key is missing or is not a
-/// whole number (said in the log, naming the key: the run goes on with the default rather than
-/// failing on it).
-pub(crate) fn cloud_resume_max_tries(params: &Value) -> u64 {
-    let Some(value) = params.get("cloud_resume").and_then(|c| c.get("max_tries")) else {
-        return CLOUD_RESUME_TRIES;
-    };
-    match value.as_u64() {
-        Some(n) => n.clamp(CLOUD_RESUME_TRIES_FLOOR, CLOUD_RESUME_TRIES_CEILING),
-        None => {
-            tracing::warn!(
-                key = "cloud_resume.max_tries",
-                "not a whole number: the default is used"
-            );
-            CLOUD_RESUME_TRIES
-        }
-    }
 }
 
 /// Internal keys stored at the top level of `workflows.outputs`; a dynamic playbook id matching
@@ -7850,9 +7826,8 @@ impl Workflows {
 
     /// Waits before asking again to resume `run_id` ([`cloud_backoff_ms`]): the run stays
     /// bound, so the next drive tries the resume again instead of starting a fresh run. A try
-    /// the cell could not answer (`cell`) counts: past the flow's
-    /// [`cloud_resume_max_tries`] in a row the person is asked instead
-    /// ([`RESUME_TRIES_SPENT`]), and the run stays bound for them.
+    /// the cell could not answer (`cell`) counts: after [`CLOUD_RESUME_TRIES`] in a row the
+    /// person is asked instead ([`RESUME_TRIES_SPENT`]), and the run stays bound for them.
     fn cloud_resume_later(
         &self,
         wf: &WorkflowRow,
@@ -7885,7 +7860,7 @@ impl Workflows {
             }),
             None,
         )?;
-        if cell && cell_tries >= cloud_resume_max_tries(&latest.params) {
+        if cell && cell_tries >= CLOUD_RESUME_TRIES {
             return Ok(Step::CloudEscalated {
                 run_id: run_id.to_owned(),
                 reason: Some(RESUME_TRIES_SPENT.to_owned()),
@@ -8315,6 +8290,11 @@ impl Workflows {
                         // The try that drives it says what became of it.
                         Ok(crate::service::CloudResume::AlreadyDriven) => return Ok(Step::Stale),
                         Ok(crate::service::CloudResume::NotResumable) => None,
+                        // Its own ending (completed, escalated) is read next, as any run's.
+                        Ok(crate::service::CloudResume::Finished) => {
+                            self.cloud_resume_answered(wf, playbook)?;
+                            None
+                        }
                         Ok(crate::service::CloudResume::Escalated { reason }) => {
                             return Ok(Step::CloudEscalated {
                                 run_id: id,

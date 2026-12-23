@@ -1197,3 +1197,93 @@ async fn a_waiting_run_the_cell_lost_and_cannot_say_is_escalated() {
     assert_eq!(mock.count("/v1/workflows/start"), 1, "no fresh run");
     svc.shutdown(Duration::from_secs(1)).await;
 }
+
+// ── tamma #874 (engine 21): a resume of a finished run answers with how it ended ────────────
+
+/// A run stopped at its step, with Tamma's own counting executor.
+async fn stopped_at_step(dir: &std::path::Path, mock: &MockBrain) -> (BrainService, String) {
+    let stopped = Arc::new(Counting {
+        stop_first: 1,
+        ..Default::default()
+    });
+    let svc = paid(dir, mock, stopped).await;
+    let started = svc
+        .run_start(start_params("provider_turn.v1"))
+        .await
+        .unwrap();
+    let run = started["run_id"].as_str().unwrap().to_owned();
+    until("the stop left the run", || {
+        status(&svc, &run)["status"] == "interrupted"
+    })
+    .await;
+    (svc, run)
+}
+
+/// A run that completed on the cell while Tamma was stopped ends here as completed, whether
+/// or not the cell says it ended it itself: nothing goes on, nothing is made again, and no
+/// fresh run starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_the_cell_finished_while_tamma_was_stopped_ends_here_as_it_ended() {
+    for by_cell in [false, true] {
+        let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+        mock.answer_resumes_with_endings(by_cell);
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, run) = stopped_at_step(dir.path(), &mock).await;
+        mock.complete_run(&run);
+
+        let exec = Arc::new(Counting::default());
+        assert_eq!(
+            svc.resume_run(&run, exec.clone()).await.unwrap(),
+            ResumeOutcome::Finished,
+            "ended_by_cell {by_cell}"
+        );
+        until("the run completed", || {
+            status(&svc, &run)["status"] == "completed"
+        })
+        .await;
+        let st = status(&svc, &run);
+        assert!(st["last_error_code"].is_null(), "no failure of Tamma's");
+        assert_eq!(exec.resumed.load(Ordering::SeqCst), 0, "nothing comes back");
+        assert_eq!(exec.ran.load(Ordering::SeqCst), 0, "no step runs");
+        assert_eq!(mock.resumes(&run), 0, "the cell changed nothing");
+        assert_eq!(mock.count("/v1/workflows/start"), 1, "no fresh run");
+        svc.shutdown(Duration::from_secs(1)).await;
+    }
+}
+
+/// A run the cell halted while Tamma was stopped, answered with its halt, ends here halted
+/// with the cell's code: never as a failure of Tamma's, and with or without `ended_by_cell`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_the_cell_halted_while_tamma_was_stopped_ends_with_the_cells_code() {
+    for by_cell in [false, true] {
+        let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+        mock.answer_resumes_with_endings(by_cell);
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, run) = stopped_at_step(dir.path(), &mock).await;
+        mock.expire_run(&run);
+        let events_before = mock.count("/v1/workflows/events");
+
+        let exec = Arc::new(Counting::default());
+        assert_eq!(
+            svc.resume_run(&run, exec.clone()).await.unwrap(),
+            ResumeOutcome::Ended(HaltCode::RunExpired),
+            "ended_by_cell {by_cell}"
+        );
+        until("the run halted", || {
+            status(&svc, &run)["status"] == "halted"
+        })
+        .await;
+        let st = status(&svc, &run);
+        assert_eq!(st["escalation_code"], "run_expired");
+        assert!(st["last_error_code"].is_null(), "no failure of Tamma's");
+        assert_eq!(exec.resumed.load(Ordering::SeqCst), 0, "nothing comes back");
+        assert_eq!(exec.ran.load(Ordering::SeqCst), 0, "no step runs");
+        assert_eq!(
+            mock.count("/v1/workflows/events"),
+            events_before,
+            "the resume's own answer says how it ended"
+        );
+        assert_eq!(mock.count("/v1/workflows/start"), 1, "no fresh run");
+        svc.shutdown(Duration::from_secs(1)).await;
+    }
+}

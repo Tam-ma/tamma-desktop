@@ -1894,10 +1894,19 @@ impl BrainService {
                 return Err(e);
             }
         };
+        // A run the cell had already ended (engine 21 answers a resume with its ending, tamma
+        // #874) ends here the same way, and does not go on.
+        let finished = matches!(
+            decision,
+            Decision::Halt(_)
+                | Decision::Complete(_)
+                | Decision::NotDelivered(_)
+                | Decision::Escalate(_)
+        );
         // What the run had reached on this computer comes back before it goes on: a run the
         // cell ended needs none of it (nothing is made again, nothing is said about it). What
         // cannot be read is never gone on without: the run waits to be tried again.
-        if !matches!(decision, Decision::Halt(_)) {
+        if !finished {
             if let Err(e) = exec.resuming(run_id) {
                 tracing::warn!(
                     run_id,
@@ -1963,6 +1972,7 @@ impl BrainService {
         tracing::info!(run_id, "brain run picked up again after a restart");
         Ok(match ended {
             Some(code) => ResumeOutcome::Ended(code),
+            None if finished => ResumeOutcome::Finished,
             None => ResumeOutcome::Resumed,
         })
     }
@@ -2062,12 +2072,17 @@ impl BrainService {
             client_request_id: None,
         };
         match client.respond(&req).await {
-            Ok(resp) => Ok(Pick::Go {
-                client: Box::new(client.clone()),
-                token: resp.run_token,
-                decision: Box::new(resp.decision),
-                listed: false,
-            }),
+            Ok(resp) => {
+                if resp.ended_by_cell {
+                    tracing::info!("the cell had ended the brain run itself");
+                }
+                Ok(Pick::Go {
+                    client: Box::new(client.clone()),
+                    token: resp.run_token,
+                    decision: Box::new(resp.decision),
+                    listed: false,
+                })
+            }
             Err(e) => {
                 tracing::info!(
                     error_code = %e.stable_code(),
@@ -2574,6 +2589,10 @@ pub enum ResumeOutcome {
     /// Nothing tells where the run stopped (the cell lost its history, code
     /// [`HISTORY_INCOMPLETE`]): it is neither redone nor skipped, and the person is asked.
     Escalated(&'static str),
+    /// The cell had finished it while Tamma was stopped (engine 21 answers a resume with the
+    /// ending: completed, not delivered or escalated): it ends here the same way, and nothing
+    /// says it went on.
+    Finished,
     /// The cell had ended it while Tamma was stopped (its question or its time ran out): it
     /// ends here the same way.
     Ended(HaltCode),

@@ -229,6 +229,9 @@ struct State {
     waits_without_deadline: bool,
     /// The seat is on Tamma AI Lite (see [`MockBrain::lite`]).
     lite: bool,
+    /// Engine 21: a resume of a finished run answers with its ending, with `ended_by_cell`
+    /// when this is `Some(true)` (see [`MockBrain::answer_resumes_with_endings`]).
+    endings_on_resume: Option<bool>,
     /// Live runs `/workflows/active` leaves out (see [`MockBrain::unlist`]).
     unlisted: HashSet<String>,
     /// How far the test moved the Lite clock past the real one.
@@ -744,6 +747,28 @@ impl MockBrain {
             if let Some(r) = s.runs.get_mut(run_id) {
                 r.events.clear();
                 r.history_incomplete = true;
+            }
+        }
+    }
+
+    /// The cell is on engine 21 (tamma #874): a resume of a finished run answers `200` with
+    /// how it ended instead of `409 instance_finished`, marked `ended_by_cell` when `by_cell`.
+    pub fn answer_resumes_with_endings(&self, by_cell: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            s.endings_on_resume = Some(by_cell);
+        }
+    }
+
+    /// `run_id` completes on the cell now, as a receipt Tamma sent before it stopped would
+    /// have completed it: it is listed no more.
+    pub fn complete_run(&self, run_id: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(r) = s.runs.get_mut(run_id) {
+                r.waiting = None;
+                r.event(json!({"kind": "run.finished", "outcome": "completed"}));
+                r.current = Some(json!({"kind": "complete", "body": {
+                    "run_id": run_id, "steps_executed": 1,
+                    "receipt_chain_hash": "c".repeat(64)}}));
             }
         }
     }
@@ -3196,6 +3221,7 @@ fn resume(st: &mut State, body: &Value) -> (u16, Value) {
     else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
+    let endings = st.endings_on_resume;
     let Some(r) = st.runs.get_mut(&run_id) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
@@ -3203,6 +3229,15 @@ fn resume(st: &mut State, body: &Value) -> (u16, Value) {
         return err(409, ErrorCode::Conflict, "run is awaiting a human answer");
     }
     let Some(current) = r.current.clone().filter(|d| !is_terminal_decision(d)) else {
+        // Engine 21 says how it ended, changes nothing, and can be asked again.
+        if let (Some(by_cell), Some(ending)) = (endings, r.current.clone()) {
+            let mut out = json!({"protocol_version": PROTOCOL_VERSION,
+                                 "run_token": req.run_token, "decision": ending});
+            if by_cell {
+                out["ended_by_cell"] = json!(true);
+            }
+            return (200, out);
+        }
         return err(409, ErrorCode::InstanceFinished, "run finished");
     };
     let reason = match req.resume_state {
