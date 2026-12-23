@@ -126,8 +126,9 @@ impl BrainRequirements {
     }
 }
 
-/// The context a server run starts with, for the work it hands off to (`desktop-issue-cycle`).
-pub(crate) fn handoff_context(service: &BrainService, ctx: &RunContext) -> Option<WireContext> {
+/// The wire context a Tamma AI start sends, with this computer's device id: a chat start's
+/// thread context, or the one the work it hands off to (`desktop-issue-cycle`) continues.
+pub(crate) fn start_context(service: &BrainService, ctx: &RunContext) -> Option<WireContext> {
     let origin = match ctx.origin.as_str() {
         "chat" => RunOrigin::Chat,
         "issue" => RunOrigin::Issue,

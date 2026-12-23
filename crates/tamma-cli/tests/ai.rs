@@ -412,6 +412,33 @@ async fn tamma_ai_free_and_paid_flows() {
     assert_eq!(v["command"], "ai.run.start");
     assert_eq!(v["status"], "completed", "{v}");
     assert_eq!(v["children"].as_array().unwrap().len(), 2);
+    // `tamma ai run start` names no thread: v2, every capability and a context of its own,
+    // opaque ids only (#1087).
+    let starts: Vec<Value> = mock
+        .requests()
+        .into_iter()
+        .filter(|(p, _)| p.ends_with("/workflows/start"))
+        .map(|(_, b)| b)
+        .collect();
+    let cli_start = starts.last().expect("the CLI start");
+    assert!(
+        cli_start["protocol_version"] == "v2",
+        "the CLI start is not v2"
+    );
+    assert!(
+        cli_start["capabilities"]
+            == serde_json::to_value(tamma_brain_client::protocol::START_CAPABILITIES).unwrap(),
+        "the CLI start does not declare every capability"
+    );
+    let ctx: tamma_brain_client::protocol::RunContext =
+        serde_json::from_value(cli_start["run_context"].clone()).expect("a run_context");
+    assert!(ctx.is_bounded(), "the run context is not bounded");
+    assert!(ctx.origin == tamma_brain_client::protocol::RunOrigin::Issue);
+    let wire = cli_start["run_context"].to_string();
+    assert!(
+        !wire.contains('/') && !wire.contains('\\') && !wire.contains("project"),
+        "the run context holds a path or a folder name"
+    );
     assert!(!v.to_string().contains(MARKER));
     let run_id = v["run_id"].as_str().unwrap().to_owned();
 

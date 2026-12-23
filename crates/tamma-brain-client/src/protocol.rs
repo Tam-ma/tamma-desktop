@@ -491,14 +491,15 @@ pub struct StartRunRequest {
     pub issue: IssueContext,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<String>,
-    /// `"v2"` for workflows that need it (`desktop-requirements`, `desktop-issue-cycle`).
+    /// `"v2"`: every start this client sends is v2 (with a `run_context` and
+    /// [`START_CAPABILITIES`] on a playbook start).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_version: Option<String>,
     /// Where the run comes from on this computer: opaque ids only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,
-    /// What this client can do beyond its protocol version (Tamma #732, #745). A v2 start
-    /// declares [`CAPABILITY_FILE_ISSUE`]; the cell ignores values it does not know.
+    /// What this client can do beyond its protocol version (Tamma #732, #745): a playbook start
+    /// declares [`START_CAPABILITIES`]; the cell ignores values it does not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
     /// This run fixes an issue another run filed with `when: fix_next` (Tamma #745). Sent with
@@ -564,23 +565,25 @@ pub const MAX_STAGE_PROMPT_TOTAL_BYTES: usize = 131_072;
 pub const HEADER_CLIENT_CAPABILITIES: &str =
     "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts";
 
-/// The capabilities a v2 start body declares: `file_issue`, `optional_max_turns`,
-/// `reads_stages`, `for_each`, `calls_and_fill`, `seats`, and `stage_prompts` on v2 runs only
-/// (a v1 start body never sends the v2 `capabilities` field so strict v1-only servers still
-/// accept it; every start also advertises [`HEADER_CLIENT_CAPABILITIES`] via
-/// [`CLIENT_CAPABILITIES_HEADER`]).
-pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
-    (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| {
-        vec![
-            CAPABILITY_FILE_ISSUE.to_owned(),
-            CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
-            CAPABILITY_READS_STAGES.to_owned(),
-            CAPABILITY_FOR_EACH.to_owned(),
-            CAPABILITY_CALLS_AND_FILL.to_owned(),
-            CAPABILITY_SEATS.to_owned(),
-            CAPABILITY_STAGE_PROMPTS.to_owned(),
-        ]
-    })
+/// The capabilities every start body declares (every start is v2): `file_issue`,
+/// `optional_max_turns`, `reads_stages`, `for_each`, `calls_and_fill`, `seats` and
+/// `stage_prompts`. Both engines take the same list: Lite refuses none of them and ignores a
+/// value it does not know (tamma-brain `merge_header_capabilities_all`, `new_run_allowed`).
+/// Every start also advertises [`HEADER_CLIENT_CAPABILITIES`] via
+/// [`CLIENT_CAPABILITIES_HEADER`].
+pub const START_CAPABILITIES: [&str; 7] = [
+    CAPABILITY_FILE_ISSUE,
+    CAPABILITY_OPTIONAL_MAX_TURNS,
+    CAPABILITY_READS_STAGES,
+    CAPABILITY_FOR_EACH,
+    CAPABILITY_CALLS_AND_FILL,
+    CAPABILITY_SEATS,
+    CAPABILITY_STAGE_PROMPTS,
+];
+
+/// [`START_CAPABILITIES`] as the start body's `capabilities` field.
+pub fn start_capabilities() -> Vec<String> {
+    START_CAPABILITIES.iter().map(|c| (*c).to_owned()).collect()
 }
 
 /// A start's link to the run whose deferred issue it fixes.
@@ -3489,10 +3492,10 @@ mod tests {
     }
 
     #[test]
-    fn a_v2_start_declares_file_issue_and_a_v1_start_does_not() {
+    fn every_start_declares_file_issue() {
         assert_eq!(
-            capabilities_for(Some(PROTOCOL_VERSION_V2)),
-            Some(vec![
+            start_capabilities(),
+            vec![
                 "file_issue".to_owned(),
                 CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
                 CAPABILITY_READS_STAGES.to_owned(),
@@ -3500,10 +3503,8 @@ mod tests {
                 CAPABILITY_CALLS_AND_FILL.to_owned(),
                 CAPABILITY_SEATS.to_owned(),
                 CAPABILITY_STAGE_PROMPTS.to_owned(),
-            ])
+            ]
         );
-        assert_eq!(capabilities_for(Some("v1")), None);
-        assert_eq!(capabilities_for(None), None);
         let req = crate::devruns::start_request(
             crate::devruns::DESKTOP_CODING_WORKFLOW_ID,
             RunContext {

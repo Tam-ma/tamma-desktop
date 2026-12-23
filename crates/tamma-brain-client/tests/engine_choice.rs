@@ -836,8 +836,13 @@ async fn plain_full_and_lite_starts_including_chat_advertise_optional_max_turns_
             start_requests.iter().zip(start_headers.iter()).enumerate()
         {
             assert!(
-                body.get("protocol_version").is_none() && body.get("capabilities").is_none(),
-                "plain start #{idx} on {start_path} keeps v1-compatible start body: {body}"
+                body["protocol_version"] == PROTOCOL_VERSION_V2
+                    && body["capabilities"]
+                        == serde_json::to_value(tamma_brain_client::protocol::START_CAPABILITIES)
+                            .unwrap()
+                    && body["run_context"]["device_id"].is_string()
+                    && body["run_context"]["thread_id"].is_string(),
+                "plain start #{idx} on {start_path} is not v2 with a run context and every capability"
             );
             assert_eq!(
                 headers.get(PROTOCOL_VERSION_HEADER).map(String::as_str),

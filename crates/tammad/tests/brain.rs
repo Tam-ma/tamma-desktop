@@ -240,6 +240,39 @@ impl Progress {
 
 /// One daemon call in a wait, bounded by [`WAIT`]: `Client::call` has no timeout of its own,
 /// so a call the daemon never answers would otherwise hang the test.
+/// Every start body is v2 with every capability and a run context of bounded opaque ids: no
+/// path separator, no folder or project name (#1087).
+fn assert_v2_start(mock: &MockBrain, names: &[&str]) -> Vec<Value> {
+    let bodies: Vec<Value> = mock
+        .requests()
+        .into_iter()
+        .filter(|(p, _)| p.ends_with("/workflows/start"))
+        .map(|(_, b)| b)
+        .collect();
+    assert!(!bodies.is_empty(), "no start was sent");
+    for body in &bodies {
+        assert!(body["protocol_version"] == "v2", "the start is not v2");
+        assert!(
+            body["capabilities"]
+                == serde_json::to_value(tamma_brain_client::protocol::START_CAPABILITIES).unwrap(),
+            "the start does not declare every capability"
+        );
+        let ctx: tamma_brain_client::protocol::RunContext =
+            serde_json::from_value(body["run_context"].clone())
+                .expect("the start has a run_context");
+        assert!(ctx.is_bounded(), "the run context is not bounded");
+        let wire = body["run_context"].to_string();
+        assert!(
+            !wire.contains('/') && !wire.contains('\\'),
+            "the run context holds a path"
+        );
+        for (i, name) in names.iter().enumerate() {
+            assert!(!wire.contains(name), "name #{i} is in the run context");
+        }
+    }
+    bodies
+}
+
 async fn bounded<T>(call: impl std::future::Future<Output = T>) -> Option<T> {
     tokio::time::timeout(WAIT, call).await.ok()
 }
@@ -411,6 +444,18 @@ async fn a_paid_seat_that_chose_lite_records_the_engine_of_its_run() {
     assert_not_done_locally(&run);
     assert_eq!(mock.count("/v1/lite/workflows/start"), 1);
     assert_eq!(mock.count("/v1/workflows/start"), 0);
+    // `brain.run.start` names no thread: a context of its own, still on Lite.
+    let started = assert_v2_start(&mock, &[home.root.path().to_str().unwrap()]);
+    assert!(
+        started[0]["run_context"]["origin"] == "issue",
+        "not origin issue"
+    );
+    assert!(
+        started[0]["run_context"]["thread_id"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("t-")),
+        "not a thread id of its own"
+    );
     wait_for_events(&mut c, "TAMMA_AI.RUN.ENGINE").await;
     let mut events = Vec::new();
     let mut after = json!("0");
@@ -1090,7 +1135,7 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_approval_starts_a_cloud_playbook_in_the_project_dock() {
     use tamma_workflows::ports::{ChatReply, ToolCall};
-    let (_home, d, mut c, mock, model) = chat_fixture(&ScriptedFactory::new()).await;
+    let (home, d, mut c, mock, model) = chat_fixture(&ScriptedFactory::new()).await;
     model.push(ChatReply {
         models: Default::default(),
         text: String::new(), provider_instance_id: None, output_tokens: 1,
@@ -1129,6 +1174,20 @@ async fn chat_approval_starts_a_cloud_playbook_in_the_project_dock() {
         run["workflow_id"]
     );
     assert_eq!(mock.count("/v1/workflows/start"), 1);
+    // A chat start sends its thread's context: salted ids, never the project or its folder.
+    let started = assert_v2_start(&mock, &["shop", home.root.path().to_str().unwrap()]);
+    let ctx = &started[0]["run_context"];
+    assert!(ctx["origin"] == "chat", "not origin chat");
+    for (field, prefix) in [
+        ("thread_id", "t-"),
+        ("project_id", "p-"),
+        ("request_id", "r-"),
+    ] {
+        assert!(
+            ctx[field].as_str().is_some_and(|v| v.starts_with(prefix)),
+            "{field} is not a salted id"
+        );
+    }
     let events = all_events(&mut c).await;
     assert!(events.contains("SUBTHREAD.SPAWN.RECORDED"));
     assert!(events.contains("SUBTHREAD.STATUS.CHANGED"));

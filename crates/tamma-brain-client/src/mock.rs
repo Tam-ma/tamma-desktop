@@ -15,9 +15,10 @@
 //! `workflow_id = "provider_turn.v1"` gets one step carrying a single restricted
 //! `ProviderTurn { allowed_tools: ["read"], max_turns: 3 }` and then `complete`.
 //!
-//! The start body is checked like a v1-only server (unknown fields, `protocol_version` among
-//! them, are refused); v2 is negotiated with the `x-tamma-protocol-version: v2` header, which
-//! [`MockBrain::set_v1_only`] makes the mock ignore.
+//! The start body is checked like a strict server (unknown fields are refused); v2 is taken
+//! from the body's `protocol_version` or the `x-tamma-protocol-version: v2` header. A workflow
+//! given [`MockBrain::set_required_capabilities`] is refused like a cell refuses it
+//! (`422 client_update_required`) unless the start body's `capabilities` declare them all.
 //!
 //! `workflow_id = "await-human.v1"` started with v2: `plan` → an
 //! `await_human` question (`wait_id = "wait-1"`, options `approve` / `reject`) → after
@@ -168,11 +169,15 @@ struct State {
     request_bodies: Vec<Value>,
     request_paths: Vec<String>,
     request_headers: Vec<HashMap<String, String>>,
+    /// Every answer of the workflow API, as `(path, JSON body)`.
+    responses: Vec<(String, Value)>,
     playbooks: HashMap<String, VecDeque<StepDirective>>,
     /// Scripted waits per playbook (see [`MockBrain::set_playbook_waits`]).
     playbook_waits: HashMap<String, Vec<(String, AwaitHumanDirective)>>,
     routes: HashMap<String, PlaybookRoutes>,
-    v1_only: bool,
+    /// Capabilities a start body must declare per workflow (see
+    /// [`MockBrain::set_required_capabilities`]).
+    required_capabilities: HashMap<String, Vec<String>>,
     gh: GhMock,
     /// `desktop-requirements` runs (see [`requirements_next`]).
     req_runs: HashMap<String, ReqRun>,
@@ -452,6 +457,14 @@ impl MockBrain {
             .unwrap_or_default()
     }
 
+    /// Every answer the workflow API gave, as `(path, JSON body)`.
+    pub fn responses(&self) -> Vec<(String, Value)> {
+        self.state
+            .lock()
+            .map(|s| s.responses.clone())
+            .unwrap_or_default()
+    }
+
     /// Workflow API requests as `(path, JSON body)`, excluding authentication headers.
     pub fn requests(&self) -> Vec<(String, Value)> {
         self.state
@@ -526,10 +539,14 @@ impl MockBrain {
             .unwrap_or_default()
     }
 
-    /// Behave like a Brain before protocol v2: the version header is ignored.
-    pub fn set_v1_only(&self) {
+    /// Refuse a start of `workflow_id` (`422 client_update_required`, as a cell does) unless its
+    /// body's `capabilities` declare every one of `capabilities`.
+    pub fn set_required_capabilities(&self, workflow_id: &str, capabilities: &[&str]) {
         if let Ok(mut s) = self.state.lock() {
-            s.v1_only = true;
+            s.required_capabilities.insert(
+                workflow_id.to_owned(),
+                capabilities.iter().map(|c| (*c).to_owned()).collect(),
+            );
         }
     }
 
@@ -883,6 +900,9 @@ fn handle_with_headers(ctx: &Ctx, req: &Request) -> (u16, Value, Option<String>)
         return (200, value, Some(etag));
     }
     let (status, body) = handle(ctx, req);
+    if let Ok(mut st) = ctx.state.lock() {
+        st.responses.push((req.path.clone(), body.clone()));
+    }
     (status, body, None)
 }
 
@@ -1392,22 +1412,18 @@ fn start_inputs_refused(inputs: Option<&Value>) -> Option<(u16, Value)> {
 }
 
 fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value) {
-    // A v2 server takes `protocol_version` and `run_context` in the body; a v1-only one
-    // refuses every field it does not know.
-    let allowed: &[&str] = if st.v1_only {
-        &["workflow_id", "issue", "client_request_id"]
-    } else {
-        &[
-            "workflow_id",
-            "issue",
-            "client_request_id",
-            "protocol_version",
-            "run_context",
-            "capabilities",
-            "follow_up_of",
-            "inputs",
-        ]
-    };
+    // A v2 server takes `protocol_version` and `run_context` in the body and refuses every
+    // field it does not know.
+    let allowed: &[&str] = &[
+        "workflow_id",
+        "issue",
+        "client_request_id",
+        "protocol_version",
+        "run_context",
+        "capabilities",
+        "follow_up_of",
+        "inputs",
+    ];
     if body
         .as_object()
         .is_some_and(|o| o.keys().any(|k| !allowed.contains(&k.as_str())))
@@ -1420,6 +1436,19 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
     let Some(workflow) = body["workflow_id"].as_str() else {
         return err(400, ErrorCode::BadRequest, "workflow_id");
     };
+    if let Some(required) = st.required_capabilities.get(workflow) {
+        let declared = body["capabilities"].as_array();
+        if !required
+            .iter()
+            .all(|c| declared.is_some_and(|d| d.iter().any(|v| v == c.as_str())))
+        {
+            return err(
+                422,
+                ErrorCode::ClientUpdateRequired,
+                "client_update_required",
+            );
+        }
+    }
     if st.idempotent_start_replay {
         if let Some(cid) = body["client_request_id"].as_str().filter(|s| !s.is_empty()) {
             if let Some(prev) = st.start_responses_by_client_request_id.get(cid) {
@@ -1437,8 +1466,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
     if crate::devruns::is_dev_workflow(workflow) {
         return dev_start(ctx, st, body, workflow, v2_body);
     }
-    let asked_v2 = asked_v2 || v2_body;
-    let protocol_v2 = asked_v2 && !st.v1_only;
+    let protocol_v2 = asked_v2 || v2_body;
     st.next_run += 1;
     let run_id = format!("run-{}", st.next_run);
     let child_human = match workflow {

@@ -1715,15 +1715,19 @@ async fn await_human_pauses_the_run_and_the_answer_resumes_it() {
         0
     );
 
-    // The start asked for protocol v2 in a header, never in the body (a v1-only server refuses
-    // unknown body fields); respond carried the ids, the choice and the answer.
+    // The start asked for protocol v2 in its body, with a run context; respond carried the
+    // ids, the choice and the answer.
     let requests = mock.requests();
     let start = &requests
         .iter()
         .find(|(p, _)| p == "/v1/workflows/start")
         .unwrap()
         .1;
-    assert!(start.get("protocol_version").is_none(), "{start}");
+    assert!(start["protocol_version"] == "v2", "the start is not v2");
+    assert!(
+        start.get("run_context").is_some(),
+        "the start has no run_context"
+    );
     let responds: Vec<_> = requests
         .iter()
         .filter(|(p, _)| p == "/v1/workflows/respond")
@@ -2109,27 +2113,6 @@ async fn v2_requests_and_events_never_carry_paths_names_or_emails() {
     assert_eq!(with_action[0]["action_outcome"], "done");
     assert!(!events.to_string().contains(user));
     assert!(!events.to_string().contains(EMAIL));
-}
-
-/// A v1-only server never saw the v2 header: the same workflow runs straight through without
-/// a question, and the start body carries nothing a strict v1 server would refuse.
-#[tokio::test]
-async fn a_v1_only_server_runs_the_workflow_without_waits() {
-    let fixture = "h.e30.s";
-    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
-    mock.set_v1_only();
-    let dir = tempfile::tempdir().unwrap();
-    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
-    let v = svc
-        .run_start(start_params("await-human.v1", true))
-        .await
-        .unwrap();
-    assert_eq!(v["status"], "completed", "{v}");
-    assert_eq!(mock.count("/v1/workflows/respond"), 0);
-    assert_eq!(
-        svc.run_pending(RunPendingParams::default()).unwrap()["count"],
-        0
-    );
 }
 
 /// A child run's question that nobody answers fails the child (and so the parent): the child

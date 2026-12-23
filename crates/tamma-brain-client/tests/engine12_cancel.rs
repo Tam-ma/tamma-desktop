@@ -13,7 +13,7 @@ use tamma_brain_client::driver::{
     CallOutcome, ExactCallExecutor, RemoteRunDriver, RetryPolicy, StepContext,
 };
 use tamma_brain_client::protocol::{
-    capabilities_for, ExactCall, IssueContext, ModelTier, Role, StartRunRequest, StepDirective,
+    start_capabilities, ExactCall, IssueContext, ModelTier, Role, StartRunRequest, StepDirective,
     PROTOCOL_VERSION_V2,
 };
 use tamma_brain_client::store::{status, BrainStore};
@@ -256,7 +256,7 @@ async fn cancelled_halt_propagates_as_cancelled_across_child_and_parent_while_ot
         client_request_id: Some("req-cancel-1".into()),
         protocol_version: Some(PROTOCOL_VERSION_V2.into()),
         run_context: None,
-        capabilities: capabilities_for(Some(PROTOCOL_VERSION_V2)),
+        capabilities: Some(start_capabilities()),
         follow_up_of: None,
         client_facts: None,
         inputs: BTreeMap::new(),
@@ -462,7 +462,7 @@ async fn trailing_tracker_file_issue_after_calls_preserve_done_and_denied_action
             client_request_id: Some(format!("req-trailing-{deny}")),
             protocol_version: Some(PROTOCOL_VERSION_V2.into()),
             run_context: None,
-            capabilities: capabilities_for(Some(PROTOCOL_VERSION_V2)),
+            capabilities: Some(start_capabilities()),
             follow_up_of: None,
             client_facts: None,
             inputs: BTreeMap::new(),

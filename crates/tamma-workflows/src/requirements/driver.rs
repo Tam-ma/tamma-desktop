@@ -1052,6 +1052,22 @@ impl Workflows {
         })
     }
 
+    /// The run context a Tamma AI start of `work` from its chat thread sends: the work's flow
+    /// thread, project and id as salted one-way ids (`t-…`, `p-…`, `r-…`), never a path or a
+    /// name (`device_id` is filled in by the backend).
+    pub fn cloud_run_context(&self, work: &WorkflowRow) -> Result<RunContext> {
+        self.read(|c| {
+            let salt = salt(c)?;
+            Ok(RunContext {
+                device_id: "local".into(),
+                thread_id: wire_id(&salt, "t", work.flow_thread_id()),
+                project_id: Some(wire_id(&salt, "p", &work.project_id)),
+                request_id: Some(wire_id(&salt, "r", &work.workflow_id)),
+                origin: "chat".into(),
+            })
+        })
+    }
+
     /// Where a work run's requirements came from: its thread, request and origin. The run that
     /// follows (a debug or coding run) starts with them, so the server sees the same run
     /// context. `None` when the work gathered no requirements.
