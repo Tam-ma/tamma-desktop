@@ -170,8 +170,15 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
     } else {
         String::new()
     };
+    // The person's own answers are passed on only where their chat reply may answer (#1113's
+    // contract): a card-only wait names no chat reply at all.
+    let persons_answers = if in_chat.is_empty() {
+        ""
+    } else {
+        "; answers [{question_id, answer}] only for the person's own words, passed on with person_message_id"
+    };
     text.push_str(&format!(
-        "\nAnswer it yourself with workflow.answer (workflow_id {wf_id}, choice one of [{options}], and assumptions [{{about, chose, keeps_existing, why, ask_id, changes}}] for each choice you make (with an answer or a change, never with approve), with ask_id set to the open question it answers and keeps_existing false when it changes what the system does today, or note with your guidance; answers [{{question_id, answer}}] only for the person's own words, passed on with person_message_id) whenever the request, the run's documents or your own knowledge settle it; the run goes on at once. When answering any detail the person did not specify, never invent extra blocking or rejection rules that narrow an explicit rule or rejection list in the original request. Only when a decision is genuinely the person's (a product choice only they can make), {in_chat}give them the card with workflow.ask_person (workflow_id {wf_id}). Never tell the person to answer a card for you.",
+        "\nAnswer it yourself with workflow.answer (workflow_id {wf_id}, choice one of [{options}], and assumptions [{{about, chose, keeps_existing, why, ask_id, changes}}] for each choice you make (with an answer or a change, never with approve), with ask_id set to the open question it answers and keeps_existing false when it changes what the system does today, or note with your guidance{persons_answers}) whenever the request, the run's documents or your own knowledge settle it; the run goes on at once. When answering any detail the person did not specify, never invent extra blocking or rejection rules that narrow an explicit rule or rejection list in the original request. Only when a decision is genuinely the person's (a product choice only they can make), {in_chat}give them the card with workflow.ask_person (workflow_id {wf_id}). Never tell the person to answer a card for you.",
         wf_id = wf.workflow_id,
         options = ask.options.join(", ")
     ));
