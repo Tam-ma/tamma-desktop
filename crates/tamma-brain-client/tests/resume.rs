@@ -244,9 +244,15 @@ async fn a_hard_stop_leaves_a_live_run_that_goes_on_after_the_restart() {
         ..Default::default()
     });
     let svc = paid(dir.path(), &mock, stopped).await;
-    let started = svc.run_start(start_params("provider_turn.v1")).await.unwrap();
+    let started = svc
+        .run_start(start_params("provider_turn.v1"))
+        .await
+        .unwrap();
     let run = started["run_id"].as_str().unwrap().to_owned();
-    until("the step stopped", || status(&svc, &run)["status"] == "interrupted").await;
+    until("the step stopped", || {
+        status(&svc, &run)["status"] == "interrupted"
+    })
+    .await;
     drop(svc);
     // What a killed process leaves: the row still says the run is running, with no code.
     let db = rusqlite::Connection::open(dir.path().join("brain/brain.sqlite")).unwrap();
@@ -258,13 +264,20 @@ async fn a_hard_stop_leaves_a_live_run_that_goes_on_after_the_restart() {
     drop(db);
 
     let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
-    assert_eq!(status(&svc, &run)["status"], "interrupted", "marked at the start");
+    assert_eq!(
+        status(&svc, &run)["status"],
+        "interrupted",
+        "marked at the start"
+    );
     let exec = Arc::new(Counting::default());
     assert_eq!(
         svc.resume_run(&run, exec.clone()).await.unwrap(),
         ResumeOutcome::Resumed
     );
-    until("the run finished", || status(&svc, &run)["status"] == "completed").await;
+    until("the run finished", || {
+        status(&svc, &run)["status"] == "completed"
+    })
+    .await;
     assert_eq!(exec.ran.load(Ordering::SeqCst), 1);
     assert_eq!(mock.resumes(&run), 1);
     assert_eq!(mock.count("/v1/workflows/start"), 1);
@@ -282,7 +295,7 @@ async fn a_run_that_ends_after_a_resume_carries_no_code_from_the_stop() {
         let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
         assert_eq!(
             status(&svc, &run)["last_error_code"],
-            tamma_brain_client::STOPPING,
+            "BRAIN.STOPPING",
             "the stop said so"
         );
         mock.end_on_answer(how);
@@ -332,7 +345,10 @@ async fn an_approval_shown_again_after_a_restart_can_only_be_declined() {
     svc.run_respond(respond(&run, &wait, "reject", "user"))
         .await
         .unwrap();
-    until("the run finished", || status(&svc, &run)["status"] == "completed").await;
+    until("the run finished", || {
+        status(&svc, &run)["status"] == "completed"
+    })
+    .await;
     svc.shutdown(Duration::from_secs(1)).await;
 }
 
@@ -384,10 +400,18 @@ async fn a_cancel_then_a_stop_leaves_the_run_cancelled_and_the_cell_gets_the_can
     until("the question", || !pending(&svc, &run).is_empty()).await;
     // The cell cannot take the cancel now.
     mock.inject("/v1/workflows/cancel", 503, ErrorCode::Unavailable);
-    let v = svc.run_cancel(RunIdParams { run_id: run.clone() }).unwrap();
+    let v = svc
+        .run_cancel(RunIdParams {
+            run_id: run.clone(),
+        })
+        .unwrap();
     assert_eq!(v["cancelled"], true);
     svc.shutdown(Duration::from_secs(5)).await;
-    assert_eq!(status(&svc, &run)["status"], "cancelled", "a cancel, not a stop");
+    assert_eq!(
+        status(&svc, &run)["status"],
+        "cancelled",
+        "a cancel, not a stop"
+    );
     drop(svc);
 
     let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
@@ -400,9 +424,17 @@ async fn a_cancel_then_a_stop_leaves_the_run_cancelled_and_the_cell_gets_the_can
     );
     let before = mock.count("/v1/workflows/cancel");
     svc.send_pending_cancels().await;
-    assert_eq!(mock.count("/v1/workflows/cancel"), before + 1, "sent at the start");
+    assert_eq!(
+        mock.count("/v1/workflows/cancel"),
+        before + 1,
+        "sent at the start"
+    );
     svc.send_pending_cancels().await;
-    assert_eq!(mock.count("/v1/workflows/cancel"), before + 1, "and only once");
+    assert_eq!(
+        mock.count("/v1/workflows/cancel"),
+        before + 1,
+        "and only once"
+    );
     assert_eq!(mock.resumes(&run), 0);
     svc.shutdown(Duration::from_secs(1)).await;
 }
@@ -415,9 +447,16 @@ async fn a_cancel_of_a_run_the_stop_left_ends_it_on_the_cell() {
     let dir = tempfile::tempdir().unwrap();
     let run = stopped_at_question(dir.path(), &mock).await;
     let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
-    let v = svc.run_cancel(RunIdParams { run_id: run.clone() }).unwrap();
+    let v = svc
+        .run_cancel(RunIdParams {
+            run_id: run.clone(),
+        })
+        .unwrap();
     assert_eq!(v["cancelled"], true, "a stopped run can be cancelled: {v}");
-    until("the cell got the cancel", || mock.count("/v1/workflows/cancel") == 1).await;
+    until("the cell got the cancel", || {
+        mock.count("/v1/workflows/cancel") == 1
+    })
+    .await;
     assert_eq!(status(&svc, &run)["status"], "cancelled");
     assert_eq!(
         svc.resume_run(&run, Arc::new(Counting::default()))
@@ -439,9 +478,15 @@ async fn a_cancel_after_a_resume_ends_the_run_on_the_cell() {
         .await
         .unwrap();
     until("the question again", || !pending(&svc, &run).is_empty()).await;
-    svc.run_cancel(RunIdParams { run_id: run.clone() }).unwrap();
+    svc.run_cancel(RunIdParams {
+        run_id: run.clone(),
+    })
+    .unwrap();
     until("cancelled", || status(&svc, &run)["status"] == "cancelled").await;
-    until("the cell got the cancel", || mock.count("/v1/workflows/cancel") == 1).await;
+    until("the cell got the cancel", || {
+        mock.count("/v1/workflows/cancel") == 1
+    })
+    .await;
     svc.shutdown(Duration::from_secs(1)).await;
 }
 
@@ -511,7 +556,10 @@ async fn a_question_with_no_deadline_shown_again_after_a_restart_still_needs_a_p
     svc.run_respond(respond(&run, &wait, "reject", "user"))
         .await
         .unwrap();
-    until("the run finished", || status(&svc, &run)["status"] == "completed").await;
+    until("the run finished", || {
+        status(&svc, &run)["status"] == "completed"
+    })
+    .await;
     svc.shutdown(Duration::from_secs(1)).await;
 }
 
@@ -557,7 +605,10 @@ async fn on_lite_a_restart_at_a_question_shows_the_same_wait_with_the_same_token
     svc.run_respond(respond(&run, &asked, "reject", "user"))
         .await
         .unwrap();
-    until("the run finished", || status(&svc, &run)["status"] == "completed").await;
+    until("the run finished", || {
+        status(&svc, &run)["status"] == "completed"
+    })
+    .await;
     svc.shutdown(Duration::from_secs(1)).await;
 }
 
@@ -608,6 +659,7 @@ async fn on_lite_a_wait_shown_again_keeps_its_binds_deadline_and_marks() {
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        prompt: None,
     };
     let option = |id: &str, orchestrator: bool| WaitOption {
         id: id.into(),
@@ -778,7 +830,10 @@ async fn a_run_left_out_of_the_open_list_goes_on_from_its_step() {
         svc.resume_run(&run, exec.clone()).await.unwrap(),
         ResumeOutcome::Resumed
     );
-    until("the run finished", || status(&svc, &run)["status"] == "completed").await;
+    until("the run finished", || {
+        status(&svc, &run)["status"] == "completed"
+    })
+    .await;
     assert_eq!(exec.ran.load(Ordering::SeqCst), 1, "the step ran once");
     assert_eq!(mock.resumes(&run), 1, "asked the run itself");
     assert_eq!(mock.count("/v1/workflows/start"), 1, "no fresh run");

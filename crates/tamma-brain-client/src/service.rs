@@ -38,8 +38,7 @@ use crate::oidc::{IssuerClient, IssuerVault};
 use crate::protocol::{
     limits, ActiveWait, AnsweredBy, AutonomyLevel, AwaitHumanDirective, Decision, ErrorCode,
     EvaluateKind, EvaluateRequest, HaltCode, HaltReason, HumanWaitKind, IssueContext, RunEvent,
-    RunEventsRequest,
-    SeatTier, StartRunRequest, WaitingFor, WorkflowCatalogResponse,
+    RunEventsRequest, SeatTier, StartRunRequest, WaitingFor, WorkflowCatalogResponse,
 };
 use crate::scrub::scrub_request_text;
 use crate::seat_vault::SeatVault;
@@ -1827,12 +1826,12 @@ impl BrainService {
             }
         };
         let picked = self.resume_decision(run_id).await;
-        let (token, decision) = match picked {
+        let (token, decision, listed) = match picked {
             _ if self.shutdown.is_cancelled() => {
                 release();
                 return Ok(ResumeOutcome::Stopping);
             }
-            Ok(Pick::Go(token, decision)) => (token, decision),
+            Ok(Pick::Go(token, decision, listed)) => (token, *decision, listed),
             Ok(Pick::Not) => {
                 release();
                 return Ok(ResumeOutcome::NotResumable);
@@ -1853,12 +1852,16 @@ impl BrainService {
                 return Err(e);
             }
         };
-        // The open list carries no locked plan: an approval shown again cannot be checked
-        // against it, so it can only be declined.
+        // The open list carries no locked plan: an approval shown again from it cannot be
+        // checked against one, so it can only be declined. A wait the cell gave again itself
+        // (`respond {resume_state}`) is whole, and is checked as it was the first time.
         let unchecked = match &decision {
             Decision::AwaitHuman(w)
-                if w.binds.is_none()
-                    && matches!(w.kind, HumanWaitKind::PlanDecision | HumanWaitKind::ActionApproval) =>
+                if listed
+                    && matches!(
+                        w.kind,
+                        HumanWaitKind::PlanDecision | HumanWaitKind::ActionApproval
+                    ) =>
             {
                 Some(w.wait_id.clone())
             }
@@ -1944,7 +1947,8 @@ impl BrainService {
             Some(Some(run)) => match (run.waiting_for, run.wait) {
                 (WaitingFor::Human, Some(wait)) => Ok(Pick::Go(
                     token,
-                    Decision::AwaitHuman(resumed_wait(wait, record.step_seq)),
+                    Box::new(Decision::AwaitHuman(resumed_wait(wait, record.step_seq))),
+                    true,
                 )),
                 (WaitingFor::Step, _) => self.resume_at_step(&client, token).await,
                 // A run at its children's fan-in, or a listed wait without its question.
@@ -1955,7 +1959,7 @@ impl BrainService {
             // ending (an expired wait or run) decide.
             Some(None) => match self.resume_at_step(&client, token.clone()).await? {
                 Pick::Not => match self.ended_on_cell(&client, &token).await {
-                    Ok(Some(halt)) => Ok(Pick::Go(token, Decision::Halt(halt))),
+                    Ok(Some(halt)) => Ok(Pick::Go(token, Box::new(Decision::Halt(halt)), false)),
                     Ok(None) => Ok(Pick::Not),
                     Err(()) => Ok(Pick::Later),
                 },
@@ -1970,7 +1974,11 @@ impl BrainService {
     /// same token, or its step given again. The cell's own refusals (a Full cell's run that
     /// waits, a run that ended or is unknown to it, a token the run moved on from or that
     /// expired) end the try for good; anything else is tried again later.
-    async fn resume_at_step(&self, client: &RemoteWorkflowBrain, token: String) -> BrainResult<Pick> {
+    async fn resume_at_step(
+        &self,
+        client: &RemoteWorkflowBrain,
+        token: String,
+    ) -> BrainResult<Pick> {
         let req = crate::protocol::RespondRequest {
             run_token: token,
             wait_id: None,
@@ -1982,7 +1990,7 @@ impl BrainService {
             client_request_id: None,
         };
         match client.respond(&req).await {
-            Ok(resp) => Ok(Pick::Go(resp.run_token, resp.decision)),
+            Ok(resp) => Ok(Pick::Go(resp.run_token, Box::new(resp.decision), false)),
             Err(e) => {
                 tracing::info!(
                     error_code = %e.stable_code(),
@@ -2020,7 +2028,12 @@ impl BrainService {
         {
             Ok(page) => page,
             // The cell no longer knows the run: nothing to follow.
-            Err(e) if matches!(e.code(), Some(ErrorCode::UnknownInstance | ErrorCode::NotFound)) => {
+            Err(e)
+                if matches!(
+                    e.code(),
+                    Some(ErrorCode::UnknownInstance | ErrorCode::NotFound)
+                ) =>
+            {
                 return Ok(None)
             }
             Err(_) => return Err(()),
@@ -2480,7 +2493,8 @@ pub enum ResumeOutcome {
 
 /// What [`BrainService::resume_decision`] found.
 enum Pick {
-    Go(String, Decision),
+    /// The token, the decision, and whether the decision was rebuilt from the open list.
+    Go(String, Box<Decision>, bool),
     Not,
     Later,
 }
@@ -2533,9 +2547,7 @@ fn resumed_wait(w: ActiveWait, step_seq: u32) -> AwaitHumanDirective {
         // The cell's own timer closes the wait (`0`: no deadline here).
         expires_at_ms: w.expires_at_ms.unwrap_or(0),
         questions: w.questions,
-        timeout: None,
         binds: None,
-        evidence_stage_id: None,
         question_fill: None,
         questions_from: None,
         reads_stages: Vec::new(),

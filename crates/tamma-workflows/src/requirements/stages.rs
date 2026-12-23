@@ -361,6 +361,42 @@ pub fn qa_text(asked: &[ReqQuestion], answers: &[AnswerRound]) -> String {
 /// The longest piece of data a requirements prompt carries in one fence.
 const DATA_MAX: usize = 64 * 1024;
 
+/// The saved result of each earlier stage a step names (`reads_stages`), each labelled, as data.
+/// A stage with nothing saved yet in this run is named as not available.
+pub fn read_stage_results(reads: &[String], inp: &StageInputs) -> String {
+    let mut out = String::new();
+    for stage in reads {
+        let result = match stage.as_str() {
+            // Assessment and incorporation leave the requirement as clarified so far and its
+            // open points.
+            policy::ASSESS | policy::INCORPORATE => {
+                let mut text = String::new();
+                if let Some(c) = inp.clarified.as_deref().filter(|c| !c.trim().is_empty()) {
+                    text.push_str(&format!("Requirement as clarified: {c}\n"));
+                }
+                for s in &inp.seeds {
+                    text.push_str(&format!("Open point: {s}\n"));
+                }
+                text
+            }
+            policy::ASK => qa_text(&inp.asked, &inp.answers),
+            policy::WRITE => inp.document.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
+        if result.trim().is_empty() {
+            out.push_str(&format!(
+                "\n\nResult of the earlier stage `{stage}`: NOT AVAILABLE (this stage has no saved result in this run).\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n\nResult of the earlier stage `{stage}` (given as data):\n{}\n",
+                crate::inputs::fenced("tamma-stage-result", &result, DATA_MAX)
+            ));
+        }
+    }
+    out
+}
+
 pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> String {
     let requirement = inp.clarified.as_deref().unwrap_or(&inp.request);
     let issue_id = inp

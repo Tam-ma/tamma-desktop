@@ -7835,7 +7835,12 @@ impl Workflows {
     /// Tamma AI run `run_id`. `ended`: the reason the cell had ended the run while Tamma was
     /// stopped (`None`: it went on). It asks nothing: an open question shows again under the
     /// waiting message, which is not posted twice.
-    fn note_cloud_resumed(&self, wf: &WorkflowRow, run_id: &str, ended: Option<&str>) -> Result<()> {
+    fn note_cloud_resumed(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        ended: Option<&str>,
+    ) -> Result<()> {
         const KIND: &str = "tamma_ai.resumed";
         let text = match ended {
             None => "Tamma restarted, and this work went on from where it stopped.",
@@ -10532,24 +10537,24 @@ impl Workflows {
 
     /// Check the files about to be tested against the tree that will be reviewed and delivered.
     pub fn cloud_checkout_matches(&self, wf: &WorkflowRow, change: &Value) -> bool {
-        let Some(ws) = &self.cfg.ports.workspace else {
-            return false;
-        };
-        let Some(id) = change["worktree_id"].as_str() else {
-            return false;
-        };
-        ws.get(id).is_ok_and(|rec| {
-            rec.workflow_id == wf.workflow_id
-                && ws
-                    .guarded_git(&rec)
-                    .and_then(|git| {
-                        let path = ws.active_path(id)?;
-                        ws.snapshot_with_git(&git, &path)
-                    })
-                    .is_ok_and(|s| {
-                        !s.conflicted && s.skipped.is_empty() && change["tree"] == s.tree
-                    })
-        })
+        self.cloud_checkout_holding(wf, change).is_some()
+    }
+
+    /// The run's checkout, when it still holds `change` exactly (the same tree, nothing
+    /// conflicted or skipped). Creates nothing.
+    pub fn cloud_checkout_holding(&self, wf: &WorkflowRow, change: &Value) -> Option<PathBuf> {
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let id = change["worktree_id"].as_str()?;
+        let rec = ws.get(id).ok()?;
+        if rec.workflow_id != wf.workflow_id {
+            return None;
+        }
+        let path = ws.active_path(id).ok()?;
+        let held = ws
+            .guarded_git(&rec)
+            .and_then(|git| ws.snapshot_with_git(&git, &path))
+            .is_ok_and(|s| !s.conflicted && s.skipped.is_empty() && change["tree"] == s.tree);
+        held.then_some(path)
     }
 
     /// The tree the run's checkout holds now: `None` with no checkout, or when its snapshot

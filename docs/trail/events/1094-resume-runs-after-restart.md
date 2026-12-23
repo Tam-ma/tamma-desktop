@@ -15,7 +15,9 @@ A graceful stop cancelled every live Brain run (the driver read Tamma's own shut
 - A cancel token shared by "person cancelled" and "app stopping" must be told apart at the driver, or every restart becomes a cancel.
 - A call cut off by a stop must record no step outcome; a recorded `blocked` makes the completion check fail the resumed run.
 - Tamma's git disables hooks and a remote-less push is "local", so count `WORKFLOW.EFFECT.COMPLETED` effects, not remote hook runs, to prove one push.
-- The cell's `ActiveWait` lacks binds/timeout/fill fields, Lite has no `/active`, and children are not listed: those cases still fall back to a fresh continuation.
+- The cell's `ActiveWait` lacks binds and fill fields, so an approval shown again from it is checked against nothing and can only be declined (fail closed). On Lite there is no `/active`: `respond {resume_state}` shows the same wait again with the same token, binds, deadline and marks kept as the cell sent them. A run at its children still falls back to a fresh continuation.
+- A run missing from `/active` is not ended (the gateway leaves out runs it cannot read, tamma-brain #115): ask the run itself, and follow the cell's own ending only when it refuses that for good.
+- A 401 is not always the seat's: `run_token_expired` is the run's refusal, and refreshing the seat for it spends the single-use refresh value. Only a seat 401 refreshes.
 
 ## Keep doing
 - Test restarts through the real daemon with `MockBrain` holding a step, and mutation-check the guard (with the ledger check off, the push test never finishes).

@@ -32,6 +32,9 @@ pub const ASSESS: &str = "assess";
 pub const ASK: &str = "ask";
 pub const INCORPORATE: &str = "incorporate";
 pub const WRITE: &str = "write";
+/// The stages whose results a requirements run keeps, which a later step may read
+/// (`reads_stages`).
+pub const STAGES: &[&str] = &[ASSESS, ASK, INCORPORATE, WRITE];
 pub const APPROVE: &str = "approve";
 const COMPLETE: &str = "complete";
 const ESCALATE: &str = "escalate";
@@ -205,6 +208,7 @@ impl State {
                 stage_id: stage.to_owned(),
                 step_seq: self.steps + 1,
                 brain_role: None,
+                reads_stages: Vec::new(),
             },
         }
     }

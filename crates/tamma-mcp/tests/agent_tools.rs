@@ -998,6 +998,8 @@ fn live_stage_turn_drives_mcp_server_from_agent_config_with_built_in_levels() {
 
     let dir = tempfile::Builder::new().prefix("tmmcp").tempdir().unwrap();
     let root = StateRoot::open(dir.path()).unwrap();
+    // With no downloaded prompt store, the roles need prompts to run stages.
+    tamma_workflows::role_prompts::testing::seed_system_prompts(root.path()).unwrap();
     let (task_tx, task_rx) = std::sync::mpsc::channel();
     let (answer_tx, answer_rx) = std::sync::mpsc::channel();
     let (raise_dial_tx, raise_dial_ready_rx) = std::sync::mpsc::channel();

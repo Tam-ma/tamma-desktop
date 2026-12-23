@@ -627,7 +627,8 @@ async fn a_question_that_expired_while_tamma_was_stopped_says_so_in_the_chat() {
         let home = Home::new();
         mock.set_start_delivers_changes("await-human.v1", Some(false));
         let repo = project(&home);
-        let rules = json!([{"match": "## plan", "reply": {"summary": "planned", "tasks": ["One"]}}]);
+        let rules =
+            json!([{"match": "## plan", "reply": {"summary": "planned", "tasks": ["One"]}}]);
         let (d, mut c, id) = first_boot(&home, &mock, &repo, rules).await;
         let workflow = start(&mut c, &id, "await-human.v1").await;
         let run = until_bound(&mut c, &workflow).await;
@@ -745,14 +746,23 @@ async fn stopped_around_review(during: bool) {
         brain_trail(&mock)
     );
     for stage in ["implement", "verify", "review", "push"] {
-        assert_eq!(receipts_for(&mock, stage), 1, "{stage}: {:?}", brain_trail(&mock));
+        assert_eq!(
+            receipts_for(&mock, stage),
+            1,
+            "{stage}: {:?}",
+            brain_trail(&mock)
+        );
     }
     assert_eq!(turns_for(&home, "implement"), 1);
     assert_eq!(turns_for(&home, "review"), 2, "the review ran again");
     // The review that ran again had the change to review.
     let review = fake_provider::calls(home.dir.path())
         .into_iter()
-        .filter(|c| c["prompt"].as_str().is_some_and(|p| p.contains("## review")))
+        .filter(|c| {
+            c["prompt"]
+                .as_str()
+                .is_some_and(|p| p.contains("## review"))
+        })
         .last()
         .unwrap();
     assert!(

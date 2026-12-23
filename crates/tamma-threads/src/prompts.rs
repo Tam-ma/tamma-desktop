@@ -70,15 +70,24 @@ fn scope_of(raw: Option<&str>, repo: Option<&Path>) -> Result<Scope> {
     }
 }
 
-/// Only entries the vendored store knows can be edited (keeps paths and keys plain).
-fn known(role: &str, action: &str) -> Result<()> {
+/// Only entries known in the R2 prompt store (or already overridden locally) can be edited,
+/// keeping paths and keys plain.
+fn known(layers: &role_prompts::Layers, role: &str, action: &str) -> Result<()> {
+    let k = role_prompts::key(role, action);
     let ok = role_prompts::valid_name(role)
         && role_prompts::valid_name(action)
-        && role_prompts::SAAS_PROMPTS
-            .iter()
-            .any(|(r, a, _)| *r == role && *a == action);
+        && (layers.builtin.contains_key(&k)
+            || layers.user.contains_key(&k)
+            || layers.project.contains_key(&k));
     if ok {
         Ok(())
+    } else if layers.builtin.is_empty() {
+        Err(ThreadsError::invalid_coded(
+            codes::PROMPT_UNKNOWN,
+            format!(
+                "unknown prompt `{role}/{action}` (prompts have not been downloaded yet; go online once)"
+            ),
+        ))
     } else {
         Err(ThreadsError::invalid_coded(
             codes::PROMPT_UNKNOWN,
@@ -143,25 +152,55 @@ impl Threads {
     }
 
     /// The Tamma-owned prompt layers for a project (or none): runtime rows for the project,
-    /// the user folder and the built-in store. Repository files are not read.
+    /// the user folder, and the verified R2 prompt store. Repository files are not read.
     pub(crate) fn prompt_layers(&self, repo: Option<&Path>) -> Result<role_prompts::Layers> {
         let runtime = match repo {
             Some(repo) => self.inputs(Some(repo))?.runtime,
             None => Vec::new(),
         };
+        let store = self.store_prompts().to_role_map();
         Ok(role_prompts::Layers::load(
             self.cfg.global_dir.as_deref(),
             &runtime,
+            store,
         ))
     }
 
-    /// The entry for a pair [`known`] accepted. Every such pair is in the immutable built-in
-    /// layer beneath both override layers (`every_editable_prompt_has_a_builtin_entry`), so it
-    /// always resolves.
+    /// Looks up a local project or user override (project → user only; never falls back to the
+    /// R2 store base) for an Engine 13 `stage_prompts` part (`role` or `action`).
+    pub fn lookup_stage_prompt_override(
+        &self,
+        repo: Option<&Path>,
+        kind: tamma_workflows::stage_prompts::PromptPartKind,
+        name: &str,
+        wire_role: &str,
+    ) -> Option<String> {
+        let layers = self.prompt_layers(repo).ok()?;
+        let k = match kind {
+            tamma_workflows::stage_prompts::PromptPartKind::Role => {
+                role_prompts::key(name, role_prompts::SYSTEM_ACTION)
+            }
+            tamma_workflows::stage_prompts::PromptPartKind::Action => {
+                role_prompts::key(wire_role, name)
+            }
+            tamma_workflows::stage_prompts::PromptPartKind::Step => return None,
+        };
+        layers.winning_override(&k)
+    }
+
+    /// The entry for a pair [`known`] accepted, or `None` if a reset cleared a local-only override
+    /// with no backing R2 store entry.
     fn prompt_entry(&self, repo: Option<&Path>, role: &str, action: &str) -> Result<Value> {
+        let layers = self.prompt_layers(repo)?;
         Ok(
-            role_prompts::entry(&self.prompt_layers(repo)?, role, action)
-                .expect("every editable prompt has a built-in entry"),
+            role_prompts::entry(&layers, role, action).unwrap_or_else(|| {
+                json!({
+                    "role": role,
+                    "action": action,
+                    "key": role_prompts::key(role, action),
+                    "reset": true,
+                })
+            }),
         )
     }
 
@@ -169,13 +208,15 @@ impl Threads {
         let p: ListParams = parse(raw)?;
         let repo = repo_of(p.repo_path.as_ref())?;
         let layers = self.prompt_layers(repo.as_deref())?;
+        let store = self.store_prompts();
         let stages: Vec<Value> = tamma_workflows::role_prompts::STAGE_PROMPTS
             .iter()
             .map(|s| json!({"stage": s.stage, "role": s.role, "action": s.action}))
             .collect();
         Ok(json!({
-            "repository": "Tam-ma/tamma",
-            "commit": role_prompts::SAAS_PROMPTS_COMMIT,
+            "source": "r2_store",
+            "seq": store.seq,
+            "downloading": store.downloading,
             "prompts": role_prompts::list(&layers),
             "stages": stages,
             "wire_roles": role_prompts::WIRE_ROLES
@@ -187,10 +228,12 @@ impl Threads {
 
     pub(crate) fn config_prompt_set(&self, raw: Value) -> Result<Value> {
         let p: SetParams = parse(raw)?;
-        known(&p.role, &p.action)?;
+        let repo = repo_of(p.repo_path.as_ref())?;
+        let layers = self.prompt_layers(repo.as_deref())?;
+        known(&layers, &p.role, &p.action)?;
         if p.body.trim().is_empty() {
             return Err(ThreadsError::invalid(
-                "a prompt must not be empty (reset it to use the built-in one)",
+                "a prompt must not be empty (reset it to use the store one)",
             ));
         }
         if p.body.len() > MAX_PROMPT_BYTES {
@@ -199,7 +242,6 @@ impl Threads {
             )));
         }
         check_renders(&p.role, &p.action, &p.body)?;
-        let repo = repo_of(p.repo_path.as_ref())?;
         match scope_of(p.scope.as_deref(), repo.as_deref())? {
             Scope::User => {
                 let root = self.global_dir()?;
@@ -229,8 +271,9 @@ impl Threads {
 
     pub(crate) fn config_prompt_reset(&self, raw: Value) -> Result<Value> {
         let p: ResetParams = parse(raw)?;
-        known(&p.role, &p.action)?;
         let repo = repo_of(p.repo_path.as_ref())?;
+        let layers = self.prompt_layers(repo.as_deref())?;
+        known(&layers, &p.role, &p.action)?;
         match scope_of(p.scope.as_deref(), repo.as_deref())? {
             Scope::User => {
                 let root = self.global_dir()?;
