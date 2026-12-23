@@ -140,6 +140,8 @@ impl DeclarativeFlowBackend {
                     round: state.rounds,
                     brain_role: Some(role.clone()),
                     file_issue: None,
+                    // A flow step's reads go in `step_meta`.
+                    reads_stages: Vec::new(),
                     step_meta: Some(StepMeta {
                         role: Some(role.clone()),
                         prompt_role: prompt.as_ref().map(|p| p.role.clone()),
@@ -174,6 +176,8 @@ impl DeclarativeFlowBackend {
                     round: state.rounds,
                     brain_role: None,
                     file_issue: None,
+                    // A flow step's reads go in `step_meta`.
+                    reads_stages: Vec::new(),
                     step_meta: Some(StepMeta {
                         role: None,
                         prompt_role: None,

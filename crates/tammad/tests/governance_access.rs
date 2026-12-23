@@ -393,7 +393,11 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
         .unwrap();
     assert_eq!(toggled["applied"], true);
 
-    // A verified Desktop capability session IS allowed to edit and reset a role prompt.
+    // A verified Desktop capability session IS allowed to edit and reset a role prompt. With
+    // no downloaded prompt store, the prompt it edits is the person's own override.
+    let own = home.root.path().join("templates/prompts/roles/developer");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("implement-feature.md"), "Implement the feature.\n").unwrap();
     let edited = desktop
         .call(
             "config.prompt_set",
@@ -409,7 +413,8 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
         )
         .await
         .unwrap();
-    assert_eq!(reset["source"], "builtin");
+    // No store copy backs it, so the reset leaves no prompt for the pair.
+    assert_eq!(reset["reset"], true, "{reset}");
     let resolved = raw.call("config.resolve", json!({})).await.unwrap();
     assert_eq!(resolved["value"]["decisions"]["act_enabled"], true);
 

@@ -157,6 +157,12 @@ struct FakeBrain {
     override_action_key: Mutex<Option<String>>,
     /// The next cancel says it arrived, then waits until the test lets it go on.
     cancel_hold: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// Waits carry no deadline (`expires_at_ms: 0`, as the cell's own flow sends them).
+    no_deadline: AtomicBool,
+    /// The choices this server marks for the Orchestrator (`orchestrator: true`).
+    marks: Mutex<Vec<&'static str>>,
+    /// The earlier stages each stage's step reads (`reads_stages`), as a flow declares them.
+    reads: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl FakeBrain {
@@ -174,6 +180,25 @@ impl FakeBrain {
 
     fn advance(&self, id: &str, state: policy::State) -> Advance {
         let mut decision = state.decision();
+        if let ReqDecision::Await(ref mut w) = decision {
+            if self.no_deadline.load(Ordering::SeqCst) {
+                w.expires_at_ms = None;
+            }
+            let marks = self.marks.lock().unwrap();
+            for o in &mut w.options {
+                o.orchestrator = marks.contains(&o.id.as_str());
+            }
+        }
+        if let ReqDecision::Execute {
+            ref stage_id,
+            ref mut reads_stages,
+            ..
+        } = decision
+        {
+            if let Some(reads) = self.reads.lock().unwrap().get(stage_id) {
+                reads_stages.clone_from(reads);
+            }
+        }
         if self.drop_action_key.load(Ordering::SeqCst) {
             if let ReqDecision::Await(ref mut w) = decision {
                 w.action_key = None;
@@ -1449,6 +1474,107 @@ fn decisions_that_change_the_tested_behaviour_go_to_the_person_at_any_automation
 
 /// The writer settling a point on its own reading (an assumption in the document) does not get
 /// approved by automation either; a person who chose to skip the questions keeps it.
+/// The cell's own requirements flow asks with no deadline and marks nothing: automation
+/// approves at the dial as before. A wait it marked for the Orchestrator takes an answer on
+/// the person's behalf only for a marked choice, refused here before any request otherwise;
+/// the person still answers it.
+#[test]
+fn on_tamma_ai_automation_answers_a_wait_with_no_deadline_only_as_its_marks_allow() {
+    let written = json!({"issueId": "local", "criteria": [
+        {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
+        "summary": "Invoice export.", "outOfScope": [], "assumptions": []});
+    let responds = |b: &FakeBrain| {
+        b.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains(r#""respond""#))
+            .count()
+    };
+    for (marks, no_deadline, automated) in [
+        (vec![], true, true),
+        (vec![policy::CHOICE_CHANGE], true, false),
+        (vec![policy::CHOICE_APPROVE], true, true),
+        // A deadline keeps the cell's own fallback, so the dial still answers.
+        (vec![policy::CHOICE_CHANGE], false, true),
+    ] {
+        let h = Harness::new();
+        let model = Model::new();
+        let b = FakeBrain::new();
+        b.no_deadline.store(no_deadline, Ordering::SeqCst);
+        *b.marks.lock().unwrap() = marks.clone();
+        let wf = open(&h, &model, Some(&b), 3);
+        set_dial(&wf, 100);
+        model.push("write", written.clone());
+        let (_, run) = start(
+            &wf,
+            "Add a CSV export button to the invoices page for admins",
+        );
+        let r = get(&wf, &run);
+        if automated {
+            assert_eq!(r["status"], "completed", "{marks:?}: {r}");
+            assert_eq!(responds(&b), 1, "{marks:?}");
+            continue;
+        }
+        assert_eq!(r["stage"], "approve", "{marks:?}: {r}");
+        assert_eq!(r["waiting_for_you"], true, "{marks:?}: {r}");
+        assert!(r["wait"]["expires_at_ms"].is_null(), "{r}");
+        assert_eq!(responds(&b), 0, "{marks:?}");
+        let wait_id = r["wait"]["wait_id"].as_str().unwrap().to_owned();
+        assert!(wf
+            .requirements_answer_as_orchestrator_for_tests(&run, &wait_id, policy::CHOICE_APPROVE)
+            .is_err());
+        assert_eq!(responds(&b), 0, "a refused answer reached Tamma AI");
+        respond(&wf, &run, policy::CHOICE_APPROVE);
+        assert_eq!(get(&wf, &run)["status"], "completed");
+        assert_eq!(responds(&b), 1);
+    }
+}
+
+/// A raised dial on recovery approves a held wait only as its marks allow: with no deadline
+/// and only `change` marked, the approval stays the person's.
+#[test]
+fn recovery_approves_a_marked_wait_with_no_deadline_only_for_a_marked_approve() {
+    for (marks, approved) in [
+        (vec![], true),
+        (vec![policy::CHOICE_CHANGE], false),
+        (vec![policy::CHOICE_APPROVE], true),
+    ] {
+        let h = Harness::new();
+        let model = Model::new();
+        let brain = FakeBrain::new();
+        brain.no_deadline.store(true, Ordering::SeqCst);
+        *brain.marks.lock().unwrap() = marks.clone();
+        let wf = open(&h, &model, Some(&brain), 3);
+        set_dial(&wf, 40);
+        let (_, run) = start(
+            &wf,
+            "Add a CSV export button to the invoices page for admins",
+        );
+        let before = get(&wf, &run);
+        assert_eq!(before["stage"], "approve", "{marks:?}: {before}");
+        assert_eq!(before["waiting_for_you"], true, "{marks:?}: {before}");
+        set_dial(&wf, 100);
+        wf.requirements_resume(json!({})).unwrap();
+        let after = get(&wf, &run);
+        let responds = brain
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains(r#""respond""#))
+            .count();
+        if approved {
+            assert_eq!(after["status"], "completed", "{marks:?}: {after}");
+            assert_eq!(responds, 1, "{marks:?}");
+        } else {
+            assert_eq!(after["stage"], "approve", "{marks:?}: {after}");
+            assert_eq!(after["waiting_for_you"], true, "{marks:?}: {after}");
+            assert_eq!(responds, 0, "a refused answer reached Tamma AI");
+        }
+    }
+}
+
 #[test]
 fn automation_approves_only_requirements_without_assumptions_unless_the_person_skipped() {
     let written = |assumptions: Value| {
@@ -6555,6 +6681,48 @@ fn late_change_sets_answered_by_explicitly_instead_of_reusing_person() {
     );
 }
 
+/// A late message on a wait with no deadline is written in automatically only when the cell
+/// marked `change` for the Orchestrator; otherwise the person decides, and nothing is sent.
+#[test]
+fn a_late_change_on_a_marked_wait_with_no_deadline_needs_change_marked() {
+    for (marks, changed) in [
+        (vec![policy::CHOICE_CHANGE], true),
+        (vec![policy::CHOICE_APPROVE], false),
+    ] {
+        let h = Harness::new();
+        let model = Model::new();
+        let brain = FakeBrain::new();
+        brain.no_deadline.store(true, Ordering::SeqCst);
+        *brain.marks.lock().unwrap() = marks.clone();
+        let wf = open(&h, &model, Some(&brain), 3);
+        set_dial(&wf, 0);
+        model.push("assess", vague());
+        model.push(
+            "ask",
+            json!({"phase": "questions", "questions": [{"text": "Which format?", "options": ["CSV", "PDF"]}]}),
+        );
+        let (_, run) = start(&wf, "Let people export invoices");
+        let b = brain.clone();
+        model
+            .on_write
+            .set(move || b.offline.store(true, Ordering::SeqCst));
+        answer_all(&wf, &run, "CSV");
+        assert_eq!(get(&wf, &run)["stage"], "write", "{marks:?}");
+        route_late_answer(&wf, &run);
+        brain.offline.store(false, Ordering::SeqCst);
+        wf.requirements_resume(json!({})).unwrap();
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "approve", "{marks:?}: {r}");
+        let sent = brain
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.contains("\"respond\"") && m.contains("\"choice\":\"change\""));
+        assert_eq!(sent, changed, "{marks:?}: {r}");
+    }
+}
+
 /// P2-d: Requirements approval always uses `doc.accept.acceptance_criteria` (level 55) as the
 /// floor: a lower-level key from Brain cannot lower the threshold, a stricter key raises it,
 /// and any mismatch emits a warning event.
@@ -7725,4 +7893,66 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
             "deferred single open point ({defer_phrase:?}) must stay open: {single_task}"
         );
     }
+}
+
+/// desktop-requirements 2.0.0 names, on each step, the earlier stages it reads. A later step
+/// gets the questions and the person's answers of the ask stage, and a stage with no result yet
+/// is named as not available.
+#[test]
+fn a_requirements_step_reads_the_results_of_the_earlier_stages_it_names() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    {
+        let mut reads = brain.reads.lock().unwrap();
+        // The reads of desktop-requirements 2.0.0.
+        reads.insert("assess".into(), vec!["incorporate".into()]);
+        reads.insert("ask".into(), vec!["assess".into(), "incorporate".into()]);
+        reads.insert("incorporate".into(), vec!["ask".into(), "write".into()]);
+        reads.insert(
+            "write".into(),
+            vec!["assess".into(), "ask".into(), "incorporate".into()],
+        );
+    }
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [
+            {"text": "Who can export invoices?", "options": ["Admins", "Everyone"]},
+        ]}),
+    );
+    let (_work, run) = start(&wf, "Let people export invoices");
+    let first_assess = model.last_prompt("assess");
+    answer_all(&wf, &run, "Admins only, CSV");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+
+    // The first assessment came before any incorporation.
+    assert!(
+        first_assess.contains(
+            "Result of the earlier stage `incorporate`: NOT AVAILABLE (this stage has no saved result in this run)."
+        ),
+        "{first_assess}"
+    );
+    // The writer reads the ask stage's questions with the person's answers.
+    let write = model.last_prompt("write");
+    let ask_part = write
+        .split("Result of the earlier stage `ask` (given as data):")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no ask result: {write}"));
+    let ask_part = ask_part
+        .split("Result of the earlier stage")
+        .next()
+        .unwrap();
+    assert!(
+        ask_part.contains("Who can export invoices?") && ask_part.contains("Admins only, CSV"),
+        "{ask_part}"
+    );
+    assert!(
+        write.contains("Result of the earlier stage `incorporate` (given as data):")
+            && write.contains("Admins export invoices as CSV."),
+        "{write}"
+    );
 }

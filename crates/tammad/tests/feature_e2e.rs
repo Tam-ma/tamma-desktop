@@ -1883,6 +1883,8 @@ struct LiteTwist {
     /// When true, leave a dirty tracked modification in the person's root checkout on `main`
     /// so local landing returns `merged: false, ready_to_merge: true`.
     dirty_root: bool,
+    /// Drop the `open_pr` stage, so the playbook's `merge` step delivers the change.
+    merge_without_pull_request: bool,
 }
 
 /// The run worktrees under a test home (`worktrees/<id>/wf-…`).
@@ -1923,6 +1925,9 @@ async fn lite_delivery_run(
     if twist.checks_only {
         let verify = stages.iter().position(|s| s.0 == "verify").unwrap();
         stages.truncate(verify + 1);
+    }
+    if twist.merge_without_pull_request {
+        stages.retain(|s| s.0 != "open_pr");
     }
     mock.set_playbook("issue-to-pr", stages, MARKER);
     // As `issue-to-pr` 1.1.0 routes it: `verify` sends a failure to `repair`; `max_loops` 4.
@@ -2282,6 +2287,70 @@ async fn a_lite_blocked_local_landing_never_claims_merged_locally() {
         git(&repo, &["show", "main:change.txt"]),
         "before",
         "dirty root checkout keeps main unmerged until person merges branch"
+    );
+}
+
+/// A `merge` step whose local landing is blocked (the person's checkout has uncommitted
+/// changes) merged nothing. A merge has no "branch ready" ending: the step fails with
+/// `git_action.failed`, the run does not end as delivered, and the person is told which
+/// branch holds the work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_merge_step_fails_and_names_the_branch_instead_of_reporting_done() {
+    let (run, receipts, repo, _home) = lite_delivery_run(
+        false,
+        json!({"verdict":"approve"}),
+        LiteTwist {
+            dirty_root: true,
+            merge_without_pull_request: true,
+            ..LiteTwist::default()
+        },
+    )
+    .await;
+    // The step after `push` is the merge; a failed step's receipt carries no action outcome.
+    let push = receipts
+        .iter()
+        .position(|r| r["action_key"] == "push")
+        .unwrap_or_else(|| panic!("expected a push receipt: {receipts:?}"));
+    let merge = receipts
+        .get(push + 1)
+        .unwrap_or_else(|| panic!("expected a merge receipt: {receipts:?}"));
+    assert_ne!(merge["action_outcome"], "done", "{merge}");
+    assert_eq!(merge["status"], "failed", "{merge}");
+    assert_eq!(merge["notes"], "git_action.failed", "{merge}");
+    assert_ne!(
+        run["status"], "completed",
+        "a merge that merged nothing is not delivered: {run}"
+    );
+    let chat = run["test_chat_messages"].as_array().unwrap();
+    assert!(
+        chat.iter().any(|m| m.as_str().is_some_and(|s| {
+            s.starts_with("Not merged.")
+                && s.contains("Your work is on branch tamma/")
+                && s.contains("Not merged automatically")
+        })),
+        "the blocked merge must name the branch and why: {chat:?}"
+    );
+    // The branch the message names exists and holds the work.
+    let notice = chat
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|s| s.starts_with("Not merged."))
+        .unwrap();
+    let branch = notice
+        .split("Your work is on branch ")
+        .nth(1)
+        .and_then(|rest| rest.split_once(". "))
+        .map(|(branch, _)| branch)
+        .unwrap_or_else(|| panic!("no branch in {notice}"));
+    assert_eq!(
+        git(&repo, &["show", &format!("{branch}:change.txt")]),
+        "LITE-DELIVERY-MARKER",
+        "the named branch {branch} holds the work"
+    );
+    assert_eq!(
+        git(&repo, &["show", "main:change.txt"]),
+        "before",
+        "main stays unmerged"
     );
 }
 

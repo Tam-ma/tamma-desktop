@@ -1072,6 +1072,7 @@ impl DevBackend for RecoveryDevBackend {
                     round: 0,
                     brain_role: None,
                     file_issue: None,
+                    reads_stages: Vec::new(),
                     step_meta: None,
                 },
             })
@@ -1090,10 +1091,12 @@ impl DevBackend for RecoveryDevBackend {
                         WaitChoice {
                             id: "retry".into(),
                             label: "Continue with my answer".into(),
+                            orchestrator: false,
                         },
                         WaitChoice {
                             id: "abort".into(),
                             label: "Stop this work".into(),
+                            orchestrator: false,
                         },
                     ],
                     questions: Vec::new(),
@@ -1776,6 +1779,7 @@ impl DevBackend for PersistentUnknownInstanceDevBackend {
                 round: 0,
                 brain_role: None,
                 file_issue: None,
+                reads_stages: Vec::new(),
                 step_meta: None,
             },
         })

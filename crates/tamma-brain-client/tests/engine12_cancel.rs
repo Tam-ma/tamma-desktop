@@ -136,6 +136,7 @@ fn plain_directive(stage_id: &str, step_seq: u32) -> StepDirective {
         retry_policy: None,
         approval_policy: None,
         reads_stages: Vec::new(),
+        prompt: None,
         output: None,
         hash: None,
         for_each: None,
