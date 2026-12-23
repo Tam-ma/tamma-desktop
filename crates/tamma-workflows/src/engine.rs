@@ -4034,6 +4034,15 @@ impl Workflows {
                 // The daemon is stopping mid-step: the run stays as it is and goes on after
                 // the restart.
                 Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => return Err(e),
+                // The stage's prompt is still downloading: the run waits for it as it is, and
+                // is driven again when it comes. A drive asked meanwhile goes on at once.
+                Err(e) if crate::prompt_wait::is_downloading(&e) => {
+                    self.wait_for_prompts(workflow_id, &wf.project_id, &e);
+                    if !claim.finish(true) {
+                        continue;
+                    }
+                    return Ok(wf.status);
+                }
                 Err(e) if e.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
                     // Every account for this step is out of usage: wait for a reset, never fail.
                     match self.wait_for_limits(&wf, &e)? {

@@ -1227,7 +1227,11 @@ fn role_prompts(
                 .stable_code()
                 .unwrap_or(tamma_threads::error::codes::PROMPT_NOT_FOUND)
                 .to_owned();
-            tamma_workflows::WorkflowError::coded(tamma_core::ErrorCode::Internal, &code, e.message)
+            // The code stays; what else the error carries (the keys a download wait is for)
+            // goes along with it.
+            let mut data = e.data.unwrap_or_else(|| serde_json::json!({}));
+            data["code"] = serde_json::json!(code);
+            tamma_workflows::WorkflowError::new(e.code, e.message).with_data(data)
         })
     })
 }

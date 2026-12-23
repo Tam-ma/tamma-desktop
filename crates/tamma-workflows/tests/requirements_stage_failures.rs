@@ -643,3 +643,45 @@ fn a_pause_never_overwrites_a_limits_wait_and_says_how_to_go_on() {
     wf.requirements_drive(&req).unwrap();
     assert!(turns(&script) > 3, "the step ran again");
 }
+
+/// A request made while Tamma's prompts download: its requirements wait for the stage's prompt
+/// (never a turn without it, as before this change), with no error and one line in the chat,
+/// then go on by themselves when it comes.
+#[test]
+fn requirements_started_during_the_download_wait_then_go_on_by_themselves() {
+    let h = Harness::new();
+    let script = Arc::new(Script::default());
+    let wf = open(&h, &script);
+    let kicks = record_kicks(&wf);
+    // Every requirements stage's prompt, and the role's `_system` sent with each.
+    let keys = [
+        "product_owner/score-ambiguity",
+        "product_owner/clarify-requirements",
+        "product_owner/incorporate-answers",
+        "product_owner/define-acceptance-criteria",
+        "product_owner/_system",
+    ];
+    let store = DownloadingStore::install(&wf, &keys);
+    let work = start(&wf);
+    drive_kicked(&wf, &kicks);
+    assert_eq!(turns(&script), 0, "no requirements turn without its prompt");
+    let req = req_of(&wf, &work);
+    let state = wf.requirements_get(json!({"run_id": req})).unwrap();
+    assert_eq!(state["status"], "active", "{state}");
+    assert!(state["last_error"].is_null(), "{state}");
+    assert_eq!(
+        prompt_lines(&h)
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect::<Vec<_>>(),
+        ["prompts.downloading"]
+    );
+
+    store.arrive(&wf, &keys);
+    assert!(drive_kicked(&wf, &kicks).contains(&req));
+    assert!(turns(&script) > 0, "the requirements went on");
+    let state = wf.requirements_get(json!({"run_id": req})).unwrap();
+    assert!(state["last_error"].is_null(), "{state}");
+    // Nothing more is said when it goes on.
+    assert_eq!(prompt_lines(&h).len(), 1);
+}

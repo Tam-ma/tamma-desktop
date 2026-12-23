@@ -1480,11 +1480,13 @@ impl Workflows {
     /// Makes `flows` the shared flow definitions starts use, in place of any before: the app
     /// ships none, so until the host provides them every start says the flow is unavailable.
     /// Flows that come after [`Self::recover`] also start what it could not: the stop of what
-    /// ended runs left, once.
+    /// ended runs left, once. A start kept while its flow was downloading is made now that it
+    /// is here.
     pub fn set_shared_flows(&self, mut flows: Loaded) {
         refuse_cycles(&mut flows);
         *crate::service::lock(&self.shared_flows) = Arc::new(flows);
         self.stop_left_processes_when_provided();
+        self.start_held_shared_flows();
     }
 
     /// Records that the engine would have used `flow_id`, and why it cannot (`reason`: one of
@@ -1627,7 +1629,7 @@ impl Workflows {
                 (id, true)
             } else {
                 let Some((flow, rule)) = startable else {
-                    return self.shared_flow_not_startable(flows, flow_id);
+                    return self.shared_flow_not_startable(flows, flow_id, &raw, principal);
                 };
                 if let (Some(within), Some((id, status, at, outputs))) =
                     (rule.skip_if_completed_within_secs, latest(false)?)
@@ -1695,15 +1697,27 @@ impl Workflows {
     }
 
     /// The answer to a start of a flow that cannot start: off, with its reason, or not
-    /// provided.
-    fn shared_flow_not_startable(&self, flows: &Loaded, flow_id: &str) -> Result<Value> {
+    /// provided. A flow the store may still bring is not refused: the start is kept (`held`)
+    /// and made when the flow comes.
+    fn shared_flow_not_startable(
+        &self,
+        flows: &Loaded,
+        flow_id: &str,
+        raw: &Value,
+        principal: &str,
+    ) -> Result<Value> {
         let Some(off) = flows.broken(flow_id) else {
-            // No definition provided: nothing runs, and the answer says so (never an error, so
-            // a project opening or a person's "Scan again" shows it as a plain line).
+            let held = crate::prompt_wait::still_coming(flows, flow_id);
+            if held {
+                self.hold_shared_flow_start(raw, principal);
+            }
+            // No definition provided: nothing runs now, and the answer says so (never an
+            // error, so a project opening or a person's "Scan again" shows it as a plain line).
             return Ok(json!({
                 "flow_id": flow_id,
                 "skipped": true,
                 "reason": flows.absent(flow_id),
+                "held": held,
                 "workflow_id": null,
             }));
         };

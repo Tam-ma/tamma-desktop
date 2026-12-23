@@ -830,21 +830,43 @@ fn a_start_says_why_there_is_no_flow_and_a_run_keeps_its_version_and_hash() {
     let p = Publisher::with(&[(ONE, "1.0.0")]);
     let mut store = open(root.path(), &p);
     wf.set_shared_flows(store.choose().loaded);
-    assert_eq!(start(ONE)["reason"], "flows_not_fetched");
+    // The store may still bring the flow: the start is kept, not refused.
+    let not_fetched = start(ONE);
+    assert_eq!(not_fetched["reason"], "flows_not_fetched");
+    assert_eq!(not_fetched["held"], true);
     store.take_index(&p.index(), None).unwrap();
     wf.set_shared_flows(store.choose().loaded);
     let waiting = start(ONE);
     assert_eq!(waiting["reason"], "flow_downloading");
     assert_eq!(
-        (&waiting["skipped"], &waiting["workflow_id"]),
-        (&json!(true), &json!(null))
+        (
+            &waiting["skipped"],
+            &waiting["held"],
+            &waiting["workflow_id"]
+        ),
+        (&json!(true), &json!(true), &json!(null))
     );
-    assert_eq!(start(TWO)["reason"], "flow_unavailable");
-    wf.set_shared_flows(fetch(&store, &p).loaded);
-    assert!(wf.flow_versions_in_use().unwrap().is_empty());
-    let id = start(ONE)["workflow_id"].as_str().unwrap().to_owned();
+    // The index does not list this one: it will not come, so nothing is kept.
+    let absent = start(TWO);
+    assert_eq!(absent["reason"], "flow_unavailable");
+    assert_eq!(absent["held"], false);
 
     let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let runs_of = |flow: &str| {
+        let sql = "SELECT workflow_id FROM workflows WHERE definition_id = ?1";
+        let mut stmt = db.prepare(sql).unwrap();
+        let rows = stmt.query_map([flow], |r| r.get::<_, String>(0)).unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>()
+    };
+    assert!(runs_of(ONE).is_empty());
+    // The flow came: the kept start is made by itself, once for the two starts it kept.
+    wf.set_shared_flows(fetch(&store, &p).loaded);
+    let [id] = <[String; 1]>::try_from(runs_of(ONE)).unwrap();
+    assert!(runs_of(TWO).is_empty());
+    // Kept starts are made once: the next flows start nothing more.
+    wf.set_shared_flows(fetch(&store, &p).loaded);
+    assert_eq!(runs_of(ONE), [id.clone()]);
+
     let row = |sql: &str| db.query_row(sql, [&id], |r| r.get::<_, String>(0)).unwrap();
     let params: Value =
         serde_json::from_str(&row("SELECT params FROM workflows WHERE workflow_id = ?1")).unwrap();

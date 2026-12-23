@@ -1934,6 +1934,12 @@ impl Workflows {
                                 {
                                     return Ok(row.status);
                                 }
+                                // Its prompt is still downloading: the run waits as it is,
+                                // never stalled, and goes on when the prompt comes.
+                                Err(e) if crate::prompt_wait::is_downloading(&e) => {
+                                    self.wait_for_prompts(&row.run_id, &row.project_id, &e);
+                                    return Ok(row.status);
+                                }
                                 Err(e)
                                     if e.stable_code()
                                         == Some(crate::ports::WAITING_FOR_LIMITS) =>

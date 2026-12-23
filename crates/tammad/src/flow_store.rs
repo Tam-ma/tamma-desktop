@@ -8,6 +8,12 @@
 //! no flow to run at all, the Orchestrator says once whether they are still to be downloaded or
 //! this version of Tamma cannot use them.
 //!
+//! A stage whose prompt is still downloading waits for it ([`tamma_workflows::prompt_wait`]):
+//! the prompts waiting runs need are fetched before the others, a new wait starts a check at
+//! once, and while any run waits a failed check is tried again at least every [`FIRST_RETRY`].
+//! Each answer says how the store answers ([`PromptStoreLink`]), which the waiting runs' chats
+//! tell the person.
+//!
 //! The request says nothing about the person or the computer: no account, no identifier, and a
 //! `User-Agent` of the app's name and version only.
 
@@ -21,11 +27,13 @@ use reqwest::{header, redirect, Client, Error as HttpError, Response, StatusCode
 use tamma_core::act_own::{self, OwnAct, WebOutcome};
 use tamma_workflows::flow_store::{
     built_in_keys, log_refused_prompts, Chosen, FlowStore, Refused, RefusedPrompt, Skipped,
-    TrustedKey, CHANNELS, MAX_PROMPT_BYTES,
+    TrustedKey, WantedPrompt, CHANNELS, MAX_PROMPT_BYTES,
 };
 use tamma_workflows::flow_tooling::{MAX_INDEX_BYTES, MAX_VERSION_BYTES};
+use tamma_workflows::prompt_wait::PromptStoreLink;
 use tamma_workflows::shared_flows::Broken;
 use tamma_workflows::Workflows;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -107,6 +115,21 @@ enum Lost {
     Tls,
     #[error("the request failed on the way")]
     Other,
+}
+
+impl Failed {
+    /// How the store answers, as this failure tells it: not reached at all (this computer may
+    /// be offline), or reached and not giving the file.
+    fn link(&self) -> PromptStoreLink {
+        match self {
+            Failed::Lost(Lost::Dns | Lost::Timeout | Lost::Refused | Lost::Other) => {
+                PromptStoreLink::Offline
+            }
+            Failed::Lost(Lost::Http(_) | Lost::TooLarge(_) | Lost::Tls)
+            | Failed::Read(_)
+            | Failed::Refused(_) => PromptStoreLink::Failing,
+        }
+    }
 }
 
 impl Lost {
@@ -327,6 +350,8 @@ pub struct Flows {
     workflows: Arc<Workflows>,
     /// Everything here that may write: it goes on when the check that started it is dropped.
     work: TaskTracker,
+    /// A run started to wait for prompts: the next check starts now.
+    wake: Arc<Notify>,
 }
 
 impl std::fmt::Debug for Flows {
@@ -363,6 +388,9 @@ impl Flows {
         };
         let (name, keys) = (source.name(), config.keys.clone());
         let store = blocking(move || FlowStore::open(&root, &name, channel, keys)).await;
+        let wake = Arc::new(Notify::new());
+        let waits = wake.clone();
+        workflows.on_prompt_wait(Arc::new(move || waits.notify_one()));
         let flows = Arc::new(Flows {
             source,
             http,
@@ -370,13 +398,15 @@ impl Flows {
             logged: Mutex::default(),
             workflows,
             work: TaskTracker::new(),
+            wake,
         });
         flows.publish().await;
         Some(flows)
     }
 
-    /// Checks now, then about every hour until `shutdown`; sooner after a failure. The task
-    /// ends once nothing here writes any more.
+    /// Checks now, then about every hour until `shutdown`; sooner after a failure, at least
+    /// every [`FIRST_RETRY`] while a run waits for prompts, and at once when a run starts to.
+    /// The task ends once nothing here writes any more.
     pub fn start(self: Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut failures = 0;
@@ -387,10 +417,15 @@ impl Flows {
                     checked = self.check() => checked,
                 };
                 failures = if checked { 0 } else { failures + 1 };
+                let mut wait = wait_after(failures, random());
+                if failures > 0 && self.workflows.waits_for_prompts() {
+                    wait = wait.min(FIRST_RETRY);
+                }
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break,
-                    () = tokio::time::sleep(wait_after(failures, random())) => {}
+                    () = self.wake.notified() => {}
+                    () = tokio::time::sleep(wait) => {}
                 }
             }
             self.work.close();
@@ -405,6 +440,7 @@ impl Flows {
         if let Err(reason) = &index {
             tracing::warn!(%reason, "the flow index was not updated; the saved flows stay");
         }
+        self.answered(index.as_ref().err()).await;
         let mut good = index.is_ok();
         // The versions and prompts are fetched even so: the saved index may still lack some.
         let mut tried = BTreeSet::new();
@@ -431,11 +467,8 @@ impl Flows {
                 }
                 continue;
             }
-            if let Some(next) = chosen
-                .wanted_prompts
-                .iter()
-                .position(|w| !tried_prompts.contains(w))
-            {
+            let needed = self.workflows.wanted_prompts();
+            if let Some(next) = next_prompt(&chosen.wanted_prompts, &tried_prompts, &needed) {
                 let wanted = chosen.wanted_prompts.swap_remove(next);
                 tried_prompts.insert(wanted.clone());
                 let path = wanted.path.clone();
@@ -449,10 +482,11 @@ impl Flows {
                     }
                     Err(reason) => Err(reason),
                 };
-                if let Err(reason) = taken {
+                if let Err(reason) = &taken {
                     good = false;
                     tracing::warn!(prompt = %wanted.key, %reason, "a prompt file was not downloaded");
                 }
+                self.answered(taken.as_ref().err()).await;
                 continue;
             }
             self.tell(&chosen).await;
@@ -461,6 +495,14 @@ impl Flows {
             }
             return good;
         }
+    }
+
+    /// Says how the store answered the last request: `failed`, or with the file.
+    async fn answered(&self, failed: Option<&Failed>) {
+        let link = failed.map_or(PromptStoreLink::Downloading, Failed::link);
+        let workflows = self.workflows.clone();
+        self.run(move || workflows.set_prompt_store_link(link))
+            .await;
     }
 
     async fn check_index(&self) -> Result<(), Failed> {
@@ -604,6 +646,19 @@ async fn joined<T>(task: JoinHandle<T>) -> T {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Which of `wanted` to fetch next: one not `tried` yet, one a waiting run `needs` first.
+fn next_prompt(
+    wanted: &[WantedPrompt],
+    tried: &BTreeSet<WantedPrompt>,
+    needs: &BTreeSet<String>,
+) -> Option<usize> {
+    let untried = |w: &WantedPrompt| !tried.contains(w);
+    wanted
+        .iter()
+        .position(|w| untried(w) && needs.contains(&w.key))
+        .or_else(|| wanted.iter().position(untried))
 }
 
 /// How long to wait after a check, with `failures` failed ones in a row and `random` in 0..=1.
