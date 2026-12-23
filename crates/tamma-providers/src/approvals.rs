@@ -8942,14 +8942,17 @@ mod tests {
                     // #315: plain git reads of the worktree as on main, while git here starts
                     // no external diff or text conversion program.
                     "git show HEAD",
+                    // A filter that reads only its input (#1117: jq is listed).
+                    "cat 'sample file' | jq '.name'",
                 ],
             ),
             (
                 false,
                 vec![
-                    // jq is not in the command map (its `env` builtin reads secrets):
-                    // ACTION.MISSING.
-                    "cat 'sample file' | jq '.name'",
+                    // jq is listed for its filters that read only their input (#1117); one
+                    // that names the environment (`env`, `$ENV`) matches no form.
+                    "cat 'sample file' | jq env",
+                    "cat 'sample file' | jq '$ENV.HOME'",
                     "ls |",
                     "| ls",
                     "ls | | head",
@@ -12361,7 +12364,14 @@ mod heredoc_data_353 {
             "cat > a.txt <<-'EOF'\n\tx\n\tEOF\nsh ./after.sh",
         ] {
             let programs = part_programs(&repo, cmd);
-            assert!(programs.iter().any(|p| p == "sh"), "{cmd}: {programs:?}");
+            // Read as a command: `sh` by name, or, since scripts are read by their body
+            // (#1100), the script path the rules cannot read (`./after.sh` is not there).
+            assert!(
+                programs
+                    .iter()
+                    .any(|p| p == "sh" || p == tamma_decide::matrix::command_map::UNTRUSTED_PATH),
+                "{cmd}: {programs:?}"
+            );
             for dial in [25, 75] {
                 assert!(!repo.runs(dial, cmd), "{cmd} at {dial}");
             }

@@ -161,10 +161,15 @@ impl Fixture {
             return Mapped::new(JudgeOutcome::UnseeableValue, "not shown the model");
         }
         // Only a call the router sends to the model is mapped: these tests use none other.
+        let routing = crate::orchestrator_route::route(&ask);
         assert_eq!(
-            crate::orchestrator_route::route(&ask).to,
+            routing.to,
             tamma_decide::decision::RouteTo::Judge,
-            "the router does not send this call to the model"
+            "the router does not send this call to the model: rule {:?}, kind {:?}, rules {} {}",
+            routing.rule,
+            routing.kind,
+            audit.action_id,
+            audit.level,
         );
         map_reply(&ask, reply)
     }

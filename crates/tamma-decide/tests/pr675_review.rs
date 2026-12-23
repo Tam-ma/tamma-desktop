@@ -45,6 +45,9 @@ fn wrong(l: &Layout, lines: &[&str], ask: bool) -> Vec<String> {
 #[test]
 fn a_shell_option_after_the_script_is_no_syntax_check() {
     let l = checkout();
+    // Scripts are read by their body (#1100): one that writes, so running it is never the
+    // read a syntax check is.
+    std::fs::write(l.wt.join("scripts/check.sh"), "touch built.txt\n").unwrap();
     for sh in ["sh", "bash", "zsh", "dash"] {
         let c = l.classify(&format!("{sh} scripts/check.sh -n"), true);
         let run = l.classify(&format!("{sh} scripts/check.sh"), true);
