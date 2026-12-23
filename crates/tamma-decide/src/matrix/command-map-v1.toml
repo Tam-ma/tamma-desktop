@@ -4530,3 +4530,683 @@ options = [
 positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "optional" } }] }
 guards = ["requires_cwd_in_run"]
 examples = { match = ["heroku local", "heroku local web -p 5001"] }
+
+# Everyday build, test and run uses of the common toolchains (0.1.71): a program the map does
+# not list asks, so each one's local uses are listed here. Other uses (`bazel run` with a remote
+# cache flag, `flutter pub publish`, `mix hex.publish`) match no form and ask.
+
+[[form]]
+id = "just.recipes"
+command = "just"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "-v", "--verbose", "-n", "--dry-run", "--no-deps", "-l", "--list", "--summary"], arity = "flag" },
+  { names = ["-f", "--justfile", "-d", "--working-directory"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["just", "just test", "just build release", "just --list", "just -f ci/justfile lint"], not_match = ["just -f /opt/justfile build", "just CC=/opt/cc build"] }
+
+[[form]]
+id = "cmake.configure"
+command = "cmake"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+required_any_option = ["-S", "-B", "--preset"]
+double_dash = "forbidden"
+options = [
+  { names = ["-S", "-B"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["-G"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["Ninja", "Ninja Multi-Config", "Unix Makefiles", "Xcode"] } },
+  { names = ["-D"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["CMAKE_BUILD_TYPE=Debug", "CMAKE_BUILD_TYPE=Release", "CMAKE_BUILD_TYPE=RelWithDebInfo", "CMAKE_BUILD_TYPE=MinSizeRel", "CMAKE_EXPORT_COMPILE_COMMANDS=ON", "CMAKE_EXPORT_COMPILE_COMMANDS=1", "BUILD_TESTING=ON", "BUILD_TESTING=OFF", "BUILD_SHARED_LIBS=ON", "BUILD_SHARED_LIBS=OFF"] } },
+  { names = ["--preset"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+  { names = ["--fresh", "-Wno-dev"], arity = "flag" },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["cmake -S . -B build", "cmake -B build -DCMAKE_BUILD_TYPE=Release -G Ninja", "cmake --preset debug"], not_match = ["cmake -B /tmp/build", "cmake -B build -DCMAKE_TOOLCHAIN_FILE=/opt/t.cmake", "cmake -P script.cmake"] }
+
+[[form]]
+id = "cmake.build"
+command = "cmake"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+required_any_option = ["--build"]
+double_dash = "forbidden"
+options = [
+  { names = ["--build"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["--target", "-t", "--config", "--preset"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+  { names = ["-j", "--parallel"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["--clean-first", "-v", "--verbose"], arity = "flag" },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["cmake --build build", "cmake --build build --target app -j 8", "cmake --build build --config Release"], not_match = ["cmake --build /tmp/build", "cmake --install build"] }
+
+[[form]]
+id = "ctest.run"
+command = "ctest"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--output-on-failure", "-V", "--verbose", "-N", "--show-only", "--rerun-failed", "--stop-on-failure", "-Q", "--quiet"], arity = "flag" },
+  { names = ["--test-dir"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["-R", "--tests-regex", "-E", "--exclude-regex", "-L", "--label-regex"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" } },
+  { names = ["-C", "--build-config", "--preset"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+  { names = ["-j", "--parallel", "--timeout", "--repeat-until-fail"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["ctest", "ctest --test-dir build --output-on-failure", "ctest -R parser -j 4"], not_match = ["ctest --test-dir /tmp/build", "ctest -S dashboard.cmake"] }
+
+[[form]]
+id = "ninja.targets"
+command = "ninja"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-v", "--verbose", "-n", "--quiet"], arity = "flag" },
+  { names = ["-C"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["-j", "-k", "-l"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["ninja", "ninja -C build", "ninja -C build -j 8 app test"], not_match = ["ninja -C /tmp/build", "ninja -f /opt/build.ninja"] }
+
+[[form]]
+id = "bazel.build"
+command = "bazel"
+subcommand = ["build"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-k", "--keep_going", "--nobuild", "--verbose_failures"], arity = "flag" },
+  { names = ["-c", "--compilation_mode"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["fastbuild", "dbg", "opt"] } },
+  { names = ["--config"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+  { names = ["--jobs", "-j"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["bazel build //...", "bazel build -c opt //src:app"], not_match = ["bazel build --remote_cache=grpc://cache //...", "bazel build --bes_backend=grpcs://x //..."] }
+
+[[form]]
+id = "bazel.test"
+command = "bazel"
+subcommand = ["test"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-k", "--keep_going", "--verbose_failures", "--nocache_test_results"], arity = "flag" },
+  { names = ["-c", "--compilation_mode"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["fastbuild", "dbg", "opt"] } },
+  { names = ["--test_output"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["summary", "errors", "all", "streamed"] } },
+  { names = ["--config", "--test_filter"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--jobs", "-j"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["bazel test //...", "bazel test --test_output=errors //pkg:all"], not_match = ["bazel test --remote_executor=grpc://x //..."] }
+
+[[form]]
+id = "bazel.run"
+command = "bazel"
+subcommand = ["run"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["-c", "--compilation_mode"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["fastbuild", "dbg", "opt"] } },
+  { names = ["--config"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }], post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["bazel run //src:app", "bazel run //src:app -- --port 8080"], not_match = ["bazel run --run_under=/opt/x //src:app"] }
+
+[[form]]
+id = "zig.build"
+command = "zig"
+subcommand = ["build"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--summary"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["all", "failures", "none"] } },
+  { names = ["-D"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+  { names = ["--release"], arity = "optional_attached", value_kind = { kind = "literal_one_of", values = ["fast", "safe", "small"] } },
+  { names = ["-j"], arity = "attached_only", value_kind = { kind = "positive_int" } },
+]
+positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["zig build", "zig build test", "zig build run -Doptimize=ReleaseFast"], not_match = ["zig build --build-file /opt/build.zig"] }
+
+[[form]]
+id = "zig.test"
+command = "zig"
+subcommand = ["test"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["-O"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall"] } },
+]
+positionals = { pre_dd = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }], post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["zig test src/main.zig"], not_match = ["zig test /tmp/x.zig"] }
+
+[[form]]
+id = "zig.run"
+command = "zig"
+subcommand = ["run"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["-O"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall"] } },
+]
+positionals = { pre_dd = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }], post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["zig run src/main.zig -- arg"], not_match = ["zig run /tmp/x.zig"] }
+
+[[form]]
+id = "flutter.test"
+command = "flutter"
+subcommand = ["test"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--release", "--debug", "--profile", "--no-pub", "--coverage", "--fatal-infos", "--fatal-warnings", "--no-codesign"], arity = "flag" },
+  { names = ["-d", "--device-id", "--flavor", "--name", "--plain-name", "-t", "--target"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["flutter test", "flutter test test/widget_test.dart"] }
+
+[[form]]
+id = "flutter.analyze"
+command = "flutter"
+subcommand = ["analyze"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--release", "--debug", "--profile", "--no-pub", "--coverage", "--fatal-infos", "--fatal-warnings", "--no-codesign"], arity = "flag" },
+  { names = ["-d", "--device-id", "--flavor", "--name", "--plain-name", "-t", "--target"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["flutter analyze"] }
+
+[[form]]
+id = "flutter.run"
+command = "flutter"
+subcommand = ["run"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--release", "--debug", "--profile", "--no-pub", "--coverage", "--fatal-infos", "--fatal-warnings", "--no-codesign"], arity = "flag" },
+  { names = ["-d", "--device-id", "--flavor", "--name", "--plain-name", "-t", "--target"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["flutter run -d chrome", "flutter run --release"] }
+
+[[form]]
+id = "flutter.build"
+command = "flutter"
+subcommand = ["build"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--release", "--debug", "--profile", "--no-pub", "--coverage", "--fatal-infos", "--fatal-warnings", "--no-codesign"], arity = "flag" },
+  { names = ["-d", "--device-id", "--flavor", "--name", "--plain-name", "-t", "--target"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["flutter build apk --release", "flutter build ios --no-codesign"] }
+
+[[form]]
+id = "flutter.pub.get"
+command = "flutter"
+subcommand = ["pub", "get"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--offline", "--enforce-lockfile"], arity = "flag" },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["flutter pub get", "flutter pub get --enforce-lockfile"] }
+
+[[form]]
+id = "deno.run"
+command = "deno"
+subcommand = ["run"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options_after_positionals = false
+double_dash = "forbidden"
+options = [
+  { names = ["-A", "--allow-all", "-q", "--quiet", "--watch", "--check", "--no-check", "--frozen", "--cached-only", "--parallel", "--fail-fast"], arity = "flag" },
+  { names = ["--allow-read", "--allow-write", "--allow-net", "--allow-env", "--allow-run", "--allow-sys", "--allow-ffi", "-R", "-W", "-N", "-E", "-S"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--config", "-c"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["--filter"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["deno run --allow-net main.ts", "deno run -A src/server.ts --port 8000"], not_match = ["deno run /tmp/x.ts", "deno run --config /opt/deno.json main.ts"] }
+
+[[form]]
+id = "deno.test"
+command = "deno"
+subcommand = ["test"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options_after_positionals = false
+double_dash = "forbidden"
+options = [
+  { names = ["-A", "--allow-all", "-q", "--quiet", "--watch", "--check", "--no-check", "--frozen", "--cached-only", "--parallel", "--fail-fast"], arity = "flag" },
+  { names = ["--allow-read", "--allow-write", "--allow-net", "--allow-env", "--allow-run", "--allow-sys", "--allow-ffi", "-R", "-W", "-N", "-E", "-S"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--config", "-c"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["--filter"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["deno test", "deno test -A src/"], not_match = ["deno test /tmp/x.ts"] }
+
+[[form]]
+id = "deno.check"
+command = "deno"
+subcommand = ["check"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options_after_positionals = false
+double_dash = "forbidden"
+options = [
+  { names = ["-A", "--allow-all", "-q", "--quiet", "--watch", "--check", "--no-check", "--frozen", "--cached-only", "--parallel", "--fail-fast"], arity = "flag" },
+  { names = ["--allow-read", "--allow-write", "--allow-net", "--allow-env", "--allow-run", "--allow-sys", "--allow-ffi", "-R", "-W", "-N", "-E", "-S"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--config", "-c"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["--filter"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["deno check main.ts"], not_match = ["deno check /tmp/x.ts"] }
+
+[[form]]
+id = "deno.bench"
+command = "deno"
+subcommand = ["bench"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options_after_positionals = false
+double_dash = "forbidden"
+options = [
+  { names = ["-A", "--allow-all", "-q", "--quiet", "--watch", "--check", "--no-check", "--frozen", "--cached-only", "--parallel", "--fail-fast"], arity = "flag" },
+  { names = ["--allow-read", "--allow-write", "--allow-net", "--allow-env", "--allow-run", "--allow-sys", "--allow-ffi", "-R", "-W", "-N", "-E", "-S"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--config", "-c"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["--filter"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["deno bench"], not_match = ["deno bench /tmp/x.ts"] }
+
+[[form]]
+id = "deno.task"
+command = "deno"
+subcommand = ["task"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet"], arity = "flag" },
+  { names = ["--config", "-c"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["deno task dev", "deno task test --watch"], not_match = ["deno task --config /opt/deno.json dev"] }
+
+[[form]]
+id = "deno.fmt"
+command = "deno"
+subcommand = ["fmt"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--check", "-q", "--quiet", "--fix"], arity = "flag" },
+  { names = ["--config", "-c"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["deno fmt", "deno fmt --check src"], not_match = ["deno fmt /etc/x.ts"] }
+
+[[form]]
+id = "deno.lint"
+command = "deno"
+subcommand = ["lint"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--check", "-q", "--quiet", "--fix"], arity = "flag" },
+  { names = ["--config", "-c"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["deno lint", "deno lint --fix src"], not_match = ["deno lint /etc/x.ts"] }
+
+[[form]]
+id = "mix.local"
+command = "mix"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--trace", "--stale", "--failed", "--cover", "--check-formatted", "--force", "--warnings-as-errors", "--no-start", "--no-halt"], arity = "flag" },
+  { names = ["--only", "--exclude", "--include", "--seed", "--max-failures"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "literal_one_of", values = ["test", "compile", "format", "run", "phx.server", "ecto.migrate", "ecto.setup", "ecto.reset", "credo", "dialyzer", "clean"] }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["mix test", "mix test test/my_test.exs --trace", "mix compile --warnings-as-errors", "mix phx.server", "mix format --check-formatted"], not_match = ["mix hex.publish", "mix archive.install hex phx_new"] }
+
+[[form]]
+id = "mix.deps.get"
+command = "mix"
+subcommand = ["deps.get"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--only"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["mix deps.get"] }
+
+[[form]]
+id = "composer.install"
+command = "composer"
+subcommand = ["install"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--no-interaction", "-n", "--no-progress", "--prefer-dist", "--no-dev", "--no-scripts", "-q", "--quiet", "--optimize-autoloader", "-o"], arity = "flag" },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["composer install", "composer install --no-interaction --prefer-dist"], not_match = ["composer require vendor/pkg", "composer global require x"] }
+
+[[form]]
+id = "composer.test"
+command = "composer"
+subcommand = ["test"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--no-interaction", "-n", "-q", "--quiet", "-o", "--optimize", "--strict"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["composer test"] }
+
+[[form]]
+id = "composer.run-script"
+command = "composer"
+subcommand = ["run-script"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--no-interaction", "-n", "-q", "--quiet", "-o", "--optimize", "--strict"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["composer run-script lint"] }
+
+[[form]]
+id = "composer.dump-autoload"
+command = "composer"
+subcommand = ["dump-autoload"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--no-interaction", "-n", "-q", "--quiet", "-o", "--optimize", "--strict"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["composer dump-autoload -o"] }
+
+[[form]]
+id = "composer.validate"
+command = "composer"
+subcommand = ["validate"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--no-interaction", "-n", "-q", "--quiet", "-o", "--optimize", "--strict"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["composer validate --strict"] }
+
+[[form]]
+id = "tox.envs"
+command = "tox"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "-v", "--verbose", "-p", "--parallel", "-r", "--recreate", "--skip-missing-interpreters"], arity = "flag" },
+  { names = ["-e", "-f"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-c", "--conf"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "literal_one_of", values = ["run", "r", "run-parallel", "p", "list", "l"] }, repeat = { type = "optional" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["tox", "tox -e py311", "tox run -e lint", "tox -p"], not_match = ["tox -c /opt/tox.ini"] }
+
+[[form]]
+id = "tar.create"
+command = "tar"
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+allow_short_clusters = true
+required_any_option = ["-c", "--create"]
+options = [
+  { names = ["-c", "-z", "-j", "-v", "--create", "--gzip"], arity = "flag" },
+  { names = ["-f"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" }, cluster_tail = true },
+  { names = ["--file"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["-C", "--directory"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["--exclude"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["tar -czf dist.tgz dist", "tar -cf build/out.tar -C build app"], not_match = ["tar -czf /tmp/x.tgz dist", "tar -czf dist.tgz /etc", "tar -czf dist.tgz ../x"] }
+
+[[form]]
+id = "tar.list"
+command = "tar"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+required_any_option = ["-t", "--list"]
+options = [
+  { names = ["-t", "-z", "-j", "-v", "--list", "--gzip"], arity = "flag" },
+  { names = ["-f"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" }, cluster_tail = true },
+  { names = ["--file"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+examples = { match = ["tar -tzf dist.tgz", "tar -tvf build/out.tar"], not_match = ["tar -tf /etc/x.tar"] }
+
+[[form]]
+id = "just.version"
+command = "just"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version"], arity = "flag" },
+]
+examples = { match = ["just --version"] }
+
+[[form]]
+id = "cmake.version"
+command = "cmake"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version"], arity = "flag" },
+]
+examples = { match = ["cmake --version"] }
+
+[[form]]
+id = "ctest.version"
+command = "ctest"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version"], arity = "flag" },
+]
+examples = { match = ["ctest --version"] }
+
+[[form]]
+id = "ninja.version"
+command = "ninja"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version"], arity = "flag" },
+]
+examples = { match = ["ninja --version"] }
+
+[[form]]
+id = "bazel.version"
+command = "bazel"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version"], arity = "flag" },
+]
+examples = { match = ["bazel --version"] }
+
+[[form]]
+id = "flutter.version"
+command = "flutter"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version"], arity = "flag" },
+]
+examples = { match = ["flutter --version"] }
+
+[[form]]
+id = "deno.version"
+command = "deno"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version"], arity = "flag" },
+]
+examples = { match = ["deno --version"] }
+
+[[form]]
+id = "mix.version"
+command = "mix"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version"], arity = "flag" },
+]
+examples = { match = ["mix --version"] }
+
+[[form]]
+id = "composer.version"
+command = "composer"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version"], arity = "flag" },
+]
+examples = { match = ["composer --version"] }
+
+[[form]]
+id = "tox.version"
+command = "tox"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version"], arity = "flag" },
+]
+examples = { match = ["tox --version"] }
+
+[[form]]
+id = "zig.version"
+command = "zig"
+subcommand = ["version"]
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+double_dash = "forbidden"
+examples = { match = ["zig version"] }
+
