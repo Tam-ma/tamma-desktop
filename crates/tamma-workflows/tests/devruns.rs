@@ -7381,8 +7381,9 @@ fn a_held_coding_wait_asked_in_chat_takes_the_persons_reply() {
 
 /// #1109 review (Fable, L5): a held coding wait asked in chat, the person writes something
 /// else, the turn asks nothing more so the wait goes to its card, and then "stop" is passed on.
-/// Giving the card keeps the first showing, so "stop" is not the person's first reply and is
-/// refused: the run is not stopped from chat.
+/// Giving the card keeps the first showing, so "stop" is not the person's first reply after
+/// it (Tamma answered in between) and is refused: the run is not stopped from chat. Clearing the
+/// showing on release would take the card's showing as the first and stop the run.
 #[test]
 fn a_decision_after_the_person_wrote_something_else_is_not_taken_from_chat_once_the_card_is_given()
 {
@@ -7435,14 +7436,15 @@ fn a_decision_after_the_person_wrote_something_else_is_not_taken_from_chat_once_
         )
         .unwrap();
     let result = &out["tool_results"][0];
-    assert_eq!(result["status"], "failed", "{}", result["reason"]);
+    assert_eq!(result["status"], "failed", "stopping from chat is refused");
+    // Tamma's plain answer to "Which test fails?" came after the question, in a turn that
+    // started after it: "stop" may answer that.
     assert!(
         result["reason"]
             .as_str()
             .unwrap_or_default()
-            .contains("not the person's first reply"),
-        "{}",
-        result["reason"]
+            .contains("Tamma wrote something else in chat after this question"),
+        "the refusal names Tamma's words in between"
     );
     let r = get(&wf, &id);
     assert_eq!(r["status"], "active");
@@ -13504,14 +13506,13 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
             )
             .unwrap();
         let result = &out["tool_results"][0];
-        assert_eq!(result["status"], "failed", "{choice}: {}", result["reason"]);
+        assert_eq!(result["status"], "failed", "{choice}: refused");
         assert!(
             result["reason"]
                 .as_str()
                 .unwrap_or_default()
                 .contains("decided on its card only"),
-            "{choice}: {}",
-            result["reason"]
+            "{choice}: refused because it is decided on its card only"
         );
         let r = get(&wf, &id);
         assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{choice}");
@@ -13526,8 +13527,7 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
             .unwrap_err();
         assert!(
             e.message.contains("Only the person can approve filing"),
-            "{choice}: {}",
-            e.message
+            "{choice}: the Orchestrator is refused"
         );
         let r = get(&wf, &id);
         assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{choice}");

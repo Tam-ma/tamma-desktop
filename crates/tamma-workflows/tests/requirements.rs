@@ -8223,8 +8223,9 @@ fn an_approval_answered_after_a_later_question_in_chat_is_never_taken_from_chat(
 
 /// #1109 review (Fable, HIGH 2): the person asks something back, Tamma answers in plain words
 /// that end with a question of its own (no `chat.ask`), and the person writes «موافق». That word
-/// may answer Tamma's plain question, so a decision is taken only from the person's first
-/// message after the approval question: passing it on is refused.
+/// may answer Tamma's plain question: Tamma wrote in another turn (the one for the person's
+/// question) after the approval question, so passing it on is refused, and the person's own
+/// message in between would refuse it too.
 #[test]
 fn an_approval_is_taken_only_from_the_persons_first_reply_to_it() {
     let h = Harness::new();
@@ -8246,7 +8247,10 @@ fn an_approval_is_taken_only_from_the_persons_first_reply_to_it() {
     );
     person_says(&wf, "هل يشمل ذلك المرتجعات؟");
     let result = person_reply_passed_on(&h, &wf, &work, "approve", "موافق");
-    refused_because(&result, "not the person's first reply");
+    refused_because(
+        &result,
+        "Tamma wrote something else in chat after this question",
+    );
     // The plain-text turn asked nothing in chat, so the card was given then. Showing it again
     // keeps the first showing: «موافق» is still not the first reply after it.
     let r = get(&wf, &run);
@@ -8378,19 +8382,18 @@ fn an_approval_asked_in_chat_offers_the_exact_word_as_its_answer() {
     }
 }
 
-/// A tool result as an assert prints it: its tool, status and reason, never the person's
-/// words it carries (`person_words`).
+/// A tool result as an assert prints it: its tool, status and stable refusal code only, never
+/// its reason text or the person's words it carries (`person_words`).
 fn brief(result: &Value) -> Value {
-    json!({"tool": result["tool"], "status": result["status"], "reason": result["reason"]})
+    json!({"tool": result["tool"], "status": result["status"], "code": result["code"]})
 }
 
 /// Each refusal says why, so the Orchestrator can tell the person what really happened.
 fn refused_because(result: &Value, why: &str) {
-    assert_eq!(result["status"], "failed", "{}", brief(result));
+    assert_eq!(result["status"], "failed", "the tool call is refused");
     assert!(
         result["reason"].as_str().unwrap_or_default().contains(why),
-        "expected a refusal naming {why:?}: {}",
-        brief(result)
+        "expected a refusal naming {why:?}"
     );
 }
 

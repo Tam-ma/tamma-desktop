@@ -172,9 +172,10 @@ fn masking_codes_from_the_verification_reply_reach_the_rejection_reason() {
     }
 }
 
-/// A saved approval takes the exact word from chat, or a requested change; a generic yes
+/// A saved approval takes a requested change, and its card answers it. A generic yes
 /// ("Looks good!") approves nothing under the exact rule: the card stays and the person is told
-/// the word.
+/// the word. The exact word in chat approves nothing either when the saved wait has no record
+/// of being shown in chat: the card answers it.
 #[test]
 fn a_saved_requirements_approval_accepts_chat_or_hands_the_requested_change_to_the_driver() {
     for (choice, text) in [
@@ -224,10 +225,30 @@ fn a_saved_requirements_approval_accepts_chat_or_hands_the_requested_change_to_t
                 assert_eq!(queued, None, "nothing is approved");
                 continue;
             }
+            // This saved wait has no record of being shown in chat (waits saved before 0.1.69
+            // have none), so the word in chat approves nothing (#1109: it fails closed). The
+            // card stays, and it answers the recovered wait.
             assert_eq!(
                 reply["requirements"],
-                json!({"run_id":"requirements-invoices","route":"approve"})
+                json!({"run_id":"requirements-invoices","route":"not_first"})
             );
+            let saved = wf
+                .requirements_get(json!({"run_id":"requirements-invoices"}))
+                .unwrap();
+            assert_eq!(saved["waiting_for_you"], true, "the card is still shown");
+            let queued: Option<String> = db
+                .query_row(
+                    "SELECT pending_choice FROM requirements_runs WHERE run_id='requirements-invoices'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(queued, None, "nothing is approved from chat");
+            wf.requirements_respond(
+                json!({"run_id":"requirements-invoices","wait_id":"review-1","choice":"approve"}),
+                "local:test",
+            )
+            .unwrap();
         } else {
             let mut p = json!({"run_id":"requirements-invoices","wait_id":"review-1","choice":"change","change":"  "});
             let err = wf

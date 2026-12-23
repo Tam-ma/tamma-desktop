@@ -607,9 +607,10 @@ pub(crate) const HOW_TO_ANSWER: [&str; 2] = ["not_exact", "ask"];
 
 /// Why the person's message at `msg_seq` is not their first reply to a decision shown at
 /// `shown_seq`, if it is not: a decision is taken only from the reply right after it.
-/// - Tamma wrote anything in chat in between, other than in the turn that showed the
-///   decision: a later question (`chat.ask`) or plain words ("Open a PR?"), the message may
-///   answer it.
+/// - Tamma wrote anything in chat in between, in a turn that started after the decision was
+///   shown: a later question (`chat.ask`) or plain words ("Open a PR?"), the message may answer
+///   it. The closing words of a turn that started before it (the one that asked it, or whose
+///   answer moved the run on to it) are no new question.
 /// - The person wrote anything else in between: Tamma's reply to that may have asked them
 ///   something in plain words. Only a message the requirements thread answered with how to
 ///   answer the approval ([`HOW_TO_ANSWER`]: how to approve, or the card asking where a held
@@ -633,9 +634,12 @@ pub(crate) fn not_first_reply(
             |r| r.get(0),
         )?)
     };
-    // The turn that showed the decision: its own closing words are part of the question.
-    let same_turn = "m.causation_id IS NOT NULL AND m.causation_id IS
-        (SELECT s.causation_id FROM orc_messages s WHERE s.seq = ?2)";
+    // A turn that started before the decision was shown (its trigger is older) wrote its
+    // closing words around it: the turn that asked it, or the one whose answer moved the run
+    // on to it. Only a turn that started after the showing can have asked something else.
+    // A trigger not found counts as after the showing.
+    let same_turn = "m.causation_id IS NOT NULL AND
+        COALESCE((SELECT c.seq FROM orc_messages c WHERE c.message_id = m.causation_id), ?3) < ?2";
     if between(
         "outbound",
         &format!("m.kind = 'orc' AND json_extract(m.body, '$.asks') = 1 AND NOT ({same_turn})"),
@@ -1919,10 +1923,11 @@ mod first_reply_tests {
         assert!(refused(None, vec![person("between")]), "no reply at all");
     }
 
-    /// Fable H1 and M1: anything Tamma writes in chat after the question, in another turn,
-    /// leaves the next message no first reply: its answer to a held message the person sent on
-    /// ("Shall I start a second run?"), or a wake-up's "Open a PR?". The closing words of the
-    /// turn that asked the question are part of it.
+    /// Fable H1 and M1: anything Tamma writes in chat after the question, in a turn that
+    /// started after it, leaves the next message no first reply: its answer to a held message
+    /// the person sent on ("Shall I start a second run?"), or a wake-up's "Open a PR?". The
+    /// closing words of a turn that started before it (the one that asked it, or the one whose
+    /// answer moved the run on to it) are no new question.
     #[test]
     fn tamma_writing_in_another_turn_after_the_question_leaves_no_first_reply() {
         let held = run_reply(json!({"text": "-", "run_id": "r", "reply_kind": "ask"}));
@@ -1946,6 +1951,12 @@ mod first_reply_tests {
         assert!(
             !refused(Some("trigger"), vec![tamma("trigger")]),
             "the asking turn's own closing words"
+        );
+        // A run's own note shows the next wait in the turn that answered the last one: that
+        // turn's closing words come after it, and ask nothing new.
+        assert!(
+            !refused(None, vec![tamma("trigger")]),
+            "the closing words of the turn that moved the run on"
         );
     }
 }
