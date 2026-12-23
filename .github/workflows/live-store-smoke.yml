@@ -8,7 +8,8 @@ name: Live store smoke
 # - Called by release.yml with the packaged `tammad` of that release (`release-artifacts`), and
 #   `publish-release` waits for it.
 # - Daily and by hand, it builds `tammad` from the ref it runs on (main on the schedule), so a
-#   store change that breaks this app is caught without a release.
+#   store change that breaks this app is caught without a release; and on a pull request that
+#   changes the reader, the prompt layers or this gate.
 #
 # Store-side, Tam-ma/flows runs the latest released `tammad store-smoke` against staging before
 # promoting to production (TAMMA_FLOWS_URL names staging there; this file never sets it).
@@ -23,6 +24,18 @@ on:
   schedule:
     - cron: "17 5 * * *"
   workflow_dispatch:
+  # A change to the store reader, the prompt layers or this gate is checked against the live
+  # store before it merges, not first at the release.
+  pull_request:
+    paths:
+      - ".github/workflows/live-store-smoke.yml"
+      - "crates/tamma-workflows/src/flow_store.rs"
+      - "crates/tamma-workflows/src/role_prompts.rs"
+      - "crates/tamma-workflows/flows/keys.json"
+      - "crates/tamma-threads/src/config/role_prompts.rs"
+      - "crates/tammad/src/flow_store.rs"
+      - "crates/tammad/src/store_smoke.rs"
+      - "crates/tammad/src/store_smoke/**"
 
 permissions: {}
 
