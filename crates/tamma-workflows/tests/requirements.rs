@@ -161,6 +161,8 @@ struct FakeBrain {
     no_deadline: AtomicBool,
     /// The choices this server marks for the Orchestrator (`orchestrator: true`).
     marks: Mutex<Vec<&'static str>>,
+    /// The deadline every wait carries instead of the policy's (one already past, say).
+    deadline: Mutex<Option<i64>>,
     /// The earlier stages each stage's step reads (`reads_stages`), as a flow declares them.
     reads: Mutex<HashMap<String, Vec<String>>>,
 }
@@ -183,6 +185,8 @@ impl FakeBrain {
         if let ReqDecision::Await(ref mut w) = decision {
             if self.no_deadline.load(Ordering::SeqCst) {
                 w.expires_at_ms = None;
+            } else if let Some(at) = *self.deadline.lock().unwrap() {
+                w.expires_at_ms = Some(at);
             }
             let marks = self.marks.lock().unwrap();
             for o in &mut w.options {
@@ -1476,10 +1480,10 @@ fn decisions_that_change_the_tested_behaviour_go_to_the_person_at_any_automation
 /// approved by automation either; a person who chose to skip the questions keeps it.
 /// The cell's own requirements flow asks with no deadline and marks nothing: automation
 /// approves at the dial as before. A wait it marked for the Orchestrator takes an answer on
-/// the person's behalf only for a marked choice, refused here before any request otherwise;
-/// the person still answers it.
+/// the person's behalf only for a marked choice, deadline or not, refused here before any
+/// request otherwise; the person still answers it.
 #[test]
-fn on_tamma_ai_automation_answers_a_wait_with_no_deadline_only_as_its_marks_allow() {
+fn on_tamma_ai_automation_answers_a_marked_wait_only_as_its_marks_allow() {
     let written = json!({"issueId": "local", "criteria": [
         {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
         "summary": "Invoice export.", "outOfScope": [], "assumptions": []});
@@ -1495,8 +1499,9 @@ fn on_tamma_ai_automation_answers_a_wait_with_no_deadline_only_as_its_marks_allo
         (vec![], true, true),
         (vec![policy::CHOICE_CHANGE], true, false),
         (vec![policy::CHOICE_APPROVE], true, true),
-        // A deadline keeps the cell's own fallback, so the dial still answers.
-        (vec![policy::CHOICE_CHANGE], false, true),
+        // A deadline never widens who may answer: approve is still not marked.
+        (vec![policy::CHOICE_CHANGE], false, false),
+        (vec![policy::CHOICE_APPROVE], false, true),
     ] {
         let h = Harness::new();
         let model = Model::new();
@@ -1518,7 +1523,7 @@ fn on_tamma_ai_automation_answers_a_wait_with_no_deadline_only_as_its_marks_allo
         }
         assert_eq!(r["stage"], "approve", "{marks:?}: {r}");
         assert_eq!(r["waiting_for_you"], true, "{marks:?}: {r}");
-        assert!(r["wait"]["expires_at_ms"].is_null(), "{r}");
+        assert_eq!(r["wait"]["expires_at_ms"].is_null(), no_deadline, "{r}");
         assert_eq!(responds(&b), 0, "{marks:?}");
         let wait_id = r["wait"]["wait_id"].as_str().unwrap().to_owned();
         assert!(wf
@@ -1573,6 +1578,93 @@ fn recovery_approves_a_marked_wait_with_no_deadline_only_for_a_marked_approve() 
             assert_eq!(responds, 0, "a refused answer reached Tamma AI");
         }
     }
+}
+
+/// The fix asks nothing new at any dial level on the waits the cell's own requirements flow
+/// sends (no marks): at each level the dial approves exactly as 0.1.70 did, where the gate let
+/// every answer through on an unmarked wait, so the outcome is the level's alone, the same
+/// with a deadline, with one already past, and with none. 75 is the benchmark's level.
+#[test]
+fn on_an_unmarked_wait_the_dial_approves_at_each_level_as_before_deadline_or_not() {
+    let written = json!({"issueId": "local", "criteria": [
+        {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
+        "summary": "Invoice export.", "outOfScope": [], "assumptions": []});
+    let mut by_level = Vec::new();
+    for level in [0_u8, 25, 50, 75, 100] {
+        let mut outcomes = Vec::new();
+        for (no_deadline, deadline) in [(true, None), (false, None), (false, Some(1))] {
+            let h = Harness::new();
+            let model = Model::new();
+            let b = FakeBrain::new();
+            b.no_deadline.store(no_deadline, Ordering::SeqCst);
+            *b.deadline.lock().unwrap() = deadline;
+            let wf = open(&h, &model, Some(&b), 3);
+            set_dial(&wf, level);
+            model.push("write", written.clone());
+            let (_, run) = start(
+                &wf,
+                "Add a CSV export button to the invoices page for admins",
+            );
+            outcomes.push(get(&wf, &run)["status"] == "completed");
+        }
+        assert!(
+            outcomes.iter().all(|o| *o == outcomes[0]),
+            "level {level}: a deadline changed the dial's answer: {outcomes:?}"
+        );
+        by_level.push((level, outcomes[0]));
+    }
+    assert_eq!(
+        by_level,
+        [(0, false), (25, false), (50, false), (75, true), (100, true)],
+        "the dial's automatic approval by level"
+    );
+}
+
+/// A marked wait whose deadline already passed is still the person's: the dial, the
+/// recovery and the Orchestrator pick nothing on it. The run does not end as done and does
+/// not go quiet: it stays open, waiting on the person, with the question and its deadline on
+/// the card, and Tamma AI's own expiry path (or the person) settles it.
+#[test]
+fn a_marked_wait_past_its_deadline_waits_for_the_person_and_is_not_done() {
+    let h = Harness::new();
+    let model = Model::new();
+    let b = FakeBrain::new();
+    *b.marks.lock().unwrap() = vec![policy::CHOICE_CHANGE];
+    *b.deadline.lock().unwrap() = Some(1);
+    let wf = open(&h, &model, Some(&b), 3);
+    set_dial(&wf, 100);
+    let (_, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    let responds = |b: &FakeBrain| {
+        b.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains(r#""respond""#))
+            .count()
+    };
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["wait"]["expires_at_ms"], 1, "{r}");
+    assert!(!r["wait"]["question"].as_str().unwrap_or_default().is_empty(), "{r}");
+    let wait_id = r["wait"]["wait_id"].as_str().unwrap().to_owned();
+    assert!(wf
+        .requirements_answer_as_orchestrator_for_tests(&run, &wait_id, policy::CHOICE_APPROVE)
+        .is_err());
+    // A restart after the deadline does not answer it either.
+    wf.requirements_resume(json!({})).unwrap();
+    let again = get(&wf, &run);
+    assert_eq!(again["status"], "active", "{again}");
+    assert_eq!(again["waiting_for_you"], true, "{again}");
+    assert_eq!(responds(&b), 0, "a non-person answer reached Tamma AI");
+    // The person still answers it.
+    respond(&wf, &run, policy::CHOICE_APPROVE);
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    assert_eq!(responds(&b), 1);
 }
 
 #[test]

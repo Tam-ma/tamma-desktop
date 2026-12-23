@@ -82,21 +82,31 @@ impl WaitChoice {
     }
 }
 
-/// Whether an answer not given by the person may pick `choice` on `wait` of a requirements,
-/// debug or coding run. These runs are never catalog flows: Tamma AI starts them only as
-/// `desktop-requirements`, `desktop-debug` or `desktop-coding` (the starts refuse any other
-/// flow), and those flows keep their automation. A catalog flow's wait takes the full answer
-/// rule on the run path instead (`HumanWaits::answer`). What still holds here: a wait with no
-/// deadline whose options Tamma AI marked for the Orchestrator takes an automatic answer only
-/// for a marked option (this computer's own waits mark nothing).
+/// Whether an answer not given by the person (the Orchestrator, the dial, the late `change`)
+/// may pick `choice` on `wait` of a requirements, debug or coding run.
+///
+/// - A wait whose options Tamma AI marked for the Orchestrator takes such an answer only for a
+///   marked option. A deadline never widens this: when it passes, the run takes the wait's own
+///   expiry path (or keeps waiting), it never has a non-person pick an option.
+/// - [`ENDS_RUN`] is never such an answer (a safety floor: the wire marks no option as the one
+///   that ends the run, and Desktop stops a run on it as "stopped by the person").
+/// - Otherwise the run's own gates decide (the dial's level, the person-only waits).
+///
+/// These runs are never catalog flows: Tamma AI starts them only as `desktop-requirements`,
+/// `desktop-debug` or `desktop-coding` (the starts refuse any other flow). A catalog flow's
+/// wait takes the full answer rule on the run path instead (`HumanWaits::answer`).
 pub(crate) fn auto_answer_allowed(wait: &ReqWait, choice: &str) -> bool {
-    !wait.options.iter().any(|o| o.orchestrator)
-        || wait.expires_at_ms.is_some()
-        || wait
-            .options
-            .iter()
-            .any(|o| o.id == choice && o.orchestrator)
+    choice != ENDS_RUN
+        && (!wait.options.iter().any(|o| o.orchestrator)
+            || wait
+                .options
+                .iter()
+                .any(|o| o.id == choice && o.orchestrator))
 }
+
+/// The choice that stops a coding or debugging run (`coding::CHOICE_ABORT`,
+/// `debug::CHOICE_ABORT`): only the person ends a run.
+pub(crate) const ENDS_RUN: &str = crate::devruns::coding::CHOICE_ABORT;
 
 /// What a run waits on from the person.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,5 +385,104 @@ impl RequirementsBackend for LocalBackend {
 
     fn cancel(&self, token: &str) -> Result<Advance> {
         Self::advance(Self::load(token)?.cancel())
+    }
+}
+
+#[cfg(test)]
+mod answer_rule_tests {
+    use super::{auto_answer_allowed, ReqWait, WaitChoice, ENDS_RUN};
+    use crate::devruns::{coding, debug, missing_tool};
+
+    const SOON: i64 = 1_900_000_000_000;
+    const PAST: i64 = 1;
+
+    fn wait(reason: &str, deadline: Option<i64>, options: &[(&str, bool)]) -> ReqWait {
+        ReqWait {
+            wait_id: "w".into(),
+            stage_id: "s".into(),
+            kind: "question".into(),
+            reason_code: Some(reason.into()),
+            question: "Go on?".into(),
+            options: options
+                .iter()
+                .map(|(id, marked)| WaitChoice::new(id, id).for_orchestrator(*marked))
+                .collect(),
+            questions: Vec::new(),
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
+            expires_at_ms: deadline,
+        }
+    }
+
+    /// The waits only a person may answer, as these runs ask them: each with the option a
+    /// non-person may not pick, and one the wait marked for the Orchestrator.
+    fn person_only() -> Vec<(&'static str, &'static str, &'static str)> {
+        vec![
+            // Ending a run.
+            (debug::REPEATING, ENDS_RUN, coding::CHOICE_MORE_INFO),
+            (missing_tool::MISSING_TOOL, ENDS_RUN, coding::CHOICE_MORE_INFO),
+            // Going past the review's round cap.
+            (coding::ROUND_CAP_REACHED, coding::CHOICE_RETRY, coding::CHOICE_TECH_DEBT),
+            // Undoing the red tests' edit.
+            (coding::RED_TESTS_EDITED, coding::CHOICE_RESTORE_RED_TESTS, coding::CHOICE_RETRY),
+            // An approval.
+            ("approve", super::policy::CHOICE_APPROVE, super::policy::CHOICE_CHANGE),
+            // An outside effect that cannot be checked first (filing an issue).
+            ("file_issue", "approve", "skip"),
+        ]
+    }
+
+    /// A deadline never widens who may answer: on a wait with marked options a non-person
+    /// picks only a marked one, with the deadline ahead and after it has passed.
+    #[test]
+    fn a_deadline_never_lets_a_non_person_pick_an_unmarked_option() {
+        for (reason, person_only, marked) in person_only() {
+            for deadline in [None, Some(SOON), Some(PAST)] {
+                let w = wait(reason, deadline, &[(person_only, false), (marked, true)]);
+                assert!(
+                    !auto_answer_allowed(&w, person_only),
+                    "{reason} {deadline:?} {person_only}"
+                );
+                assert!(
+                    auto_answer_allowed(&w, marked),
+                    "{reason} {deadline:?} {marked}"
+                );
+            }
+        }
+    }
+
+    /// Ending a run is never a non-person's answer, even marked, even with no marks at all.
+    #[test]
+    fn a_non_person_never_ends_a_run() {
+        for deadline in [None, Some(SOON), Some(PAST)] {
+            for marked in [false, true] {
+                let w = wait(
+                    debug::REPEATING,
+                    deadline,
+                    &[(ENDS_RUN, marked), (coding::CHOICE_MORE_INFO, false)],
+                );
+                assert!(!auto_answer_allowed(&w, ENDS_RUN), "{deadline:?} {marked}");
+            }
+        }
+        assert_eq!(ENDS_RUN, debug::CHOICE_ABORT);
+    }
+
+    /// A wait that marks nothing (the cell's own requirements, debug and coding flows, and
+    /// this computer's waits) keeps the run's own gates: the dial, the Orchestrator's limits.
+    #[test]
+    fn a_wait_that_marks_nothing_leaves_the_answer_to_the_runs_own_gates() {
+        for deadline in [None, Some(SOON), Some(PAST)] {
+            let w = wait(
+                "approve",
+                deadline,
+                &[
+                    (super::policy::CHOICE_APPROVE, false),
+                    (super::policy::CHOICE_CHANGE, false),
+                ],
+            );
+            assert!(auto_answer_allowed(&w, super::policy::CHOICE_APPROVE));
+            assert!(auto_answer_allowed(&w, super::policy::CHOICE_CHANGE));
+        }
     }
 }

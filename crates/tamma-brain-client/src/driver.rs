@@ -735,10 +735,6 @@ fn hash_target_list(targets: &[String]) -> String {
     sha256_hex(buf.as_bytes())
 }
 
-/// The one automatic answer a plain approval with a deadline takes: the cell's decline
-/// (`CatalogFlowPolicy.ChoiceDecline`), exactly as the option is named.
-const DECLINE_CHOICE: &str = "decline";
-
 /// Choices that reject, cancel, defer, or request edits to a bound plan (always permitted even
 /// when local bound-plan evidence is missing, truncated, or mismatched).
 fn is_plan_rejection_choice(choice: &str) -> bool {
@@ -1037,8 +1033,8 @@ pub struct PendingHuman {
     pub action_key: Option<String>,
     pub expires_at_ms: u64,
     /// True when the wait has no deadline (`expires_at_ms` 0): it waits until the person
-    /// answers or cancels, and an automatic answer may pick only an option marked
-    /// `orchestrator`.
+    /// answers or cancels. (An automatic answer picks only an option marked `orchestrator`,
+    /// deadline or not: [`Self::takes_auto`].)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub requires_user_answer: bool,
     /// Optional local binding key from `AwaitHumanDirective.binds` (e.g. `"plan"`).
@@ -1131,21 +1127,14 @@ impl PendingHuman {
     }
 
     /// True when an automatic answer (`answered_by: auto`) may pick `choice`: one of the
-    /// wait's options, and either marked `orchestrator` or the `decline` option of an
-    /// approval that has a deadline (names compared exactly, as the cell names them). Any
-    /// other automatic answer needs a person instead, so a wait with no deadline takes only
-    /// marked options.
+    /// wait's options marked `orchestrator` (names compared exactly, as the cell names them).
+    /// Any other automatic answer needs a person instead. A deadline never widens who may
+    /// answer: an approval's `decline` is the person's too, and a deadline that passes leads
+    /// only to the flow's own timeout outcome, which the cell takes.
     pub fn takes_auto(&self, choice: &str) -> bool {
-        let Some(option) = self.options.iter().find(|o| o.id == choice) else {
-            return false;
-        };
-        option.orchestrator
-            || (!self.requires_user_answer
-                && matches!(
-                    self.kind,
-                    HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
-                )
-                && option.id == DECLINE_CHOICE)
+        self.options
+            .iter()
+            .any(|o| o.id == choice && o.orchestrator)
     }
 
     /// True when this wait carries a structured `{name, sha256}` cell binding whose local plan
@@ -3977,34 +3966,79 @@ mod tests {
         assert!(shown["options"][1].get("orchestrator").is_none());
     }
 
+    /// A deadline never widens who may answer. The waits only a person may answer (ending a
+    /// run, going past or resetting a cap, undo, an approval, an outside effect that cannot be
+    /// checked first) refuse every automatic answer, before the deadline and after it, the
+    /// approval's `decline` included; the person still answers them.
     #[tokio::test]
-    async fn an_approval_with_a_deadline_takes_only_an_automatic_decline() {
+    async fn a_deadline_never_lets_an_automatic_answer_pick_a_person_only_option() {
         let soon = 1_900_000_000_000;
         // A deadline already past is still a deadline: the cell, not Desktop, closes the wait.
-        for (kind, expires) in [
-            (HumanWaitKind::ActionApproval, soon),
-            (HumanWaitKind::PlanDecision, soon),
-            (HumanWaitKind::ActionApproval, 1),
-        ] {
-            let d = answer_rule_wait(kind, expires, &[("approve", false), ("decline", false)]);
-            assert!(!d.has_no_timeout());
-            assert!(answer_as(d.clone(), "decline", AnsweredBy::Auto)
-                .await
-                .unwrap());
-            let e = answer_as(d.clone(), "approve", AnsweredBy::Auto)
-                .await
-                .unwrap_err();
-            assert!(matches!(e, BrainClientError::Invalid(_)), "{kind:?}: {e:?}");
-            assert!(answer_as(d, "approve", AnsweredBy::User).await.unwrap());
+        let past = 1;
+        type Case<'a> = (HumanWaitKind, &'a str, &'a [&'a str]);
+        let cases: [Case; 5] = [
+            (HumanWaitKind::Escalation, "end_run", &["abort", "retry"]),
+            (
+                HumanWaitKind::Escalation,
+                "round_cap_reached",
+                &["raise_cap", "reset_cap", "stop"],
+            ),
+            (HumanWaitKind::Question, "undo", &["undo", "keep"]),
+            (HumanWaitKind::ActionApproval, "push", &["approve", "decline"]),
+            (HumanWaitKind::PlanDecision, "outside_effect", &["approve", "decline"]),
+        ];
+        for (kind, reason, options) in cases {
+            for expires in [soon, past] {
+                let marks: Vec<(&str, bool)> = options.iter().map(|o| (*o, false)).collect();
+                let mut d = answer_rule_wait(kind, expires, &marks);
+                d.reason_code = Some(reason.into());
+                assert!(!d.has_no_timeout());
+                for choice in options {
+                    assert!(
+                        !PendingHuman::from_directive("run-1", d.clone()).takes_auto(choice),
+                        "{kind:?} {reason} {expires} {choice}"
+                    );
+                    let e = answer_as(d.clone(), choice, AnsweredBy::Auto)
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        matches!(e, BrainClientError::Invalid(_)),
+                        "{kind:?} {reason} {expires} {choice}: {e:?}"
+                    );
+                    assert!(
+                        answer_as(d.clone(), choice, AnsweredBy::User).await.unwrap(),
+                        "{kind:?} {reason} {expires} {choice}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A wait with marked options and a deadline takes an automatic answer only for a marked
+    /// option, before the deadline and after it.
+    #[tokio::test]
+    async fn a_marked_wait_with_a_deadline_takes_an_automatic_answer_only_for_a_marked_option() {
+        for kind in [HumanWaitKind::ActionApproval, HumanWaitKind::Question] {
+            for expires in [1_900_000_000_000, 1] {
+                let d = answer_rule_wait(kind, expires, &[("retry", true), ("decline", false)]);
+                assert!(answer_as(d.clone(), "retry", AnsweredBy::Auto)
+                    .await
+                    .unwrap());
+                let e = answer_as(d.clone(), "decline", AnsweredBy::Auto)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(e, BrainClientError::Invalid(_)), "{kind:?}: {e:?}");
+                assert!(answer_as(d, "decline", AnsweredBy::User).await.unwrap());
+            }
         }
     }
 
     #[tokio::test]
-    async fn an_automatic_answer_is_refused_unless_it_is_the_cells_own_decline_option() {
+    async fn an_automatic_answer_is_refused_unless_its_option_is_marked() {
         let soon = 1_900_000_000_000;
         type Case<'a> = (HumanWaitKind, &'a [(&'a str, bool)], &'a str);
         let cases: [Case; 9] = [
-            // Other ways of saying no are not the cell's decline.
+            // No way of saying no is open to automation.
             (
                 HumanWaitKind::ActionApproval,
                 &[("approve", false), ("reject", false)],

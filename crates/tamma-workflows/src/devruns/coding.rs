@@ -2175,14 +2175,14 @@ impl State {
     }
 
     /// The Orchestrator's answer to a stuck review, checked against its authority (the cell's
-    /// settle rules): a person-only cancel; a direction needs text and is given once per run;
+    /// settle rules; the cancel is the person's, refused before this by
+    /// `requirements::auto_answer_allowed`): a direction needs text and is given once per run;
     /// a critical or unrated finding is never accepted as done by it; going against the
     /// recommendation needs a reason. `Err` says why, in words for its next turn.
     pub fn orchestrator_may_decide(&self, choice: &str, note: Option<&str>) -> Result<(), String> {
         let note = note.map(str::trim).filter(|n| !n.is_empty());
         let (recommended, _) = self.review_recommendation();
         match choice {
-            CHOICE_ABORT => Err("Only the person can cancel the run: give it to them with workflow.ask_person.".into()),
             CHOICE_RETRY | CHOICE_REPLAN if note.is_none() => {
                 Err("A direction needs text: give it as the note.".into())
             }
@@ -2775,8 +2775,8 @@ impl State {
     }
 
     /// The Orchestrator's answer to a red-edit decision, checked against its authority (as a
-    /// stuck review's): a person-only cancel; a direction or a reason as its note; no restore of
-    /// an edit restored before. `Err` says why, in words for its next turn.
+    /// stuck review's; the cancel is the person's, refused before this): a direction or a
+    /// reason as its note; no restore of an edit restored before. `Err` says why, in words for its next turn.
     pub fn orchestrator_may_decide_red_edit(
         &self,
         choice: &str,
@@ -2784,7 +2784,6 @@ impl State {
     ) -> Result<(), String> {
         let note = note.map(str::trim).filter(|n| !n.is_empty());
         match choice {
-            CHOICE_ABORT => Err("Only the person can cancel the run: give it to them with workflow.ask_person.".into()),
             CHOICE_RESTORE_RED_TESTS | CHOICE_APPROVE_RED_EDIT if note.is_none() => Err(
                 "Give your direction (restore) or the reason the change is right (approve) as the note.".into(),
             ),
@@ -5759,10 +5758,6 @@ mod tests {
         let s = stuck_on(rated("sum-fp", rate("broken_feature", "rare", "major")));
         assert!(s.orchestrator_can_settle());
         assert!(s
-            .orchestrator_may_decide(CHOICE_ABORT, Some("stop"))
-            .unwrap_err()
-            .contains("Only the person can cancel"));
-        assert!(s
             .orchestrator_may_decide(CHOICE_RETRY, None)
             .unwrap_err()
             .contains("needs text"));
@@ -6386,9 +6381,6 @@ mod tests {
     #[test]
     fn the_orchestrator_decides_edited_red_tests_within_its_authority() {
         let s = edited_three_times();
-        assert!(s
-            .orchestrator_may_decide_red_edit(CHOICE_ABORT, Some("stop"))
-            .is_err());
         assert!(s
             .orchestrator_may_decide_red_edit(CHOICE_RESTORE_RED_TESTS, None)
             .is_err());

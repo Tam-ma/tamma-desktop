@@ -8553,9 +8553,11 @@ impl Workflows {
             if by != crate::orc::asks::PERSON
                 && !crate::requirements::auto_answer_allowed(&wait, &choice)
             {
-                return Err(WorkflowError::invalid(
-                    "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator.",
-                ));
+                return Err(WorkflowError::invalid(if choice == crate::requirements::ENDS_RUN {
+                    "Only the person can cancel the run: give it to them with workflow.ask_person."
+                } else {
+                    "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator."
+                }));
             }
             let red_edit_decision = coding::is_red_edit_decision(wait.reason_code.as_deref());
             if review_decision || red_edit_decision {
