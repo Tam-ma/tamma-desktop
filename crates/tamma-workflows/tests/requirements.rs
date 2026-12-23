@@ -9753,7 +9753,7 @@ fn a_refused_orchestrator_change_takes_back_its_change_request() {
         "requirements.changes",
         "requirements.change_by",
     ]
-    .map(|s| kept(s));
+    .map(kept);
     assert_eq!(change_request_of(&h, &run), None);
     // While Tamma AI is unreachable, the change is recorded here as the Orchestrator's.
     b.offline.store(true, Ordering::SeqCst);
@@ -9782,7 +9782,7 @@ fn a_refused_orchestrator_change_takes_back_its_change_request() {
         "requirements.changes",
         "requirements.change_by",
     ]
-    .map(|s| kept(s));
+    .map(kept);
     assert_eq!(after, before);
     assert_eq!(kept_of(&h, UNDO, &run), None);
 }

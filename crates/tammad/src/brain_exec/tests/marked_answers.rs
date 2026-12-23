@@ -229,9 +229,11 @@ async fn a_refused_automatic_answer_leaves_the_wait_to_the_person_for_good() {
     assert!(!kept_step_texts(&w).iter().any(|t| t.contains(AUTO_NOTE)));
 }
 
-/// tamma-brain #130 (live on Lite): an automatic answer that would complete a run with open
-/// findings is refused with the recorded `400 {"code":"bad_request","message":"bad request:
-/// approval_requires_user"}`. The same path as any refusal: the wait reopens for the person,
+/// tamma-brain #130 (live on Lite, and on Full through the gateway): an automatic answer that
+/// would complete a run with open findings is refused with the recorded `400
+/// {"code":"bad_request","message":"bad request: approval_requires_user"}`, even for an option
+/// the wait marked for the Orchestrator (without the mark this client never sends it: an
+/// unmarked `complete` is not one an automatic answer may pick). The same path as any refusal: the wait reopens for the person,
 /// the card comes back as theirs alone, no second automatic answer is sent, and the person's
 /// answer finishes the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -244,7 +246,7 @@ async fn a_lite_refusal_to_complete_with_failed_done_checks_reopens_the_wait_for
         "The done checks failed. Repair, or complete anyway?",
     );
     checks.reason_code = Some("done_checks_failed".into());
-    checks.options = vec![option("repair", false), option("complete", false)];
+    checks.options = vec![option("repair", false), option("complete", true)];
     install(&w, vec![("plan", checks)]);
     script_turns(&w, &["Planned.", "Applied.", "Finished."]);
     let run_id = started(&w, "acme/app#25").await;
@@ -260,6 +262,9 @@ async fn a_lite_refusal_to_complete_with_failed_done_checks_reopens_the_wait_for
         refused.is_err(),
         "the refused automatic answer reported success"
     );
+    // It reached the cell, and the cell refused it (the mock records a request before it
+    // replies, so both are in by the time the answer comes back).
+    assert_eq!(answers(&w), vec![sent("wait-checks", "complete", "auto")]);
     assert_eq!(
         w.mock
             .seen()
