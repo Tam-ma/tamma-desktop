@@ -3350,6 +3350,19 @@ mod tests {
             derive_action_outcome(&explicit),
             Some(ActionOutcome::Denied)
         );
+        // An unverified change: sent back to its checks, with no action outcome to route on.
+        let unverified = CallOutcome {
+            status: CallStatus::NeedsRevision,
+            note: Some("git_action.unverified_change".into()),
+            ..Default::default()
+        };
+        assert_eq!(derive_action_outcome(&unverified), None);
+        let receipt = build_receipt(vec![unverified]);
+        assert_eq!(receipt.status, ReceiptStatus::NeedsRevision);
+        assert_eq!(
+            receipt.notes.as_deref(),
+            Some("git_action.unverified_change")
+        );
     }
 
     /// What this computer adds under the Brain's question (for example which done checks

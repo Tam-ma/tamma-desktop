@@ -1403,6 +1403,9 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "verify_gate.cancelled"
         | "verify_gate.changed_checkout"
         | "git_action.requires_approval"
+        // A delivery of a change that is not verified (its checkout gone or changed since the
+        // checks): `needs_revision`, sent back to its checks.
+        | "git_action.unverified_change"
         | "git_action.no_workspace"
         | "git_action.failed"
         | "git_action.sync_conflict"

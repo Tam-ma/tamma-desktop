@@ -1518,6 +1518,21 @@ fn checks_failed_route(
     Some((steps, loops))
 }
 
+/// Where a delivery of an unverified change goes again (see the `needs_revision` route): the
+/// playbook from its last verify stage before `deliver_stage` on.
+fn revise_route(r: &RunState, deliver_stage: &str) -> Option<VecDeque<StepDirective>> {
+    let end = r
+        .playbook
+        .iter()
+        .position(|s| s.stage_id == deliver_stage)?;
+    let verify_at = r.playbook[..end].iter().rposition(|s| {
+        s.exact_calls
+            .iter()
+            .any(|c| matches!(c, ExactCall::VerifyGate { .. }))
+    })?;
+    Some(r.playbook[verify_at..].iter().cloned().collect())
+}
+
 fn mint(st: &mut State, run_id: &str) -> String {
     if let Some(r) = st.runs.get_mut(run_id) {
         if !r.token.is_empty() {
@@ -1832,6 +1847,22 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                     }
                     r.steps = again;
                     failed = false;
+                }
+            }
+            // A delivery of a change that is not verified (`needs_revision`) goes back through
+            // its checks, as the cell's `on_revise` sends it: from the last verify stage before
+            // this delivery, while the run's loops are under `max_loops` (one round at least);
+            // after that, or with no verify stage, it asks the person as a failed delivery.
+            if req.receipt.status == ReceiptStatus::NeedsRevision {
+                match revise_route(r, &req.stage_id) {
+                    Some(mut again) if r.loop_count < r.routes.max_loops.max(1) => {
+                        r.loop_count += 1;
+                        for (i, d) in again.iter_mut().enumerate() {
+                            d.step_seq = req.step_seq + 1 + i as u32;
+                        }
+                        r.steps = again;
+                    }
+                    _ => failed = true,
                 }
             }
             match req.receipt.action_outcome {

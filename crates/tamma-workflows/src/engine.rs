@@ -8394,6 +8394,21 @@ impl Workflows {
 
 /// Metadata for a pre-execution tool call held outside a step's `allowed_tools` allowlist
 /// and decided by the orchestrator's rules engine (< 100 ms, no model call).
+/// What [`Workflows::cloud_checkout_restore`] found of a run's checkout after a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckoutRestored {
+    /// Still there, holding other content than the recorded change.
+    Changed(PathBuf),
+    /// Its folder was gone; made again from the run's branch or saved commit, holding the
+    /// change.
+    MadeAgain(PathBuf),
+    /// Its folder and the change were gone; made again from the run's branch, which does not
+    /// hold the change.
+    BranchOnly(PathBuf),
+    /// Gone, with nothing left to make it again from.
+    Lost,
+}
+
 #[derive(Debug, Clone)]
 pub struct HeldToolCall<'a> {
     /// Step name / stage id (e.g. `"plan"`, `"review"`, `"design"`).
@@ -10599,6 +10614,47 @@ impl Workflows {
             .and_then(|git| ws.snapshot_with_git(&git, &path))
             .is_ok_and(|s| !s.conflicted && s.skipped.is_empty() && change["tree"] == s.tree);
         held.then_some(path)
+    }
+
+    /// The run's checkout of `change` after a restart that found it no longer holding the
+    /// change: [`CheckoutRestored::Changed`] when it is still there with other content,
+    /// [`CheckoutRestored::MadeAgain`] when its folder was gone and it was made again holding
+    /// the change, [`CheckoutRestored::BranchOnly`] when only the run's branch was left to make
+    /// it from (nothing is asked for either), [`CheckoutRestored::Lost`] when nothing was left
+    /// (its record is forgotten, so the run can make a new checkout).
+    /// `None` for a change of no checkout of this run.
+    pub fn cloud_checkout_restore(
+        &self,
+        wf: &WorkflowRow,
+        change: &Value,
+    ) -> Option<CheckoutRestored> {
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let id = change["worktree_id"].as_str()?;
+        let rec = ws.get(id).ok()?;
+        if rec.workflow_id != wf.workflow_id {
+            return None;
+        }
+        let on_disk = std::fs::symlink_metadata(&rec.worktree_path).is_ok();
+        if on_disk {
+            return (rec.ownership_state == tamma_git::Ownership::Active)
+                .then(|| CheckoutRestored::Changed(rec.worktree_path.clone()));
+        }
+        let made = change["head"]
+            .as_str()
+            .zip(change["tree"].as_str())
+            .ok_or_else(|| tamma_git::GitError::Conflict("Missing saved commit".into()))
+            .and_then(|(head, tree)| ws.recreate_missing(id, head, tree));
+        match made {
+            Ok((path, true)) => Some(CheckoutRestored::MadeAgain(path)),
+            Ok((path, false)) => Some(CheckoutRestored::BranchOnly(path)),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not make the run's checkout again");
+                if let Err(e) = ws.forget_missing(id) {
+                    tracing::warn!(error = %e, "could not forget the run's lost checkout");
+                }
+                Some(CheckoutRestored::Lost)
+            }
+        }
     }
 
     /// The tree the run's checkout holds now: `None` with no checkout, or when its snapshot

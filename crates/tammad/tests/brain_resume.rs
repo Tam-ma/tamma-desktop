@@ -793,11 +793,54 @@ fn worktrees(repo: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The checkout the change was kept for is gone (`deleted`) or holds another commit (`moved`)
-/// when Tamma starts again. Nothing of the kept delivery is taken on trust: no tree but the one
-/// checked is reviewed or pushed, no worktree is made without asking, and the push waits for
-/// the checks and approval it no longer has (`git_action.requires_approval`).
-async fn stopped_before_push_and_checkout_lost(deleted: bool) {
+/// What became of the checkout the change was kept for while Tamma was stopped.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Lost {
+    /// Another commit was made in it.
+    Changed,
+    /// It was removed; the run's branch is still there.
+    Removed,
+    /// It was removed, and its branch and commit with it.
+    Gone,
+}
+
+/// Each step the Brain heard after request `since`: its stage, receipt status and note.
+fn steps_since(mock: &MockBrain, since: usize) -> Vec<(String, String, String)> {
+    mock.requests()
+        .into_iter()
+        .skip(since)
+        .filter(|(p, _)| p == "/v1/workflows/next-step")
+        .map(|(_, b)| {
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            (
+                text(&b["stage_id"]),
+                text(&b["receipt"]["status"]),
+                text(&b["receipt"]["notes"]),
+            )
+        })
+        .collect()
+}
+
+/// Polls the run's status until it shows a notice.
+async fn notice_of(c: &mut Client, workflow_id: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let shown = status(c, workflow_id).await;
+        if let Some(n) = shown["notice"].as_str() {
+            return n.to_owned();
+        }
+        assert!(Instant::now() < deadline, "no notice: {shown}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The checkout the change was kept for changed or is gone when Tamma starts again. Nothing
+/// of the kept delivery is taken on trust: the person is told what happened, the delivery
+/// reports `git_action.unverified_change` (never an approval ask that cannot help), and
+/// nothing is pushed until the change is checked and reviewed again. A removed checkout is
+/// made again from the run's branch without asking; with nothing left to make it from, the
+/// checks send the work back to be done again.
+async fn stopped_before_push_and_checkout_lost(lost: Lost) {
     let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
     mock.set_playbook("resume-review.v1", push_playbook(), MARKER);
     mock.hold_next_step("review");
@@ -805,12 +848,13 @@ async fn stopped_before_push_and_checkout_lost(deleted: bool) {
     let repo = project(&home);
     origin(&home, &repo);
     let implement = json!({"match": "## implement", "files": {"change.txt": "after"}});
+    let repair = json!({"match": "## repair", "files": {"change.txt": "after"}});
     let approve = json!({"match": "## review", "reply": {"verdict": "approve"}});
     let (d, mut c, id) = first_boot(
         &home,
         &mock,
         &repo,
-        json!([implement.clone(), approve.clone()]),
+        json!([implement.clone(), repair.clone(), approve.clone()]),
     )
     .await;
     let workflow = start(&mut c, &id, "resume-review.v1").await;
@@ -821,88 +865,142 @@ async fn stopped_before_push_and_checkout_lost(deleted: bool) {
 
     let before = worktrees(&repo);
     assert_eq!(before.len(), 1, "{before:?}");
-    if deleted {
-        git(
+    let checkout = before[0].clone();
+    let head = git(&checkout, &["rev-parse", "HEAD"]).trim().to_owned();
+    match lost {
+        Lost::Changed => {
+            std::fs::write(checkout.join("other.txt"), "another change").unwrap();
+            git(&checkout, &["add", "other.txt"]);
+            git(&checkout, &["commit", "-m", "another change"]);
+        }
+        Lost::Removed | Lost::Gone => {
+            git(
+                &repo,
+                &["worktree", "remove", "--force", checkout.to_str().unwrap()],
+            );
+        }
+    }
+    if lost == Lost::Gone {
+        // Every ref that still reaches the change, then the objects themselves.
+        let refs = git(
             &repo,
-            &["worktree", "remove", "--force", before[0].to_str().unwrap()],
+            &["for-each-ref", "--contains", &head, "--format=%(refname)"],
         );
-    } else {
-        std::fs::write(before[0].join("other.txt"), "another change").unwrap();
-        git(&before[0], &["add", "other.txt"]);
-        git(&before[0], &["commit", "-m", "another change"]);
+        for r in refs.lines().filter(|r| !r.trim().is_empty()) {
+            git(&repo, &["update-ref", "-d", r.trim()]);
+        }
+        git(&repo, &["reflog", "expire", "--expire=now", "--all"]);
+        git(&repo, &["gc", "--prune=now", "--quiet"]);
+        let left = Command::new("git")
+            .current_dir(&repo)
+            .args(["cat-file", "-e", &format!("{head}^{{commit}}")])
+            .status()
+            .unwrap();
+        assert!(!left.success(), "the change's commit is gone");
     }
-    let after_edit = worktrees(&repo);
 
-    set_rules(&home, json!([implement, approve]));
+    set_rules(&home, json!([implement, repair, approve]));
+    let since = mock.requests().len();
     let (d, mut c) = boot(&home, &mock).await;
-    // Today's loop (until the flow can send such a run back to its checks): the push asks for
-    // an approval, and once approved it is blocked again. It never pushes.
-    let pushes = |mock: &MockBrain| {
-        mock.requests()
-            .iter()
-            .filter(|(p, b)| p == "/v1/workflows/next-step" && b["stage_id"] == "push")
-            .count()
+    // The person is told what happened, before anything runs again.
+    let notice = notice_of(&mut c, &workflow).await;
+    let (said, not_said) = match lost {
+        Lost::Changed => ("was changed", "removed"),
+        Lost::Removed => ("made it again from the run's branch", "could not be made"),
+        Lost::Gone => ("its change could not be made again", "made it again"),
     };
-    let ended = drive_cards(&mut c, &mock, &workflow, || pushes(&mock) >= 2).await;
-    assert_eq!(run_id(&ended), run, "the same run: {ended}");
     assert!(
-        mock.requests()
-            .iter()
-            .any(|(p, b)| p == "/v1/workflows/respond" && b["choice"] == "approve"),
-        "the push was approved once: {:?}",
-        brain_trail(&mock)
+        notice.contains("nothing was delivered") && notice.contains(said),
+        "{notice}"
     );
-    assert!(pushes(&mock) >= 2, "{:?}", brain_trail(&mock));
-    assert_eq!(push_effects(&mut c, &workflow).await, 0, "nothing pushed");
-    let push: Vec<_> = mock
-        .requests()
-        .into_iter()
-        .filter(|(p, b)| p == "/v1/workflows/next-step" && b["stage_id"] == "push")
-        .map(|(_, b)| b["receipt"].clone())
-        .collect();
-    assert!(!push.is_empty(), "{:?}", brain_trail(&mock));
-    for r in &push {
-        assert_eq!(r["status"], "blocked", "{:?}", brain_trail(&mock));
-        assert_eq!(
-            r["notes"],
-            "git_action.requires_approval",
-            "{:?}",
-            brain_trail(&mock)
+    assert!(!notice.contains(not_said), "{notice}");
+    if lost == Lost::Removed {
+        // Made again at the same path, without a card asking to create a worktree.
+        assert_eq!(worktrees(&repo), before, "the checkout is back");
+        assert!(checkout.join("change.txt").exists(), "with the change");
+    }
+
+    let ended = drive_cards(&mut c, &mock, &workflow, || false).await;
+    common::assert_ended(&ended);
+    assert_eq!(run_id(&ended), run, "the same run: {ended}");
+    assert_eq!(push_effects(&mut c, &workflow).await, 1, "pushed once");
+    assert!(
+        ended["notice"].is_null(),
+        "cleared by the new checks: {ended}"
+    );
+
+    let steps = steps_since(&mock, since);
+    let trail = || format!("{steps:?}");
+    // The first delivery after the restart goes back to the checks; it never asks for an
+    // approval no answer could make good.
+    let first_push = steps
+        .iter()
+        .position(|(s, _, _)| s == "push")
+        .expect("a push");
+    assert_eq!(
+        (steps[first_push].1.as_str(), steps[first_push].2.as_str()),
+        ("needs_revision", "git_action.unverified_change"),
+        "{}",
+        trail()
+    );
+    assert!(
+        !steps
+            .iter()
+            .any(|(_, _, n)| n == "git_action.requires_approval"),
+        "{}",
+        trail()
+    );
+    // Nothing is pushed until checks and a review pass after it.
+    let pushed = steps
+        .iter()
+        .rposition(|(s, st, _)| s == "push" && st == "succeeded")
+        .expect("pushed");
+    let passed = |stage: &str| {
+        steps[first_push..pushed]
+            .iter()
+            .any(|(s, st, _)| s == stage && st == "succeeded")
+    };
+    assert!(passed("verify") && passed("review"), "{}", trail());
+    if lost == Lost::Gone {
+        // No other tree passes as the change: the checks send the work back to be done again.
+        assert!(
+            steps[first_push..].iter().any(|(s, st, n)| s == "verify"
+                && st == "needs_revision"
+                && n == "verify_gate.changed_checkout"),
+            "{}",
+            trail()
+        );
+        assert!(turns_for(&home, "repair") >= 1, "the work was done again");
+    }
+    if lost == Lost::Changed {
+        // What was reviewed again, and pushed, is the checkout as it is now.
+        let review = fake_provider::calls(home.dir.path())
+            .into_iter()
+            .rfind(|c| {
+                c["prompt"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("## review"))
+            })
+            .unwrap();
+        assert!(
+            review["prompt"].as_str().unwrap().contains("other.txt"),
+            "the changed checkout was reviewed"
         );
     }
-    // The person is told why, not only the step's code.
-    let shown = status(&mut c, &workflow).await;
-    let notice = shown["notice"].as_str().unwrap_or_default();
-    assert!(
-        notice.contains("removed or changed while Tamma was stopped")
-            && notice.contains("nothing was delivered"),
-        "{shown}"
-    );
-    assert_eq!(
-        worktrees(&repo),
-        after_edit,
-        "no worktree made without asking"
-    );
-    // The review that ran again had no change of the old checkout to read.
-    let review = fake_provider::calls(home.dir.path())
-        .into_iter()
-        .rfind(|c| {
-            c["prompt"]
-                .as_str()
-                .is_some_and(|p| p.contains("## review"))
-        })
-        .unwrap();
-    let prompt = review["prompt"].as_str().unwrap();
-    assert!(!prompt.contains("other.txt"), "another tree was reviewed");
     d.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restart_after_the_checkout_was_deleted_pushes_nothing_it_did_not_check() {
-    bounded(stopped_before_push_and_checkout_lost(true)).await;
+async fn a_restart_after_the_checkout_changed_checks_and_reviews_it_again_before_pushing() {
+    bounded(stopped_before_push_and_checkout_lost(Lost::Changed)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restart_after_the_checkout_moved_pushes_nothing_it_did_not_check() {
-    bounded(stopped_before_push_and_checkout_lost(false)).await;
+async fn a_restart_after_the_checkout_was_removed_makes_it_again_and_checks_it_before_pushing() {
+    bounded(stopped_before_push_and_checkout_lost(Lost::Removed)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_after_the_change_is_gone_does_the_work_again_before_pushing() {
+    bounded(stopped_before_push_and_checkout_lost(Lost::Gone)).await;
 }

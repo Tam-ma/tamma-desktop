@@ -16,7 +16,10 @@ use std::sync::Mutex;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tamma_providers::driver::{ApprovalDecision, ApprovalRequest};
-use tamma_workflows::{engine::WorkflowRow, Workflows};
+use tamma_workflows::{
+    engine::{CheckoutRestored, WorkflowRow},
+    Workflows,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -266,6 +269,10 @@ struct Delivery {
     /// With no recorded change, the worktree tree the verify gate checked (unchanged by the
     /// checks). Delivery commits only this tree.
     checked_tree: Option<String>,
+    /// Set when a restart found the change's checkout gone with nothing left to make it
+    /// again from; cleared when a turn that writes starts on the work again. Until then the
+    /// checks fail (`verify_gate.changed_checkout`), so no other tree passes as the change.
+    change_lost: bool,
     check_output: Zeroizing<String>,
     /// What the done checks the last delivery attempt failed say (see [`undelivered`]); `None`
     /// once another delivery attempt starts. Shown only under the Brain's
@@ -326,6 +333,9 @@ struct KeptDelivery {
     approved: bool,
     refused: bool,
     checked_tree: Option<String>,
+    /// The change was lost with its checkout: no check passes until the work is done again.
+    #[serde(default)]
+    change_lost: bool,
     approved_actions: Vec<(String, ApprovedActionGrant)>,
     approved_plan_hashes: Vec<(String, ApprovedPlanHash)>,
 }
@@ -496,6 +506,7 @@ impl DaemonExecutor {
                 approved: d.approved,
                 refused: d.refused,
                 checked_tree: d.checked_tree.clone(),
+                change_lost: d.change_lost,
                 approved_actions: self
                     .approved_actions
                     .lock()
@@ -568,10 +579,32 @@ impl DaemonExecutor {
         if let Some(path) = held_in {
             let _ = self.worktree.set(path);
         }
-        // The step that stops at the dropped change reports only a code; the person is told
-        // here why nothing is delivered until the change is checked again.
-        if kept.change.is_some() && !holds_change {
-            if let Err(e) = w.keep_cloud_notice(wf, run_id, Some(CHANGE_DROPPED)) {
+        // A checkout that no longer holds the change: the run goes on in it as it is now, or
+        // in one made again from the run's branch, without asking; the change is checked and
+        // reviewed again before anything is delivered. With nothing left to make it from, the
+        // change is lost: the checks send the work back to be done again. The person is told
+        // which here; a delivery step reports only `git_action.unverified_change`.
+        let mut lost = kept.change_lost;
+        if let (Some(change), false) = (&kept.change, holds_change) {
+            let restored = w.cloud_checkout_restore(wf, change);
+            let notice = match &restored {
+                Some(CheckoutRestored::Changed(_)) => CHECKOUT_CHANGED,
+                Some(CheckoutRestored::MadeAgain(_)) => CHECKOUT_MADE_AGAIN,
+                Some(CheckoutRestored::BranchOnly(_) | CheckoutRestored::Lost) | None => {
+                    CHECKOUT_LOST
+                }
+            };
+            match restored {
+                Some(CheckoutRestored::Changed(path) | CheckoutRestored::MadeAgain(path)) => {
+                    let _ = self.worktree.set(path);
+                }
+                Some(CheckoutRestored::BranchOnly(path)) => {
+                    let _ = self.worktree.set(path);
+                    lost = true;
+                }
+                Some(CheckoutRestored::Lost) | None => lost = true,
+            }
+            if let Err(e) = w.keep_cloud_notice(wf, run_id, Some(notice)) {
                 tracing::warn!(error = %e, "could not save the run's notice");
             }
         }
@@ -582,6 +615,7 @@ impl DaemonExecutor {
             d.captured_author_ids = kept.captured_author_ids.clone();
             d.unknown_author_vendor = kept.unknown_author_vendor;
             d.refused = kept.refused;
+            d.change_lost = lost;
             if holds_change {
                 d.change = kept.change.clone();
                 d.verified = kept.verified;
@@ -906,6 +940,7 @@ impl DaemonExecutor {
             || (role.canonical() == CanonicalRole::Developer && !is_review && !is_triage)
         {
             delivery.change = None;
+            delivery.change_lost = false;
             delivery.invalidate_verification();
             if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
                 let _ = w.record_cloud_review(wf, false, &[]);
@@ -1565,6 +1600,16 @@ Return a JSON object with:
             delivery.invalidate_verification();
             return CallOutcome::blocked("governance.denied");
         }
+        // The change went with its checkout: whatever tree is there now is not it, so the
+        // work goes back to be done again (the repair a failed check gets).
+        if delivery.change_lost {
+            delivery.invalidate_verification();
+            return CallOutcome {
+                status: CallStatus::NeedsRevision,
+                note: Some("verify_gate.changed_checkout".into()),
+                ..Default::default()
+            };
+        }
         // Reuse cached passing verify_gate result when the worktree fingerprint has not changed
         // since Tamma last ran and passed all requested checks.
         if let (Some(root), Some(cache)) = (self.worktree.get(), delivery.verify_cache.as_ref()) {
@@ -1975,7 +2020,9 @@ Return a JSON object with:
     /// * `denied`: a push in a project with no git remote, or the person refused the review
     ///   ("Accept the review and deliver this change?"). The run takes its fallback instead of
     ///   holding for an approval that cannot help.
-    /// * `needs_approval`: the change is not verified and approved yet.
+    /// * `needs_revision` (`git_action.unverified_change`): the change is not verified (or no
+    ///   longer is: its checkout was lost or changed); the flow sends it back to its checks.
+    /// * `needs_approval`: the change is verified and not approved yet.
     /// * `done`: the effect ran.
     /// * failed (no outcome): the project's remotes could not be read, the effect failed, or
     ///   its own gate (push / merge) was declined; the run's retry and escalation apply.
@@ -2006,8 +2053,8 @@ Return a JSON object with:
         if delivery.refused {
             return denied("governance.denied");
         }
-        if !delivery.verified || !delivery.approved {
-            return CallOutcome::blocked("git_action.requires_approval");
+        if let Some(outcome) = undelivered_unchecked(delivery) {
+            return outcome;
         }
         if !self.allowed(
             ctx,
@@ -2140,8 +2187,8 @@ Return a JSON object with:
                         ..CallOutcome::blocked("governance.denied")
                     };
                 }
-                if !delivery.verified || !delivery.approved {
-                    return CallOutcome::blocked("git_action.requires_approval");
+                if let Some(outcome) = undelivered_unchecked(delivery) {
+                    return outcome;
                 }
                 if !self.allowed(
                     ctx,
@@ -2517,10 +2564,35 @@ impl DaemonExecutor {
     }
 }
 
-/// What the person is told when the change a run checked is gone after a restart.
-pub(crate) const CHANGE_DROPPED: &str = "The checkout that held this run's change was removed \
-or changed while Tamma was stopped, so nothing was delivered. The change has to be made and \
-checked again before it can be pushed.";
+/// What the person is told when a restart finds a run's checkout no longer holding its
+/// change: still there with other content, made again from the run's branch, or lost.
+pub(crate) const CHECKOUT_CHANGED: &str = "This run's checkout was changed while Tamma was \
+stopped, so nothing was delivered. Tamma checks and reviews it again as it is now before \
+anything is delivered.";
+pub(crate) const CHECKOUT_MADE_AGAIN: &str = "This run's checkout was removed while Tamma was \
+stopped, so nothing was delivered. Tamma made it again from the run's branch and checks and \
+reviews it again before anything is delivered.";
+pub(crate) const CHECKOUT_LOST: &str = "This run's checkout was removed while Tamma was \
+stopped, and its change could not be made again, so nothing was delivered. The work is done \
+and checked again before anything is delivered.";
+
+/// A delivery (push, pull request, merge) of a change that is not verified, or verified and
+/// not approved yet: `needs_revision` with `git_action.unverified_change` for the first (the
+/// flow sends it back to its checks; no approval can help), the approval ask for the second.
+/// `None` once it is both.
+fn undelivered_unchecked(delivery: &Delivery) -> Option<CallOutcome> {
+    if !delivery.verified {
+        return Some(CallOutcome {
+            status: CallStatus::NeedsRevision,
+            note: Some(UNVERIFIED_CHANGE.into()),
+            ..Default::default()
+        });
+    }
+    (!delivery.approved).then(|| CallOutcome::blocked("git_action.requires_approval"))
+}
+
+/// The receipt reason of a delivery whose change is not verified.
+pub(crate) const UNVERIFIED_CHANGE: &str = "git_action.unverified_change";
 
 /// The local result of a check gate, kept for later steps' `reads_stages`: its outcome with
 /// Tamma's own check output. `None` for a call whose result is kept elsewhere (a provider
@@ -8417,9 +8489,11 @@ mod tests {
         let repo_json = |p: &Path| serde_json::json!(p.to_str().unwrap());
 
         // Not verified, not approved, or neither: nothing is delivered, and the person's
-        // review gate is never asked (it would report `governance.denied`).
+        // review gate is never asked (it would report `governance.denied`). An unverified
+        // change goes back to its checks (no approval can help it, whether or not one was
+        // given); only a verified change asks for the approval.
         for (verified, approved) in [(false, false), (true, false), (false, true)] {
-            for key in ["push", "merge"] {
+            for key in ["push", "merge", "open_pull_request"] {
                 let exec = exec_for(repo_json(with_remote.path()));
                 {
                     let mut d = exec.delivery.lock().unwrap();
@@ -8427,19 +8501,28 @@ mod tests {
                     d.approved = approved;
                 }
                 let out = exec.execute(&ctx, &call(key));
-                assert_eq!(
-                    out.status,
-                    CallStatus::Blocked,
-                    "{key} {verified} {approved}"
-                );
+                let (status, note, outcome) = if verified {
+                    (
+                        CallStatus::Blocked,
+                        "git_action.requires_approval",
+                        Some(ActionOutcome::NeedsApproval),
+                    )
+                } else {
+                    (
+                        CallStatus::NeedsRevision,
+                        "git_action.unverified_change",
+                        None,
+                    )
+                };
+                assert_eq!(out.status, status, "{key} {verified} {approved}");
                 assert_eq!(
                     out.note.as_deref(),
-                    Some("git_action.requires_approval"),
+                    Some(note),
                     "{key} {verified} {approved}"
                 );
                 assert_eq!(
                     tamma_brain_client::derive_action_outcome(&out),
-                    Some(ActionOutcome::NeedsApproval),
+                    outcome,
                     "{key} {verified} {approved}"
                 );
             }
@@ -8457,9 +8540,16 @@ mod tests {
             assert_eq!(out.action_outcome, None, "{repo_path}");
         }
 
-        // No remote: flows through the normal review/approval gate (not an early denial), so an
-        // unverified/unapproved delivery asks for approval instead of claiming `no_remote`.
+        // No remote: flows through the normal checks and approval gates (not an early denial),
+        // so an unverified delivery goes back to its checks and a verified, unapproved one asks
+        // for approval, instead of claiming `no_remote`.
         let out = exec_for(repo_json(no_remote.path())).execute(&ctx, &call("push"));
+        assert_eq!(out.status, CallStatus::NeedsRevision);
+        assert_eq!(out.note.as_deref(), Some("git_action.unverified_change"));
+        assert_eq!(tamma_brain_client::derive_action_outcome(&out), None);
+        let exec = exec_for(repo_json(no_remote.path()));
+        exec.delivery.lock().unwrap().verified = true;
+        let out = exec.execute(&ctx, &call("push"));
         assert_eq!(out.status, CallStatus::Blocked);
         assert_eq!(out.note.as_deref(), Some("git_action.requires_approval"));
         assert_eq!(
