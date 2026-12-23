@@ -16,6 +16,8 @@ Added component tests that run made-up flows (contract shapes from tamma-brain `
 - The workflow-run start always sends empty `inputs`, so `{input.*}` fills have nothing to read there.
 - `BrainService::shutdown` records a waiting run `cancelled` locally but sends no cancel to the server. Pending waits live only in memory, so nothing can answer them after a restart.
 - The MockBrain test world is a free seat (Lite). A v2 hand-off start needs a `pro` session plus a second `register_device` to reach the full Brain.
+- The server takes start `inputs` only as a string-to-id map of at most 16 entries (`400 bad_request`, `invalid_inputs`). Desktop also sends count and bool values, which the server refuses (#1093). A mock that accepts more than the server does hides that kind of gap.
+- Assert messages in these tests print fixed text only, never a request, response, wait card or service error (CodeQL flags them as cleartext logging).
 - MockBrain had been closing a wait with `expires_at_ms: 0` on its first event read, which hid the open-wait case.
 
 ## Keep doing
