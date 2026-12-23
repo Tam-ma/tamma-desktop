@@ -4077,7 +4077,8 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
         );
         let edit = roombook_edit(&roombook_ics_edited());
         let other_ac = "AC-5 requires escapeText to escape ';' for 'TEXT values are escaped'. The test 'the feed has one event per booking, CRLF line ends and UTC times' follows AC-8.";
-        let Err(why) = validate_edits(&[edit.clone()], Some(other_ac), &corpus, false) else {
+        let Err(why) = validate_edits(std::slice::from_ref(&edit), Some(other_ac), &corpus, false)
+        else {
             panic!("a test tied only to an unrelated requirement must be refused");
         };
         assert!(
@@ -4125,19 +4126,22 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
         let edit = roombook_edit(&roombook_ics_edited());
         // AC-7 is a real criterion, but nothing in it relates to these tests: refused once.
         let reason = "AC-7 asks for the change to 'TEXT values are escaped' and to 'the feed has one event per booking, CRLF line ends and UTC times'.";
-        let Err(why) = validate_edits(&[edit.clone()], Some(reason), &corpus, false) else {
+        let Err(why) = validate_edits(std::slice::from_ref(&edit), Some(reason), &corpus, false)
+        else {
             panic!("the first offer must be refused");
         };
         assert!(why.contains("does not relate"), "{why}");
         // Restored, then offered again unchanged: review judges it.
-        let validated = validate_edits(&[edit.clone()], Some(reason), &corpus, true)
+        let validated = validate_edits(std::slice::from_ref(&edit), Some(reason), &corpus, true)
             .expect("the same change offered again goes to review");
         assert_eq!(validated.altered_tests_needing_base_fail.len(), 2);
         // Never for a criterion the requirements do not have, or a test the reason leaves out.
         let unknown = reason.replace("AC-7", "AC-70");
-        assert!(validate_edits(&[edit.clone()], Some(&unknown), &corpus, true).is_err());
+        assert!(
+            validate_edits(std::slice::from_ref(&edit), Some(&unknown), &corpus, true).is_err()
+        );
         let one = "AC-7 asks for the change to 'TEXT values are escaped'.";
-        assert!(validate_edits(&[edit.clone()], Some(one), &corpus, true).is_err());
+        assert!(validate_edits(std::slice::from_ref(&edit), Some(one), &corpus, true).is_err());
         // The weakening checks still come first.
         let weakened = diff_tracked_file_against_base(
             "test/ics.test.js",
@@ -4154,7 +4158,7 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
         assert!(validate_edits(&[weakened], Some(reason), &corpus, true).is_err());
         // The key is the edited blocks' content: the same edit, the same key; another, another.
         assert_eq!(
-            tracked_change_key(&[edit.clone()]),
+            tracked_change_key(std::slice::from_ref(&edit)),
             tracked_change_key(&[roombook_edit(&roombook_ics_edited())])
         );
         let other = roombook_ics_edited().replace("UID:one@roombook", "UID:two@roombook");
@@ -4195,7 +4199,7 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
             );
             for restored_before in [false, true] {
                 let Err(why) = validate_edits(
-                    &[edit.clone()],
+                    std::slice::from_ref(&edit),
                     Some(ROOMBOOK_REASON),
                     ROOMBOOK_AC5,
                     restored_before,

@@ -96,6 +96,9 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
             .map(|c| tamma_workflows::devruns::receipt::CodingReceipt {
                 already_passing: None,
                 head_red_tests_sha256: None,
+                // Tamma's own words on a refused test change: they name this project's tests.
+                red_change_refused: None,
+                red_review_floor: None,
                 ..c
             }),
         ..r.clone()
@@ -690,6 +693,8 @@ mod tests {
             red_tests_sha256: Some("b".repeat(64)),
             head_red_tests_sha256: Some("c".repeat(64)),
             red_change_reason: Some("spec_changed".into()),
+            red_change_refused: Some("REFUSAL_STAYS_HERE `test/sort.test.js`".into()),
+            red_review_floor: Some("FLOOR_STAYS_HERE `ac3 sorts`".into()),
             already_passing: Some(vec!["test/sort.test.js > ac3 sorts".into()]),
             tests_total: Some(44),
             change_sha256: Some("d".repeat(64)),
@@ -770,6 +775,9 @@ mod tests {
             assert!(!wire_json.contains("ac3 sorts"), "{wire_json}");
             // The risk assessment stays on this computer; the progress measures go to the cell.
             assert!(!wire_json.contains("RISK_REASON_STAYS_HERE"), "{wire_json}");
+            // Tamma's words on a refused test change stay on this computer.
+            assert!(!wire_json.contains("REFUSAL_STAYS_HERE"), "{wire_json}");
+            assert!(!wire_json.contains("FLOOR_STAYS_HERE"), "{wire_json}");
             let wc = wire.coding.as_ref().unwrap();
             assert_eq!(wc.tests_total, coding.tests_total);
             assert_eq!(wc.change_sha256, coding.change_sha256);
