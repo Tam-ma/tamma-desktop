@@ -4334,7 +4334,8 @@ pub fn na_refusal(
     let id = &claim.id;
     let refuse = |why: String| {
         Some(format!(
-            "`{id}` n/a was not accepted: {why} Otherwise mark `{id}` done and say what the change does."
+            "{} {why} Otherwise mark `{id}` done and say what the change does.",
+            super::coding::na_not_accepted(id)
         ))
     };
     let Some(reason) = &claim.reason else {

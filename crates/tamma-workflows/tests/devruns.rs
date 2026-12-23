@@ -14295,8 +14295,25 @@ fn the_orchestrator_restores_again_only_an_edit_not_restored_before() {
         options.iter().any(|o| o == "approve_red_edit"),
         "{options:?}"
     );
+    // The person restores, and green makes red's tests pass without editing them: the run
+    // goes on to the end. (Before #1138 an unscripted green here failed three times and the
+    // run escalated for it; a reply that fails with nothing measured is now a refusal and asks
+    // the person, so the fixture scripts the rest of the run.)
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.runner.push(0, PASS32);
+    script_coding_rest(&f.agent, 0);
     respond(&wf, &id, "restore_red_tests");
-    assert_eq!(get(&wf, &id)["wait"], Value::Null);
+    let done = get(&wf, &id);
+    assert_eq!(done["wait"], Value::Null, "{done}");
+    assert_eq!(done["status"], "completed", "{done}");
 }
 
 /// The Orchestrator approves an edit, the review of the test change rejects it, and the
@@ -15153,17 +15170,18 @@ fn unchanged_worktree_reuses_recorded_test_and_lint_results_and_reruns_after_edi
         coding::REFACTOR,
         json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
     );
-    // Verify #1 makes NO edits -> reuses GREEN's test pass, runs lint ONCE, then replies blocked
+    // Verify #1 makes NO edits -> reuses GREEN's test pass, runs lint ONCE, then leaves the
+    // logs check without evidence (a blocked reply would ask the person at once, tamma #873)
     // so VERIFY #2 runs on the exact same unchanged worktree and MUST hit the lint cache!
     f.agent.on(
         Kind::Coding,
         coding::VERIFY,
-        json!({"status": "blocked", "checks": [
+        json!({"status": "succeeded", "checks": [
             {"id": "build", "status": "done", "evidence": "cargo build: finished"},
             {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
             {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
             {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
-            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "logs", "status": "done", "evidence": ""},
             {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
             {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
         ]}),

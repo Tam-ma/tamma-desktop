@@ -60,3 +60,18 @@ The server's list for tamma #873 settled what counts toward debugging and what d
   measured failures apart from the start, so no list of codes decides it.
 - A `skip_serializing` field that a decision depends on is lost on resume. Keep it on the
   saved copy and clear it only on the wire.
+- Five end-to-end fixtures reached debugging or an escalation only through refusals or
+  replies that failed with nothing measured (silent red-test edits, unscripted greens).
+  Rewritten so Tamma's own runs fail. Where two debug rounds must differ, the middle wave
+  passes its tests but fails a verify check (`verify:check_failed`). A wave right after it
+  writes other code, since the cached passing run would otherwise answer for it.
+- One-session verify is Tamma's own run, and its failing build was already a measured
+  `build` check. A build command that could not start was recorded the same way, so it
+  counted toward debugging. It now records no check and is a refusal.
+- The same result right after the person's answer used to end the coding run
+  (`same_result_after_answer`). Now it asks again at once, spends no attempt, and the
+  run goes on from the next answer (tamma #873). With an unexplained red-test edit
+  standing, it asks the red-test card instead. The debug run's own copy still ends it.
+- Tamma records an `n/a` it did not accept as a failed item, which made it read as a
+  measured verify failure. It is a refusal of the claim, so verify runs again for its
+  evidence. Tell a failed item apart by who failed it, not by its status alone.

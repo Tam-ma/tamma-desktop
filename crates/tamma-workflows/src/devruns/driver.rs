@@ -1007,6 +1007,7 @@ fn stop_not_cancelled(
             Some(
                 debug::REPEATING
                     | coding::RETRIES_EXHAUSTED
+                    | missing_tool::SAME_AFTER_ANSWER
                     | shell::CANNOT_RUN_COMMANDS
                     | missing_tool::MISSING_TOOL
             )
@@ -6776,7 +6777,9 @@ impl Workflows {
                                         .unwrap_or_else(|| {
                                             "the build command could not start".into()
                                         });
-                                    stages::set_check(receipt, facts, stage, "build", false, &msg);
+                                    // A build that never ran measured nothing: no failed `build`
+                                    // check (that would count toward debugging), only a revision
+                                    // the session is told about, which counts as a refusal.
                                     receipt.status = Status::NeedsRevision;
                                     facts.notes = Some(clip(
                                         &format!("Build failed:\n{msg}"),
@@ -8080,6 +8083,7 @@ impl Workflows {
                             r if coding::is_review_decision(r) => "The self-review keeps finding problems the fixes have not settled. The card lists the findings and the ways on.",
                             Some(debug::REPEATING) => "Tamma got the same result again and again, so it stopped instead of trying again the same way. Tell it what to change, or stop.",
                             Some(coding::RETRIES_EXHAUSTED) => "Tamma refused the attempts and nothing failed for it to debug, so it stopped instead of trying again the same way. The card says what it refused: tell it what to change, or stop.",
+                            Some(missing_tool::SAME_AFTER_ANSWER) => "The step got the same result again right after the answer, so Tamma did not try the same way again. Tell it what to change, or stop.",
                             Some(missing_tool::MISSING_TOOL) => "A step needs a program Tamma could not install. The card says which and why: skip the checks that need it, use an alternative, or stop.",
                             Some("not_reproduced") => "Tamma could not reproduce the bug. Add information, go on without a reproduction, or hand it to a person.",
                             Some("no_root_cause") => "Tamma has not confirmed a root cause yet. Add information for one more round, or hand it to a person.",
@@ -8711,6 +8715,7 @@ impl Workflows {
                 Some(
                     debug::REPEATING
                         | coding::RETRIES_EXHAUSTED
+                        | missing_tool::SAME_AFTER_ANSWER
                         | shell::CANNOT_RUN_COMMANDS
                         | missing_tool::MISSING_TOOL
                         | coding::REVIEW_STUCK
