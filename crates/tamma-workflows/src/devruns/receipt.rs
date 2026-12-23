@@ -339,6 +339,12 @@ pub struct StepReceipt {
     /// A blocked step's missing program (set by the reply reader; never sent to the server).
     #[serde(default, skip_serializing)]
     pub missing_tool: Option<MissingTool>,
+    /// True when Tamma's own worktree fingerprint observed file changes in this step (local only).
+    #[serde(default, skip_serializing)]
+    pub worktree_changed: bool,
+    /// True when Tamma's own worktree inspection observed UI/frontend file changes (local only).
+    #[serde(default, skip_serializing)]
+    pub ui_changed: bool,
 }
 
 impl StepReceipt {
@@ -357,6 +363,8 @@ impl StepReceipt {
             filed_issue: None,
             turn_stopped: false,
             missing_tool: None,
+            worktree_changed: false,
+            ui_changed: false,
         }
     }
 

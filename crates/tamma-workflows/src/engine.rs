@@ -327,6 +327,32 @@ pub enum StageDef {
         stage_id: String,
         action: String,
         params: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        on: BTreeMap<String, String>,
+    },
+    /// A model step of a shared local flow (engine >=3): declares its role, prompt cell, brief,
+    /// tool mode (`read_only` or `edit`), review flag, session reuse, and outcome routing (`on`).
+    Model {
+        stage_id: String,
+        role: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<crate::shared_flows::ModelPrompt>,
+        brief: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reads_stages: Vec<String>,
+        tools: crate::shared_flows::ModelTools,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        review: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reuse_session: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_attempts: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        on: BTreeMap<String, String>,
     },
 }
 
@@ -339,7 +365,8 @@ impl StageDef {
             | StageDef::VisualVerify { stage_id, .. }
             | StageDef::Effect { stage_id, .. }
             | StageDef::Local { stage_id, .. }
-            | StageDef::Action { stage_id, .. } => stage_id,
+            | StageDef::Action { stage_id, .. }
+            | StageDef::Model { stage_id, .. } => stage_id,
         }
     }
 
@@ -350,6 +377,9 @@ impl StageDef {
             StageDef::Local { op, .. } => op.mutating(),
             StageDef::Action { action, .. } => {
                 crate::shared_flows::primitive(action).is_none_or(|p| p.mutating)
+            }
+            StageDef::Model { tools, review, .. } => {
+                !*review && matches!(tools, crate::shared_flows::ModelTools::Edit)
             }
             _ => true,
         }
@@ -369,6 +399,13 @@ impl StageDef {
             StageDef::Local { op, .. } => op.action_key().into(),
             StageDef::Action { action, .. } => crate::shared_flows::primitive(action)
                 .map_or_else(|| format!("shared-flow:{action}"), |p| p.action_key.into()),
+            StageDef::Model { tools, review, .. } => {
+                if *review || matches!(tools, crate::shared_flows::ModelTools::ReadOnly) {
+                    "agent-action:review-task".into()
+                } else {
+                    "agent-action:implement-task".into()
+                }
+            }
         }
     }
 
@@ -403,6 +440,7 @@ impl StageDef {
             StageDef::VisualVerify { .. } => crate::visual_verify::VISUAL_VERIFY_EXECUTOR.into(),
             StageDef::Effect { .. } => "forge".into(),
             StageDef::Local { .. } | StageDef::Action { .. } => "Tamma".into(),
+            StageDef::Model { role, .. } => tamma_providers::roles::recorded_role(Some(role)),
         }
     }
 }
@@ -461,6 +499,11 @@ impl WorkflowDefinition {
                     }
                 }
                 StageDef::Effect { .. } | StageDef::Local { .. } | StageDef::Action { .. } => {}
+                StageDef::Model { role, .. } => {
+                    if !roles.contains(&role.as_str()) {
+                        roles.push(role.as_str());
+                    }
+                }
             }
         }
         // The design step for interface work joins a run before code is written.
@@ -2303,6 +2346,7 @@ fn stage_actor(stage: &StageDef) -> (&'static str, Option<&str>) {
         | StageDef::Effect { .. }
         | StageDef::Local { .. }
         | StageDef::Action { .. } => ("tamma", None),
+        StageDef::Model { role, .. } => ("agent", Some(role.as_str())),
     }
 }
 
@@ -3122,6 +3166,7 @@ impl Workflows {
                             StageDef::Effect { .. } => "effect",
                             StageDef::Local { .. } => "local",
                             StageDef::Action { .. } => "action",
+                            StageDef::Model { .. } => "model",
                         },
                         "action_key": s.action_key(),
                         "state": state,
@@ -3655,13 +3700,15 @@ impl Workflows {
                      SET status = 'active', phase = 'start', waiting_for = 'step',
                          bookmark_token = NULL, remote_run_id = NULL,
                          outcome_code = NULL, last_error = NULL, updated_at_ms = ?2
-                     WHERE run_id = ?1 AND status = 'halted' AND outcome_code = 'workflow_not_available'",
+                     WHERE run_id = ?1 AND status = 'halted'
+                       AND outcome_code IN ('workflow_not_available', 'client_update_required')",
                     params![rid, self.now_ms()],
                 )?;
             }
         }
-        if wf.escalation.as_ref().and_then(|e| e["code"].as_str())
-            == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE)
+        let escalation_code = wf.escalation.as_ref().and_then(|e| e["code"].as_str());
+        if escalation_code == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE)
+            || crate::inputs::is_update_required_code(escalation_code)
         {
             if let Some(stage) = wf.graph.get(wf.stage_index) {
                 let stage_id = stage.id();
@@ -3681,7 +3728,10 @@ impl Workflows {
                         let rid = v.as_str()?;
                         let is_held_halt = crate::devruns::store::load(tx, rid).is_ok_and(|r| {
                             r.status == crate::devruns::store::status::HALTED
-                                && r.outcome_code.as_deref() == Some("workflow_not_available")
+                                && matches!(
+                                    r.outcome_code.as_deref(),
+                                    Some("workflow_not_available" | "client_update_required")
+                                )
                         });
                         is_held_halt.then(|| k.clone())
                     })
@@ -6015,7 +6065,13 @@ impl Workflows {
                     stage_id,
                     action,
                     params,
+                    ..
                 } => self.run_shared_action(wf, stage_id, action, params)?,
+                StageDef::Model { stage_id, .. } => {
+                    return Err(WorkflowError::invalid(format!(
+                        "model stage `{stage_id}` runs through the declarative coding driver"
+                    )));
+                }
             }
         };
         let now = self.now();
@@ -11974,6 +12030,13 @@ impl Workflows {
                     tamma_core::ErrorCode::InvalidRequest,
                     crate::inputs::WORKFLOW_NOT_AVAILABLE,
                     crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE,
+                ))
+            }
+            "halted" if run.outcome_code.as_deref() == Some("client_update_required") => {
+                Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    crate::inputs::CLIENT_UPDATE_REQUIRED,
+                    crate::inputs::CLIENT_UPDATE_REQUIRED_MESSAGE,
                 ))
             }
             status => {

@@ -14,6 +14,7 @@
 <script lang="ts">
   import { copyText } from "../../shell/handoff";
   import { ui } from "../../stores/ui.svelte";
+  import { updates } from "../../stores/updates.svelte";
   import { tammaAi } from "../../brain/brain.svelte";
   import { linkButtonKey, safeCode } from "../../brain/account-state";
   import { accountUrl, denialMessageKey, isReconnectingReason, shortThumb } from "../../brain/tamma-ai";
@@ -244,7 +245,14 @@
     {@const g = tammaAi.failure.guidance}
     <div class="flex items-start gap-2 rounded-md border border-line bg-surface-2 p-2.5 text-xs" role="alert" data-testid="tamma-ai-guidance" data-code={tammaAi.failure.code}>
       <Icon name="info" size={14} class="mt-px shrink-0 text-warn" />
-      <p>{g ? i18n.t(`tammaAi.guide.${g}`) : i18n.t("tammaAi.guide.generic", { code: safeCode(tammaAi.failure.code) ?? "BRAIN.LOCAL_STATE" })}</p>
+      <div class="flex min-w-0 flex-1 flex-col gap-2">
+        <p>{g ? i18n.t(`tammaAi.guide.${g}`) : i18n.t("tammaAi.guide.generic", { code: safeCode(tammaAi.failure.code) ?? "BRAIN.LOCAL_STATE" })}</p>
+        {#if g === "updateRequired"}
+          <div>
+            <button type="button" class="btn btn-sm btn-primary" data-testid="tamma-ai-update-button" onclick={() => { ui.showSettings("updates"); void updates.check(); }}>{i18n.t("tammaAi.guide.updateButton")}</button>
+          </div>
+        {/if}
+      </div>
     </div>
   {/if}
 </section>

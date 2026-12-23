@@ -1318,6 +1318,30 @@ fn directive(
 /// then an ordinary failed delivery. Comes with the loops the round costs, as the cell counts
 /// backward jumps: one back from delivery, and one more when the target sits after its verify
 /// stage (a target off the straight path, like `repair`, does), whose pass jumps back to it.
+/// The calls of a repair step: a turn that may edit the change, then its commit.
+fn repair_calls() -> Vec<ExactCall> {
+    vec![
+        ExactCall::ProviderTurn {
+            role: Role::Repairer,
+            tier: ModelTier::Balanced,
+            allowed_tools: vec![
+                "read_file".into(),
+                "search".into(),
+                "edit_file".into(),
+                "run_tests".into(),
+            ],
+            max_turns: Some(40),
+            timeout_ms: None,
+            skill: None,
+        },
+        ExactCall::GitAction {
+            action_key: "commit".into(),
+            base_ref: None,
+            allow_detached: None,
+        },
+    ]
+}
+
 fn checks_failed_route(
     marker: &str,
     r: &RunState,
@@ -1340,8 +1364,9 @@ fn checks_failed_route(
                 .map(|(_, target)| (i, target.clone()))
         })?;
     let target_at = r.playbook.iter().position(|s| s.stage_id == target);
+    // A repair the playbook does not list edits the change, as the cell's repair does.
     let first = target_at.map_or_else(
-        || directive(marker, 0, &target, Role::Repairer, vec![]),
+        || directive(marker, 0, &target, Role::Repairer, repair_calls()),
         |i| r.playbook[i].clone(),
     );
     let loops = if target_at.is_none_or(|i| i > verify_at) {
@@ -1833,26 +1858,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         base_seq + 1,
                         "repair",
                         Role::Repairer,
-                        vec![
-                            ExactCall::ProviderTurn {
-                                role: Role::Repairer,
-                                tier: ModelTier::Balanced,
-                                allowed_tools: vec![
-                                    "read_file".into(),
-                                    "search".into(),
-                                    "edit_file".into(),
-                                    "run_tests".into(),
-                                ],
-                                max_turns: Some(40),
-                                timeout_ms: None,
-                                skill: None,
-                            },
-                            ExactCall::GitAction {
-                                action_key: "commit".into(),
-                                base_ref: None,
-                                allow_detached: None,
-                            },
-                        ],
+                        repair_calls(),
                     );
                     verify.step_seq = base_seq + 2;
                     r.steps.push_front(verify);

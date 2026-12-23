@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Tamma shared local flow, definition format 1",
-  "description": "A flow run the same way on every tier, provided to the app (it ships none). Each step names one primitive action and the parameters the flow gives it; the primitive checks its own parameters and keeps its own floors. The app refuses a definition that does not match this format, and only that flow is off.",
+  "description": "A flow run the same way on every tier, provided to the app (it ships none). Action steps name one primitive action and the parameters the flow gives it; model steps (engine >=3) name a role, prompt cell, brief, tools mode, and routing. Code keeps its own floors. The app refuses a definition that does not match this format, and only that flow is off.",
   "type": "object",
   "additionalProperties": false,
   "required": ["id", "version", "requires", "title", "description", "triggers", "stages"],
@@ -37,6 +37,16 @@
     "description": { "type": "string", "minLength": 1 },
     "deliverable": { "description": "The step whose output the run delivers. The loader checks it is one of the flow's steps.", "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
     "needs_project_folder": { "description": "Whether a start needs the project's folder (default true): a flow that reads only Tamma's own records says false.", "type": "boolean" },
+    "bounds": {
+      "description": "Flow-level step and round bounds (engine >=3). Code enforces its own ceilings; hitting any bound hands off to the Orchestrator with what is still open.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_steps": { "type": "integer", "minimum": 1 },
+        "max_rounds": { "type": "integer", "minimum": 1 },
+        "max_review_rounds": { "type": "integer", "minimum": 1 }
+      }
+    },
     "triggers": {
       "description": "What may start the flow, each with its rule.",
       "type": "object",
@@ -66,14 +76,70 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["kind", "stage_id", "action", "params"],
+        "required": ["kind", "stage_id"],
         "properties": {
-          "kind": { "const": "action" },
+          "kind": { "enum": ["action", "model"] },
           "stage_id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
-          "action": { "type": "string", "pattern": "^[a-z][a-z_]*(\\.[a-z_]+)+$" },
-          "params": { "type": "object" }
+          "action": { "type": "string", "pattern": "^([a-z][a-z_]*(\\.[a-z_]+)+|verify_gate)$" },
+          "params": { "type": "object" },
+          "role": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+          "prompt": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["role", "action"],
+            "properties": {
+              "role": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+              "action": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" }
+            }
+          },
+          "brief": { "type": "string", "minLength": 1 },
+          "reads_stages": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+            "uniqueItems": true
+          },
+          "tools": { "enum": ["read_only", "edit"] },
+          "review": { "type": "boolean" },
+          "reuse_session": { "type": "boolean" },
+          "max_attempts": { "type": "integer", "minimum": 1 },
+          "when": { "type": "string", "minLength": 1 },
+          "on": {
+            "type": "object",
+            "propertyNames": { "pattern": "^[a-z][a-z0-9_-]*$" },
+            "additionalProperties": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" }
+          }
         },
         "allOf": [
+          {
+            "if": { "properties": { "kind": { "const": "action" } } },
+            "then": {
+              "required": ["action", "params"],
+              "not": {
+                "anyOf": [
+                  { "required": ["role"] },
+                  { "required": ["prompt"] },
+                  { "required": ["brief"] },
+                  { "required": ["reads_stages"] },
+                  { "required": ["tools"] },
+                  { "required": ["review"] },
+                  { "required": ["reuse_session"] },
+                  { "required": ["max_attempts"] }
+                ]
+              }
+            }
+          },
+          {
+            "if": { "properties": { "kind": { "const": "model" } } },
+            "then": {
+              "required": ["role", "brief", "tools"],
+              "not": {
+                "anyOf": [
+                  { "required": ["action"] },
+                  { "required": ["params"] }
+                ]
+              }
+            }
+          },
           {
             "if": { "properties": { "action": { "const": "worktree.reuse" } } },
             "then": {

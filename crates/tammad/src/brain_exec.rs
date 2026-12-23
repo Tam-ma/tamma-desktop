@@ -23,6 +23,93 @@ use tamma_brain_client::protocol::{CanonicalRole, DocumentKind, ExactCall, Role}
 use tamma_brain_client::{Artifact, CallOutcome, CallStatus, ExactCallExecutor, StepContext};
 use tamma_providers::driver::{valid_tool_name, MAX_ALLOWED_TOOLS};
 
+/// Supported `ExactCall` types executed by [`DaemonExecutor`]. Exported in
+/// `crates/tammad/contracts/brain-call-keys.v1.json` so `Tam-ma/flows` pins it per release.
+pub const SUPPORTED_CALL_TYPES: &[&str] = &[
+    "file_issue",
+    "git_action",
+    "mcp_tool",
+    "provider_turn",
+    "tracker_action",
+    "verify_gate",
+];
+
+/// `ExactCall` types recognized on the wire but currently unsupported (returned with explicit
+/// `*.unsupported` reason codes).
+pub const UNSUPPORTED_CALL_TYPES: &[&str] = &["done_facts", "hygiene_action", "project_probe"];
+
+/// Supported `ExactCall` types executed by `brain_devruns` for coded `desktop-coding` and
+/// `desktop-debug` runs.
+pub const SUPPORTED_DEVRUN_CALL_TYPES: &[&str] = &[
+    "file_issue",
+    "git_action",
+    "provider_turn",
+    "tracker_action",
+    "verify_gate",
+];
+
+/// Supported `git_action.action_key` values executed by `brain_devruns` (`desktop-coding` /
+/// `desktop-debug`).
+pub const SUPPORTED_DEVRUN_GIT_ACTION_KEYS: &[&str] = &["commit", "commit_work_in_progress"];
+
+/// Supported `ExactCall` types executed by `brain_requirements` (`desktop-requirements`).
+pub const SUPPORTED_REQUIREMENTS_CALL_TYPES: &[&str] = &["provider_turn"];
+
+/// Supported `tracker_action.action` keys actually executed by Desktop today.
+/// Engine 14 `data_calls` keys land in 0.1.71.
+pub const SUPPORTED_TRACKER_ACTION_KEYS: &[&str] = &["file_issue"];
+
+/// Supported `git_action.action_key` values handled by [`DaemonExecutor::git_action`].
+/// Any other key returns `git_action.unsupported` (never `git_action.requires_approval`).
+pub const SUPPORTED_GIT_ACTION_KEYS: &[&str] = &[
+    "commit",
+    "commit_work_in_progress",
+    "diff_stat",
+    "merge",
+    "open_pull_request",
+    "push",
+    "status",
+    "sync",
+];
+
+/// Supported `verify_gate.required_checks` values.
+pub const SUPPORTED_VERIFY_GATE_CHECKS: &[&str] = &["build", "lint", "test", "tests"];
+
+/// Supported `(server, tool)` pairs for `mcp_tool`.
+pub const SUPPORTED_MCP_TOOLS: &[(&str, &str)] = &[("github", "get_pull_request_diff")];
+
+/// Generates the machine-readable manifest of every Brain call type and `git_action` key this
+/// Desktop release can run (`crates/tammad/contracts/brain-call-keys.v1.json`).
+/// Any flow not listed in `call_types_by_flow` / `git_action_keys_by_flow` uses the top-level
+/// `call_types` / `git_action_keys`.
+pub fn brain_call_keys_manifest() -> Value {
+    json!({
+        "schema": "tamma.brain-call-keys.v1",
+        "source": "tamma-desktop",
+        "call_types": SUPPORTED_CALL_TYPES,
+        "call_types_by_flow": {
+            "desktop-coding": SUPPORTED_DEVRUN_CALL_TYPES,
+            "desktop-debug": SUPPORTED_DEVRUN_CALL_TYPES,
+            "desktop-issue-cycle": SUPPORTED_CALL_TYPES,
+            "desktop-requirements": SUPPORTED_REQUIREMENTS_CALL_TYPES,
+            "desktop-subtask": SUPPORTED_CALL_TYPES,
+            "desktop-triage": SUPPORTED_CALL_TYPES,
+        },
+        "unsupported_call_types": UNSUPPORTED_CALL_TYPES,
+        "git_action_keys": SUPPORTED_GIT_ACTION_KEYS,
+        "git_action_keys_by_flow": {
+            "desktop-coding": SUPPORTED_DEVRUN_GIT_ACTION_KEYS,
+            "desktop-debug": SUPPORTED_DEVRUN_GIT_ACTION_KEYS,
+        },
+        "tracker_action_keys": SUPPORTED_TRACKER_ACTION_KEYS,
+        "verify_gate_checks": SUPPORTED_VERIFY_GATE_CHECKS,
+        "mcp_tools": SUPPORTED_MCP_TOOLS
+            .iter()
+            .map(|(server, tool)| json!({"server": server, "tool": tool}))
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// The note a `git_action` the staged-secret guard stopped carries: the contract's outcome
 /// (`docs/spec/REPO-HYGIENE-CONTRACT.md`), never a name.
 const BLOCKED_SECRET: &str = "blocked-secret";
@@ -146,6 +233,9 @@ struct Delivery {
     /// `done_checks_failed` question (see [`DaemonExecutor::wait_note`]), which follows that
     /// failed attempt.
     done_checks: Option<Zeroizing<String>>,
+    /// Cached passing `verify_gate` result keyed by worktree fingerprint so an unchanged
+    /// worktree never runs verify twice.
+    verify_cache: Option<tamma_workflows::devruns::worktree_floors::VerifyCache>,
 }
 
 impl Delivery {
@@ -156,6 +246,7 @@ impl Delivery {
         self.approved = false;
         self.checked_tree = None;
         self.last_verify_passed = None;
+        self.verify_cache = None;
     }
 }
 
@@ -657,7 +748,7 @@ Return a JSON object with:
             review_author_reported_models: review_authors.2,
             start_at: None,
             ephemeral: true,
-            fresh_session: false,
+            fresh_session: is_review,
             mcp_servers: Vec::new(),
             allowed_tools: Some(permissions.tools),
             max_turns,
@@ -711,7 +802,7 @@ Return a JSON object with:
                 workflows,
                 workflow,
                 policy,
-                scope,
+                scope: scope.clone(),
                 cancel,
                 confined_turn,
                 inherited_env,
@@ -720,7 +811,147 @@ Return a JSON object with:
             .with_control(tamma_providers::driver::TurnControl::from_token(
                 ctx.cancel.clone(),
             ));
+        let floor_git = in_worktree.then(|| tamma_git::Git::system().ok()).flatten();
+        let floor_root = scope.clone();
+        let dirty_before = match (&floor_git, &floor_root) {
+            (Some(g), Some(r)) => tamma_workflows::devruns::trusted::dirty_files(g, r),
+            _ => Vec::new(),
+        };
+        let tracked_tests_before = match (&floor_git, &floor_root) {
+            (Some(g), Some(r)) => tamma_workflows::devruns::trusted::tracked_test_files(g, r),
+            _ => Vec::new(),
+        };
+        let before_fp = match (&floor_git, &floor_root) {
+            (Some(g), Some(r)) => {
+                tamma_workflows::devruns::worktree_floors::worktree_fingerprint(Some(g), r)
+            }
+            _ => None,
+        };
         let result = hub.run_turn_streaming(spec, &execution);
+        // Enforce shared worktree safety floors after EVERY worktree turn (completed, failed,
+        // or errored) so partial edits before an error/abort can never survive uninspected or
+        // leave a stale verify_gate cache behind.
+        let floor_rejection: Option<CallOutcome> =
+            if let (Some(g), Some(r)) = (&floor_git, &floor_root) {
+                let after_fp =
+                    tamma_workflows::devruns::worktree_floors::worktree_fingerprint(Some(g), r);
+                let base_ref = self
+                    .workflow
+                    .as_ref()
+                    .and_then(|wf| wf.params["base_oid"].as_str())
+                    .unwrap_or("HEAD");
+                let mut tracked_tests = tracked_tests_before;
+                tracked_tests.extend(tamma_workflows::devruns::trusted::tracked_test_files(g, r));
+                tracked_tests.sort();
+                tracked_tests.dedup();
+                let test_cmd: Option<Vec<String>> = self.workflow.as_ref().and_then(|wf| {
+                    serde_json::from_value::<Vec<String>>(wf.params["test_command"].clone())
+                        .ok()
+                        .filter(|c| !c.is_empty())
+                });
+                let prove_workflows = self.workflows.upgrade();
+                let run_id_for_floor = self
+                    .workflow
+                    .as_ref()
+                    .map(|wf| wf.workflow_id.clone())
+                    .unwrap_or_else(|| ctx.run_id.to_string());
+                let step_seq_for_floor = d.step_seq;
+                let prove_on_base = |new_test_files: &[String]| -> Result<bool, String> {
+                    let Some(wf_svc) = prove_workflows.as_ref() else {
+                        return Err(
+                        "cannot prove newly added tests fail on base: workflow service unavailable"
+                            .into(),
+                    );
+                    };
+                    let Some(cmd) = test_cmd.as_ref() else {
+                        return Err(
+                        "cannot prove newly added tests fail on base: no configured test command"
+                            .into(),
+                    );
+                    };
+                    wf_svc.prove_new_tests_fail_on_base(
+                        r,
+                        &run_id_for_floor,
+                        step_seq_for_floor,
+                        Some(g),
+                        base_ref,
+                        new_test_files,
+                        cmd,
+                    )
+                };
+                let floor = tamma_workflows::devruns::worktree_floors::enforce_post_turn_floors(
+                    &tamma_workflows::devruns::worktree_floors::FloorCheck {
+                        git: Some(g),
+                        root: r,
+                        base_ref,
+                        dirty_before: &dirty_before,
+                        before_fp: before_fp.as_deref(),
+                        after_fp: after_fp.as_deref(),
+                        read_only: is_review_vote || !permissions.write,
+                        tracked_test_files: &tracked_tests,
+                        base_tracked_snapshot: &[],
+                        base_tracked_snapshot_incomplete: false,
+                    },
+                    Some(prove_on_base),
+                );
+                match floor {
+                tamma_workflows::devruns::worktree_floors::FloorOutcome::Clean {
+                    worktree_changed: true,
+                    ..
+                } => {
+                    delivery.invalidate_verification();
+                    None
+                }
+                tamma_workflows::devruns::worktree_floors::FloorOutcome::Clean {
+                    worktree_changed: false,
+                    ..
+                } => None,
+                tamma_workflows::devruns::worktree_floors::FloorOutcome::ReadOnlyMutated {
+                    ..
+                } => {
+                    delivery.invalidate_verification();
+                    Some(CallOutcome::failed("read_only.mutated_worktree"))
+                }
+                tamma_workflows::devruns::worktree_floors::FloorOutcome::ExistingTestsEdited {
+                    detail,
+                    ..
+                } => {
+                    delivery.invalidate_verification();
+                    Some(CallOutcome {
+                        status: CallStatus::NeedsRevision,
+                        note: Some("existing_tests.edited".into()),
+                        local_detail: Some(detail),
+                        ..Default::default()
+                    })
+                }
+                tamma_workflows::devruns::worktree_floors::FloorOutcome::NewTestsPassOnBase {
+                    detail,
+                    ..
+                } => {
+                    delivery.invalidate_verification();
+                    Some(CallOutcome {
+                        status: CallStatus::NeedsRevision,
+                        note: Some("new_tests.pass_on_base".into()),
+                        local_detail: Some(detail),
+                        ..Default::default()
+                    })
+                }
+                tamma_workflows::devruns::worktree_floors::FloorOutcome::Unavailable { reason } => {
+                    delivery.invalidate_verification();
+                    Some(CallOutcome {
+                        status: CallStatus::Failed,
+                        note: Some("worktree_floors.unavailable".into()),
+                        local_detail: Some(reason),
+                        ..Default::default()
+                    })
+                }
+            }
+            } else {
+                None
+            };
+        if let Some(rejected) = floor_rejection {
+            return rejected;
+        }
         match result {
             Ok(v) => match v.get("status").and_then(Value::as_str) {
                 Some("completed") => {
@@ -962,26 +1193,41 @@ Return a JSON object with:
                         ..Default::default()
                     }
                 }
-                Some("failed") => CallOutcome::failed("provider_turn.failed"),
-                _ => CallOutcome::blocked("provider_turn.no_route"),
-            },
-            Err(e) => match e
-                .data
-                .as_ref()
-                .and_then(|d| d.get("reason"))
-                .and_then(Value::as_str)
-            {
-                Some(RESTRICTIONS_UNENFORCED) => CallOutcome::blocked(RESTRICTIONS_UNENFORCED),
-                Some(
-                    r @ ("provider_turn.invalid_turn_budget"
-                    | "provider_turn.invalid_tool_allowlist"),
-                ) => CallOutcome::blocked(r),
-                // No chain matches this role: nothing can serve the turn locally.
-                _ if e.code == tamma_core::ErrorCode::NotFound => {
+                Some("failed") => {
+                    if in_worktree {
+                        delivery.invalidate_verification();
+                    }
+                    CallOutcome::failed("provider_turn.failed")
+                }
+                _ => {
+                    if in_worktree {
+                        delivery.invalidate_verification();
+                    }
                     CallOutcome::blocked("provider_turn.no_route")
                 }
-                _ => CallOutcome::failed(format!("provider_turn.{}", e.code.code())),
             },
+            Err(e) => {
+                if in_worktree {
+                    delivery.invalidate_verification();
+                }
+                match e
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(Value::as_str)
+                {
+                    Some(RESTRICTIONS_UNENFORCED) => CallOutcome::blocked(RESTRICTIONS_UNENFORCED),
+                    Some(
+                        r @ ("provider_turn.invalid_turn_budget"
+                        | "provider_turn.invalid_tool_allowlist"),
+                    ) => CallOutcome::blocked(r),
+                    // No chain matches this role: nothing can serve the turn locally.
+                    _ if e.code == tamma_core::ErrorCode::NotFound => {
+                        CallOutcome::blocked("provider_turn.no_route")
+                    }
+                    _ => CallOutcome::failed(format!("provider_turn.{}", e.code.code())),
+                }
+            }
         }
     }
 
@@ -1011,14 +1257,43 @@ Return a JSON object with:
         checks: &[String],
         delivery: &mut Delivery,
     ) -> CallOutcome {
+        if checks.is_empty() || checks.len() > 16 {
+            delivery.invalidate_verification();
+            return CallOutcome::blocked("governance.denied");
+        }
+        // Reuse cached passing verify_gate result when the worktree fingerprint has not changed
+        // since Tamma last ran and passed all requested checks.
+        if let (Some(root), Some(cache)) = (self.worktree.get(), delivery.verify_cache.as_ref()) {
+            let git = tamma_git::Git::system().ok();
+            if let Some(fp) =
+                tamma_workflows::devruns::worktree_floors::worktree_fingerprint(git.as_ref(), root)
+            {
+                if cache.covers(&fp, checks) {
+                    let tests_req = checks
+                        .iter()
+                        .any(|c| matches!(c.as_str(), "test" | "tests"));
+                    let lint_req = checks.iter().any(|c| c == "lint");
+                    return CallOutcome {
+                        status: CallStatus::Succeeded,
+                        artifacts: vec![Artifact {
+                            kind: DocumentKind::TestReport,
+                            bytes: Zeroizing::new(cache.output.as_bytes().to_vec()),
+                            summary: "verification gate results (cached, worktree unchanged)"
+                                .into(),
+                        }],
+                        tests_passed: tests_req.then_some(true),
+                        lint_passed: lint_req.then_some(true),
+                        ..Default::default()
+                    };
+                }
+            }
+        }
         delivery.invalidate_verification();
         // What an earlier check or a failed delivery said is stale from here, even when these
         // checks do not run: a later reviewer or repairer never reads it as this round's.
         delivery.check_output.clear();
         let confirmed = self.commands();
-        if checks.is_empty()
-            || checks.len() > 16
-            || confirmed.is_empty()
+        if confirmed.is_empty()
             // Each confirmed check is also gated below as what it runs.
             || !self.allowed(ctx, "tool:test_run", "Run the project checks?")
             || !self.ensure_worktree(ctx)
@@ -1028,6 +1303,11 @@ Return a JSON object with:
         let Some(root) = self.worktree.get() else {
             return CallOutcome::blocked("verify_gate.no_workspace");
         };
+        let verify_git = tamma_git::Git::system().ok();
+        let fp_before = tamma_workflows::devruns::worktree_floors::worktree_fingerprint(
+            verify_git.as_ref(),
+            root,
+        );
         // With a recorded change, the checks run on that commit. Without one (a checks-only
         // playbook, or one like Lite `issue-to-pr` whose implement stage never commits), they
         // run on the worktree as it is, and its tree is recorded below for a later delivery.
@@ -1246,6 +1526,22 @@ Return a JSON object with:
             delivery.checked_tree = tree_before;
         } else if !delivery.verified {
             delivery.checked_tree = None;
+        }
+        if ok {
+            let fp_after = tamma_workflows::devruns::worktree_floors::worktree_fingerprint(
+                verify_git.as_ref(),
+                root,
+            );
+            if let (Some(before), Some(after)) = (fp_before.as_deref(), fp_after) {
+                if before == after {
+                    delivery.verify_cache =
+                        Some(tamma_workflows::devruns::worktree_floors::VerifyCache::new(
+                            after,
+                            checks,
+                            report.clone(),
+                        ));
+                }
+            }
         }
         CallOutcome {
             status: if ok {
@@ -1567,7 +1863,7 @@ Return a JSON object with:
         let argv: &[&str] = match key {
             "status" => &["git", "status", "--porcelain"],
             "diff_stat" => &["git", "diff", "--stat"],
-            _ => return CallOutcome::blocked("git_action.requires_approval"),
+            _ => return CallOutcome::failed("git_action.unsupported"),
         };
         let action = if key == "status" {
             "tool:git_status"
@@ -2983,10 +3279,10 @@ Return a JSON object with:
 /// action matrix keys (`tracker_read`, `forge_read`, `fs_write_ci`, ...) — into concrete
 /// harness/MCP tools, upfront governance gates, and per-channel runtime scoping.
 #[derive(Default)]
-struct TurnPermissions {
+pub(crate) struct TurnPermissions {
     actions: Vec<(&'static str, &'static str)>,
     tools: Vec<String>,
-    write: bool,
+    pub(crate) write: bool,
     /// True when the step asked for unscoped harness shell (`bash`, `run_tests`, `run_lint`).
     harness_shell: bool,
     /// True when the step asked for unscoped harness read (`read`, `grep`, `glob`, `search`).
@@ -3057,7 +3353,7 @@ impl TurnPermissions {
         }
     }
 
-    fn for_call(
+    pub(crate) fn for_call(
         role: Role,
         names: &[String],
     ) -> Result<Self, tamma_workflows::brain_tools::ToolAllowlistError> {
@@ -3728,11 +4024,15 @@ fn head_oid(root: &std::path::Path) -> Option<String> {
 pub(crate) fn workflow_error(
     e: tamma_brain_client::BrainClientError,
 ) -> tamma_workflows::WorkflowError {
-    let message = match e.code() {
-        Some(tamma_brain_client::protocol::ErrorCode::WorkflowNotAvailable) => {
-            tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE.to_owned()
+    let message = if e.is_update_required() {
+        tamma_brain_client::error::CLIENT_UPDATE_REQUIRED_MESSAGE.to_owned()
+    } else {
+        match e.code() {
+            Some(tamma_brain_client::protocol::ErrorCode::WorkflowNotAvailable) => {
+                tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE.to_owned()
+            }
+            _ => e.to_string(),
         }
-        _ => e.to_string(),
     };
     workflow_error_with_message(&e.stable_code(), &message)
 }
@@ -3745,6 +4045,11 @@ fn workflow_error_code(code: &str) -> tamma_workflows::WorkflowError {
         "BRAIN.NO_WORKSPACE" => tamma_brain_client::BrainClientError::NoWorkspace.to_string(),
         tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE => {
             tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE.to_owned()
+        }
+        tamma_brain_client::error::CLIENT_UPDATE_REQUIRED
+        | "client_update_required"
+        | tamma_brain_client::error::PROTOCOL_UPDATE_REQUIRED => {
+            tamma_brain_client::error::CLIENT_UPDATE_REQUIRED_MESSAGE.to_owned()
         }
         _ => "Tamma AI".to_owned(),
     };
@@ -8255,6 +8560,48 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn brain_call_keys_manifest_matches_checked_in_json_and_unknown_git_action_is_unsupported() {
+        let checked_in: Value =
+            serde_json::from_str(include_str!("../contracts/brain-call-keys.v1.json"))
+                .expect("checked-in brain-call-keys.v1.json is valid JSON");
+        assert_eq!(
+            checked_in,
+            brain_call_keys_manifest(),
+            "crates/tammad/contracts/brain-call-keys.v1.json drifted from brain_exec dispatch"
+        );
+
+        let exec = DaemonExecutor::new(
+            None,
+            None,
+            Weak::new(),
+            None,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let d = lone_step("git_unknown");
+        let ctx = StepContext {
+            run_id: "run-git-unknown",
+            depth: 0,
+            directive: &d,
+            cancel: &cancel,
+        };
+        let out = exec.execute(
+            &ctx,
+            &ExactCall::GitAction {
+                action_key: "branch.delete.made_up".into(),
+                base_ref: None,
+                allow_detached: None,
+            },
+        );
+        assert_eq!(out.status, CallStatus::Failed);
+        assert_eq!(
+            out.note.as_deref(),
+            Some("git_action.unsupported"),
+            "unknown git_action key must report git_action.unsupported, never requires_approval"
+        );
+    }
+
     mod check_results;
     mod file_issue_run;
     mod full_cycle_tools;

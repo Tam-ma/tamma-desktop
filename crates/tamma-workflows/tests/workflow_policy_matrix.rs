@@ -511,10 +511,14 @@ fn each_catalog_stage_can_only_read_outputs_from_preceding_stages_of_the_right_t
                 StageDef::Action { action, .. } => (
                     None,
                     match action.as_str() {
-                        "repos.record" => true,
+                        "repos.record" | "verify_gate" => true,
                         "repos.find" | "repos.report" => false,
                         other => panic!("say whether the primitive {other} mutates"),
                     },
+                ),
+                StageDef::Model { tools, review, .. } => (
+                    None,
+                    !*review && matches!(tools, tamma_workflows::shared_flows::ModelTools::Edit),
                 ),
             };
             assert_eq!(stage.mutating(), mutating, "{}", stage.id());

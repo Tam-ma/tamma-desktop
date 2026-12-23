@@ -26,6 +26,7 @@ pub mod coding;
 pub mod debug;
 pub(crate) mod driver;
 pub mod file_issue;
+pub mod flow_backend;
 pub mod missing_tool;
 pub mod receipt;
 pub mod review_loop;
@@ -36,6 +37,7 @@ pub(crate) mod store;
 pub mod test_report;
 pub(crate) mod tracked_guard;
 pub mod trusted;
+pub mod worktree_floors;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -172,6 +174,41 @@ pub(crate) fn is_run_id(id: &str) -> bool {
     id.starts_with(Kind::Debug.prefix()) || id.starts_with(Kind::Coding.prefix())
 }
 
+/// Metadata carried by a declarative local (engine >=3) or Brain 2.0.0 step so the driver runs
+/// any stage ID without hardcoding stage names or deriving permissions from role names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads_stages: Vec<String>,
+    /// True when the step is a review (`review_vote` from Brain, or `review: true` in local flow).
+    #[serde(default)]
+    pub is_review: bool,
+    /// True when the step must not modify the worktree (`review_vote` from Brain, or
+    /// `tools: "read_only"` / `review: true` in local flow).
+    #[serde(default)]
+    pub read_only: bool,
+    /// True when the step may continue an active coding-round session of the same role & model.
+    #[serde(default)]
+    pub reuse_session: bool,
+    /// When `Some`, this step is a `verify_gate` call (Tamma runs checks directly, zero model turns).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_checks: Option<Vec<String>>,
+    /// When `Some`, this step is a `git_action` call (e.g. `"commit"` / `"commit_work_in_progress"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_action: Option<String>,
+    /// True when this step is a `file_issue` / `tracker_action("file_issue")` call (persisted so
+    /// a restart on a custom stage name like `file_debt` never falls through to model execution
+    /// and approval waits remain bound to the filing).
+    #[serde(default)]
+    pub is_file_issue: bool,
+}
+
 /// What the client does next.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -190,6 +227,9 @@ pub enum DevDecision {
         /// `file_issue` steps: what to file (the cell's exact call, or the local deferral).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_issue: Option<crate::deferred_issue::DeferredIssue>,
+        /// Metadata for declarative local (engine >=3) and Brain 2.0.0 steps.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_meta: Option<StepMeta>,
     },
     Await(ReqWait),
     /// `body` is the server's `complete` body (document hashes, the coding result).

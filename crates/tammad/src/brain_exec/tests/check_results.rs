@@ -363,7 +363,7 @@ async fn stopping_the_parent_cancels_its_active_coding_child() {
     let prior = exec.clone();
     let cancellation = cancel.clone();
     let invalid = tokio::task::spawn_blocking(move || {
-        prior.run_child("parent", coding_child("unknown-stage"), &cancellation)
+        prior.run_child("parent", coding_child("../bad/stage"), &cancellation)
     })
     .await
     .unwrap()

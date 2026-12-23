@@ -190,7 +190,16 @@ impl From<ClientError> for CliError {
                     _ => rpc.message.clone(),
                 };
                 let mut err = CliError::new(exit, message);
-                if daemon_code.as_deref() == Some(WORKFLOW_NOT_AVAILABLE) {
+                if matches!(
+                    daemon_code.as_deref(),
+                    Some(
+                        WORKFLOW_NOT_AVAILABLE
+                            | CLIENT_UPDATE_REQUIRED
+                            | "client_update_required"
+                            | TAMMA_AI_CLIENT_UPDATE_REQUIRED
+                            | PROTOCOL_UPDATE_REQUIRED
+                    )
+                ) {
                     err.retryable = false;
                 }
                 err.daemon_code = daemon_code;
@@ -236,6 +245,10 @@ pub const BRAIN_KEYCHAIN_UNAVAILABLE: &str = "BRAIN.KEYCHAIN_UNAVAILABLE";
 
 /// Stable code when the Brain gateway holds back a workflow (`WORKFLOW.NOT_AVAILABLE`).
 pub const WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
+/// Stable codes when a Brain cell or gateway refuses a start because this Desktop needs updating.
+pub const CLIENT_UPDATE_REQUIRED: &str = "BRAIN.CLIENT_UPDATE_REQUIRED";
+pub const TAMMA_AI_CLIENT_UPDATE_REQUIRED: &str = "TAMMA_AI.CLIENT_UPDATE_REQUIRED";
+pub const PROTOCOL_UPDATE_REQUIRED: &str = "PROTOCOL.UPDATE_REQUIRED";
 
 /// Refines the exit code from a daemon machine code (design §9).
 pub fn exit_for_code(code: &str) -> Option<Exit> {
@@ -353,6 +366,29 @@ mod tests {
             Some("WORKFLOW.NOT_AVAILABLE")
         );
         assert_eq!(held_err.message, "This flow is not available yet.");
+
+        assert_eq!(
+            CLIENT_UPDATE_REQUIRED,
+            tamma_brain_client::error::CLIENT_UPDATE_REQUIRED
+        );
+        assert_eq!(
+            PROTOCOL_UPDATE_REQUIRED,
+            tamma_brain_client::error::PROTOCOL_UPDATE_REQUIRED
+        );
+        for (code, status) in [
+            (CLIENT_UPDATE_REQUIRED, 422),
+            (PROTOCOL_UPDATE_REQUIRED, 426),
+            (TAMMA_AI_CLIENT_UPDATE_REQUIRED, 422),
+        ] {
+            let upd_rpc = RpcError::new(
+                ErrorCode::Conflict,
+                tamma_brain_client::error::CLIENT_UPDATE_REQUIRED_MESSAGE,
+            )
+            .with_data(serde_json::json!({ "code": code, "status": status }));
+            let upd_err: CliError = ClientError::Rpc(upd_rpc).into();
+            assert!(!upd_err.retryable, "{code} must be non-retryable");
+            assert_eq!(upd_err.daemon_code.as_deref(), Some(code));
+        }
     }
 
     #[test]

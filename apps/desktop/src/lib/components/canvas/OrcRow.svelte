@@ -16,6 +16,7 @@
   import TryAgainButton from "../usage/TryAgainButton.svelte";
   import { codingStatusLines, limitsWaitNow, limitsWaitText, plainDecisionTitle, runApprovalCount, runChipText } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
+  import { updates } from "../../stores/updates.svelte";
   import { plainRepairNotice } from "../../workflows/not-done";
   import { formatStatusLabel } from "../../workflows/completion";
   import { formatAttachmentSize } from "../../chat/pasted-attachments";
@@ -187,6 +188,11 @@
       <p class="thread-measure text-prose break-words whitespace-pre-wrap text-muted">{i18n.t(item.failure === "provider_turn.no_ready_provider" ? "chat.noProvider" : item.failure === "weaker_model_only" ? "chat.weakerModelOnly" : item.failure === "context_too_small" ? "chat.contextTooSmall" : item.failure === "cancelled" ? "chat.stopped" : "chat.unavailable")}{#if item.streaming}<span class="ml-0.5 inline-block h-4 w-0.5 animate-pulse rounded-full bg-accent align-middle"></span>{/if}</p>
     {:else}
       <MarkdownText class="thread-measure" text={item.repairNotice ? plainRepairNotice(item.text) : item.text} streaming={item.streaming} />
+      {#if item.updateRequired}
+        <div class="thread-measure mt-2">
+          <button type="button" class="btn btn-sm btn-primary" data-testid="thread-update-button" onclick={() => { ui.showSettings("updates"); void updates.check(); }}>{i18n.t("tammaAi.guide.updateButton")}</button>
+        </div>
+      {/if}
     {/if}
     {#each runWaits as wait (wait.runId + "/" + wait.waitId)}
       <div class="thread-measure" data-testid="thread-brain-wait">
