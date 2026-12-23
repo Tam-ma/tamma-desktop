@@ -8,6 +8,7 @@
 //! the stage seals the change as before.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -36,6 +37,10 @@ use crate::service::{lock, new_id, receipt_lookup, receipt_store, Workflows};
 const MAX_ANSWER_CHARS: usize = 8_000;
 /// Who answers a coding run's `needs_debug` wait: Desktop, from the debug run it started.
 pub(crate) const HANDOFF: &str = "debug_handoff";
+/// How long a cycle's step waiting with its coding child (`devrun_run_child`) waits on
+/// `drive_done` before it looks at the child again. A floor, not the path: drive ends and child
+/// stops are signalled.
+const CHILD_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 /// A hand-off whose coding run no longer waits for it.
 const HANDOFF_STALE: &str = "DEVRUN.HANDOFF.STALE";
 
@@ -1566,32 +1571,38 @@ impl Workflows {
             self.recorded_drive(&id, || self.devrun_drive(&id))?;
             // Engine 15: a child may wait (a debug hand-off, or a wait held for the Orchestrator
             // or given to the person). The cycle's step waits with it until it is answered and
-            // driven on, or the cycle stops: no polling, both are signals. An answer kicks a
-            // drive, and every drive ends with `drive_done`; stopping the child
-            // (`devrun_stop_child`) signals it too. Checked under `driving`, the lock both
-            // signal under, so neither is missed.
+            // driven on, or the cycle stops. An answer kicks a drive, and every drive ends with
+            // `drive_done`; stopping the child (`devrun_stop_child`) signals it too.
+            // Lock order is `conn -> driving`: the row is read with no lock held, and
+            // `devrun_signals` (bumped under `driving` before each of those signals), taken
+            // before the read, says whether one came between the read and the wait.
+            // `CHILD_RECHECK` is a floor only: a wake that is not one of those signals (a
+            // stopped cycle whose stop never reached here) is still seen.
             // `answered`: it waited and its wait was answered since, so it is driven on once.
             // Active anywhere else (a recorded call failure, a stopping daemon) ends the step
             // as before.
             let mut answered = false;
             loop {
-                let driving = lock(&self.driving);
                 if stopped() {
                     break;
                 }
+                let seen = self.devrun_signals.load(Ordering::SeqCst);
                 let row = self.read(|c| store::load(c, &id))?;
                 if row.status != status::ACTIVE {
                     break;
                 }
+                let driving = lock(&self.driving);
                 if row.phase == phase::HUMAN || driving.contains_key(&id) {
                     answered |= row.phase == phase::HUMAN;
-                    drop(self.drive_done.wait(driving));
+                    if self.devrun_signals.load(Ordering::SeqCst) == seen {
+                        drop(self.drive_done.wait_timeout(driving, CHILD_RECHECK));
+                    }
                     continue;
                 }
+                drop(driving);
                 if !std::mem::take(&mut answered) {
                     break;
                 }
-                drop(driving);
                 self.recorded_drive(&id, || self.devrun_drive(&id))?;
             }
         }
@@ -1637,6 +1648,7 @@ impl Workflows {
         };
         // A cycle's step waiting with its child (`devrun_run_child`) looks again.
         let _driving = lock(&self.driving);
+        self.devrun_signals.fetch_add(1, Ordering::SeqCst);
         self.drive_done.notify_all();
         stopped
     }
@@ -1852,6 +1864,7 @@ impl Workflows {
             let deferred = lock(&self.deferred_cleanups)
                 .remove(run_id)
                 .unwrap_or_default();
+            self.devrun_signals.fetch_add(1, Ordering::SeqCst);
             self.drive_done.notify_all();
             drop(driving);
             for (wf_id, full_cancel) in deferred {

@@ -456,6 +456,10 @@ pub struct WorkflowState {
     pub(crate) driving: Mutex<HashMap<String, bool>>,
     /// Signalled whenever a driver releases its claim (synchronous callers wait on it).
     pub(crate) drive_done: Condvar,
+    /// Counts dev-run drive ends and child stops, bumped under `driving` before `drive_done`
+    /// is signalled: a waiter that reads a run with no lock held compares it before it waits,
+    /// so a signal between its read and its wait is not missed (`devrun_run_child`).
+    pub(crate) devrun_signals: std::sync::atomic::AtomicU64,
     /// Cancelled debug and coding runs whose waiter wakes once the run's driver stops: the
     /// driver's run id → (the work run, the coding run) to wake. Changed only under `driving`.
     pub(crate) devrun_wake_on_exit: Mutex<HashMap<String, WakeTargets>>,
@@ -644,6 +648,7 @@ impl Workflows {
             cfg,
             driving: Mutex::new(HashMap::new()),
             drive_done: Condvar::new(),
+            devrun_signals: std::sync::atomic::AtomicU64::new(0),
             devrun_wake_on_exit: Mutex::new(HashMap::new()),
             dev_briefs: Mutex::new(HashMap::new()),
             dev_brain_roles: Mutex::new(HashMap::new()),

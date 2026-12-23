@@ -16140,7 +16140,16 @@ fn the_orchestrator_answers_only_the_wait_held_for_it_on_a_persons_run() {
 
 /// The same, for a coding run an issue cycle on Tamma AI spawned (`run_child`): the cycle's
 /// step waits with the child until the Orchestrator answers, and then the child goes on.
-fn issue_cycle_child_hand_off(redesign: bool) {
+/// How [`issue_cycle_child_hand_off`] ends the child's wait.
+enum ChildEnd {
+    Redesign,
+    Stop,
+    /// The daemon counts its running work (the quit check) many times while the child waits,
+    /// then the cycle stops.
+    CountWhileWaiting,
+}
+
+fn issue_cycle_child_hand_off(end: ChildEnd) {
     use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
     let f = fx();
     let (brains, sent) = FakeBrain::pair();
@@ -16213,25 +16222,63 @@ fn issue_cycle_child_hand_off(redesign: bool) {
         !child.is_finished(),
         "the cycle's step waits with its child"
     );
-    if redesign {
+    if let ChildEnd::Redesign = end {
         orchestrator_redesigns(&f, &wf, &sent, &work, &message_id);
         let (status, _) = child.join().unwrap().unwrap();
         assert_eq!(status, "completed");
-    } else {
-        // The cycle stops, as its watcher stops the child: the step stops waiting at once.
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        wf.devrun_stop_child(&work, "run-1-coding-2").unwrap();
-        let _ = child.join().unwrap();
-        assert!(answers_sent(&sent).is_empty());
+        return;
     }
+    if let ChildEnd::CountWhileWaiting = end {
+        // The waiting step and the quit check take the store and the drive claims in the
+        // same order: counting never hangs while the child waits. Stopping a child that does
+        // not exist wakes the waiting step over and over, so it looks at its child while the
+        // count runs.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let counting = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (wf_count, counting_done) = (wf.clone(), counting.clone());
+        std::thread::spawn(move || {
+            for _ in 0..500 {
+                wf_count.running_workflow_count().unwrap();
+            }
+            counting_done.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = done_tx.send(());
+        });
+        let (wf_wake, work_wake) = (wf.clone(), work.clone());
+        let waker = std::thread::spawn(move || {
+            while counting.load(std::sync::atomic::Ordering::SeqCst) {
+                wf_wake
+                    .devrun_stop_child(&work_wake, "run-9-coding-9")
+                    .unwrap();
+            }
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(20)).is_ok(),
+            "counting running work hung while a cycle's step waited with its child"
+        );
+        waker.join().unwrap();
+        assert!(
+            !child.is_finished(),
+            "the cycle's step still waits with its child"
+        );
+    }
+    // The cycle stops, as its watcher stops the child: the step stops waiting at once.
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    wf.devrun_stop_child(&work, "run-1-coding-2").unwrap();
+    let _ = child.join().unwrap();
+    assert!(answers_sent(&sent).is_empty());
 }
 
 #[test]
 fn an_issue_cycle_childs_hand_off_without_a_root_cause_asks_the_orchestrator_and_sends_nothing() {
-    issue_cycle_child_hand_off(false);
+    issue_cycle_child_hand_off(ChildEnd::Stop);
+}
+
+#[test]
+fn counting_running_work_never_hangs_while_a_cycles_step_waits_with_its_child() {
+    issue_cycle_child_hand_off(ChildEnd::CountWhileWaiting);
 }
 
 #[test]
 fn an_issue_cycle_child_goes_on_when_the_orchestrator_picks_redesign() {
-    issue_cycle_child_hand_off(true);
+    issue_cycle_child_hand_off(ChildEnd::Redesign);
 }

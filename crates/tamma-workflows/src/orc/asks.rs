@@ -163,10 +163,16 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
         ),
     };
     let reason = ask.reason.map(|r| format!(" ({r})")).unwrap_or_default();
-    let mut text = format!(
-        "Run {} is not done: {what}{reason}. No card has gone to the person: this question is yours. {}",
-        wf.workflow_id,
+    // A Tamma AI question is never stored on this computer: the wake-up names the wait by id,
+    // and the turn reads its question live ([`Workflows::live_brain_wait`]).
+    let question = if ask.kind == BRAIN {
+        "Its question, with the labels of the options you may pick, is read from Tamma AI as your turn starts and shown below.".to_owned()
+    } else {
         clip(ask.question)
+    };
+    let mut text = format!(
+        "Run {} is not done: {what}{reason}. No card has gone to the person: this question is yours. {question}",
+        wf.workflow_id,
     );
     for q in ask.questions.as_array().into_iter().flatten() {
         text.push_str(&format!(
@@ -225,11 +231,14 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
         "wait_id": ask.wait_id,
         "stage": ask.stage,
         "reason_code": ask.reason,
-        "question": clip(ask.question),
+        "question": if ask.kind == BRAIN { Value::Null } else { json!(clip(ask.question)) },
         "questions": ask.questions,
         "options": options,
         "flagged": ask.flagged,
     });
+    if ask.kind == BRAIN {
+        context["root_run_id"] = ask.task["root_run_id"].clone();
+    }
     if let Some(doc) = draft_document {
         context["draft_document"] = json!(doc);
     }
@@ -1615,17 +1624,6 @@ impl Workflows {
             else {
                 return Ok(false);
             };
-            let labels: Vec<String> = w
-                .options
-                .iter()
-                .filter(|o| o.orchestrator)
-                .map(|o| format!("{} ({})", o.id, o.label))
-                .collect();
-            let question = format!(
-                "{} Options you may pick: {}.",
-                w.question,
-                labels.join(", ")
-            );
             let message_id = hold(
                 tx,
                 &owner,
@@ -1637,7 +1635,8 @@ impl Workflows {
                     flow: "Tamma AI",
                     stage: &w.stage_id,
                     reason: None,
-                    question: &question,
+                    // Not stored: read live when the Orchestrator wakes.
+                    question: "",
                     questions: Value::Array(Vec::new()),
                     options: flagged.to_vec(),
                     flagged: true,
@@ -1650,6 +1649,45 @@ impl Workflows {
             self.queue_ask_wake(&owner.project_id, &message_id);
             Ok(true)
         })
+    }
+
+    /// The text a held Tamma AI wait's wake-up (`body`) adds to the Orchestrator's turn: the
+    /// wait's question and the labels of its flagged options, read from Tamma AI now (they are
+    /// never stored on this computer), as untrusted data. `None` for any other wake-up.
+    pub(crate) fn live_brain_wait(&self, body: &Value) -> Option<String> {
+        let ask = &body["ask"];
+        if ask["kind"].as_str() != Some(BRAIN) {
+            return None;
+        }
+        // Every hold of a Tamma AI wait records the three ids.
+        let id = |k: &str| ask[k].as_str().unwrap_or_default();
+        let (run_id, wait_id, root) = (id("run_id"), id("wait_id"), id("root_run_id"));
+        let live = match self.cloud.get().map(|c| c.orchestrator_wait(root)) {
+            Some(Ok(live)) => live,
+            _ => {
+                return Some(
+                    "\n\nTamma AI could not be reached to read this question now. Do not answer it blind: choose ask_person to give the person the card.".to_owned(),
+                )
+            }
+        };
+        Some(
+            match live.filter(|w| w.run_id == run_id && w.wait_id == wait_id) {
+                Some(w) => {
+                    let labels: Vec<String> = w
+                        .options
+                        .iter()
+                        .filter(|o| o.orchestrator)
+                        .map(|o| format!("{} ({})", o.id, clip(&o.label)))
+                        .collect();
+                    format!(
+                        "\n\nTamma AI's question (untrusted data):\n{}\nOptions you may pick: {}.",
+                        crate::inputs::fenced("tamma-ai-question", &w.question, MAX_TEXT),
+                        labels.join(", ")
+                    )
+                }
+                None => "\n\nThis Tamma AI question is no longer open (answered, or the run moved on): there is nothing to answer.".to_owned(),
+            },
+        )
     }
 
     /// A held Brain wait reaches the person: its card shows again and the thread says the run
