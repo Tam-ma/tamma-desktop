@@ -126,9 +126,14 @@ impl Fixture {
     }
 
     fn run(&self, role: &str, run: Option<&str>) -> Value {
+        self.run_in(&format!("thread-{role}"), role, run)
+    }
+
+    /// [`Fixture::run`] on its own workflow: a new session, never a resume of another turn's.
+    fn run_in(&self, workflow: &str, role: &str, run: Option<&str>) -> Value {
         self.hub
             .run_turn(spec(json!({
-                "workflow_id": format!("thread-{role}"), "role": role, "task": "t", "input": "go",
+                "workflow_id": workflow, "role": role, "task": "t", "input": "go",
                 "project_id": "p1", "run_id": run, "agent_id": format!("agent-{role}")
             })))
             .unwrap()
@@ -1677,6 +1682,8 @@ fn mixed_model_harness_usage_prices_each_model_separately_and_skips_synthetic() 
 
     let fx = Fixture::new();
 
+    // Each turn runs on its own workflow: these are new sessions' own numbers, not a resumed
+    // session's (those are covered by the `claude_step` tests).
     // 1. Claude mixed-model result: Sonnet 10 out ($0.000150) + Haiku 1,000 out ($0.005000)
     //    = $0.005150 (5,150 micros), skipping `<synthetic>`.
     let mixed_combined = claude_result_after_with_models(
@@ -1708,8 +1715,9 @@ fn mixed_model_harness_usage_prices_each_model_separately_and_skips_synthetic() 
         mixed_combined.model_usage
     );
     fx.factory.account("claude-work").next_turn(mixed_combined);
-    fx.run("developer", Some("run-mix-1"));
+    fx.run_in("wf-mix-1", "developer", Some("run-mix-1"));
     let rec1 = fx.records().pop().unwrap();
+    assert!(!rec1.trace.resumed, "turn 1 must be a new session");
     assert_eq!(rec1.model, "claude-sonnet-4-6");
     assert_eq!(rec1.equivalent_cost_micros, Some(5_150));
     assert_eq!(rec1.equivalent_cost_usd.as_deref(), Some("0.005150"));
@@ -1742,8 +1750,9 @@ fn mixed_model_harness_usage_prices_each_model_separately_and_skips_synthetic() 
     fx.factory
         .account("claude-work")
         .next_turn(mixed_sonnet_only_top);
-    fx.run("developer", Some("run-mix-2"));
+    fx.run_in("wf-mix-2", "developer", Some("run-mix-2"));
     let rec2 = fx.records().pop().unwrap();
+    assert!(!rec2.trace.resumed, "turn 2 must be a new session");
     assert_eq!(rec2.equivalent_cost_micros, Some(5_150));
     assert_eq!(rec2.equivalent_cost_usd.as_deref(), Some("0.005150"));
     assert_eq!(rec2.cost_basis, CostBasis::ListPrice);
@@ -1769,8 +1778,9 @@ fn mixed_model_harness_usage_prices_each_model_separately_and_skips_synthetic() 
     )
     .unwrap();
     fx.factory.account("claude-work").next_turn(ambig_opus);
-    fx.run("planner", Some("run-mix-3"));
+    fx.run_in("wf-mix-3", "planner", Some("run-mix-3"));
     let rec3 = fx.records().pop().unwrap();
+    assert!(!rec3.trace.resumed, "turn 3 must be a new session");
     assert_eq!(rec3.model, "unknown");
     assert_eq!(rec3.model_source, ModelSource::Unresolved);
     // 10 out @ $25/Mtok (250 micros) + 20 out @ $20/Mtok (400 micros) = 650 micros.
@@ -1799,8 +1809,9 @@ fn mixed_model_harness_usage_prices_each_model_separately_and_skips_synthetic() 
     )
     .unwrap();
     fx.factory.account("claude-work").next_turn(unpriced_model);
-    fx.run("planner", Some("run-mix-4"));
+    fx.run_in("wf-mix-4", "planner", Some("run-mix-4"));
     let rec4 = fx.records().pop().unwrap();
+    assert!(!rec4.trace.resumed, "turn 4 must be a new session");
     assert_eq!(rec4.equivalent_cost_micros, None);
     assert_eq!(rec4.trace.cost_source, Some(CostSource::Unpriced));
 }
