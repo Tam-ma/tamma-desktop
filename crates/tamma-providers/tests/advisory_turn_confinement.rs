@@ -364,7 +364,11 @@ fn without_a_sandbox_a_judge_turn_with_write_roots_still_refuses_to_start() {
     // A stand-in Claude Code that exists (so the account can be routed to) and does nothing.
     // The hub may read its version in the background, so it is not asked whether it ran: the
     // refusal names the setting, which only the driver's pre-launch check says.
-    let binary = f.home.join("claude");
+    // Installed where a person's tools live, outside Tamma's folder (the state root, which holds
+    // the hub's `providers`): the hub never runs a program from its own folder.
+    let bin = f.home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let binary = bin.join("claude");
     std::fs::write(&binary, "#!/bin/sh\nexit 1\n").unwrap();
     #[cfg(unix)]
     {
@@ -372,7 +376,7 @@ fn without_a_sandbox_a_judge_turn_with_write_roots_still_refuses_to_start() {
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let hub = hub(
-        &f.home,
+        &f.state,
         Arc::new(OfficialDriverFactory),
         json!({
             "instance_id": "first", "driver": "claude", "account": "first",
