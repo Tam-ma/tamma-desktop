@@ -376,10 +376,8 @@ fn advance(r: NextStepResponse) -> DevAdvance {
 /// the run halts and the person sees why.
 fn refused(token: &str, e: BrainClientError) -> Result<DevAdvance> {
     let (code, message) = match e.code() {
-        Some(ErrorCode::UnknownInstance) => (
-            "unknown_instance",
-            "The remote run expired past retention; restarting from local state.",
-        ),
+        // `unknown_instance` is no refusal for good: the call fails with the code the runtime
+        // counts (`RUN_UNKNOWN_CODE`), and only enough spaced tries restart the run.
         Some(ErrorCode::StaleStep | ErrorCode::ReplayDetected) => (
             "step_lost",
             "Tamma AI moved past this step and its answer was lost. Start the run again.",
@@ -602,6 +600,12 @@ mod tests {
         ] {
             assert!(refused("tok", api(code)).is_err());
         }
+        // A "not found" too, with the code the runtime counts spaced tries of.
+        let unknown = refused("tok", api(ErrorCode::UnknownInstance)).unwrap_err();
+        assert_eq!(
+            unknown.stable_code(),
+            Some(tamma_workflows::requirements::RUN_UNKNOWN_CODE)
+        );
         assert!(refused("tok", BrainClientError::Transport("down".into())).is_err());
     }
 

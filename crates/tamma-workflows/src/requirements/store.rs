@@ -460,6 +460,46 @@ pub(crate) fn set_trouble(conn: &Connection, run_id: &str, t: &StageTrouble) -> 
     Ok(())
 }
 
+/// How often the server said it could not find a run, and when it last said so.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UnknownTries {
+    pub tries: u32,
+    pub at_ms: Option<i64>,
+}
+
+pub(crate) fn unknown_tries(conn: &Connection, run_id: &str) -> Result<UnknownTries> {
+    Ok(conn.query_row(
+        "SELECT unknown_tries, unknown_at_ms FROM requirements_runs WHERE run_id = ?1",
+        [run_id],
+        |r| {
+            Ok(UnknownTries {
+                tries: r.get(0)?,
+                at_ms: r.get(1)?,
+            })
+        },
+    )?)
+}
+
+/// Open server runs the server could not find, last asked about at or before `before_ms`.
+pub(crate) fn unknown_due(conn: &Connection, before_ms: i64) -> Result<Vec<RequirementsRunRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "{SELECT} WHERE status = ?1 AND engine != 'local' AND unknown_tries > 0
+            AND unknown_at_ms <= ?2 ORDER BY run_id"
+    ))?;
+    let rows = stmt
+        .query_map(params![status::ACTIVE, before_ms], row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn set_unknown_tries(conn: &Connection, run_id: &str, t: UnknownTries) -> Result<()> {
+    conn.execute(
+        "UPDATE requirements_runs SET unknown_tries = ?2, unknown_at_ms = ?3 WHERE run_id = ?1",
+        params![run_id, t.tries, t.at_ms],
+    )?;
+    Ok(())
+}
+
 /// Clears the stage trouble of the active requirements runs of work run `workflow_id` that
 /// Tamma paused or stopped, so their step runs again. One guarded write: a count recorded
 /// meanwhile by the driver is never lost to a stale read.

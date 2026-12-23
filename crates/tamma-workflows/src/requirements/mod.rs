@@ -302,6 +302,35 @@ pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
     fn active(&self, _thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
         Ok(None)
     }
+    /// What the server says of the run `token` names, asked of the run itself: a run left out
+    /// of [`Self::active`] may only be one the server could not read. A backend that cannot ask
+    /// keeps the run as it is ([`RunAsked::Open`]). An error: the server could not be asked
+    /// for another reason (signed out, say), and the run is kept as it is.
+    fn ended(&self, _token: &str) -> Result<RunAsked> {
+        Ok(RunAsked::Open)
+    }
+}
+
+/// The stable code a backend's call fails with when the server could not find the run
+/// (`unknown_instance`). Counted like [`RunAsked::Unknown`]: one is no proof.
+pub const RUN_UNKNOWN_CODE: &str = "TAMMA_AI.UNKNOWN_INSTANCE";
+
+/// What the server says of one run asked by its token ([`RequirementsBackend::ended`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunAsked {
+    /// It ended there.
+    Ended,
+    /// It is still open there.
+    Open,
+    /// The server could not find it. Not proof on its own: the cell says so for a run it could
+    /// not load. Tamma asks again before it continues the run here.
+    Unknown,
+    /// The server no longer accepts the run's token: the run continues here.
+    Rejected,
+    /// Asked with another account, seat or computer than the run's: nothing is done to it.
+    WrongAccount,
+    /// The server could not be reached.
+    Unreachable,
 }
 
 /// The policy on this computer. The token is the policy state itself.

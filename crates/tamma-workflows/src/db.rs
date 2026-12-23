@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 23;
+pub const SCHEMA_VERSION: i64 = 24;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -790,6 +790,23 @@ fn migrate_22(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 24: how often the server said it could not find a requirements run, and when it
+/// last said so ([`crate::requirements::store::UnknownTries`]): kept across restarts, so a
+/// restart never starts the count again.
+fn migrate_24(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    for (column, kind) in [
+        ("unknown_tries", "INTEGER NOT NULL DEFAULT 0"),
+        ("unknown_at_ms", "INTEGER"),
+    ] {
+        if !has_column(tx, "requirements_runs", column)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE requirements_runs ADD COLUMN {column} {kind}"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 /// Schema 23: the processes Tamma started for a project's runs (`processes.rs`), each with
 /// its process id and the start time the OS gave it, so a later stop matches both and never
 /// a reused id, and the instance that recorded it (a start stops what an earlier instance
@@ -845,6 +862,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (21, migrate_21),
     (22, migrate_22),
     (23, migrate_23),
+    (24, migrate_24),
 ];
 
 /// Opens (creating if needed) and migrates the database.

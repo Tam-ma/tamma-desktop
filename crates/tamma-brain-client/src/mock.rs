@@ -2469,6 +2469,19 @@ fn run_events(st: &mut State, body: &Value) -> (u16, Value) {
     }
     let token = body["run_token"].as_str().unwrap_or_default();
     let after = body["after_seq"].as_u64().unwrap_or(0);
+    if let Some((run_id, r)) = st.req_runs.iter().find(|(_, r)| r.token == token) {
+        // A requirements run's events here: it started, and, once it did, it finished.
+        let mut events = vec![json!({"seq": 1, "at_ms": r.started_at_ms, "kind": "run.started"})];
+        if r.finished {
+            events.push(json!({"seq": 2, "at_ms": r.updated_at_ms, "kind": "run.finished"}));
+        }
+        events.retain(|e| e["seq"].as_u64().is_some_and(|s| s > after));
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION, "run_id": run_id,
+                   "workflow_version": "1", "events": events}),
+        );
+    }
     let Some((run_id, r)) = st.runs.iter_mut().find(|(_, r)| r.token == token) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };

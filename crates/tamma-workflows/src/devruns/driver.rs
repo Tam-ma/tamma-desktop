@@ -1405,6 +1405,9 @@ fn view(conn: &Connection, row: &DevRunRow) -> Result<Value> {
     Ok(v)
 }
 
+/// What a dev run says while Tamma asks again about a run the server could not find.
+const UNKNOWN_CHECKING: &str = "Tamma AI could not find this run. Tamma asks again a few times, minutes apart, before it starts the run again from what is stored on this computer.";
+
 impl Workflows {
     /// Installs a Brain backend (`desktop-debug` or `desktop-coding`). Without one, or while
     /// it is not [`DevBackend::available`], new runs of that kind use the local engine.
@@ -2040,12 +2043,74 @@ impl Workflows {
                     )?;
                     return Ok(status::HALTED.into());
                 }
+                // One "not found" is no proof (the cell says it for a run it only failed to
+                // load): the call is kept for the next try, and only enough spaced tries
+                // restart the run from what is stored here, which this pass then drives.
+                Err(e) if e.stable_code() == Some(crate::requirements::RUN_UNKNOWN_CODE) => {
+                    if !self.devrun_unknown(&row)? {
+                        return Ok(row.status);
+                    }
+                    self.devrun_apply(
+                        run_id,
+                        DevAdvance {
+                            token,
+                            decision: DevDecision::Halt {
+                                code: "unknown_instance".into(),
+                                message: String::new(),
+                            },
+                            remote_run_id: None,
+                            stale: false,
+                        },
+                    )?;
+                }
                 Err(e) => {
                     self.devrun_error(&row, &e)?;
                     return Ok(row.status);
                 }
             }
         }
+    }
+
+    /// The server could not find the run on a call: one more try, counted as for a
+    /// requirements run ([`Workflows::count_unknown`]) and kept in the run's facts. `true`
+    /// once it said so enough times (the count goes: the run restarts from what is stored
+    /// here). Until then the run says why it waits.
+    fn devrun_unknown(&self, row: &DevRunRow) -> Result<bool> {
+        let enough = self.tx(|tx| {
+            let mut data = store::data(tx, &row.run_id)?;
+            let mut t = crate::requirements::store::UnknownTries {
+                tries: data.facts.unknown_tries,
+                at_ms: data.facts.unknown_at_ms,
+            };
+            let (counted, enough) = self.count_unknown(&mut t);
+            if enough {
+                t = crate::requirements::store::UnknownTries::default();
+            }
+            data.facts.unknown_tries = t.tries;
+            data.facts.unknown_at_ms = t.at_ms;
+            store::save_facts(tx, &row.run_id, &data.facts)?;
+            if counted {
+                let now = store::load(tx, &row.run_id)?;
+                devrun_event(
+                    tx,
+                    "DEVRUN.RUN.UNKNOWN",
+                    &now,
+                    json!({"continuesHere": enough}),
+                )?;
+            }
+            Ok(enough)
+        })?;
+        if !enough {
+            self.devrun_error(
+                row,
+                &WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    crate::requirements::RUN_UNKNOWN_CODE,
+                    UNKNOWN_CHECKING,
+                ),
+            )?;
+        }
+        Ok(enough)
     }
 
     fn devrun_error(&self, row: &DevRunRow, e: &WorkflowError) -> Result<()> {

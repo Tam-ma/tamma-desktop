@@ -807,6 +807,12 @@ pub struct Facts {
     /// Earliest timestamp (ms) before retrying another remote restart after repeated 404s.
     #[serde(default)]
     pub retry_after_ms: Option<i64>,
+    /// How often the server said it could not find the run on a call (`unknown_instance`), and
+    /// when it last said so: one is no proof, so the run restarts only after enough spaced tries.
+    #[serde(default)]
+    pub unknown_tries: u32,
+    #[serde(default)]
+    pub unknown_at_ms: Option<i64>,
     /// Turns of step `interrupted_step` that were stopped before they finished; each ran the
     /// step again without a receipt (capped by the driver).
     #[serde(default)]

@@ -1540,6 +1540,8 @@ struct FakeBrain {
     active_calls: Mutex<Vec<Option<String>>>,
     /// The choices this server marks for the Orchestrator (`orchestrator: true`) on its waits.
     marks: Mutex<Vec<&'static str>>,
+    /// The person's next answers the server says it cannot find the run for.
+    answers_not_found: Mutex<u32>,
 }
 
 /// What the fake `/workflows/active` answers.
@@ -1628,6 +1630,7 @@ impl FakeBrain {
                 active: Mutex::new(Active::Unsupported),
                 active_calls: Mutex::new(Vec::new()),
                 marks: Mutex::new(Vec::new()),
+                answers_not_found: Mutex::new(0),
             })
         };
         (vec![make(Kind::Debug), make(Kind::Coding)], sent)
@@ -1759,6 +1762,17 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
         self.sent.lock().unwrap().push(
             json!({"choice": choice, "answer": answer, "answered_by": answered_by}).to_string(),
         );
+        {
+            let mut left = self.answers_not_found.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err(tamma_workflows::WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    tamma_workflows::requirements::RUN_UNKNOWN_CODE,
+                    "Tamma AI could not take this step. Tamma tries again.",
+                ));
+            }
+        }
         let scripted = {
             let mut q = self.respond_with.lock().unwrap();
             (!q.is_empty()).then(|| q.remove(0))
@@ -2230,6 +2244,72 @@ fn a_run_that_moves_on_while_its_end_is_asked_for_keeps_its_new_server_run() {
         .unwrap();
     assert_eq!(remote, "srv-2");
     assert_eq!(token.as_deref(), Some("tok-2"));
+}
+
+/// One "not found" from the cell on a dev run's call is no proof (the cell says it for a run
+/// it only failed to load): the answer is kept and sent again by the periodic sweep once the
+/// spacing passed, and only after enough spaced tries does the run start again from what is
+/// stored here, once.
+#[test]
+fn a_dev_run_the_server_cannot_find_restarts_only_after_spaced_tries() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    let starts = || {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with('['))
+            .count()
+    };
+    let answers = || {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.contains(r#""choice":"#))
+            .count()
+    };
+    let spacing = i64::try_from(f.h.config().requirements.unknown_spacing_secs * 1000).unwrap();
+    let tries = f.h.config().requirements.unknown_tries;
+    *brains[0].answers_not_found.lock().unwrap() = tries;
+    assert_eq!(starts(), 1);
+
+    respond(&wf, &id, debug::CHOICE_PROCEED);
+    assert_eq!(answers(), 1);
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(
+        starts(),
+        1,
+        "one \"not found\" does not restart the run: {r}"
+    );
+    assert!(
+        r["last_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("asks again")),
+        "{r}"
+    );
+    assert!(wf.backoff_tick().unwrap().is_empty(), "not yet due");
+    assert_eq!(answers(), 1);
+    for n in 2..=tries {
+        f.h.clock.advance(spacing);
+        assert_eq!(wf.backoff_tick().unwrap(), std::slice::from_ref(&id));
+        assert_eq!(
+            answers(),
+            usize::try_from(n).unwrap(),
+            "the answer is sent again"
+        );
+    }
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "never ended or cancelled: {r}");
+    assert_eq!(
+        starts(),
+        2,
+        "started again from what is stored here, once: {r}"
+    );
+    f.h.clock.advance(spacing);
+    wf.backoff_tick().unwrap();
+    assert_eq!(starts(), 2, "and only once");
 }
 
 #[test]

@@ -672,3 +672,72 @@ async fn active_runs_preserve_request_identity_and_filter_each_workflow_by_threa
         assert_eq!(ids, wanted);
     }
 }
+
+/// A requirements run asked about by its token, against the mock cell: open (read until a
+/// read brings nothing new), finished, and each answer the cell gives in place of its events.
+/// `unknown_instance` is not an ending, a generic `not_found` and a transport failure are no
+/// answer about the run at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_requirements_run_asked_by_its_token_says_how_it_stands_on_the_cell() {
+    use tamma_brain_client::protocol::ErrorCode;
+    use tamma_brain_client::requirements::RunOnCell;
+    const EVENTS: &str = "/v1/workflows/events";
+
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, Arc::new(Exec::default())).await;
+    svc.set_session(serde_json::from_value(json!({"seat_jwt":SEAT,"seat_tier":"pro"})).unwrap())
+        .await
+        .unwrap();
+    svc.configure(ConfigureParams {
+        engine: Some(tamma_brain_client::Engine::Full),
+        ..Default::default()
+    })
+    .unwrap();
+    svc.register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let run = svc.requirements_start(context(), "asked").await.unwrap();
+
+    let reads = mock.count(EVENTS);
+    assert_eq!(
+        svc.requirements_ended(&run.run_token).await.unwrap(),
+        RunOnCell::Open
+    );
+    assert_eq!(
+        mock.count(EVENTS),
+        reads + 2,
+        "its events, then a read with nothing new"
+    );
+
+    for (status, code, says) in [
+        (404, ErrorCode::UnknownInstance, RunOnCell::Unknown),
+        (403, ErrorCode::Forbidden, RunOnCell::WrongAccount),
+        (409, ErrorCode::CellPoolMismatch, RunOnCell::WrongAccount),
+    ] {
+        mock.inject(EVENTS, status, code);
+        assert_eq!(
+            svc.requirements_ended(&run.run_token).await.unwrap(),
+            says,
+            "{code:?}"
+        );
+    }
+    // A token the cell does not accept (its key changed): `invalid_run_token`, on any retry.
+    assert_eq!(
+        svc.requirements_ended("rtok.not-issued.1").await.unwrap(),
+        RunOnCell::Rejected
+    );
+    mock.inject(EVENTS, 404, ErrorCode::NotFound);
+    let not_found = svc.requirements_ended(&run.run_token).await.unwrap_err();
+    assert_eq!(not_found.code(), Some(ErrorCode::NotFound));
+
+    let ended = svc.requirements_cancel(&run.run_token).await.unwrap();
+    assert_eq!(
+        svc.requirements_ended(&ended.run_token).await.unwrap(),
+        RunOnCell::Finished
+    );
+
+    mock.stop();
+    let offline = svc.requirements_ended(&ended.run_token).await.unwrap_err();
+    assert!(offline.is_transient(), "{}", offline.stable_code());
+}

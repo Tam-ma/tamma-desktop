@@ -7,11 +7,26 @@
 use crate::engine::{Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
-    ActiveRunsRequest, ActiveRunsResponse, AnsweredBy, CancelRunRequest, IssueContext,
-    NextStepRequest, NextStepResponse, RespondRequest, RunContext, StartRunRequest,
-    StartRunResponse, PROTOCOL_VERSION_V2,
+    ActiveRunsRequest, ActiveRunsResponse, AnsweredBy, CancelRunRequest, ErrorCode, IssueContext,
+    NextStepRequest, NextStepResponse, RespondRequest, RunContext, RunEventsRequest,
+    StartRunRequest, StartRunResponse, PROTOCOL_VERSION_V2,
 };
 use crate::service::BrainService;
+
+/// What the cell says of a run asked by its token ([`BrainService::requirements_ended`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOnCell {
+    /// Its events end with `run.finished`.
+    Finished,
+    /// It is stored there and not finished.
+    Open,
+    /// `unknown_instance`: missing, deleted or another seat's, or a load that failed there.
+    Unknown,
+    /// `invalid_run_token`: the cell no longer accepts the run's token (its key changed).
+    Rejected,
+    /// `forbidden` or `cell_pool_mismatch`: asked with another account, seat or device.
+    WrongAccount,
+}
 
 /// The server workflow that gathers a work request's requirements.
 pub const DESKTOP_REQUIREMENTS_WORKFLOW_ID: &str = "desktop-requirements";
@@ -143,6 +158,49 @@ impl BrainService {
                 run_token: run_token.to_owned(),
             })
             .await
+    }
+
+    /// What the cell says of the run `run_token` names, from its events: all stored events
+    /// after `after_seq`, at most the newest 256 of the run. Read on until a read brings
+    /// nothing new, so a `run.finished` (the last event) is never missed.
+    ///
+    /// The cell's `unknown_instance` is [`RunOnCell::Unknown`], not an ending: the cell says it
+    /// for any run it could not load, a short database error included. A generic `not_found`
+    /// (a route the cell lacks) is no answer about the run: an error, like a transport one.
+    pub async fn requirements_ended(&self, run_token: &str) -> BrainResult<RunOnCell> {
+        self.check_can_use(Engine::Full)?;
+        let client = self.client()?;
+        let mut after_seq = 0;
+        loop {
+            let req = RunEventsRequest {
+                run_token: run_token.to_owned(),
+                after_seq,
+            };
+            let page = match client.run_events(&req).await {
+                Ok(page) => page,
+                Err(e) => {
+                    return match e.code() {
+                        Some(ErrorCode::UnknownInstance) => Ok(RunOnCell::Unknown),
+                        Some(ErrorCode::InvalidRunToken) => Ok(RunOnCell::Rejected),
+                        Some(ErrorCode::Forbidden | ErrorCode::CellPoolMismatch) => {
+                            Ok(RunOnCell::WrongAccount)
+                        }
+                        _ => Err(e),
+                    }
+                }
+            };
+            if page
+                .events
+                .iter()
+                .any(|e| e.kind == crate::protocol::event_kind::RUN_FINISHED)
+            {
+                return Ok(RunOnCell::Finished);
+            }
+            match page.events.iter().map(|e| e.seq).max() {
+                Some(last) if last > after_seq => after_seq = last,
+                _ => return Ok(RunOnCell::Open),
+            }
+        }
     }
 
     /// `POST /v1/workflows/active`: the seat's unfinished root runs, narrowed by the filters.

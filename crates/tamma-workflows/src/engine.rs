@@ -4841,7 +4841,9 @@ impl Workflows {
 
     /// Sweeps workflows waiting in `cloud_backoff` and active devruns waiting in
     /// `unknown_instance` backoff whose `retry_after_ms` deadline has elapsed, resuming them
-    /// automatically. Returns the resumed workflow/devrun ids.
+    /// automatically, and asks again about requirements runs the server could not find
+    /// (`Workflows::requirements_unknown_tick`). Returns the resumed workflow/devrun/requirements
+    /// run ids.
     pub fn backoff_tick(&self) -> Result<Vec<String>> {
         let now_ms = self.now_ms();
         let wf_ids: Vec<String> = self.read(|c| {
@@ -4863,21 +4865,28 @@ impl Workflows {
         }
         let devrun_ids: Vec<String> = self.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT run_id FROM dev_runs
-                 WHERE status = 'active' AND phase = 'start'
-                 ORDER BY run_id",
+                "SELECT run_id, phase FROM dev_runs WHERE status = 'active' ORDER BY run_id",
             )?;
-            let rows: Vec<String> = stmt
-                .query_map([], |r| r.get::<_, String>(0))?
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            let unknown_before = now_ms.saturating_sub(self.unknown_spacing_ms());
             let mut due = Vec::new();
-            for run_id in rows {
+            for (run_id, phase) in rows {
                 if let Ok(data) = crate::devruns::store::data(c, &run_id) {
-                    if data
-                        .facts
-                        .retry_after_ms
-                        .is_some_and(|until| now_ms >= until)
-                    {
+                    // A restart waiting out its backoff, or a call the server could not find
+                    // whose next try is due.
+                    let restart_due = phase == "start"
+                        && data
+                            .facts
+                            .retry_after_ms
+                            .is_some_and(|until| now_ms >= until);
+                    let unknown_due = data.facts.unknown_tries > 0
+                        && data
+                            .facts
+                            .unknown_at_ms
+                            .is_some_and(|at| at <= unknown_before);
+                    if restart_due || unknown_due {
                         due.push(run_id);
                     }
                 }
@@ -4888,6 +4897,8 @@ impl Workflows {
             self.kick_devrun(&run_id);
             resumed.push(run_id);
         }
+        // Requirements runs the server could not find, asked again once their spacing passed.
+        resumed.extend(self.requirements_unknown_tick()?);
         Ok(resumed)
     }
 
