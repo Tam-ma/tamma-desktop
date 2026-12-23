@@ -74,6 +74,8 @@ impl SmokeConfig {
 pub struct Failure {
     pub code: &'static str,
     pub detail: String,
+    /// For a refused prompt entry, the reader's code for why (`PromptRefusal::code`).
+    pub refusal: Option<&'static str>,
 }
 
 impl Failure {
@@ -81,6 +83,7 @@ impl Failure {
         Failure {
             code,
             detail: detail.into(),
+            refusal: None,
         }
     }
 }
@@ -171,10 +174,10 @@ pub fn judge_store(chosen: &Chosen) -> Vec<Failure> {
         ));
     }
     for r in &chosen.refused_prompts {
-        out.push(Failure::new(
-            "prompts.refused",
-            format!("{} {}", r.key, r.reason.code()),
-        ));
+        out.push(Failure {
+            refusal: Some(r.reason.code()),
+            ..Failure::new("prompts.refused", format!("{} {}", r.key, r.reason.code()))
+        });
     }
     let p = &chosen.prompts;
     if p.listed == 0 {

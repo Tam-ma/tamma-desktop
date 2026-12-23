@@ -73,6 +73,7 @@ fn a_store_whose_prompts_were_refused_fails_and_names_each_one() {
         failures[0].detail,
         "architect/_system path_not_for_key_and_sha256"
     );
+    assert_eq!(failures[0].refusal, Some("path_not_for_key_and_sha256"));
     assert_eq!(counts(&chosen).prompts_refused, 2);
 }
 

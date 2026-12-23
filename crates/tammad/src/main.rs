@@ -424,8 +424,13 @@ fn run_store_smoke(args: &Args, home_env: Option<OsString>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(failures) => {
+            // The last line is what a CI report reads: codes and counts only.
             let codes: Vec<&str> = failures.iter().map(|f| f.code).collect();
-            print_json(json!({"status": "failed", "failures": codes}));
+            let mut refusals = std::collections::BTreeMap::<&str, usize>::new();
+            for code in failures.iter().filter_map(|f| f.refusal) {
+                *refusals.entry(code).or_default() += 1;
+            }
+            print_json(json!({"status": "failed", "failures": codes, "refusals": refusals}));
             ExitCode::from(EXIT_GATE)
         }
     }
