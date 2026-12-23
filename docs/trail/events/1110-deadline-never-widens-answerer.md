@@ -17,5 +17,5 @@ agent: claude-code
 ## Keep doing
 List every call site of a gate and say, for each one, who can reach it (the Orchestrator's own mediated runs, the dial, a local `--answered-by auto` caller) and what other gate covers the unmarked waits. That's how the unprotected `abort` showed up.
 
-## Open
-Going past the review round cap (`retry` at `round_cap_reached`) and undoing a red-test edit (`restore_red_tests`) are still open to the Orchestrator once per run, under its existing authority. The rule lists them as person-only, so they need a ruling.
+## What we learned (rulings)
+Going past the review's round cap (`retry`/`replan` at `round_cap_reached`) and stopping a run from its stopped card (`reject`) are the person's at any dial level. Restoring edited red tests is not the person-only "undo": it puts the person's own tests back and keeps the checks strict. The debug hand-off's own `abort` is fine because the coding run stops escalated and the person gets the card.
