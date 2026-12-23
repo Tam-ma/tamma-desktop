@@ -51,8 +51,9 @@ pub struct NamedAccount {
 }
 
 impl NamedAccount {
-    /// `kimi-code`, `claude Max`: the label alone when it already starts with the provider
-    /// name (the Desktop's `formatAccountDisplayName`).
+    /// `kimi-code`, `claude account Max`: the label alone when it already starts with the
+    /// provider name, otherwise the provider's account with that label, never the two run
+    /// together (the Desktop's `formatAccountDisplayName`).
     pub fn display_name(&self) -> String {
         let p = self.provider.trim();
         let a = self.account.trim();
@@ -71,7 +72,7 @@ impl NamedAccount {
                 return a.to_owned();
             }
         }
-        format!("{p} {a}")
+        format!("{p} account {a}")
     }
 }
 
@@ -158,13 +159,13 @@ mod tests {
     #[test]
     fn display_name_does_not_repeat_the_provider() {
         assert_eq!(named("kimi", "kimi-code").display_name(), "kimi-code");
-        assert_eq!(named("claude", "Max").display_name(), "claude Max");
+        assert_eq!(named("claude", "Max").display_name(), "claude account Max");
         assert_eq!(named("codex", "Codex").display_name(), "Codex");
         assert_eq!(named("", "Work").display_name(), "Work");
         assert_eq!(named("glm", "").display_name(), "glm");
         assert_eq!(
             named("claude", "claudette").display_name(),
-            "claude claudette"
+            "claude account claudette"
         );
     }
 

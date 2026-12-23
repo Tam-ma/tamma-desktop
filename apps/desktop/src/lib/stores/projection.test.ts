@@ -757,10 +757,11 @@ describe("live projection", () => {
     expect(formatAccountDisplayName("claude", "claude:pro")).toBe("claude:pro");
     expect(formatAccountDisplayName("claude", "claude/team")).toBe("claude/team");
     expect(formatAccountDisplayName("claude", "claude(personal)")).toBe("claude(personal)");
-    expect(formatAccountDisplayName("GLM", "Work")).toBe("GLM Work");
-    expect(formatAccountDisplayName("Z.ai", "Team")).toBe("Z.ai Team");
+    // Otherwise the provider's account with that label, never the two run together.
+    expect(formatAccountDisplayName("GLM", "Work")).toBe("GLM account Work");
+    expect(formatAccountDisplayName("Z.ai", "Team")).toBe("Z.ai account Team");
     expect(formatAccountDisplayName("Pi", "")).toBe("Pi");
-    expect(formatAccountDisplayName("pi", "pipeline")).toBe("pi pipeline");
+    expect(formatAccountDisplayName("pi", "pipeline")).toBe("pi account pipeline");
   });
 
   it("shows the Orchestrator's provider notices as normal chat messages in the person's language", () => {
@@ -788,7 +789,7 @@ describe("live projection", () => {
     expect(texts[0]).toBe("kimi-code is out until Fri 18 Dec 19:00; I'll use claude-msd (sonnet) for reviewer steps meanwhile.");
     expect(texts.slice(1)).toEqual([
       "codex needs sign-in; I'll use another ready account if work needs one.",
-      "Gemini Ultra isn't responding, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → AI accounts.",
+      "Gemini account Ultra isn't responding, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → AI accounts.",
       "kimi-code is back; switching back to it.",
       "kimi-code is nearly used up, so I moved work to claude-msd.",
       "Plain text from the daemon.",

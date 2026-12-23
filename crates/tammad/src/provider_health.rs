@@ -246,7 +246,7 @@ impl Tracker {
                 let state = issue.as_str();
                 (self.announced.get(&key).map(String::as_str) != Some(state)
                     && self.fresh(&key, state, now))
-                .then(|| ProviderNotice::Issue(h.clone()))
+                .then(|| ProviderNotice::issue(h, issue))
             }
             None => {
                 let was = self.announced.get(&key)?;
@@ -385,12 +385,10 @@ impl Tracker {
         let key = key_of(notice);
         let state = notice.state();
         match notice {
-            ProviderNotice::Issue(h) => {
+            ProviderNotice::Issue { issue, .. } => {
                 self.unposted.remove(&key);
-                if let Some(issue) = h.issue {
-                    self.announced
-                        .insert(key.clone(), issue.as_str().to_owned());
-                }
+                self.announced
+                    .insert(key.clone(), issue.as_str().to_owned());
                 self.posted.insert((key, state), now);
             }
             ProviderNotice::MovedOff { issue, .. } => {
@@ -427,7 +425,7 @@ impl Tracker {
     /// retried once the person has a chat; nothing is recorded as told.
     pub(crate) fn not_posted(&mut self, notice: &ProviderNotice) {
         match notice {
-            ProviderNotice::Issue(_) => {
+            ProviderNotice::Issue { .. } => {
                 self.unposted.insert(key_of(notice));
             }
             ProviderNotice::MovedOff { .. } => {
@@ -789,7 +787,7 @@ mod tests {
         t.not_posted(&n);
         // The person chats: the next look posts it, once.
         let n = t.observe(&out, false, none, 120_000).expect("told now");
-        assert!(matches!(n, ProviderNotice::Issue(_)));
+        assert!(matches!(n, ProviderNotice::Issue { .. }));
         t.record_posted(&n, 120_000);
         assert_eq!(t.observe(&out, false, none, 180_000), None);
     }
@@ -847,10 +845,11 @@ mod tests {
     fn an_issue_is_told_once_and_its_end_once() {
         let mut t = Tracker::default();
         let out = health("kimi-code", Some(HealthIssue::Out));
-        let Some(ProviderNotice::Issue(h)) = tell(&mut t, &out, false, none, 0) else {
+        let Some(ProviderNotice::Issue { other_ready, .. }) = tell(&mut t, &out, false, none, 0)
+        else {
             panic!("out is news");
         };
-        assert!(h.other_ready);
+        assert!(other_ready);
         // Repeated health checks: nothing new.
         for i in 1..10 {
             assert_eq!(tell(&mut t, &out, false, none, i * 60_000), None);
@@ -886,7 +885,7 @@ mod tests {
         .enumerate()
         {
             let n = tell(&mut t, &health("codex", Some(issue)), false, none, i as i64);
-            assert!(matches!(n, Some(ProviderNotice::Issue(ref h)) if h.issue == Some(issue)));
+            assert!(matches!(n, Some(ProviderNotice::Issue { issue: told, .. }) if told == issue));
         }
     }
 
@@ -936,10 +935,11 @@ mod tests {
             resets_at_ms: None,
             ..health("opencode-work", Some(HealthIssue::ToolsHidden))
         };
-        let Some(ProviderNotice::Issue(h)) = tell(&mut t, &hidden, false, none, 0) else {
+        let Some(ProviderNotice::Issue { issue, .. }) = tell(&mut t, &hidden, false, none, 0)
+        else {
             panic!("hidden tools are news");
         };
-        assert_eq!(h.issue, Some(HealthIssue::ToolsHidden));
+        assert_eq!(issue, HealthIssue::ToolsHidden);
         // Every later turn on the same account: nothing new in the chat.
         for i in 1..10 {
             assert_eq!(tell(&mut t, &hidden, false, none, i * 60_000), None);
@@ -1370,7 +1370,10 @@ mod tests {
             .expect("sign-in issue must still be reported once chat exists");
         assert!(matches!(
             retry_issue,
-            ProviderNotice::Issue(ref h) if h.issue == Some(HealthIssue::SignIn)
+            ProviderNotice::Issue {
+                issue: HealthIssue::SignIn,
+                ..
+            }
         ));
         t.record_posted(&retry_issue, 3_000);
         assert!(t.announced.get("codex").map(String::as_str) == Some("sign_in"));
@@ -1734,7 +1737,7 @@ mod tests {
         assert!(moved.text().contains(to));
         assert!(before.len() <= 1);
         for n in before {
-            assert!(matches!(n, ProviderNotice::Issue(_)));
+            assert!(matches!(n, ProviderNotice::Issue { .. }));
             assert!(n
                 .text()
                 .ends_with("I'll use another ready account if work needs one."));
@@ -1783,7 +1786,7 @@ mod tests {
         assert_eq!(notices.len(), 1);
         assert_eq!(
             notices[0].text(),
-            "claude kimi-code needs sign-in; I'll use claude (sonnet) meanwhile."
+            "claude account kimi-code needs sign-in; I'll use claude (sonnet) meanwhile."
         );
         assert!(!notices[0].payload().to_string().contains("claude-3"));
     }
@@ -1829,7 +1832,7 @@ mod tests {
         .expect("the issue is news");
         assert_eq!(
             n.text(),
-            "claude kimi-code needs sign-in; I'll use another ready account if work needs one."
+            "claude account kimi-code needs sign-in; I'll use another ready account if work needs one."
         );
         let p = n.payload();
         assert!(!p.to_string().contains("claude-3"));

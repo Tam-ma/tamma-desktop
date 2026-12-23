@@ -617,6 +617,7 @@ export const ar: Record<MessageKey, string> = {
   "providerHealth.chat.subscription_unusable": "لا يستطيع {account} استخدام اشتراكه",
   "providerHealth.chat.tools_hidden": "إضافات {account} أو إعداداته الخاصة تُخفي أدوات Tamma عن النموذج، لذا تعمل أدواره بدونها. لا يغيّر Tamma إعدادات تلك الأداة: تحقّق من إضافاتها وإعدادات أدواتها (في OpenCode، مجلد إعداداته العام)، وسيستخدم الدور التالي الأدوات.",
   "providerHealth.chat.toolsBack": "عادت أدوات Tamma تصل إلى {account}.",
+  "account.named": "حساب {provider} {label}",
   "providerHealth.chat.useMeanwhile": "{what}؛ سأستخدم {to} في الأثناء.",
   "providerHealth.chat.useUntilBack": "{what}؛ سأستخدم {to} حتى يعود.",
   "providerHealth.chat.useMeanwhileRole": "{what}؛ سأستخدم {to} لخطوات {role} في الأثناء.",

@@ -24,9 +24,18 @@ pub const KIND: &str = "provider.health";
 /// What the Orchestrator tells the person about one account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderNotice {
-    /// The account has an issue. No account is named: which one takes a turn depends on its
-    /// role and ranking, so it is named once work really moves ([`Self::MovedOff`]).
-    Issue(AccountHealth),
+    /// The account has `issue`. No other account is named: which one takes a turn depends on
+    /// its role and ranking, so it is named once work really moves ([`Self::MovedOff`]).
+    Issue {
+        account: NamedAccount,
+        issue: HealthIssue,
+        /// Why a [`HealthIssue::CannotRun`] account can't run, when known.
+        code: Option<String>,
+        /// When an [`HealthIssue::Out`] account comes back, when known.
+        resets_at_ms: Option<i64>,
+        /// Another ranked account is ready to take its work ([`AccountHealth::other_ready`]).
+        other_ready: bool,
+    },
     /// The account has an issue that stops work, and Tamma moved its `role` work to `to`,
     /// running `model` (empty: that account's default model). Its state starts with the issue,
     /// so a restart still knows it.
@@ -147,11 +156,22 @@ fn issue_what(
 pub const MOVED: &str = ":moved:";
 
 impl ProviderNotice {
+    /// The [`Self::Issue`] notice for `h`'s account, which has `issue` (its health's own).
+    pub fn issue(h: &AccountHealth, issue: HealthIssue) -> ProviderNotice {
+        ProviderNotice::Issue {
+            account: h.account.clone(),
+            issue,
+            code: h.code.clone(),
+            resets_at_ms: h.resets_at_ms,
+            other_ready: h.other_ready,
+        }
+    }
+
     /// The account the notice is about.
     pub fn account(&self) -> &NamedAccount {
         match self {
-            ProviderNotice::Issue(h) => &h.account,
-            ProviderNotice::MovedOff { account, .. }
+            ProviderNotice::Issue { account, .. }
+            | ProviderNotice::MovedOff { account, .. }
             | ProviderNotice::Back { account, .. }
             | ProviderNotice::ToolsVisible { account } => account,
             ProviderNotice::Switched { from, .. }
@@ -163,7 +183,7 @@ impl ProviderNotice {
     /// row for an account.
     pub fn state(&self) -> String {
         match self {
-            ProviderNotice::Issue(h) => h.issue.map_or("ok", HealthIssue::as_str).to_owned(),
+            ProviderNotice::Issue { issue, .. } => issue.as_str().to_owned(),
             ProviderNotice::MovedOff {
                 issue,
                 to,
@@ -202,17 +222,23 @@ impl ProviderNotice {
     /// The message, in English (the Desktop shows `providerHealth` in the person's language).
     pub fn text(&self) -> String {
         match self {
-            ProviderNotice::Issue(h) if h.issue == Some(HealthIssue::ToolsHidden) => format!(
-                "{}'s own plugins or settings are hiding Tamma's tools from the model, so its turns run without them. Tamma doesn't change that tool's own config: check its plugins and tool settings (for OpenCode, its global config folder), and the next turn will pick the tools up.",
-                h.account.display_name()
-            ),
-            ProviderNotice::Issue(h) => {
-                let Some(issue) = h.issue.and_then(WorkStop::of) else {
-                    return format!("{} is ready.", h.account.display_name());
+            ProviderNotice::Issue {
+                account,
+                issue,
+                code,
+                resets_at_ms,
+                other_ready,
+            } => {
+                let Some(stop) = WorkStop::of(*issue) else {
+                    // Hidden tools: Tamma keeps using the account, so nothing takes its work.
+                    return format!(
+                        "{}'s own plugins or settings are hiding Tamma's tools from the model, so its turns run without them. Tamma doesn't change that tool's own config: check its plugins and tool settings (for OpenCode, its global config folder), and the next turn will pick the tools up.",
+                        account.display_name()
+                    );
                 };
-                let what = issue_what(&h.account, issue, h.code.as_deref(), h.resets_at_ms);
-                match issue {
-                    _ if h.other_ready => {
+                let what = issue_what(account, stop, code.as_deref(), *resets_at_ms);
+                match stop {
+                    _ if *other_ready => {
                         format!("{what}; I'll use another ready account if work needs one.")
                     }
                     WorkStop::SignIn => format!(
@@ -253,11 +279,12 @@ impl ProviderNotice {
             ProviderNotice::Back { account, .. } => {
                 format!("{} is back and ready again.", account.display_name())
             }
-            ProviderNotice::ToolsVisible { account } => format!(
-                "Tamma's tools reach {} again.",
-                account.display_name()
-            ),
-            ProviderNotice::Switched { from, to, reason, .. } => {
+            ProviderNotice::ToolsVisible { account } => {
+                format!("Tamma's tools reach {} again.", account.display_name())
+            }
+            ProviderNotice::Switched {
+                from, to, reason, ..
+            } => {
                 let (from, to) = (from.display_name(), to.display_name());
                 if reason == "preemptive" {
                     format!("{from} is nearly used up, so I moved work to {to}.")
@@ -291,12 +318,18 @@ impl ProviderNotice {
     /// The structured notice the Desktop renders (`ORC.MESSAGE.APPENDED.providerHealth`).
     pub fn payload(&self) -> Value {
         match self {
-            ProviderNotice::Issue(h) => json!({
-                "event": h.issue.map_or("ok", HealthIssue::as_str),
-                "account": h.account,
-                "code": h.code,
-                "resetsAt": h.resets_at_ms,
-                "otherReady": h.other_ready,
+            ProviderNotice::Issue {
+                account,
+                issue,
+                code,
+                resets_at_ms,
+                other_ready,
+            } => json!({
+                "event": issue.as_str(),
+                "account": account,
+                "code": code,
+                "resetsAt": resets_at_ms,
+                "otherReady": other_ready,
             }),
             ProviderNotice::MovedOff {
                 account,
@@ -478,7 +511,7 @@ mod tests {
     }
 
     fn issue(issue: HealthIssue, resets: Option<i64>, other_ready: bool) -> ProviderNotice {
-        ProviderNotice::Issue(health(issue, resets, other_ready))
+        ProviderNotice::issue(&health(issue, resets, other_ready), issue)
     }
 
     fn moved(issue: WorkStop, resets: Option<i64>, model: &str, role: &str) -> ProviderNotice {

@@ -33,7 +33,7 @@ fn kimi_out() -> AccountHealth {
 }
 
 fn out() -> ProviderNotice {
-    ProviderNotice::Issue(kimi_out())
+    ProviderNotice::issue(&kimi_out(), HealthIssue::Out)
 }
 
 fn chat(h: &Harness, wf: &Workflows, project: &str) {
@@ -111,10 +111,13 @@ fn the_same_state_is_never_reported_twice_in_a_row() {
     let wf = h.open();
     chat(&h, &wf, "proj");
     assert!(wf.post_provider_notice(&out()).unwrap().is_some());
-    let ready = ProviderNotice::Issue(AccountHealth {
-        other_ready: true,
-        ..kimi_out()
-    });
+    let ready = ProviderNotice::issue(
+        &AccountHealth {
+            other_ready: true,
+            ..kimi_out()
+        },
+        HealthIssue::Out,
+    );
     assert!(wf.post_provider_notice(&ready).unwrap().is_none());
     let back = ProviderNotice::Back {
         account: named("kimi-code"),
@@ -161,14 +164,17 @@ fn the_last_state_of_every_account_is_kept_for_a_restart() {
         switched_back: false,
     };
     assert!(wf.post_provider_notice(&back).unwrap().is_some());
-    let gemini = ProviderNotice::Issue(AccountHealth {
-        account: named("gemini-ultra"),
-        enabled: true,
-        issue: Some(HealthIssue::Unreachable),
-        code: None,
-        resets_at_ms: None,
-        other_ready: false,
-    });
+    let gemini = ProviderNotice::issue(
+        &AccountHealth {
+            account: named("gemini-ultra"),
+            enabled: true,
+            issue: Some(HealthIssue::Unreachable),
+            code: None,
+            resets_at_ms: None,
+            other_ready: false,
+        },
+        HealthIssue::Unreachable,
+    );
     assert!(wf.post_provider_notice(&gemini).unwrap().is_some());
     let wf = h.open();
     let mut states = wf.provider_notice_states().unwrap();

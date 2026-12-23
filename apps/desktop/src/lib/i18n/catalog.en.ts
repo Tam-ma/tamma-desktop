@@ -562,6 +562,7 @@ export const en = {
   "providerHealth.chat.subscription_unusable": "{account} can't use its subscription",
   "providerHealth.chat.tools_hidden": "{account}'s own plugins or settings are hiding Tamma's tools from the model, so its turns run without them. Tamma doesn't change that tool's own config: check its plugins and tool settings (for OpenCode, its global config folder), and the next turn will pick the tools up.",
   "providerHealth.chat.toolsBack": "Tamma's tools reach {account} again.",
+  "account.named": "{provider} account {label}",
   "providerHealth.chat.useMeanwhile": "{what}; I'll use {to} meanwhile.",
   "providerHealth.chat.useUntilBack": "{what}; I'll use {to} until it's back.",
   "providerHealth.chat.useMeanwhileRole": "{what}; I'll use {to} for {role} steps meanwhile.",

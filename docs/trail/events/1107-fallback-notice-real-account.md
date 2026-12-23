@@ -22,6 +22,9 @@ In benchmark run s1 (orch-claude-opus), the chat said "kimi-code needs sign-in; 
 - A Rust closure is not generic: one `spec` closure used for `RegisterSpec`, `ChainSetSpec` and `TurnSpec` does not compile.
 - CodeQL counts a test's assert message that prints notice text or payloads as cleartext logging.
 
+- `display_name` and the Desktop's `formatAccountDisplayName` joined provider and label ("claude kimi-code"), which reads as two names. A label that doesn't already start with the provider is now "<provider> account <label>" (Desktop: the `account.named` key, en/ar). The Providers dashboard built its own joined name and now uses the formatter. The account switcher and welcome discovery still build their own.
+- An issue notice now carries a plain `HealthIssue` instead of an `AccountHealth` whose issue might be `None`, so no branch handles an issue notice without an issue.
+
 ## Keep doing
 - Put an account in a chat message only when an event says work actually ran there, and take the model and role from that event.
 - Feed the hub's real events through `signals()` and `decide()` in component tests. A hand-built `Signal` hid the missing `QUOTA_FELL_BACK` mapping.

@@ -1006,7 +1006,7 @@ describe("Status and account-switch wording cleanup", () => {
     diffBar.unmount();
 
     const diffDash = render(ProvidersDashboard);
-    expect(screen.getByTestId("recovery-indicator")).toHaveTextContent(/Back on Claude Personal/);
+    expect(screen.getByTestId("recovery-indicator")).toHaveTextContent(/Back on Claude account Personal/);
     diffDash.unmount();
   });
 });

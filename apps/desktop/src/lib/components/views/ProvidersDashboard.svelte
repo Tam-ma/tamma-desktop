@@ -10,6 +10,7 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import type { AccountStatus, FailoverEntry, ProviderAccount } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
+  import { formatAccountDisplayName } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
   import { isCrossCompanyRecovery, isDifferentCompanySwitch } from "../../usage/handoff";
   import Icon from "../primitives/Icon.svelte";
@@ -34,7 +35,7 @@
 
   const name = (id: string) => {
     const a = accounts.find((x) => x.id === id);
-    return a ? `${providerLabel(a.provider)} ${a.account}` : id;
+    return a ? formatAccountDisplayName(providerLabel(a.provider), a.account) || id : id;
   };
   const time = (t: number | null) => (t === null ? "—" : new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
   const ago = (t: number | null) => {

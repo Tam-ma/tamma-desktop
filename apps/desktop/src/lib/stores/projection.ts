@@ -601,6 +601,8 @@ const ACCOUNT_PREFIX_SEPARATORS = new Set(["-", "_", " ", ":", "/", "("]);
  * Formats a provider + account display name without repeating the provider
  * prefix when `account` already equals `provider` (case-insensitive) or starts
  * with `provider` followed by a separator (`-`, `_`, ` `, `:`, `/`, `(`).
+ * Otherwise it is the provider's account with that label ("GLM account Work"),
+ * never the two run together.
  */
 export function formatAccountDisplayName(
   provider: string | null | undefined,
@@ -619,7 +621,7 @@ export function formatAccountDisplayName(
       return a;
     }
   }
-  return `${p} ${a}`;
+  return i18n.t("account.named", { provider: p, label: a });
 }
 
 /** How a held heavy step leaves the load gate: each ends the wait the run shows. */
