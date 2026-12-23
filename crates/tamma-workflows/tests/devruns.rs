@@ -13991,6 +13991,126 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
     assert!(!devruns(&wf).iter().any(|d| d["kind"] == "debug"));
 }
 
+/// An ICS test the repository already tracks, and green's edit of its expectation.
+const TRACKED_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+const TRACKED_ICS_EDITED: &str = "test('ics_title', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+/// A reason that cites a requirement unrelated to the test it changed.
+const UNRELATED_REASON: &str = "AC-8 asks for the new ics_title expectation.";
+/// Why Tamma's guard refuses it, as its refusal names it.
+const REFUSED_WHY: &str = "does not relate to what existing test/helper `ics_title` checks";
+
+/// Three green attempts that pass every test, edit red's tests and the tracked
+/// `tests/ics.test.js`, and give a reason Tamma's own check refuses: the run waits at green
+/// for the person.
+fn green_whose_reason_is_refused_three_times(f: &Fx) -> (Workflows, String) {
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), TRACKED_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "an existing ics test"],
+    );
+    let wf = f.open();
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({
+                "status": "succeeded",
+                "document": "Implemented greet.",
+                "red_change_reason": UNRELATED_REASON,
+                "checks": ok_checks_coding(coding::GREEN)
+            }),
+            &[
+                ("tests/greet_test.rs", RED_TEST_EDITED),
+                ("tests/ics.test.js", TRACKED_ICS_EDITED),
+                ("src/greet.rs", "pub fn greet() -> &'static str { \"hi\" }\n"),
+            ],
+        );
+        f.runner.push(0, PASS32);
+    }
+    let mut spec = coding_spec(f);
+    spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.\nAC-8: Allow calendar reminders to be snoozed for ten minutes.".into();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    (wf, id)
+}
+
+/// The roombook-move run: Tamma's check refused green's reason, so the card offered only
+/// restoring or stopping, but the chat note still offered to have the change reviewed. The
+/// note's choices are the card's own, and it says why approving is not one of them.
+#[test]
+fn the_chat_note_offers_only_the_card_s_choices_and_says_why_approval_is_off() {
+    let f = fx();
+    let (wf, id) = green_whose_reason_is_refused_three_times(&f);
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
+    assert_eq!(wait_options(&r), ["restore_red_tests", "abort"], "{r}");
+    let note = thread_notes(&f.h)
+        .into_iter()
+        .rfind(|n| n.contains("Choices:"))
+        .expect("the wait's chat note");
+    for o in r["wait"]["options"].as_array().unwrap() {
+        let label = o["label"].as_str().unwrap();
+        assert!(
+            note.contains(&format!("{label} ({})", o["id"].as_str().unwrap())),
+            "{note}"
+        );
+    }
+    assert!(
+        note.contains("You can restore the tests and try again, or stop the run."),
+        "{note}"
+    );
+    let lower = note.to_lowercase();
+    assert!(!lower.contains("review"), "{note}");
+    assert!(!lower.contains("approve the change"), "{note}");
+    assert!(note.contains("cannot be approved"), "{note}");
+    assert!(note.contains(REFUSED_WHY), "{note}");
+    assert!(!note.contains("assert.equal"), "the note quotes a test file");
+    // The card says the same, from the same list.
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(question.contains(REFUSED_WHY), "{question}");
+    assert!(
+        question.contains("You can restore the tests and try again, or stop the run."),
+        "{question}"
+    );
+    assert!(!question.to_lowercase().contains("approve the change"), "{question}");
+}
+
+/// A reason Tamma's check refused is dropped, and the next attempt is told why, first, in its
+/// revision note: never "edited without a stated reason".
+#[test]
+fn the_next_green_attempt_is_told_why_its_reason_was_refused() {
+    let f = fx();
+    let (_wf, _id) = green_whose_reason_is_refused_three_times(&f);
+    let greens: Vec<String> = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(greens.len(), 3);
+    for prompt in &greens[1..] {
+        let start = prompt.find("## Revision").expect("a revision note");
+        let revision = &prompt[start..];
+        let revision = revision
+            .find("Notes from the previous step")
+            .map_or(revision, |end| &revision[..end]);
+        assert!(revision.contains(REFUSED_WHY), "{revision}");
+        assert!(!revision.contains("without a stated reason"), "{revision}");
+    }
+}
+
 #[test]
 fn the_person_stopping_at_edited_red_tests_cancels_the_run_and_records_it() {
     let f = fx();

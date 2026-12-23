@@ -177,6 +177,10 @@ pub struct CodingReceipt {
     pub head_red_tests_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub red_change_reason: Option<String>,
+    /// Tamma's own, never the agent's: why its check refused the `red_change_reason` this
+    /// step gave (the reason is then dropped), so the next attempt is told what to meet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_change_refused: Option<String>,
     /// Tamma's own, never the agent's: the new tests red declared that its run shows passing,
     /// as the test files name them.
     #[serde(default, skip_serializing_if = "Option::is_none")]

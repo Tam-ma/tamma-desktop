@@ -755,6 +755,23 @@ pub const DEBUG_NOTE: &str = "Debugging found the root cause of the failing runs
 const VERIFY_FAILED_NOTE: &str = "Verification failed (build, full suite, lint, or the run checks). Fix the cause without editing the red tests.";
 const DESIGN_NOTES_MISSING_NOTE: &str = "The reply had no design notes. Give the notes in full in `document`; later steps get only what is there.";
 pub const RED_TESTS_EDITED_NOTE: &str = "The red tests were edited without a stated reason. Restore them and make them pass by changing the code.";
+/// How the note starts when Tamma's own check refused the `red_change_reason` an attempt gave:
+/// the refusal follows, so the next attempt knows what a reason must meet.
+pub const RED_CHANGE_REFUSED_NOTE: &str = "Tamma's own check refused the `red_change_reason` given for changing the tests, so the change and its reason were dropped. A reason given again must meet this:";
+
+/// The note for an attempt whose edit of the red tests stands without a reason: the refusal of
+/// the reason it gave, when Tamma's check refused one, else that it gave none.
+fn red_edit_note(c: &CodingReceipt) -> String {
+    match c
+        .red_change_refused
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        Some(why) => truncate(&format!("{RED_CHANGE_REFUSED_NOTE} {why}"), MAX_NOTES_CHARS),
+        None => RED_TESTS_EDITED_NOTE.to_owned(),
+    }
+}
 /// How the note starts when Tamma put the red tests back before a step itself.
 pub const RED_TESTS_RESTORED: &str = "Tamma restored the frozen red test file(s)";
 /// Refactor changed the red tests.
@@ -1544,10 +1561,11 @@ impl State {
                         next.proposed_red_tests_sha256 = None;
                         next.proposed_red_change_reason = None;
                         next.unreasoned_red_tests_sha256 = Some(sha);
+                        let note = red_edit_note(&c);
                         next.revise(
                             SESSION,
                             SESSION,
-                            Some(RED_TESTS_EDITED_NOTE),
+                            Some(&note),
                             true,
                             "red_tests_edited",
                         )
@@ -1690,10 +1708,11 @@ impl State {
                         next.proposed_red_tests_sha256 = None;
                         next.proposed_red_change_reason = None;
                         next.unreasoned_red_tests_sha256 = Some(sha);
+                        let note = red_edit_note(&c);
                         next.revise(
                             GREEN,
                             GREEN,
-                            Some(RED_TESTS_EDITED_NOTE),
+                            Some(&note),
                             true,
                             "red_tests_edited",
                         )
@@ -2729,7 +2748,7 @@ impl State {
         self.stage = if self.single_session { SESSION } else { GREEN }.into();
         self.is_revision = true;
         let question = format!(
-            "{prefix}{} The last attempt passed the tests but changed the failing tests written first, which are frozen, without saying why. Restore them and try again with a direction, or approve the change with its reason for the review of a test change to judge?",
+            "{prefix}{} The last attempt passed the tests but changed the failing tests written first, which are frozen, and gave no reason Tamma's check accepted.",
             self.green_failures_text()
         );
         self.pending = Some(PendingWait {

@@ -644,6 +644,11 @@ pub struct Facts {
     /// with another hash, such as one verify refused, may only be restored).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub red_edit_approvable: Option<String>,
+    /// Why Tamma's own check refused the last green or session attempt's change to the tests,
+    /// in words naming files and tests only ([`super::tracked_guard::refusal_summary`]): the
+    /// decision on the edit says it, so nobody is asked to approve what cannot be approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_edit_refusal: Option<String>,
     /// What the last green or session attempt's edit of the red tests changed, in words, for
     /// the decision on it (see [`RedEditChanges`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]

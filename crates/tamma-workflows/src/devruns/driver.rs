@@ -3358,7 +3358,7 @@ impl Workflows {
                 }
                 if !base_outcome_fails_target(&base_out, &base_failing, target) {
                     res = BaseVerify::Refused(format!(
-                        "Refused edit to existing tracked test `{}` in `{}`: running this modified test in isolation against the base implementation still passes (or did not fail `{}`), so the edit weakens or bypasses the test instead of verifying a requested behaviour change. Restoring tracked test files.",
+                        "Refused edit to existing tracked test `{}` in `{}`: running this modified test in isolation against the base implementation still passes (or did not fail `{}`), so the edit weakens or bypasses the test instead of verifying a requested behaviour change.\nRestoring tracked test files.",
                         target.name, target.path, target.name
                     ));
                     break;
@@ -3401,7 +3401,7 @@ impl Workflows {
                                     if !base_outcome_fails_target(&base_out, &base_failing, target)
                                     {
                                         res = BaseVerify::Refused(format!(
-                                            "Refused edit to existing tracked test `{}` in `{}`: running the modified test against the base implementation still passes (or did not fail `{}`), so the edit weakens or bypasses the test instead of verifying a requested behaviour change. Restoring tracked test files.",
+                                            "Refused edit to existing tracked test `{}` in `{}`: running the modified test against the base implementation still passes (or did not fail `{}`), so the edit weakens or bypasses the test instead of verifying a requested behaviour change.\nRestoring tracked test files.",
                                             target.name, target.path, target.name
                                         ));
                                         break;
@@ -3413,7 +3413,7 @@ impl Workflows {
                                 && (base_out.passed() || base_failing.is_empty())
                             {
                                 res = BaseVerify::Refused(
-                                    "Refused edit to tracked test helper or shared test setup: running the test suite against the base implementation still passes with zero failures, so the edit weakens or bypasses existing checks instead of asserting a requested behaviour change. Restoring tracked test/helper files.".into(),
+                                    "Refused edit to tracked test helper or shared test setup: running the test suite against the base implementation still passes with zero failures, so the edit weakens or bypasses existing checks instead of asserting a requested behaviour change.\nRestoring tracked test/helper files.".into(),
                                 );
                             }
                         }
@@ -6201,6 +6201,8 @@ impl Workflows {
                     Option<String>,
                 )> = None;
                 if stage == coding::GREEN {
+                    // Only this attempt's refusal stands.
+                    facts.red_edit_refusal = None;
                     let held = facts
                         .held_red_sha256
                         .clone()
@@ -6318,7 +6320,7 @@ impl Workflows {
                                 }
                                 Err(tracked_guard::TrackedGuardError::Refused(refusal)) => {
                                     tracked_refused = true;
-                                    c.red_change_reason = None;
+                                    refuse_red_change(c, facts, &refusal);
                                     facts.proposed_red_tests_sha256 = None;
                                     facts.proposed_red_change_reason = None;
                                     facts.changed_tracked_test_files.clear();
@@ -6383,15 +6385,15 @@ impl Workflows {
                             );
                             if diff.len() > MAX_DIFF {
                                 tracked_refused = true;
-                                c.red_change_reason = None;
                                 facts.proposed_red_tests_sha256 = None;
                                 facts.proposed_red_change_reason = None;
                                 facts.changed_tracked_test_files.clear();
                                 facts.changed_tracked_assertions.clear();
                                 let refusal = format!(
-                                    "Refused guarded test change: the guarded-test diff ({} bytes) exceeds the {MAX_DIFF}-byte review limit and cannot be reviewed without truncation. Keep test changes concise and focused; restoring guarded tests.",
+                                    "Refused guarded test change: the guarded-test diff ({} bytes) exceeds the {MAX_DIFF}-byte review limit and cannot be reviewed without truncation.\nKeep test changes concise and focused; restoring guarded tests.",
                                     diff.len()
                                 );
+                                refuse_red_change(c, facts, &refusal);
                                 facts.notes = Some(match facts.notes.take() {
                                     Some(n) if !n.trim().is_empty() => format!("{n}\n\n{refusal}"),
                                     _ => refusal,
@@ -6495,7 +6497,7 @@ impl Workflows {
                                 facts.cached_test_run = None;
                                 facts.cached_lint_run = None;
                                 let c = receipt.coding.get_or_insert_with(Default::default);
-                                c.red_change_reason = None;
+                                refuse_red_change(c, facts, &refusal);
                                 facts.proposed_red_tests_sha256 = None;
                                 facts.proposed_red_change_reason = None;
                                 facts.changed_tracked_test_files.clear();
@@ -7345,6 +7347,8 @@ impl Workflows {
         };
         let c = receipt.coding.get_or_insert_with(Default::default);
         c.head_red_tests_sha256 = head_sha;
+        // Only this attempt's refusal stands.
+        facts.red_edit_refusal = None;
         let held = facts
             .held_red_sha256
             .as_deref()
@@ -7416,7 +7420,7 @@ impl Workflows {
                 }
                 Err(tracked_guard::TrackedGuardError::Refused(refusal)) => {
                     tracked_refused = true;
-                    c.red_change_reason = None;
+                    refuse_red_change(c, facts, &refusal);
                     facts.proposed_red_tests_sha256 = None;
                     facts.proposed_red_change_reason = None;
                     facts.changed_tracked_test_files.clear();
@@ -7475,14 +7479,14 @@ impl Workflows {
                 );
                 if diff.len() > MAX_DIFF {
                     tracked_refused = true;
-                    c.red_change_reason = None;
                     facts.proposed_red_tests_sha256 = None;
                     facts.proposed_red_change_reason = None;
                     facts.changed_tracked_test_files.clear();
                     let refusal = format!(
-                        "Refused guarded test change: the guarded-test diff ({} bytes) exceeds the {MAX_DIFF}-byte review limit and cannot be reviewed without truncation. Keep test changes concise and focused; restoring guarded tests.",
+                        "Refused guarded test change: the guarded-test diff ({} bytes) exceeds the {MAX_DIFF}-byte review limit and cannot be reviewed without truncation.\nKeep test changes concise and focused; restoring guarded tests.",
                         diff.len()
                     );
+                    refuse_red_change(c, facts, &refusal);
                     facts.notes = Some(match facts.notes.take() {
                         Some(n) if !n.trim().is_empty() => format!("{n}\n\n{refusal}"),
                         _ => refusal,
@@ -7557,7 +7561,7 @@ impl Workflows {
                     facts.cached_test_run = None;
                     facts.cached_lint_run = None;
                     let c = receipt.coding.get_or_insert_with(Default::default);
-                    c.red_change_reason = None;
+                    refuse_red_change(c, facts, &refusal);
                     facts.proposed_red_tests_sha256 = None;
                     facts.proposed_red_change_reason = None;
                     facts.changed_tracked_test_files.clear();
@@ -8032,7 +8036,11 @@ impl Workflows {
                             .is_some_and(|sha| data.facts.red_edit_approvable.as_deref() == Some(sha.as_str()))
                     {
                         w.options.retain(|o| o.id != coding::CHOICE_APPROVE_RED_EDIT);
-                        w.question = format!("{} Tamma's own check refused the change to the tests (see the last notes), or did not check this change, so it cannot be approved: restore them and try again, or stop.", w.question);
+                        w.question = format!(
+                            "{} {}",
+                            w.question,
+                            red_edit_unapprovable(data.facts.red_edit_refusal.as_deref())
+                        );
                     }
                     // What the edit changed, so the decider sees what it decides on.
                     if kind == Kind::Coding
@@ -8045,6 +8053,8 @@ impl Workflows {
                         }) {
                             w.question = format!("{} {}", w.question, changes.text);
                         }
+                        // The choices in words come from the card's own list, after the filter.
+                        w.question = format!("{} {}", w.question, choices_sentence(&w.options));
                     }
                     // What Tamma itself saw of the tests, so the card never says more than it saw.
                     if handoff && fresh && kind == Kind::Coding {
@@ -8075,9 +8085,14 @@ impl Workflows {
                     // Its work run's stage now waits on the person (or, for a hand-off, not).
                     resync = fresh || recovered;
                     if fresh {
+                        let red_edit = row
+                            .wait
+                            .as_ref()
+                            .map(|w| red_edit_note(&w.options, data.facts.red_edit_refusal.as_deref()))
+                            .unwrap_or_default();
                         let note = match reason.as_deref() {
                             Some(coding::NEEDS_DEBUG) => "The change did not get through its attempts. Tamma is handing it to debugging; the card says what failed and what the tests showed.",
-                            Some(coding::RED_TESTS_EDITED) => "The change passes its tests, but the attempts edited the failing tests written first without saying why. The card shows what changed: restore the tests and try again, have the change reviewed, or stop.",
+                            Some(coding::RED_TESTS_EDITED) => red_edit.as_str(),
                             r if coding::is_review_decision(r) => "The self-review keeps finding problems the fixes have not settled. The card lists the findings and the ways on.",
                             Some(debug::REPEATING) => "Tamma got the same result again and again, so it stopped instead of trying again the same way. Tell it what to change, or stop.",
                             Some(missing_tool::MISSING_TOOL) => "A step needs a program Tamma could not install. The card says which and why: skip the checks that need it, use an alternative, or stop.",
@@ -9816,6 +9831,70 @@ fn existing_test_conflict_note(broken_existing: &[String], red_files: &[String])
     format!(
         "Conflict between newly written red tests and existing tests: newly written red tests passed, while these pre-existing test(s) now fail: {broken}. Existing behaviour and existing tracked test files must stay unchanged unless the requirements explicitly ask to change them. Check whether a newly written red test in {files} (or a design task) introduced an unrequested behaviour change, OR whether the requirements explicitly ask to change that existing behaviour: (1) if unrequested, keep all existing tracked test files unchanged, update the conflicting new red test in {files} and the implementation so all tests pass, and explain the conflict in `red_change_reason`; (2) only if the requirements explicitly ask for that behaviour change, update the superseded existing test expectation alongside the implementation and cite the specific requirement (e.g. AC-id) in `red_change_reason` so `red_review` can approve and record the contract change."
     )
+}
+
+/// The choices a card offers, in words, from its own list: the text never offers a choice the
+/// card does not have.
+fn choices_sentence(options: &[crate::requirements::WaitChoice]) -> String {
+    let labels: Vec<String> = options
+        .iter()
+        .map(|o| {
+            let label = o.label.trim();
+            let label = if label.is_empty() { o.id.as_str() } else { label };
+            let mut chars = label.chars();
+            chars
+                .next()
+                .map(|first| first.to_lowercase().chain(chars).collect())
+                .unwrap_or_default()
+        })
+        .collect();
+    let list = match labels.as_slice() {
+        [] => return String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
+    };
+    format!("You can {list}.")
+}
+
+/// Why an edit of the red tests may not be approved: the refusal of Tamma's own check, in its
+/// words naming files and tests only, or that it never checked the edit.
+fn red_edit_unapprovable(refusal: Option<&str>) -> String {
+    match refusal {
+        Some(why) => format!(
+            "Tamma's own check refused the change to the tests, so it cannot be approved: {why}"
+        ),
+        None => "Tamma's own check did not check this change to the tests, so it cannot be approved.".into(),
+    }
+}
+
+/// The chat note for a decision on edited red tests: what happened, why approving is not on
+/// offer when it is not, and the card's own choices.
+fn red_edit_note(options: &[crate::requirements::WaitChoice], refusal: Option<&str>) -> String {
+    let approvable = options
+        .iter()
+        .any(|o| o.id == coding::CHOICE_APPROVE_RED_EDIT);
+    let what = if approvable {
+        "The change passes its tests, but the attempts edited the failing tests written first without saying why.".to_owned()
+    } else {
+        format!(
+            "The change passes its tests, but the attempts edited the failing tests written first. {}",
+            red_edit_unapprovable(refusal)
+        )
+    };
+    format!(
+        "{what} The card shows what changed. {}",
+        choices_sentence(options)
+    )
+}
+
+/// Tamma's own check refused the change to the tests an attempt made, with the reason it gave:
+/// the reason is dropped, and why it was refused is kept for the next attempt and for the
+/// decision on the edit.
+fn refuse_red_change(c: &mut super::receipt::CodingReceipt, facts: &mut Facts, refusal: &str) {
+    let why = tracked_guard::refusal_summary(refusal);
+    c.red_change_reason = None;
+    c.red_change_refused = Some(why.clone());
+    facts.red_edit_refusal = Some(why);
 }
 
 /// The note a step gets when Tamma put red test files back before it: it replaces the policy's

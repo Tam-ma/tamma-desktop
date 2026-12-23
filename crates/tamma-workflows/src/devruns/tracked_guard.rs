@@ -130,8 +130,21 @@ pub struct AssertionDecision {
 ///   baseline blobs are missing); refuses the change and escalates rather than skipping checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TrackedGuardError {
+    /// Its first line says what was refused and why, naming files and tests only; the lines
+    /// after it tell the agent how to recover (and may quote changed lines).
     Refused(String),
     Unavailable(String),
+}
+
+/// What a refusal says to a person: its first line, which names files and tests only and never
+/// quotes their contents.
+pub(crate) fn refusal_summary(refusal: &str) -> String {
+    const MAX: usize = 600;
+    let line = refusal.lines().next().unwrap_or_default().trim();
+    match line.char_indices().nth(MAX) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_owned(),
+    }
 }
 
 /// Result of passing the cheap filter + per-test citation gate for tracked test/helper edits.
@@ -2937,39 +2950,41 @@ fn changed_literal_clues(base_text: &str, now_text: &str) -> Vec<String> {
     clues
 }
 
+/// What `reason` says about `target_label` when more than one existing test or helper changed:
+/// the sentences that name it, and the sentences that name none of `all_labels` (what the reason
+/// says of the change as a whole, such as the requirement it follows from). A sentence that names
+/// only other targets says nothing about this one, and a target no sentence names has no reason
+/// at all. Whether a cited requirement relates to the target is judged per target, after this.
 fn reason_clause_for_target(
     reason: &str,
     target_label: &str,
-    multiple_targets: bool,
+    all_labels: &[&str],
 ) -> Option<String> {
-    if !multiple_targets {
+    if all_labels.len() <= 1 {
         return Some(reason.to_owned());
     }
-    let target_lower = target_label.to_ascii_lowercase();
-    let short_name = target_label
-        .rsplit('/')
-        .next()
-        .unwrap_or(target_label)
-        .to_ascii_lowercase();
-    let segments: Vec<&str> = reason
+    let names = |segment_lower: &str, label: &str| {
+        let label = label.to_ascii_lowercase();
+        let short_name = label.rsplit('/').next().unwrap_or(&label);
+        segment_lower.contains(&label) || segment_lower.contains(short_name)
+    };
+    let mut named = false;
+    let mut clause: Vec<&str> = Vec::new();
+    for segment in reason
         .split('\n')
         .flat_map(|s| s.split(". "))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .collect();
-    let matching: Vec<&str> = segments
-        .iter()
-        .copied()
-        .filter(|seg| {
-            let l = seg.to_ascii_lowercase();
-            l.contains(&target_lower) || l.contains(&short_name)
-        })
-        .collect();
-    if !matching.is_empty() {
-        Some(matching.join(" "))
-    } else {
-        None
+    {
+        let lower = segment.to_ascii_lowercase();
+        if names(&lower, target_label) {
+            named = true;
+            clause.push(segment);
+        } else if !all_labels.iter().any(|label| names(&lower, label)) {
+            clause.push(segment);
+        }
     }
+    named.then(|| clause.join(" "))
 }
 
 struct CitationTarget<'a> {
@@ -2988,7 +3003,7 @@ fn validate_citation_for_target(
     corpus: &str,
     corpus_entries: &BTreeMap<String, String>,
     target: &CitationTarget<'_>,
-    multiple_targets: bool,
+    all_labels: &[&str],
 ) -> std::result::Result<(), String> {
     let CitationTarget {
         label: target_label,
@@ -2996,9 +3011,9 @@ fn validate_citation_for_target(
         now_text,
         is_named_test,
     } = *target;
-    let Some(clause) = reason_clause_for_target(reason, target_label, multiple_targets) else {
+    let Some(clause) = reason_clause_for_target(reason, target_label, all_labels) else {
         return Err(format!(
-            "multiple existing tests/helpers changed, but `red_change_reason` did not cite a requirement specifically for `{target_label}`"
+            "more than one existing test or helper changed, and `red_change_reason` does not name `{target_label}`: name each changed test with the requirement that asks for its change"
         ));
     };
 
@@ -3337,7 +3352,7 @@ pub(crate) fn validate_assertion_decisions(
             corpus,
             &corpus_entries,
             &target,
-            false,
+            &[],
         ) {
             return Err(format!(
                 "Refused `red_review`: approval for `{}` (`{}` in `{}`) failed requirement citation check ({why}).",
@@ -3394,7 +3409,16 @@ pub(crate) fn validate_tracked_test_changes(
     if edits.is_empty() {
         return Ok(ValidatedTrackedEdits::default());
     }
+    validate_edits(&edits, reason, requirements_corpus)
+}
 
+/// The checks [`validate_tracked_test_changes`] runs on the edits it found, without git: what
+/// changed against the base, the reason given, and the accepted requirements.
+fn validate_edits(
+    edits: &[TrackedFileChange],
+    reason: Option<&str>,
+    requirements_corpus: &str,
+) -> std::result::Result<ValidatedTrackedEdits, TrackedGuardError> {
     let changed_files: Vec<String> = edits.iter().map(|e| e.path.clone()).collect();
     let listed = changed_files
         .iter()
@@ -3425,9 +3449,9 @@ pub(crate) fn validate_tracked_test_changes(
 
     let reason = reason.map(str::trim).filter(|r| !r.is_empty());
     let Some(reason) = reason else {
-        let details = format_tracked_edits_for_feedback(&edits);
+        let details = format_tracked_edits_for_feedback(edits);
         return Err(TrackedGuardError::Refused(format!(
-            "Refused edit to existing tracked test/helper file(s) {listed}:\n{details}\nTo satisfy this check, restore those pre-existing lines verbatim (appending new tests and adding new imports from the same module is allowed), or supply `red_change_reason` citing the requirement/AC ID or quoted requirement line that requires changing an existing test. Restoring {listed}."
+            "Refused edit to existing tracked test/helper file(s) {listed}: no `red_change_reason` was given.\n{details}\nTo satisfy this check, restore those pre-existing lines verbatim (appending new tests and adding new imports from the same module is allowed), or supply `red_change_reason` citing the requirement/AC ID or quoted requirement line that requires changing an existing test. Restoring {listed}."
         )));
     };
 
@@ -3438,16 +3462,16 @@ pub(crate) fn validate_tracked_test_changes(
     let mut changed_assertions: Vec<ChangedAssertion> = Vec::new();
     let mut next_assertion_id = 1usize;
 
-    for edit in &edits {
+    for edit in edits {
         if edit.now_text.is_none() {
             return Err(TrackedGuardError::Refused(format!(
-                "Refused edit to existing tracked test/helper file `{}`: deleting a pre-existing tracked test or helper file is forbidden. Restoring `{}`.",
+                "Refused edit to existing tracked test/helper file `{}`: deleting a pre-existing tracked test or helper file is forbidden.\nRestoring `{}`.",
                 edit.path, edit.path
             )));
         }
         if let Some(removed) = edit.removed_tests.first() {
             return Err(TrackedGuardError::Refused(format!(
-                "Refused edit to existing tracked test file `{}`: existing test `{removed}` was removed or renamed. Only update the specific superseded expectation without removing existing tests; restoring `{}`.",
+                "Refused edit to existing tracked test file `{}`: existing test `{removed}` was removed or renamed.\nOnly update the specific superseded expectation without removing existing tests; restoring `{}`.",
                 edit.path, edit.path
             )));
         }
@@ -3460,7 +3484,7 @@ pub(crate) fn validate_tracked_test_changes(
         for (test_name, base_block, now_block) in &edit.changed_tests {
             if let Some(why) = detect_test_weakening(base_block, now_block) {
                 return Err(TrackedGuardError::Refused(format!(
-                    "Refused edit to existing tracked test `{test_name}` in `{}`: {why}. Restoring `{}`.",
+                    "Refused edit to existing tracked test `{test_name}` in `{}`: {why}.\nRestoring `{}`.",
                     edit.path, edit.path
                 )));
             }
@@ -3499,7 +3523,7 @@ pub(crate) fn validate_tracked_test_changes(
             };
             if let Some(why) = detect_test_weakening(base_s, now_s) {
                 return Err(TrackedGuardError::Refused(format!(
-                    "Refused edit to existing tracked test/helper `{}`: {why}. Restoring `{}`.",
+                    "Refused edit to existing tracked test/helper `{}`: {why}.\nRestoring `{}`.",
                     edit.path, edit.path
                 )));
             }
@@ -3515,23 +3539,23 @@ pub(crate) fn validate_tracked_test_changes(
 
     // Per-target relevant requirement citation check (never using file-name words for named tests).
     let corpus_entries = extract_requirement_entries(requirements_corpus);
-    let multiple_targets = targets.len() > 1;
-    for (path, label, base_s, now_s, is_named_test) in targets {
+    let all_labels: Vec<&str> = targets.iter().map(|t| t.1.as_str()).collect();
+    for (path, label, base_s, now_s, is_named_test) in &targets {
         let target = CitationTarget {
-            label: &label,
+            label,
             base_text: base_s,
             now_text: now_s,
-            is_named_test,
+            is_named_test: *is_named_test,
         };
         if let Err(why) = validate_citation_for_target(
             reason,
             requirements_corpus,
             &corpus_entries,
             &target,
-            multiple_targets,
+            &all_labels,
         ) {
             return Err(TrackedGuardError::Refused(format!(
-                "Refused edit to existing tracked test/helper file `{path}`: {why}. Keep existing tracked tests unchanged unless the requirements explicitly ask to change that behaviour; restoring `{path}`."
+                "Refused edit to existing tracked test/helper file `{path}`: {why}.\nKeep existing tracked tests unchanged unless the requirements explicitly ask to change that behaviour; restoring `{path}`."
             )));
         }
     }
@@ -3669,7 +3693,7 @@ mod tests {
             corpus,
             &entries,
             &target,
-            false,
+            &[],
         )
         .is_err());
         assert!(validate_citation_for_target(
@@ -3677,7 +3701,7 @@ mod tests {
             corpus,
             &entries,
             &target,
-            false,
+            &[],
         )
         .is_ok());
     }
@@ -3860,5 +3884,131 @@ mod tests {
             feedback.contains("+ \"rooms\": [\"Room A\", \"Room B\"]"),
             "{feedback}"
         );
+    }
+
+    /// The roombook-move run's `test/ics.test.js` at the base: two tests whose expected
+    /// strings write `'\;'`, which in JS is a bare `;` (the old, unescaped output).
+    const ROOMBOOK_ICS_BASE: &str = r#"import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { calendar, escapeText } from '../src/ics.js';
+
+const unfold = (text) => text.replace(/\r\n[ \t]/g, '');
+
+test('TEXT values are escaped', () => {
+  assert.equal(escapeText('a;b,c\\d\ne'), 'a\;b\\,c\\\\d\\ne');
+});
+
+test('the feed has one event per booking, CRLF line ends and UTC times', () => {
+  const room = { id: 'b', name: 'Berlin – Spree', timeZone: 'Europe/Berlin' };
+  const text = calendar(room, [
+    {
+      id: 'one',
+      roomId: 'b',
+      title: 'Board; Q3, "plans"',
+      start: '2026-06-10T08:00:00.000Z',
+      end: '2026-06-10T09:00:00.000Z',
+    },
+  ]);
+  assert.ok(text.endsWith('\r\n'));
+  assert.equal(text.replace(/\r\n/g, '').includes('\n'), false);
+  const lines = unfold(text).split('\r\n');
+  assert.ok(lines.includes('UID:one@roombook'));
+  assert.ok(lines.includes('DTSTART:20260610T080000Z'));
+  assert.ok(lines.includes('DTEND:20260610T090000Z'));
+  assert.ok(lines.includes('SUMMARY:Board\; Q3\\, "plans"'));
+});
+"#;
+
+    /// Green's edit: only the two expected strings, `'\;'` → `'\\;'` (AC-5's `\;`).
+    fn roombook_ics_edited() -> String {
+        ROOMBOOK_ICS_BASE
+            .replace(r"'a\;b\\,c", r"'a\\;b\\,c")
+            .replace(r"'SUMMARY:Board\; Q3", r"'SUMMARY:Board\\; Q3")
+    }
+
+    /// AC-5 as the run's approved requirements give it.
+    const ROOMBOOK_AC5: &str = "AC-5: After a move, the room feed has exactly one VEVENT for the booking with UID id@roombook unchanged, a higher SEQUENCE, updated LAST-MODIFIED and DTSTAMP, and the new time. It has no RECURRENCE-ID. After a room change the event is only in the new room's feed. escapeText escapes ';' as '\\;', and the feeds pass the existing strict RFC 5545 validation.\n";
+
+    /// The reason green gave at 13:41:22 (seq 24260), refused before any review.
+    const ROOMBOOK_REASON: &str = "AC-5 requires escapeText to escape ';' as '\\;'. Two assertions in the tracked test/ics.test.js ('TEXT values are escaped' and 'the feed has one event per booking, CRLF line ends and UTC times') wrote the expected value as the JS string '\\;'. In JavaScript that string is just ';', so those assertions required the old, unescaped output, which the new red test ac5_moved_event_updates_in_place contradicts. I changed only those two expected strings to '\\\\;', so they now expect a backslash before ';'. Nothing else in the file changed.";
+
+    fn roombook_edit(now: &str) -> TrackedFileChange {
+        let edit = diff_tracked_file_against_base(
+            "test/ics.test.js",
+            ROOMBOOK_ICS_BASE.as_bytes(),
+            Some(now.as_bytes()),
+        );
+        assert!(edit.is_existing_modified(), "the fixture must edit existing tests");
+        let names: Vec<&str> = edit.changed_tests.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "TEXT values are escaped",
+                "the feed has one event per booking, CRLF line ends and UTC times"
+            ]
+        );
+        edit
+    }
+
+    /// The roombook-move run: green gave a reason that cites AC-5 in its first sentence and
+    /// names both changed tests in the next. The guard read only the sentences naming a test,
+    /// found no requirement there, and refused it twice before any review. The sentence that
+    /// names no test speaks for the whole change; whether AC-5 relates to each test is still
+    /// judged per test.
+    #[test]
+    fn a_requirement_cited_for_the_whole_change_covers_each_test_the_reason_names() {
+        let edit = roombook_edit(&roombook_ics_edited());
+        let validated = validate_edits(&[edit], Some(ROOMBOOK_REASON), ROOMBOOK_AC5)
+            .expect("an AC-5 change of both tests, with AC-5 cited, passes the citation check");
+        // Both altered tests must still fail on the base implementation.
+        assert_eq!(validated.altered_tests_needing_base_fail.len(), 2);
+        assert!(validated.needs_base_verification());
+    }
+
+    /// The per-test floor stays: a requirement cited in a sentence about one test says nothing
+    /// for another test the reason ties to an unrelated requirement, and a changed test the
+    /// reason never names has no reason.
+    #[test]
+    fn each_changed_test_still_needs_its_own_related_requirement() {
+        let corpus = format!(
+            "{ROOMBOOK_AC5}AC-8: Allow calendar reminders to be snoozed for ten minutes.\n"
+        );
+        let edit = roombook_edit(&roombook_ics_edited());
+        let other_ac = "AC-5 requires escapeText to escape ';' for 'TEXT values are escaped'. The test 'the feed has one event per booking, CRLF line ends and UTC times' follows AC-8.";
+        let Err(TrackedGuardError::Refused(why)) =
+            validate_edits(&[edit.clone()], Some(other_ac), &corpus)
+        else {
+            panic!("a test tied only to an unrelated requirement must be refused");
+        };
+        assert!(
+            why.contains("does not relate to what existing test/helper `the feed has one event"),
+            "{why}"
+        );
+        let one_named = "AC-5 requires escapeText to escape ';' as '\\;'. I changed 'TEXT values are escaped'.";
+        let Err(TrackedGuardError::Refused(why)) =
+            validate_edits(&[edit], Some(one_named), &corpus)
+        else {
+            panic!("a changed test the reason never names must be refused");
+        };
+        assert!(
+            why.contains("does not name `the feed has one event per booking"),
+            "{why}"
+        );
+    }
+
+    /// What a person reads of a refusal is its first line: names, never the changed lines.
+    #[test]
+    fn a_refusal_summary_names_tests_and_never_quotes_their_lines() {
+        let edit = roombook_edit(&roombook_ics_edited());
+        let Err(TrackedGuardError::Refused(refusal)) = validate_edits(&[edit], None, ROOMBOOK_AC5)
+        else {
+            panic!("an edit with no reason must be refused");
+        };
+        let summary = refusal_summary(&refusal);
+        assert!(
+            summary.contains("`test/ics.test.js`") && summary.contains("no `red_change_reason`"),
+            "{summary}"
+        );
+        assert!(!summary.contains("escapeText("), "the summary quotes a changed line");
     }
 }
