@@ -20,7 +20,7 @@ agent: claude-code
   - `fan_out` resolves `target-N` as entry N of the caller's list. It uses the same lookup as a for_each work step: `for_each_targets` on `from_stage`. When `from_stage` is an earlier for_each stage, the lookup follows it back to the stage that made the list.
   - Every target is checked before any child starts. A missing one (out of range, or the list stage has no complete output) stops the stage with `for_each.target_missing` (`BrainClientError::TargetMissing`), and no child runs.
   - The item is kept in the child's link (`cloud.child_reads`), so it survives a restart.
-  - Every model step of the child gets it, both provider turns and seat reviews, in the same place and with the same heading as a work step's target: `Current target (i of n, id target-N):`. No flow or engine change was needed.
+  - Every model step of the child gets it, both provider turns and seat reviews, in the same place and fenced the same way as a work step's target, under its own heading: `Current target of this child flow (i of n, id target-N):` (a work step's is `Current target (i of n, id target-N):`), so a child's own for_each work step tells the two apart. No flow or engine change was needed.
   - It never goes on the wire. A child that this computer drives itself (`desktop-coding`) cannot take an item, so it is refused rather than run without one.
 - A security fix, made in the open. The for_each **work step's** target reached the prompt raw, so a target holding `</tamma-target>` plus an instruction read as prompt text.
   - Both the work step and the child now go through `cloud_inputs::target_section`, which fences the entry in `<tamma-target untrusted="true">` with closing tags escaped.
@@ -30,7 +30,7 @@ agent: claude-code
   - A child for a target the result already holds, in the same attempt (`step_seq`), replaces only that target's part. A new attempt, or a list of another length, starts the result again.
   - Every target is labelled `Result of child i of n (target-N)`, even when there is only one. A target with no child yet marks the result incomplete.
 - Second Fable review, fixed:
-  - A for_each child's own for_each work step lost the child's item. Now it gets both sections, the child's item first.
+  - A for_each child's own for_each work step lost the child's item. Now it gets both sections, the child's item first, each under its own heading.
   - Links were never removed, so after 256 children a work row refused every later child for good. `fan_out` now unlinks each child it linked when the stage is done with it, however it ends (`ExactCallExecutor::unlink_child`, `unlink_cloud_child`). A child stopped by Tamma stopping keeps its link.
   - An unreadable `cloud.child_reads` or `cloud.child_results` used to read as empty and was then written over. Now it is an error (`INPUTS.CHILD_STATE_UNREADABLE`) that stops the step. Only the scope and the serde error kind are logged.
   - A child's target list is now checked against the digest an earlier stage or answer recorded (`targets_digest`), as the work step checks it. A changed list stops the stage with `for_each.target_missing`.

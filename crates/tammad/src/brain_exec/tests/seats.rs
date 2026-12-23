@@ -138,7 +138,7 @@ async fn seat_review_excludes_author_provider_and_routes_only_to_independent_pro
         // so text in the entry cannot close the fence.
         let at = req
             .input
-            .find("Current target (2 of 3, id target-1):\n<tamma-target untrusted=\"true\">\n");
+            .find("Current target of this child flow (2 of 3, id target-1):\n<tamma-target untrusted=\"true\">\n");
         assert!(at.is_some(), "the seat gets its target:\n{}", req.input);
         assert!(
             req.input

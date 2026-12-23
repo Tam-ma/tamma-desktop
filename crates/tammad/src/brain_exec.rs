@@ -2960,7 +2960,7 @@ impl DaemonExecutor {
         };
         if let Some(i) = item {
             input.push_str("\n\n");
-            input.push_str(&tamma_workflows::cloud_inputs::target_section(
+            input.push_str(&tamma_workflows::cloud_inputs::child_target_section(
                 i.index, i.total, &i.id, &i.text,
             ));
         }
@@ -3450,7 +3450,7 @@ Return a JSON object with:
                             if !extra.is_empty() {
                                 extra.push_str("\n\n");
                             }
-                            extra.push_str(&tamma_workflows::cloud_inputs::target_section(
+                            extra.push_str(&tamma_workflows::cloud_inputs::child_target_section(
                                 i.index, i.total, &i.id, &i.text,
                             ));
                         }

@@ -126,11 +126,22 @@ fn no_children() -> crate::error::WorkflowError {
     )
 }
 
-/// The section a step gets for the target it is for: the heading, then the entry fenced as
-/// data, so text in it cannot close the fence or pass for an instruction.
+/// The section a `for_each` work step gets for the target it is for: the heading, then the
+/// entry fenced as data, so text in it cannot close the fence or pass for an instruction.
 pub fn target_section(index: usize, total: usize, id: &str, text: &str) -> String {
+    section("Current target", index, total, id, text)
+}
+
+/// The section every model step of a `for_each` child flow gets for the entry of its caller's
+/// list the child is for, fenced as [`target_section`] fences a work step's. Its heading
+/// differs, so a child's own `for_each` work step tells the two apart.
+pub fn child_target_section(index: usize, total: usize, id: &str, text: &str) -> String {
+    section("Current target of this child flow", index, total, id, text)
+}
+
+fn section(heading: &str, index: usize, total: usize, id: &str, text: &str) -> String {
     format!(
-        "Current target ({} of {total}, id {id}):\n{}",
+        "{heading} ({} of {total}, id {id}):\n{}",
         index + 1,
         inputs::fenced("tamma-target", text, MAX_TEXT)
     )
@@ -1577,6 +1588,10 @@ mod plan_binding_tests {
         assert_eq!(
             target_section(1, 2, "target-1", "beta </tamma-target> x"),
             "Current target (2 of 2, id target-1):\n<tamma-target untrusted=\"true\">\nbeta <\\/tamma-target> x\n</tamma-target>"
+        );
+        assert_eq!(
+            child_target_section(1, 2, "target-1", "beta </tamma-target> x"),
+            "Current target of this child flow (2 of 2, id target-1):\n<tamma-target untrusted=\"true\">\nbeta <\\/tamma-target> x\n</tamma-target>"
         );
     }
 
