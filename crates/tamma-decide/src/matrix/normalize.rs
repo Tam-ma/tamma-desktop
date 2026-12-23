@@ -70,6 +70,15 @@ thread_local! {
     static SCRIPT_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Runs `f` with no script file read as its body ([`State::script_body`]): for a caller that reads each script itself, with its own bounds
+/// and record of what it read (`hook_commands`), and wants each command as written.
+pub(crate) fn without_script_files<T>(f: impl FnOnce() -> T) -> T {
+    let kept = SCRIPT_TRIALS.with(|t| t.replace(MAX_SCRIPT_TRIALS));
+    let out = f();
+    SCRIPT_TRIALS.with(|t| t.set(kept));
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
     /// A word as written, quotes kept.
