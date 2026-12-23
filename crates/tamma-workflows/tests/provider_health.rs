@@ -21,15 +21,19 @@ fn named(id: &str) -> NamedAccount {
     }
 }
 
-fn out(fallback: Option<NamedAccount>) -> ProviderNotice {
-    ProviderNotice::Issue(AccountHealth {
+fn kimi_out() -> AccountHealth {
+    AccountHealth {
         account: named("kimi-code"),
         enabled: true,
         issue: Some(HealthIssue::Out),
         code: None,
         resets_at_ms: Some(1_797_620_400_000),
-        fallback,
-    })
+        other_ready: false,
+    }
+}
+
+fn out() -> ProviderNotice {
+    ProviderNotice::Issue(kimi_out())
 }
 
 fn chat(h: &Harness, wf: &Workflows, project: &str) {
@@ -58,19 +62,23 @@ fn health_messages(h: &Harness) -> Vec<serde_json::Value> {
 fn nothing_is_posted_before_the_person_has_chatted() {
     let h = Harness::new();
     let wf = h.open();
-    assert_eq!(wf.post_provider_notice(&out(None)).unwrap(), None);
+    assert_eq!(wf.post_provider_notice(&out()).unwrap(), None);
     assert!(health_messages(&h).is_empty());
 }
 
 #[test]
-fn the_notice_goes_to_the_chat_the_person_last_used_and_names_the_fallback() {
+fn the_notice_goes_to_the_chat_the_person_last_used_and_names_where_work_moved() {
     tamma_providers::limits::set_local_offset_secs(0);
     let h = Harness::new();
     let wf = h.open();
     chat(&h, &wf, "proj-old");
     chat(&h, &wf, "proj-now");
     let id = wf
-        .post_provider_notice(&out(Some(named("claude-msd"))))
+        .post_provider_notice(&ProviderNotice::MovedOff {
+            health: kimi_out(),
+            to: named("claude-msd"),
+            model: "sonnet".into(),
+        })
         .unwrap()
         .expect("posted");
     let msgs = health_messages(&h);
@@ -81,13 +89,14 @@ fn the_notice_goes_to_the_chat_the_person_last_used_and_names_the_fallback() {
     assert_eq!(m["messageId"], id.as_str());
     assert_eq!(
         m["text"],
-        "kimi-code is out until Dec 18 19:00; I'll use claude-msd meanwhile."
+        "kimi-code is out until Dec 18 19:00; I'll use claude-msd (sonnet) meanwhile."
     );
     assert_eq!(m["providerHealth"]["event"], "out");
-    assert_eq!(m["providerHealth"]["fallback"]["accountId"], "claude-msd");
+    assert_eq!(m["providerHealth"]["to"]["accountId"], "claude-msd");
+    assert_eq!(m["providerHealth"]["toModel"], "sonnet");
     assert_eq!(
         wf.provider_notice_last("KIMI-CODE").unwrap().as_deref(),
-        Some("out")
+        Some("out:moved:claude-msd:sonnet")
     );
 }
 
@@ -96,11 +105,12 @@ fn the_same_state_is_never_reported_twice_in_a_row() {
     let h = Harness::new();
     let wf = h.open();
     chat(&h, &wf, "proj");
-    assert!(wf.post_provider_notice(&out(None)).unwrap().is_some());
-    assert!(wf
-        .post_provider_notice(&out(Some(named("claude-msd"))))
-        .unwrap()
-        .is_none());
+    assert!(wf.post_provider_notice(&out()).unwrap().is_some());
+    let ready = ProviderNotice::Issue(AccountHealth {
+        other_ready: true,
+        ..kimi_out()
+    });
+    assert!(wf.post_provider_notice(&ready).unwrap().is_none());
     let back = ProviderNotice::Back {
         account: named("kimi-code"),
         switched_back: true,
@@ -108,7 +118,7 @@ fn the_same_state_is_never_reported_twice_in_a_row() {
     assert!(wf.post_provider_notice(&back).unwrap().is_some());
     assert!(wf.post_provider_notice(&back).unwrap().is_none());
     // Out again after it was back: news.
-    assert!(wf.post_provider_notice(&out(None)).unwrap().is_some());
+    assert!(wf.post_provider_notice(&out()).unwrap().is_some());
     let texts: Vec<_> = health_messages(&h)
         .iter()
         .map(|m| m["text"].as_str().unwrap().to_owned())
@@ -127,10 +137,10 @@ fn the_dedupe_survives_a_restart() {
     {
         let wf = h.open();
         chat(&h, &wf, "proj");
-        assert!(wf.post_provider_notice(&out(None)).unwrap().is_some());
+        assert!(wf.post_provider_notice(&out()).unwrap().is_some());
     }
     let wf = h.open();
-    assert!(wf.post_provider_notice(&out(None)).unwrap().is_none());
+    assert!(wf.post_provider_notice(&out()).unwrap().is_none());
     assert_eq!(health_messages(&h).len(), 1);
 }
 
@@ -140,7 +150,7 @@ fn the_last_state_of_every_account_is_kept_for_a_restart() {
     let wf = h.open();
     assert!(wf.provider_notice_states().unwrap().is_empty());
     chat(&h, &wf, "proj");
-    assert!(wf.post_provider_notice(&out(None)).unwrap().is_some());
+    assert!(wf.post_provider_notice(&out()).unwrap().is_some());
     let back = ProviderNotice::Back {
         account: named("kimi-code"),
         switched_back: false,
@@ -152,7 +162,7 @@ fn the_last_state_of_every_account_is_kept_for_a_restart() {
         issue: Some(HealthIssue::Unreachable),
         code: None,
         resets_at_ms: None,
-        fallback: None,
+        other_ready: false,
     });
     assert!(wf.post_provider_notice(&gemini).unwrap().is_some());
     let wf = h.open();

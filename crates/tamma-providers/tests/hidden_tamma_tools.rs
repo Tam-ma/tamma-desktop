@@ -162,8 +162,8 @@ fn stripped_tools_mark_the_account_until_a_turn_sees_them() {
         .unwrap();
     assert_eq!(rig.issue(), Some(HealthIssue::ToolsHidden));
     let h = rig.hub.account_health("a").unwrap();
-    // Tamma keeps using the account: no fallback is named for it.
-    assert_eq!(h.fallback, None);
+    // Tamma keeps using the account: nothing else takes its work.
+    assert!(!h.other_ready);
     assert_eq!(rig.snapshot_hidden()["reason"], "tools_stripped");
     assert_eq!(rig.snapshot_hidden()["since_ms"], T0);
     assert_eq!(
@@ -274,7 +274,7 @@ fn the_handshake_nonce_is_only_given_to_harnesses_judged_by_it() {
 }
 
 #[test]
-fn an_account_that_only_hides_tamma_tools_is_still_named_as_the_fallback() {
+fn an_account_that_only_hides_tamma_tools_still_counts_as_ready() {
     let rig = rig("claude", true);
     rig.hub
         .register(spec(json!({
@@ -325,5 +325,5 @@ fn an_account_that_only_hides_tamma_tools_is_still_named_as_the_fallback() {
     assert_eq!(ran["selected"]["instance_id"], "b");
     let a = rig.hub.account_health("a").unwrap();
     assert_eq!(a.issue, Some(HealthIssue::Out));
-    assert_eq!(a.fallback.expect("b takes the work").account_id, "b");
+    assert!(a.other_ready, "b takes the work");
 }

@@ -1,6 +1,7 @@
 //! `ProviderHub::account_health`: what the Orchestrator tells the person about an account —
-//! its issue (out of usage with the reset time, needs sign-in, not responding), and the real
-//! next ready account in the ranking that takes its work meanwhile, or none.
+//! its issue (out of usage with the reset time, needs sign-in, not responding), and whether
+//! another ranked account is ready to take its work. It names none: which account takes a
+//! turn depends on that turn's role and ranking.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -85,11 +86,11 @@ impl Rig {
 }
 
 #[test]
-fn a_healthy_account_has_no_issue_and_names_no_fallback() {
+fn a_healthy_account_has_no_issue_and_needs_no_other_account() {
     let rig = rig();
     let h = rig.hub.account_health("a").unwrap();
     assert_eq!(h.issue, None);
-    assert_eq!(h.fallback, None);
+    assert!(!h.other_ready);
     assert!(h.enabled);
     assert_eq!(h.account.display_name(), "claude-a");
     assert!(rig.hub.account_health("nobody").is_none());
@@ -110,11 +111,11 @@ fn an_out_account_says_when_it_is_back_and_who_takes_over() {
     let h = rig.hub.account_health("a").unwrap();
     assert_eq!(h.issue, Some(HealthIssue::Out));
     assert_eq!(h.resets_at_ms, Some(resets));
-    assert_eq!(h.fallback.unwrap().account_id, "b");
+    assert!(h.other_ready);
 }
 
 #[test]
-fn the_fallback_skips_accounts_that_cannot_take_the_work() {
+fn another_ready_account_skips_accounts_that_cannot_take_the_work() {
     let rig = rig();
     rig.factory
         .account("a")
@@ -131,21 +132,19 @@ fn the_fallback_skips_accounts_that_cannot_take_the_work() {
     let _ = rig.turn();
     let b = rig.hub.account_health("b").unwrap();
     assert_eq!(b.issue, Some(HealthIssue::SignIn));
-    assert_eq!(b.fallback.unwrap().account_id, "c");
-    // `b` needs sign-in, so `a`'s work goes to `c`.
-    assert_eq!(
-        rig.hub
-            .account_health("a")
-            .unwrap()
-            .fallback
-            .unwrap()
-            .account_id,
-        "c"
-    );
+    assert!(b.other_ready);
+    // `b` needs sign-in, but `c` can still take `a`'s work.
+    assert!(rig.hub.account_health("a").unwrap().other_ready);
+    // With `c` turned off, neither the signed-out `b` nor `c` can take it.
+    rig.hub
+        .update(spec(json!({"instance_id": "c", "enabled": false})))
+        .unwrap();
+    assert!(!rig.hub.account_health("a").unwrap().other_ready);
+    assert!(!rig.hub.account_health("b").unwrap().other_ready);
 }
 
 #[test]
-fn no_fallback_when_no_ranked_account_is_ready() {
+fn no_other_account_when_no_ranked_account_is_ready() {
     let rig = rig();
     for id in ["a", "b", "c"] {
         rig.factory.account(id).fail_next_turn(ProviderError::quota(
@@ -160,7 +159,7 @@ fn no_fallback_when_no_ranked_account_is_ready() {
     for id in ["a", "b", "c"] {
         let h = rig.hub.account_health(id).unwrap();
         assert_eq!(h.issue, Some(HealthIssue::Out), "{id}");
-        assert_eq!(h.fallback, None, "{id}");
+        assert!(!h.other_ready, "{id}");
     }
 }
 

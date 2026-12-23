@@ -1,7 +1,7 @@
 //! The Orchestrator tells the person about its accounts in the chat, as a normal message: an
-//! account ran out, needs sign-in, stopped answering or can't run, which account takes its
-//! work meanwhile (or that none is ready), when one is back, and when it moved work to
-//! another account. Also when an account's own harness plugin or config hides Tamma's tools
+//! account ran out, needs sign-in, stopped answering or can't run, which account and model
+//! took its work once work really moved (or that none is ready), when one is back, and when
+//! it moved work to another account. Also when an account's own harness plugin or config hides Tamma's tools
 //! from the model, and when they reach it again (Tamma never changes that config). The message goes to the project the person last wrote in (one place, not
 //! every project), is part of the Orchestrator's own mailbox, and is never repeated for the
 //! state it already reported for that account, across restarts too.
@@ -24,8 +24,16 @@ pub const KIND: &str = "provider.health";
 /// What the Orchestrator tells the person about one account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderNotice {
-    /// The account has an issue; `fallback` (if any) takes its work meanwhile.
+    /// The account has an issue. No account is named: which one takes a turn depends on its
+    /// role and ranking, so it is named once work really moves ([`Self::MovedOff`]).
     Issue(AccountHealth),
+    /// The account has an issue and Tamma moved its work to `to`, running `model` (empty: the
+    /// account's default model). Reported as the issue's state, so a restart still knows it.
+    MovedOff {
+        health: AccountHealth,
+        to: NamedAccount,
+        model: String,
+    },
     /// The account is back. `switched_back`: Tamma moved work back to it.
     Back {
         account: NamedAccount,
@@ -62,11 +70,42 @@ fn account_with_model(account: &NamedAccount, model: &str) -> String {
     }
 }
 
+/// What happened to an account with an issue, in English ("kimi-code needs sign-in").
+fn issue_what(h: &AccountHealth) -> String {
+    let name = h.account.display_name();
+    match h.issue {
+        Some(HealthIssue::Out) => match h.resets_at_ms {
+            Some(at) => format!(
+                "{name} is out until {}",
+                tamma_providers::limits::local_time_label(at)
+            ),
+            None => format!("{name} is out of usage"),
+        },
+        Some(HealthIssue::SignIn) => format!("{name} needs sign-in"),
+        Some(HealthIssue::Unreachable) => format!("{name} isn't responding"),
+        Some(HealthIssue::CannotRun) => match h.code.as_deref() {
+            // Its own tool refused the turn for the account's billing.
+            Some("billing_past_due") => {
+                format!("{name} can't run: a payment is past due")
+            }
+            Some("subscription_unusable") => {
+                format!("{name} can't use its subscription")
+            }
+            _ => format!("{name} can't run with the installed tool"),
+        },
+        // Hidden tools are told by their own text, and an account with no issue has no notice.
+        Some(HealthIssue::ToolsHidden) | None => format!("{name} is ready"),
+    }
+}
+
+/// Between an issue and where its work moved, in [`ProviderNotice::state`].
+pub const MOVED: &str = ":moved:";
+
 impl ProviderNotice {
     /// The account the notice is about.
     pub fn account(&self) -> &NamedAccount {
         match self {
-            ProviderNotice::Issue(h) => &h.account,
+            ProviderNotice::Issue(h) | ProviderNotice::MovedOff { health: h, .. } => &h.account,
             ProviderNotice::Back { account, .. } | ProviderNotice::ToolsVisible { account } => {
                 account
             }
@@ -80,6 +119,12 @@ impl ProviderNotice {
     pub fn state(&self) -> String {
         match self {
             ProviderNotice::Issue(h) => h.issue.map_or("ok", HealthIssue::as_str).to_owned(),
+            ProviderNotice::MovedOff { health, to, model } => format!(
+                "{}{MOVED}{}:{}",
+                health.issue.map_or("ok", HealthIssue::as_str),
+                to.account_id.to_ascii_lowercase(),
+                model.trim().to_ascii_lowercase()
+            ),
             ProviderNotice::Back { .. } | ProviderNotice::ToolsVisible { .. } => "back".to_owned(),
             ProviderNotice::Switched { to, reason, .. } => {
                 format!("switched:{reason}:{}", to.account_id.to_ascii_lowercase())
@@ -106,41 +151,26 @@ impl ProviderNotice {
                 h.account.display_name()
             ),
             ProviderNotice::Issue(h) => {
-                let name = h.account.display_name();
-                let what = match h.issue {
-                    Some(HealthIssue::Out) => match h.resets_at_ms {
-                        Some(at) => format!(
-                            "{name} is out until {}",
-                            tamma_providers::limits::local_time_label(at)
-                        ),
-                        None => format!("{name} is out of usage"),
-                    },
-                    Some(HealthIssue::SignIn) => format!("{name} needs sign-in"),
-                    Some(HealthIssue::Unreachable) => format!("{name} isn't responding"),
-                    Some(HealthIssue::CannotRun) => match h.code.as_deref() {
-                        // Its own tool refused the turn for the account's billing.
-                        Some("billing_past_due") => {
-                            format!("{name} can't run: a payment is past due")
-                        }
-                        Some("subscription_unusable") => {
-                            format!("{name} can't use its subscription")
-                        }
-                        _ => format!("{name} can't run with the installed tool"),
-                    },
-                    // Told above.
-                    Some(HealthIssue::ToolsHidden) | None => format!("{name} is ready"),
-                };
-                match (&h.fallback, h.issue) {
-                    (Some(fb), Some(HealthIssue::Out)) if h.resets_at_ms.is_none() => {
-                        format!("{what}; I'll use {} until it's back.", fb.display_name())
+                let what = issue_what(h);
+                match h.issue {
+                    _ if h.other_ready => {
+                        format!("{what}; I'll use another ready account if work needs one.")
                     }
-                    (Some(fb), _) => format!("{what}; I'll use {} meanwhile.", fb.display_name()),
-                    (None, Some(HealthIssue::SignIn)) => format!(
+                    Some(HealthIssue::SignIn) => format!(
                         "{what}, and no other ranked account is ready, so work waits until you sign in again (Settings → AI accounts)."
                     ),
-                    (None, _) => format!(
+                    _ => format!(
                         "{what}, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → AI accounts."
                     ),
+                }
+            }
+            ProviderNotice::MovedOff { health, to, model } => {
+                let what = issue_what(health);
+                let to = account_with_model(to, model);
+                if health.issue == Some(HealthIssue::Out) && health.resets_at_ms.is_none() {
+                    format!("{what}; I'll use {to} until it's back.")
+                } else {
+                    format!("{what}; I'll use {to} meanwhile.")
                 }
             }
             ProviderNotice::Back {
@@ -193,7 +223,15 @@ impl ProviderNotice {
                 "account": h.account,
                 "code": h.code,
                 "resetsAt": h.resets_at_ms,
-                "fallback": h.fallback,
+                "otherReady": h.other_ready,
+            }),
+            ProviderNotice::MovedOff { health, to, model } => json!({
+                "event": health.issue.map_or("ok", HealthIssue::as_str),
+                "account": health.account,
+                "code": health.code,
+                "resetsAt": health.resets_at_ms,
+                "to": to,
+                "toModel": model,
             }),
             ProviderNotice::Back {
                 account,
@@ -341,60 +379,77 @@ mod tests {
         }
     }
 
-    fn issue(
-        issue: HealthIssue,
-        resets: Option<i64>,
-        fallback: Option<NamedAccount>,
-    ) -> ProviderNotice {
-        ProviderNotice::Issue(AccountHealth {
+    fn health(issue: HealthIssue, resets: Option<i64>, other_ready: bool) -> AccountHealth {
+        AccountHealth {
             account: named("kimi", "kimi", "kimi-code"),
             enabled: true,
             issue: Some(issue),
             code: None,
             resets_at_ms: resets,
-            fallback,
-        })
+            other_ready,
+        }
+    }
+
+    fn issue(issue: HealthIssue, resets: Option<i64>, other_ready: bool) -> ProviderNotice {
+        ProviderNotice::Issue(health(issue, resets, other_ready))
+    }
+
+    fn moved(issue: HealthIssue, resets: Option<i64>, model: &str) -> ProviderNotice {
+        ProviderNotice::MovedOff {
+            health: health(issue, resets, true),
+            to: named("claude-msd", "claude", "claude-msd"),
+            model: model.into(),
+        }
     }
 
     #[test]
     fn every_notice_says_what_tamma_does_about_it() {
         tamma_providers::limits::set_local_offset_secs(0);
-        let claude = Some(named("claude-msd", "claude", "claude-msd"));
         // 2026-12-18 19:00 UTC.
         let at = 1_797_620_400_000;
+        // Before work moved, no account is named: the turn's own ranking picks it.
         assert_eq!(
-            issue(HealthIssue::Out, Some(at), claude.clone()).text(),
-            "kimi-code is out until Dec 18 19:00; I'll use claude-msd meanwhile."
+            issue(HealthIssue::SignIn, None, true).text(),
+            "kimi-code needs sign-in; I'll use another ready account if work needs one."
         );
         assert_eq!(
-            issue(HealthIssue::Out, None, claude.clone()).text(),
-            "kimi-code is out of usage; I'll use claude-msd until it's back."
+            issue(HealthIssue::Out, Some(at), true).text(),
+            "kimi-code is out until Dec 18 19:00; I'll use another ready account if work needs one."
+        );
+        // Once work moved, the notice names the account and model that took it.
+        assert_eq!(
+            moved(HealthIssue::Out, Some(at), "sonnet").text(),
+            "kimi-code is out until Dec 18 19:00; I'll use claude-msd (sonnet) meanwhile."
         );
         assert_eq!(
-            issue(HealthIssue::SignIn, None, claude.clone()).text(),
-            "kimi-code needs sign-in; I'll use claude-msd meanwhile."
+            moved(HealthIssue::Out, None, "sonnet").text(),
+            "kimi-code is out of usage; I'll use claude-msd (sonnet) until it's back."
         );
         assert_eq!(
-            issue(HealthIssue::Unreachable, None, claude.clone()).text(),
+            moved(HealthIssue::SignIn, None, "sonnet").text(),
+            "kimi-code needs sign-in; I'll use claude-msd (sonnet) meanwhile."
+        );
+        assert_eq!(
+            moved(HealthIssue::Unreachable, None, "").text(),
             "kimi-code isn't responding; I'll use claude-msd meanwhile."
         );
-        assert!(issue(HealthIssue::Out, Some(at), None)
+        assert!(issue(HealthIssue::Out, Some(at), false)
             .text()
             .contains("no other ranked account is ready, so work waits until it's back"));
-        assert!(issue(HealthIssue::SignIn, None, None)
+        assert!(issue(HealthIssue::SignIn, None, false)
             .text()
             .contains("work waits until you sign in again"));
         // An account its own tool refused for billing says so, with the code for the Desktop.
-        let ProviderNotice::Issue(mut refused) =
-            issue(HealthIssue::CannotRun, None, claude.clone())
-        else {
-            unreachable!()
-        };
+        let mut refused = health(HealthIssue::CannotRun, None, true);
         refused.code = Some("billing_past_due".into());
-        let refused = ProviderNotice::Issue(refused);
+        let refused = ProviderNotice::MovedOff {
+            health: refused,
+            to: named("claude-msd", "claude", "claude-msd"),
+            model: "opus".into(),
+        };
         assert_eq!(
             refused.text(),
-            "kimi-code can't run: a payment is past due; I'll use claude-msd meanwhile."
+            "kimi-code can't run: a payment is past due; I'll use claude-msd (opus) meanwhile."
         );
         assert_eq!(refused.payload()["code"], "billing_past_due");
         let kimi = named("kimi", "kimi", "kimi-code");
@@ -418,8 +473,8 @@ mod tests {
     }
 
     #[test]
-    fn hidden_tools_are_told_plainly_without_a_fallback_and_their_return_too() {
-        let n = issue(HealthIssue::ToolsHidden, None, None);
+    fn hidden_tools_are_told_plainly_without_another_account_and_their_return_too() {
+        let n = issue(HealthIssue::ToolsHidden, None, false);
         let text = n.text();
         assert!(text.starts_with("kimi-code's own plugins or settings are hiding Tamma's tools"));
         assert!(text.contains("Tamma doesn't change that tool's own config"));
@@ -435,18 +490,23 @@ mod tests {
     }
 
     #[test]
-    fn the_payload_names_the_real_fallback() {
-        let n = issue(
-            HealthIssue::Out,
-            Some(5),
-            Some(named("claude-msd", "claude", "claude-msd")),
-        );
+    fn the_payload_names_only_where_work_really_moved() {
+        let n = issue(HealthIssue::Out, Some(5), true);
         let p = n.payload();
         assert_eq!(p["event"], "out");
         assert_eq!(p["account"]["accountId"], "kimi");
         assert_eq!(p["resetsAt"], 5);
-        assert_eq!(p["fallback"]["accountId"], "claude-msd");
+        assert_eq!(p["otherReady"], true);
+        assert!(p.get("to").is_none() && p.get("fallback").is_none());
         assert_eq!(n.state(), "out");
-        assert!(issue(HealthIssue::Out, None, None).payload()["fallback"].is_null());
+
+        let n = moved(HealthIssue::Out, Some(5), "Sonnet");
+        let p = n.payload();
+        assert_eq!(p["event"], "out");
+        assert_eq!(p["to"]["accountId"], "claude-msd");
+        assert_eq!(p["toModel"], "Sonnet");
+        // Still the issue, with where its work went.
+        assert_eq!(n.state(), "out:moved:claude-msd:sonnet");
+        assert_eq!(n.account().account_id, "kimi");
     }
 }

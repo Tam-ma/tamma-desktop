@@ -324,7 +324,7 @@ export function parseQuotaOffer(v: unknown): ChatQuotaOffer | null {
   };
 }
 
-/** An account named in a provider notice (`providerHealth.account` / `fallback` / `to`). */
+/** An account named in a provider notice (`providerHealth.account` / `to`). */
 function healthAccount(v: unknown): string | null {
   if (!v || typeof v !== "object" || Array.isArray(v)) return null;
   const a = v as Payload;
@@ -341,7 +341,9 @@ export function providerHealthText(v: unknown): string | null {
   const h = v as Payload;
   const account = healthAccount(h["account"]);
   if (!account) return null;
-  const fallback = healthAccount(h["fallback"]);
+  // Where work really moved, once it did; before that no other account is named.
+  const movedTo = healthAccount(h["to"]);
+  const movedModel = str(h, "toModel");
   const resetsAt = num(h, "resetsAt");
   const event = str(h, "event");
   const action = (issue: "out" | "sign_in" | "unreachable" | "cannot_run"): string => {
@@ -353,10 +355,14 @@ export function providerHealthText(v: unknown): string | null {
         : issue === "cannot_run" && (code === "billing_past_due" || code === "subscription_unusable")
           ? i18n.t(`providerHealth.chat.${code}`, { account })
           : i18n.t(`providerHealth.chat.${issue}`, { account });
-    if (fallback) {
+    if (movedTo) {
+      const to = movedModel ? `${movedTo} (${movedModel})` : movedTo;
       const key = issue === "out" && resetsAt === null ? "providerHealth.chat.useUntilBack" : "providerHealth.chat.useMeanwhile";
-      return i18n.t(key, { what, fallback });
+      return i18n.t(key, { what, to });
     }
+    // Notices stored before 0.1.71 carry a guessed `fallback` account: it is not named.
+    const otherReady = h["otherReady"] === true || healthAccount(h["fallback"]) !== null;
+    if (otherReady) return i18n.t("providerHealth.chat.useAnotherReady", { what });
     return i18n.t(issue === "sign_in" ? "providerHealth.chat.noFallbackSignIn" : "providerHealth.chat.noFallback", { what });
   };
   switch (event) {

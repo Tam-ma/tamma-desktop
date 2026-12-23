@@ -774,9 +774,9 @@ describe("live projection", () => {
     applyStoredEvents(
       s,
       [
-        notice("m-out", { event: "out", account: kimi, resetsAt: resets, fallback: claude }),
-        notice("m-sign", { event: "sign_in", account: { accountId: "codex", provider: "codex", account: "codex" }, fallback: claude }),
-        notice("m-down", { event: "unreachable", account: { accountId: "gemini", provider: "Gemini", account: "Ultra" }, fallback: null }),
+        notice("m-out", { event: "out", account: kimi, resetsAt: resets, to: claude, toModel: "sonnet" }),
+        notice("m-sign", { event: "sign_in", account: { accountId: "codex", provider: "codex", account: "codex" }, otherReady: true }),
+        notice("m-down", { event: "unreachable", account: { accountId: "gemini", provider: "Gemini", account: "Ultra" }, otherReady: false }),
         notice("m-back", { event: "back", account: kimi, switchedBack: true }),
         notice("m-move", { event: "switched", account: kimi, to: claude, reason: "preemptive" }),
         notice("m-new", { event: "from-a-newer-daemon", account: kimi }, "Plain text from the daemon."),
@@ -785,20 +785,24 @@ describe("live projection", () => {
       fx,
     );
     const texts = (s.threads["shop"] ?? []).flatMap((i) => (i.kind === "message" && i.role === "orc" ? [i.text] : []));
-    expect(texts[0]).toBe("kimi-code is out until Fri 18 Dec 19:00; I'll use claude-msd meanwhile.");
+    expect(texts[0]).toBe("kimi-code is out until Fri 18 Dec 19:00; I'll use claude-msd (sonnet) meanwhile.");
     expect(texts.slice(1)).toEqual([
-      "codex needs sign-in; I'll use claude-msd meanwhile.",
+      "codex needs sign-in; I'll use another ready account if work needs one.",
       "Gemini Ultra isn't responding, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → AI accounts.",
       "kimi-code is back; switching back to it.",
       "kimi-code is nearly used up, so I moved work to claude-msd.",
       "Plain text from the daemon.",
     ]);
     expect(fx.filter((e) => e.type === "notice")).toEqual([]);
-    expect(providerHealthText({ event: "out", account: kimi, resetsAt: null, fallback: claude })).toBe("kimi-code is out of usage; I'll use claude-msd until it's back.");
-    expect(providerHealthText({ event: "sign_in", account: kimi, fallback: null })).toMatch(/work waits until you sign in again/);
+    expect(providerHealthText({ event: "out", account: kimi, resetsAt: null, to: claude, toModel: "" })).toBe("kimi-code is out of usage; I'll use claude-msd until it's back.");
+    expect(providerHealthText({ event: "sign_in", account: kimi, otherReady: false })).toMatch(/work waits until you sign in again/);
+    // An older notice's `fallback` was a guess, not where work went: it is never named.
+    expect(providerHealthText({ event: "sign_in", account: kimi, fallback: { accountId: "claude-3", provider: "claude", account: "claude-3" } })).toBe(
+      "kimi-code needs sign-in; I'll use another ready account if work needs one.",
+    );
     expect(providerHealthText(null)).toBeNull();
     // A provider's own plugin or config hides Tamma's tools: what to check, no fallback.
-    const hidden = providerHealthText({ event: "tools_hidden", account: kimi, fallback: null });
+    const hidden = providerHealthText({ event: "tools_hidden", account: kimi });
     expect(hidden).toMatch(/^kimi-code's own plugins or settings are hiding Tamma's tools from the model/);
     expect(hidden).toMatch(/Tamma doesn't change that tool's own config/);
     expect(providerHealthText({ event: "tools_back", account: kimi })).toBe("Tamma's tools reach kimi-code again.");

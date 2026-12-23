@@ -1,8 +1,8 @@
 //! Provider problems reach the person through the Orchestrator, as a normal chat message,
 //! never as a banner. The hub's `PROVIDER.*` events are the trigger: each one that concerns an
 //! account sends that account here, and a background thread asks the hub how the account is
-//! now ([`tamma_providers::ProviderHub::account_health`], which also names the real next
-//! ready account) and, when that is news, has the Orchestrator post it
+//! now ([`tamma_providers::ProviderHub::account_health`]) and, when that is news, has the
+//! Orchestrator post it
 //! ([`tamma_workflows::Workflows::post_provider_notice`]).
 //!
 //! The hub calls its event sink while it holds its own lock, so the sink only queues: the
@@ -10,7 +10,8 @@
 //!
 //! What is news ([`Tracker`]): an account gets an issue it was not reported with (out of
 //! usage, needs sign-in, not responding, can't run), or an announced issue ends ("back");
-//! Tamma moved work off an account that has no issue of its own (nearly used up, errors). The
+//! Tamma moved work off an account with an issue (naming the account and model that took it:
+//! only a move knows them), or off one with no issue of its own (nearly used up, errors). The
 //! same notice is not repeated for an account within [`DEBOUNCE_MS`], so a flapping account
 //! or repeated health checks never fill the chat, and the Orchestrator's store keeps the last
 //! state it reported per account, so a restart does not repeat it either.
@@ -37,10 +38,12 @@ const RECHECK: Duration = Duration::from_secs(60);
 pub(crate) enum Signal {
     /// How is this account now? `switched_back`: Tamma just moved work back to it.
     Account { id: String, switched_back: bool },
-    /// Tamma moved work from one account to another.
+    /// Tamma moved work from one account to another, running `model` there (empty: its
+    /// default model).
     Switched {
         from: String,
         to: String,
+        model: String,
         reason: String,
     },
     /// A higher-ranked chosen account/model was skipped because its driver cannot enforce
@@ -71,6 +74,7 @@ pub(crate) fn signals(e: &ProviderEvent) -> Vec<Signal> {
                 Signal::Switched {
                     from: from.to_owned(),
                     to: to.to_owned(),
+                    model: s("model").unwrap_or_default().to_owned(),
                     reason: s("kind").or(s("reason")).unwrap_or("manual").to_lowercase(),
                 },
                 account(to, false),
@@ -100,11 +104,17 @@ pub(crate) fn signals(e: &ProviderEvent) -> Vec<Signal> {
     }
 }
 
-fn issue_state(state: &str) -> bool {
+/// The issue a reported state says the account has: the state itself, or the issue before
+/// where its work moved (`sign_in:moved:claude:sonnet`).
+fn announced_issue(state: &str) -> Option<&str> {
+    let issue = state
+        .split_once(tamma_workflows::provider_health::MOVED)
+        .map_or(state, |(issue, _)| issue);
     matches!(
-        state,
+        issue,
         "out" | "sign_in" | "unreachable" | "cannot_run" | "tools_hidden"
     )
+    .then_some(issue)
 }
 
 /// Decides what is news. Pure: the caller supplies the account's health, the last state the
@@ -124,7 +134,7 @@ pub(crate) struct Tracker {
     posted: HashMap<(String, String), i64>,
     /// Accounts with an issue that could not be posted yet: looked at again.
     unposted: HashSet<String>,
-    /// One-shot notices (such as `RestrictionsSkipped`) that could not be posted yet because
+    /// One-shot notices (`RestrictionsSkipped`, `MovedOff`) that could not be posted yet because
     /// no chat exists yet (or posting failed): retried on subsequent wakeups/rechecks.
     unposted_notices: Vec<ProviderNotice>,
     /// Last posted `RestrictionsSkipped` destination state per account (lowercased id), used
@@ -141,8 +151,8 @@ impl Tracker {
     fn seed(&mut self, key: &str, last: impl FnOnce() -> Option<String>) {
         if self.seeded.insert(key.to_owned()) {
             if let Some(state) = last() {
-                if issue_state(&state) {
-                    self.announced.insert(key.to_owned(), state);
+                if let Some(issue) = announced_issue(&state) {
+                    self.announced.insert(key.to_owned(), issue.to_owned());
                 } else if state.starts_with("restrictions_skipped:") {
                     self.last_restrictions_skipped.insert(key.to_owned(), state);
                 }
@@ -211,9 +221,31 @@ impl Tracker {
         }
     }
 
-    /// Tamma moved work off `from` (whose health is given). Only a move the person would not
-    /// otherwise hear about: ahead of a limit or after errors, from an account with no issue
-    /// of its own (an issue's notice already says where the work went).
+    /// Tamma moved work off `from`, an account with an issue that stops work, to `to` running
+    /// `model`: the issue, told with where its work really went. Its issue notice could not
+    /// name that (the turn's role and ranking pick the account), so this is news even after
+    /// the issue was told; a later move to another account or model is news again.
+    pub(crate) fn moved_off(
+        &mut self,
+        from: &AccountHealth,
+        to: NamedAccount,
+        model: String,
+        last: impl FnOnce() -> Option<String>,
+        now: i64,
+    ) -> Option<ProviderNotice> {
+        let key = from.account.account_id.to_ascii_lowercase();
+        self.seed(&key, last);
+        let notice = ProviderNotice::MovedOff {
+            health: from.clone(),
+            to,
+            model,
+        };
+        self.fresh(&key, &notice.state(), now).then_some(notice)
+    }
+
+    /// Tamma moved work off `from` (whose health is given), an account whose issue, if any,
+    /// does not stop work ([`Tracker::moved_off`] tells the others). Only a move the person
+    /// would not otherwise hear about: ahead of a limit or after errors.
     pub(crate) fn switched(
         &self,
         from: &AccountHealth,
@@ -223,10 +255,7 @@ impl Tracker {
     ) -> Option<ProviderNotice> {
         // An account that only hides Tamma's tools still takes work: its notice never said
         // where work went, so a move away from it is told.
-        if !matches!(reason, "preemptive" | "error")
-            || !from.enabled
-            || from.issue.is_some_and(HealthIssue::blocks_work)
-        {
+        if !matches!(reason, "preemptive" | "error") || !from.enabled {
             return None;
         }
         let notice = ProviderNotice::Switched {
@@ -287,6 +316,16 @@ impl Tracker {
                 }
                 self.posted.insert((key, state), now);
             }
+            ProviderNotice::MovedOff { health, .. } => {
+                self.unposted.remove(&key);
+                self.unposted_notices
+                    .retain(|n| !(matches!(n, ProviderNotice::MovedOff { .. }) && key_of(n) == key));
+                if let Some(issue) = health.issue {
+                    self.announced
+                        .insert(key.clone(), issue.as_str().to_owned());
+                }
+                self.posted.insert((key, state), now);
+            }
             ProviderNotice::Back { .. } | ProviderNotice::ToolsVisible { .. } => {
                 self.unposted.remove(&key);
                 self.announced.remove(&key);
@@ -303,12 +342,22 @@ impl Tracker {
         }
     }
 
-    /// `notice` could not be posted: an issue or model-skipped notice is kept and retried
-    /// once the person has a chat; nothing is recorded as told.
+    /// `notice` could not be posted: an issue, moved-off or model-skipped notice is kept and
+    /// retried once the person has a chat; nothing is recorded as told.
     pub(crate) fn not_posted(&mut self, notice: &ProviderNotice) {
         match notice {
             ProviderNotice::Issue(_) => {
                 self.unposted.insert(key_of(notice));
+            }
+            ProviderNotice::MovedOff { .. } => {
+                // Only where the work went last is still true.
+                let key = key_of(notice);
+                self.unposted_notices.retain(|n| {
+                    !(matches!(n, ProviderNotice::MovedOff { .. }) && key_of(n) == key)
+                });
+                if self.unposted_notices.len() < 64 {
+                    self.unposted_notices.push(notice.clone());
+                }
             }
             ProviderNotice::RestrictionsSkipped { .. } => {
                 // Collapse the pending queue to the latest destination per account so rapid
@@ -555,12 +604,22 @@ fn decide(
             let h = hub.account_health(&id)?;
             tracker.observe(&h, switched_back, || last(&id), now)
         }
-        Signal::Switched { from, to, reason } => {
+        Signal::Switched {
+            from,
+            to,
+            model,
+            reason,
+        } => {
             let from = hub.account_health(&from)?;
             let to = hub.account_health(&to)?.account;
-            // The account that lost the work may have an issue of its own: that is the news.
+            let last_from = || last(&from.account.account_id);
+            if from.enabled && from.issue.is_some_and(HealthIssue::blocks_work) {
+                // Its issue is the news, with the account and model that really took the work.
+                return tracker.moved_off(&from, to, model, last_from, now);
+            }
+            // An issue that does not stop work (hidden tools) is told first.
             tracker
-                .observe(&from, false, || last(&from.account.account_id), now)
+                .observe(&from, false, last_from, now)
                 .or_else(|| tracker.switched(&from, to, &reason, now))
         }
         Signal::RestrictionsSkipped {
@@ -597,7 +656,7 @@ mod tests {
             issue,
             code: None,
             resets_at_ms: issue.map(|_| 1_000),
-            fallback: issue.map(|_| named("claude-msd")),
+            other_ready: issue.is_some(),
         }
     }
 
@@ -698,13 +757,13 @@ mod tests {
     }
 
     #[test]
-    fn an_issue_is_told_once_with_the_fallback_and_its_end_once() {
+    fn an_issue_is_told_once_and_its_end_once() {
         let mut t = Tracker::default();
         let out = health("kimi-code", Some(HealthIssue::Out));
         let Some(ProviderNotice::Issue(h)) = tell(&mut t, &out, false, none, 0) else {
             panic!("out is news");
         };
-        assert_eq!(h.fallback.unwrap().account_id, "claude-msd");
+        assert!(h.other_ready);
         // Repeated health checks: nothing new.
         for i in 1..10 {
             assert_eq!(tell(&mut t, &out, false, none, i * 60_000), None);
@@ -763,6 +822,15 @@ mod tests {
         let mut t = Tracker::default();
         let out = health("kimi-code", Some(HealthIssue::Out));
         assert_eq!(tell(&mut t, &out, false, || Some("out".into()), 0), None);
+        // An issue told with where its work moved is still that issue after a restart.
+        let mut t2 = Tracker::default();
+        t2.hydrate([(
+            "kimi-code".to_owned(),
+            "sign_in:moved:claude:sonnet".to_owned(),
+        )]);
+        let signed_out = health("kimi-code", Some(HealthIssue::SignIn));
+        assert_eq!(tell(&mut t2, &signed_out, false, none, 0), None);
+        assert_eq!(t2.to_recheck(), vec!["kimi-code".to_owned()]);
         // …and its end is still told.
         assert!(matches!(
             tell(&mut t, &health("kimi-code", None), false, none, 1),
@@ -777,7 +845,7 @@ mod tests {
     fn hidden_tools_are_told_once_and_their_return_is_told_as_such() {
         let mut t = Tracker::default();
         let hidden = AccountHealth {
-            fallback: None,
+            other_ready: false,
             resets_at_ms: None,
             ..health("opencode-work", Some(HealthIssue::ToolsHidden))
         };
@@ -817,7 +885,7 @@ mod tests {
     fn a_move_away_from_an_account_that_only_hides_tamma_tools_is_still_told() {
         let t = Tracker::default();
         let hidden = AccountHealth {
-            fallback: None,
+            other_ready: false,
             resets_at_ms: None,
             ..health("opencode-work", Some(HealthIssue::ToolsHidden))
         };
@@ -855,8 +923,48 @@ mod tests {
             switch(&mut t, &kimi, named("claude-msd"), "exhausted", 3),
             None
         );
+    }
+
+    #[test]
+    fn a_move_off_an_account_with_an_issue_is_told_once_per_destination() {
+        let mut t = Tracker::default();
         let out = health("kimi-code", Some(HealthIssue::Out));
-        assert_eq!(switch(&mut t, &out, named("claude-msd"), "error", 4), None);
+        // The issue was already told, without an account: where its work went is news.
+        tell(&mut t, &out, false, none, 0).expect("issue");
+        let to_sonnet = |t: &mut Tracker, model: &str, now| {
+            let n = t.moved_off(&out, named("claude"), model.into(), none, now)?;
+            t.record_posted(&n, now);
+            Some(n)
+        };
+        let n = to_sonnet(&mut t, "sonnet", 1).expect("the move is news");
+        assert_eq!(n.state(), "out:moved:claude:sonnet");
+        assert_eq!(to_sonnet(&mut t, "sonnet", 2), None);
+        assert!(to_sonnet(&mut t, "opus", 3).is_some());
+        // Still the same issue: no second issue notice, and its end is told.
+        assert_eq!(tell(&mut t, &out, false, none, 4), None);
+        assert!(matches!(
+            tell(&mut t, &health("kimi-code", None), false, none, 5),
+            Some(ProviderNotice::Back { .. })
+        ));
+    }
+
+    #[test]
+    fn an_unposted_move_waits_for_the_chat_and_keeps_only_the_latest() {
+        let mut t = Tracker::default();
+        let out = health("kimi-code", Some(HealthIssue::SignIn));
+        let first = t
+            .moved_off(&out, named("claude"), "sonnet".into(), none, 0)
+            .unwrap();
+        t.not_posted(&first);
+        let latest = t
+            .moved_off(&out, named("claude-2"), "sonnet".into(), none, 1)
+            .unwrap();
+        t.not_posted(&latest);
+        assert_eq!(t.take_unposted_notices(), vec![latest.clone()]);
+        t.not_posted(&latest);
+        t.record_posted(&latest, 2);
+        assert!(t.take_unposted_notices().is_empty());
+        assert_eq!(t.announced.get("kimi-code").map(String::as_str), Some("sign_in"));
     }
 
     #[test]
@@ -886,12 +994,13 @@ mod tests {
         assert_eq!(
             signals(&e(
                 ev::FAILOVER_SWITCHED,
-                json!({"from": "a", "to": "b", "kind": "preemptive"})
+                json!({"from": "a", "to": "b", "model": "sonnet", "kind": "preemptive"})
             )),
             vec![
                 Signal::Switched {
                     from: "a".into(),
                     to: "b".into(),
+                    model: "sonnet".into(),
                     reason: "preemptive".into()
                 },
                 Signal::Account {
@@ -1378,6 +1487,7 @@ mod tests {
             Signal::Switched {
                 from: "kimi-code".into(),
                 to: "claude".into(),
+                model: "sonnet".into(),
                 reason: "error".into(),
             },
         )

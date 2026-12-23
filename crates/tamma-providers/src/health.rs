@@ -137,9 +137,10 @@ pub struct AccountHealth {
     pub code: Option<String>,
     /// When an `out` account comes back, when known.
     pub resets_at_ms: Option<i64>,
-    /// The first ready account ranked after it, which takes its work meanwhile (only when
-    /// there is an issue; `None` when no ranked account is ready).
-    pub fallback: Option<NamedAccount>,
+    /// Another ranked account is ready to take its work (only for an issue that stops work).
+    /// Which one takes a turn depends on that turn's role and ranking, so it is not named
+    /// here: the chat names the account only once work really moved to it.
+    pub other_ready: bool,
 }
 
 #[cfg(test)]
