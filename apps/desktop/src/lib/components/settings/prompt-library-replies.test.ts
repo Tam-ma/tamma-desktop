@@ -66,6 +66,25 @@ describe("prompt library replies", () => {
     expect(screen.getByTestId("prompt-row")).toHaveAttribute("data-prompt", "release_engineer/project-action");
   });
 
+  it("shows an action that runs on its role's general prompt, and why", async () => {
+    const fallback = (action: string, reason: string) => ({
+      role: "architect", action, source: "builtin", body: "General rules for every action.",
+      builtin_body: "", stages: ["plan"], fallback: reason,
+    });
+    vi.spyOn(daemon, "call").mockResolvedValue({
+      prompts: [fallback("plan-work", "refused"), fallback("review-design", "downloading"), prompt],
+    });
+    render(PromptsPanel);
+    const notes = await screen.findAllByTestId("prompt-fallback");
+    expect(notes.map((n) => n.getAttribute("data-reason"))).toEqual(["refused", "downloading"]);
+    expect(notes[0]).toHaveTextContent("Using the general prompt for this role: this version of Tamma couldn't use");
+    expect(notes[1]).toHaveTextContent("hasn't downloaded yet");
+    // A prompt that answers itself has no such note.
+    const rows = screen.getAllByTestId("prompt-row");
+    const own = rows.find((r) => r.getAttribute("data-prompt") === "release_engineer/review-release");
+    expect(own?.querySelector("[data-testid=prompt-fallback]")).toBeNull();
+  });
+
   it("retains the draft if a save returns no usable prompt", async () => {
     vi.spyOn(daemon, "call").mockResolvedValueOnce({ prompts: [prompt] }).mockResolvedValue(null);
     render(PromptsPanel);

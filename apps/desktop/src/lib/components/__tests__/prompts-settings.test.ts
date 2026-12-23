@@ -166,9 +166,14 @@ describe("prompt library helpers", () => {
         { role: "tester", action: "write-tests", source: "project", body: "b", builtin_body: "a", user_override: false, project_override: true, front_matter: { variables: ["role"], maxTokens: 8192 }, stages: ["test"] },
         { role: "architect", action: "plan-system-design", source: "builtin", body: "a", stages: ["plan"] },
         { role: "x", action: "y", source: "elsewhere" },
+        { role: "architect", action: "plan-work", source: "builtin", body: "g", fallback: "refused" },
+        { role: "architect", action: "other", source: "builtin", body: "g", fallback: "unknown" },
       ],
     });
-    expect(lib.prompts).toHaveLength(2);
+    expect(lib.prompts).toHaveLength(4);
+    expect(lib.prompts[2]).toMatchObject({ action: "plan-work", fallback: "refused" });
+    expect(lib.prompts[3]?.fallback).toBeUndefined();
+    expect(lib.prompts[0]?.fallback).toBeUndefined();
     expect(lib.prompts[0]).toMatchObject({ source: "project", projectOverride: true, userOverride: false, frontMatter: { maxTokens: 8192 } });
     expect(lib.prompts[1]).toMatchObject({ projectOverride: false });
     expect(stageEntries(lib.prompts).map((p) => p.action)).toEqual(["plan-system-design", "write-tests"]);
