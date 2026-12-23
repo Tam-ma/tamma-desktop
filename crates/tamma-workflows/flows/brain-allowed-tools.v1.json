@@ -14,6 +14,10 @@
     "container_run_host",
     "data.read",
     "data_read",
+    "db.read.local",
+    "db.write.local",
+    "db_read_local",
+    "db_write_local",
     "deps.add",
     "deps.install",
     "deps_add",
@@ -1116,9 +1120,10 @@
       "action_id": "db.read.local",
       "aliases": [],
       "name": "db_read_local",
-      "reason": "external_mcp_unclassified",
-      "status": "no_tool_yet",
-      "tools": []
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
     },
     {
       "action_id": "db.read.production",
@@ -1148,9 +1153,10 @@
       "action_id": "db.write.local",
       "aliases": [],
       "name": "db_write_local",
-      "reason": "external_mcp_unclassified",
-      "status": "no_tool_yet",
-      "tools": []
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
     },
     {
       "action_id": "db.write.production",
@@ -4275,11 +4281,9 @@
     "db.migrate.local",
     "db.migrate.production",
     "db.migrate.shared",
-    "db.read.local",
     "db.read.production",
     "db.read.shared",
     "db.restore.scratch",
-    "db.write.local",
     "db.write.production",
     "db.write.shared",
     "db_drop_local",
@@ -4288,11 +4292,9 @@
     "db_migrate_local",
     "db_migrate_production",
     "db_migrate_shared",
-    "db_read_local",
     "db_read_production",
     "db_read_shared",
     "db_restore_scratch",
-    "db_write_local",
     "db_write_production",
     "db_write_shared",
     "deploy.dev",
