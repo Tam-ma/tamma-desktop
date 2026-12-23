@@ -4326,6 +4326,18 @@ fn a_run_missing_from_the_server_lists_goes_local_only_when_the_server_ended_it(
             ended.is_none(),
             "{ended:?}: {saved}"
         );
+        // And recorded, with the stable code of why and never the error's words.
+        let unasked = events(&h, "REQUIREMENTS.RUN.UNASKED");
+        assert_eq!(unasked.len(), usize::from(ended.is_none()), "{ended:?}");
+        for e in &unasked {
+            assert_eq!(e.payload["runId"], "req-expired");
+            assert!(e.payload["code"].is_string(), "{}", e.payload);
+            assert!(
+                !e.payload.to_string().contains("unreachable"),
+                "{}",
+                e.payload
+            );
+        }
     }
 }
 

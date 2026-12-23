@@ -1514,12 +1514,19 @@ impl Workflows {
             "could not ask Tamma AI whether a requirements run ended"
         );
         let now_ms = self.now_ms();
+        let code = e.stable_code().unwrap_or("unknown");
         self.tx(|tx| {
             tx.execute(
                 "UPDATE requirements_runs SET last_error = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
                 params![row.run_id, UNASKED, now_ms],
             )?;
-            Ok(())
+            // The run is kept as it is: what it shows now, and the stable code of why.
+            event(
+                tx,
+                "REQUIREMENTS.RUN.UNASKED",
+                row,
+                json!({"code": code}),
+            )
         })
     }
 
