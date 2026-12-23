@@ -2266,9 +2266,15 @@ async fn direct_driver_start_persists_the_directive_cursor_and_device_identity()
         Arc::new(Recorder::default()),
         Default::default(),
     );
-    let request =
-        serde_json::from_value(json!({"workflow_id":"feature.v1","issue":{"title":"fixture"}}))
-            .unwrap();
+    // Every start is v2 with a run context and its capabilities (`validate_start`).
+    let request = serde_json::from_value(json!({
+        "workflow_id": "feature.v1",
+        "issue": {"title": "fixture"},
+        "protocol_version": "v2",
+        "run_context": {"device_id": device.device_id(), "thread_id": "t-fixture", "origin": "issue"},
+        "capabilities": tamma_brain_client::protocol::START_CAPABILITIES,
+    }))
+    .unwrap();
     let (started, inserted) = driver.start(&request).await.unwrap();
     assert!(inserted);
     let row = store.run(&started.run_id).unwrap().unwrap();
