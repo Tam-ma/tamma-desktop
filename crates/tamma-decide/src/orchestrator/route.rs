@@ -8,10 +8,9 @@
 //!   files with a reason the agent can act on ([`RouteRule::ReadOnlyStep`]).
 //! - **Unclear** asks go to the Orchestrator's model ([`RouteRule::Unclear`], [`RouteTo::Judge`]):
 //!   the rules escalated them only because they could not read the act, not by policy.
-//!   That is a tool the harness does not have, a program the command map does not know, a
-//!   shell command the engine could not take apart or reduce (`unknown`, `shell.opaque`, level
-//!   101), or a level above
-//!   the dial that comes only from parts the rules could not read (a file written then read or
+//!   That is a tool the harness does not have, a shell command the engine could not take
+//!   apart or reduce (`unknown`, `shell.opaque`, level 101) whose programs the command map
+//!   lists, or a level above the dial that comes only from parts the rules could not read (a file written then read or
 //!   run, or a structural disqualifier such as `$(…)` naming the files a program reads, which
 //!   the rules place at `fs.read.outside`), in a step that may edit or in a read-only one (the
 //!   read-only step's own guard is classed by the judge from the actions the model names). The
@@ -44,6 +43,10 @@
 //!   policy or scope guard holds it too. The engine decides by the levels of the actions the
 //!   model names (`mcp.read.unverified`, `mcp.write.unverified`, ...).
 //! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]).
+//! - A shell call that runs a program the command map does not list (`ACTION.MISSING`), as a
+//!   part or inside a structure the engine could not read, goes to the person as always-ask,
+//!   with no model call: only the map says what a program does, and the model's word that an
+//!   unlisted program stays on this computer is never enough (supervisor's rule for #1100).
 //! - A shell call that changes the user or the privileges anywhere (`sudo`, `doas`, `su`,
 //!   `pkexec`, `runas`, `run0`, `chroot`, ...; supervisor's ruling) is held by the rules at
 //!   every dial, and goes to the person as a guard, with no model call
@@ -156,7 +159,7 @@ fn route_by_rules(ask: &Ask<'_>) -> Routing {
     // Unclear to the rules: the model maps it, unless the engine reads a command in it above
     // the dial itself.
     let unclear = || {
-        if known_escalation(ask) {
+        if known_escalation(ask) || runs_unlisted_program(ask) {
             routing(RouteTo::Person, RouteRule::AlwaysAsk, None)
         } else if ask.policy.held_beyond_reading() || read_only_write(ask) {
             // A policy or scope guard holds it too, or a read-only step's line writes the
@@ -325,6 +328,45 @@ fn read_parts_within_dial(ask: &Ask<'_>) -> bool {
 fn only_unread_parts_reach(ask: &Ask<'_>) -> bool {
     let mut parts = ask.rules.shape.iter().flat_map(|s| s.parts.iter());
     parts.any(|p| unread(p) && p.level >= ask.level) && read_parts_within_dial(ask)
+}
+
+/// Whether a shell call runs a program the command map does not list (`ACTION.MISSING`), as a
+/// part the rules read or as a command inside a structure they could not (`eval`, a `case`,
+/// behind a wrapper). Only the command map says what a program does; the model's reading of an
+/// unlisted one (a deploy named a local run, or a read) is never enough to run it, so the
+/// person answers, and the model is not asked (supervisor's rule for #1100: an unlisted
+/// program just asks). Their answer is remembered for the command as written
+/// ([`crate::approval_memory`]).
+fn runs_unlisted_program(ask: &Ask<'_>) -> bool {
+    if !ask.shell {
+        return false;
+    }
+    fn unlisted<'a>(mut parts: impl Iterator<Item = &'a PartDecision>) -> bool {
+        parts.any(|p| p.reason == ACTION_MISSING)
+    }
+    if unlisted(ask.rules.shape.iter().flat_map(|s| s.parts.iter())) {
+        return true;
+    }
+    segments(ask.input)
+        .into_iter()
+        .flat_map(|seg| match seg {
+            Segment::Runs(commands) => commands,
+            Segment::Hidden => Vec::new(),
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .iter()
+        .any(|command| {
+            // The command, and its program word alone: a command the engine cannot read on its
+            // own (`frobnicate a >&2 <&0` once the split drops its quotes) still names its
+            // program.
+            let program = command.split_whitespace().next().unwrap_or_default();
+            [command.as_str(), program].iter().any(|c| {
+                let audit = ask
+                    .policy
+                    .decide("Bash", &serde_json::json!({ "command": c }), false);
+                unlisted(audit.shape.iter().flat_map(|s| s.parts.iter()))
+            })
+        })
 }
 
 /// Whether a shell call the engine could not read whole has a command in it, between its

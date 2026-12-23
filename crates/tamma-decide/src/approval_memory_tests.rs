@@ -478,6 +478,7 @@ fn memory_answers_only_an_ask_above_the_dial() {
         (ReasonCode::NoLegalChoice, NotRememberable::GuardNeedsPerson),
         (ReasonCode::AlwaysHuman, NotRememberable::AlwaysAsk),
         (ReasonCode::UnknownAction, NotRememberable::UnknownAction),
+        // Held for an unlisted program, but no part names one: nothing to pin.
         (ReasonCode::ActionMissing, NotRememberable::ActionMissing),
     ] {
         assert_eq!(
@@ -629,4 +630,44 @@ fn the_action_level_and_each_part_level_are_in_the_key() {
     let mut part_rose = shell();
     part_rose.action.parts[1].level = 30;
     assert_ne!(ok(&part_rose).key, ok(&shell()).key);
+}
+
+/// Review of #1100 (supervisor's rule 1): the person's answer for a program the command map
+/// does not list is remembered for that command as written, never for the program. `acme-cloud
+/// status` and `acme-cloud push` share a shape (`acme-cloud <1 arg>`), but not a key; the same
+/// words keep theirs, and the shape shown holds no value.
+#[test]
+fn an_unlisted_programs_answer_is_kept_for_its_words_only() {
+    let unlisted = |words: &[&str], options: &[&str]| {
+        let mut p = part("acme-cloud", None, options, &[], "shell.run");
+        p.reason = crate::matrix::ACTION_MISSING.into();
+        p.arg_kinds = options
+            .iter()
+            .map(|_| "option")
+            .chain(words.iter().map(|_| "positional"))
+            .map(str::to_owned)
+            .collect();
+        p.positionals = words.iter().map(|w| (*w).to_owned()).collect();
+        let mut req = request(
+            ActionEntry::known("shell.run", "Run a command", 85),
+            vec![p],
+        );
+        req.action.primary = req
+            .action
+            .primary
+            .clone()
+            .with_force_human(true, Some(DecisionReason::new(ReasonCode::ActionMissing)));
+        req
+    };
+    let status = unlisted(&["status"], &[]);
+    assert_eq!(rules_reason(&status), ReasonCode::ActionMissing);
+    let key = ok(&status);
+    assert_eq!(key, ok(&unlisted(&["status"], &[])));
+    assert_ne!(key.key, ok(&unlisted(&["push"], &[])).key);
+    assert_ne!(key.key, ok(&unlisted(&["status"], &["--all"])).key);
+    assert_eq!(key.shape, "acme-cloud <1 arg>");
+    // Held for an unlisted program, with no part that names one: nothing to pin.
+    let mut bare = unlisted(&["status"], &[]);
+    bare.action.parts[0].reason = "rule".into();
+    assert_eq!(refused_because(&bare), NotRememberable::ActionMissing);
 }

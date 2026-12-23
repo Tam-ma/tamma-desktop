@@ -77,7 +77,8 @@ pub enum NotRememberable {
     AlwaysAsk,
     /// An action Tamma does not know (`unknown`, `tool:unknown`, `mcp.unclassified`, no level).
     UnknownAction,
-    /// A program or subcommand the command map does not know (`ACTION.MISSING`).
+    /// The rules held it for a program the command map does not know (`ACTION.MISSING`), but
+    /// no part names that program, so no key can pin its words ([`shape_key`]).
     ActionMissing,
     /// A part was raised above its program's usual action (`raised_by`).
     RaisedBy,
@@ -145,8 +146,10 @@ pub struct ShapeKey {
 }
 
 /// Whether memory may answer an ask the deterministic rules escalated with `reason`: only one
-/// that is above the dial, or a read-only step's out-of-scope command. The rules' always-ask and
-/// guard reasons come first and memory never overrides them.
+/// that is above the dial, a read-only step's out-of-scope command, or a program the command
+/// map does not list (`ACTION.MISSING`), which the person answers for the command as written
+/// ([`shape_key`] pins its words). The rules' always-ask and guard reasons come first and memory
+/// never overrides them.
 ///
 /// The rules check unknown actions, level 101, scope guards and policies that name the person
 /// before the dial, so `exceeds_dial` means none of them applied.
@@ -159,6 +162,18 @@ pub fn escalation_is_rememberable(
         ReasonCode::OutOfScope if req.action.primary.read_only_turn => Ok(()),
         ReasonCode::AlwaysHuman => Err(NotRememberable::AlwaysAsk),
         ReasonCode::UnknownAction => Err(NotRememberable::UnknownAction),
+        // Nothing else holds it: an environment floor (`effect:env.*`: a database or cluster
+        // the command names) or any other entry beside the program is the person's each time.
+        ReasonCode::ActionMissing
+            if req.action.additional.is_empty()
+                && req
+                    .action
+                    .parts
+                    .iter()
+                    .any(|p| p.reason == crate::matrix::ACTION_MISSING) =>
+        {
+            Ok(())
+        }
         ReasonCode::ActionMissing => Err(NotRememberable::ActionMissing),
         _ => Err(NotRememberable::GuardNeedsPerson),
     }
@@ -305,7 +320,7 @@ pub fn shape_key(
     // The same normalised shape the audits group by (`matrix::shape_key`), with the levels it
     // leaves out: an action whose level rises must not match a decision made before.
     let levels: Vec<u8> = req.action.parts.iter().map(|p| p.level).collect();
-    let canonical = serde_json::json!({
+    let mut canonical = serde_json::json!({
         "v": KEY_VERSION,
         "action": primary.action_id,
         "level": primary.level,
@@ -315,6 +330,22 @@ pub fn shape_key(
         "shape": crate::matrix::shape_key(&primary.action_id, &req.action.parts),
         "part_levels": levels,
     });
+    // A program the command map does not list has no form to say which of its words matter:
+    // `acme-cloud status` and `acme-cloud push` share a shape. Its words are pinned as written
+    // (the shape already orders them and names its options), so a yes to one command never
+    // answers another of the same program. Only the digest holds them; the shape shown stays
+    // value-free. Keys with no such part are as before.
+    let unlisted = req
+        .action
+        .parts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.reason == crate::matrix::ACTION_MISSING)
+        .map(|(i, p)| serde_json::json!([i, p.positionals]))
+        .collect::<Vec<_>>();
+    if !unlisted.is_empty() {
+        canonical["unlisted_words"] = serde_json::Value::Array(unlisted);
+    }
     let digest = Sha256::digest(canonical.to_string().as_bytes());
     Ok(ShapeKey {
         key: format!("v{KEY_VERSION}:{}", hex::encode(digest)),

@@ -2,22 +2,25 @@
 schema: 1
 kind: pr
 pr: 1100
-title: A model's list never makes an unread program a local run
+title: An unlisted program just asks; everyday runs never do
 date: 2026-12-23
 session: 1727747e-b904-47ba-ab4f-299dcb8578fe
 agent: claude
 ---
 
 ## What happened
-- The Orchestrator's model maps shell parts the rules could not read. Its list could name `shell.run.local` (40) for a program the command map does not list (`flyctl deploy`), and the engine ran it within the dial, in read-only and editing steps alike. Red tests reproduced this end to end through the router, and in `map_reply`.
-- `map_list` now holds from the model any program run only the rules name. That covers command-map execute actions and, in a shell call, any execute action below the rules' level for an unknown program (`shell.run`, read from the matrix), except where a `cd` back to an unknown folder means the rules read every word.
-- Fourteen cloud and deploy CLIs now classify as remote actions instead of ACTION.MISSING: deploys and applies as `deploy.production` or `infra.destroy`, and every other form as the new `cloud.cli` (90).
+- The Orchestrator's model maps calls the rules could not read. For a program the command map does not list (`flyctl deploy`, `acme-cloud push --all`), its list could name `shell.run.local` or a plain read, and the engine ran it within the dial, in read-only and editing steps alike.
+- The router now sends a shell call that runs an unlisted program (as a part, inside `eval`/`case`/`xargs`, or behind a launcher) to the person as always-ask, with no model call. In a workflow step that is the Orchestrator's hold, asked in the main chat, never a card in the agent's chat.
+- The person's answer is kept for the command as written: the memory key pins the unlisted program's words, so a yes to `acme-cloud status` never runs `acme-cloud push --all`. The shell half of Layer 3 (the model's remembered reads of an unlisted program) could no longer be reached and was removed; the MCP half stays.
+- The judge holds every program run the model names in a shell call, and every local run but `test.run` for another tool.
+- Runner forms joined the command map (`yarn/pnpm/bun dev`, `vite`, `vitest`, `jest`, `python -m http.server`, `dotnet run|test|build`, `./gradlew`, `swift`, `xcodebuild`, `docker compose up`, `uvicorn`, `flask run`, `rails s`, `wrangler/vercel/netlify dev`, `heroku local`), and the matcher reads launchers that never download (`npx --no`, `pnpm exec`, `yarn exec`) and output-only flags before a subcommand (`cargo -q test`, `pnpm -s dev`). A route table checks that about 45 everyday commands run at the default dial with no question and no model call.
 
 ## What we learned
-- A named action that carries no targets (execute, where=in) is the model vouching for the program itself. The judge's checks only class paths and hosts, so such an action must come from the rules, never the list.
-- The rules' own read-only answer was already closed to unread parts: `scope_kind` needs `shell_stays_in_folder`. A rules-read `node server.js` still runs at the default dial without edit tools (owner's rule: running and testing apps never asks).
-- Matrix `Bash(...)` rules are raise-only (≥ 85). A catch-all `Bash(tool:*)` would raise a command-map form of the same tool (`wrangler --version`), so for such a tool, list its remote subcommands instead.
+- A run action with no targets is the model vouching for the program. The judge only classes paths and hosts, so the program has to come from the rules.
+- Adding a form to a program with no subcommand (`firebase emulators:start` as a positional) turns every other use of it (`firebase deploy`) from ACTION.MISSING (always asks) into `map.*` at 85, which a high dial runs. Such forms wait for that program's remote subcommands to be classed (the cloud CLI PR).
+- `npx CMD` may download a package and run it. Peeling it made `npx evil-pkg` drop from 101 to 85; only launchers that never download are peeled.
+- A command the engine cannot parse alone (`frobnicate a >&2 <&0` once quotes are dropped) still names its program, so check the program word by itself as well.
 
 ## Keep doing
-- Write the end-to-end route test with a fake judge first. It shows what the person sees, not only what `map_reply` returns.
-- Read the floor level from the matrix (the shell fallback), never a number in code.
+- Write the route test through the real router with a fake judge first, and give each case a run of its own (a registry holds only so many live turns).
+- Before listing a new program, probe its other subcommands against the old map, and run the hook-command tests whenever the matcher's wrappers change.

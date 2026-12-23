@@ -8,10 +8,39 @@
 //!   model, never straight to the person. The engine decides by the levels of the actions the
 //!   model names, and the model's read is remembered for the tool: the next call of it is
 //!   answered with no model call.
-use super::gridcalc_v0154_orchestrator_tests::Kept;
 use super::judged_tests::FakeJudge;
 use super::*;
-use tamma_decide::approval_memory::ApprovalMemory;
+use tamma_decide::approval_memory::{
+    ApprovalMemory, ApprovalMemorySource, MemoryDecision, MemorySource, NewMemory, Remembered,
+};
+
+/// One project's remembered decisions, in memory.
+#[derive(Debug, Default)]
+struct Kept {
+    rows: Mutex<Vec<(String, MemorySource, MemoryDecision)>>,
+}
+
+impl ApprovalMemorySource for Kept {
+    fn lookup(&self, key: &str, sources: &[MemorySource]) -> Option<Remembered> {
+        let rows = self.rows.lock().unwrap();
+        sources.iter().find_map(|s| {
+            rows.iter()
+                .enumerate()
+                .find(|(_, (k, src, _))| k == key && src == s)
+                .map(|(i, (_, source, decision))| Remembered {
+                    entry_id: format!("am-{i}"),
+                    decision: *decision,
+                    source: *source,
+                })
+        })
+    }
+
+    fn remember(&self, e: &NewMemory<'_>) -> Option<String> {
+        let mut rows = self.rows.lock().unwrap();
+        rows.push((e.key.key.clone(), e.source, e.decision));
+        Some(format!("am-{}", rows.len() - 1))
+    }
+}
 
 /// The model's list for a call to an MCP tool that only reads.
 const READS: &str =

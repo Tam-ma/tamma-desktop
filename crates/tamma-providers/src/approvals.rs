@@ -1778,154 +1778,24 @@ impl ReadPolicy {
         Ok(key)
     }
 
-    /// The shape under which the Orchestrator remembers its model's allow of an unclear shell
-    /// call (Layer 3), so the next call of the same shape is answered with no model call
+    /// The shape under which the Orchestrator remembers its model's allow of an unclear call
+    /// (Layer 3), so the next call of the same shape is answered with no model call
     /// ([`crate::orchestrator_judge::replay`]). `None` for a call that may not be remembered.
     ///
-    /// Only one command, with no shell operator, redirect, substitution, variable, wildcard or
-    /// escape, whose one part is a program the command map does not know (`ACTION.MISSING`) and
-    /// nothing else holds: not always-ask, refused, forced to the person for another reason,
-    /// held by a hard guard (extra grants, a changed check, a change of user) or by any guard
-    /// besides its being unread, run in the run's own folder, and nothing
-    /// [`tamma_decide::approval_memory::shape_key`] refuses (a path out of the project, a host,
-    /// inline code, a wildcard or folder argument, an option it could not read, a prefix).
-    ///
-    /// The key is not the lossy shape the person's memory groups by: it pins every word in its
-    /// place, the program, each option as written (`--mode=check`, `-1`) and each other word
-    /// (`lint`, `deploy`), except a word that names a file or folder already in the run (it has
-    /// a `/` or a `.`), which stands as `<path>`. Those paths are classed again on every replay.
-    /// It also names the dial, whether the step may edit, and the read actions the model named
-    /// ([`JUDGE_MEMORY_ACTIONS`]): only a read is ever remembered. The stored key is a digest; the
-    /// shape shown in Settings is the value-free one.
+    /// Only a tool on an MCP server the action map does not know ([`Self::mcp_judge_shape`]). A
+    /// shell call's unread program is never the model's to answer: a program the command map
+    /// does not list goes to the person, whose answer is remembered for the command as written
+    /// ([`Self::memory_key`]).
     pub(crate) fn judge_shape(
         &self,
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Option<JudgeShape> {
         let canonical = crate::tool_actions::canonical(req);
-        if canonical.tool_name.starts_with("mcp__") {
-            return self.mcp_judge_shape(root, req, &canonical);
-        }
-        if !matches!(canonical.tool_name.as_str(), "Bash" | "shell")
-            || crate::orchestrator_route::elevates(req)
-            || self.held_by_hard_guard(root, req)
-            || self.held_beyond_reading(root, req)
-        {
+        if !canonical.tool_name.starts_with("mcp__") {
             return None;
         }
-        let root = tamma_core::paths::canonicalize(root?).ok()?;
-        // The run's own folder only: no other key names where it runs.
-        if let Some(cwd) = canonical.input.get("cwd").filter(|v| !v.is_null()) {
-            let here = cwd
-                .as_str()
-                .and_then(|c| tamma_core::paths::canonicalize(root.join(c)).ok());
-            if here.as_deref() != Some(root.as_path()) {
-                return None;
-            }
-        }
-        let command = canonical.input["command"].as_str()?;
-        if command.len() > 1024
-            || command.contains([
-                '|', ';', '&', '<', '>', '(', ')', '$', '`', '\\', '\n', '\r', '*', '?', '[', ']',
-                '{', '}', '~', '#', '!',
-            ])
-        {
-            return None;
-        }
-        let parts = tamma_decide::matrix::shell_parts(command, Some(&root), &self.shell_env())?;
-        let [part] = parts.as_slice() else {
-            return None;
-        };
-        let words = shlex::split(command)?;
-        if part.redirects || part.dynamic.iter().any(|d| *d) || part.argv != words {
-            return None;
-        }
-        let program = words.first()?;
-        if words.len() > 64 || program.contains(['/', '=']) || program.starts_with('-') {
-            return None;
-        }
-        let decision_req = self.classify_decision("", "", Some(&root), &canonical);
-        let action = &decision_req.action;
-        let [read] = action.parts.as_slice() else {
-            return None;
-        };
-        if read.reason != tamma_decide::matrix::ACTION_MISSING
-            || read.level >= tamma_decide::decision::ALWAYS_HUMAN
-            || read.action_id == UNKNOWN_ACTION
-            || read.action_id == SHELL_OPAQUE
-            || read.raised_by.is_some()
-            || read.command != *program
-        {
-            return None;
-        }
-        // The map's own `ACTION.MISSING` forces the person on the primary entry: that is the
-        // call being unread, which the model mapped. Any other forced person holds it.
-        let held = |e: &ActionEntry| {
-            let forced = e.force_human
-                && e.force_reason.as_ref().map(DecisionReason::code)
-                    != Some(tamma_decide::decision::ReasonCode::ActionMissing);
-            e.refused || e.is_unknown() || e.is_always_human() || forced
-        };
-        if held(&action.primary)
-            || action.additional.iter().any(held)
-            || action
-                .primary
-                .level
-                .is_none_or(|l| l >= tamma_decide::decision::ALWAYS_HUMAN)
-        {
-            return None;
-        }
-        let shown = tamma_decide::approval_memory::shape_key(
-            &decision_req,
-            tamma_decide::approval_memory::CwdClass::Run,
-            "",
-        )
-        .ok()?;
-        let mut paths = Vec::new();
-        let pinned = words
-            .iter()
-            .enumerate()
-            .map(|(i, w)| {
-                let path_like = i > 0
-                    && !w.starts_with('-')
-                    && w.contains(['/', '.'])
-                    && !w.starts_with('/')
-                    && !w.split('/').any(|c| c == "..")
-                    && std::fs::symlink_metadata(root.join(w)).is_ok();
-                if path_like {
-                    if !paths.contains(w) {
-                        paths.push(w.clone());
-                    }
-                    "\u{0}path".to_owned()
-                } else {
-                    w.clone()
-                }
-            })
-            .collect::<Vec<_>>();
-        let keys = JUDGE_MEMORY_ACTIONS
-            .iter()
-            .map(|actions| {
-                let canonical = serde_json::json!({
-                    "v": 1,
-                    "dial": self.dial,
-                    "edits": self.worktree_edits,
-                    "actions": actions,
-                    "words": pinned,
-                });
-                let digest =
-                    <sha2::Sha256 as sha2::Digest>::digest(canonical.to_string().as_bytes());
-                tamma_decide::approval_memory::ShapeKey {
-                    key: format!("judge:v1:{}", hex::encode(digest)),
-                    shape: format!("{} (mapped by the Orchestrator)", shown.shape),
-                    action_id: shown.action_id.clone(),
-                }
-            })
-            .collect();
-        Some(JudgeShape {
-            paths,
-            keys,
-            sets: JUDGE_MEMORY_ACTIONS,
-        })
+        self.mcp_judge_shape(root, req, &canonical)
     }
 
     /// [`Self::judge_shape`] of a call to a tool on an MCP server the action map does not know
@@ -1990,7 +1860,6 @@ impl ReadPolicy {
             })
             .collect();
         Some(JudgeShape {
-            paths: Vec::new(),
             keys,
             sets: JUDGE_MEMORY_MCP_ACTIONS,
         })
@@ -6069,11 +5938,6 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
     Some(false)
 }
 
-/// The read actions a judge's allow may be remembered for (Layer 3), as sets the model's list
-/// names: nothing that writes, deletes, runs a program, reaches a host or costs money.
-pub(crate) const JUDGE_MEMORY_ACTIONS: &[&[&str]] =
-    &[&["fs.read"], &["git.read"], &["fs.read", "git.read"]];
-
 /// Argument names that carry an operation, a query or code: a call to an MCP tool with any of
 /// them (at any depth) is never answered from memory ([`mcp_argument_shape`]).
 const MCP_OPERATION_ARGUMENTS: &[&str] = &[
@@ -6254,10 +6118,9 @@ pub(crate) fn proxied_tool_info(request_id: &str) -> Option<serde_json::Value> {
 pub(crate) const JUDGE_MEMORY_MCP_ACTIONS: &[&[&str]] = &[&["mcp.read.unverified"]];
 
 /// A call's Layer-3 shape ([`ReadPolicy::judge_shape`]): its keys, one for each set of read
-/// actions in [`JUDGE_MEMORY_ACTIONS`], and the run's files it names, in order.
+/// actions in [`JUDGE_MEMORY_MCP_ACTIONS`].
 #[derive(Debug, Clone)]
 pub(crate) struct JudgeShape {
-    pub paths: Vec<String>,
     keys: Vec<tamma_decide::approval_memory::ShapeKey>,
     /// The read sets `keys` stand for, in order.
     sets: &'static [&'static [&'static str]],
@@ -10929,9 +10792,13 @@ fn v2_shell_decides_live_part_by_part() {
             .map(|k| k.key)
     );
     assert!(p75.memory_key_of(Some(root.path()), &net_wide).is_err());
-    assert!(p75
-        .memory_key_of(Some(root.path()), &bash("frobnicate --all"))
-        .is_err());
+    // A program the command map does not list is kept for its words, never for the program.
+    let unlisted = |c: &str| {
+        p75.memory_key_of(Some(root.path()), &bash(c))
+            .expect("rememberable")
+            .key
+    };
+    assert_ne!(unlisted("frobnicate --all"), unlisted("frobnicate --none"));
     assert!(p75.memory_key_of(Some(root.path()), &bash("ls")).is_ok());
     let mut net = bash("ls");
     net.input["networkApprovalContext"] = json!({"host": "example.com"});

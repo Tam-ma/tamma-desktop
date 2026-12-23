@@ -4388,10 +4388,135 @@ struct StrippedCommand {
     stripped_wrapper: bool,
     chdir_override: Option<String>,
     repeated_chdir: bool,
-    /// `npm exec --offline -- CMD …` was taken off: `CMD` may be a binary of the project's own
-    /// `node_modules/.bin`, so the command runs code the run may have written
-    /// ([`npm_exec_offline_args`]).
+    /// A package manager's launcher that never downloads was taken off (`npm exec --offline --
+    /// CMD …`, `npx --no CMD`, `pnpm exec CMD`, `yarn exec CMD`): `CMD` may be a binary of the
+    /// project's own `node_modules/.bin`, so the command runs code the run may have written
+    /// ([`launcher_args`]).
     npm_exec: bool,
+}
+
+/// A program, its output flags with no value, and those with one of a fixed list of values.
+type OutputFlags = (&'static str, &'static [&'static str], &'static [ValuedFlag]);
+
+/// A flag and the values it may take.
+type ValuedFlag = (&'static str, &'static [&'static str]);
+
+/// The flags a build or package tool takes before its subcommand that change only what it
+/// prints (`cargo -q test`, `npm --silent test`, `pnpm -s dev`): `(program, plain, valued)`,
+/// a valued flag's value one of a fixed list. None of them chooses what runs, where, or against
+/// which host (`docker -H`, `docker --context`, `pnpm --dir`, `go -C` are not here, and stay
+/// as written).
+const OUTPUT_FLAGS: &[OutputFlags] = &[
+    (
+        "cargo",
+        &["-q", "--quiet", "-v", "-vv", "--verbose"],
+        &[("--color", &["auto", "always", "never"])],
+    ),
+    (
+        "npm",
+        &["-s", "--silent", "-q", "--quiet", "-d", "--verbose"],
+        &[(
+            "--loglevel",
+            &[
+                "silent", "error", "warn", "notice", "http", "info", "verbose", "silly",
+            ],
+        )],
+    ),
+    (
+        "pnpm",
+        &["-s", "--silent"],
+        &[(
+            "--reporter",
+            &["silent", "default", "append-only", "ndjson"],
+        )],
+    ),
+    ("yarn", &["-s", "--silent", "--verbose"], &[]),
+    ("bun", &["--silent"], &[]),
+    (
+        "docker",
+        &[],
+        &[("--log-level", &["debug", "info", "warn", "error", "fatal"])],
+    ),
+];
+
+/// `argv` with the [`OUTPUT_FLAGS`] right after a trusted program taken off, so the command
+/// map reads its subcommand (`cargo -q test` as `cargo test`). Any other word ends them.
+fn drop_output_flags(mut argv: Vec<String>) -> Vec<String> {
+    let Some(word) = argv.first().filter(|w| is_trusted_command_path(w)) else {
+        return argv;
+    };
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let Some((_, plain, valued)) = OUTPUT_FLAGS.iter().find(|(p, _, _)| *p == base) else {
+        return argv;
+    };
+    let mut end = 1;
+    while let Some(flag) = argv.get(end) {
+        if plain.contains(&flag.as_str()) {
+            end += 1;
+            continue;
+        }
+        let value_ok = |name: &str, value: &str| {
+            valued
+                .iter()
+                .any(|(n, values)| *n == name && values.contains(&value))
+        };
+        if let Some((name, value)) = flag.split_once('=') {
+            if value_ok(name, value) {
+                end += 1;
+                continue;
+            }
+        } else if argv.get(end + 1).is_some_and(|v| value_ok(flag, v)) {
+            end += 2;
+            continue;
+        }
+        break;
+    }
+    argv.drain(1..end);
+    argv
+}
+
+/// Where the command a package manager's launcher at `argv[at]` runs starts, for a launcher
+/// that never downloads: `npx --no CMD` (or `--no-install`, `--offline`), `pnpm exec CMD`,
+/// `yarn exec CMD`, each with only the launcher's quiet flags besides, or `npm exec --offline
+/// -- CMD` ([`npm_exec_offline_args`]). Each runs the project's own binary (or `PATH`'s).
+/// A launcher that may fetch a package and run it (`npx CMD`, `npx -y`, `bunx`, `bun x`,
+/// `pnpm dlx`, `yarn dlx`), or any other launcher option (`--package`, `-c`, `--call`, a config
+/// such as `--registry`), is not read: the launcher stays as written (an opaque wrapper, or a
+/// program the map does not list). `CMD` is then classified as the program it names, never
+/// below a local run, and only inside a verified sandbox.
+fn launcher_args(argv: &[String], at: usize) -> Option<usize> {
+    let word = argv.get(at)?;
+    if !is_trusted_command_path(word) {
+        return None;
+    }
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let (skip, flags): (usize, &[&str]) = match (base, argv.get(at + 1).map(String::as_str)) {
+        ("npm", _) => return npm_exec_offline_args(argv, at),
+        ("npx", _) => (
+            1,
+            &[
+                "--no",
+                "--no-install",
+                "--offline",
+                "-q",
+                "--quiet",
+                "--silent",
+                "-s",
+            ],
+        ),
+        ("pnpm", Some("exec")) => (2, &["--silent", "-s"]),
+        ("yarn", Some("exec")) => (2, &["-q", "--quiet"]),
+        _ => return None,
+    };
+    let mut i = at + skip;
+    let mut no_download = skip == 2;
+    while let Some(flag) = argv.get(i).filter(|w| flags.contains(&w.as_str())) {
+        no_download |= matches!(flag.as_str(), "--no" | "--no-install" | "--offline");
+        i += 1;
+    }
+    argv.get(i)
+        .filter(|cmd| no_download && !cmd.starts_with('-') && !cmd.contains('@'))
+        .map(|_| i)
 }
 
 /// Where the command of `npm exec --offline [-q|--no] -- CMD …` starts, after `argv[at] ==
@@ -4787,17 +4912,15 @@ fn strip_wrappers_argv(
         }
         let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
 
-        // `npm exec --offline -- CMD …` runs `CMD` as written (from the project's
-        // `node_modules/.bin` first): the command is `CMD`, floored where it is classified.
-        // Only a trusted `npm` (by name, or in a system bin folder): `./npm` or a copy in the
+        // A package manager's launcher that never downloads (`npm exec --offline -- CMD …`,
+        // `npx --no CMD`, `pnpm exec CMD`) runs `CMD` as written: the command is `CMD`, floored where it is classified.
+        // Only a trusted launcher (by name, or in a system bin folder): `./npm` or a copy in the
         // scratch folder is a program of its own, which `untrusted_command_path` judges.
-        if base == "npm" && is_trusted_command_path(word) {
-            if let Some(at) = npm_exec_offline_args(&argv, i) {
-                npm_exec = true;
-                stripped_wrapper = true;
-                i = at;
-                continue;
-            }
+        if let Some(at) = launcher_args(&argv, i) {
+            npm_exec = true;
+            stripped_wrapper = true;
+            i = at;
+            continue;
         }
 
         // `su -c "<cmd>"` (or `su -lc`, `su -ec`, etc.)
@@ -5056,7 +5179,7 @@ fn strip_wrappers_argv(
     }
 
     let rest = if i < argv.len() {
-        argv[i..].to_vec()
+        drop_output_flags(argv[i..].to_vec())
     } else {
         Vec::new()
     };
@@ -15646,8 +15769,11 @@ fn classify_bash_segment_inner(
     // Structural rule A2: command words containing `/` or `\` outside trusted system bin dirs
     // (`./ls`, `src/ls`, `/tmp/ls`, `bin/rg`, `./git`) floor at `shell.run` (85) unless they are
     // an explicitly confirmed project test/preview command.
+    // `./gradlew` is the project's Gradle wrapper: a script of the run's, as `node x.js` runs
+    // one, read by its own forms (`gradlew.tasks`).
     let untrusted_command_path = !raw_argv0_full.is_empty()
         && !is_trusted_command_path(raw_argv0_full)
+        && raw_argv0_full != "./gradlew"
         && !is_confirmed_project_command;
 
     let raw_cmd0 = stripped
@@ -16082,7 +16208,7 @@ fn classify_bash_segment_inner(
         || peeled_git_unsafe
         || git_remote_disqualified
         || stripped.saw_nohup
-        // `npm exec` may run a binary of the project's own: only inside a verified sandbox.
+        // A launcher runs a binary of the project's own: only inside a verified sandbox.
         || (stripped.npm_exec && !eff_ctx.sandbox_verified);
 
     // H6: the secret scan reads every `curl`/`wget` part: where it goes, what it sends that
@@ -16327,8 +16453,8 @@ fn classify_bash_segment_inner(
     {
         consider(env_cls);
     }
-    // `npm exec --offline -- CMD` may run a binary of the project's own `node_modules/.bin`
-    // whatever `CMD` is named: the run's own code, so never less than a local run.
+    // A launcher runs a binary of the project's own `node_modules/.bin` whatever `CMD` is
+    // named: never less than a local run.
     if stripped.npm_exec {
         if let Some(act) = matrix.action_by_id("shell.run.local") {
             consider(build_classification(

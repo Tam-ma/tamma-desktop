@@ -395,9 +395,6 @@ fn map_list(ask: &Ask<'_>, list: &ActionList, listings_covered: bool) -> Result<
     }
     let matrix = shipped_matrix();
     let dial = ask.rules.dial;
-    // The rules' own level for a program they do not know (`shell.run`, the shell fallback):
-    // the least a part they could not read runs at ([`unread_run_floor`]).
-    let unread_run = unread_run_floor();
     // Each path is also classed as a write to it, as a step that may edit would class it: a
     // program the rules could not read may change what it names, so a file only a person may
     // change (the agent's permissions, git hooks, a dependency's programs) is never cleared by
@@ -444,19 +441,21 @@ fn map_list(ask: &Ask<'_>, list: &ActionList, listings_covered: bool) -> Result<
                         && *place == ActionWhere::Tamma
                 });
                 let runs = entry.verb.contains(&ActionVerb::Execute);
-                // A program run only the rules name: one the command map lists (a local run,
-                // a server, a build), or, in a shell call, any run below the level of a program
-                // they do not know. The model maps a part the rules could not read, so the
-                // program in it is not one they know, in any step: a deploy CLI is never a
-                // local run on the model's word. With the folder unknown the rules read every
-                // word of the call themselves, and the list must match their levels.
-                if runs
-                    && !folder_unknown
-                    && (entry.command_map || (ask.shell && level < unread_run))
-                {
+                // A program run the model names for what the rules could not read. In a shell
+                // call that is a program they do not know, and only the command map says what
+                // a program does: the model's word that it stays on this computer (a local
+                // run, a server, a build) or that it is only the run's (`shell.run`) is never
+                // enough, in any step, so the person answers. Another tool runs on this
+                // computer only as the project's tests (`test.run`): any other run here (a
+                // preview, a long process, a debugger) or one the command map alone names is
+                // held the same. With the folder unknown the rules read every word of the call
+                // themselves, and the list must match their levels.
+                let local =
+                    entry.command_map || entry.where_.iter().all(|place| *place == ActionWhere::In);
+                if runs && !folder_unknown && (ask.shell || (local && entry.id != "test.run")) {
                     held = Some(format!(
-                        "{} {level} is a program run only the rules name, and the program the \
-                         call runs is not one they know",
+                        "{} is a program run the rules do not read, and the model's word for \
+                         what it does is not enough",
                         entry.id
                     ));
                 } else if !ask.policy.worktree_edits()
@@ -1194,36 +1193,25 @@ pub fn cannot_place(ask: &Ask<'_>) -> bool {
 
 /// The runs a read-only step may make, as the rules' own read-only answer allows a local run
 /// (`OrchestratorAnswer::LocalRun`): the project's confirmed test or lint command, or a program
-/// run locally or in the sandbox. The model names one only where the rules read the program
-/// themselves (a call whose `cd` goes back to a folder the turn does not know), or `test.run`
-/// for a tool that is not the shell. Each runs only in the run's folder; what it writes is
-/// classed from the paths the model names, in the step's scope. Any other program run (a
+/// run locally or in the sandbox. The model's list keeps one only where the rules read the
+/// program themselves (a call whose `cd` goes back to a folder the turn does not know), or
+/// `test.run` for a tool that is not the shell: every other run it names is held first. Each
+/// runs only in the run's folder; what it writes is classed from the paths the model names, in
+/// the step's scope. Any other program run (a
 /// server, a container, a build, an agent) stays held in a read-only step.
 const READ_ONLY_LOCAL_RUNS: &[&str] = &["test.run", "shell.run.local", "shell.run.sandboxed"];
 
-/// The level the rules give a shell program they do not know: the matrix's shell fallback
-/// (`shell.run`), at its effective level. A model's list may not run such a program at less.
-/// Fails closed to always asking when the matrix has no fallback.
-fn unread_run_floor() -> u8 {
-    let matrix = shipped_matrix();
-    matrix
-        .fallback_action("Bash")
-        .and_then(|a| matrix.effective_level(&a.id))
-        .map_or(ALWAYS_HUMAN, |(level, _)| level)
-}
-
 /// The list the engine stands in for the model's when the Orchestrator remembered a judge's
-/// allow for the call's exact shape (Layer 3): the read actions that judge's list named
-/// (`actions`), each with the run's files the call names (`paths`, the words the shape left as
-/// `<path>`). [`map_reply`] classes it as it classes any list: every named action at its own
-/// level, every path as a read and as a write, at the turn's dial and step, so a remembered
-/// shape never clears a value it was not shown (a secret, a protected file).
+/// allow for the call's exact shape (Layer 3: a tool on an MCP server the action map does not
+/// know, its arguments in the shape): the read actions that judge's list named (`actions`).
+/// [`map_reply`] classes it as it classes any list: every named action at its own level, at
+/// the turn's dial and step.
 ///
 /// `None`, so the model is asked, for an action that is not a read, or a call whose values the
 /// engine cannot class without the model: one that names a host or a substitution, or a word
-/// the engine cannot place. A path or file name the call names that is not in `paths` leaves
-/// the list short, and [`map_reply`] does not allow it.
-pub fn remembered_list(ask: &Ask<'_>, actions: &[&str], paths: &[String]) -> Option<String> {
+/// the engine cannot place. A path or file name the call names leaves the list short, and
+/// [`map_reply`] does not allow it.
+pub fn remembered_list(ask: &Ask<'_>, actions: &[&str]) -> Option<String> {
     let reads = actions.iter().all(|id| {
         shipped_matrix().action_by_id(id).is_some_and(|a| {
             a.verb.iter().all(|v| *v == ActionVerb::Read)
@@ -1233,7 +1221,7 @@ pub fn remembered_list(ask: &Ask<'_>, actions: &[&str], paths: &[String]) -> Opt
                 && matches!(a.traits.cost, ActionCost::None)
         })
     });
-    if actions.is_empty() || !reads || paths.len() > MAX_TARGETS || cannot_place(ask) {
+    if actions.is_empty() || !reads || cannot_place(ask) {
         return None;
     }
     let words = targets_in(ask.input, ask.shell);
@@ -1245,7 +1233,7 @@ pub fn remembered_list(ask: &Ask<'_>, actions: &[&str], paths: &[String]) -> Opt
     }
     let named = actions
         .iter()
-        .map(|a| serde_json::json!({"action": a, "paths": paths}))
+        .map(|a| serde_json::json!({"action": a}))
         .collect::<Vec<_>>();
     let parts = (1..=unread_parts(ask).len())
         .map(|part| serde_json::json!({"part": part, "actions": named}))
