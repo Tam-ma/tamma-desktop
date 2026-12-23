@@ -1644,13 +1644,26 @@ impl Workflows {
             .then(|| self.local_declarative_flow(kind))
             .flatten();
         let declarative_flow_sha256 = declarative_flow.as_ref().map(|f| f.sha256.clone());
+        // The run's base commit: the one its start names, or the worktree's HEAD now, before any
+        // step runs. Every check of the tests as they were reads it, never a later HEAD (which
+        // may hold the run's own commits); without one those checks cannot run.
+        let base_oid = start.base_oid.clone().or_else(|| {
+            let git = self.cfg.ports.workspace.as_ref()?.git().clone();
+            git.cmd(&start.worktree)
+                .args(["rev-parse", "--verify", "HEAD"])
+                .run()
+                .ok()
+                .filter(|o| o.code == Some(0))
+                .map(|o| o.text())
+                .filter(|s| !s.is_empty())
+        });
         let facts = Facts {
             test_command: start.test_command.clone(),
             lint_command: start.lint_command.clone(),
             single_session,
             is_bug: kind == Kind::Debug || coding::is_bug_task(&start.labels),
             direct_fix_reason: direct_fix_reason.clone(),
-            base_oid: start.base_oid.clone(),
+            base_oid,
             declarative_flow,
             declarative_flow_sha256,
             ..Facts::default()
