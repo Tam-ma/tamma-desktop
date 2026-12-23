@@ -96,7 +96,7 @@ fn planning_started_during_the_download_waits_then_goes_on_by_itself() {
 
     // The last one comes: the run goes on by itself, on its own prompt.
     store.arrive(&wf, &PLAN_KEYS[..1]);
-    assert_eq!(kicks.lock().unwrap().clone(), [id.clone()]);
+    assert_eq!(kicks.lock().unwrap().clone(), std::slice::from_ref(&id));
     drive_kicked(&wf, &kicks);
     assert_eq!(
         plan_turns(&h).first().cloned().flatten().as_deref(),
