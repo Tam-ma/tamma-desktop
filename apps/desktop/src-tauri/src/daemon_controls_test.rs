@@ -562,6 +562,7 @@ async fn empty_model_usage_event_and_budget_totals_reported_on_real_daemon() {
         model_usage: Vec::new(),
         usage_reported: None,
         usage_from_session_log: false,
+        session_report: None,
         single_request: false,
         tool_activity: false,
     });
