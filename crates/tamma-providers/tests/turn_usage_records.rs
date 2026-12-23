@@ -438,6 +438,129 @@ fn claude_watermarks_drop_replaced_sessions_and_are_capped_per_account() {
     assert_eq!(fx.watermarks()["claude-work"]["s2"], 200_000);
 }
 
+/// A Claude `result` as the CLI sends it: on a resumed session both `total_cost_usd` and the
+/// per-model `costUSD` are the session's running total, not the turn's cost.
+fn claude_session_result(session: &str, total_usd: f64) -> TurnOutcome {
+    claude_result_from_value(&json!({
+        "type": "result", "subtype": "success", "is_error": false, "result": "done",
+        "session_id": session, "total_cost_usd": total_usd,
+        "usage": {"input_tokens": 10_000, "output_tokens": 0},
+        "modelUsage": {"claude-haiku-4-5": {
+            "inputTokens": 10_000, "outputTokens": 0, "cacheReadInputTokens": 0,
+            "cacheCreationInputTokens": 0, "costUSD": total_usd
+        }}
+    }))
+    .unwrap()
+}
+
+impl Fixture {
+    /// One workflow step in a session of its own, the way a run's roles take their turns: a
+    /// fresh session, or (`resume`) the step's own earlier session. Returns the record.
+    fn claude_step(&self, session: &str, resume: Option<&str>, total_usd: f64) -> TurnUsageRecord {
+        let account = self.factory.account("claude-work");
+        account.next_turn(claude_session_result(session, total_usd));
+        let mut turn = Self::claude_turn_spec("wf-run");
+        turn.fresh_session = true;
+        turn.resume_session_if_same = resume.map(|thread| {
+            (
+                "claude-work".to_owned(),
+                "claude-haiku-4-5".to_owned(),
+                thread.to_owned(),
+            )
+        });
+        let result = self.hub.run_turn(turn).unwrap();
+        assert_eq!(result["status"], "completed", "{result}");
+        assert_eq!(
+            account
+                .requests()
+                .last()
+                .unwrap()
+                .native_thread_id
+                .as_deref(),
+            resume
+        );
+        self.records().pop().unwrap()
+    }
+
+    /// Reopens the saved state in a new hub, as a daemon restart does. Returns the old home,
+    /// to be kept until the test ends.
+    fn reopen(&mut self) -> tempfile::TempDir {
+        let restored = tempfile::tempdir().unwrap();
+        std::fs::create_dir(restored.path().join("providers")).unwrap();
+        std::fs::copy(
+            self.dir.path().join("providers/state.json"),
+            restored.path().join("providers/state.json"),
+        )
+        .unwrap();
+        self.hub = Fixture::open(restored.path(), &self.factory, &self.events);
+        std::mem::replace(&mut self.dir, restored)
+    }
+}
+
+/// Benchmark finding 6: a developer turn that resumed its session after architect turns in
+/// other sessions of the same run recorded the session's running total ($4.045698) as its
+/// cost. Its cost is the rise over the session's previous total ($3.399103), also after a
+/// daemon restart.
+#[test]
+fn a_resumed_claude_session_keeps_its_previous_total_across_other_sessions_of_the_run() {
+    let mut fx = Fixture::with_billing(Billing::Api);
+    let cost = |r: &TurnUsageRecord| {
+        (
+            r.equivalent_cost_micros,
+            r.provider_reported_cost_usd.clone(),
+        )
+    };
+    let reported = |v: Micros| (Some(v), Some(format_usd(v)));
+    assert_eq!(
+        cost(&fx.claude_step("dev", None, 3.399103)),
+        reported(3_399_103)
+    );
+    assert_eq!(
+        cost(&fx.claude_step("arch-1", None, 0.510213)),
+        reported(510_213)
+    );
+    assert_eq!(
+        cost(&fx.claude_step("dev", Some("dev"), 4.045698)),
+        reported(646_595)
+    );
+    let _before_restart = fx.reopen();
+    assert_eq!(
+        cost(&fx.claude_step("arch-2", None, 0.410244)),
+        reported(410_244)
+    );
+    let last = fx.claude_step("dev", Some("dev"), 4.299162);
+    assert_eq!(cost(&last), reported(253_464));
+    // The model's share is the turn's cost too, not the session's total.
+    assert_eq!(last.trace.model_usage[0].cost_micros, Some(253_464));
+    let budget = fx.hub.budget_status(None).unwrap();
+    assert_eq!(
+        budget["totals"]["actual_usd"]["micros"],
+        3_399_103 + 510_213 + 646_595 + 410_244 + 253_464
+    );
+}
+
+/// When the previous total of a resumed session is unknown (it was evicted, or its last turn
+/// failed), the turn's cost is an estimate from its tokens, never the session's running total.
+#[test]
+fn a_resumed_claude_session_without_a_previous_total_is_estimated_not_charged_its_total() {
+    let fx = Fixture::with_billing(Billing::Api);
+    fx.set_claude_price();
+    let record = fx.claude_step("dev", Some("dev"), 4.045698);
+    assert_eq!(record.provider_reported_cost_usd, None);
+    // $1/MTok × 10k input tokens.
+    assert_eq!(record.equivalent_cost_micros, Some(10_000));
+    assert_eq!(record.trace.model_usage[0].cost_micros, Some(10_000));
+    let budget = fx.hub.budget_status(None).unwrap();
+    assert_eq!(budget["totals"]["actual_usd"]["micros"], 0);
+    assert_eq!(budget["totals"]["estimated_usd"]["micros"], 10_000);
+    // The total it reported is the baseline for the session's next turn.
+    assert_eq!(
+        fx.claude_step("dev", Some("dev"), 4.1)
+            .provider_reported_cost_usd,
+        Some(format_usd(54_302))
+    );
+}
+
 #[test]
 fn tamma_turns_are_recorded_with_the_model_that_actually_ran() {
     let fx = Fixture::new();

@@ -2729,8 +2729,9 @@ impl HubState {
         let live: std::collections::BTreeSet<_> = self
             .lineages
             .values()
-            .filter_map(|lineage| {
-                lineage.compatible_thread(inst.instance_id.as_str(), inst.credential_generation)
+            .flat_map(|lineage| &lineage.threads)
+            .filter(|thread| {
+                thread.resumable_by(inst.instance_id.as_str(), inst.credential_generation)
             })
             .map(|thread| thread.native_thread_id.as_str())
             .collect();
@@ -2747,6 +2748,29 @@ impl HubState {
         }
         if sessions.is_empty() {
             self.claude_cost_totals.remove(&account);
+        }
+    }
+
+    /// Turns the Claude session total `outcome` carries into this turn's cost, in place.
+    fn settle_claude_turn_cost(
+        &mut self,
+        dispatch: &Dispatch,
+        outcome: &mut TurnOutcome,
+        resumable: bool,
+    ) {
+        outcome.reported_cost_micros = self.claude_turn_cost(dispatch, outcome, resumable);
+        let resumed = dispatch
+            .request
+            .native_thread_id
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        if resumed && !outcome.reported_cost_is_incremental {
+            // Claude's per-model `costUSD` is the resumed session's running total, like its
+            // `total_cost_usd`: it is never this turn's cost. The turn's cost is the delta above
+            // when the previous total is known, else an estimate from the turn's tokens.
+            for entry in &mut outcome.model_usage {
+                entry.reported_cost_micros = None;
+            }
         }
     }
 
@@ -10149,10 +10173,9 @@ impl ProviderHub {
             .map(|h| kept_handoff(h, spec.ephemeral, head));
         let ordinal = lineage.record_run(run, d.credential_generation, applied.as_ref());
         if inst.driver == DriverKind::ClaudeAgent {
-            outcome.reported_cost_micros =
-                inner
-                    .state
-                    .claude_turn_cost(d, &outcome, !review && !spec.ephemeral);
+            inner
+                .state
+                .settle_claude_turn_cost(d, &mut outcome, !review && !spec.ephemeral);
         }
         let mut events = Vec::new();
         // Single pricing pass for this turn: `turn_usage_record` computes per-model harness costs
@@ -10733,9 +10756,9 @@ impl ProviderHub {
                 if inst.driver == DriverKind::ClaudeAgent {
                     outcome.native_thread_id =
                         outcome.native_thread_id.take().filter(|s| !s.is_empty());
-                    outcome.reported_cost_micros = inner.state.claude_turn_cost(
+                    inner.state.settle_claude_turn_cost(
                         d,
-                        &outcome,
+                        &mut outcome,
                         !is_review(spec) && !spec.ephemeral,
                     );
                 }
