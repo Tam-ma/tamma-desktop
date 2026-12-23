@@ -134,7 +134,10 @@ pub(crate) enum TrackedGuardError {
     /// after it tell the agent how to recover (and may quote changed lines). `change` is the
     /// refused change's key ([`tracked_change_key`]): it is restored, and the same change offered
     /// again goes to review rather than being restored a second time.
-    Refused { note: String, change: String },
+    Refused {
+        note: String,
+        change: String,
+    },
     Unavailable(String),
 }
 
@@ -4030,8 +4033,15 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
             ROOMBOOK_ICS_BASE.as_bytes(),
             Some(now.as_bytes()),
         );
-        assert!(edit.is_existing_modified(), "the fixture must edit existing tests");
-        let names: Vec<&str> = edit.changed_tests.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert!(
+            edit.is_existing_modified(),
+            "the fixture must edit existing tests"
+        );
+        let names: Vec<&str> = edit
+            .changed_tests
+            .iter()
+            .map(|(n, _, _)| n.as_str())
+            .collect();
         assert_eq!(
             names,
             [
@@ -4067,19 +4077,16 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
         );
         let edit = roombook_edit(&roombook_ics_edited());
         let other_ac = "AC-5 requires escapeText to escape ';' for 'TEXT values are escaped'. The test 'the feed has one event per booking, CRLF line ends and UTC times' follows AC-8.";
-        let Err(why) =
-            validate_edits(&[edit.clone()], Some(other_ac), &corpus, false)
-        else {
+        let Err(why) = validate_edits(&[edit.clone()], Some(other_ac), &corpus, false) else {
             panic!("a test tied only to an unrelated requirement must be refused");
         };
         assert!(
             why.contains("does not relate to what existing test/helper `the feed has one event"),
             "{why}"
         );
-        let one_named = "AC-5 requires escapeText to escape ';' as '\\;'. I changed 'TEXT values are escaped'.";
-        let Err(why) =
-            validate_edits(&[edit], Some(one_named), &corpus, false)
-        else {
+        let one_named =
+            "AC-5 requires escapeText to escape ';' as '\\;'. I changed 'TEXT values are escaped'.";
+        let Err(why) = validate_edits(&[edit], Some(one_named), &corpus, false) else {
             panic!("a changed test the reason never names must be refused");
         };
         assert!(
@@ -4092,8 +4099,7 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
     #[test]
     fn a_refusal_summary_names_tests_and_never_quotes_their_lines() {
         let edit = roombook_edit(&roombook_ics_edited());
-        let Err(refusal) = validate_edits(&[edit], None, ROOMBOOK_AC5, false)
-        else {
+        let Err(refusal) = validate_edits(&[edit], None, ROOMBOOK_AC5, false) else {
             panic!("an edit with no reason must be refused");
         };
         let summary = refusal_summary(&refusal);
@@ -4101,7 +4107,10 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
             summary.contains("`test/ics.test.js`") && summary.contains("no `red_change_reason`"),
             "{summary}"
         );
-        assert!(!summary.contains("escapeText("), "the summary quotes a changed line");
+        assert!(
+            !summary.contains("escapeText("),
+            "the summary quotes a changed line"
+        );
     }
 
     /// The supervisor's rule: a change restored once is not restored again for how its reason
@@ -4165,14 +4174,20 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
     /// read.
     #[test]
     fn a_weakened_test_is_refused_though_the_reason_cites_the_criterion_and_names_it() {
-        let dropped = roombook_ics_edited()
-            .replace("  assert.ok(lines.includes('DTEND:20260610T090000Z'));\n", "");
+        let dropped = roombook_ics_edited().replace(
+            "  assert.ok(lines.includes('DTEND:20260610T090000Z'));\n",
+            "",
+        );
         let loosened = roombook_ics_edited().replace(
             r"assert.equal(escapeText('a;b,c\\d\ne'), 'a\\;b\\,c\\\\d\\ne');",
             r"assert.ok(escapeText('a;b,c\\d\ne'));",
         );
         for weakened in [dropped, loosened] {
-            assert_ne!(weakened, roombook_ics_edited(), "the fixture must weaken a test");
+            assert_ne!(
+                weakened,
+                roombook_ics_edited(),
+                "the fixture must weaken a test"
+            );
             let edit = diff_tracked_file_against_base(
                 "test/ics.test.js",
                 ROOMBOOK_ICS_BASE.as_bytes(),
@@ -4191,7 +4206,10 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
                     why.starts_with("Refused edit to existing tracked test `"),
                     "{why}"
                 );
-                assert!(!why.contains("does not relate"), "the floor, not the citation: {why}");
+                assert!(
+                    !why.contains("does not relate"),
+                    "the floor, not the citation: {why}"
+                );
             }
         }
     }

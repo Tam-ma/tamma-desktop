@@ -6274,9 +6274,8 @@ impl Workflows {
                                 &corpus,
                             ) {
                                 Ok(validated) => {
-                                    facts.repeated_tracked_reason = human_reason
-                                        .clone()
-                                        .filter(|_| validated.repeated);
+                                    facts.repeated_tracked_reason =
+                                        human_reason.clone().filter(|_| validated.repeated);
                                     facts
                                         .changed_tracked_test_files
                                         .clone_from(&validated.changed_files);
@@ -7976,6 +7975,26 @@ impl Workflows {
                                     reason,
                                 });
                             data.facts.red_tests_sha256 = Some(accepted);
+                        }
+                    }
+                    // A change the person accepted on the card a refused repeated change opened (no
+                    // review ran): the run is held to it, as after an approving review.
+                    if kind == Kind::Coding {
+                        if let Some(state) = local_coding_state(&row) {
+                            for a in &state.approved_red_changes {
+                                if !data
+                                    .facts
+                                    .approved_red_changes
+                                    .iter()
+                                    .any(|x| x.sha256 == a.sha256)
+                                {
+                                    data.facts.approved_red_changes.push(a.clone());
+                                    data.facts.red_tests_sha256 = Some(a.sha256.clone());
+                                    data.facts.proposed_red_tests_sha256 = None;
+                                    data.facts.proposed_red_change_reason = None;
+                                    data.facts.changed_tracked_assertions.clear();
+                                }
+                            }
                         }
                     }
                     // Past red/session (accepted, or a revision that adds no tests), nothing is refused.
@@ -9879,7 +9898,11 @@ fn choices_sentence(options: &[crate::requirements::WaitChoice]) -> String {
         .iter()
         .map(|o| {
             let label = o.label.trim();
-            let label = if label.is_empty() { o.id.as_str() } else { label };
+            let label = if label.is_empty() {
+                o.id.as_str()
+            } else {
+                label
+            };
             let mut chars = label.chars();
             chars
                 .next()
@@ -9902,7 +9925,10 @@ fn red_edit_unapprovable(refusal: Option<&str>) -> String {
         Some(why) => format!(
             "Tamma's own check refused the change to the tests, so it cannot be approved: {why}"
         ),
-        None => "Tamma's own check did not check this change to the tests, so it cannot be approved.".into(),
+        None => {
+            "Tamma's own check did not check this change to the tests, so it cannot be approved."
+                .into()
+        }
     }
 }
 

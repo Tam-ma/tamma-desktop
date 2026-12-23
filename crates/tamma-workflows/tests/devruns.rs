@@ -14037,7 +14037,10 @@ fn green_whose_reason_is_refused_three_times(f: &Fx) -> (Workflows, String) {
             &[
                 ("tests/greet_test.rs", RED_TEST_EDITED),
                 ("tests/ics.test.js", &tracked_ics_edited(n)),
-                ("src/greet.rs", "pub fn greet() -> &'static str { \"hi\" }\n"),
+                (
+                    "src/greet.rs",
+                    "pub fn greet() -> &'static str { \"hi\" }\n",
+                ),
             ],
         );
         f.runner.push(0, PASS32);
@@ -14079,7 +14082,10 @@ fn the_chat_note_offers_only_the_card_s_choices_and_says_why_approval_is_off() {
     assert!(!lower.contains("approve the change"), "{note}");
     assert!(note.contains("cannot be approved"), "{note}");
     assert!(note.contains(REFUSED_WHY), "{note}");
-    assert!(!note.contains("assert.equal"), "the note quotes a test file");
+    assert!(
+        !note.contains("assert.equal"),
+        "the note quotes a test file"
+    );
     // The card says the same, from the same list.
     let question = r["wait"]["question"].as_str().unwrap();
     assert!(question.contains(REFUSED_WHY), "{question}");
@@ -14087,7 +14093,10 @@ fn the_chat_note_offers_only_the_card_s_choices_and_says_why_approval_is_off() {
         question.contains("You can restore the tests and try again, or stop the run."),
         "{question}"
     );
-    assert!(!question.to_lowercase().contains("approve the change"), "{question}");
+    assert!(
+        !question.to_lowercase().contains("approve the change"),
+        "{question}"
+    );
 }
 
 /// A reason Tamma's check refused is dropped, and the next attempt is told why, first, in its
@@ -14183,7 +14192,8 @@ fn the_same_criterion_backed_change_offered_again_goes_to_red_review_then_to_the
     f.runner.push(0, PASS_OUT); // green 1: refused and restored
     f.runner.push(0, PASS_OUT); // green 2: the same change
     f.runner.push(101, BASE_FAILS); // its base run: the edited test fails on the base
-    f.runner.push(0, PASS_OUT); // a third attempt, if one wrongly ran
+    f.runner.push(0, PASS_OUT); // refactor, after the person approves
+    f.runner.push(0, PASS_OUT); // verify
 
     let mut spec = coding_spec(&f);
     spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.\nAC-7: A booking on the night the clocks go back is checked in UTC.".into();
@@ -14217,7 +14227,11 @@ fn the_same_criterion_backed_change_offered_again_goes_to_red_review_then_to_the
         .iter()
         .find(|c| c.stage == coding::RED_REVIEW)
         .unwrap();
-    assert!(review.prompt.contains("tests/ics.test.js"), "{}", review.prompt);
+    assert!(
+        review.prompt.contains("tests/ics.test.js"),
+        "{}",
+        review.prompt
+    );
 
     // The review refused it: the person's card, never a third attempt.
     let r = get(&wf, &id);
@@ -14226,7 +14240,11 @@ fn the_same_criterion_backed_change_offered_again_goes_to_red_review_then_to_the
     assert!(r["held_for"].is_null(), "{r}");
     let mut options = wait_options(&r);
     options.sort();
-    assert_eq!(options, ["abort", "approve_red_edit", "restore_red_tests"], "{r}");
+    assert_eq!(
+        options,
+        ["abort", "approve_red_edit", "restore_red_tests"],
+        "{r}"
+    );
     assert_eq!(greens.len(), 2, "no third attempt");
     let question = r["wait"]["question"].as_str().unwrap();
     assert!(
@@ -14237,10 +14255,44 @@ fn the_same_criterion_backed_change_offered_again_goes_to_red_review_then_to_the
         .into_iter()
         .rfind(|n| n.contains("Choices:"))
         .expect("the wait's chat note");
-    assert!(note.contains("AC7") && note.contains("`ics_title`"), "{note}");
+    assert!(
+        note.contains("AC7") && note.contains("`ics_title`"),
+        "{note}"
+    );
     assert!(
         note.contains("You can restore the tests and try again, approve the change to the tests, or stop the run."),
         "{note}"
+    );
+
+    // The person approves that very change: accepted, with no second review, and the run
+    // goes on held to it.
+    script_coding_rest(&f.agent, 0);
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "approve_red_edit", "note": "AC-7 asks for it."}),
+        "local:test",
+    )
+    .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let calls = f.agent.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.stage == coding::RED_REVIEW)
+            .count(),
+        1,
+        "no second red_review"
+    );
+    assert_eq!(
+        calls.iter().filter(|c| c.stage == coding::GREEN).count(),
+        2,
+        "no third attempt"
+    );
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        EDITED_ICS,
+        "the approved change stands"
     );
 }
 
@@ -14328,7 +14380,10 @@ fn a_weakened_tracked_test_is_refused_though_its_reason_cites_the_criterion() {
         .collect();
     assert_eq!(greens.len(), 3);
     for prompt in &greens[1..] {
-        assert!(prompt.contains(FLOOR), "green must be told the floor's reason: {prompt}");
+        assert!(
+            prompt.contains(FLOOR),
+            "green must be told the floor's reason: {prompt}"
+        );
     }
 }
 

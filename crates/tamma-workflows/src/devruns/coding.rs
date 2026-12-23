@@ -716,6 +716,11 @@ pub struct State {
     /// approve one of them again; the person may.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub red_edit_rejected: Vec<String>,
+    /// The edit whose card opened because the review of a test change refused it after Tamma
+    /// had restored it once: the person's own approval of exactly this hash accepts it, with no
+    /// second review (its base run and the weakening floor ran before the review).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_review_floor_sha256: Option<String>,
     /// Every resolved [`RED_TESTS_EDITED`] decision, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub red_edit_resolutions: Vec<RedEditResolution>,
@@ -1035,6 +1040,7 @@ impl State {
             unreasoned_red_tests_sha256: None,
             red_edit_restored: Vec::new(),
             red_edit_rejected: Vec::new(),
+            red_review_floor_sha256: None,
             red_edit_resolutions: Vec::new(),
             review_resolutions: Vec::new(),
             review_decision: None,
@@ -1565,13 +1571,7 @@ impl State {
                         next.proposed_red_change_reason = None;
                         next.unreasoned_red_tests_sha256 = Some(sha);
                         let note = red_edit_note(&c);
-                        next.revise(
-                            SESSION,
-                            SESSION,
-                            Some(&note),
-                            true,
-                            "red_tests_edited",
-                        )
+                        next.revise(SESSION, SESSION, Some(&note), true, "red_tests_edited")
                     }
                     Some(reason) => {
                         next.proposed_red_tests_sha256 = Some(sha);
@@ -1712,13 +1712,7 @@ impl State {
                         next.proposed_red_change_reason = None;
                         next.unreasoned_red_tests_sha256 = Some(sha);
                         let note = red_edit_note(&c);
-                        next.revise(
-                            GREEN,
-                            GREEN,
-                            Some(&note),
-                            true,
-                            "red_tests_edited",
-                        )
+                        next.revise(GREEN, GREEN, Some(&note), true, "red_tests_edited")
                     }
                     Some(reason) => {
                         next.proposed_red_tests_sha256 = Some(sha);
@@ -1739,16 +1733,7 @@ impl State {
                 }
                 let accepted = next.proposed_red_tests_sha256.take();
                 let reason = next.proposed_red_change_reason.take().unwrap_or_default();
-                if let Some(sha) = accepted {
-                    next.approved_red_changes
-                        .push(super::store::ApprovedRedChange {
-                            sha256: sha.clone(),
-                            reason,
-                        });
-                    next.red_tests_sha256 = Some(sha);
-                }
-                next.red_tests_changed = true;
-                next.after_green()
+                next.accept_red_change(accepted, reason)
             }
             REFACTOR => {
                 // Tamma could not run the tests: the attempt says so, never that they failed.
@@ -2486,6 +2471,7 @@ impl State {
             if let Some(floor) = floor {
                 self.proposed_red_tests_sha256 = None;
                 self.proposed_red_change_reason = None;
+                self.red_review_floor_sha256 = Some(sha.clone());
                 self.unreasoned_red_tests_sha256 = Some(sha);
                 return self.red_edit_wait(&format!("{} ", truncate(floor, MAX_NOTES_CHARS)));
             }
@@ -2497,6 +2483,21 @@ impl State {
             false,
             code,
         )
+    }
+
+    /// The change to the red tests is accepted (by the review of a test change, or by the
+    /// person on the card a refused repeated change opened): the run is held to it from now on.
+    fn accept_red_change(mut self, sha: Option<String>, reason: String) -> State {
+        if let Some(sha) = sha {
+            self.approved_red_changes
+                .push(super::store::ApprovedRedChange {
+                    sha256: sha.clone(),
+                    reason,
+                });
+            self.red_tests_sha256 = Some(sha);
+        }
+        self.red_tests_changed = true;
+        self.after_green()
     }
 
     fn after_green(mut self) -> State {
@@ -2863,6 +2864,7 @@ impl State {
         };
         match choice {
             CHOICE_RESTORE_RED_TESTS => {
+                self.red_review_floor_sha256 = None;
                 if let Some(sha) = self.unreasoned_red_tests_sha256.take() {
                     remember(&mut self.red_edit_restored, &sha);
                 }
@@ -2895,9 +2897,22 @@ impl State {
                 };
                 self.red_edit_resolutions.push(RedEditResolution {
                     decision: CHOICE_APPROVE_RED_EDIT.into(),
-                    by,
+                    by: by.clone(),
                     note: Some(reason.clone()),
                 });
+                // The review refused this very change after one restore: the person's own
+                // approval accepts it, never a second review that could refuse it again. Any
+                // other hash, or an approval that is not the person's, takes the usual way.
+                let floor = self.red_review_floor_sha256.take();
+                if by == BY_PERSON && floor.as_deref() == Some(sha.as_str()) {
+                    self.unreasoned_red_tests_sha256 = None;
+                    self.attempts.insert(GREEN.into(), 0);
+                    self.failures.remove(GREEN);
+                    return self.accept_red_change(
+                        Some(sha),
+                        format!("{reason} (approved by the person after the review refused it)"),
+                    );
+                }
                 self.proposed_red_tests_sha256 = Some(sha);
                 self.proposed_red_change_reason = Some(format!("{reason} (approved by the {who})"));
                 // A rejected review sends green back on a fresh budget, never to debugging.
@@ -6180,6 +6195,64 @@ mod tests {
         );
         // Who answered is taken once: a later answer is the person's unless the driver says.
         assert_eq!(r.review_answer_by, None);
+    }
+
+    /// The shepherd's rule: the review refused a change Tamma had restored once, so the card
+    /// went to the person. The person's own approval of exactly that change accepts it with no
+    /// second review; an approval of another hash, or one that is not the person's, does not.
+    #[test]
+    fn the_person_approving_a_change_the_review_refused_after_a_restore_accepts_it() {
+        let floor_card = || {
+            let mut s = at_green();
+            s.stage = RED_REVIEW.into();
+            s.proposed_red_tests_sha256 = Some(SHA2.into());
+            s.proposed_red_change_reason = Some("AC-7 asks for it.".into());
+            s.red_review_rejected(
+                GREEN,
+                "red_change_rejected",
+                true,
+                Some("The review refused AC7 for `t`."),
+            )
+        };
+        let card = floor_card();
+        assert_eq!(card.pending.as_ref().unwrap().reason_code, RED_TESTS_EDITED);
+        assert!(card.pending.as_ref().unwrap().question.contains("AC7"));
+        assert_eq!(card.red_review_floor_sha256.as_deref(), Some(SHA2));
+        // The person approves: accepted, no second review.
+        let ok = decide(
+            &card,
+            BY_PERSON,
+            CHOICE_APPROVE_RED_EDIT,
+            Some("AC-7 asks for it."),
+        );
+        assert_eq!(ok.stage, REFACTOR);
+        assert_eq!(ok.red_tests_sha256.as_deref(), Some(SHA2));
+        assert_eq!(ok.approved_red_changes.len(), 1);
+        assert_eq!(ok.approved_red_changes[0].sha256, SHA2);
+        assert!(ok.pending.is_none() && ok.proposed_red_tests_sha256.is_none());
+        // Another hash on the card: the approval does not apply, the edit goes to review.
+        let mut other = floor_card();
+        other.unreasoned_red_tests_sha256 = Some(SHA3.into());
+        let o = decide(
+            &other,
+            BY_PERSON,
+            CHOICE_APPROVE_RED_EDIT,
+            Some("AC-7 asks for it."),
+        );
+        assert_eq!(o.stage, RED_REVIEW);
+        assert!(o.approved_red_changes.is_empty());
+        // The Orchestrator may not approve it at all, and an approval it forced would not count.
+        assert!(card
+            .orchestrator_may_decide_red_edit(CHOICE_APPROVE_RED_EDIT, Some("right"))
+            .is_err());
+        let orc = decide(
+            &card,
+            BY_ORCHESTRATOR,
+            CHOICE_APPROVE_RED_EDIT,
+            Some("right"),
+        );
+        assert_eq!(orc.stage, RED_REVIEW);
+        assert!(orc.approved_red_changes.is_empty());
     }
 
     /// Approving does not stand in for the review of a test change: the edit goes to that
