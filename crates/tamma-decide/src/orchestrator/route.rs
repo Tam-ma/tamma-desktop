@@ -159,7 +159,11 @@ fn route_by_rules(ask: &Ask<'_>) -> Routing {
     // Unclear to the rules: the model maps it, unless the engine reads a command in it above
     // the dial itself.
     let unclear = || {
-        if known_escalation(ask) || runs_unlisted_program(ask) || runs_unread_program_path(ask) {
+        if known_escalation(ask)
+            || runs_unlisted_program(ask)
+            || runs_unread_program_path(ask)
+            || runs_fetched_package(ask)
+        {
             routing(RouteTo::Person, RouteRule::AlwaysAsk, None)
         } else if ask.policy.held_beyond_reading() || read_only_write(ask) {
             // A policy or scope guard holds it too, or a read-only step's line writes the
@@ -368,6 +372,29 @@ fn runs_unlisted_program(ask: &Ask<'_>) -> bool {
                 unlisted(audit.shape.iter().flat_map(|s| s.parts.iter()))
             })
         })
+}
+
+/// Whether a shell call runs a package a launcher may download first (`npx vite` with no
+/// `--no`, `npx -y`, `bunx`, `bun x`, `pnpm dlx`, `yarn dlx`, `pkg@1.0`): what runs is not the
+/// project's own program, even when the map lists its name, so the model's reading of that
+/// name is never enough. The person answers, and the model is not asked. Read from the command
+/// map's launcher table ([`crate::matrix::CommandMap::launched`]).
+fn runs_fetched_package(ask: &Ask<'_>) -> bool {
+    ask.shell
+        && super::shell::parsed_segments(ask.input, ask.root)
+            .unwrap_or_else(|| segments(ask.input))
+            .into_iter()
+            .flat_map(|seg| match seg {
+                Segment::Runs(commands) => commands,
+                Segment::Hidden => Vec::new(),
+            })
+            .any(|command| {
+                let words = command.split_whitespace().collect::<Vec<_>>();
+                matches!(
+                    crate::matrix::CommandMap::builtin_ref().launched(&words, 0),
+                    crate::matrix::command_map::Launched::Runs { fetches: true, .. }
+                )
+            })
 }
 
 /// Whether a shell call runs a program by a path the rules cannot read: a script whose body
