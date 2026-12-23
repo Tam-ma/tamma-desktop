@@ -285,14 +285,21 @@ pub(crate) fn held_for_ask(tx: &Connection, workflow_id: &str, wait_id: &str) ->
 
 impl AskedWait {
     /// What the person always sees under an approval question: how to approve, and the
-    /// version they approve with where to read it.
-    pub(crate) fn approval_line(&self) -> Option<String> {
+    /// version they approve with where to read it, in the language of the `question` it goes
+    /// under (the Orchestrator writes to the person in theirs).
+    pub(crate) fn approval_line(&self, question: &str) -> Option<String> {
         self.approval.as_deref().map(|sha| {
-            format!(
-                "\n\nTo approve version {} of the requirements, reply with the single word \"approve\". Read that version here: {}",
-                &sha[..sha.len().min(7)],
-                crate::status_answer::desktop_link(Some(&self.workflow_id), None)
-            )
+            let version = &sha[..sha.len().min(7)];
+            let link = crate::status_answer::desktop_link(Some(&self.workflow_id), None);
+            if reads_arabic(question) {
+                format!(
+                    "\n\nللموافقة على النسخة {version} من المتطلبات، ردّ بكلمة واحدة: «موافق». اقرأ هذه النسخة هنا: {link}"
+                )
+            } else {
+                format!(
+                    "\n\nTo approve version {version} of the requirements, reply with the single word \"approve\". Read that version here: {link}"
+                )
+            }
         })
     }
 
@@ -622,6 +629,18 @@ fn matches_requirements_approve(norm: &str) -> bool {
         "اعتمد",
     ];
     EXACT.contains(&norm)
+}
+
+/// Whether the whole of `text` is an explicit approval word ([`matches_requirements_approve`]):
+/// the one list for a reply the Orchestrator passes on and for one the person writes in the
+/// requirements thread.
+pub(crate) fn is_exact_approval(text: &str) -> bool {
+    matches_requirements_approve(&normalize_chat_phrase(text))
+}
+
+/// Whether `text` is written in Arabic: then the words Tamma adds to it are Arabic too.
+pub(crate) fn reads_arabic(text: &str) -> bool {
+    text.chars().any(crate::status_answer::is_arabic_letter)
 }
 
 /// Strict, action-specific intent check on a person's chat message. Rejects unrelated remarks

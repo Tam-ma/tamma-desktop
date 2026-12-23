@@ -39,6 +39,11 @@ pub const ROUTES: &[&str] = &["answer", "new_request", "dismiss"];
 /// The question for a held message that could reply to Tamma's own chat question.
 pub const ROUTE_QUESTION_TAMMA: &str =
     "Is this your reply to Tamma, or an answer to the requirements questions?";
+/// The reply to a generic yes ("looks good", "ok") at the approval: what Tamma understood, and
+/// how to approve (the card stays with the person).
+const NOT_EXACT_IN_THREAD: &str = "I read that as a yes, but nothing is approved yet. To approve the requirements, reply with the single word \"approve\" or press Approve on the card.";
+/// [`NOT_EXACT_IN_THREAD`] for a reply written in Arabic.
+const NOT_EXACT_IN_THREAD_AR: &str = "فهمت أنك توافق، لكن لم تتم الموافقة بعد. للموافقة على المتطلبات ردّ بكلمة واحدة: «موافق»، أو اضغط زر الموافقة على البطاقة.";
 /// Longest answer, note or change kept (characters).
 const MAX_ANSWER_CHARS: usize = 8_000;
 
@@ -3477,12 +3482,22 @@ impl Workflows {
                         },
                     )
                     .map(|_| ("Tamma is changing the requirements as you asked.", "change")),
+                // A generic yes approves nothing: the person is told how to approve, and the
+                // card stays.
+                Plan::Run(ChatRoute::NotExact) => Ok((
+                    if crate::orc::asks::reads_arabic(text) {
+                        NOT_EXACT_IN_THREAD_AR
+                    } else {
+                        NOT_EXACT_IN_THREAD
+                    },
+                    "not_exact",
+                )),
                 Plan::Which => Ok((ROUTE_QUESTION_TAMMA, "ask")),
                 Plan::Run(ChatRoute::Ask) => Ok((ROUTE_QUESTION, "ask")),
             };
             // An answer that can no longer be applied (the run moved meanwhile) is held too.
             let (reply, name) = outcome.unwrap_or((ROUTE_QUESTION, "ask"));
-            answered = name != "ask";
+            answered = !matches!(name, "ask" | "not_exact");
             (reply.to_owned(), name)
         };
         let now = self.now();

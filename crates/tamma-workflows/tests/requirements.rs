@@ -2280,7 +2280,7 @@ fn a_waiting_ok_never_approves_a_document_posted_after_it_was_written() {
     assert_eq!(r["waiting_for_you"], true, "{r}");
     // Opened for editing after the document was posted: the person's words about it.
     wf.orc_queue_edit(
-        json!({"project_id": "proj", "queue_id": edited, "text": "Looks good", "seen": seen_now(&wf)}),
+        json!({"project_id": "proj", "queue_id": edited, "text": "approve", "seen": seen_now(&wf)}),
         true,
     )
     .unwrap();
@@ -2586,8 +2586,48 @@ fn a_reply_to_tamma_reaches_tamma_while_requirements_are_gathered() {
     assert!(!model.last_prompt("incorporate").contains("npm run lint"));
 
     // Tamma's question was answered: the next message in the flow's sub-thread goes by the run's rules again.
-    let r = person_says_on(&wf, &thread_of(&wf, &run), "Looks good");
+    let r = person_says_on(&wf, &thread_of(&wf, &run), "approve");
     assert_eq!(r["requirements"]["route"], "approve", "{r}");
+}
+
+/// #1109 review (shepherd): in the requirements thread, only an explicit approval word approves
+/// (the same list as a reply the Orchestrator passes on). A generic yes approves nothing and
+/// changes nothing: Tamma says what it understood and how to approve, in the person's language,
+/// and the card stays.
+#[test]
+fn a_generic_yes_in_the_requirements_thread_approves_nothing() {
+    for (yes, how) in [
+        ("Looks good", "reply with the single word \"approve\""),
+        ("ok", "reply with the single word \"approve\""),
+        ("lgtm", "reply with the single word \"approve\""),
+        ("ship it", "reply with the single word \"approve\""),
+        ("تمام", "«موافق»"),
+        ("نعم", "«موافق»"),
+    ] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        let run = document_posted(&wf, &model, &h);
+        let thread = thread_of(&wf, &run);
+        let r = person_says_on(&wf, &thread, yes);
+        assert_eq!(r["requirements"]["route"], "not_exact", "{yes}: {r}");
+        let reply = r["reply"].as_str().unwrap();
+        assert!(reply.contains(how), "{yes}: {reply}");
+        let at = get(&wf, &run);
+        assert_eq!(at["status"], "active", "{yes}: {at}");
+        assert_eq!(at["stage"], "approve", "{yes}: {at}");
+        assert_eq!(at["waiting_for_you"], true, "the card stays: {at}");
+        assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty(), "{yes}");
+    }
+    for word in ["approve", "I approve", "موافق", "أوافق", "اعتمد"] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        let run = document_posted(&wf, &model, &h);
+        let r = person_says_on(&wf, &thread_of(&wf, &run), word);
+        assert_eq!(r["requirements"]["route"], "approve", "{word}: {r}");
+        assert_eq!(get(&wf, &run)["status"], "completed", "{word}");
+    }
 }
 
 fn runs_started(h: &Harness) -> usize {
@@ -7972,6 +8012,37 @@ fn refused_because(result: &Value, why: &str) {
         result["reason"].as_str().unwrap_or_default().contains(why),
         "expected a refusal naming {why:?}: {result}"
     );
+}
+
+/// #1109 review (shepherd): the approval line follows the person's language. Under a question
+/// written in Arabic it names the single word «موافق», with the same version and link, and
+/// «موافق» then approves.
+#[test]
+fn an_approval_asked_in_arabic_tells_the_person_to_reply_with_the_arabic_word() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, wake, wait) = held_approval_wake(&h, &model, &wf);
+    orc_asks_in_wake(
+        &h,
+        &wf,
+        &wake,
+        &work,
+        Some(&wait),
+        "هل توافق على متطلبات تصدير الفواتير؟",
+    );
+    let sha = document_sha(&h, &run);
+    let text = asked_in_chat(&h)["text"].as_str().unwrap().to_owned();
+    assert!(
+        text.contains("«موافق»")
+            && text.contains(&sha[..7])
+            && text.contains(&format!("tamma://workflow/{work}"))
+            && !text.contains("\"approve\""),
+        "{text}"
+    );
+    let result = person_reply_passed_on(&h, &wf, &work, "approve", "موافق");
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(get(&wf, &run)["status"], "completed");
 }
 
 /// The shown record is the named wait's and its document's: a question about something else, a

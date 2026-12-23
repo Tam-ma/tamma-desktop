@@ -2885,7 +2885,7 @@ impl Workflows {
             };
             // An approval always shows how to approve and which version.
             let (mut question, mut questions) = (question, questions);
-            if let Some(line) = held.as_ref().and_then(asks::AskedWait::approval_line) {
+            if let Some(line) = held.as_ref().and_then(|h| h.approval_line(&question)) {
                 question.push_str(&line);
                 if let Some(last) = questions.last_mut() {
                     let text = format!("{}{line}", last["text"].as_str().unwrap_or_default());

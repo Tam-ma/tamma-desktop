@@ -1312,7 +1312,7 @@ fn is_arabic_status_question(lower: &str) -> bool {
             .any(|tail| tail_ok(&tail) && has_work(&tail))
 }
 
-fn is_arabic_letter(c: char) -> bool {
+pub(crate) fn is_arabic_letter(c: char) -> bool {
     ('\u{0621}'..='\u{064A}').contains(&c)
 }
 

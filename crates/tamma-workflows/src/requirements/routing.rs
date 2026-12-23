@@ -16,8 +16,12 @@ use super::policy;
 pub enum ChatRoute {
     /// The answer to the open questions (at `ask`).
     Answer,
-    /// The person approves the document (at `approve`).
+    /// The person approves the document (at `approve`), with an explicit approval word.
     Approve,
+    /// It reads as a yes but is no approval word ("yes", "looks good", "تمام"): nothing is
+    /// approved, and the person is told how to approve (a wrong approval costs more than one
+    /// more click).
+    NotExact,
     /// The person asks for a change to the document (at `approve`).
     Change,
     /// It reads as a separate request (or cannot be told apart): ask the person.
@@ -56,11 +60,9 @@ const NEW_REQUEST_OPENERS: &[&str] = &[
     "موضوع آخر",
 ];
 
-/// Whole messages that approve the document.
-const APPROVALS: &[&str] = &[
-    "approve",
-    "approved",
-    "i approve",
+/// Whole messages that read as a yes to the document without approving it: an approval is
+/// only an explicit word ([`crate::orc::asks::is_exact_approval`]).
+const AGREEING: &[&str] = &[
     "approve it",
     "looks good",
     "looks good to me",
@@ -73,12 +75,9 @@ const APPROVALS: &[&str] = &[
     "ship it",
     "sounds good",
     "agreed",
-    "موافق",
-    "أوافق",
     "نعم",
     "تمام",
     "ممتاز",
-    "اعتمد",
 ];
 
 fn normalized(text: &str) -> String {
@@ -123,8 +122,10 @@ pub fn classify_chat(text: &str, stage: &str) -> ChatRoute {
     }
     match stage {
         policy::APPROVE => {
-            if APPROVALS.contains(&normalized(text).as_str()) {
+            if crate::orc::asks::is_exact_approval(text) {
                 ChatRoute::Approve
+            } else if AGREEING.contains(&normalized(text).as_str()) {
+                ChatRoute::NotExact
             } else {
                 ChatRoute::Change
             }
@@ -160,11 +161,39 @@ mod tests {
 
     #[test]
     fn at_approval_a_reply_approves_or_asks_for_a_change() {
-        assert_eq!(
-            classify_chat("Looks good!", policy::APPROVE),
-            ChatRoute::Approve
-        );
-        assert_eq!(classify_chat("موافق", policy::APPROVE), ChatRoute::Approve);
+        // Only an explicit approval word approves.
+        for word in [
+            "approve",
+            "Approved.",
+            "I approve!",
+            "موافق",
+            "أوافق",
+            "اعتمد",
+        ] {
+            assert_eq!(
+                classify_chat(word, policy::APPROVE),
+                ChatRoute::Approve,
+                "{word}"
+            );
+        }
+        // A generic yes approves nothing, and is no change either.
+        for word in [
+            "Looks good!",
+            "yes",
+            "ok",
+            "lgtm",
+            "ship it",
+            "agreed",
+            "approve it",
+            "تمام",
+            "نعم",
+        ] {
+            assert_eq!(
+                classify_chat(word, policy::APPROVE),
+                ChatRoute::NotExact,
+                "{word}"
+            );
+        }
         assert_eq!(
             classify_chat("Drop the CSV criterion, keep JSON only.", policy::APPROVE),
             ChatRoute::Change
