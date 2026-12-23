@@ -617,3 +617,140 @@ fn only_the_person_approves_a_file_issue_card() {
     assert!(handled.get());
     assert!(allowed);
 }
+
+#[test]
+fn a_run_notice_shows_only_for_the_bound_run_until_it_is_cleared() {
+    let run = Run::new(false);
+    let id = run.row.workflow_id.clone();
+    run.wf
+        .bind_cloud_workflow_run(&id, "issue-to-pr", "run-now", true)
+        .unwrap();
+    let shown = || status(&run.h.open(), &id)["notice"].clone();
+    assert!(shown().is_null(), "no notice before one is kept");
+
+    run.wf
+        .keep_cloud_notice(
+            &run.row,
+            "run-before",
+            Some(("earlier", "an earlier run's notice")),
+        )
+        .unwrap();
+    assert!(shown().is_null(), "another run's notice is not shown");
+    assert_eq!(run.wf.cloud_notice(&id, "run-now").unwrap(), None);
+
+    run.wf
+        .keep_cloud_notice(
+            &run.row,
+            "run-now",
+            Some(("checkout_changed", "nothing was delivered")),
+        )
+        .unwrap();
+    assert_eq!(shown(), "nothing was delivered");
+    assert_eq!(
+        status(&run.h.open(), &id)["notice_code"],
+        "checkout_changed"
+    );
+    assert_eq!(
+        run.wf.cloud_notice(&id, "run-now").unwrap().as_deref(),
+        Some("nothing was delivered")
+    );
+
+    run.wf.keep_cloud_notice(&run.row, "run-now", None).unwrap();
+    assert!(shown().is_null(), "a cleared notice is gone");
+    assert_eq!(run.wf.cloud_notice(&id, "run-now").unwrap(), None);
+}
+
+#[test]
+fn a_lost_checkout_is_found_changed_made_again_or_lost() {
+    use tamma_workflows::engine::CheckoutRestored;
+    let head = |run: &Run| run.change["head"].as_str().unwrap().to_owned();
+
+    // Changed: still there, with another commit.
+    let run = Run::new(false);
+    std::fs::write(run.tree.join("other.txt"), "another change\n").unwrap();
+    git(&run.tree, &["add", "other.txt"]);
+    git(&run.tree, &["commit", "-qm", "another change"]);
+    assert_eq!(
+        run.wf.cloud_checkout_restore(&run.row, &run.change),
+        Some(CheckoutRestored::Changed(run.tree.clone()))
+    );
+
+    // Removed, its branch left: made again at its path, on its branch, holding the change.
+    let run = Run::new(false);
+    let branch = git(&run.tree, &["symbolic-ref", "HEAD"]).trim().to_owned();
+    // Lost as a person loses it: the folder deleted, Git's (locked) entry for it left.
+    std::fs::remove_dir_all(&run.tree).unwrap();
+    assert!(!run.tree.exists());
+    assert_eq!(
+        run.wf.cloud_checkout_restore(&run.row, &run.change),
+        Some(CheckoutRestored::MadeAgain(run.tree.clone()))
+    );
+    assert_eq!(git(&run.tree, &["symbolic-ref", "HEAD"]).trim(), branch);
+    assert_eq!(
+        std::fs::read_to_string(run.tree.join("README.md")).unwrap(),
+        "hello from the branch\n"
+    );
+    assert!(run.wf.cloud_checkout_matches(&run.row, &run.change));
+    assert_eq!(run.wf.cloud_worktree(&run.row).unwrap(), run.tree);
+
+    // Removed through Git (unlocked, then removed): made again the same way.
+    let run = Run::new(false);
+    let tree = run.tree.to_str().unwrap();
+    git(&run.repo, &["worktree", "unlock", tree]);
+    git(&run.repo, &["worktree", "remove", "-f", "-f", tree]);
+    assert_eq!(
+        run.wf.cloud_checkout_restore(&run.row, &run.change),
+        Some(CheckoutRestored::MadeAgain(run.tree.clone()))
+    );
+    assert!(run.wf.cloud_checkout_matches(&run.row, &run.change));
+
+    // Removed with its branch, the commit still there: made again from the commit.
+    let run = Run::new(false);
+    let branch = git(&run.tree, &["symbolic-ref", "HEAD"]).trim().to_owned();
+    // Lost as a person loses it: the folder deleted, Git's (locked) entry for it left.
+    std::fs::remove_dir_all(&run.tree).unwrap();
+    git(&run.repo, &["update-ref", "-d", &branch]);
+    assert_eq!(
+        run.wf.cloud_checkout_restore(&run.row, &run.change),
+        Some(CheckoutRestored::MadeAgain(run.tree.clone()))
+    );
+    assert_eq!(git(&run.tree, &["symbolic-ref", "HEAD"]).trim(), branch);
+    assert_eq!(git(&run.tree, &["rev-parse", "HEAD"]).trim(), head(&run));
+    assert!(run.wf.cloud_checkout_matches(&run.row, &run.change));
+
+    // The change gone, its branch left: made again from the branch, not holding the change.
+    let run = Run::new(false);
+    // Lost as a person loses it: the folder deleted, Git's (locked) entry for it left.
+    std::fs::remove_dir_all(&run.tree).unwrap();
+    let mut gone = run.change.clone();
+    gone["head"] = json!("0".repeat(40));
+    assert_eq!(
+        run.wf.cloud_checkout_restore(&run.row, &gone),
+        Some(CheckoutRestored::BranchOnly(run.tree.clone()))
+    );
+    assert!(!run.wf.cloud_checkout_matches(&run.row, &run.change));
+
+    // Nothing left: lost, and the run can make a new checkout, which never holds the change.
+    let run = Run::new(false);
+    let branch = git(&run.tree, &["symbolic-ref", "HEAD"]).trim().to_owned();
+    // Lost as a person loses it: the folder deleted, Git's (locked) entry for it left.
+    std::fs::remove_dir_all(&run.tree).unwrap();
+    git(&run.repo, &["update-ref", "-d", &branch]);
+    let mut change = run.change.clone();
+    change["head"] = json!("0".repeat(40));
+    assert_eq!(
+        run.wf.cloud_checkout_restore(&run.row, &change),
+        Some(CheckoutRestored::Lost)
+    );
+    let fresh = run.wf.cloud_worktree(&run.row).unwrap();
+    assert_ne!(
+        std::fs::read_to_string(fresh.join("README.md")).unwrap_or_default(),
+        "hello from the branch\n"
+    );
+
+    // Not this run's checkout: nothing.
+    let run = Run::new(false);
+    let mut other = run.change.clone();
+    other["worktree_id"] = json!("someone-else");
+    assert_eq!(run.wf.cloud_checkout_restore(&run.row, &other), None);
+}

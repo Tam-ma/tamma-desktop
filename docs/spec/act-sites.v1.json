@@ -844,6 +844,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-brain-client/src/store.rs",
+      "function": "cancel_sent",
+      "kind": "durable_state",
+      "site": "self.lock()?.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/store.rs",
       "function": "clear_catalog",
       "kind": "durable_state",
       "site": "self.lock()?.execute(\"DELETE FROM workflow_catalog\", [])?;"
@@ -887,6 +895,14 @@
       "function": "interrupt_live_runs",
       "kind": "durable_state",
       "site": "Ok(self.lock()?.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/store.rs",
+      "function": "mark_cancel_pending",
+      "kind": "durable_state",
+      "site": "self.lock()?.execute("
     },
     {
       "count": 2,
@@ -949,6 +965,14 @@
       "events": [],
       "file": "crates/tamma-brain-client/src/store.rs",
       "function": "set_engine",
+      "kind": "durable_state",
+      "site": "self.lock()?.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/store.rs",
+      "function": "set_for_each_history",
       "kind": "durable_state",
       "site": "self.lock()?.execute("
     },

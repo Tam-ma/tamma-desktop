@@ -1426,21 +1426,22 @@ impl Workflows {
         *crate::service::lock(&self.load_gate) = Some(Arc::new(LoadGate::new(source)));
     }
 
-    /// Shutting down (the gate is closed): a step whose check could not run is left for the
-    /// restart ([`shutting_down`]), never recorded as failed or skipped. `Ok` otherwise.
+    /// Shutting down ([`Workflows::close_load_gate`] was called): a step whose check could not
+    /// run is left for the restart ([`shutting_down`]), never recorded as failed or skipped,
+    /// and an interrupted run is not resumed. `Ok` otherwise.
     pub(crate) fn unless_shutting_down(&self) -> Result<()> {
-        let closed = crate::service::lock(&self.load_gate)
-            .as_ref()
-            .is_some_and(|gate| crate::service::lock(&gate.state).closed);
-        if closed {
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             Err(shutting_down())
         } else {
             Ok(())
         }
     }
 
-    /// Shutting down: every step queued at the gate leaves the queue now, and none is let in.
+    /// Shutting down: every step queued at the gate leaves the queue now, none is let in, and
+    /// no interrupted run is resumed, gate or not: from now on this process is stopping.
     pub fn close_load_gate(&self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(gate) = crate::service::lock(&self.load_gate).clone() {
             crate::service::lock(&gate.state).closed = true;
             gate.wake();

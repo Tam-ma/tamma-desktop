@@ -339,11 +339,55 @@ pub trait CloudPlanner: Send + Sync {
         Ok(None)
     }
     fn status(&self, run_id: &str) -> Result<String>;
+    /// Why an `escalated` remote run was escalated, when Tamma itself escalated it (its stable
+    /// code, such as `history_incomplete`): it goes with the escalation to the person. A
+    /// reason of the cell's own is not given here.
+    fn escalation_reason(&self, _run_id: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     fn cancel(&self, run_id: &str) -> Result<()>;
     /// Checks whether `run_id` still exists on the remote cell or has expired/been purged.
     fn cell_run_presence(&self, _run_id: &str) -> Result<CellRunPresence> {
         Ok(CellRunPresence::Unknown)
     }
+    /// Picks `run_id` up again after Tamma's stop or restart left it `interrupted`, in
+    /// `workflow`'s checkout, from where the cell says it is. A planner with no such remote
+    /// resumes nothing.
+    fn resume(&self, _workflow: &crate::engine::WorkflowRow, _run_id: &str) -> Result<CloudResume> {
+        Ok(CloudResume::NotResumable)
+    }
+}
+
+/// What [`CloudPlanner::resume`] did with an `interrupted` remote run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudResume {
+    /// The same run goes on.
+    Resumed,
+    /// Another try already drives it: nothing is said, and it is left to that try.
+    AlreadyDriven,
+    /// It cannot go on: a fresh run continues the work.
+    NotResumable,
+    /// Tamma is stopping: the restart picks it up.
+    Stopping,
+    /// This computer could not ask now (signed out, a refused seat, what the run had reached
+    /// could not be read): tried again later, never started afresh.
+    Retry,
+    /// The cell could not answer now (unreachable, busy, failed on its side): tried again
+    /// later, as often in a row as the engine's bound allows (`CLOUD_RESUME_TRIES`); then the
+    /// person is asked.
+    CellUnavailable,
+    /// The cell had finished it while Tamma was stopped (completed, not delivered or
+    /// escalated): it ends as the run's own ending says, and nothing says it went on.
+    Finished,
+    /// The person is asked, for `reason`: nothing tells where the run stopped
+    /// (`history_incomplete`), the cell refused the resume for good (`resume_refused`), it
+    /// finished in a way Tamma cannot end it with (`ended_on_cell`), what it had reached here
+    /// cannot be used (`kept_delivery_unusable`), or the new run token the cell gave it could
+    /// not be kept (`run_token_not_kept`). It is neither redone nor skipped.
+    Escalated { reason: String },
+    /// The run had ended on the cell while Tamma was stopped, for `reason` (`wait_expired`,
+    /// `run_expired`): it ends here the same way.
+    Ended { reason: String },
 }
 
 /// What a cancelled debug or coding run wakes: (the work run, the coding run of a hand-off).
@@ -459,6 +503,9 @@ pub struct WorkflowState {
     pub(crate) process_control: Mutex<Option<Arc<dyn crate::processes::ProcessControl>>>,
     /// The gate before heavy steps; off until the host turns it on.
     pub(crate) load_gate: Mutex<Option<Arc<crate::machine::LoadGate>>>,
+    /// Set once this process stops ([`Workflows::close_load_gate`]), with or without a gate:
+    /// from then on no step is let in and no interrupted run is resumed.
+    pub(crate) stopping: std::sync::atomic::AtomicBool,
     /// Held while a shared flow's start checks for a run and starts one: two triggers at once
     /// start one run.
     pub(crate) shared_flow_starts: Mutex<()>,
@@ -624,6 +671,7 @@ impl Workflows {
             thread_states: Mutex::new(None),
             process_control: Mutex::new(None),
             load_gate: Mutex::new(None),
+            stopping: std::sync::atomic::AtomicBool::new(false),
             shared_flow_starts: Mutex::new(()),
             stop_reruns: Mutex::default(),
             left_processes_due: std::sync::atomic::AtomicBool::default(),

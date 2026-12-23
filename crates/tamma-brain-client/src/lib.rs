@@ -59,8 +59,8 @@ pub use device::{DeviceIdentity, SeatSession, SessionStore};
 pub use driver::{
     build_receipt, derive_action_outcome, parse_for_each_targets, ApprovedWaitBinding, Artifact,
     CallOutcome, CallStatus, ChildRun, ChildStepResult, ExactCallExecutor, ForEachTarget,
-    ForEachTargetSource, HumanAnswer, HumanWaits, PendingHuman, RemoteRunDriver, RetryPolicy,
-    RunOutcome, SeatReviewOutcome, StepContext, WaitPlanEvidence, STOPPING,
+    ForEachTargetSource, HumanAnswer, HumanWaits, NotRestored, PendingHuman, RemoteRunDriver,
+    RetryPolicy, RunOutcome, SeatReviewOutcome, StepContext, WaitPlanEvidence, STOPPING,
 };
 pub use engine::{token_engine, Engine, Route};
 pub use error::{
@@ -75,11 +75,13 @@ pub use protocol::{
 pub use seat_vault::{MemorySeatVault, NoSeatVault, SeatVault};
 pub use service::{
     borrowed_seat_value, BrainConfig, BrainService, ConfigureParams, EnrollTestSeatParams,
-    LoginIdParams, LoginStartParams, RegisterParams, RevokeParams, RunEventsParams, RunIdParams,
-    RunListParams, RunPendingParams, RunRespondParams, RunStartParams, SetSessionParams,
-    BORROWED_SEAT_ENV, BRAIN_URL_ENV, MODE_FREE, MODE_PAID,
+    LoginIdParams, LoginStartParams, RegisterParams, ResumeOutcome, RevokeParams, RunEventsParams,
+    RunIdParams, RunListParams, RunPendingParams, RunRespondParams, RunStartParams,
+    SetSessionParams, BORROWED_SEAT_ENV, BRAIN_URL_ENV, MODE_FREE, MODE_PAID,
 };
-pub use store::{BrainSettings, BrainStore, CachedCatalog, RunRecord, DEFAULT_BRAIN_URL};
+pub use store::{
+    BrainSettings, BrainStore, CachedCatalog, KeptHistory, RunRecord, DEFAULT_BRAIN_URL,
+};
 pub use triage::{
     build_desktop_triage_receipt, is_desktop_triage_stage, sanitize_desktop_triage_issue,
     sanitize_desktop_triage_receipt, sanitize_desktop_triage_receipt_json, CellRunPresence,

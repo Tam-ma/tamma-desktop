@@ -1558,6 +1558,9 @@ fn ai_run_error_detail(code: Option<&str>) -> Option<&'static str> {
         Some("BRAIN.RESTRICTIONS_UNENFORCED") => Some(
             "Choose a provider account that can enforce this step’s allowed tools and turn limit.",
         ),
+        Some("BRAIN.STARTED_BEFORE_UPDATE") => {
+            Some("This work started before Tamma was updated, so it cannot go on. Start it again.")
+        }
         _ => None,
     }
 }
@@ -2070,6 +2073,15 @@ pub async fn context(ctx: &Ctx, action: &ContextAction) -> Result<Outcome, CliEr
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_run_from_before_the_update_says_to_start_it_again() {
+        assert_eq!(
+            super::ai_run_error_detail(Some("BRAIN.STARTED_BEFORE_UPDATE")),
+            Some("This work started before Tamma was updated, so it cannot go on. Start it again.")
+        );
+        assert_eq!(super::ai_run_error_detail(Some("BRAIN.LOCAL_STATE")), None);
+    }
+
     use super::*;
 
     #[test]

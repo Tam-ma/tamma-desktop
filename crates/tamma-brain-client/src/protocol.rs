@@ -1403,6 +1403,9 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "verify_gate.cancelled"
         | "verify_gate.changed_checkout"
         | "git_action.requires_approval"
+        // A delivery of a change that is not verified (its checkout gone or changed since the
+        // checks): `needs_revision`, sent back to its checks.
+        | "git_action.unverified_change"
         | "git_action.no_workspace"
         | "git_action.failed"
         | "git_action.sync_conflict"
@@ -2196,6 +2199,11 @@ pub struct NextStepResponse {
     pub protocol_version: String,
     pub run_token: String,
     pub decision: Decision,
+    /// Engine 21 (tamma #874): the cell itself ended the run (a cancel, a question or step that
+    /// ran out of time, its deadline), so no receipt or answer of Tamma's made this ending.
+    /// Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended_by_cell: bool,
 }
 
 /// Optional body of a `not_delivered` decision (`{"reason_code": "undo_failed"}`).
@@ -2560,6 +2568,10 @@ pub struct RunEventsResponse {
     pub run_id: String,
     pub workflow_version: String,
     pub events: Vec<RunEvent>,
+    /// The cell no longer has the run's whole history (engine 20): what is missing may be how
+    /// it ended. Absent: the history is whole.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_incomplete: bool,
 }
 
 /// Live state reported for an in-flight child sub-workflow.

@@ -163,7 +163,7 @@ fn new_driver(
     exec: Arc<dyn ExactCallExecutor>,
 ) -> (tempfile::TempDir, RemoteRunDriver, Arc<BrainStore>) {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(BrainStore::open(&dir.path().join("brain.sqlite")).unwrap());
+    let store = Arc::new(BrainStore::open(dir.path()).unwrap());
     store.accept_workflow_consent().unwrap();
     let device = Arc::new(DeviceIdentity::ephemeral().unwrap());
     let http = reqwest::Client::builder().build().unwrap();
@@ -858,7 +858,7 @@ async fn outbound_next_step_enforces_for_each_item_invariants() {
     use tamma_brain_client::protocol::{NextStepRequest, ReceiptStatus, StepReceipt};
 
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(BrainStore::open(&dir.path().join("brain.sqlite")).unwrap());
+    let store = Arc::new(BrainStore::open(dir.path()).unwrap());
     store.accept_workflow_consent().unwrap();
     let device = Arc::new(DeviceIdentity::ephemeral().unwrap());
     let http = reqwest::Client::builder().build().unwrap();
@@ -945,5 +945,408 @@ async fn outbound_next_step_enforces_for_each_item_invariants() {
     assert!(
         matches!(res, Err(BrainClientError::Transport(_))),
         "valid items must pass local validator: {res:?}"
+    );
+}
+
+/// A run resumed between two chained `for_each` stages (the second's `from_stage` is the
+/// first) checks the second against the list the first ran on, with each target's recorded
+/// outcomes, exactly as without the restart: the history is kept with the run, never rebuilt
+/// from the first stage's own output.
+#[tokio::test]
+async fn a_run_resumed_between_chained_for_each_stages_uses_the_list_the_first_ran_on() {
+    type SeenCall = (String, String, Vec<(String, ItemOutcome)>);
+    struct TargetExec {
+        seen: Mutex<Vec<SeenCall>>,
+    }
+    impl ExactCallExecutor for TargetExec {
+        fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            CallOutcome::default()
+        }
+        fn for_each_targets(&self, _run_id: &str, from_stage: &str) -> ForEachTargetSource {
+            if from_stage == "find" {
+                ForEachTargetSource::Targets(vec!["svc-a".into(), "svc-b".into()])
+            } else {
+                // What `apply` itself left as its output: never a target list.
+                ForEachTargetSource::Targets(vec!["Provider turn summary for apply".into()])
+            }
+        }
+        fn execute_for_target(
+            &self,
+            ctx: &StepContext<'_>,
+            _call: &ExactCall,
+            target: &ForEachTarget<'_>,
+        ) -> CallOutcome {
+            self.seen.lock().unwrap().push((
+                ctx.directive.stage_id.clone(),
+                target.value.to_owned(),
+                target.prior_outcomes.to_vec(),
+            ));
+            CallOutcome::default()
+        }
+    }
+    let spec = |from: &str| ForEachSpec {
+        from_stage: from.into(),
+        max: 5,
+        mode: ForEachMode::Sequential,
+        on_error: ForEachOnError::Stop,
+    };
+    let find_dir = make_directive("find", 1, None);
+    let apply_dir = make_directive("apply", 2, Some(spec("find")));
+    let restore_dir = make_directive("restore", 3, Some(spec("apply")));
+
+    // Before the restart: `find`, then `apply` over its list.
+    let before = ScriptedBrain::start(vec![
+        json!({
+            "protocol_version": "v2",
+            "run_id": "run-fe-resume",
+            "pack_version": "sample@1.0.0",
+            "workflow_version": "1.0.0",
+            "run_token": "tok-1",
+            "directive": find_dir
+        }),
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-2",
+            "decision": { "kind": "execute", "body": apply_dir }
+        }),
+    ])
+    .await;
+    let exec = Arc::new(TargetExec {
+        seen: Mutex::new(Vec::new()),
+    });
+    let (dir, driver, store) = new_driver(&before.url, exec.clone());
+    let _ = start_and_drive(&driver, v2_start_req("sample-fe")).await;
+    drop(driver);
+    drop(store);
+    assert_eq!(
+        before.take_requests()[2].1["receipt"]["items"],
+        json!([{"id": "target-0", "status": "succeeded"}, {"id": "target-1", "status": "succeeded"}])
+    );
+
+    // After it: a new driver on the same store, nothing in memory, picks the run up at
+    // `restore`.
+    let after = ScriptedBrain::start(vec![json!({
+        "protocol_version": "v2",
+        "run_token": "tok-4",
+        "decision": {
+            "kind": "not_delivered",
+            "body": { "reason_code": "undo_failed" }
+        }
+    })])
+    .await;
+    let store = Arc::new(BrainStore::open(dir.path()).unwrap());
+    let brain = RemoteWorkflowBrain::new(
+        reqwest::Client::builder().build().unwrap(),
+        after.url.clone(),
+        Arc::new(DeviceIdentity::ephemeral().unwrap()),
+        Some(zeroize::Zeroizing::new("h.e30.s".to_owned())),
+        store.clone(),
+    );
+    let resumed = RemoteRunDriver::new(brain, store, exec.clone(), CancellationToken::new())
+        .with_retry(RetryPolicy {
+            attempts: 1,
+            base: std::time::Duration::from_millis(1),
+            max: std::time::Duration::from_millis(5),
+        });
+    let _ = resumed
+        .drive("run-fe-resume".into(), "tok-3".into(), restore_dir, 0)
+        .await;
+
+    let restore_receipt = &after.take_requests()[0].1["receipt"];
+    assert_eq!(
+        restore_receipt["items"],
+        json!([{"id": "target-0", "status": "succeeded"}, {"id": "target-1", "status": "succeeded"}]),
+        "{restore_receipt}"
+    );
+    let seen: Vec<SeenCall> = exec
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(stage, ..)| stage == "restore")
+        .cloned()
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (
+                "restore".into(),
+                "svc-a".into(),
+                vec![("apply".into(), ItemOutcome::succeeded(0))]
+            ),
+            (
+                "restore".into(),
+                "svc-b".into(),
+                vec![("apply".into(), ItemOutcome::succeeded(1))]
+            ),
+        ]
+    );
+}
+
+/// A driver on the store in `dir`, as a restarted Tamma makes it: nothing in memory.
+fn driver_on(
+    dir: &tempfile::TempDir,
+    url: &str,
+    exec: Arc<dyn ExactCallExecutor>,
+) -> (RemoteRunDriver, Arc<BrainStore>) {
+    let store = Arc::new(BrainStore::open(dir.path()).unwrap());
+    let brain = RemoteWorkflowBrain::new(
+        reqwest::Client::builder().build().unwrap(),
+        url.to_owned(),
+        Arc::new(DeviceIdentity::ephemeral().unwrap()),
+        Some(zeroize::Zeroizing::new("h.e30.s".to_owned())),
+        store.clone(),
+    );
+    let driver = RemoteRunDriver::new(brain, store.clone(), exec, CancellationToken::new())
+        .with_retry(RetryPolicy {
+            attempts: 1,
+            base: std::time::Duration::from_millis(1),
+            max: std::time::Duration::from_millis(5),
+        });
+    (driver, store)
+}
+
+type SeenTarget = (String, String, Vec<(String, ItemOutcome)>);
+
+/// Records what each target sees; `stop_at` (stage, target) says Tamma is stopping, once.
+struct ChainExec {
+    seen: Mutex<Vec<SeenTarget>>,
+    stop_at: Mutex<Option<(String, String)>>,
+}
+
+impl ChainExec {
+    fn new(stop_at: Option<(&str, &str)>) -> Arc<Self> {
+        Arc::new(Self {
+            seen: Mutex::new(Vec::new()),
+            stop_at: Mutex::new(stop_at.map(|(s, t)| (s.to_owned(), t.to_owned()))),
+        })
+    }
+
+    fn seen_in(&self, stage: &str) -> Vec<SeenTarget> {
+        let seen = self.seen.lock().unwrap();
+        seen.iter().filter(|(s, ..)| s == stage).cloned().collect()
+    }
+}
+
+impl ExactCallExecutor for ChainExec {
+    fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+        CallOutcome::default()
+    }
+    fn for_each_targets(&self, _run_id: &str, from_stage: &str) -> ForEachTargetSource {
+        if from_stage == "find" {
+            ForEachTargetSource::Targets(vec!["svc-a".into(), "svc-b".into()])
+        } else {
+            // What a `for_each` stage itself left as its output: never a target list.
+            ForEachTargetSource::Targets(vec![format!("Provider turn summary for {from_stage}")])
+        }
+    }
+    fn execute_for_target(
+        &self,
+        ctx: &StepContext<'_>,
+        _call: &ExactCall,
+        target: &ForEachTarget<'_>,
+    ) -> CallOutcome {
+        let stage = ctx.directive.stage_id.clone();
+        self.seen.lock().unwrap().push((
+            stage.clone(),
+            target.value.to_owned(),
+            target.prior_outcomes.to_vec(),
+        ));
+        let mut stop = self.stop_at.lock().unwrap();
+        if stop.as_ref() == Some(&(stage, target.value.to_owned())) {
+            *stop = None;
+            return CallOutcome::failed(tamma_brain_client::STOPPING);
+        }
+        CallOutcome::default()
+    }
+}
+
+fn chain_spec(from: &str) -> ForEachSpec {
+    ForEachSpec {
+        from_stage: from.into(),
+        max: 5,
+        mode: ForEachMode::Sequential,
+        on_error: ForEachOnError::Stop,
+    }
+}
+
+/// `find`, then `apply` over its list, as the cell starts a run.
+fn find_then_apply() -> Vec<Value> {
+    vec![
+        json!({
+            "protocol_version": "v2",
+            "run_id": "run-fe-chain",
+            "pack_version": "sample@1.0.0",
+            "workflow_version": "1.0.0",
+            "run_token": "tok-1",
+            "directive": make_directive("find", 1, None)
+        }),
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-2",
+            "decision": {
+                "kind": "execute",
+                "body": make_directive("apply", 2, Some(chain_spec("find")))
+            }
+        }),
+    ]
+}
+
+#[tokio::test]
+async fn a_for_each_stage_stopped_inside_and_run_again_replaces_what_it_recorded() {
+    // Before the restart: `apply` stops inside its second target.
+    let before = ScriptedBrain::start(find_then_apply()).await;
+    let exec = ChainExec::new(Some(("apply", "svc-b")));
+    let (dir, driver, store) = new_driver(&before.url, exec.clone());
+    let outcome = start_and_drive(&driver, v2_start_req("sample-fe")).await;
+    assert!(
+        matches!(outcome, tamma_brain_client::driver::RunOutcome::Interrupted),
+        "{outcome:?}"
+    );
+    assert_eq!(before.take_requests().len(), 2, "apply sent no receipt");
+    drop(driver);
+    drop(store);
+
+    // After it: the cell runs `apply` again, then `restore` over it.
+    let after = ScriptedBrain::start(vec![
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-4",
+            "decision": {
+                "kind": "execute",
+                "body": make_directive("restore", 3, Some(chain_spec("apply")))
+            }
+        }),
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-5",
+            "decision": {
+                "kind": "not_delivered",
+                "body": { "reason_code": "undo_failed" }
+            }
+        }),
+    ])
+    .await;
+    let (resumed, _store) = driver_on(&dir, &after.url, exec.clone());
+    let _ = resumed
+        .drive(
+            "run-fe-chain".into(),
+            "tok-3".into(),
+            make_directive("apply", 2, Some(chain_spec("find"))),
+            0,
+        )
+        .await;
+    let requests = after.take_requests();
+    assert_eq!(
+        requests[0].1["receipt"]["items"],
+        json!([{"id": "target-0", "status": "succeeded"}, {"id": "target-1", "status": "succeeded"}]),
+        "{requests:?}"
+    );
+
+    // `apply`'s targets, the first time and again, never see what `apply` recorded.
+    let applied = exec.seen_in("apply");
+    assert_eq!(applied.len(), 4, "{applied:?}");
+    for (_, target, prior) in &applied {
+        assert!(prior.is_empty(), "{target} saw {prior:?}");
+    }
+    // `restore` sees one `apply` entry per target: the rerun's.
+    assert_eq!(
+        exec.seen_in("restore"),
+        vec![
+            (
+                "restore".into(),
+                "svc-a".into(),
+                vec![("apply".into(), ItemOutcome::succeeded(0))]
+            ),
+            (
+                "restore".into(),
+                "svc-b".into(),
+                vec![("apply".into(), ItemOutcome::succeeded(1))]
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_run_whose_kept_lists_cannot_be_read_fails_with_its_code_before_any_step() {
+    let before = ScriptedBrain::start(find_then_apply()).await;
+    let exec = ChainExec::new(Some(("apply", "svc-a")));
+    let (dir, driver, store) = new_driver(&before.url, exec.clone());
+    let _ = start_and_drive(&driver, v2_start_req("sample-fe")).await;
+    drop(driver);
+    store
+        .set_for_each_history("run-fe-chain", &"not a map")
+        .unwrap();
+    drop(store);
+    let seen = exec.seen.lock().unwrap().len();
+
+    let after = ScriptedBrain::start(Vec::new()).await;
+    let (resumed, store) = driver_on(&dir, &after.url, exec.clone());
+    let outcome = resumed
+        .drive(
+            "run-fe-chain".into(),
+            "tok-3".into(),
+            make_directive("apply", 2, Some(chain_spec("find"))),
+            0,
+        )
+        .await;
+    assert!(
+        matches!(&outcome, tamma_brain_client::driver::RunOutcome::Failed { code } if code == "BRAIN.LOCAL_STATE"),
+        "{outcome:?}"
+    );
+    let row = store.run("run-fe-chain").unwrap().unwrap();
+    assert_eq!(row.status, "failed");
+    assert_eq!(row.last_error_code.as_deref(), Some("BRAIN.LOCAL_STATE"));
+    assert_eq!(exec.seen.lock().unwrap().len(), seen, "no target ran");
+    assert!(after.take_requests().is_empty(), "nothing was sent");
+}
+
+#[tokio::test]
+async fn a_run_started_before_its_lists_were_kept_stops_at_a_chained_stage() {
+    // `find` and `apply` ran; the run is from before Tamma kept its lists.
+    let before = ScriptedBrain::start(find_then_apply()).await;
+    let exec = ChainExec::new(None);
+    let (dir, driver, store) = new_driver(&before.url, exec.clone());
+    let _ = start_and_drive(&driver, v2_start_req("sample-fe")).await;
+    drop(driver);
+    drop(store);
+    let db = rusqlite::Connection::open(dir.path().join("brain.sqlite")).unwrap();
+    db.execute(
+        "UPDATE brain_runs SET for_each_history = NULL WHERE run_id = 'run-fe-chain'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let seen = exec.seen.lock().unwrap().len();
+
+    // `restore` over `apply`: nothing says which list `apply` ran on.
+    let after = ScriptedBrain::start(Vec::new()).await;
+    let (resumed, store) = driver_on(&dir, &after.url, exec.clone());
+    let outcome = resumed
+        .drive(
+            "run-fe-chain".into(),
+            "tok-3".into(),
+            make_directive("restore", 3, Some(chain_spec("apply"))),
+            0,
+        )
+        .await;
+    assert!(
+        matches!(&outcome, tamma_brain_client::driver::RunOutcome::Failed { code } if code == "BRAIN.STARTED_BEFORE_UPDATE"),
+        "{outcome:?}"
+    );
+    let row = store.run("run-fe-chain").unwrap().unwrap();
+    assert_eq!(row.status, "failed");
+    assert_eq!(
+        row.last_error_code.as_deref(),
+        Some("BRAIN.STARTED_BEFORE_UPDATE")
+    );
+    assert_eq!(
+        exec.seen.lock().unwrap().len(),
+        seen,
+        "no target ran on a wrong list"
+    );
+    assert!(
+        after.take_requests().is_empty(),
+        "no receipt for a wrong list"
     );
 }

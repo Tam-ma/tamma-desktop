@@ -16,8 +16,12 @@ use std::sync::Mutex;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tamma_providers::driver::{ApprovalDecision, ApprovalRequest};
-use tamma_workflows::{engine::WorkflowRow, Workflows};
+use tamma_workflows::{
+    engine::{CheckoutRestored, WorkflowRow},
+    Workflows,
+};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tamma_brain_client::protocol::{CanonicalRole, DocumentKind, ExactCall, Role};
 use tamma_brain_client::{Artifact, CallOutcome, CallStatus, ExactCallExecutor, StepContext};
@@ -205,6 +209,38 @@ fn undelivered(
     }
 }
 
+/// How a delivery step `key` already ended, from the stored results of the effects it runs
+/// (`done(stage)`: `push`, `pr` or `merge`, as `cloud_deliver_effects` records them), the way
+/// that dispatch would have reported it. `None` when the step's delivery never finished.
+fn already_delivered(
+    key: &str,
+    done: impl Fn(&str) -> Option<Value>,
+) -> Option<tamma_workflows::engine::CloudDelivered> {
+    use tamma_workflows::engine::CloudDelivered;
+    match key {
+        "push" => done("push").map(|r| {
+            if r["mode"] == "local" {
+                CloudDelivered::DeliveredNoRemote
+            } else {
+                CloudDelivered::Delivered
+            }
+        }),
+        "merge" => done("merge").map(|_| CloudDelivered::Delivered),
+        "open_pull_request" => match done("pr") {
+            Some(pr) if pr["mode"] != "local" => Some(CloudDelivered::Delivered),
+            Some(_) => done("merge").map(|m| match (&m["mode"], &m["merged"]) {
+                (mode, merged) if mode == "local" && merged == true => {
+                    CloudDelivered::DeliveredLocalMerge
+                }
+                (mode, _) if mode == "local" => CloudDelivered::DeliveredLocalReady,
+                _ => CloudDelivered::Delivered,
+            }),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
 /// Upper bound for one verification command.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -233,6 +269,10 @@ struct Delivery {
     /// With no recorded change, the worktree tree the verify gate checked (unchanged by the
     /// checks). Delivery commits only this tree.
     checked_tree: Option<String>,
+    /// Set when a restart found the change's checkout gone with nothing left to make it
+    /// again from; cleared when a turn that writes starts on the work again. Until then the
+    /// checks fail (`verify_gate.changed_checkout`), so no other tree passes as the change.
+    change_lost: bool,
     check_output: Zeroizing<String>,
     /// What the done checks the last delivery attempt failed say (see [`undelivered`]); `None`
     /// once another delivery attempt starts. Shown only under the Brain's
@@ -258,7 +298,7 @@ impl Delivery {
 
 /// Single-use action approval recorded when the person explicitly approves an `action_approval`
 /// human wait, optionally bound to the exact SHA-256 of the local plan shown at approval time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum ApprovedActionGrant {
     /// Parameterless `action_approval` with no plan evidence shown and none required.
     Unbound,
@@ -271,10 +311,33 @@ enum ApprovedActionGrant {
 
 /// Exact local stage output hash bound when the person explicitly approves a `binds`-tagged
 /// human wait (`plan_decision` or `action_approval`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ApprovedPlanHash {
     stage_id: String,
     sha256: String,
+}
+
+/// What a run's delivery had reached, kept in the workflow row after every call so a run that
+/// goes on after a restart has it again: the recorded change, who wrote it, whether it was
+/// verified and approved, and the person's approvals. The checks' output stays in memory.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct KeptDelivery {
+    run_id: String,
+    change: Option<Value>,
+    authors: Vec<tamma_providers::model_kinds::TurnAuthor>,
+    author_vendors: std::collections::BTreeSet<String>,
+    captured_author_ids: std::collections::BTreeSet<String>,
+    unknown_author_vendor: bool,
+    verified: bool,
+    last_verify_passed: Option<bool>,
+    approved: bool,
+    refused: bool,
+    checked_tree: Option<String>,
+    /// The change was lost with its checkout: no check passes until the work is done again.
+    #[serde(default)]
+    change_lost: bool,
+    approved_actions: Vec<(String, ApprovedActionGrant)>,
+    approved_plan_hashes: Vec<(String, ApprovedPlanHash)>,
 }
 
 /// One seat's local output and open review issues buffered until all seats in the panel finish.
@@ -313,6 +376,8 @@ pub(crate) struct DaemonExecutor {
     approved_plan_hashes: Mutex<std::collections::HashMap<(String, String), ApprovedPlanHash>>,
     /// Buffered outputs of an in-flight Engine 10 multi-seat review panel.
     pending_seat_outputs: Mutex<Option<PendingSeatPanel>>,
+    /// The delivery state last kept in the workflow row (written again only when it changed).
+    kept_delivery: Mutex<Option<KeptDelivery>>,
 }
 
 impl std::fmt::Debug for DaemonExecutor {
@@ -347,6 +412,264 @@ impl DaemonExecutor {
             approved_actions: Mutex::default(),
             approved_plan_hashes: Mutex::default(),
             pending_seat_outputs: Mutex::default(),
+            kept_delivery: Mutex::default(),
+        }
+    }
+
+    /// Records the person's approval of a wait: the plan hash it was for, and the single-use
+    /// grant for its action.
+    fn record_wait_approval(
+        &self,
+        run_id: &str,
+        binding: &tamma_brain_client::ApprovedWaitBinding,
+    ) {
+        let requires_evidence = binding.binds.is_some();
+        let has_plan_hash = binding.plan_stage_id.is_some()
+            && binding
+                .plan_sha256
+                .as_deref()
+                .is_some_and(tamma_brain_client::protocol::is_valid_sha256_hex);
+        // Fail closed when the plan shown was truncated, failed integrity verification, or
+        // explicit evidence (`binds`) could not be satisfied: never
+        // record a bound plan hash, and if this wait targeted an action, force explicit human
+        // approval at execution time even at high governance dials.
+        if binding.plan_truncated || binding.plan_invalid || (requires_evidence && !has_plan_hash) {
+            if let Some(canonical) = binding
+                .action_key
+                .as_deref()
+                .and_then(resolve_tracker_matrix_id)
+            {
+                if let Ok(mut map) = self.approved_actions.lock() {
+                    map.insert(
+                        (run_id.to_owned(), canonical.to_owned()),
+                        ApprovedActionGrant::RequireHuman,
+                    );
+                }
+            }
+            return;
+        }
+        if let (Some(bind_key), Some(stage_id), Some(sha256)) = (
+            binding.binds.as_deref(),
+            binding.plan_stage_id.as_deref(),
+            binding.plan_sha256.as_deref(),
+        ) {
+            if has_plan_hash {
+                if let Ok(mut map) = self.approved_plan_hashes.lock() {
+                    map.insert(
+                        (run_id.to_owned(), bind_key.to_owned()),
+                        ApprovedPlanHash {
+                            stage_id: stage_id.to_owned(),
+                            sha256: sha256.to_owned(),
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(action_key) = binding.action_key.as_deref() {
+            let Some(canonical) = resolve_tracker_matrix_id(action_key) else {
+                return;
+            };
+            let grant = match (
+                has_plan_hash,
+                binding.plan_stage_id.clone(),
+                binding.plan_sha256.clone(),
+            ) {
+                (true, Some(stage_id), Some(sha256)) => {
+                    ApprovedActionGrant::BoundPlan { stage_id, sha256 }
+                }
+                _ => ApprovedActionGrant::Unbound,
+            };
+            if let Ok(mut map) = self.approved_actions.lock() {
+                map.insert((run_id.to_owned(), canonical.to_owned()), grant);
+            }
+        }
+    }
+
+    /// Keeps `run_id`'s delivery state in its workflow row (see [`KeptDelivery`]) when it
+    /// changed since last kept. A run with no workflow row keeps nothing.
+    fn keep_delivery(&self, run_id: &str) {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return;
+        };
+        let snapshot = {
+            let d = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
+            let of_run = |k: &(String, String)| (k.0 == run_id).then(|| k.1.clone());
+            KeptDelivery {
+                run_id: run_id.to_owned(),
+                change: d.change.clone(),
+                authors: d.authors.clone(),
+                author_vendors: d.author_vendors.clone(),
+                captured_author_ids: d.captured_author_ids.clone(),
+                unknown_author_vendor: d.unknown_author_vendor,
+                verified: d.verified,
+                last_verify_passed: d.last_verify_passed,
+                approved: d.approved,
+                refused: d.refused,
+                checked_tree: d.checked_tree.clone(),
+                change_lost: d.change_lost,
+                approved_actions: self
+                    .approved_actions
+                    .lock()
+                    .map(|m| {
+                        let mut v: Vec<_> = m
+                            .iter()
+                            .filter_map(|(k, g)| of_run(k).map(|a| (a, g.clone())))
+                            .collect();
+                        v.sort_by(|a, b| a.0.cmp(&b.0));
+                        v
+                    })
+                    .unwrap_or_default(),
+                approved_plan_hashes: self
+                    .approved_plan_hashes
+                    .lock()
+                    .map(|m| {
+                        let mut v: Vec<_> = m
+                            .iter()
+                            .filter_map(|(k, h)| of_run(k).map(|b| (b, h.clone())))
+                            .collect();
+                        v.sort_by(|a, b| a.0.cmp(&b.0));
+                        v
+                    })
+                    .unwrap_or_default(),
+            }
+        };
+        let mut kept = self.kept_delivery.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.as_ref() == Some(&snapshot) {
+            return;
+        }
+        let Ok(value) = serde_json::to_value(&snapshot) else {
+            return;
+        };
+        match w.keep_cloud_delivery(wf, &value) {
+            Ok(()) => *kept = Some(snapshot),
+            Err(e) => tracing::warn!(
+                code = e.stable_code().unwrap_or("unknown"),
+                "could not keep a Tamma AI run's delivery state"
+            ),
+        }
+    }
+
+    /// Gives a run that goes on after a restart the delivery state it had reached (see
+    /// [`KeptDelivery`]). Only `run_id`'s own state is taken; with a recorded change the
+    /// checkout must still hold it, or its verification and approvals are dropped (the change
+    /// is checked and approved again). The run never goes on without a kept state it has (its
+    /// approvals and the authors its review must exclude would be gone): one that cannot be
+    /// read now is `NotRestored::Unreadable` (tried again), one read that no longer parses is
+    /// `NotRestored::Unusable` with [`KEPT_DELIVERY_UNUSABLE`] (the person is asked).
+    pub(crate) fn restore_delivery(
+        &self,
+        run_id: &str,
+    ) -> Result<(), tamma_brain_client::NotRestored> {
+        use tamma_brain_client::NotRestored;
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Ok(());
+        };
+        let Some(kept) = w
+            .cloud_delivery(&wf.workflow_id)
+            .map_err(|_| NotRestored::Unreadable)?
+        else {
+            return Ok(());
+        };
+        let Some(kept) = kept_delivery_of(kept, run_id)? else {
+            return Ok(());
+        };
+        // The checkout still holding the kept change is the one the run goes on in: a review
+        // after the restart reads the change from it, and nothing asks to create it again.
+        let held_in = kept
+            .change
+            .as_ref()
+            .and_then(|change| w.cloud_checkout_holding(wf, change));
+        let holds_change = match &kept.change {
+            Some(_) => held_in.is_some(),
+            None => kept.checked_tree.is_none(),
+        };
+        if let Some(path) = held_in {
+            let _ = self.worktree.set(path);
+        }
+        // A checkout that no longer holds the change: the run goes on in it as it is now, or
+        // in one made again from the run's branch, without asking; the change is checked and
+        // reviewed again before anything is delivered. With nothing left to make it from, the
+        // change is lost: the checks send the work back to be done again. The person is told
+        // which here; a delivery step reports only `git_action.unverified_change`.
+        let mut lost = kept.change_lost;
+        if let (Some(change), false) = (&kept.change, holds_change) {
+            let restored = w.cloud_checkout_restore(wf, change);
+            let notice = match &restored {
+                Some(CheckoutRestored::Changed(_)) => CHECKOUT_CHANGED,
+                Some(CheckoutRestored::MadeAgain(_)) => CHECKOUT_MADE_AGAIN,
+                Some(CheckoutRestored::BranchOnly(_) | CheckoutRestored::Lost) | None => {
+                    CHECKOUT_LOST
+                }
+            };
+            match restored {
+                Some(CheckoutRestored::Changed(path) | CheckoutRestored::MadeAgain(path)) => {
+                    let _ = self.worktree.set(path);
+                }
+                Some(CheckoutRestored::BranchOnly(path)) => {
+                    let _ = self.worktree.set(path);
+                    lost = true;
+                }
+                Some(CheckoutRestored::Lost) | None => lost = true,
+            }
+            if let Err(e) = w.keep_cloud_notice(wf, run_id, Some(notice)) {
+                tracing::warn!(
+                    code = e.stable_code().unwrap_or("unknown"),
+                    "could not save the run's notice"
+                );
+            }
+        }
+        {
+            let mut d = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
+            d.authors = kept.authors.clone();
+            d.author_vendors = kept.author_vendors.clone();
+            d.captured_author_ids = kept.captured_author_ids.clone();
+            d.unknown_author_vendor = kept.unknown_author_vendor;
+            d.refused = kept.refused;
+            d.change_lost = lost;
+            if holds_change {
+                d.change = kept.change.clone();
+                d.verified = kept.verified;
+                d.last_verify_passed = kept.last_verify_passed;
+                d.approved = kept.approved;
+                d.checked_tree = kept.checked_tree.clone();
+            }
+        }
+        if holds_change {
+            if let Ok(mut m) = self.approved_actions.lock() {
+                for (action, grant) in &kept.approved_actions {
+                    m.insert((run_id.to_owned(), action.clone()), grant.clone());
+                }
+            }
+            if let Ok(mut m) = self.approved_plan_hashes.lock() {
+                for (bind, hash) in &kept.approved_plan_hashes {
+                    m.insert((run_id.to_owned(), bind.clone()), hash.clone());
+                }
+            }
+        }
+        // Kept as read: the first call after the resume writes only what changes.
+        if holds_change {
+            *self.kept_delivery.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept);
+        }
+        // What this restore found is kept at once, before the run goes on: the restore after
+        // a later restart starts from it, and never reads a checkout this one made again as
+        // one a person changed (that would drop a lost change and check the base instead).
+        self.keep_delivery(run_id);
+        Ok(())
+    }
+
+    /// Clears the run's notice once its change is checked again.
+    fn clear_notice(&self, run_id: &str) {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return;
+        };
+        if !matches!(w.cloud_notice(&wf.workflow_id, run_id), Ok(Some(_))) {
+            return;
+        }
+        if let Err(e) = w.keep_cloud_notice(wf, run_id, None) {
+            tracing::warn!(
+                code = e.stable_code().unwrap_or("unknown"),
+                "could not clear the run's notice"
+            );
         }
     }
 
@@ -635,6 +958,7 @@ impl DaemonExecutor {
             || (role.canonical() == CanonicalRole::Developer && !is_review && !is_triage)
         {
             delivery.change = None;
+            delivery.change_lost = false;
             delivery.invalidate_verification();
             if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
                 let _ = w.record_cloud_review(wf, false, &[]);
@@ -1227,20 +1551,24 @@ Return a JSON object with:
                     }
                 }
                 Some("failed") => {
-                    if in_worktree {
+                    if in_worktree && !ctx.cancel.is_cancelled() {
                         delivery.invalidate_verification();
                     }
                     CallOutcome::failed("provider_turn.failed")
                 }
                 _ => {
-                    if in_worktree {
+                    if in_worktree && !ctx.cancel.is_cancelled() {
                         delivery.invalidate_verification();
                     }
                     CallOutcome::blocked("provider_turn.no_route")
                 }
             },
             Err(e) => {
-                if in_worktree {
+                // A turn cut off by a stop or a cancel never finished: what it changed in the
+                // checkout is the floors' to judge (above), and the restart's check that the
+                // checkout still holds the change. Only a turn that ended on its own, failing,
+                // drops the change's checks.
+                if in_worktree && !ctx.cancel.is_cancelled() {
                     delivery.invalidate_verification();
                 }
                 match e
@@ -1293,6 +1621,16 @@ Return a JSON object with:
         if checks.is_empty() || checks.len() > 16 {
             delivery.invalidate_verification();
             return CallOutcome::blocked("governance.denied");
+        }
+        // The change went with its checkout: whatever tree is there now is not it, so the
+        // work goes back to be done again (the repair a failed check gets).
+        if delivery.change_lost {
+            delivery.invalidate_verification();
+            return CallOutcome {
+                status: CallStatus::NeedsRevision,
+                note: Some("verify_gate.changed_checkout".into()),
+                ..Default::default()
+            };
         }
         // Reuse cached passing verify_gate result when the worktree fingerprint has not changed
         // since Tamma last ran and passed all requested checks.
@@ -1551,6 +1889,9 @@ Return a JSON object with:
                 .as_ref()
                 .is_none_or(|wf| wf.params["lint_command"].is_null())
                 || lint == Some(true));
+        if delivery.verified {
+            self.clear_notice(ctx.run_id);
+        }
         // The tree the checks ran on, for a later delivery to commit; nothing is committed
         // here, so a checks-only playbook never commits or asks to. A check that changed the
         // worktree (a non-ignored coverage file, say) leaves it unequal to this tree, so that
@@ -1701,7 +2042,9 @@ Return a JSON object with:
     /// * `denied`: a push in a project with no git remote, or the person refused the review
     ///   ("Accept the review and deliver this change?"). The run takes its fallback instead of
     ///   holding for an approval that cannot help.
-    /// * `needs_approval`: the change is not verified and approved yet.
+    /// * `needs_revision` (`git_action.unverified_change`): the change is not verified (or no
+    ///   longer is: its checkout was lost or changed); the flow sends it back to its checks.
+    /// * `needs_approval`: the change is verified and not approved yet.
     /// * `done`: the effect ran.
     /// * failed (no outcome): the project's remotes could not be read, the effect failed, or
     ///   its own gate (push / merge) was declined; the run's retry and escalation apply.
@@ -1732,8 +2075,8 @@ Return a JSON object with:
         if delivery.refused {
             return denied("governance.denied");
         }
-        if !delivery.verified || !delivery.approved {
-            return CallOutcome::blocked("git_action.requires_approval");
+        if let Some(outcome) = undelivered_unchecked(delivery) {
+            return outcome;
         }
         if !self.allowed(
             ctx,
@@ -1816,12 +2159,38 @@ Return a JSON object with:
         }
     }
 
+    /// A delivery step run again after a restart (this executor ran none of the run's steps:
+    /// it holds no change and no verification) that already pushed, opened its pull request or
+    /// merged before Tamma stopped: what it did then, from the effect ledger, so it is never
+    /// done twice. `None` when nothing was delivered yet: the step then runs, and asks, as usual.
+    fn delivered_before_restart(&self, key: &str, delivery: &mut Delivery) -> Option<CallOutcome> {
+        if delivery.change.is_some() || delivery.verified {
+            return None;
+        }
+        let (w, wf) = (self.workflows.upgrade()?, self.workflow.as_ref()?);
+        let (change, done) = match w.cloud_delivery_ledger(wf) {
+            Ok(found) => found?,
+            Err(e) => {
+                tracing::warn!(
+                    code = e.stable_code().unwrap_or("unknown"),
+                    "could not read what this run already delivered"
+                );
+                return None;
+            }
+        };
+        let delivered = already_delivered(key, |stage| done.get(stage).cloned())?;
+        Some(undelivered(&w, wf, &change, delivery, Ok(delivered)))
+    }
+
     fn git_action(&self, ctx: &StepContext<'_>, key: &str, delivery: &mut Delivery) -> CallOutcome {
         if key == "sync" {
             return self.sync_branch(ctx, delivery);
         }
         if matches!(key, "push" | "merge" | "open_pull_request") {
             delivery.done_checks = None;
+            if let Some(done) = self.delivered_before_restart(key, delivery) {
+                return done;
+            }
         }
         if matches!(key, "push" | "merge") {
             return self.deliver_stage(ctx, key, delivery);
@@ -1840,8 +2209,8 @@ Return a JSON object with:
                         ..CallOutcome::blocked("governance.denied")
                     };
                 }
-                if !delivery.verified || !delivery.approved {
-                    return CallOutcome::blocked("git_action.requires_approval");
+                if let Some(outcome) = undelivered_unchecked(delivery) {
+                    return outcome;
                 }
                 if !self.allowed(
                     ctx,
@@ -2217,6 +2586,75 @@ impl DaemonExecutor {
     }
 }
 
+/// The escalation codes Tamma itself gives a Tamma AI run (the cell's own reasons are its own,
+/// TAM-154): each goes with the escalation to the person, who reads it in their language.
+const TAMMA_ESCALATIONS: [&str; 5] = [
+    tamma_brain_client::service::HISTORY_INCOMPLETE,
+    tamma_brain_client::service::RESUME_REFUSED,
+    tamma_brain_client::service::ENDED_ON_CELL,
+    tamma_brain_client::service::RUN_TOKEN_NOT_KEPT,
+    KEPT_DELIVERY_UNUSABLE,
+];
+
+/// Escalation code of a run whose kept delivery state was read back after a restart and no
+/// longer parses: reading it again gives the same, and the run never goes on without it.
+pub(crate) const KEPT_DELIVERY_UNUSABLE: &str = "kept_delivery_unusable";
+
+/// The delivery state kept for `run_id`, from what the workflow kept: `None` when it is
+/// another run's leftover (its `run_id` read first, so a leftover that no longer parses is
+/// ignored too). One that does not say whose it is, or that is this run's and no longer
+/// parses, cannot be used.
+fn kept_delivery_of(
+    kept: Value,
+    run_id: &str,
+) -> Result<Option<KeptDelivery>, tamma_brain_client::NotRestored> {
+    let unusable = tamma_brain_client::NotRestored::Unusable(KEPT_DELIVERY_UNUSABLE);
+    match kept.get("run_id").and_then(Value::as_str) {
+        None => Err(unusable),
+        Some(whose) if whose != run_id => Ok(None),
+        Some(_) => serde_json::from_value(kept).map(Some).map_err(|_| unusable),
+    }
+}
+
+/// What the person is told when a restart finds a run's checkout no longer holding its
+/// change: still there with other content, made again from the run's branch, or lost.
+pub(crate) const CHECKOUT_CHANGED: (&str, &str) = (
+    "checkout_changed",
+    "This run's checkout was changed while Tamma was \
+stopped, so nothing was delivered. Tamma checks and reviews it again as it is now before \
+anything is delivered.",
+);
+pub(crate) const CHECKOUT_MADE_AGAIN: (&str, &str) = (
+    "checkout_made_again",
+    "This run's checkout was removed while Tamma was \
+stopped, so nothing was delivered. Tamma made it again from the run's branch and checks and \
+reviews it again before anything is delivered.",
+);
+pub(crate) const CHECKOUT_LOST: (&str, &str) = (
+    "change_lost",
+    "This run's checkout was removed while Tamma was \
+stopped, and its change could not be made again, so nothing was delivered. The work is done \
+and checked again before anything is delivered.",
+);
+
+/// A delivery (push, pull request, merge) of a change that is not verified, or verified and
+/// not approved yet: `needs_revision` with `git_action.unverified_change` for the first (the
+/// flow sends it back to its checks; no approval can help), the approval ask for the second.
+/// `None` once it is both.
+fn undelivered_unchecked(delivery: &Delivery) -> Option<CallOutcome> {
+    if !delivery.verified {
+        return Some(CallOutcome {
+            status: CallStatus::NeedsRevision,
+            note: Some(UNVERIFIED_CHANGE.into()),
+            ..Default::default()
+        });
+    }
+    (!delivery.approved).then(|| CallOutcome::blocked("git_action.requires_approval"))
+}
+
+/// The receipt reason of a delivery whose change is not verified.
+pub(crate) const UNVERIFIED_CHANGE: &str = "git_action.unverified_change";
+
 /// The local result of a check gate, kept for later steps' `reads_stages`: its outcome with
 /// Tamma's own check output. `None` for a call whose result is kept elsewhere (a provider
 /// turn keeps its reply, `file_issue` its filing) or has none to read.
@@ -2306,6 +2744,11 @@ fn resolve_tracker_matrix_id(action: &str) -> Option<&'static str> {
 }
 
 impl ExactCallExecutor for DaemonExecutor {
+    /// What its delivery had reached: the change, its checks and approvals, its authors.
+    fn resuming(&self, run_id: &str) -> Result<(), tamma_brain_client::NotRestored> {
+        self.restore_delivery(run_id)
+    }
+
     /// Under the Brain's `done_checks_failed` question (it follows a delivery whose done
     /// checks failed), what failed. No other question gets a note.
     fn wait_note(
@@ -2421,66 +2864,8 @@ impl ExactCallExecutor for DaemonExecutor {
     }
 
     fn on_wait_approved(&self, run_id: &str, binding: &tamma_brain_client::ApprovedWaitBinding) {
-        let requires_evidence = binding.binds.is_some();
-        let has_plan_hash = binding.plan_stage_id.is_some()
-            && binding
-                .plan_sha256
-                .as_deref()
-                .is_some_and(tamma_brain_client::protocol::is_valid_sha256_hex);
-        // Fail closed when the plan shown was truncated, failed integrity verification, or
-        // explicit evidence (`binds`) could not be satisfied: never
-        // record a bound plan hash, and if this wait targeted an action, force explicit human
-        // approval at execution time even at high governance dials.
-        if binding.plan_truncated || binding.plan_invalid || (requires_evidence && !has_plan_hash) {
-            if let Some(canonical) = binding
-                .action_key
-                .as_deref()
-                .and_then(resolve_tracker_matrix_id)
-            {
-                if let Ok(mut map) = self.approved_actions.lock() {
-                    map.insert(
-                        (run_id.to_owned(), canonical.to_owned()),
-                        ApprovedActionGrant::RequireHuman,
-                    );
-                }
-            }
-            return;
-        }
-        if let (Some(bind_key), Some(stage_id), Some(sha256)) = (
-            binding.binds.as_deref(),
-            binding.plan_stage_id.as_deref(),
-            binding.plan_sha256.as_deref(),
-        ) {
-            if has_plan_hash {
-                if let Ok(mut map) = self.approved_plan_hashes.lock() {
-                    map.insert(
-                        (run_id.to_owned(), bind_key.to_owned()),
-                        ApprovedPlanHash {
-                            stage_id: stage_id.to_owned(),
-                            sha256: sha256.to_owned(),
-                        },
-                    );
-                }
-            }
-        }
-        if let Some(action_key) = binding.action_key.as_deref() {
-            let Some(canonical) = resolve_tracker_matrix_id(action_key) else {
-                return;
-            };
-            let grant = match (
-                has_plan_hash,
-                binding.plan_stage_id.clone(),
-                binding.plan_sha256.clone(),
-            ) {
-                (true, Some(stage_id), Some(sha256)) => {
-                    ApprovedActionGrant::BoundPlan { stage_id, sha256 }
-                }
-                _ => ApprovedActionGrant::Unbound,
-            };
-            if let Ok(mut map) = self.approved_actions.lock() {
-                map.insert((run_id.to_owned(), canonical.to_owned()), grant);
-            }
-        }
+        self.record_wait_approval(run_id, binding);
+        self.keep_delivery(run_id);
     }
 
     fn takes_child(&self, workflow_id: &str) -> bool {
@@ -2576,7 +2961,9 @@ impl ExactCallExecutor for DaemonExecutor {
         call: &ExactCall,
         target: &tamma_brain_client::ForEachTarget<'_>,
     ) -> CallOutcome {
-        self.execute_inner(ctx, call, Some(target))
+        let out = self.execute_inner(ctx, call, Some(target));
+        self.keep_delivery(ctx.run_id);
+        out
     }
 
     fn execute_seat_review(
@@ -2586,7 +2973,9 @@ impl ExactCallExecutor for DaemonExecutor {
         seat_index: usize,
         call: &ExactCall,
     ) -> tamma_brain_client::SeatReviewOutcome {
-        self.execute_seat_review_inner(ctx, seat_role, seat_index, call)
+        let out = self.execute_seat_review_inner(ctx, seat_role, seat_index, call);
+        self.keep_delivery(ctx.run_id);
+        out
     }
 
     fn finish_seat_review(
@@ -2595,13 +2984,17 @@ impl ExactCallExecutor for DaemonExecutor {
         passed: bool,
         votes: tamma_brain_client::protocol::ReviewVotes,
     ) -> Result<(), &'static str> {
-        self.finish_seat_review_inner(ctx, passed, votes)
+        let out = self.finish_seat_review_inner(ctx, passed, votes);
+        self.keep_delivery(ctx.run_id);
+        out
     }
 
     // Every Tamma AI step names a role, never an account. Each role turn routes locally
     // through that role's ranking on this computer (Settings → AI accounts → Roles).
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
-        self.execute_inner(ctx, call, None)
+        let out = self.execute_inner(ctx, call, None);
+        self.keep_delivery(ctx.run_id);
+        out
     }
 
     fn prepare_child_inputs(
@@ -3536,10 +3929,15 @@ Return a JSON object with:
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
             ExactCall::FileIssue(f) => self.file_issue(ctx, f),
         };
-        if let (Some(w), Some(wf), Some(text)) = (
+        // A call cut off by a stop or a cancel has no outcome, as it sends no receipt: after a
+        // restart the step runs again, and that run's outcome is the one recorded.
+        let stopped = ctx.cancel.is_cancelled()
+            || outcome.note.as_deref() == Some(tamma_brain_client::STOPPING);
+        if let (Some(w), Some(wf), Some(text), false) = (
             self.workflows.upgrade(),
             self.workflow.as_ref(),
             app_step_result(call, &outcome, &delivery.check_output),
+            stopped,
         ) {
             // An app-run step's result is kept like a turn's, so a later step that names its
             // stage in `reads_stages` (a fix sent back by failed checks) reads why. It is kept
@@ -3560,7 +3958,9 @@ Return a JSON object with:
                 );
             }
         }
-        if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+        if let (Some(w), Some(wf), false) =
+            (self.workflows.upgrade(), self.workflow.as_ref(), stopped)
+        {
             let status_str = match outcome.status {
                 CallStatus::Succeeded => "succeeded",
                 CallStatus::NeedsRevision => "needs_revision",
@@ -4365,6 +4765,9 @@ fn workflow_error_code(code: &str) -> tamma_workflows::WorkflowError {
             tamma_brain_client::BrainClientError::RestrictionsUnenforced.to_string()
         }
         "BRAIN.NO_WORKSPACE" => tamma_brain_client::BrainClientError::NoWorkspace.to_string(),
+        "BRAIN.STARTED_BEFORE_UPDATE" => {
+            tamma_workflows::inputs::STARTED_BEFORE_UPDATE_MESSAGE.to_owned()
+        }
         tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE => {
             tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE.to_owned()
         }
@@ -4613,9 +5016,11 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
         {
             return Ok("awaiting_human".to_owned());
         }
+        // Left by Tamma's own stop: the run goes on after the restart (`resume`), whatever
+        // code the stop recorded.
         if !matches!(
             status,
-            "running" | "awaiting_children" | "awaiting_human" | "completed"
+            "running" | "awaiting_children" | "awaiting_human" | "completed" | "interrupted"
         ) {
             if let Some(code) = run["last_error_code"].as_str() {
                 if code == "BRAIN.UNKNOWN_INSTANCE" {
@@ -4625,6 +5030,19 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             }
         }
         Ok(status.to_owned())
+    }
+
+    fn escalation_reason(&self, run_id: &str) -> tamma_workflows::Result<Option<String>> {
+        let run = self
+            .service
+            .run_status(tamma_brain_client::RunIdParams {
+                run_id: run_id.into(),
+            })
+            .map_err(workflow_error)?;
+        Ok(run["escalation_code"]
+            .as_str()
+            .filter(|code| TAMMA_ESCALATIONS.contains(code))
+            .map(str::to_owned))
     }
 
     fn cancel(&self, run_id: &str) -> tamma_workflows::Result<()> {
@@ -4638,6 +5056,8 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 run_id: run_id.into(),
             })
             .map_err(workflow_error)?;
+        // A run nothing drives (one Tamma's stop left) is cancelled on the cell from here.
+        self.runtime.block_on(self.service.send_pending_cancels());
         Ok(())
     }
 
@@ -4659,6 +5079,44 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             tamma_brain_client::CellRunPresence::Unknown => {
                 tamma_workflows::service::CellRunPresence::Unknown
             }
+        })
+    }
+
+    fn resume(
+        &self,
+        workflow: &tamma_workflows::engine::WorkflowRow,
+        run_id: &str,
+    ) -> tamma_workflows::Result<tamma_workflows::service::CloudResume> {
+        use tamma_brain_client::ResumeOutcome;
+        use tamma_workflows::service::CloudResume;
+        // The same executor a start builds: the run's own checkout and workflow row, so the
+        // step runs again on the work already there.
+        let exec = DaemonExecutor::new(
+            self.hub.clone(),
+            workflow.params["repo_path"].as_str().map(PathBuf::from),
+            self.workflows.clone(),
+            Some(workflow.clone()),
+            self.agent_pids.clone(),
+        );
+        let exec = Arc::new(exec);
+        let outcome = self
+            .runtime
+            .block_on(self.service.resume_run(run_id, exec))
+            .map_err(workflow_error)?;
+        Ok(match outcome {
+            ResumeOutcome::Resumed => CloudResume::Resumed,
+            ResumeOutcome::AlreadyDriven => CloudResume::AlreadyDriven,
+            ResumeOutcome::Finished => CloudResume::Finished,
+            ResumeOutcome::NotResumable => CloudResume::NotResumable,
+            ResumeOutcome::Stopping => CloudResume::Stopping,
+            ResumeOutcome::Retry => CloudResume::Retry,
+            ResumeOutcome::CellUnavailable => CloudResume::CellUnavailable,
+            ResumeOutcome::Escalated(reason) => CloudResume::Escalated {
+                reason: reason.to_owned(),
+            },
+            ResumeOutcome::Ended(code) => CloudResume::Ended {
+                reason: code.as_str().to_owned(),
+            },
         })
     }
 }
@@ -7597,6 +8055,76 @@ mod tests {
         assert_eq!(sanitize_id("a b;c"), "abc");
     }
 
+    /// A run's kept delivery that its store cannot give back now is tried again: the run never
+    /// goes on without it, and asking again may read it.
+    #[test]
+    fn another_runs_kept_delivery_is_ignored_even_when_it_no_longer_parses() {
+        use tamma_brain_client::NotRestored;
+        let unusable = Err(NotRestored::Unusable(KEPT_DELIVERY_UNUSABLE));
+        assert_eq!(
+            kept_delivery_of(json!({"run_id": "run-old"}), "run-1").map(|k| k.is_some()),
+            Ok(false),
+            "another run's leftover"
+        );
+        assert_eq!(
+            kept_delivery_of(json!({"run_id": "run-1"}), "run-1").map(|k| k.is_some()),
+            unusable,
+            "this run's, no longer parsing"
+        );
+        assert_eq!(
+            kept_delivery_of(json!({"run_id": 5}), "run-1").map(|k| k.is_some()),
+            unusable,
+            "whose it is cannot be read"
+        );
+    }
+
+    #[test]
+    fn a_kept_delivery_the_store_cannot_give_back_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf = Arc::new(
+            tamma_workflows::Workflows::open(
+                tamma_workflows::WorkflowsConfig::new(
+                    dir.path().into(),
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                ),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap(),
+        );
+        // A row the store does not hold: reading its kept state fails.
+        let row = tamma_workflows::engine::WorkflowRow {
+            workflow_id: "wf-not-stored".into(),
+            definition_id: "tamma-ai.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: String::new(),
+            project_id: String::new(),
+            correlation_id: String::new(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 0,
+            dry_run: false,
+            params: Value::Null,
+            graph: Vec::new(),
+            accepted: Default::default(),
+            outputs: Default::default(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let exec = DaemonExecutor::new(
+            None,
+            None,
+            Arc::downgrade(&wf),
+            Some(row),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        assert_eq!(
+            exec.restore_delivery("run-1"),
+            Err(tamma_brain_client::NotRestored::Unreadable)
+        );
+    }
+
     #[test]
     fn sync_branch_without_worktree_reports_no_workspace() {
         let dir = tempfile::tempdir().unwrap();
@@ -7929,6 +8457,77 @@ mod tests {
         );
     }
 
+    /// A delivery step run again after a restart reports what its effects already did, as the
+    /// dispatch would have, and nothing when they never finished.
+    #[test]
+    fn a_delivery_done_before_a_restart_is_reported_as_it_ended() {
+        use tamma_workflows::engine::CloudDelivered as D;
+        let ledger = |entries: &'static [(&'static str, Value)]| {
+            move |stage: &str| {
+                entries
+                    .iter()
+                    .find(|(s, _)| *s == stage)
+                    .map(|(_, v)| v.clone())
+            }
+        };
+        let none: &[(&str, Value)] = &[];
+        for key in ["push", "merge", "open_pull_request", "commit"] {
+            assert_eq!(super::already_delivered(key, ledger(none)), None, "{key}");
+        }
+        let remote = Box::leak(Box::new([
+            ("push", json!({"mode": "remote"})),
+            ("pr", json!({"mode": "remote"})),
+            ("merge", json!({"mode": "remote"})),
+        ]));
+        assert_eq!(
+            super::already_delivered("push", ledger(remote)),
+            Some(D::Delivered)
+        );
+        assert_eq!(
+            super::already_delivered("merge", ledger(remote)),
+            Some(D::Delivered)
+        );
+        assert_eq!(
+            super::already_delivered("open_pull_request", ledger(remote)),
+            Some(D::Delivered)
+        );
+        let local_push = Box::leak(Box::new([("push", json!({"mode": "local"}))]));
+        assert_eq!(
+            super::already_delivered("push", ledger(local_push)),
+            Some(D::DeliveredNoRemote)
+        );
+        // A pull request that stayed local went on to its merge effect.
+        let pushed_only = Box::leak(Box::new([("pr", json!({"mode": "local"}))]));
+        assert_eq!(
+            super::already_delivered("open_pull_request", ledger(pushed_only)),
+            None
+        );
+        let merged = Box::leak(Box::new([
+            ("pr", json!({"mode": "local"})),
+            ("merge", json!({"mode": "local", "merged": true})),
+        ]));
+        assert_eq!(
+            super::already_delivered("open_pull_request", ledger(merged)),
+            Some(D::DeliveredLocalMerge)
+        );
+        let ready = Box::leak(Box::new([
+            ("pr", json!({"mode": "local"})),
+            ("merge", json!({"mode": "local", "merged": false})),
+        ]));
+        assert_eq!(
+            super::already_delivered("open_pull_request", ledger(ready)),
+            Some(D::DeliveredLocalReady)
+        );
+        let merged_remote = Box::leak(Box::new([
+            ("pr", json!({"mode": "local"})),
+            ("merge", json!({"mode": "remote"})),
+        ]));
+        assert_eq!(
+            super::already_delivered("open_pull_request", ledger(merged_remote)),
+            Some(D::Delivered)
+        );
+    }
+
     /// A Lite `push` / `merge` stage delivers nothing before the change is verified and
     /// approved (`needs_approval`, and neither a gate nor an effect is reached). A push in a
     /// project whose remotes git cannot read fails; it is never taken as "no remote". A push
@@ -8046,9 +8645,11 @@ mod tests {
         let repo_json = |p: &Path| serde_json::json!(p.to_str().unwrap());
 
         // Not verified, not approved, or neither: nothing is delivered, and the person's
-        // review gate is never asked (it would report `governance.denied`).
+        // review gate is never asked (it would report `governance.denied`). An unverified
+        // change goes back to its checks (no approval can help it, whether or not one was
+        // given); only a verified change asks for the approval.
         for (verified, approved) in [(false, false), (true, false), (false, true)] {
-            for key in ["push", "merge"] {
+            for key in ["push", "merge", "open_pull_request"] {
                 let exec = exec_for(repo_json(with_remote.path()));
                 {
                     let mut d = exec.delivery.lock().unwrap();
@@ -8056,19 +8657,28 @@ mod tests {
                     d.approved = approved;
                 }
                 let out = exec.execute(&ctx, &call(key));
-                assert_eq!(
-                    out.status,
-                    CallStatus::Blocked,
-                    "{key} {verified} {approved}"
-                );
+                let (status, note, outcome) = if verified {
+                    (
+                        CallStatus::Blocked,
+                        "git_action.requires_approval",
+                        Some(ActionOutcome::NeedsApproval),
+                    )
+                } else {
+                    (
+                        CallStatus::NeedsRevision,
+                        "git_action.unverified_change",
+                        None,
+                    )
+                };
+                assert_eq!(out.status, status, "{key} {verified} {approved}");
                 assert_eq!(
                     out.note.as_deref(),
-                    Some("git_action.requires_approval"),
+                    Some(note),
                     "{key} {verified} {approved}"
                 );
                 assert_eq!(
                     tamma_brain_client::derive_action_outcome(&out),
-                    Some(ActionOutcome::NeedsApproval),
+                    outcome,
                     "{key} {verified} {approved}"
                 );
             }
@@ -8086,9 +8696,16 @@ mod tests {
             assert_eq!(out.action_outcome, None, "{repo_path}");
         }
 
-        // No remote: flows through the normal review/approval gate (not an early denial), so an
-        // unverified/unapproved delivery asks for approval instead of claiming `no_remote`.
+        // No remote: flows through the normal checks and approval gates (not an early denial),
+        // so an unverified delivery goes back to its checks and a verified, unapproved one asks
+        // for approval, instead of claiming `no_remote`.
         let out = exec_for(repo_json(no_remote.path())).execute(&ctx, &call("push"));
+        assert_eq!(out.status, CallStatus::NeedsRevision);
+        assert_eq!(out.note.as_deref(), Some("git_action.unverified_change"));
+        assert_eq!(tamma_brain_client::derive_action_outcome(&out), None);
+        let exec = exec_for(repo_json(no_remote.path()));
+        exec.delivery.lock().unwrap().verified = true;
+        let out = exec.execute(&ctx, &call("push"));
         assert_eq!(out.status, CallStatus::Blocked);
         assert_eq!(out.note.as_deref(), Some("git_action.requires_approval"));
         assert_eq!(

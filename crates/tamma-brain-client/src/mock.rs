@@ -127,6 +127,8 @@ struct RunState {
     /// Who may answer the open wait, saved with it as the cell saves it, and its options.
     wait_rule: (AnswerRule, Vec<WaitOption>),
     events: Vec<Value>,
+    /// The cell lost the run's history: its events read back empty, marked incomplete.
+    history_incomplete: bool,
     /// Parent only: the human scenario its children run.
     child_human: u8,
     /// `coding-child.v1`: the fan-out is one `desktop-coding` child with these labels.
@@ -140,11 +142,20 @@ struct RunState {
     spent: Vec<String>,
     /// Optional `not_delivered` reason_code to emit on terminal `Complete` (Engine 9 test hook).
     not_delivered_reason: Option<String>,
+    /// The decision (`{kind, body}`) the run was last given: what a resume gives back and what
+    /// `/workflows/active` reports.
+    current: Option<Value>,
     /// Waits the test scripted (see [`MockBrain::set_playbook_waits`]): `(after stage, wait)`.
     scripted_waits: VecDeque<(String, AwaitHumanDirective)>,
     /// The open wait is a scripted one: `respond` takes any choice and goes on with the
     /// playbook.
     scripted_open: bool,
+    /// Lite: the wait the run's token was last given for, and when it opened (on the mock's
+    /// Lite clock). A wait shown again keeps it: the token dies 48 hours after the wait opened.
+    wait_opened: Option<(String, u64)>,
+    /// The delivery step an open `action_needs_approval` wait runs again once approved, as
+    /// the cell runs the stage again with its action approved.
+    approve_again: Option<StepDirective>,
 }
 
 impl RunState {
@@ -206,6 +217,28 @@ struct State {
     idempotent_start_replay: bool,
     /// Cached `StartRunResponse` per `client_request_id` when `idempotent_start_replay` is enabled.
     start_responses_by_client_request_id: HashMap<String, Value>,
+    /// Stages whose next `next-step` is never answered and never seen (see
+    /// [`MockBrain::hold_next_step`]).
+    held_stages: HashSet<String>,
+    /// How many `next-step` requests were held.
+    held_hits: usize,
+    /// How a generic run's next answered wait ends it instead of going on (see
+    /// [`MockBrain::end_on_answer`]).
+    end_on_answer: Option<String>,
+    /// `await-human.v1`'s question has no deadline (`expires_at_ms: 0`).
+    waits_without_deadline: bool,
+    /// The seat is on Tamma AI Lite (see [`MockBrain::lite`]).
+    lite: bool,
+    /// Engine 21: a resume of a finished run answers with its ending, with `ended_by_cell`
+    /// when this is `Some(true)` (see [`MockBrain::answer_resumes_with_endings`]).
+    endings_on_resume: Option<bool>,
+    /// Live runs `/workflows/active` leaves out (see [`MockBrain::unlist`]).
+    unlisted: HashSet<String>,
+    /// How far the test moved the Lite clock past the real one.
+    lite_clock_ms: u64,
+    /// Lite: the reply a resume of a run not at a wait gave, by the token it was sent with,
+    /// so a repeat replays it.
+    lite_replies: HashMap<String, Value>,
 }
 
 /// How the cell's compiled workflow leaves the playbook's straight path, as far as the mock
@@ -552,7 +585,8 @@ impl MockBrain {
             .unwrap_or_default()
     }
 
-    /// The next request to `path` fails with `status` / `code` (queued, one per call).
+    /// The next request to `path` fails with `status` / `code` (queued, one per call). A
+    /// `status` of `200` answers a body no client can read (`code` is then unused).
     pub fn inject(&self, path: &str, status: u16, code: ErrorCode) {
         if let Ok(mut s) = self.state.lock() {
             s.injected.push_back((path.to_owned(), status, code));
@@ -638,6 +672,133 @@ impl MockBrain {
     pub fn github_acks(&self) -> Vec<u64> {
         self.gh(|g| g.acks.clone())
     }
+
+    /// The next `next-step` for `stage_id` is held: never answered, and the mock does nothing
+    /// with it (a receipt lost on its way, as when Tamma stops while sending it).
+    pub fn hold_next_step(&self, stage_id: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            s.held_stages.insert(stage_id.to_owned());
+        }
+    }
+
+    /// Every open wait expires now, as the cell's timer closes it at its deadline.
+    pub fn expire_waits(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            for r in s.runs.values_mut() {
+                if let Some((_, expires)) = r.waiting.as_mut() {
+                    *expires = 1;
+                }
+            }
+        }
+    }
+
+    /// The next answer to a generic run's wait ends the run: `escalate` (the cell escalates
+    /// it) or `halt` (the cell halts it), instead of going on to `implement`.
+    pub fn end_on_answer(&self, how: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            s.end_on_answer = Some(how.to_owned());
+        }
+    }
+
+    /// `await-human.v1`'s question has no deadline from now on: only a person may answer it.
+    pub fn waits_without_deadline(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.waits_without_deadline = true;
+        }
+    }
+
+    /// The seat is on Tamma AI Lite (tamma-brain #113): there is no `/workflows/active` list
+    /// (404), and `respond {run_token, resume_state}` at a question or approval gives the same
+    /// wait back with the token it was sent with, caches nothing and records no event. A token
+    /// the run moved on from is `409 stale_step`; a token dies 48 hours after its wait opened
+    /// (`401 run_token_expired`), a wait shown again not renewing it. A run not at a wait gets
+    /// its step again with a higher step sequence, cached: a repeat replays it.
+    pub fn lite(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.lite = true;
+        }
+    }
+
+    /// `/workflows/active` leaves out `run_id` while it is still live, as the gateway drops a
+    /// run it cannot read (tamma-brain #115).
+    pub fn unlist(&self, run_id: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            s.unlisted.insert(run_id.to_owned());
+        }
+    }
+
+    /// Moves the Lite clock on by `ms` (see [`Self::lite`]).
+    pub fn advance_lite_clock(&self, ms: u64) {
+        if let Ok(mut s) = self.state.lock() {
+            s.lite_clock_ms += ms;
+        }
+    }
+
+    /// Ends `run_id` as [`Self::expire_run`] does, and loses its history: its events read back
+    /// empty with `history_incomplete`, so nothing says how it ended.
+    pub fn expire_run_losing_history(&self, run_id: &str) {
+        self.expire_run(run_id);
+        self.lose_history(run_id);
+    }
+
+    /// The cell loses `run_id`'s history, and nothing else: its events read back empty with
+    /// `history_incomplete`; the run goes on as it was.
+    pub fn lose_history(&self, run_id: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(r) = s.runs.get_mut(run_id) {
+                r.events.clear();
+                r.history_incomplete = true;
+            }
+        }
+    }
+
+    /// The cell is on engine 21 (tamma #874): a resume of a finished run answers `200` with
+    /// how it ended instead of `409 instance_finished`, marked `ended_by_cell` when `by_cell`.
+    pub fn answer_resumes_with_endings(&self, by_cell: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            s.endings_on_resume = Some(by_cell);
+        }
+    }
+
+    /// `run_id` completes on the cell now, as a receipt Tamma sent before it stopped would
+    /// have completed it: it is listed no more.
+    pub fn complete_run(&self, run_id: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(r) = s.runs.get_mut(run_id) {
+                r.waiting = None;
+                r.event(json!({"kind": "run.finished", "outcome": "completed"}));
+                r.current = Some(json!({"kind": "complete", "body": {
+                    "run_id": run_id, "steps_executed": 1,
+                    "receipt_chain_hash": "c".repeat(64)}}));
+            }
+        }
+    }
+
+    /// `run_id` runs past its time limit now: the cell ends it (`run.finished` with outcome
+    /// `run_expired`) and lists it no more.
+    pub fn expire_run(&self, run_id: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(r) = s.runs.get_mut(run_id) {
+                r.waiting = None;
+                r.event(json!({"kind": "run.finished", "outcome": "run_expired"}));
+                r.current = Some(json!({"kind": "halt",
+                    "body": {"code": "run_expired", "message": "The run expired."}}));
+            }
+        }
+    }
+
+    /// How many `next-step` requests were held (see [`Self::hold_next_step`]).
+    pub fn held_hits(&self) -> usize {
+        self.state.lock().map(|s| s.held_hits).unwrap_or(0)
+    }
+
+    /// The `run.resumed` events of `run_id` that a `resume_state` resume recorded.
+    pub fn resumes(&self, run_id: &str) -> usize {
+        self.events(run_id)
+            .iter()
+            .filter(|e| e["kind"] == "run.resumed" && e["reason_code"].is_string())
+            .count()
+    }
 }
 
 impl Drop for MockBrain {
@@ -716,6 +877,24 @@ async fn serve(mut stream: TcpStream, ctx: Ctx) -> std::io::Result<()> {
     });
     if let Some(ms) = delay {
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+    if req.path == "/v1/workflows/next-step" {
+        let stage = serde_json::from_slice::<Value>(&req.body)
+            .ok()
+            .and_then(|b| b["stage_id"].as_str().map(str::to_owned));
+        let held = ctx.state.lock().is_ok_and(|mut s| {
+            let held = stage.is_some_and(|st| s.held_stages.remove(&st));
+            if held {
+                s.held_hits += 1;
+            }
+            held
+        });
+        if held {
+            // Never answered and never handled: the caller gives up (or stops) with no answer.
+            // Bounded, so a test that fails while one is held still ends.
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            return Ok(());
+        }
     }
     let (mut status, mut body, resp_etag) = handle_with_headers(&ctx, &req);
     if status == 200 && req.method == "GET" && req.path.starts_with("/v2/events") {
@@ -916,6 +1095,9 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
     };
     if let Some(i) = st.injected.iter().position(|(p, _, _)| *p == req.path) {
         if let Some((_, status, code)) = st.injected.remove(i) {
+            if status == 200 {
+                return (200, json!({"unreadable": true}));
+            }
             return err(status, code, "injected");
         }
     }
@@ -999,7 +1181,8 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
                 .headers
                 .get(PROTOCOL_VERSION_HEADER)
                 .is_some_and(|v| v == PROTOCOL_VERSION_V2);
-            start(ctx, &mut st, &body, asked_v2)
+            let out = start(ctx, &mut st, &body, asked_v2);
+            record_current(&mut st, out)
         }
         "/v1/workflows/next-step" if req_run_of(&st, &body).is_some() => {
             requirements_next(ctx, &mut st, &body)
@@ -1024,10 +1207,29 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         "/v1/workflows/next-step" => {
             let out = next_step(ctx, &mut st, &body);
             note_wait(&mut st, &out);
-            out
+            record_current(&mut st, out)
         }
-        "/v1/workflows/respond" => respond(ctx, &mut st, &body),
-        "/v1/workflows/active" => requirements_active(&st, &body),
+        "/v1/workflows/respond"
+            if st.lite && body.get("resume_state").is_some_and(|v| !v.is_null()) =>
+        {
+            lite_resume(&mut st, &body)
+        }
+        "/v1/workflows/respond" if body.get("resume_state").is_some_and(|v| !v.is_null()) => {
+            resume(&mut st, &body)
+        }
+        "/v1/workflows/respond" => {
+            let out = respond(ctx, &mut st, &body);
+            record_current(&mut st, out)
+        }
+        "/v1/workflows/active" if st.lite => err(404, ErrorCode::NotFound, "not found"),
+        "/v1/workflows/active" => {
+            let generic = generic_active(&mut st, &body);
+            let (code, mut out) = requirements_active(&st, &body);
+            if let Some(runs) = out["runs"].as_array_mut() {
+                runs.extend(generic);
+            }
+            (code, out)
+        }
         "/v1/workflows/cancel" => requirements_cancel(&mut st, &body),
         "/v1/workflows/events" => run_events(&mut st, &body),
         "/v1/workflows/evaluate" => {
@@ -1365,6 +1567,21 @@ fn checks_failed_route(
     Some((steps, loops))
 }
 
+/// Where a delivery of an unverified change goes again (see the `needs_revision` route): the
+/// playbook from its last verify stage before `deliver_stage` on.
+fn revise_route(r: &RunState, deliver_stage: &str) -> Option<VecDeque<StepDirective>> {
+    let end = r
+        .playbook
+        .iter()
+        .position(|s| s.stage_id == deliver_stage)?;
+    let verify_at = r.playbook[..end].iter().rposition(|s| {
+        s.exact_calls
+            .iter()
+            .any(|c| matches!(c, ExactCall::VerifyGate { .. }))
+    })?;
+    Some(r.playbook[verify_at..].iter().cloned().collect())
+}
+
 fn mint(st: &mut State, run_id: &str) -> String {
     if let Some(r) = st.runs.get_mut(run_id) {
         if !r.token.is_empty() {
@@ -1625,6 +1842,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         Some(r) => (r.phase, r.scenario_full, r.parent.clone()),
         None => return err(401, ErrorCode::InvalidRunToken, "invalid run token"),
     };
+    let no_deadline = st.waits_without_deadline;
     if let Some(r) = st.runs.get_mut(&run_id) {
         if r.waiting.is_some() {
             return err(409, ErrorCode::Conflict, "run is waiting for an answer");
@@ -1678,6 +1896,22 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                     }
                     r.steps = again;
                     failed = false;
+                }
+            }
+            // A delivery of a change that is not verified (`needs_revision`) goes back through
+            // its checks, as the cell's `on_revise` sends it: from the last verify stage before
+            // this delivery, while the run's loops are under `max_loops` (one round at least);
+            // after that, or with no verify stage, it asks the person as a failed delivery.
+            if req.receipt.status == ReceiptStatus::NeedsRevision {
+                match revise_route(r, &req.stage_id) {
+                    Some(mut again) if r.loop_count < r.routes.max_loops.max(1) => {
+                        r.loop_count += 1;
+                        for (i, d) in again.iter_mut().enumerate() {
+                            d.step_seq = req.step_seq + 1 + i as u32;
+                        }
+                        r.steps = again;
+                    }
+                    _ => failed = true,
                 }
             }
             match req.receipt.action_outcome {
@@ -1742,6 +1976,13 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             "Approve this delivery action?",
                         )
                     };
+                    if !failed {
+                        r.approve_again = r
+                            .playbook
+                            .iter()
+                            .find(|s| s.stage_id == req.stage_id)
+                            .cloned();
+                    }
                     let wait_id = format!("wait-approve-{}", req.step_seq);
                     let expires_at_ms = now_ms() + 600_000;
                     r.waiting = Some((wait_id.clone(), expires_at_ms));
@@ -1799,6 +2040,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             r.human_asked = true;
             let expires_at_ms = if r.human_scenario == 2 {
                 now_ms() + 100
+            } else if no_deadline {
+                0
             } else {
                 now_ms() + 600_000
             };
@@ -2443,14 +2686,46 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         json!({"kind": "run.resumed", "wait_id": wait_id, "choice": choice,
                    "answered_by": req.answered_by}),
     );
+    if let Some(mut again) = r.approve_again.take().filter(|_| choice == "approve") {
+        again.step_seq = r
+            .current
+            .as_ref()
+            .and_then(|c| c["body"]["step_seq"].as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(again.step_seq);
+        let token = mint(st, &run_id);
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION, "run_token": token,
+                   "decision": Decision::Execute(again)}),
+        );
+    }
+    let stage = r
+        .current
+        .as_ref()
+        .and_then(|c| c["body"]["stage_id"].as_str())
+        .unwrap_or("plan")
+        .to_owned();
+    let ends = st.end_on_answer.take();
     let token = mint(st, &run_id);
-    let d = Decision::Execute(directive(
-        &ctx.marker,
-        3,
-        "implement",
-        Role::Implementer,
-        vec![],
-    ));
+    let d = match ends.as_deref() {
+        Some("escalate") => Decision::Escalate(crate::protocol::EscalationDirective {
+            stage_id: stage,
+            reason_code: "plan.rejected".into(),
+            message: "The plan was turned down.".into(),
+        }),
+        Some(_) => Decision::Halt(crate::protocol::HaltReason {
+            code: crate::protocol::HaltCode::PolicyViolation,
+            message: "The cell stopped the run.".into(),
+        }),
+        None => Decision::Execute(directive(
+            &ctx.marker,
+            3,
+            "implement",
+            Role::Implementer,
+            vec![],
+        )),
+    };
     (
         200,
         json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
@@ -2486,11 +2761,12 @@ fn run_events(st: &mut State, body: &Value) -> (u16, Value) {
         .filter(|e| e["seq"].as_u64().is_some_and(|s| s > after))
         .cloned()
         .collect();
-    (
-        200,
-        json!({"protocol_version": PROTOCOL_VERSION, "run_id": run_id,
-               "workflow_version": "3", "events": events}),
-    )
+    let mut page = json!({"protocol_version": PROTOCOL_VERSION, "run_id": run_id,
+                          "workflow_version": "3", "events": events});
+    if r.history_incomplete {
+        page["history_incomplete"] = json!(true);
+    }
+    (200, page)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2840,6 +3116,217 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
             err(400, ErrorCode::BadRequest, "choice")
         }
     }
+}
+
+/// Keeps the decision a generic run was given (start, next-step, respond) as its `current`.
+fn record_current(st: &mut State, out: (u16, Value)) -> (u16, Value) {
+    if out.0 != 200 {
+        return out;
+    }
+    let decision = match out.1.get("directive") {
+        Some(d) => json!({"kind": "execute", "body": d}),
+        None => out.1["decision"].clone(),
+    };
+    let token = out.1["run_token"].as_str().unwrap_or_default();
+    let now = now_ms() + st.lite_clock_ms;
+    if let Some(r) = st.runs.values_mut().find(|r| r.token == token) {
+        if decision["kind"] == "await_human" {
+            let wait_id = decision["body"]["wait_id"].as_str().unwrap_or_default();
+            if r.wait_opened.as_ref().is_none_or(|(w, _)| w != wait_id) {
+                r.wait_opened = Some((wait_id.to_owned(), now));
+            }
+        }
+        r.current = Some(decision);
+    }
+    out
+}
+
+/// How long a Lite token lives after its wait opened.
+const LITE_TOKEN_TTL_MS: u64 = 48 * 60 * 60 * 1000;
+
+/// `respond {run_token, resume_state}` on Lite (see [`MockBrain::lite`]).
+fn lite_resume(st: &mut State, body: &Value) -> (u16, Value) {
+    let req: RespondRequest = match serde_json::from_value(body.clone()) {
+        Ok(r) => r,
+        Err(_) => return err(400, ErrorCode::BadRequest, "respond"),
+    };
+    if req.wait_id.is_some() || req.choice.is_some() {
+        return err(400, ErrorCode::BadRequest, "resume_state with an answer");
+    }
+    if let Some(replay) = st.lite_replies.get(&req.run_token) {
+        return (200, replay.clone());
+    }
+    let now = now_ms() + st.lite_clock_ms;
+    let Some((run_id, r)) = st
+        .runs
+        .iter_mut()
+        .find(|(_, r)| r.token == req.run_token || r.spent.contains(&req.run_token))
+    else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    let run_id = run_id.clone();
+    if r.token != req.run_token {
+        return err(409, ErrorCode::StaleStep, "stale step");
+    }
+    let Some(current) = r.current.clone().filter(|d| !is_terminal_decision(d)) else {
+        return err(409, ErrorCode::InstanceFinished, "run finished");
+    };
+    if current["kind"] == "await_human" && r.waiting.is_some() {
+        let opened = r.wait_opened.as_ref().map_or(0, |(_, at)| *at);
+        if now >= opened + LITE_TOKEN_TTL_MS {
+            return err(401, ErrorCode::RunTokenExpired, "run token expired");
+        }
+        // The same wait, the same token: nothing cached, no event.
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION, "run_token": req.run_token,
+                   "decision": current}),
+        );
+    }
+    let mut again = current;
+    if let Some(seq) = again["body"]["step_seq"].as_u64() {
+        again["body"]["step_seq"] = json!(seq + 1);
+    }
+    if let Some(r) = st.runs.get_mut(&run_id) {
+        r.event(json!({"kind": "run.resumed", "reason_code": "resume_interrupted"}));
+        r.current = Some(again.clone());
+    }
+    let token = mint(st, &run_id);
+    let reply =
+        json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": again});
+    st.lite_replies.insert(req.run_token, reply.clone());
+    (200, reply)
+}
+
+fn is_terminal_decision(d: &Value) -> bool {
+    matches!(
+        d["kind"].as_str(),
+        Some("complete" | "halt" | "escalate" | "not_delivered")
+    )
+}
+
+/// `respond {run_token, resume_state}` for a generic run, as the cell answers it
+/// (`docs/DESKTOP-CLIENT.md`): the step the run is at, with the same step sequence and a new
+/// token. It changes nothing. A run that waits for the person refuses it (`409`): answer the
+/// wait instead.
+fn resume(st: &mut State, body: &Value) -> (u16, Value) {
+    let req: RespondRequest = match serde_json::from_value(body.clone()) {
+        Ok(r) => r,
+        Err(_) => return err(400, ErrorCode::BadRequest, "respond"),
+    };
+    if req.wait_id.is_some() || req.choice.is_some() {
+        return err(400, ErrorCode::BadRequest, "resume_state with an answer");
+    }
+    let Some(run_id) = st
+        .runs
+        .iter()
+        .find(|(_, r)| r.token == req.run_token)
+        .map(|(id, _)| id.clone())
+    else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    let endings = st.endings_on_resume;
+    let Some(r) = st.runs.get_mut(&run_id) else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    if r.waiting.is_some() {
+        return err(409, ErrorCode::Conflict, "run is awaiting a human answer");
+    }
+    let Some(current) = r.current.clone().filter(|d| !is_terminal_decision(d)) else {
+        // Engine 21 says how it ended, changes nothing, and can be asked again.
+        if let (Some(by_cell), Some(ending)) = (endings, r.current.clone()) {
+            let mut out = json!({"protocol_version": PROTOCOL_VERSION,
+                                 "run_token": req.run_token, "decision": ending});
+            if by_cell {
+                out["ended_by_cell"] = json!(true);
+            }
+            return (200, out);
+        }
+        return err(409, ErrorCode::InstanceFinished, "run finished");
+    };
+    let reason = match req.resume_state {
+        Some(crate::protocol::ResumeState::Suspended) => "resume_suspended",
+        _ => "resume_interrupted",
+    };
+    r.event(json!({"kind": "run.resumed", "reason_code": reason}));
+    let token = mint(st, &run_id);
+    (
+        200,
+        json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": current}),
+    )
+}
+
+/// The open generic root runs for `/workflows/active`. A wait past its expiry is closed first,
+/// as the cell's timer would have closed it.
+fn generic_active(st: &mut State, body: &Value) -> Vec<Value> {
+    let filters = ["device_id", "thread_id", "project_id"];
+    let mut out = Vec::new();
+    let mut ids: Vec<String> = st.runs.keys().cloned().collect();
+    ids.sort();
+    for id in ids {
+        let context = st.run_contexts.get(&id).cloned().unwrap_or(Value::Null);
+        let matches = filters.iter().all(|k| {
+            body.get(*k)
+                .is_none_or(|v| v.is_null() || context[*k] == *v)
+        });
+        let unlisted = st.unlisted.contains(&id);
+        let Some(r) = st.runs.get_mut(&id) else {
+            continue;
+        };
+        if let Some((wait_id, expires)) = r.waiting.clone() {
+            if expires != 0 && now_ms() >= expires {
+                r.waiting = None;
+                r.event(json!({"kind": "run.human_wait_expired", "wait_id": wait_id}));
+                r.event(json!({"kind": "run.finished", "outcome": "wait_expired"}));
+                r.current = Some(json!({"kind": "halt",
+                    "body": {"code": "wait_expired", "message": "The wait expired."}}));
+            }
+        }
+        let Some(current) = r.current.clone() else {
+            continue;
+        };
+        if !matches || r.parent.is_some() || r.ended.is_some() || is_terminal_decision(&current) {
+            continue;
+        }
+        if unlisted {
+            continue;
+        }
+        let (waiting_for, stage, wait) = match current["kind"].as_str() {
+            Some("await_human") if r.waiting.is_some() => {
+                let w = &current["body"];
+                // As the gateway lists it: no `expires_at_ms` for a wait with no deadline.
+                let mut wait = json!({
+                    "wait_id": w["wait_id"], "stage_id": w["stage_id"], "kind": w["kind"],
+                    "question": w["question"], "options": w["options"],
+                });
+                if w["expires_at_ms"].as_u64().is_some_and(|e| e > 0) {
+                    wait["expires_at_ms"] = w["expires_at_ms"].clone();
+                }
+                for k in [
+                    "reason_code",
+                    "questions",
+                    "action_key",
+                    "assumed",
+                    "assumption_reason",
+                ] {
+                    if !w[k].is_null() {
+                        wait[k] = w[k].clone();
+                    }
+                }
+                ("human", w["stage_id"].clone(), Some(wait))
+            }
+            Some("spawn_sub_workflows") => ("children", current["body"]["stage_id"].clone(), None),
+            _ => ("step", current["body"]["stage_id"].clone(), None),
+        };
+        let mut run = json!({"run_id": id, "workflow_id": "generic", "workflow_version": "3",
+            "stage_id": stage, "stage_label": stage, "waiting_for": waiting_for,
+            "round": 0, "started_at_ms": 0, "updated_at_ms": now_ms()});
+        if let Some(w) = wait {
+            run["wait"] = w;
+        }
+        out.push(run);
+    }
+    out
 }
 
 fn requirements_active(st: &State, body: &Value) -> (u16, Value) {

@@ -1270,6 +1270,149 @@ impl Workspace {
         }))
     }
 
+    /// Makes a run's checkout again at its recorded path after it was removed outside Tamma,
+    /// from the run's saved change (`head`, its commit, with `tree`, its tree) and the run's
+    /// branch. With both, the checkout is on the branch with its files and index set to `tree`
+    /// (a saved change is a commit the branch does not have yet); with the branch gone, on a new
+    /// branch of that name at `head`; with the change gone, on the branch as it is, which does
+    /// not hold the change. Returns the path and whether it holds the change. The record is
+    /// active again. Refused, with nothing written, when something is at the path or neither
+    /// the change nor the branch is left.
+    pub fn recreate_missing(
+        &self,
+        worktree_id: &str,
+        head: &str,
+        tree: &str,
+    ) -> Result<(PathBuf, bool)> {
+        let rec = self.get(worktree_id)?;
+        let _guard = self.lock_record(&rec);
+        if std::fs::symlink_metadata(&rec.worktree_path).is_ok() {
+            return Err(GitError::Conflict(
+                "Something is at the run's checkout path".into(),
+            ));
+        }
+        let (branch_ref, branch) = rec
+            .branch
+            .as_deref()
+            .and_then(|reference| {
+                reference
+                    .strip_prefix("refs/heads/")
+                    .map(|branch| (reference, branch))
+            })
+            .ok_or_else(|| GitError::Conflict("Missing run branch".into()))?;
+        let exists = |name: &str| -> Result<bool> {
+            Ok(self
+                .git
+                .cmd(&rec.repo_common_dir)
+                .args(["rev-parse", "--verify", "--quiet", "--end-of-options", name])
+                .run_allow_fail()?
+                .success())
+        };
+        let has_change =
+            exists(&format!("{head}^{{commit}}"))? && exists(&format!("{tree}^{{tree}}"))?;
+        let from_branch = exists(branch_ref)?;
+        if !has_change && !from_branch {
+            return Err(GitError::Conflict(
+                "Nothing is left to make the run's checkout from".into(),
+            ));
+        }
+        self.forget_stale_entry(&rec)?;
+        let add = self.git.cmd(&rec.repo_common_dir).args([
+            "worktree",
+            "add",
+            "--lock",
+            "--reason",
+            &format!("tamma-op:{}", rec.operation_id),
+        ]);
+        if from_branch {
+            // Git refuses a branch checked out elsewhere. Never force or reset it.
+            add.arg("--end-of-options")
+                .arg(&rec.worktree_path)
+                .arg(branch)
+                .run()?;
+        } else {
+            add.args(["-b", branch, "--end-of-options"])
+                .arg(&rec.worktree_path)
+                .arg(head)
+                .run()?;
+        }
+        let on_branch = self
+            .git
+            .cmd(&rec.worktree_path)
+            .args(["symbolic-ref", "HEAD"])
+            .run_allow_fail()?;
+        if !on_branch.success() || on_branch.text() != branch_ref {
+            let _ = self
+                .git
+                .cmd(&rec.repo_common_dir)
+                .args(["worktree", "unlock", "--end-of-options"])
+                .arg(&rec.worktree_path)
+                .run();
+            let _ = self
+                .git
+                .cmd(&rec.repo_common_dir)
+                .args(["worktree", "remove", "--end-of-options"])
+                .arg(&rec.worktree_path)
+                .run();
+            return Err(GitError::Conflict(
+                "Run branch changed while making its checkout again".into(),
+            ));
+        }
+        if from_branch && has_change {
+            self.git
+                .cmd(&rec.worktree_path)
+                .args(["read-tree", "--reset", "-u", tree])
+                .run()?;
+        }
+        let now_head = self.git.head(&rec.worktree_path)?;
+        self.mutate(|m| {
+            if let Some(r) = m.worktree_mut(worktree_id) {
+                r.ownership_state = Ownership::Active;
+                r.head = now_head;
+                r.note = Some("made again from the run branch".into());
+                r.updated_at = tamma_core::now_rfc3339();
+            }
+            Ok(())
+        })?;
+        Ok((rec.worktree_path, has_change))
+    }
+
+    /// Forgets a run's checkout record whose folder is gone and that [`Self::recreate_missing`]
+    /// could not make again, so the run can make a new checkout. Refused while anything is at
+    /// its path.
+    pub fn forget_missing(&self, worktree_id: &str) -> Result<()> {
+        let rec = self.get(worktree_id)?;
+        let _guard = self.lock_record(&rec);
+        if std::fs::symlink_metadata(&rec.worktree_path).is_ok() {
+            return Err(GitError::Conflict(
+                "Something is at the run's checkout path".into(),
+            ));
+        }
+        self.forget_stale_entry(&rec)?;
+        self.mutate(|m| {
+            m.worktrees.retain(|w| w.worktree_id != worktree_id);
+            m.repo_states.remove(worktree_id);
+            Ok(())
+        })
+    }
+
+    /// Git still lists a checkout whose folder was deleted, and Tamma's `tamma-op` lock on it
+    /// keeps `git worktree prune` from forgetting it: unlock that one entry (its folder is
+    /// gone, checked by the caller), then prune entries whose folders are gone.
+    fn forget_stale_entry(&self, rec: &WorktreeRecord) -> Result<()> {
+        // Refused when Git lists no such entry, or it is not locked: nothing to unlock then.
+        self.git
+            .cmd(&rec.repo_common_dir)
+            .args(["worktree", "unlock", "--end-of-options"])
+            .arg(&rec.worktree_path)
+            .run_allow_fail()?;
+        self.git
+            .cmd(&rec.repo_common_dir)
+            .args(["worktree", "prune"])
+            .run()?;
+        Ok(())
+    }
+
     /// Recreate the same checkout and index when a failed workflow is resumed.
     pub fn resume_archived(&self, rec: &WorktreeRecord, checkpoint: &str) -> Result<()> {
         let _guard = self.lock_record(rec);

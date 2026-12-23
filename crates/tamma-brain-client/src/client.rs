@@ -617,7 +617,12 @@ impl RemoteWorkflowBrain {
             )
             .await
         {
-            Err(e) if e.is_unauthorized() => {
+            // An expired run token is the run's refusal, not the seat's: a refresh cannot fix
+            // it, and would spend the single-use refresh value.
+            Err(e)
+                if e.is_unauthorized()
+                    && e.code() != Some(crate::protocol::ErrorCode::RunTokenExpired) =>
+            {
                 let Some(Bearer::Managed(auth)) = &self.bearer else {
                     return Err(e);
                 };

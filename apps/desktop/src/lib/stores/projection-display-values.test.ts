@@ -1,8 +1,9 @@
+import { en } from "../i18n/catalog.en";
 import { commandText } from "../lawh/test-command";
 import { expect, it } from "vitest";
 import {
   codingStatusLines, codingWaitText, formatStartProposalDetails, limitsWaitNow, limitsWaitText,
-  parseQuotaOffer, plainDecisionTitle, runApprovalCount, startProposalCommands,
+  parseQuotaOffer, plainDecisionTitle, runApprovalCount, runNoticeLines, startProposalCommands,
 } from "./projection";
 
 it("presents the executable arguments in a start proposal without losing argument boundaries", () => {
@@ -68,4 +69,17 @@ it("writes a command so the daemon reads back exactly its arguments", () => {
     "sh -c 'a b' 'x\\y' 'l1\nl2' 'it'\\''s' '$HOME'",
   );
   expect(startProposalCommands({ test_command: [], lint_command: ["npm", 7] })).toEqual({ test: null, lint: null });
+});
+
+it("shows a run's notice from its status, and nothing without one", () => {
+  expect(runNoticeLines({ notice_code: "checkout_made_again", notice: "daemon text" })).toEqual([en["runs.notice.checkout_made_again"]]);
+  expect(runNoticeLines({ notice_code: "change_lost" })).toEqual([en["runs.notice.change_lost"]]);
+  expect(runNoticeLines({ notice_code: "checkout_changed" })).toEqual([en["runs.notice.checkout_changed"]]);
+  // A code this app does not know yet: the daemon's own words.
+  expect(runNoticeLines({ notice_code: "later_reason", notice: " nothing was delivered " })).toEqual(["nothing was delivered"]);
+  expect(runNoticeLines({ notice_code: "toString" })).toEqual([]);
+  expect(runNoticeLines({ notice: " nothing was delivered " })).toEqual(["nothing was delivered"]);
+  expect(runNoticeLines({ notice: " " })).toEqual([]);
+  expect(runNoticeLines({ notice: null })).toEqual([]);
+  expect(runNoticeLines({})).toEqual([]);
 });

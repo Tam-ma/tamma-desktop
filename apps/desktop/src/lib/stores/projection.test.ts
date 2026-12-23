@@ -821,6 +821,24 @@ describe("live projection", () => {
     expect(texts.slice(-2)).toEqual([en[kind], ar[kind]]);
   });
 
+  it("says a run from before the update must be started again in the person's language", () => {
+    const said = (messageId: string) => ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind: "run.started_before_update", messageId, text: "From the daemon." });
+    const s = live();
+    try {
+      i18n.setLocale("en");
+      applyStoredEvents(s, [said("m1")], false, []);
+      i18n.setExperimental(["arabic"]);
+      i18n.setLocale("ar");
+      applyStoredEvents(s, [said("m2")], false, []);
+    } finally {
+      i18n.setLocale("en");
+      i18n.setExperimental([]);
+    }
+    const texts = (s.threads["shop"] ?? []).flatMap((row) => (row.kind === "message" ? [row.text] : []));
+    const key = "tammaAi.guide.startedBeforeUpdate";
+    expect(texts.slice(-2)).toEqual([en[key], ar[key]]);
+  });
+
   it("fails over on QUOTA.EXHAUSTED and switches back on QUOTA.RECOVERED", () => {
     const s = live();
     const fx: Effect[] = [];

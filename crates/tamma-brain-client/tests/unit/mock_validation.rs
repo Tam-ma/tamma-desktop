@@ -441,6 +441,119 @@ fn a_respond_is_refused_as_the_server_refuses_it() {
     }
 }
 
+/// A Lite state with run `r1` holding token `tok.r1.1` at `current`, opened now.
+fn lite_run(current: Value, waiting: bool) -> State {
+    let mut st = State {
+        lite: true,
+        ..State::default()
+    };
+    let mut r = RunState {
+        token: "tok.r1.1".into(),
+        counter: 1,
+        ..RunState::default()
+    };
+    if waiting {
+        r.waiting = Some(("w1".into(), 0));
+    }
+    st.runs.insert("r1".into(), r);
+    record_current(
+        &mut st,
+        (200, json!({"run_token": "tok.r1.1", "decision": current})),
+    );
+    st
+}
+
+fn lite_wait() -> Value {
+    json!({"kind": "await_human", "body": {"wait_id": "w1", "step_seq": 2, "stage_id": "gate",
+        "kind": "plan_decision", "question": "Go on?",
+        "options": [{"id": "approve", "label": "Approve"}, {"id": "decline", "label": "Decline", "orchestrator": true}],
+        "expires_at_ms": 0, "binds": {"name": "plan", "sha256": "0".repeat(64)}}})
+}
+
+fn lite_resume_with(st: &mut State, token: &str) -> (u16, Value) {
+    lite_resume(
+        st,
+        &json!({"run_token": token, "resume_state": "interrupted"}),
+    )
+}
+
+#[test]
+fn on_lite_a_resume_at_a_wait_gives_the_same_wait_and_token_and_keeps_nothing() {
+    let mut st = lite_run(lite_wait(), true);
+    for _ in 0..2 {
+        let (code, out) = lite_resume_with(&mut st, "tok.r1.1");
+        assert_eq!(code, 200);
+        assert_eq!(out["run_token"], "tok.r1.1");
+        assert_eq!(out["decision"], lite_wait());
+    }
+    let r = &st.runs["r1"];
+    assert!(r.events.is_empty(), "no event");
+    assert!(r.spent.is_empty(), "no new token");
+    assert!(st.lite_replies.is_empty(), "nothing cached");
+}
+
+#[test]
+fn on_lite_a_resume_with_an_answer_is_refused() {
+    let mut st = lite_run(lite_wait(), true);
+    for extra in [json!({"wait_id": "w1"}), json!({"choice": "approve"})] {
+        let mut body = json!({"run_token": "tok.r1.1", "resume_state": "interrupted"});
+        for (k, v) in extra.as_object().unwrap_or_else(|| unreachable!()) {
+            body[k] = v.clone();
+        }
+        assert_eq!(lite_resume(&mut st, &body).0, 400, "{extra}");
+    }
+}
+
+#[test]
+fn on_lite_a_token_the_run_moved_on_from_is_stale() {
+    let mut st = lite_run(lite_wait(), true);
+    // The wait is answered: the run holds a new token.
+    mint(&mut st, "r1");
+    let (code, out) = lite_resume_with(&mut st, "tok.r1.1");
+    assert_eq!(code, 409);
+    assert_eq!(out["code"], "stale_step", "{out}");
+    assert_eq!(lite_resume_with(&mut st, "tok.unknown").0, 401);
+}
+
+#[test]
+fn on_lite_a_token_dies_48_hours_after_its_wait_opened_and_a_resume_does_not_renew_it() {
+    let hour = 60 * 60 * 1000;
+    let mut st = lite_run(lite_wait(), true);
+    st.lite_clock_ms = 47 * hour;
+    assert_eq!(lite_resume_with(&mut st, "tok.r1.1").0, 200);
+    // The same wait given again keeps the time it opened.
+    record_current(
+        &mut st,
+        (
+            200,
+            json!({"run_token": "tok.r1.1", "decision": lite_wait()}),
+        ),
+    );
+    st.lite_clock_ms = 48 * hour;
+    let (code, out) = lite_resume_with(&mut st, "tok.r1.1");
+    assert_eq!(code, 401);
+    assert_eq!(out["code"], "run_token_expired", "{out}");
+}
+
+#[test]
+fn on_lite_a_run_at_its_step_gets_it_again_with_a_higher_sequence_and_a_repeat_replays() {
+    let step = json!({"kind": "execute", "body": {"step_id": "s1", "step_seq": 3, "stage_id": "implement"}});
+    let mut st = lite_run(step, false);
+    let (code, first) = lite_resume_with(&mut st, "tok.r1.1");
+    assert_eq!(code, 200);
+    assert_eq!(first["decision"]["body"]["step_seq"], 4);
+    assert_ne!(first["run_token"], "tok.r1.1");
+    let (code, again) = lite_resume_with(&mut st, "tok.r1.1");
+    assert_eq!(code, 200);
+    assert_eq!(again, first, "replayed");
+    let r = &st.runs["r1"];
+    assert_eq!(r.events.len(), 1, "one resume recorded");
+    assert_eq!(
+        r.current.as_ref().map(|c| c["body"]["step_seq"].clone()),
+        Some(json!(4))
+    );
+}
+
 /// Asks the wait a scripted playbook wait would ask, and saves its rule as the cell does.
 fn ask(st: &mut State, kind: &str, expires_at_ms: u64, options: Value) {
     st.runs.insert(

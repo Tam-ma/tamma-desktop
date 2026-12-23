@@ -275,6 +275,26 @@ const WAKE_REASON: Record<string, string> = {
 
 type Payload = Record<string, unknown>;
 const str = (p: Payload, k: string): string | null => (typeof p[k] === "string" && (p[k] as string).length > 0 ? (p[k] as string) : null);
+
+/** Why Tamma AI escalated a run, from the `reason_code` the engine keeps: `null` for a code with no words of its own. */
+function tammaAiEscalationText(code: string | null): string | null {
+  switch (code) {
+    case "history_incomplete":
+      return i18n.t("tammaAi.escalated.historyIncomplete");
+    case "resume_tries_spent":
+      return i18n.t("tammaAi.escalated.resumeTriesSpent");
+    case "resume_refused":
+      return i18n.t("tammaAi.escalated.resumeRefused");
+    case "ended_on_cell":
+      return i18n.t("tammaAi.escalated.endedOnCell");
+    case "kept_delivery_unusable":
+      return i18n.t("tammaAi.escalated.keptDeliveryUnusable");
+    case "run_token_not_kept":
+      return i18n.t("tammaAi.escalated.runTokenNotKept");
+    default:
+      return null;
+  }
+}
 const num = (p: Payload, k: string): number | null => (typeof p[k] === "number" && Number.isFinite(p[k]) ? (p[k] as number) : null);
 const bool = (p: Payload, k: string): boolean | null => (typeof p[k] === "boolean" ? (p[k] as boolean) : null);
 const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
@@ -745,6 +765,23 @@ function syncCodingStageSubThread(state: DaemonState, run: WorkflowRunState): vo
   const id = `${run.workflowId}:${run.currentStageId}`;
   const sub = state.subThreads.find((s) => s.id === id);
   if (sub && sub.status !== "done" && sub.status !== "error") sub.status = waitingStageStatus(run);
+}
+
+const RUN_NOTICES = {
+  checkout_changed: "runs.notice.checkout_changed",
+  checkout_made_again: "runs.notice.checkout_made_again",
+  change_lost: "runs.notice.change_lost",
+} as const satisfies Record<string, MessageKey>;
+
+/**
+ * The `workflow.status` notice of a Tamma AI run (why nothing was delivered, say), if any: worded
+ * from its `notice_code` in the person's language, or the daemon's English for a code this app
+ * does not know yet.
+ */
+export function runNoticeLines(status: { notice?: unknown; notice_code?: unknown }): string[] {
+  const code = status.notice_code;
+  if (typeof code === "string" && Object.hasOwn(RUN_NOTICES, code)) return [i18n.t(RUN_NOTICES[code as keyof typeof RUN_NOTICES])];
+  return typeof status.notice === "string" && status.notice.trim() ? [status.notice.trim()] : [];
 }
 
 /**
@@ -1696,7 +1733,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // So do the messages that no flow can run: none was downloaded yet, or Tamma is too old.
       const notice = p["kind"];
       const flows = orc && (notice === "flows.missing" || notice === "flows.unusable") ? i18n.t(notice) : null;
-      const updateNotice = orc && notice === "run.update_required" ? i18n.t("tammaAi.guide.updateRequired") : null;
+      const updateNotice = orc && notice === "run.update_required"
+        ? i18n.t("tammaAi.guide.updateRequired")
+        : orc && notice === "run.started_before_update"
+          ? i18n.t("tammaAi.guide.startedBeforeUpdate")
+          : null;
       const updateRequired = orc && (notice === "run.update_required" || notice === "flows.unusable");
       const asks = orc && p["asks"] === true;
       const askOptions = asks ? parseAskOptions(p["options"]) : [];
@@ -2561,7 +2602,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!run) return;
       run.status = isEscalated ? "escalated" : "waiting";
       const stageId = str(p, "stage_id") ?? run.currentStageId;
-      const reason = str(p, "reason");
+      // A Tamma AI escalation names why with a code, worded here in the person's language.
+      const reason = str(p, "reason") ?? tammaAiEscalationText(str(p, "reason_code"));
       if (reason) run.reason = reason;
       if (p["gate"] === "limits") {
         const accounts = Array.isArray(p["accounts"]) ? p["accounts"].filter((a): a is string => typeof a === "string") : [];

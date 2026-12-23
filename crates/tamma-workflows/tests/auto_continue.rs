@@ -159,7 +159,7 @@ fn a_model_the_account_cannot_use_is_not_asked_for_again() {
 
     let run = start(&wf, &repo);
 
-    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["status"], "failed");
     assert!(h.events_of("WORKFLOW.RUN.RESUMED").is_empty());
     assert!(notes(&h, "run.auto_continued").is_empty());
     assert_eq!(
@@ -183,7 +183,7 @@ fn a_step_that_keeps_failing_stops_at_the_cap_and_says_why() {
 
     let run = start(&wf, &repo);
 
-    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["status"], "failed");
     let limit = usize::try_from(AUTO_CONTINUE_LIMIT).unwrap();
     assert_eq!(h.events_of("WORKFLOW.RUN.RESUMED").len(), limit);
     assert_eq!(h.events_of("WORKFLOW.RUN.FAILED").len(), limit + 1);
@@ -229,7 +229,7 @@ fn no_account_for_the_step_stops_at_once_and_says_why() {
 
     let run = start(&wf, &repo);
 
-    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["status"], "failed");
     assert!(resumed_by(&h).is_empty());
     assert!(notes(&h, "run.auto_continued").is_empty());
     let stopped = notes(&h, "run.stopped");
@@ -255,7 +255,7 @@ fn only_a_weaker_model_left_stops_at_once_and_asks_the_person() {
 
     let run = start(&wf, &repo);
 
-    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["status"], "failed");
     assert!(resumed_by(&h).is_empty());
     assert!(notes(&h, "run.auto_continued").is_empty());
     let stopped = notes(&h, "run.stopped");
@@ -297,7 +297,7 @@ fn a_prompt_too_big_for_every_model_stops_at_once_with_the_hub_words() {
 
     let run = start(&wf, &repo);
 
-    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["status"], "failed");
     assert!(resumed_by(&h).is_empty());
     assert!(notes(&h, "run.auto_continued").is_empty());
     let stopped = notes(&h, "run.stopped");
@@ -330,7 +330,7 @@ fn workflow_not_available_stops_at_once_with_must_ask_wake() {
 
     let run = start(&wf, &repo);
 
-    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["status"], "failed");
     assert!(resumed_by(&h).is_empty());
     assert!(notes(&h, "run.auto_continued").is_empty());
     let stopped = notes(&h, "run.stopped");
@@ -345,6 +345,48 @@ fn workflow_not_available_stops_at_once_with_must_ask_wake() {
             .unwrap_or_default()
             .contains("Do not resume or start it again"),
         "{wakes:?}"
+    );
+}
+
+/// A Tamma AI run from before the update cannot go on: resuming it fails the same way again,
+/// so the thread says so once and the Orchestrator neither resumes nor starts it again.
+#[test]
+fn a_run_from_before_the_update_stops_at_once_and_is_not_resumed() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = opened(&h);
+    h.agent.push(
+        DocumentTypeKey::Review,
+        fail(
+            Some(tamma_workflows::inputs::STARTED_BEFORE_UPDATE),
+            tamma_workflows::inputs::STARTED_BEFORE_UPDATE_MESSAGE,
+        ),
+    );
+
+    let run = start(&wf, &repo);
+
+    assert_eq!(run["status"], "failed");
+    assert!(resumed_by(&h).is_empty());
+    assert!(notes(&h, "run.auto_continued").is_empty());
+    assert!(notes(&h, "run.stopped").is_empty());
+    let said = notes(&h, "run.started_before_update");
+    assert_eq!(
+        said,
+        vec![tamma_workflows::inputs::STARTED_BEFORE_UPDATE_MESSAGE.to_owned()]
+    );
+    let wakes = failed_wakes(&h);
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert_eq!(wakes[0]["must_ask"], true);
+    assert!(
+        wakes[0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Do not resume or start it again"),
+        "{wakes:?}"
+    );
+    assert_eq!(
+        h.events_of("WORKFLOW.RUN.STARTED").len(),
+        1,
+        "no run was started again"
     );
 }
 
@@ -446,7 +488,7 @@ fn before_the_tutorial_is_finished_the_run_is_not_continued() {
         run = common::status(&wf, &id);
     }
 
-    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["status"], "failed");
     assert!(resumed_by(&h).is_empty());
     assert!(notes(&h, "run.auto_continued").is_empty());
     assert_eq!(failed_wakes(&h).len(), 1);
@@ -545,7 +587,7 @@ fn a_resume_that_fails_stops_the_run_out_loud() {
 
     let run = start(&wf, &repo);
 
-    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["status"], "failed");
     assert!(resumed_by(&h).is_empty());
     assert_eq!(
         notes(&h, "run.stopped"),

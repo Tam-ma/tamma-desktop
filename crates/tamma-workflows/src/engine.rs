@@ -814,6 +814,28 @@ pub struct BrainWorkflowStart<'a> {
 /// Prefix for server-side Tamma AI playbooks (`tamma-ai.<playbook>`).
 pub const CLOUD_PREFIX: &str = "tamma-ai.";
 
+/// Escalation `reason_code` of a Tamma AI run the cell could not answer about after a restart,
+/// [`CLOUD_RESUME_TRIES`] times in a row.
+pub const RESUME_TRIES_SPENT: &str = "resume_tries_spent";
+/// How often in a row a resume the cell could not answer is tried before the person is asked:
+/// with [`cloud_backoff_ms`], about 18.5 minutes. "In a row" counts the cell's failures only:
+/// a try this computer could not make in between (signed out, a locked keychain) neither
+/// counts nor breaks the row, and any answer of the cell's starts it again. A safety floor
+/// until a flow sets the bound (TAM-155: an inline `cloud.resume {max_tries}` step).
+pub(crate) const CLOUD_RESUME_TRIES: u64 = 12;
+/// The first wait before a Tamma AI run is asked about again; each try doubles it.
+const CLOUD_BACKOFF_BASE_MS: i64 = 1_000;
+/// The longest wait between two tries.
+const CLOUD_BACKOFF_CAP_MS: i64 = 300_000;
+
+/// The wait before the try after `tries` tries: [`CLOUD_BACKOFF_BASE_MS`], doubling, at most
+/// [`CLOUD_BACKOFF_CAP_MS`].
+pub(crate) fn cloud_backoff_ms(tries: u64) -> i64 {
+    // 2^9 s is past the cap already; a smaller shift keeps the shift in range.
+    let shift = u32::try_from(tries.min(9)).unwrap_or(9);
+    (CLOUD_BACKOFF_BASE_MS << shift).min(CLOUD_BACKOFF_CAP_MS)
+}
+
 /// Internal keys stored at the top level of `workflows.outputs`; a dynamic playbook id matching
 /// one of these must never overwrite them (bindings live under `outputs.cloud_binding` and
 /// per-run evidence under `outputs.cloud_runs[run_id]`).
@@ -829,6 +851,7 @@ pub(crate) fn is_reserved_cloud_output_key(key: &str) -> bool {
             | "cloud_result_shown"
             | "cloud_step_outcomes"
             | "cloud_delivers_changes"
+            | "cloud_notice"
             | "completion_check"
             | "completion_test_cache"
             | "completion_remediation"
@@ -1188,6 +1211,9 @@ pub(crate) enum Step {
     },
     CloudEscalated {
         run_id: String,
+        /// Why, when the engine knows (`history_incomplete`, `resume_tries_spent`): kept as the
+        /// escalation's `reason_code`, which the app words in the person's language.
+        reason: Option<String>,
     },
     Rejected {
         reason: String,
@@ -3237,6 +3263,18 @@ impl Workflows {
             v["coding"] = json!(coding);
             if let Some(req) = requirements {
                 v["requirements"] = req;
+            }
+            // What the bound run's step codes do not tell the person (a change dropped after a
+            // restart, say); a notice of an earlier run is not shown.
+            if let Some(n) = wf.outputs.get("cloud_notice").filter(|n| {
+                n["run_id"].is_string()
+                    && wf
+                        .outputs
+                        .get("cloud_binding")
+                        .is_some_and(|b| b["run_id"] == n["run_id"])
+            }) {
+                v["notice"] = n["text"].clone();
+                v["notice_code"] = n["code"].clone();
             }
             v["completion_check"] = v["outputs"]["completion_check"].clone();
             v["review_history"] = crate::review_history::read(c, &wf)?;
@@ -6293,33 +6331,23 @@ impl Workflows {
                 }
                 Ok(Some("waiting".into()))
             }
-            Step::CloudEscalated { run_id } => {
+            Step::CloudEscalated { run_id, reason } => {
+                let mut said = json!({
+                    "stage_id": stage.id(),
+                    "source": "tamma_ai",
+                    "run_id": run_id,
+                });
+                if let Some(reason) = &reason {
+                    said["reason_code"] = json!(reason);
+                }
                 self.tx(|tx| {
                     let changed = tx.execute(
                         "UPDATE workflows SET status = 'escalated', escalation = ?2, updated_at = ?3
                          WHERE workflow_id = ?1 AND status IN ('running', 'waiting')",
-                        params![
-                            wf.workflow_id,
-                            serde_json::to_string(&json!({
-                                "source": "tamma_ai",
-                                "run_id": run_id,
-                                "stage_id": stage.id(),
-                            }))?,
-                            now
-                        ],
+                        params![wf.workflow_id, serde_json::to_string(&said)?, now],
                     )?;
                     if changed == 1 {
-                        wf_event(
-                            tx,
-                            "WORKFLOW.RUN.ESCALATED",
-                            wf,
-                            "escalated",
-                            json!({
-                                "stage_id": stage.id(),
-                                "source": "tamma_ai",
-                                "run_id": run_id,
-                            }),
-                        )?;
+                        wf_event(tx, "WORKFLOW.RUN.ESCALATED", wf, "escalated", said.clone())?;
                         sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
                     }
                     Ok(())
@@ -7798,6 +7826,127 @@ impl Workflows {
         })
     }
 
+    /// Waits before asking again to resume `run_id` ([`cloud_backoff_ms`]): the run stays
+    /// bound, so the next drive tries the resume again instead of starting a fresh run. A try
+    /// the cell could not answer (`cell`) counts: after [`CLOUD_RESUME_TRIES`] in a row the
+    /// person is asked instead ([`RESUME_TRIES_SPENT`]), and the run stays bound for them.
+    fn cloud_resume_later(
+        &self,
+        wf: &WorkflowRow,
+        playbook: &str,
+        run_id: &str,
+        cell: bool,
+    ) -> Result<Step> {
+        let latest = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+        let field = |name: &str| {
+            latest
+                .outputs
+                .get("cloud_binding")
+                .and_then(|b| b.get(name))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let tries = field("resume_retries");
+        let cell_tries = field("cell_resume_tries") + u64::from(cell);
+        let spent = cell && cell_tries >= CLOUD_RESUME_TRIES;
+        let mut binding = json!({
+            "run_id": run_id,
+            "playbook": playbook,
+            "continuations": field("continuations"),
+            "consecutive_restarts": field("consecutive_restarts"),
+            "resume_retries": tries + 1,
+            "cell_resume_tries": cell_tries,
+        });
+        // The person asked once the tries are spent is not made to wait: their go-on asks the
+        // cell at once, so no wait is set for it.
+        if !spent {
+            binding["retry_after_ms"] =
+                json!(self.now_ms().saturating_add(cloud_backoff_ms(tries)));
+        }
+        self.save_cloud_binding_state(&wf.workflow_id, playbook, &binding, None)?;
+        if spent {
+            return Ok(Step::CloudEscalated {
+                run_id: run_id.to_owned(),
+                reason: Some(RESUME_TRIES_SPENT.to_owned()),
+            });
+        }
+        Ok(Step::Waiting {
+            bookmark_id: run_id.to_owned(),
+            kind: "cloud_backoff".into(),
+        })
+    }
+
+    /// Forgets the tries to resume `run_id` once the cell answered: the next stop counts
+    /// afresh.
+    fn cloud_resume_answered(&self, wf: &WorkflowRow, playbook: &str) -> Result<()> {
+        let latest = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+        let Some(mut binding) = latest.outputs.get("cloud_binding").cloned() else {
+            return Ok(());
+        };
+        let Some(fields) = binding.as_object_mut() else {
+            return Ok(());
+        };
+        let retried = fields.remove("resume_retries").is_some();
+        let cell_retried = fields.remove("cell_resume_tries").is_some();
+        if retried || cell_retried {
+            self.save_cloud_binding_state(&wf.workflow_id, playbook, &binding, None)?;
+        }
+        Ok(())
+    }
+
+    /// Says in the project's chat, in one line, that Tamma restarted and what became of the
+    /// Tamma AI run `run_id`. `ended`: the reason the cell had ended the run while Tamma was
+    /// stopped (`None`: it went on). It asks nothing: an open question shows again under the
+    /// waiting message, which is not posted twice.
+    fn note_cloud_resumed(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        ended: Option<&str>,
+    ) -> Result<()> {
+        const KIND: &str = "tamma_ai.resumed";
+        let text = match ended {
+            None => "Tamma restarted, and this work went on from where it stopped.",
+            Some("wait_expired") => {
+                "Tamma restarted. The question this work waited on expired while Tamma was stopped, so the work ended."
+            }
+            Some("run_expired") => {
+                "Tamma restarted. This work ran past its time limit while Tamma was stopped, so it ended."
+            }
+            Some(_) => "Tamma restarted. This work had ended while Tamma was stopped.",
+        };
+        let project = if wf.project_id.is_empty() {
+            crate::orc::DEFAULT_PROJECT
+        } else {
+            wf.project_id.as_str()
+        };
+        let now = self.now();
+        self.tx(|tx| {
+            let orc_id = crate::orc::ensure_orc(tx, project, &now)?;
+            let id = crate::orc::record_message(
+                tx,
+                &crate::orc::OrcMessage {
+                    channel: "chat",
+                    direction: "outbound",
+                    project_id: project,
+                    kind: KIND,
+                    body: json!({"text": text, "run_id": run_id, "workflow_id": wf.workflow_id}),
+                    correlation_id: Some(run_id),
+                    causation_id: None,
+                },
+                &now,
+            )?;
+            ev(
+                "ORC.MESSAGE.APPENDED",
+                json!({"projectId": project, "text": text, "author": "orc", "messageId": id,
+                    "kind": KIND, "runId": run_id, "workflowId": wf.workflow_id}),
+            )
+            .tag("projectId", project)
+            .tag("orcId", &orc_id)
+            .emit(tx)
+        })
+    }
+
     /// Posts a non-delivering Tamma AI playbook's final redacted result for `run_id` to the
     /// project's chat thread once per run and marks `outputs.cloud_runs[run_id].result_shown`.
     /// Reads strictly from `run_id`'s own recorded result (never an earlier run's).
@@ -8075,6 +8224,11 @@ impl Workflows {
         // The run this drive already tried to say is waiting (posted, found posted, or failed):
         // one attempt per run per drive, so a long wait never polls the store for it.
         let mut noted_waiting_for: Option<String> = None;
+        // The run this drive already tried to pick up again after a stop, and whose try had no
+        // answer that it went on: once per stop. A run that went on and that Tamma stops again
+        // while this drive still watches it is a new stop, picked up again the same way, never
+        // continued by a fresh run.
+        let mut resume_tried_for: Option<String> = None;
         loop {
             let active = self.read(|c| {
                 Ok(matches!(
@@ -8104,7 +8258,18 @@ impl Workflows {
                         output: None,
                     });
                 }
-                "escalated" => return Ok(Step::CloudEscalated { run_id: id }),
+                "escalated" => {
+                    // A reason Tamma itself gave goes with it to the person; one it cannot
+                    // read leaves the escalation without one.
+                    let reason = cloud.escalation_reason(&id).unwrap_or_else(|e| {
+                        tracing::warn!(
+                            code = e.stable_code().unwrap_or("unknown"),
+                            "could not read why the Tamma AI run was escalated"
+                        );
+                        None
+                    });
+                    return Ok(Step::CloudEscalated { run_id: id, reason });
+                }
                 status @ ("running" | "awaiting_children" | "awaiting_human") => {
                     // The question lives with the Tamma AI run (memory only), not in this
                     // run's tasks: say once in the chat that the work waits for the person,
@@ -8125,6 +8290,65 @@ impl Workflows {
                         reason: "cancelled by person".into(),
                     });
                 }
+                "interrupted" if resume_tried_for.as_deref() != Some(&id) => {
+                    // Tamma stopped while the run was live: the same run goes on where the
+                    // cell says it is, before any fresh run would repeat its finished steps.
+                    // While this process is stopping (from `close_load_gate`), no resume is
+                    // asked: the run stays bound, picked up once Tamma starts again.
+                    self.unless_shutting_down()?;
+                    resume_tried_for = Some(id.clone());
+                    let said = match cloud.resume(wf, &id) {
+                        Ok(crate::service::CloudResume::Resumed) => Some(None),
+                        Ok(crate::service::CloudResume::Ended { reason }) => Some(Some(reason)),
+                        Ok(crate::service::CloudResume::Stopping) => {
+                            return Err(crate::machine::shutting_down())
+                        }
+                        // The try that drives it says what became of it.
+                        Ok(crate::service::CloudResume::AlreadyDriven) => return Ok(Step::Stale),
+                        Ok(crate::service::CloudResume::NotResumable) => None,
+                        // Its own ending (completed, escalated) is read next, as any run's.
+                        Ok(crate::service::CloudResume::Finished) => {
+                            self.cloud_resume_answered(wf, playbook)?;
+                            resume_tried_for = None;
+                            None
+                        }
+                        // The cell answered: its tries are forgotten, as on any answer.
+                        Ok(crate::service::CloudResume::Escalated { reason }) => {
+                            self.cloud_resume_answered(wf, playbook)?;
+                            return Ok(Step::CloudEscalated {
+                                run_id: id,
+                                reason: Some(reason),
+                            });
+                        }
+                        // This computer or the cell could not ask now: wait and ask again,
+                        // never start a fresh run that would repeat the finished steps.
+                        Ok(crate::service::CloudResume::Retry) => {
+                            return self.cloud_resume_later(wf, playbook, &id, false);
+                        }
+                        Ok(crate::service::CloudResume::CellUnavailable) => {
+                            return self.cloud_resume_later(wf, playbook, &id, true);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                code = e.stable_code().unwrap_or("unknown"),
+                                "could not resume the Tamma AI run"
+                            );
+                            return self.cloud_resume_later(wf, playbook, &id, false);
+                        }
+                    };
+                    if said.is_some() {
+                        self.cloud_resume_answered(wf, playbook)?;
+                        resume_tried_for = None;
+                    }
+                    if let Some(ended) = said {
+                        if let Err(e) = self.note_cloud_resumed(wf, &id, ended.as_deref()) {
+                            tracing::warn!(
+                                code = e.stable_code().unwrap_or("unknown"),
+                                "could not say that Tamma AI went on"
+                            );
+                        }
+                    }
+                }
                 _ => {
                     // Unfinished or retention-expired cloud run: continue automatically in a
                     // fresh cycle on the existing local workflow state and worktree, applying
@@ -8135,8 +8359,8 @@ impl Workflows {
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
                     if restarts_this_drive >= 1 {
-                        let shift = consecutive_restarts.saturating_sub(2).min(8);
-                        let backoff_ms = (1_000_i64 << shift).min(300_000);
+                        let backoff_ms =
+                            cloud_backoff_ms(u64::from(consecutive_restarts.saturating_sub(2)));
                         let retry_after_ms = self.now_ms().saturating_add(backoff_ms);
                         self.save_cloud_binding_state(
                             &wf.workflow_id,
@@ -8256,6 +8480,21 @@ impl Workflows {
 
 /// Metadata for a pre-execution tool call held outside a step's `allowed_tools` allowlist
 /// and decided by the orchestrator's rules engine (< 100 ms, no model call).
+/// What [`Workflows::cloud_checkout_restore`] found of a run's checkout after a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckoutRestored {
+    /// Still there, holding other content than the recorded change.
+    Changed(PathBuf),
+    /// Its folder was gone; made again from the run's branch or saved commit, holding the
+    /// change.
+    MadeAgain(PathBuf),
+    /// Its folder and the change were gone; made again from the run's branch, which does not
+    /// hold the change.
+    BranchOnly(PathBuf),
+    /// Gone, with nothing left to make it again from.
+    Lost,
+}
+
 #[derive(Debug, Clone)]
 pub struct HeldToolCall<'a> {
     /// Step name / stage id (e.g. `"plan"`, `"review"`, `"design"`).
@@ -10360,26 +10599,155 @@ impl Workflows {
         }
     }
 
+    /// Keeps a Tamma AI run's delivery state (`outputs.cloud_delivery`, written by the
+    /// executor after every call) so the run has it again when it goes on after a restart.
+    pub fn keep_cloud_delivery(&self, wf: &WorkflowRow, state: &Value) -> Result<()> {
+        self.save_stage_state(&wf.workflow_id, "cloud_delivery", state)
+    }
+
+    /// Keeps what the person is told about `run_id` that its steps' codes do not say, as a
+    /// stable `(code, English text)` (`None` clears it). `workflow.status` shows it as
+    /// `notice_code` (the app words it in the person's language) and `notice`, and only while
+    /// it names the run the workflow is bound to.
+    pub fn keep_cloud_notice(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        notice: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let state = match notice {
+            Some((code, text)) => json!({"run_id": run_id, "code": code, "text": text}),
+            None => Value::Null,
+        };
+        self.save_stage_state(&wf.workflow_id, "cloud_notice", &state)
+    }
+
+    /// The notice [`Self::keep_cloud_notice`] kept for `run_id`, if any.
+    pub fn cloud_notice(&self, workflow_id: &str, run_id: &str) -> Result<Option<String>> {
+        let wf = self.read(|c| load_workflow(c, workflow_id))?;
+        Ok(wf
+            .outputs
+            .get("cloud_notice")
+            .filter(|n| n["run_id"] == run_id)
+            .and_then(|n| n["text"].as_str())
+            .map(str::to_owned))
+    }
+
+    /// The delivery state [`Self::keep_cloud_delivery`] kept last, if any.
+    pub fn cloud_delivery(&self, workflow_id: &str) -> Result<Option<Value>> {
+        let wf = self.read(|c| load_workflow(c, workflow_id))?;
+        Ok(wf.outputs.get("cloud_delivery").cloned())
+    }
+
+    /// What the Tamma AI delivery steps already did for this run's recorded change before Tamma
+    /// stopped: the change, and the stored result of each of its `push`, `pr` and `merge`
+    /// effects (as [`Self::cloud_deliver_effects`] names them) that finished in the run's
+    /// current generation, read from the effect ledger. `None` when no change is recorded or
+    /// the checkout no longer holds it, so every step runs (and asks) as usual.
+    pub fn cloud_delivery_ledger(
+        &self,
+        wf: &WorkflowRow,
+    ) -> Result<Option<(Value, BTreeMap<String, Value>)>> {
+        let fresh = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+        let Some(change) = fresh.outputs.get("implement") else {
+            return Ok(None);
+        };
+        let Some(head) = change["head"].as_str() else {
+            return Ok(None);
+        };
+        if !self.cloud_checkout_matches(&fresh, change) {
+            return Ok(None);
+        }
+        let mut done = BTreeMap::new();
+        for stage in ["push", "pr", "merge"] {
+            let key = format!(
+                "{}:cloud-{stage}-{head}:g{}",
+                wf.workflow_id, fresh.generation
+            );
+            let row: Option<(String, Option<String>)> = self.read(|c| {
+                Ok(c.query_row(
+                    "SELECT state, result FROM effects WHERE effect_key = ?1",
+                    [&key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+            })?;
+            if let Some((state, Some(result))) = row {
+                if state == "done" {
+                    done.insert(stage.to_owned(), serde_json::from_str(&result)?);
+                }
+            }
+        }
+        Ok(Some((change.clone(), done)))
+    }
+
     /// Check the files about to be tested against the tree that will be reviewed and delivered.
     pub fn cloud_checkout_matches(&self, wf: &WorkflowRow, change: &Value) -> bool {
-        let Some(ws) = &self.cfg.ports.workspace else {
-            return false;
-        };
-        let Some(id) = change["worktree_id"].as_str() else {
-            return false;
-        };
-        ws.get(id).is_ok_and(|rec| {
-            rec.workflow_id == wf.workflow_id
-                && ws
-                    .guarded_git(&rec)
-                    .and_then(|git| {
-                        let path = ws.active_path(id)?;
-                        ws.snapshot_with_git(&git, &path)
-                    })
-                    .is_ok_and(|s| {
-                        !s.conflicted && s.skipped.is_empty() && change["tree"] == s.tree
-                    })
-        })
+        self.cloud_checkout_holding(wf, change).is_some()
+    }
+
+    /// The run's checkout, when it still holds `change` exactly (the same tree, nothing
+    /// conflicted or skipped). Creates nothing.
+    pub fn cloud_checkout_holding(&self, wf: &WorkflowRow, change: &Value) -> Option<PathBuf> {
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let id = change["worktree_id"].as_str()?;
+        let rec = ws.get(id).ok()?;
+        if rec.workflow_id != wf.workflow_id {
+            return None;
+        }
+        let path = ws.active_path(id).ok()?;
+        let held = ws
+            .guarded_git(&rec)
+            .and_then(|git| ws.snapshot_with_git(&git, &path))
+            .is_ok_and(|s| !s.conflicted && s.skipped.is_empty() && change["tree"] == s.tree);
+        held.then_some(path)
+    }
+
+    /// The run's checkout of `change` after a restart that found it no longer holding the
+    /// change: [`CheckoutRestored::Changed`] when it is still there with other content,
+    /// [`CheckoutRestored::MadeAgain`] when its folder was gone and it was made again holding
+    /// the change, [`CheckoutRestored::BranchOnly`] when only the run's branch was left to make
+    /// it from (nothing is asked for either), [`CheckoutRestored::Lost`] when nothing was left
+    /// (its record is forgotten, so the run can make a new checkout).
+    /// `None` for a change of no checkout of this run.
+    pub fn cloud_checkout_restore(
+        &self,
+        wf: &WorkflowRow,
+        change: &Value,
+    ) -> Option<CheckoutRestored> {
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let id = change["worktree_id"].as_str()?;
+        let rec = ws.get(id).ok()?;
+        if rec.workflow_id != wf.workflow_id {
+            return None;
+        }
+        let on_disk = std::fs::symlink_metadata(&rec.worktree_path).is_ok();
+        if on_disk {
+            return (rec.ownership_state == tamma_git::Ownership::Active)
+                .then(|| CheckoutRestored::Changed(rec.worktree_path.clone()));
+        }
+        let made = change["head"]
+            .as_str()
+            .zip(change["tree"].as_str())
+            .ok_or_else(|| tamma_git::GitError::Conflict("Missing saved commit".into()))
+            .and_then(|(head, tree)| ws.recreate_missing(id, head, tree));
+        match made {
+            Ok((path, true)) => Some(CheckoutRestored::MadeAgain(path)),
+            Ok((path, false)) => Some(CheckoutRestored::BranchOnly(path)),
+            Err(e) => {
+                tracing::warn!(
+                    code = e.stable_code().unwrap_or("unknown"),
+                    "could not make the run's checkout again"
+                );
+                if let Err(e) = ws.forget_missing(id) {
+                    tracing::warn!(
+                        code = e.stable_code().unwrap_or("unknown"),
+                        "could not forget the run's lost checkout"
+                    );
+                }
+                Some(CheckoutRestored::Lost)
+            }
+        }
     }
 
     /// The tree the run's checkout holds now: `None` with no checkout, or when its snapshot
