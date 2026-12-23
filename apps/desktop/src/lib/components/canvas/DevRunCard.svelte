@@ -197,6 +197,7 @@
     back_to_coding: "devruns.choice.back_to_coding",
     approve: "devruns.choice.approve",
     skip: "devruns.choice.skip",
+    install: "devruns.choice.install",
     refusal_agreed: "devruns.choice.refusal_agreed",
     real_bug: "devruns.choice.real_bug",
     tests_change: "devruns.choice.tests_change",

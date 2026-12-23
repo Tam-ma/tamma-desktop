@@ -8448,7 +8448,7 @@ impl Workflows {
                             Some(coding::RED_TESTS_EDITED) => "The change passes its tests, but the attempts edited the failing tests written first without saying why. The card shows what changed: restore the tests and try again, have the change reviewed, or stop.",
                             r if coding::is_review_decision(r) => "The self-review keeps finding problems the fixes have not settled. The card lists the findings and the ways on.",
                             Some(debug::REPEATING) => "Tamma got the same result again and again, so it stopped instead of trying again the same way. Tell it what to change, or stop.",
-                            Some(missing_tool::MISSING_TOOL) => "A step needs a program Tamma could not install. The card says which and why: skip the checks that need it, use an alternative, or stop.",
+                            Some(missing_tool::MISSING_TOOL) => "A step needs a program Tamma could not install. The card says which and why: install it, skip the checks that need it, use an alternative, or stop.",
                             Some("not_reproduced") => "Tamma could not reproduce the bug. Add information, go on without a reproduction, or hand it to a person.",
                             Some("no_root_cause") => "Tamma has not confirmed a root cause yet. Add information for one more round, or hand it to a person.",
                             _ if questions == 1 => "Tamma has a question about this bug.",

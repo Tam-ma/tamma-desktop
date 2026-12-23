@@ -68,6 +68,7 @@ pub const RESPOND_CHOICES: &[&str] = &[
     debug::CHOICE_BACK_TO_CODING,
     file_issue::CHOICE_APPROVE,
     file_issue::CHOICE_SKIP,
+    missing_tool::CHOICE_INSTALL,
     refusal::CHOICE_REFUSAL_AGREED,
     refusal::CHOICE_REAL_BUG,
     refusal::CHOICE_TESTS_CHANGE,

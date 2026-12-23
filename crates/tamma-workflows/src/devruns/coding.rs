@@ -1860,6 +1860,14 @@ impl State {
             match c.as_str() {
                 // The brief carries the skip note from now on.
                 missing_tool::CHOICE_PROCEED => next.tools.skip_last(),
+                // The next attempt installs it, as a normal action under the run's levels.
+                missing_tool::CHOICE_INSTALL => {
+                    let tool = next.tools.last_asked().unwrap_or_default().to_owned();
+                    next.last_notes = Some(truncate(
+                        &missing_tool::install_note(&tool),
+                        MAX_NOTES_CHARS,
+                    ));
+                }
                 CHOICE_MORE_INFO => {
                     if let Some(a) = answer.map(str::trim).filter(|a| !a.is_empty()) {
                         let n = format!("The person's guidance: {a}");
@@ -4056,7 +4064,28 @@ mod tests {
         let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(
             ids,
-            [missing_tool::CHOICE_PROCEED, CHOICE_MORE_INFO, CHOICE_ABORT]
+            [
+                missing_tool::CHOICE_INSTALL,
+                missing_tool::CHOICE_PROCEED,
+                CHOICE_MORE_INFO,
+                CHOICE_ABORT
+            ]
+        );
+
+        // Install: the step runs again, and its agent installs wrangler as a normal action
+        // (the usual approval when it is above the level); the run never stops at the advice.
+        let install = s.apply_human(Some(missing_tool::CHOICE_INSTALL), None, 0);
+        assert!(
+            install.pending.is_none() && !install.is_terminal(),
+            "{install:?}"
+        );
+        assert!(install.tools.skipped.is_empty());
+        assert!(
+            install.brief().contains(
+                "The person chose to install wrangler. Install it now as a normal action"
+            ),
+            "{}",
+            install.brief()
         );
 
         // Skip: the step runs again, told to report the wrangler checks as n/a.

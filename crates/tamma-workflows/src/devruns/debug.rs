@@ -735,6 +735,11 @@ impl State {
             // alternative: either way the step runs again, told what the person chose.
             match c.as_str() {
                 missing_tool::CHOICE_PROCEED => next.tools.skip_last(),
+                // The next attempt installs it, as a normal action under the run's levels.
+                missing_tool::CHOICE_INSTALL => {
+                    let tool = next.tools.last_asked().unwrap_or_default().to_owned();
+                    next.guidance = Some(missing_tool::install_note(&tool));
+                }
                 CHOICE_MORE_INFO => next.guidance = guidance,
                 _ => return next.terminal(HALT, "stopped", "Stopped by the person."),
             }
@@ -1634,6 +1639,12 @@ mod tests {
         let w = s.pending.clone().expect("asked at once");
         assert_eq!(w.reason_code, MISSING_TOOL);
         assert!(w.question.contains("needs wrangler"), "{}", w.question);
+        assert_eq!(w.options[0].id, missing_tool::CHOICE_INSTALL);
+        let install = s.apply_human(Some(missing_tool::CHOICE_INSTALL), None);
+        assert!(install.pending.is_none() && !install.is_terminal());
+        assert!(install
+            .brief()
+            .contains("The person chose to install wrangler. Install it now as a normal action"));
         let skipped = s.apply_human(Some(missing_tool::CHOICE_PROCEED), None);
         assert!(skipped.pending.is_none() && !skipped.is_terminal());
         assert!(skipped

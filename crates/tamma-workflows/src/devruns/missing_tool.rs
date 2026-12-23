@@ -26,6 +26,10 @@ pub const STILL_MISSING: &str = "missing_tool_after_answer";
 /// The escalation code of a step that got, right after the person's answer, the same result
 /// the person was asked about.
 pub const SAME_AFTER_ANSWER: &str = "same_result_after_answer";
+/// Install the program: the agent's next attempt installs it as a normal action, under the
+/// run's action levels (it runs when the dial allows it, and asks through the usual approval
+/// when it is above the level). The run never stops at a recommendation.
+pub const CHOICE_INSTALL: &str = "install";
 
 /// The longest program name and reason kept from a reply.
 const MAX_TOOL_CHARS: usize = 80;
@@ -107,6 +111,11 @@ impl Answered {
         self.asked.push(key(&t.tool));
     }
 
+    /// The program last asked about.
+    pub fn last_asked(&self) -> Option<&str> {
+        self.asked.last().map(String::as_str)
+    }
+
     /// The person chose to skip the checks that need the program last asked about.
     pub fn skip_last(&mut self) {
         self.skipped.extend(self.asked.last().cloned());
@@ -135,7 +144,7 @@ impl Answered {
 /// The one question the run asks about a program.
 pub fn question(stage_label: &str, t: &MissingTool) -> String {
     format!(
-        "{stage_label}: this needs {}, and Tamma could not install it because {}. How should it go on: skip the checks that need {}, use an alternative (say which), or stop?",
+        "{stage_label}: this needs {}, and Tamma could not install it because {}. How should it go on: install it, skip the checks that need {}, use an alternative (say which), or stop?",
         t.tool,
         t.why.trim_end_matches('.'),
         t.tool
@@ -145,6 +154,7 @@ pub fn question(stage_label: &str, t: &MissingTool) -> String {
 /// The choices at that question.
 pub fn options(t: &MissingTool) -> Vec<WaitChoice> {
     vec![
+        WaitChoice::new(CHOICE_INSTALL, &format!("Install {}", key(&t.tool))),
         WaitChoice::new(
             CHOICE_PROCEED,
             &format!("Skip the checks that need {}", key(&t.tool)),
@@ -155,6 +165,13 @@ pub fn options(t: &MissingTool) -> Vec<WaitChoice> {
         ),
         WaitChoice::new(super::debug::CHOICE_ABORT, "Stop"),
     ]
+}
+
+/// What the next attempt is told once the person chose to install `tool`.
+pub fn install_note(tool: &str) -> String {
+    format!(
+        "The person chose to install {tool}. Install it now as a normal action: into the run folder where its package manager can (for an npm package, `npm install --no-save <package>`), otherwise with its usual installer. It runs if the automation level allows it and otherwise asks for approval as usual; wait for that answer. Then run the checks that need {tool} and finish the step. Do not stop at recommending the install."
+    )
 }
 
 /// What the next turns are told once the person chose to skip the checks that need `tool`.
