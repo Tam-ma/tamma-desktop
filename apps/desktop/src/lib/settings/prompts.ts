@@ -10,6 +10,14 @@ import type { MessageKey } from "../i18n/catalog.en";
 
 export type PromptSource = "builtin" | "user" | "project";
 
+/**
+ * Why an action runs on its role's general prompt although the library lists it: this
+ * version of Tamma could not use its entry, or its file has not downloaded yet.
+ */
+export type PromptFallback = "refused" | "downloading";
+
+const FALLBACKS: readonly PromptFallback[] = ["refused", "downloading"];
+
 export interface PromptFrontMatter {
   variables: string[];
   enableTools?: boolean;
@@ -31,6 +39,8 @@ export interface PromptEntry {
   frontMatter: PromptFrontMatter;
   /** Workflow stages that use this prompt (`plan`, `implement`, …). */
   stages: string[];
+  /** Set when the action uses its role's general prompt; `body` is that prompt. */
+  fallback?: PromptFallback;
 }
 
 export interface PromptLibrary {
@@ -61,6 +71,7 @@ interface RawEntry {
   project_override?: unknown;
   front_matter?: RawFrontMatter;
   stages?: unknown;
+  fallback?: unknown;
 }
 
 export function parseEntry(raw: unknown): PromptEntry | null {
@@ -71,6 +82,7 @@ export function parseEntry(raw: unknown): PromptEntry | null {
   const source = SOURCES.find((s) => s === r.source);
   if (!role || !action || !source) return null;
   const fm: RawFrontMatter = r.front_matter ?? {};
+  const fallback = FALLBACKS.find((f) => f === r.fallback);
   return {
     role,
     action,
@@ -87,6 +99,7 @@ export function parseEntry(raw: unknown): PromptEntry | null {
       ...(typeof fm.version === "number" ? { version: fm.version } : {}),
     },
     stages: strs(r.stages),
+    ...(fallback ? { fallback } : {}),
   };
 }
 
@@ -112,6 +125,11 @@ export const STAGE_KEY: Record<string, MessageKey> = {
   review: "prompts.stage.review",
   docs: "prompts.stage.docs",
   accept: "prompts.stage.accept",
+};
+
+export const FALLBACK_KEY: Record<PromptFallback, MessageKey> = {
+  refused: "prompts.fallback.refused",
+  downloading: "prompts.fallback.downloading",
 };
 
 export const SOURCE_KEY: Record<PromptSource, MessageKey> = {

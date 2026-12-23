@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 
 use common::{err_code, ok, Fx};
 use serde_json::{json, Value};
-use tamma_threads::config::role_prompts::{Layers, PromptError, Source, StoreState, StoreStatus};
+use tamma_threads::config::role_prompts::{
+    FallbackReason, Layers, PromptError, Source, StoreState, StoreStatus,
+};
 use tamma_threads::config::{self, role_prompts, Inputs};
 use tamma_workflows::flow_store::{LoadedPrompts, StoredPrompt};
 use tamma_workflows::role_prompts::{stage_prompt, STAGE_PROMPTS};
@@ -264,6 +266,159 @@ fn refused_and_downloading_entries_each_explain_only_their_own_prompt() {
         !text.contains("could not use") && !text.contains("not been downloaded"),
         "{text}"
     );
+}
+
+/// Shepherd ruling on #1105: an action whose store entry was refused, or has not downloaded,
+/// does not stop the work. The stage uses its role's general (`_system`) prompt, and that is
+/// never quiet: the daemon logs it once per action and reason, and Settings shows the action as
+/// using the general prompt with the reason, where the person can give it their own edit.
+#[test]
+fn a_refused_or_downloading_action_uses_the_general_prompt_and_says_why() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const ARCHITECT: &str = "You are the architect. General rules for every action.";
+    const TESTER: &str = "You are the tester. General rules for every action.";
+    let stored = |key: &str, raw: &str| {
+        let (role, action) = key.split_once('/').unwrap();
+        StoredPrompt {
+            key: key.to_owned(),
+            role: role.to_owned(),
+            action: action.to_owned(),
+            sha256: config::sha256_hex(raw.as_bytes()),
+            version: Some(1),
+            variables: Vec::new(),
+            raw: raw.to_owned(),
+        }
+    };
+    let fx = Fx::new();
+    let t = fx.threads();
+    t.set_store_prompts(LoadedPrompts {
+        prompts: BTreeMap::from([
+            (
+                "architect/_system".to_owned(),
+                stored("architect/_system", ARCHITECT),
+            ),
+            (
+                "tester/_system".to_owned(),
+                stored("tester/_system", TESTER),
+            ),
+        ]),
+        downloading: ["tester/write-tests".to_owned()].into(),
+        seq: Some(96),
+        listed: 4,
+        refused: ["architect/plan-work".to_owned()].into(),
+        ..LoadedPrompts::default()
+    });
+
+    // The work goes on with the general prompt; the resolved prompt says why.
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let (plan, again, tests) = tracing::subscriber::with_default(subscriber, || {
+        (
+            t.role_prompt(None, "architect", "plan-work").unwrap(),
+            t.role_prompt(None, "architect", "plan-work").unwrap(),
+            t.role_prompt(None, "tester", "write-tests").unwrap(),
+        )
+    });
+    assert_eq!(plan, ARCHITECT);
+    assert_eq!(again, ARCHITECT);
+    assert_eq!(tests, TESTER);
+    let layers = Layers::load(None, &[], t.store_prompts().to_role_map()).with_store(StoreStatus {
+        downloaded: true,
+        listed: 4,
+        refused: ["architect/plan-work".to_owned()].into(),
+        downloading: ["tester/write-tests".to_owned()].into(),
+    });
+    let p = role_prompts::resolve(&layers, "architect", "plan-work").unwrap();
+    assert!(p.system_fallback);
+    assert_eq!(p.fallback, Some(FallbackReason::Refused));
+    let p = role_prompts::resolve(&layers, "tester", "write-tests").unwrap();
+    assert_eq!(p.fallback, Some(FallbackReason::Downloading));
+    // An action the store does not list falls back as before, with no reason to report.
+    let p = role_prompts::resolve(&layers, "architect", "not-listed").unwrap();
+    assert!(p.system_fallback);
+    assert_eq!(p.fallback, None);
+
+    // Logged once per action and reason, by name and code only.
+    let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<_> = logs
+        .lines()
+        .filter(|l| l.contains("general prompt"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{logs}");
+    assert!(
+        lines.iter().any(|l| l.contains("role=architect")
+            && l.contains("action=plan-work")
+            && l.contains("reason=\"refused\"")),
+        "{logs}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("role=tester")
+            && l.contains("action=write-tests")
+            && l.contains("reason=\"downloading\"")),
+        "{logs}"
+    );
+    assert!(!logs.contains("General rules"), "{logs}");
+
+    // Settings lists each action as using the general prompt, with its reason, and the prompt
+    // status names the refused entry beside the downloading one.
+    let list = ok(&t, "config.prompts", json!({}));
+    let listed = |key: &str| {
+        list["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["key"] == key)
+            .cloned()
+    };
+    let plan = listed("roles/architect/plan-work").expect("the refused action is listed");
+    assert_eq!(plan["fallback"], "refused");
+    assert_eq!(plan["body"], ARCHITECT);
+    assert_eq!(plan["builtin_body"], "");
+    let tests = listed("roles/tester/write-tests").expect("the downloading action is listed");
+    assert_eq!(tests["fallback"], "downloading");
+    assert!(listed("roles/architect/_system")
+        .unwrap()
+        .get("fallback")
+        .is_none());
+    assert_eq!(list["refused"], json!(["architect/plan-work"]));
+    assert_eq!(list["downloading"], json!(["tester/write-tests"]));
+
+    // The person can give the action its own prompt; then it is theirs, with no fallback.
+    let edited = ok(
+        &t,
+        "config.prompt_set",
+        json!({"role": "architect", "action": "plan-work", "body": "My own plan prompt."}),
+    );
+    assert_eq!(edited["source"], "user");
+    assert!(edited.get("fallback").is_none(), "{edited}");
+    assert!(t
+        .role_prompt(None, "architect", "plan-work")
+        .unwrap()
+        .contains("My own plan prompt."));
+    // Reset: back to the general prompt, and Settings says so again.
+    let reset = ok(
+        &t,
+        "config.prompt_reset",
+        json!({"role": "architect", "action": "plan-work"}),
+    );
+    assert_eq!(reset["fallback"], "refused");
 }
 
 #[test]
