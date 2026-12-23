@@ -96,6 +96,8 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
             .map(|c| tamma_workflows::devruns::receipt::CodingReceipt {
                 already_passing: None,
                 head_red_tests_sha256: None,
+                // The local policy's fact; Tamma AI gets the step's own hash as it is.
+                red_edit_unconfirmed: None,
                 ..c
             }),
         ..r.clone()
@@ -693,6 +695,10 @@ mod tests {
             already_passing: Some(vec!["test/sort.test.js > ac3 sorts".into()]),
             tests_total: Some(44),
             change_sha256: Some("d".repeat(64)),
+            red_edit_unconfirmed: Some(tamma_workflows::devruns::receipt::UnconfirmedRedEdit {
+                held_sha256: "e".repeat(64),
+                files: vec!["data/rooms.json".into()],
+            }),
         };
         let kinds = [
             DocKind::Plan,
@@ -765,6 +771,8 @@ mod tests {
             let wire_json = serde_json::to_value(&wire).unwrap().to_string();
             assert!(!wire_json.contains("already_passing"), "{wire_json}");
             assert!(!wire_json.contains("head_red_tests_sha256"), "{wire_json}");
+            assert!(!wire_json.contains("red_edit_unconfirmed"), "{wire_json}");
+            assert!(!wire_json.contains(&"e".repeat(64)), "{wire_json}");
             assert!(!wire_json.contains("worktree_changed"), "{wire_json}");
             assert!(!wire_json.contains("ui_changed"), "{wire_json}");
             assert!(!wire_json.contains("ac3 sorts"), "{wire_json}");

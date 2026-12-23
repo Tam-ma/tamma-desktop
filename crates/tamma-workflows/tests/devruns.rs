@@ -2424,6 +2424,84 @@ fn on_tamma_ai_the_needs_debug_retry_carries_the_root_cause_hash_not_its_text() 
     assert!(!contains(&state_bytes(&f.h), BRIEF_MARKER));
 }
 
+/// On Tamma AI the server holds the policy: a step whose red-test hash Tamma's check of the
+/// files did not confirm is sent with its own hash and no local fact, and the fault is still
+/// Tamma's, recorded here once (Tam-ma/tamma#875). The stored guarded list is widened past
+/// red's record with a committed file nobody edits, as base discovery widened the benchmark's.
+#[test]
+fn on_tamma_ai_an_unconfirmed_red_edit_sends_the_step_s_own_hash() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    script_coding_design_red(&f.agent);
+    let pause = || tamma_workflows::ports::PortError::retryable("No account for this turn now.");
+    f.agent.fail(Kind::Coding, coding::GREEN, pause());
+    script_coding_rest(&f.agent, 1);
+    f.agent.fail(Kind::Coding, coding::GREEN, pause());
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = start_coding(&f, &wf);
+    let _ = wf.devrun_drive(&id);
+    assert_eq!(get(&wf, &id)["engine"], "brain");
+    let greens = || {
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.kind == Kind::Coding && c.stage == coding::GREEN)
+            .count()
+    };
+    assert_eq!(greens(), 1, "the run stops at green's first turn");
+    let db = state_db(&f);
+    let facts = |db: &rusqlite::Connection| -> Value {
+        let text: String = db
+            .query_row(
+                "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let mut stored = facts(&db);
+    for key in ["guarded_test_files", "red_guarded_files"] {
+        let mut list: Vec<String> = serde_json::from_value(stored[key].clone()).unwrap_or_default();
+        list.push("README.md".into());
+        list.sort();
+        list.dedup();
+        stored[key] = json!(list);
+    }
+    db.execute(
+        "UPDATE dev_run_data SET facts = ?1 WHERE run_id = ?2",
+        rusqlite::params![stored.to_string(), &id],
+    )
+    .unwrap();
+    let _ = wf.devrun_drive(&id);
+    assert!(greens() >= 2, "green ran on the widened list");
+    let stored = facts(&db);
+    let faults = stored["refusal_faults"].as_array().expect("a fault kept");
+    assert_eq!(faults.len(), 1);
+    assert_eq!(faults[0]["files"], json!(["README.md"]));
+    let step = faults[0]["step_sha256"].as_str().unwrap().to_owned();
+    let hashes: Vec<String> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter_map(|v| v["coding"]["red_tests_sha256"].as_str().map(str::to_owned))
+        .collect();
+    assert!(hashes.contains(&step), "the server got the step's own hash");
+    assert!(
+        sent.lock()
+            .unwrap()
+            .iter()
+            .all(|s| !s.contains("red_edit_unconfirmed")),
+        "the local fact is not sent"
+    );
+    let events = f.h.events_of("DEVRUN.REFUSAL.UNCONFIRMED");
+    assert_eq!(events.len(), 1, "the fault is recorded on Tamma AI too");
+    assert_eq!(events[0]["fileCount"], 1);
+}
+
 #[test]
 fn an_issue_cycles_coding_child_runs_here_from_the_step_it_was_spawned_at() {
     use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};

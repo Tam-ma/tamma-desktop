@@ -19,7 +19,7 @@ use common::*;
 use serde_json::{json, Value};
 use tamma_workflows::devruns::stages::ScriptedDevAgent;
 use tamma_workflows::devruns::{coding, DevStart, Kind};
-use tamma_workflows::ports::{CommandOutcome, CommandRunner};
+use tamma_workflows::ports::{CommandOutcome, CommandRunner, PortError};
 
 /// Answers each test run in order.
 #[derive(Debug, Default)]
@@ -445,4 +445,420 @@ fn a_tracked_helper_edit_green_reverts_leaves_red_s_guarded_files() {
         "the green that reverted the data file goes on"
     );
     red_first_and_refused_files_after(&facts_of(&h, &id), &repo, &base_oid);
+}
+
+// ── A refusal is verified before it stands (Tam-ma/tamma#875), through the driver ──────────
+//
+// Each run below is staged: it stops before green's first turn (no account for it), the run's
+// stored facts are changed as a recorded run had them, and the run goes on. The guarded list
+// is widened past red's record with a committed file nobody edits (as base discovery widened
+// the benchmark's), so green's hash differs from red's and Tamma's check of the files decides.
+
+/// A committed file the run never edits.
+const NOTES_FILE: &str = "docs/notes.md";
+const NOTES: &str = "Rooms are booked by the hour.\n";
+
+/// How a staged run ended.
+struct Staged {
+    h: Harness,
+    id: String,
+    status: Option<String>,
+    greens: usize,
+}
+
+impl Staged {
+    fn unconfirmed(&self) -> Vec<Value> {
+        self.h.events_of("DEVRUN.REFUSAL.UNCONFIRMED")
+    }
+
+    fn refused_at_first_green(&self) -> bool {
+        self.h
+            .events_of("DEVRUN.RUN.STEPPED")
+            .iter()
+            .any(|e| e["rerunReason"] == "red_tests_edited" && e["attempt"] == 1)
+    }
+
+    /// The refusal stood: green ran again, nothing was said to be Tamma's fault, and the run
+    /// did not complete.
+    fn assert_refused(&self) {
+        assert!(self.greens >= 3, "green is sent back: {}", self.greens);
+        assert!(
+            self.unconfirmed().is_empty(),
+            "no fault of Tamma's is recorded"
+        );
+        assert_ne!(self.status.as_deref(), Some("completed"));
+    }
+
+    /// The step went on with no attempt spent, and Tamma's fault was recorded once.
+    fn assert_went_on(&self) {
+        assert_eq!(self.greens, 2, "the paused turn and one green");
+        assert!(!self.refused_at_first_green(), "green is not sent back");
+        assert_eq!(self.status.as_deref(), Some("completed"));
+        let events = self.unconfirmed();
+        assert_eq!(events.len(), 1, "one fault for the one pair of hashes");
+        assert_eq!(events[0]["check"], "red_tests_edited");
+        assert_eq!(events[0]["faultStage"], coding::GREEN);
+        assert_eq!(
+            events[0]["fileCount"], 1,
+            "the file the two lists disagree on"
+        );
+    }
+}
+
+/// Stores the run's facts as `edit` changes them.
+fn edit_facts(h: &Harness, id: &str, edit: impl FnOnce(&mut Value)) {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let text: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut facts: Value = serde_json::from_str(&text).unwrap();
+    edit(&mut facts);
+    db.execute(
+        "UPDATE dev_run_data SET facts = ?1 WHERE run_id = ?2",
+        rusqlite::params![facts.to_string(), id],
+    )
+    .unwrap();
+}
+
+/// Adds `path` to the run's guarded files and to red's list of them (not to red's snapshot).
+fn guard_too(facts: &mut Value, path: &str) {
+    for key in ["guarded_test_files", "red_guarded_files"] {
+        let mut list: Vec<String> = facts[key]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        list.push(path.to_owned());
+        list.sort();
+        list.dedup();
+        facts[key] = json!(list);
+    }
+}
+
+/// The recorded base plus `extra` committed files; design and red as the benchmark's; a stop
+/// before green's first turn, where `edit` changes the stored facts (and the worktree); then
+/// `green`, and the steps after it. A green after those stops the run again.
+fn staged(
+    extra: &[(&str, &str)],
+    edit: impl FnOnce(&mut Value, &Path),
+    green: &[(&str, &str)],
+) -> Staged {
+    let (mut h, repo) = Harness::new().with_git();
+    for (i, path) in TRACKED_TESTS.iter().enumerate() {
+        let full = repo.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, tracked_test(&format!("base_{i}"))).unwrap();
+    }
+    let mut files = vec![
+        (DATA_FILE, DATA),
+        (SOURCE_FILE, SOURCE),
+        (NOTES_FILE, NOTES),
+    ];
+    files.extend_from_slice(extra);
+    for (path, text) in files {
+        let full = repo.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    commit_all(&repo, "base");
+
+    let agent = ScriptedDevAgent::new();
+    let runner = Arc::new(QueueRunner::default());
+    h.dev_agent = Some(agent.clone());
+    h.test_runner = Some(runner.clone());
+    let test_text = new_test();
+    agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: move in one transaction.", "checks": checks(coding::DESIGN)}),
+    );
+    agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "17 failing tests.", "checks": checks(coding::RED)}),
+        &[(NEW_TEST_FILE, &test_text)],
+    );
+    let pause = || PortError::retryable("No account for this turn now.");
+    agent.fail(Kind::Coding, coding::GREEN, pause());
+    agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": checks(coding::GREEN)}),
+        green,
+    );
+    agent.fail(Kind::Coding, coding::GREEN, pause());
+    script_after_green(&agent);
+    {
+        let mut q = runner.queue.lock().unwrap();
+        q.push_back((0, BASE.into()));
+        q.push_back((1, red_run()));
+        // Every later run passes.
+    }
+
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let id = wf.devrun_start(&staged_start(&repo)).unwrap();
+    let _ = wf.devrun_drive(&id);
+    let greens = |agent: &ScriptedDevAgent| {
+        agent
+            .calls()
+            .iter()
+            .filter(|c| c.kind == Kind::Coding && c.stage == coding::GREEN)
+            .count()
+    };
+    assert_eq!(greens(&agent), 1, "the run stops at green's first turn");
+    edit_facts(&h, &id, |facts| edit(facts, &repo));
+    let status = wf.devrun_drive(&id).ok();
+    let greens = greens(&agent);
+    drop(wf);
+    Staged {
+        h,
+        id,
+        status,
+        greens,
+    }
+}
+
+fn staged_start(repo: &Path) -> DevStart {
+    DevStart {
+        kind: Kind::Coding,
+        project_id: "proj".into(),
+        thread_id: None,
+        work_workflow_id: "wf-roombook".into(),
+        work_stage: "implement/devrun".into(),
+        parent_run_id: None,
+        request: "AC-1: Move a booking instead of cancelling and re-booking.".into(),
+        labels: vec!["tamma:feature".into()],
+        worktree: repo.to_path_buf(),
+        origin: "chat".into(),
+        request_id: None,
+        test_command: Some(vec!["npm".into(), "test".into()]),
+        lint_command: None,
+        base_oid: None,
+        single_session: false,
+        direct_fix_reason: None,
+    }
+}
+
+fn script_after_green(agent: &ScriptedDevAgent) {
+    agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": checks(coding::REFACTOR)}),
+    );
+    agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "npm run build: done"},
+            {"id": "tests", "status": "done", "evidence": "npm test: all passed"},
+            {"id": "lint", "status": "n/a", "evidence": "the project declares no linter"},
+            {"id": "run", "status": "done", "evidence": "moved a booking on the page"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "done", "evidence": "read the data file back after the move"}
+        ]}),
+    );
+    agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Diff summary: move added.", "checks": checks(coding::SELF_REVIEW)}),
+    );
+}
+
+/// The recorded fault, end to end: the stored guarded list is wider than red's record, no
+/// file changed, and green goes on with no attempt spent; Tamma's fault is recorded once.
+#[test]
+fn a_wider_stored_list_with_unchanged_files_spends_no_attempt() {
+    let r = staged(
+        &[],
+        |facts, _| guard_too(facts, NOTES_FILE),
+        &[(SOURCE_FILE, SOURCE_CHANGED)],
+    );
+    r.assert_went_on();
+    let facts = facts_of(&r.h, &r.id);
+    let faults = facts["refusal_faults"].as_array().unwrap();
+    assert_eq!(faults.len(), 1);
+    assert_eq!(faults[0]["files"], json!([NOTES_FILE]));
+    assert_ne!(
+        faults[0]["held_sha256"], faults[0]["step_sha256"],
+        "the hashes the fault was about"
+    );
+}
+
+/// A check that cannot be sure says nothing: with the start's snapshot incomplete, the
+/// mismatch stands as `red_tests_edited`.
+#[test]
+fn a_check_that_cannot_run_leaves_the_refusal_standing() {
+    let r = staged(
+        &[],
+        |facts, _| {
+            guard_too(facts, NOTES_FILE);
+            facts["base_tracked_snapshot_incomplete"] = json!(true);
+        },
+        &[(SOURCE_FILE, SOURCE_CHANGED)],
+    );
+    assert!(r.refused_at_first_green(), "refused as red_tests_edited");
+    r.assert_refused();
+}
+
+/// A symlink where a guarded file was, even to a file with the same content, is never read
+/// as unchanged.
+#[cfg(unix)]
+#[test]
+fn a_symlink_in_a_guarded_file_s_place_leaves_the_refusal_standing() {
+    let r = staged(
+        &[("docs/copy.md", NOTES)],
+        |facts, repo| {
+            guard_too(facts, NOTES_FILE);
+            std::fs::remove_file(repo.join(NOTES_FILE)).unwrap();
+            std::os::unix::fs::symlink("copy.md", repo.join(NOTES_FILE)).unwrap();
+        },
+        &[(SOURCE_FILE, SOURCE_CHANGED)],
+    );
+    r.assert_refused();
+}
+
+/// A guarded file that was dirty when the run started, with nothing kept of it, and is gone
+/// now: what it held before cannot be told, so the refusal stands.
+#[test]
+fn a_deleted_file_whose_state_before_is_unknown_leaves_the_refusal_standing() {
+    let r = staged(
+        &[],
+        |facts, _| {
+            guard_too(facts, "docs/scratch.md");
+            let mut dirty = facts["dirty_before"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            dirty.push(json!(["docs/scratch.md", "0".repeat(64)]));
+            facts["dirty_before"] = json!(dirty);
+        },
+        &[(SOURCE_FILE, SOURCE_CHANGED)],
+    );
+    r.assert_refused();
+}
+
+/// A source file with inline tests is compared by its test part, as the hash reads it: green
+/// changing only its product code goes on.
+#[test]
+fn a_product_change_in_a_file_with_inline_tests_goes_on() {
+    const INLINE: &str = "src/slots.rs";
+    let before = "pub fn slots() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one_slot() {\n        assert_eq!(super::slots(), 1);\n    }\n}\n";
+    let after = "pub fn slots() -> u32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one_slot() {\n        assert_eq!(super::slots(), 1);\n    }\n}\n";
+    let r = staged(
+        &[(INLINE, before)],
+        |facts, _| guard_too(facts, INLINE),
+        &[(SOURCE_FILE, SOURCE_CHANGED), (INLINE, after)],
+    );
+    r.assert_went_on();
+}
+
+/// Line endings are compared as the hash reads them: red's test file rewritten with CRLF is
+/// unchanged.
+#[test]
+fn a_test_file_rewritten_with_crlf_is_unchanged() {
+    let crlf = new_test().replace('\n', "\r\n");
+    let r = staged(
+        &[],
+        |facts, _| guard_too(facts, NOTES_FILE),
+        &[(SOURCE_FILE, SOURCE_CHANGED), (NEW_TEST_FILE, &crlf)],
+    );
+    r.assert_went_on();
+}
+
+/// A change the review approved is no fault of Tamma's: later steps carry the approved hash,
+/// and nothing is recorded as unconfirmed.
+#[test]
+fn an_approved_change_records_no_fault() {
+    let (mut h, repo) = Harness::new().with_git();
+    for (i, path) in TRACKED_TESTS.iter().enumerate() {
+        let full = repo.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, tracked_test(&format!("base_{i}"))).unwrap();
+    }
+    std::fs::create_dir_all(repo.join("data")).unwrap();
+    std::fs::write(repo.join(DATA_FILE), DATA).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join(SOURCE_FILE), SOURCE).unwrap();
+    commit_all(&repo, "base");
+
+    let agent = ScriptedDevAgent::new();
+    let runner = Arc::new(QueueRunner::default());
+    h.dev_agent = Some(agent.clone());
+    h.test_runner = Some(runner.clone());
+    let test_text = new_test();
+    agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: move in one transaction.", "checks": checks(coding::DESIGN)}),
+    );
+    agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "17 failing tests.", "checks": checks(coding::RED)}),
+        &[(NEW_TEST_FILE, &test_text)],
+    );
+    agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "red_change_reason": "AC-3 requires a third room, Room C, so data/rooms.json lists it.",
+            "checks": checks(coding::GREEN)
+        }),
+        &[
+            (SOURCE_FILE, SOURCE_CHANGED),
+            (
+                DATA_FILE,
+                "[{\"id\":\"a\",\"name\":\"Room A\"},{\"id\":\"b\",\"name\":\"Room B\"},{\"id\":\"c\",\"name\":\"Room C\"}]\n",
+            ),
+        ],
+    );
+    agent.on(
+        Kind::Coding,
+        coding::RED_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Approved: AC-3 asks for Room C.", "checks": checks(coding::RED_REVIEW)}),
+    );
+    script_after_green(&agent);
+    {
+        let mut q = runner.queue.lock().unwrap();
+        q.push_back((0, BASE.into()));
+        q.push_back((1, red_run()));
+        q.push_back((0, PASS.into())); // green
+                                       // Base verification: the base code fails a tracked test with the changed data file.
+        q.push_back((
+            1,
+            "failures:\n    api::base_0\n\ntest result: FAILED. 22 passed; 1 failed; 0 ignored"
+                .into(),
+        ));
+    }
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let mut start = staged_start(&repo);
+    start.request =
+        "AC-1: Move a booking instead of cancelling and re-booking. AC-3: Room C can be booked."
+            .into();
+    let id = wf.devrun_start(&start).unwrap();
+    let status = wf.devrun_drive(&id).ok();
+    let reviews = agent
+        .calls()
+        .iter()
+        .filter(|c| c.kind == Kind::Coding && c.stage == coding::RED_REVIEW)
+        .count();
+    assert_eq!(reviews, 1, "the change went to its review");
+    assert_eq!(status.as_deref(), Some("completed"));
+    assert!(
+        h.events_of("DEVRUN.REFUSAL.UNCONFIRMED").is_empty(),
+        "an approved hash is no fault"
+    );
 }
