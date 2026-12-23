@@ -17,16 +17,26 @@ on:
       - "scripts/verify-update-signature.py"
       - "scripts/test-verify-update-signature.py"
       - "scripts/requirements/verify-update-signature.txt"
+      - "scripts/pick-release-tag.py"
+      - "scripts/test-pick-release-tag.py"
       - "crates/tamma-workflows/src/flow_store.rs"
       - "crates/tamma-workflows/src/role_prompts.rs"
       - "crates/tamma-workflows/flows/keys.json"
       - "crates/tamma-threads/src/config/role_prompts.rs"
       - "crates/tamma-threads/src/prompts.rs"
+      - "crates/tamma-workflows/src/lifecycle.rs"
+      - "crates/tammad/src/daemon.rs"
+      - "crates/tammad/src/main.rs"
       - "crates/tammad/src/flow_store.rs"
       - "crates/tammad/src/store_smoke.rs"
       - "crates/tammad/src/store_smoke/**"
 
 permissions: {}
+
+# One run per ref; a pull request's newer push replaces its older run, the schedule's never.
+concurrency:
+  group: live-store-smoke-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   smoke:
@@ -54,7 +64,7 @@ jobs:
       RESULT: ${{ needs.smoke.result }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: live-store-smoke-*
           path: results

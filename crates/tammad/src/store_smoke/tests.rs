@@ -265,6 +265,23 @@ fn the_expected_role_prompt_is_the_apps_rendering_of_the_stages_own_store_text()
     );
 }
 
+/// A stage whose own text renders to nothing gets only `_system`: not what the store meant.
+#[test]
+fn a_stage_whose_own_text_renders_empty_fails() {
+    let stage = stage_prompt("plan", false).unwrap();
+    let own = format!("{}/{}", stage.role, stage.action);
+    let system = format!("{}/_system", stage.role);
+    let chosen = store_of(&[
+        (&system, "You plan systems.\n"),
+        (&own, "---\nversion: 1\n---\n\n"),
+    ]);
+    let e = expected_role_prompt(&chosen, stage).unwrap_err();
+    assert_eq!(
+        (e.code, e.detail.as_str()),
+        ("role_prompt.empty", own.as_str())
+    );
+}
+
 /// The first prompted turn passes only with exactly the app's rendering of the store's text.
 #[test]
 fn a_turn_passes_only_with_the_apps_rendering_of_the_stores_text() {
@@ -351,6 +368,40 @@ fn the_report_prints_each_failure_and_the_result_without_the_home() {
         json!({"status": "failed",
                "failures": ["daemon.start", "ipc.connect", "prompts.refused"],
                "refusals": {"path_not_for_key_and_sha256": 1}})
+    );
+}
+
+/// A passing run prints its result line alone, and the gate passes.
+#[test]
+fn the_report_of_a_pass_is_one_result_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let lines = Mutex::new(Vec::<String>::new());
+    let say = |l: &str| lines.lock().unwrap().push(l.to_owned());
+    let passed = Passed {
+        store: StoreCounts {
+            seq: Some(118),
+            prompts_listed: 403,
+            prompts_taken: 403,
+            prompts_refused: 0,
+            flows: vec!["project.repos.discover@1.0.0".into()],
+        },
+        turn: Turn {
+            stage: "plan".into(),
+            prompt_key: "architect/plan-system-design".into(),
+            prompt_sha256: "0".repeat(64),
+            received_sha256: "1".repeat(64),
+        },
+    };
+    assert!(report(&Ok(passed), dir.path(), &say));
+    let lines = lines.into_inner().unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let result: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(
+        result,
+        json!({"status": "passed", "seq": 118, "prompts_listed": 403, "prompts_taken": 403,
+               "flows": ["project.repos.discover@1.0.0"], "stage": "plan",
+               "prompt": "architect/plan-system-design",
+               "prompt_sha256": "0".repeat(64), "received_sha256": "1".repeat(64)})
     );
 }
 

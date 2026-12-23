@@ -15,13 +15,14 @@
 //! The run is the app's own built-in `adl.plan` (or `--flow`): no flow from the store is executed.
 //! The store's flows are only taken, verified and loaded, as the app does for new runs.
 //!
-//! The agent is the workflows' scripted agent ([`ScriptedAgent`]): no account, no model, no
+//! The agent is the workflows' scripted agent ([`ScriptedAgent`], unless the caller gives
+//! another): no account, no model, no
 //! network but the store's. Everything printed is counts, keys, codes and digests: the store is
 //! public, but CI logs are too, so no path, address from the environment or prompt text
 //! ([`report`] says it).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -29,7 +30,7 @@ use sha2::Digest as _;
 use tamma_core::StateRoot;
 use tamma_threads::config::role_prompts as prompt_layers;
 use tamma_workflows::flow_store::Chosen;
-use tamma_workflows::ports::{AgentRequest, ScriptedAgent};
+use tamma_workflows::ports::{Agent, AgentOutput, AgentRequest, PortError, ScriptedAgent};
 use tamma_workflows::role_prompts::{issue_is_bug, stage_prompt, StagePrompt, STAGE_PROMPTS};
 
 use crate::flow_store::{open_saved, probe_index, FlowStoreConfig, IndexProbe};
@@ -63,6 +64,8 @@ pub struct SmokeConfig {
     pub flow: String,
     pub store_wait: Duration,
     pub turn_wait: Duration,
+    /// What answers the run's turns: the scripted agent.
+    pub agent: Arc<dyn Agent>,
 }
 
 impl SmokeConfig {
@@ -73,7 +76,54 @@ impl SmokeConfig {
             flow: DEFAULT_FLOW.to_owned(),
             store_wait: DEFAULT_STORE_WAIT,
             turn_wait: DEFAULT_TURN_WAIT,
+            agent: ScriptedAgent::new(),
         }
+    }
+}
+
+/// `inner`, keeping each turn once `inner` has answered it: a turn counts as reached when the
+/// agent took it.
+#[derive(Debug)]
+struct Recorded {
+    inner: Arc<dyn Agent>,
+    calls: Mutex<Vec<AgentRequest>>,
+}
+
+impl Recorded {
+    fn calls(&self) -> Vec<AgentRequest> {
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Agent for Recorded {
+    fn ready(&self, project_id: &str, routing_roles: &[&str]) -> tamma_workflows::Result<()> {
+        self.inner.ready(project_id, routing_roles)
+    }
+    fn outstanding(&self, workflow: &str) -> (bool, bool) {
+        self.inner.outstanding(workflow)
+    }
+    fn begin_drive(&self, workflow: &str) {
+        self.inner.begin_drive(workflow);
+    }
+    fn end_drive(&self, workflow: &str) {
+        self.inner.end_drive(workflow);
+    }
+    fn cancel(&self, workflow: &str) {
+        self.inner.cancel(workflow);
+    }
+    fn has_eligible_account(&self, req: &AgentRequest) -> bool {
+        self.inner.has_eligible_account(req)
+    }
+    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        let out = self.inner.run(req);
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(req.clone());
+        out
     }
 }
 
@@ -270,6 +320,15 @@ pub fn expected_role_prompt(
             downloading: chosen.prompts.downloading.clone(),
         },
     );
+    // The stage's own text must say something once rendered: `_system` alone is not it.
+    let own_text = prompt_layers::render_template(
+        &tamma_workflows::stage_prompts::cut_standalone_section(&own.raw),
+        stage.role,
+    )
+    .map_err(|e| Failure::new("role_prompt.render", format!("{key}: {e}")))?;
+    if own_text.trim().is_empty() {
+        return Err(Failure::new("role_prompt.empty", key));
+    }
     let rendered = prompt_layers::render(&layers, stage.role, stage.action)
         .map_err(|e| Failure::new("role_prompt.render", e.to_string()))?;
     Ok((rendered, key, own.sha256.clone()))
@@ -312,7 +371,6 @@ pub fn report(result: &Result<Passed, Vec<Failure>>, home: &Path, say: &dyn Fn(&
         .into_iter()
         .flatten()
         .map(|h| h.display().to_string())
-        .filter(|h| !h.is_empty())
         .collect();
     let without_home = |line: &str| {
         homes.iter().fold(line.to_owned(), |line, h| {
@@ -366,7 +424,10 @@ pub async fn run(cfg: SmokeConfig, say: &(dyn Fn(&str) + Sync)) -> Result<Passed
         .map_err(|e| vec![Failure::new("home.unusable", e.to_string())])?;
     let repo = make_repo(&cfg.home.join("smoke-repo")).map_err(|f| vec![f])?;
 
-    let agent = ScriptedAgent::new();
+    let agent = Arc::new(Recorded {
+        inner: cfg.agent.clone(),
+        calls: Mutex::default(),
+    });
     let mut config = DaemonConfig::hermetic(root);
     config.flow_store = Some(cfg.store.clone());
     config.inject_tamma_mcp = false;
@@ -409,7 +470,7 @@ async fn tammad_start(config: DaemonConfig) -> Result<crate::RunningDaemon, Fail
 async fn drive(
     cfg: &SmokeConfig,
     daemon: &crate::RunningDaemon,
-    agent: &Arc<ScriptedAgent>,
+    agent: &Recorded,
     repo: &Path,
     say: &(dyn Fn(&str) + Sync),
 ) -> Result<Passed, Vec<Failure>> {
@@ -533,7 +594,7 @@ async fn call(c: &mut Client, method: &str, params: Value) -> Result<Value, Fail
 async fn plan_turn(
     cfg: &SmokeConfig,
     c: &mut Client,
-    agent: &Arc<ScriptedAgent>,
+    agent: &Recorded,
     repo: &Path,
     chosen: &Chosen,
     run_id: &mut Option<String>,

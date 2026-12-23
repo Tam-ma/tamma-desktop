@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -19,6 +19,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tamma_workflows::flow_store::TrustedKey;
+use tamma_workflows::ports::{Agent, AgentOutput, AgentRequest, PortError, ScriptedAgent};
 use tamma_workflows::role_prompts::{stage_prompt, STAGE_PROMPTS};
 use tammad::flow_store::FlowStoreConfig;
 use tammad::store_smoke::{self, SmokeConfig};
@@ -287,5 +288,131 @@ async fn the_gate_fails_at_once_on_an_index_this_app_refuses() {
     assert!(
         started.elapsed() < Duration::from_secs(300),
         "the gate waited out the store wait"
+    );
+}
+
+/// The longest any one smoke here may take: a wait that never ends fails the test, not CI.
+const TEST_BOUND: Duration = Duration::from_secs(240);
+
+async fn bounded_smoke(
+    cfg: SmokeConfig,
+) -> (
+    Result<store_smoke::Passed, Vec<store_smoke::Failure>>,
+    Vec<String>,
+) {
+    tokio::time::timeout(TEST_BOUND, smoke(cfg))
+        .await
+        .expect("the smoke's own waits must end it")
+}
+
+/// A store whose index lists a prompt file that is not there: at the store wait's end the gate
+/// judges what came (the prompt is still downloading), and the daemon never hands its prompts
+/// to the prompt layers, so the run cannot start either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listed_prompt_that_never_comes_ends_the_store_wait_as_not_loaded() {
+    let (own, system) = plan_keys();
+    let others = other_stages();
+    let store = Store::publish(&with_other_stages(
+        &[
+            (&system, "You design systems.\n", None),
+            (&own, "Plan the design.\n", None),
+        ],
+        &others,
+    ));
+    let (gone, text) = &others[0];
+    std::fs::remove_file(
+        store
+            .root()
+            .join(format!("prompts/{gone}/{}.md", sha(text.as_bytes()))),
+    )
+    .unwrap();
+    let home = home();
+    let mut cfg = store.config(home.path());
+    cfg.store_wait = Duration::from_secs(10);
+    cfg.turn_wait = Duration::from_secs(3);
+    let (result, lines) = bounded_smoke(cfg).await;
+    let failures = result.expect_err("a store missing a listed prompt must fail the gate");
+    let codes: Vec<&str> = failures.iter().map(|f| f.code).collect();
+    assert_eq!(
+        codes,
+        ["prompts.not_loaded", "prompts.not_published"],
+        "{}",
+        lines.join("\n")
+    );
+    let listed = others.len() + 2;
+    assert_eq!(
+        failures[0].detail,
+        format!(
+            "{} of {listed} listed prompts loaded (0 refused, 1 downloading)",
+            listed - 1
+        )
+    );
+}
+
+/// Answers every turn as the scripted agent does, but holds a turn that takes a role prompt
+/// until its run is cancelled (or a bound passes), so the run never gets one.
+#[derive(Debug, Default)]
+struct HoldsPromptedTurns {
+    inner: Arc<ScriptedAgent>,
+    cancelled: Mutex<bool>,
+    told: Condvar,
+}
+
+impl Agent for HoldsPromptedTurns {
+    fn cancel(&self, workflow: &str) {
+        *self.cancelled.lock().unwrap() = true;
+        self.told.notify_all();
+        self.inner.cancel(workflow);
+    }
+    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        let prompted = req
+            .stage_id
+            .as_deref()
+            .is_some_and(|s| stage_prompt(s, false).is_some());
+        if !prompted {
+            return self.inner.run(req);
+        }
+        let held = self.cancelled.lock().unwrap();
+        let _ = self
+            .told
+            .wait_timeout_while(held, Duration::from_secs(30), |cancelled| !*cancelled)
+            .unwrap();
+        Err(
+            serde_json::from_value(json!({"message": "held by the test", "retryable": false}))
+                .unwrap(),
+        )
+    }
+}
+
+/// A run that never reaches a turn with a role prompt ends the gate at the turn wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_never_gets_a_prompted_turn_times_out() {
+    let (own, system) = plan_keys();
+    let others = other_stages();
+    let store = Store::publish(&with_other_stages(
+        &[
+            (&system, "You design systems.\n", None),
+            (&own, "Plan the design.\n", None),
+        ],
+        &others,
+    ));
+    let home = home();
+    let mut cfg = store.config(home.path());
+    cfg.turn_wait = Duration::from_secs(5);
+    let held = Arc::new(HoldsPromptedTurns {
+        inner: ScriptedAgent::new(),
+        ..HoldsPromptedTurns::default()
+    });
+    let agent: Arc<dyn Agent> = held;
+    cfg.agent = agent;
+    let (result, lines) = bounded_smoke(cfg).await;
+    let failures = result.expect_err("a run with no prompted turn must fail the gate");
+    let codes: Vec<&str> = failures.iter().map(|f| f.code).collect();
+    assert_eq!(codes, ["turn.timeout"], "{}", lines.join("\n"));
+    assert!(
+        failures[0]
+            .detail
+            .starts_with("no turn with a role prompt within 5s"),
+        "{failures:?}"
     );
 }
