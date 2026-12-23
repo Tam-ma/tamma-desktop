@@ -270,7 +270,7 @@ pub(crate) fn picks_option(said: &str, option: &str) -> bool {
     !said.contains('?')
         && !said.contains('\u{061F}')
         && !plain(said).is_empty()
-        && (option.trim() == said || folded(option) == folded(said))
+        && folded(option) == folded(said)
 }
 
 /// The option the person picked by its number, when `said` is only a number (a trailing full
