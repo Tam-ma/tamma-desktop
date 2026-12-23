@@ -460,6 +460,19 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         }
     }
 
+    /// Tamma AI refused an answer given on the person's behalf at `wait_id` of `run_id`'s
+    /// stage `stage_id` (`400 approval_requires_user`): an executor with a local store drops
+    /// what it kept of that answer ([`Self::on_local_wait_answer`]) and records the refusal as
+    /// the wait's id and a stable code.
+    fn on_wait_kept_for_person(
+        &self,
+        _run_id: &str,
+        _stage_id: &str,
+        _wait_id: &str,
+    ) -> BrainResult<()> {
+        Ok(())
+    }
+
     /// Drives a child run it takes to its end (blocking) and returns how it ended with its
     /// final token as the completion proof. The directive is moved in and dropped there.
     fn run_child(
@@ -2972,9 +2985,11 @@ impl RemoteRunDriver {
             (None, None) => None,
         };
         let evidence = self.exec.wait_plan_evidence(run_id, &wait);
-        let pending = PendingHuman::from_directive(run_id, wait)
+        let mut pending = PendingHuman::from_directive(run_id, wait)
             .with_local_note(note.as_deref())
             .with_plan_evidence(evidence);
+        // A wait Tamma AI kept for the person before (also before a restart) stays theirs.
+        pending.person_only = self.store.wait_kept_for_person(run_id, &pending.wait_id)?;
         let wait_id = pending.wait_id.clone();
         let wait_kind = pending.kind;
         let bind_unapprovable = pending.is_structured_bind_unapprovable();
@@ -3049,6 +3064,17 @@ impl RemoteRunDriver {
                             code = crate::error::APPROVAL_REQUIRES_USER,
                             "Tamma AI kept this wait for the person"
                         );
+                        let kept = self
+                            .store
+                            .keep_wait_for_person(run_id, &wait_id)
+                            .and_then(|()| {
+                                self.exec
+                                    .on_wait_kept_for_person(run_id, &wait_stage_id, &wait_id)
+                            });
+                        if let Err(err) = kept {
+                            let _ = delivered.send(Err(err.clone()));
+                            return Err(err);
+                        }
                         rx = self.waits.register(person_only.clone());
                         let _ = delivered.send(res.map(|_| ()));
                         continue;
@@ -3099,7 +3125,14 @@ impl RemoteRunDriver {
         answer: HumanAnswer,
     ) -> BrainResult<NextStepResponse> {
         // Retries of the same answer replay instead of answering twice.
-        let cid = sha256_hex(format!("respond\0{run_id}\0{}", answer.wait_id).as_bytes());
+        // An answer on the person's behalf has a key of its own: when Tamma AI refuses it, the
+        // person's answer to the same wait is a new request, never a replay of the refusal.
+        let by = if answer.answered_by == AnsweredBy::User {
+            ""
+        } else {
+            "\0auto"
+        };
+        let cid = sha256_hex(format!("respond\0{run_id}\0{}{by}", answer.wait_id).as_bytes());
         let mut req = RespondRequest {
             run_token: run_token.to_owned(),
             wait_id: Some(answer.wait_id.clone()),

@@ -38,6 +38,41 @@ const MAX_ANSWER_CHARS: usize = 8_000;
 pub(crate) const HANDOFF: &str = "debug_handoff";
 /// A hand-off whose coding run no longer waits for it.
 const HANDOFF_STALE: &str = "DEVRUN.HANDOFF.STALE";
+/// How the debug hand-off's `retry` names the root cause to Tamma AI: by its document's hash.
+const ROOT_CAUSE_REF: &str = "root cause document sha256:";
+
+/// Keeps what an answer not given by the person added to devrun `run_id` at `wait_id`: the
+/// answer lines it appended, and the issue filing it cleared. Written in the same transaction
+/// as the answer; forgotten once the run leaves `respond` ([`store::save`]).
+fn devrun_keep_undo(tx: &Connection, run_id: &str, undo: &Value) -> Result<()> {
+    crate::inputs::keep(tx, crate::inputs::DEVRUN_ANSWER_UNDO, run_id, undo)
+}
+
+/// Tamma AI never took the refused answer at `wait_id`: what it added to the run's facts is
+/// taken out again (only that, so what else is there stays). Nothing to undo when the person's
+/// answer, or the debug hand-off's, was the one sent.
+fn devrun_undo_refused(tx: &Connection, run_id: &str, wait_id: &str) -> Result<()> {
+    let scope = crate::inputs::DEVRUN_ANSWER_UNDO;
+    let Some(undo) = crate::inputs::kept(tx, scope, run_id)? else {
+        return Ok(());
+    };
+    crate::inputs::forget(tx, scope, run_id)?;
+    if undo["waitId"] != wait_id {
+        return Ok(());
+    }
+    let mut d = store::data(tx, run_id)?;
+    let added: Vec<String> = serde_json::from_value(undo["answers"].clone()).unwrap_or_default();
+    for line in added.iter().rev() {
+        if let Some(i) = d.facts.answers.iter().rposition(|a| a == line) {
+            d.facts.answers.remove(i);
+        }
+    }
+    if let Some(filing) = undo.get("fileIssue") {
+        d.facts.file_issue_asked = serde_json::from_value(filing["asked"].clone())?;
+        d.facts.file_issue_approved = serde_json::from_value(filing["approved"].clone())?;
+    }
+    store::save_facts(tx, run_id, &d.facts)
+}
 
 /// How debug and coding runs behave (Tamma-owned runtime config, never repository files).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2013,6 +2048,7 @@ impl Workflows {
                 // Tamma AI kept the wait for the person: it goes back to them, never sent again.
                 Err(e)
                     if row.phase == phase::RESPOND
+                        && row.answered_by.as_deref() != Some(crate::orc::asks::PERSON)
                         && e.stable_code() == Some(crate::inputs::APPROVAL_REQUIRES_USER) =>
                 {
                     self.devrun_answer_refused(&row)?;
@@ -2070,11 +2106,21 @@ impl Workflows {
             let open = r.status == status::ACTIVE
                 && r.phase == phase::RESPOND
                 && r.wait.as_ref().map(|w| &w.wait_id) == sent.as_ref();
+            // What the debug hand-off would have told Tamma AI (a debug run that confirmed no
+            // root cause, or its direction) stays on the person's card; a root cause's hash
+            // says nothing to them.
+            let handoff_said = r.pending_answer.clone().filter(|a| {
+                r.answered_by.as_deref() == Some(HANDOFF) && !a.starts_with(ROOT_CAUSE_REF)
+            });
             let Some(wait) = r.wait.as_mut().filter(|_| open) else {
                 return Ok(None);
             };
             wait.person_only = true;
+            if let Some(said) = handoff_said {
+                wait.question = format!("{} {said}", wait.question);
+            }
             let wait_id = wait.wait_id.clone();
+            devrun_undo_refused(tx, &r.run_id, &wait_id)?;
             r.phase = phase::HUMAN.into();
             r.waiting_for = "human".into();
             r.pending_choice = None;
@@ -2386,7 +2432,7 @@ impl Workflows {
                     d.facts.last_test_output.clone_from(&child_tests);
                 }
                 store::save_facts(tx, &r.run_id, &d.facts)?;
-                r.pending_answer = Some(format!("root cause document sha256:{}", doc.sha256));
+                r.pending_answer = Some(format!("{ROOT_CAUSE_REF}{}", doc.sha256));
             } else if let Some(d) = direction {
                 r.pending_answer = Some(d);
             } else {
@@ -8658,6 +8704,8 @@ impl Workflows {
                 );
             }
             let run_facts = store::data(tx, &p.run_id)?;
+            // What this answer adds locally, taken back if Tamma AI refuses it.
+            let mut undo = json!({"waitId": p.wait_id, "answers": []});
             let step_is_file_issue = run_facts
                 .facts
                 .step_meta
@@ -8679,6 +8727,7 @@ impl Workflows {
                 && choice == super::file_issue::CHOICE_SKIP
             {
                 let mut d = run_facts;
+                undo["fileIssue"] = json!({"asked": d.facts.file_issue_asked, "approved": d.facts.file_issue_approved});
                 d.facts.file_issue_asked = None;
                 d.facts.file_issue_approved = None;
                 store::save_facts(tx, &p.run_id, &d.facts)?;
@@ -8690,7 +8739,12 @@ impl Workflows {
             {
                 return Err(WorkflowError::invalid("Back to coding needs a direction: give it as the note."));
             }
-            if wait.reason_code.as_deref() == Some(coding::NEEDS_DEBUG) && choice != coding::CHOICE_ABORT {
+            // A hand-off answers the wait, unless Tamma AI kept it for the person: then they may
+            // retry it themselves.
+            if wait.reason_code.as_deref() == Some(coding::NEEDS_DEBUG)
+                && choice != coding::CHOICE_ABORT
+                && !wait.person_only
+            {
                 return Err(WorkflowError::invalid("Tamma retries with the root cause once debugging finds it. You can stop the run."));
             }
             let answers: Vec<String> = p
@@ -8757,10 +8811,10 @@ impl Workflows {
                 .or_else(|| (!answers.is_empty()).then(|| answers.join("\n")));
             if count > 0 {
                 let mut d = store::data(tx, &p.run_id)?;
-                d.facts.answers.extend(answers);
-                if let Some(n) = note {
-                    d.facts.answers.push(n);
-                }
+                let mut added = answers;
+                added.extend(note);
+                undo["answers"] = json!(added);
+                d.facts.answers.extend(added);
                 store::save_facts(tx, &p.run_id, &d.facts)?;
             }
             // The waits a run stops at instead of looping: stopping there ends the whole run
@@ -8834,6 +8888,9 @@ impl Workflows {
                 }
             }
             store::save(tx, &row)?;
+            if by != crate::orc::asks::PERSON && row.phase == phase::RESPOND {
+                devrun_keep_undo(tx, &p.run_id, &undo)?;
+            }
             let mut answered_payload = json!({"waitId": p.wait_id, "choice": choice, "answeredBy": by, "answeredOnDeviceId": on_device, "answers": count});
             if let Some(msg_id) = person_message_id {
                 answered_payload["messageId"] = json!(msg_id);

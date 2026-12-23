@@ -118,26 +118,41 @@ async fn an_older_cell_takes_the_automatic_answer_the_client_allows() {
 async fn a_refused_automatic_answer_leaves_the_wait_to_the_person_for_good() {
     let w = world_with_event_poll(Duration::from_millis(20)).await;
     w.mock.marks_only_cell();
-    install(&w, vec![("plan", approval("wait-kept", &[]))]);
+    let mut kept = approval("wait-kept", &[]);
+    kept.answer_stays_local = Some(true);
+    install(&w, vec![("plan", kept)]);
     script_turns(&w, &["Planned.", "Applied.", "Finished."]);
     let run_id = started(&w, "acme/app#22").await;
     let card = until_pending(&w.svc, &run_id).await;
     assert_eq!(
         card["person_only"],
         Value::Null,
-        "a new wait is kept for the person"
+        "a new wait was already the person's alone"
     );
 
     // The cell refuses the automatic answer the client's own rule allowed.
-    let refused = w
-        .svc
-        .run_respond(answer(&run_id, "wait-kept", "decline", "auto"))
-        .await;
+    let mut automatic = answer(&run_id, "wait-kept", "decline", "auto");
+    automatic.answer = Some(AUTO_NOTE.into());
+    let refused = w.svc.run_respond(automatic).await;
     assert!(
         refused.is_err(),
         "the refused automatic answer reported success"
     );
     assert_eq!(answers(&w), vec![sent("wait-kept", "decline", "auto")]);
+    // Kept with the run on this computer, so a restart never tries it again.
+    assert!(w
+        .svc
+        .store()
+        .wait_kept_for_person(&run_id, "wait-kept")
+        .unwrap());
+    // The refusal is in the run's events as the wait's id and a stable code, nothing more;
+    // the automatic answer's text kept on this computer is gone.
+    let refusals = outbox(&w, "BRAIN.RUN.ANSWER_REFUSED");
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0]["runId"], run_id.as_str());
+    assert_eq!(refusals[0]["waitId"], "wait-kept");
+    assert_eq!(refusals[0]["code"], "TAMMA_AI.APPROVAL_REQUIRES_USER");
+    assert!(!kept_step_texts(&w).iter().any(|t| t.contains(AUTO_NOTE)));
 
     // The run still waits, and the person sees the same card, now theirs alone.
     assert_eq!(status_of(&w.svc, &run_id), "awaiting_human");
@@ -160,13 +175,11 @@ async fn a_refused_automatic_answer_leaves_the_wait_to_the_person_for_good() {
     assert!(again.is_err(), "a second automatic answer was taken");
     assert_eq!(answers(&w).len(), 1);
 
-    // The person's answer goes through.
-    ok(
-        w.svc
-            .run_respond(answer(&run_id, "wait-kept", "approve", "user"))
-            .await,
-        "the person's answer",
-    );
+    // The person's answer goes through, as a request of its own: a gateway that replays by
+    // request id never hands it the refusal.
+    let mut persons = answer(&run_id, "wait-kept", "approve", "user");
+    persons.answer = Some(PERSON_NOTE.into());
+    ok(w.svc.run_respond(persons).await, "the person's answer");
     until_status(&w.svc, &run_id, "completed").await;
     assert_eq!(
         answers(&w),
@@ -175,6 +188,55 @@ async fn a_refused_automatic_answer_leaves_the_wait_to_the_person_for_good() {
             sent("wait-kept", "approve", "user"),
         ]
     );
+    let ids: Vec<String> = bodies(&w, RESPOND)
+        .iter()
+        .map(|b| {
+            b["client_request_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(!ids[0].is_empty() && !ids[1].is_empty());
+    assert_ne!(ids[0], ids[1]);
+    assert!(kept_step_texts(&w).iter().any(|t| t.contains(PERSON_NOTE)));
+    assert!(!kept_step_texts(&w).iter().any(|t| t.contains(AUTO_NOTE)));
+}
+
+const AUTO_NOTE: &str = "AUTO-NOTE-never-the-persons";
+const PERSON_NOTE: &str = "PERSON-NOTE-their-own-words";
+
+/// The payloads of the run store's `event_type` events, oldest first.
+fn outbox(w: &World, event_type: &str) -> Vec<Value> {
+    w.wf.flush();
+    let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT payload FROM outbox WHERE event_type = ?1 ORDER BY id")
+        .unwrap();
+    stmt.query_map([event_type], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|raw| serde_json::from_str::<Value>(&raw.unwrap()).unwrap())
+        .collect()
+}
+
+/// Every step text the run store keeps on this computer for later steps.
+fn kept_step_texts(w: &World) -> Vec<String> {
+    w.wf.flush();
+    let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT response FROM receipts WHERE scope = 'inputs.kept.cloud.steps'")
+        .unwrap();
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .flat_map(|raw| {
+            let steps: Vec<Value> = serde_json::from_str(&raw.unwrap()).unwrap();
+            steps
+                .into_iter()
+                .filter_map(|s| s["text"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1188,6 +1188,67 @@ mod tests {
         }
     }
 
+    /// On an engine-20 cell, an answer not the person's to an option the wait did not mark
+    /// comes back from Desktop's own backend as the stable code the devrun driver keeps the wait
+    /// for the person on (`TAMMA_AI.APPROVAL_REQUIRES_USER`), never as a halt; the person's
+    /// answer to the same wait is then taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_engine_20_cell_refusing_the_orchestrators_answer_maps_to_approval_requires_user() {
+        use tamma_workflows::devruns::receipt::ActionOutcome;
+        let (_dir, exec, service) = connected(End::Cancel).await;
+        exec.mock.marks_only_dev_cell();
+        let backend = BrainDev {
+            kind: Kind::Coding,
+            service,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let ctx = RunContext {
+            device_id: String::new(),
+            thread_id: "thread-marked".into(),
+            project_id: Some("billing".into()),
+            request_id: None,
+            origin: "chat".into(),
+        };
+        let run = backend
+            .start("run-marked", &ctx, &StartSpec::default(), 0)
+            .unwrap();
+        let mut receipt = StepReceipt::succeeded();
+        receipt.action_outcome = Some(ActionOutcome::NeedsApproval);
+        let next = backend
+            .next_step(&run.token, 1, "design", &receipt, 0)
+            .unwrap();
+        let DevDecision::Await(wait) = next.decision else {
+            panic!("expected design approval")
+        };
+        let refused = backend
+            .respond(
+                &next.token,
+                &wait.wait_id,
+                "approve",
+                None,
+                Some("orchestrator"),
+                0,
+            )
+            .unwrap_err();
+        assert_eq!(
+            refused.stable_code(),
+            Some(tamma_workflows::inputs::APPROVAL_REQUIRES_USER)
+        );
+        let taken = backend
+            .respond(
+                &next.token,
+                &wait.wait_id,
+                "approve",
+                None,
+                Some("person"),
+                0,
+            )
+            .unwrap();
+        assert!(
+            matches!(taken.decision, DevDecision::Execute {ref stage_id,..} if stage_id=="implement")
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn devrun_respond_sends_auto_for_orchestrator_without_note_and_user_for_person() {
         use tamma_workflows::devruns::receipt::ActionOutcome;

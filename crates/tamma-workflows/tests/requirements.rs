@@ -164,6 +164,10 @@ struct FakeBrain {
     /// An engine-20 cell: an answer that is not the person's, to a choice it did not mark, is
     /// refused (`400 approval_requires_user`, as the client maps it) and the wait stays open.
     refuse_unmarked: AtomicBool,
+    /// A choice the cell adds to every wait it asks (such as `retry`).
+    extra_option: Mutex<Option<&'static str>>,
+    /// `/workflows/active` is not offered (no reconcile on resume).
+    no_active: AtomicBool,
     /// The earlier stages each stage's step reads (`reads_stages`), as a flow declares them.
     reads: Mutex<HashMap<String, Vec<String>>>,
 }
@@ -186,6 +190,10 @@ impl FakeBrain {
         if let ReqDecision::Await(ref mut w) = decision {
             if self.no_deadline.load(Ordering::SeqCst) {
                 w.expires_at_ms = None;
+            }
+            if let Some(id) = *self.extra_option.lock().unwrap() {
+                w.options
+                    .push(tamma_workflows::requirements::WaitChoice::new(id, id));
             }
             let marks = self.marks.lock().unwrap();
             for o in &mut w.options {
@@ -318,6 +326,9 @@ impl RequirementsBackend for FakeBrain {
     }
 
     fn active(&self, thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
+        if self.no_active.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         self.record(json!({"active": thread_id}))?;
         let runs = self.runs.lock().unwrap();
         Ok(Some(
@@ -1589,7 +1600,7 @@ fn recovery_approves_a_marked_wait_with_no_deadline_only_for_a_marked_approve() 
 }
 
 #[test]
-fn automation_approves_only_requirements_without_assumptions_unless_the_person_skipped() {
+fn automation_approves_only_requirements_that_state_no_assumptions() {
     let written = |assumptions: Value| {
         json!({"issueId": "local", "criteria": [
             {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
@@ -1613,19 +1624,62 @@ fn automation_approves_only_requirements_without_assumptions_unless_the_person_s
     assert_eq!(r["waiting_for_you"], true, "{r}");
     assert_eq!(work_status(&wf, &work), "waiting");
 
-    // The person skips the questions: their choice, so automation approves.
+    // The person skips the questions and the writer states nothing it assumed: automation
+    // approves.
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
     set_dial(&wf, 100);
     model.push("assess", vague());
-    model.push("write", written(json!(["Admins only."])));
+    model.push("write", written(json!([])));
     let (_, run) = start(&wf, "Let people export invoices");
     assert_eq!(get(&wf, &run)["stage"], "ask");
     respond(&wf, &run, "proceed");
     let r = get(&wf, &run);
     assert_eq!(r["assumption_reason"], "user_skipped", "{r}");
     assert_eq!(r["status"], "completed", "{r}");
+}
+
+/// Floor (b), fail-closed: an assumption the document states may change existing behaviour
+/// (none says it keeps it), so the approval goes to the person whatever the dial, also when
+/// they skipped the questions or settled them in chat. The automatic approve is never sent.
+#[test]
+fn a_stated_assumption_keeps_the_approval_with_the_person_even_after_a_skip() {
+    let written = json!({"issueId": "local", "criteria": [
+        {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
+        "summary": "Invoice export.", "outOfScope": [], "assumptions": ["Exports now get a header row they never had."]});
+    for brain in [None, Some(FakeBrain::new())] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, brain.as_ref(), 3);
+        set_dial(&wf, 100);
+        model.push("assess", vague());
+        model.push("write", written.clone());
+        let (work, run) = start(&wf, "Let people export invoices");
+        assert_eq!(get(&wf, &run)["stage"], "ask");
+        respond(&wf, &run, "proceed");
+        let r = get(&wf, &run);
+        assert_eq!(r["assumption_reason"], "user_skipped", "{r}");
+        assert_eq!(r["status"], "active", "{r}");
+        assert_eq!(r["stage"], "approve", "{r}");
+        assert_eq!(r["waiting_for_you"], true, "{r}");
+        assert_eq!(work_status(&wf, &work), "waiting");
+        assert_no_automatic_approve(&h, brain.as_deref());
+    }
+}
+
+/// Neither an `ANSWERED` event of an approve not given by the person, nor (on Tamma AI) an
+/// approve sent with another answerer than the person.
+fn assert_no_automatic_approve(h: &Harness, brain: Option<&FakeBrain>) {
+    assert!(events(h, "REQUIREMENTS.RUN.ANSWERED")
+        .iter()
+        .all(|e| e.payload["choice"] != "approve" || e.payload["answeredBy"] == "person"));
+    if let Some(b) = brain {
+        assert!(b.received.lock().unwrap().iter().all(|m| {
+            let v: Value = serde_json::from_str(m).unwrap();
+            v.get("respond").is_none() || v["choice"] != "approve" || v["answered_by"] == "person"
+        }));
+    }
 }
 
 /// More decisions than one round can ask: the rest get a round of their own even when the
@@ -5072,10 +5126,11 @@ fn settled_in_chat_then_started(h: &Harness, wf: &Workflows, start: ToolCall) ->
 /// person answered them, and the requirements step still asked five more edge-case questions
 /// (all answered "I don't know; the ticket doesn't say") and then waited for "Approve
 /// requirements" at dial 75. The chat's questions and answers reach every requirements stage as
-/// settled; what the assessment still finds is Tamma's to decide, stated as assumptions, and
-/// the dial approves the document: no question round, no approval card.
+/// settled; what the assessment still finds is Tamma's to decide, stated as assumptions: no
+/// question round. A stated assumption may change existing behaviour, so the person approves
+/// the document (floor (b), #1127): the chat settling the questions is not that approval.
 #[test]
-fn questions_settled_in_chat_are_not_asked_again_and_the_dial_approves_the_requirements() {
+fn questions_settled_in_chat_are_not_asked_again_and_a_stated_assumption_goes_to_the_person() {
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 1);
@@ -5102,14 +5157,13 @@ fn questions_settled_in_chat_are_not_asked_again_and_the_dial_approves_the_requi
 
     let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
     let r = get(&wf, &run);
-    assert_eq!(r["status"], "completed", "{r}");
     assert_eq!(r["assumption_reason"], "settled_in_chat", "{r}");
-    assert!(
-        events(&h, "REQUIREMENTS.RUN.WAITING")
-            .iter()
-            .all(|e| e.payload["automated"] == true),
-        "nothing waited on the person"
-    );
+    // Floor (b): the writer's stated assumption may change existing behaviour, so the
+    // person approves it, though the chat settled the questions. No question round, though.
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_no_automatic_approve(&h, None);
     assert!(
         !model.stages().contains(&"ask".to_owned()),
         "{:?}",
@@ -8053,4 +8107,302 @@ fn a_refused_orchestrator_change_leaves_nothing_recorded() {
         !prompts.iter().any(|p| p.contains("ORC-CHANGE")),
         "the refused change reached the writer"
     );
+}
+
+/// The run's change request as kept on this computer.
+fn change_request_of(h: &Harness, run: &str) -> Option<String> {
+    rusqlite::Connection::open(h.config().dir.join("workflows.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT change_request FROM requirements_data WHERE run_id = ?1",
+            [run],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// What this computer keeps under `scope` for run `run` (`inputs::keep`).
+fn kept_of(h: &Harness, scope: &str, run: &str) -> Option<Value> {
+    use rusqlite::OptionalExtension;
+    rusqlite::Connection::open(h.config().dir.join("workflows.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT response FROM receipts WHERE scope = ?1 AND command_id = ?2",
+            rusqlite::params![format!("inputs.kept.{scope}"), run],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .unwrap()
+        .map(|raw| serde_json::from_str(&raw).unwrap())
+}
+
+const UNDO: &str = "requirements.answer_undo";
+
+/// An approval wait of an engine-20 cell, at dial 0: what the Orchestrator answers there is
+/// refused, as no choice is marked.
+fn refusing_approval(
+    extra: Option<&'static str>,
+) -> (Harness, Arc<Model>, Arc<FakeBrain>, Workflows, String) {
+    let h = Harness::new();
+    let model = Model::new();
+    let b = FakeBrain::new();
+    b.refuse_unmarked.store(true, Ordering::SeqCst);
+    *b.extra_option.lock().unwrap() = extra;
+    let wf = open(&h, &model, Some(&b), 3);
+    set_dial(&wf, 0);
+    let (_, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    assert_eq!(get(&wf, &run)["stage"], "approve");
+    (h, model, b, wf, run)
+}
+
+/// Fails without the undo taking out the answer round the refused answer added.
+#[test]
+fn a_refused_orchestrator_retry_takes_back_the_answer_round_it_added() {
+    let (h, _model, _b, wf, run) = refusing_approval(Some("retry"));
+    let r = get(&wf, &run);
+    let wait_id = r["wait"]["wait_id"].as_str().unwrap().to_owned();
+    let before = r["answers"].clone();
+    wf.requirements_answer_as_orchestrator_with_for_tests(
+        &run,
+        &wait_id,
+        "retry",
+        &json!({}),
+        Some("ORC-ROUND try the export again"),
+    )
+    .unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["wait"]["person_only"], true);
+    assert_eq!(r["answers"], before);
+    assert!(!r["answers"].to_string().contains("ORC-ROUND"));
+    assert_eq!(events(&h, "REQUIREMENTS.RUN.ANSWER_REFUSED").len(), 1);
+    assert_eq!(kept_of(&h, UNDO, &run), None);
+}
+
+/// Fails without the undo putting back the change request the refused change replaced.
+#[test]
+fn a_refused_orchestrator_change_takes_back_its_change_request() {
+    let (h, _model, _b, wf, run) = refusing_approval(None);
+    let wait_id = get(&wf, &run)["wait"]["wait_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(change_request_of(&h, &run), None);
+    wf.requirements_answer_as_orchestrator_with_for_tests(
+        &run,
+        &wait_id,
+        policy::CHOICE_CHANGE,
+        &json!({}),
+        Some("ORC-CHANGE also export credit notes"),
+    )
+    .unwrap();
+    assert_eq!(get(&wf, &run)["wait"]["person_only"], true);
+    assert_eq!(change_request_of(&h, &run), None);
+    assert_eq!(kept_of(&h, UNDO, &run), None);
+}
+
+/// H2: what the person did while the refused answer was on its way stays. Fails with an undo
+/// that puts back whole lists (the person's routed message is erased with the answer).
+#[test]
+fn the_persons_message_routed_while_a_refused_answer_was_sent_survives_its_undo() {
+    let (h, _model, b, wf, run) = refusing_approval(None);
+    let wait_id = get(&wf, &run)["wait"]["wait_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The Orchestrator's change is on its way (Tamma AI is unreachable for now).
+    b.offline.store(true, Ordering::SeqCst);
+    wf.requirements_answer_as_orchestrator_with_for_tests(
+        &run,
+        &wait_id,
+        policy::CHOICE_CHANGE,
+        &json!({}),
+        Some("ORC-CHANGE also export credit notes"),
+    )
+    .unwrap();
+    assert_eq!(get(&wf, &run)["phase"], "respond");
+    assert!(kept_of(&h, UNDO, &run).is_some());
+    // Meanwhile the person routes a message of theirs as an answer.
+    route_held_text(&wf, &run, "PERSON-ROUTED keep the old CSV export.");
+    // Then the cell refuses the Orchestrator's change.
+    b.offline.store(false, Ordering::SeqCst);
+    wf.requirements_resume(json!({})).unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["wait"]["person_only"], true, "{}", r["wait"]["wait_id"]);
+    assert_eq!(r["phase"], "human");
+    let answers = r["answers"].as_array().unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0]["note"], "PERSON-ROUTED keep the old CSV export.");
+    assert_eq!(answers[0]["busy"], true);
+    assert!(held_of(&wf, &run).is_empty());
+    assert_eq!(change_request_of(&h, &run), None);
+    assert_eq!(kept_of(&h, UNDO, &run), None);
+}
+
+/// A refused late change: the late messages are unwritten again, the late count is back, the
+/// change request is gone, and the person is told a message may be missing. Fails without
+/// each of those undo lines.
+#[test]
+fn a_refused_late_change_puts_the_late_messages_back_for_the_person() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    brain.refuse_unmarked.store(true, Ordering::SeqCst);
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Which format?", "options": ["CSV", "PDF"]}]}),
+    );
+    let (_, run) = start(&wf, "Let people export invoices");
+    let b = brain.clone();
+    model
+        .on_write
+        .set(move || b.offline.store(true, Ordering::SeqCst));
+    answer_all(&wf, &run, "CSV");
+    assert_eq!(get(&wf, &run)["stage"], "write");
+    route_late_answer(&wf, &run);
+    brain.offline.store(false, Ordering::SeqCst);
+    wf.requirements_resume(json!({})).unwrap();
+
+    // The late change went out, and was refused.
+    let sent = brain.received.lock().unwrap().clone();
+    assert_eq!(
+        sent.iter()
+            .filter(|m| m.contains("\"respond\"") && m.contains("\"answered_by\":\"late_answer\""))
+            .count(),
+        1
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve");
+    assert_eq!(r["phase"], "human");
+    assert_eq!(r["wait"]["person_only"], true);
+    assert_eq!(r["waiting_for_you"], true);
+    let late: Vec<&Value> = r["answers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["note"] == LATE)
+        .collect();
+    assert_eq!(late.len(), 1);
+    assert_eq!(late[0]["unwritten"], true);
+    assert_eq!(
+        kept_of(&h, "requirements.late", &run),
+        Some(json!({"count": 0}))
+    );
+    assert_eq!(change_request_of(&h, &run), None);
+    assert_eq!(kept_of(&h, UNDO, &run), None);
+    assert!(thread_notes(&h)
+        .iter()
+        .any(|n| n.contains("may be missing")));
+}
+
+/// M4: an answer the cell takes leaves no undo record once the run moves on, nor once it
+/// ends. Fails without the forget in `store::save`.
+#[test]
+fn a_taken_automatic_answer_leaves_no_undo_record() {
+    let h = Harness::new();
+    let model = Model::new();
+    let b = FakeBrain::new();
+    let wf = open(&h, &model, Some(&b), 3);
+    set_dial(&wf, 0);
+    let (_, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    let wait_id = get(&wf, &run)["wait"]["wait_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // In `respond`, the record is there.
+    b.offline.store(true, Ordering::SeqCst);
+    wf.requirements_answer_as_orchestrator_with_for_tests(
+        &run,
+        &wait_id,
+        policy::CHOICE_CHANGE,
+        &json!({}),
+        Some("Also export credit notes"),
+    )
+    .unwrap();
+    assert!(kept_of(&h, UNDO, &run).is_some());
+    // Taken: the run moves on to the rewritten document, and the record is gone.
+    b.offline.store(false, Ordering::SeqCst);
+    wf.requirements_resume(json!({})).unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve");
+    assert_ne!(r["wait"]["wait_id"], wait_id.as_str());
+    assert_eq!(kept_of(&h, UNDO, &run), None);
+
+    // An answer still on its way when the run is cancelled: the record goes with the run.
+    let wait_id = r["wait"]["wait_id"].as_str().unwrap().to_owned();
+    b.offline.store(true, Ordering::SeqCst);
+    wf.requirements_answer_as_orchestrator_with_for_tests(
+        &run,
+        &wait_id,
+        policy::CHOICE_CHANGE,
+        &json!({}),
+        Some("And a date filter"),
+    )
+    .unwrap();
+    assert!(kept_of(&h, UNDO, &run).is_some());
+    b.offline.store(false, Ordering::SeqCst);
+    wf.requirements_cancel(json!({"run_id": run}), "local:test")
+        .unwrap();
+    assert_eq!(get(&wf, &run)["status"], "cancelled");
+    assert_eq!(kept_of(&h, UNDO, &run), None);
+}
+
+/// The same wait delivered again (a start replayed, no reconcile): it stays the person's.
+/// Fails without the carry-over of `person_only` on an Await of the wait the run holds.
+#[test]
+fn a_wait_kept_for_the_person_stays_theirs_when_it_is_delivered_again() {
+    let (h, _model, b, wf, run) = refusing_approval(None);
+    b.no_active.store(true, Ordering::SeqCst);
+    let wait_id = get(&wf, &run)["wait"]["wait_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wf.requirements_answer_as_orchestrator_with_for_tests(
+        &run,
+        &wait_id,
+        policy::CHOICE_CHANGE,
+        &json!({}),
+        Some("ORC-CHANGE also export credit notes"),
+    )
+    .unwrap();
+    assert_eq!(get(&wf, &run)["wait"]["person_only"], true);
+    rusqlite::Connection::open(h.config().dir.join("workflows.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE requirements_runs SET phase = 'start', waiting_for = 'none' WHERE run_id = ?1",
+            [&run],
+        )
+        .unwrap();
+    wf.requirements_resume(json!({})).unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["phase"], "human");
+    assert_eq!(r["wait"]["wait_id"], wait_id.as_str());
+    assert_eq!(r["wait"]["person_only"], true);
+    let responds = || {
+        b.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.contains("\"respond\""))
+            .count()
+    };
+    assert_eq!(responds(), 1);
+    assert!(wf
+        .requirements_answer_as_orchestrator_with_for_tests(
+            &run,
+            &wait_id,
+            policy::CHOICE_CHANGE,
+            &json!({}),
+            Some("ORC-CHANGE again"),
+        )
+        .is_err());
+    assert_eq!(responds(), 1);
 }

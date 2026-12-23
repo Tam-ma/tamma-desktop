@@ -19,3 +19,18 @@ fn an_interrupted_store_refuses_settings_reads_and_writes() -> BrainResult<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn a_wait_kept_for_the_person_stays_theirs_after_the_store_is_opened_again() -> BrainResult<()> {
+    let dir = tempfile::tempdir()?;
+    let store = BrainStore::open(dir.path())?;
+    assert!(!store.wait_kept_for_person("run-1", "wait-1")?);
+    store.keep_wait_for_person("run-1", "wait-1")?;
+    store.keep_wait_for_person("run-1", "wait-1")?;
+    drop(store);
+    let store = BrainStore::open(dir.path())?;
+    assert!(store.wait_kept_for_person("run-1", "wait-1")?);
+    assert!(!store.wait_kept_for_person("run-1", "wait-2")?);
+    assert!(!store.wait_kept_for_person("run-2", "wait-1")?);
+    Ok(())
+}

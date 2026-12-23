@@ -178,6 +178,9 @@ struct State {
     /// Every scripted wait takes an automatic answer only for a marked option (see
     /// [`MockBrain::marks_only_cell`]).
     marks_only: bool,
+    /// An engine-20 cell for `desktop-debug` and `desktop-coding` (see
+    /// [`MockBrain::marks_only_dev_cell`]).
+    dev_marks_only: bool,
     routes: HashMap<String, PlaybookRoutes>,
     v1_only: bool,
     gh: GhMock,
@@ -412,6 +415,14 @@ impl MockBrain {
     /// `400 approval_requires_user`.
     pub fn marks_only_cell(&self) {
         self.state.lock().expect("mock state").marks_only = true;
+    }
+
+    /// `desktop-debug` and `desktop-coding` runs from now on are on an engine-20 cell: a run
+    /// whose start declared `marked_answers` takes an answer not the person's only for an
+    /// option its wait marks `orchestrator: true`; any other is refused with
+    /// `400 approval_requires_user`, and the wait stays open.
+    pub fn marks_only_dev_cell(&self) {
+        self.state.lock().expect("mock state").dev_marks_only = true;
     }
 
     /// Approvals from now on come from flow versions without routes, in runs the client
@@ -3077,6 +3088,8 @@ struct DevRun {
     last: Value,
     /// `completed`, `escalated` or `halted` once it ended.
     finished: Option<&'static str>,
+    /// Its start declared `marked_answers`.
+    marked: bool,
     /// Tokens the run held before its current one: a repeat cancel of an ended run may carry
     /// one (its answer to the first cancel was lost).
     spent: Vec<String>,
@@ -3274,9 +3287,13 @@ fn dev_start(ctx: &Ctx, st: &mut State, body: &Value, workflow: &str, v2: bool) 
         return err(404, ErrorCode::NotFound, "workflow");
     };
     st.run_contexts.insert(run_id.clone(), context);
+    let marked = body["capabilities"]
+        .as_array()
+        .is_some_and(|c| c.contains(&json!("marked_answers")));
     let Some(r) = st.dev_runs.get_mut(&run_id) else {
         return err(500, ErrorCode::Internal, "run");
     };
+    r.marked = marked;
     let wire = dev_wire(ctx, r, &run_id, decision);
     let token = dev_mint(r, &run_id);
     (
@@ -3356,11 +3373,29 @@ fn dev_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     let (Some(run_id), Some(policy)) = (dev_run_of(st, body), st.dev_policy.clone()) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
+    let marks_only = st.dev_marks_only;
     let Some(r) = st.dev_runs.get_mut(&run_id) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
     if r.finished.is_some() {
         return err(409, ErrorCode::InstanceFinished, "run finished");
+    }
+    let choice = req.choice.as_deref().unwrap_or_default();
+    let marked_choice = r.last["body"]["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|o| o["id"] == choice && o["orchestrator"] == true);
+    if marks_only
+        && r.marked
+        && req.answered_by != Some(crate::protocol::AnsweredBy::User)
+        && !marked_choice
+    {
+        return err(
+            400,
+            ErrorCode::BadRequest,
+            "bad request: approval_requires_user",
+        );
     }
     let (state, decision) = policy.respond(
         &r.workflow,

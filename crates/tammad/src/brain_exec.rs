@@ -2534,6 +2534,19 @@ impl ExactCallExecutor for DaemonExecutor {
         tamma_brain_client::LocalStageOutput::Present(step.text)
     }
 
+    fn on_wait_kept_for_person(
+        &self,
+        run_id: &str,
+        stage_id: &str,
+        wait_id: &str,
+    ) -> tamma_brain_client::BrainResult<()> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Ok(());
+        };
+        w.cloud_answer_refused(wf, run_id, stage_id, wait_id)
+            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
+    }
+
     fn on_local_wait_answer(
         &self,
         run_id: &str,

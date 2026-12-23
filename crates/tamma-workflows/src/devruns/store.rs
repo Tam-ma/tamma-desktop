@@ -1065,6 +1065,11 @@ pub(crate) fn save(conn: &Connection, r: &DevRunRow) -> Result<()> {
             r.answered_on_device_id,
         ],
     )?;
+    // An answer is taken back only while it waits on Tamma AI: a run out of `respond` (moved
+    // on, or ended) keeps nothing to take back.
+    if r.phase != phase::RESPOND {
+        crate::inputs::forget(conn, crate::inputs::DEVRUN_ANSWER_UNDO, &r.run_id)?;
+    }
     Ok(())
 }
 

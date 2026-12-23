@@ -53,6 +53,13 @@ CREATE TABLE IF NOT EXISTS brain_runs (
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL
 );
+-- Waits Tamma AI kept for the person (it refused an answer on their behalf): never answered
+-- automatically again, also after a restart.
+CREATE TABLE IF NOT EXISTS brain_person_waits (
+    run_id  TEXT NOT NULL,
+    wait_id TEXT NOT NULL,
+    PRIMARY KEY (run_id, wait_id)
+);
 CREATE TABLE IF NOT EXISTS workflow_catalog (
     cache_key    TEXT PRIMARY KEY,
     etag         TEXT,
@@ -438,6 +445,25 @@ impl BrainStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Tamma AI refused an answer given on the person's behalf at `wait_id` of run `run_id`:
+    /// the wait is the person's for good.
+    pub fn keep_wait_for_person(&self, run_id: &str, wait_id: &str) -> BrainResult<()> {
+        self.lock()?.execute(
+            "INSERT OR IGNORE INTO brain_person_waits (run_id, wait_id) VALUES (?1, ?2)",
+            params![run_id, wait_id],
+        )?;
+        Ok(())
+    }
+
+    /// Whether [`Self::keep_wait_for_person`] kept `wait_id` of run `run_id` for the person.
+    pub fn wait_kept_for_person(&self, run_id: &str, wait_id: &str) -> BrainResult<bool> {
+        Ok(self.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM brain_person_waits WHERE run_id = ?1 AND wait_id = ?2)",
+            params![run_id, wait_id],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn run(&self, run_id: &str) -> BrainResult<Option<RunRecord>> {

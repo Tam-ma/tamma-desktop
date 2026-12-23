@@ -1042,6 +1042,11 @@ pub(crate) fn escape_closing_tags(text: &str) -> String {
 
 const KEEP_PREFIX: &str = "inputs.kept.";
 
+/// What an automatic requirements answer added locally, until Tamma AI takes or refuses it.
+pub(crate) const REQUIREMENTS_ANSWER_UNDO: &str = "requirements.answer_undo";
+/// What an automatic devrun answer added locally, until Tamma AI takes or refuses it.
+pub(crate) const DEVRUN_ANSWER_UNDO: &str = "devruns.answer_undo";
+
 /// Keeps `value` under `(scope, key)`, replacing an earlier one.
 pub(crate) fn keep(conn: &Connection, scope: &str, key: &str, value: &Value) -> Result<()> {
     conn.execute(

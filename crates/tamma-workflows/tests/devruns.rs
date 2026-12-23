@@ -1540,6 +1540,9 @@ struct FakeBrain {
     active_calls: Mutex<Vec<Option<String>>>,
     /// The choices this server marks for the Orchestrator (`orchestrator: true`) on its waits.
     marks: Mutex<Vec<&'static str>>,
+    /// An engine-20 cell: answers by these answerers to a choice it did not mark are refused
+    /// (`400 approval_requires_user`, as the client maps it), and the wait stays open.
+    refuse_by: Mutex<Vec<&'static str>>,
 }
 
 /// What the fake `/workflows/active` answers.
@@ -1628,6 +1631,7 @@ impl FakeBrain {
                 active: Mutex::new(Active::Unsupported),
                 active_calls: Mutex::new(Vec::new()),
                 marks: Mutex::new(Vec::new()),
+                refuse_by: Mutex::new(Vec::new()),
             })
         };
         (vec![make(Kind::Debug), make(Kind::Coding)], sent)
@@ -1759,6 +1763,15 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
         self.sent.lock().unwrap().push(
             json!({"choice": choice, "answer": answer, "answered_by": answered_by}).to_string(),
         );
+        if answered_by.is_some_and(|by| self.refuse_by.lock().unwrap().contains(&by))
+            && !self.marks.lock().unwrap().contains(&choice)
+        {
+            return Err(tamma_workflows::WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidRequest,
+                tamma_workflows::inputs::APPROVAL_REQUIRES_USER,
+                "Tamma AI could not take this step. Tamma tries again.",
+            ));
+        }
         let scripted = {
             let mut q = self.respond_with.lock().unwrap();
             (!q.is_empty()).then(|| q.remove(0))
@@ -15779,7 +15792,7 @@ fn an_editing_step_naming_a_stage_with_no_result_does_not_run() {
 #[test]
 fn a_devrun_wait_takes_an_automatic_answer_only_as_the_cell_allows() {
     use tamma_workflows::devruns::{DevAdvance, DevBackend, DevDecision, StartSpec, StepReceipt};
-    use tamma_workflows::requirements::{ReqWait, RunContext, WaitChoice};
+    use tamma_workflows::requirements::{ReqQuestion, ReqWait, RunContext, WaitChoice};
     use tamma_workflows::{Result, WorkflowError};
 
     /// One wait (`proceed` or `abort`); an answer it takes ends the run.
@@ -15814,7 +15827,11 @@ fn a_devrun_wait_takes_an_automatic_answer_only_as_the_cell_allows() {
                     reason_code: None,
                     question: "Go on with the debugging?".into(),
                     options: vec![choice("proceed"), choice("abort")],
-                    questions: vec![],
+                    questions: vec![ReqQuestion {
+                        id: "q1".into(),
+                        text: "Which build fails?".into(),
+                        options: vec![],
+                    }],
                     action_key: None,
                     assumed: false,
                     assumption_reason: None,
@@ -15872,10 +15889,30 @@ fn a_devrun_wait_takes_an_automatic_answer_only_as_the_cell_allows() {
 
     let sent = |b: &MarkedDevBrain| b.responds.lock().unwrap().clone();
     let pair = |c: &str, by: &str| (c.to_owned(), Some(by.to_owned()));
+    // The Orchestrator's answer carries answer text and a note of its own.
     let orchestrator_proceeds = |wf: &Workflows, id: &str| {
-        wf.devruns_answer_as_orchestrator_for_tests(
-            json!({"run_id": id, "wait_id": "w-marked-1", "choice": "proceed"}),
-        )
+        wf.devruns_answer_as_orchestrator_for_tests(json!({
+            "run_id": id, "wait_id": "w-marked-1", "choice": "proceed",
+            "answers": [{"question_id": "q1", "answer": "ORC-ANSWER the release build"}],
+            "note": "ORC-NOTE go on"}))
+    };
+    // The answer lines kept with the run's facts on this computer.
+    let kept_answers = |f: &Fx, id: &str| -> Vec<String> {
+        let facts: String = state_db(f)
+            .query_row(
+                "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str::<Value>(&facts).unwrap()["answers"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
     };
 
     // An older cell, and an engine-20 cell that marked `proceed`: the answer is taken.
@@ -15929,6 +15966,8 @@ fn a_devrun_wait_takes_an_automatic_answer_only_as_the_cell_allows() {
     assert_eq!(r["waiting_for_you"], true);
     assert_eq!(r["wait"]["wait_id"], "w-marked-1");
     assert_eq!(r["wait"]["person_only"], true);
+    // H1: nothing the refused answer added stays with the run's facts.
+    assert_eq!(kept_answers(&f, &id), Vec::<String>::new());
     let refused = f.h.events_of("DEVRUN.RUN.ANSWER_REFUSED");
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0]["waitId"], "w-marked-1");
@@ -15950,6 +15989,22 @@ fn a_devrun_wait_takes_an_automatic_answer_only_as_the_cell_allows() {
     assert_eq!(r["wait"]["person_only"], true);
     assert!(orchestrator_proceeds(&wf, &id).is_err());
 
+    // The same wait delivered again (a start replayed): it stays the person's. Fails without
+    // the carry-over of `person_only` on an Await of the wait the run already holds.
+    state_db(&f)
+        .execute(
+            "UPDATE dev_runs SET phase = 'start', waiting_for = 'step' WHERE run_id = ?1",
+            [&id],
+        )
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["phase"], "human");
+    assert_eq!(r["wait"]["wait_id"], "w-marked-1");
+    assert_eq!(r["wait"]["person_only"], true);
+    assert!(orchestrator_proceeds(&wf, &id).is_err());
+    assert_eq!(sent(&brain).len(), 1);
+
     // The person's answer is taken.
     respond(&wf, &id, "proceed");
     wf.devrun_drive(&id).unwrap();
@@ -15958,4 +16013,92 @@ fn a_devrun_wait_takes_an_automatic_answer_only_as_the_cell_allows() {
         vec![pair("proceed", "orchestrator"), pair("proceed", "person")]
     );
     assert_ne!(get(&wf, &id)["status"], "active");
+}
+
+/// M1: a debug hand-off's answer the cell refuses leaves the `needs_debug` wait to the person,
+/// with what the hand-off would have said on the card, and lets them retry it. The hand-off
+/// never answers that wait again: fails without the `person_only` guard in `devrun_handoff`
+/// (the ended debug run's answer would go out on every drive).
+#[test]
+fn a_refused_debug_hand_off_leaves_the_needs_debug_wait_to_the_person() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    *brains[1].refuse_by.lock().unwrap() = vec!["debug_handoff"];
+    let wf = f.open_on_brain(&brains);
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        f.runner.push(101, GREEN_FAIL);
+    }
+    // The debug run asks the person something; it never ends on its own here.
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local",
+            "verdict": "clarify", "questions": [{"text": "Should greet trim spaces?", "options": ["Yes", "No"]}]}),
+    );
+    let _work = f.start(&wf, "Add greeting", json!({"labels": ["feature"]}));
+    let coding_run = run_of(&wf, "coding");
+    let coding_id = coding_run["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(coding_run["wait"]["reason_code"], coding::NEEDS_DEBUG);
+    let wait_id = coding_run["wait"]["wait_id"].as_str().unwrap().to_owned();
+    let child_id = run_of(&wf, "debug")["run_id"].as_str().unwrap().to_owned();
+    // The debug run ends without a confirmed root cause.
+    state_db(&f)
+        .execute(
+            "UPDATE dev_runs SET status = 'halted', outcome_code = 'stuck', phase = 'done',
+                waiting_for = 'none', wait = NULL WHERE run_id = ?1",
+            [&child_id],
+        )
+        .unwrap();
+    let handoffs = || {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v["answered_by"] == "debug_handoff")
+            .count()
+    };
+    wf.devrun_drive(&coding_id).unwrap();
+    assert_eq!(handoffs(), 1);
+    let r = get(&wf, &coding_id);
+    assert_eq!(r["status"], "active", "{}", r["status"]);
+    assert_eq!(r["phase"], "human");
+    assert_eq!(r["wait"]["wait_id"], wait_id.as_str());
+    assert_eq!(r["wait"]["person_only"], true);
+    // What the hand-off would have told Tamma AI is on the person's card.
+    assert!(r["wait"]["question"]
+        .as_str()
+        .unwrap()
+        .contains("without a confirmed root cause"));
+    assert_eq!(f.h.events_of("DEVRUN.RUN.ANSWER_REFUSED").len(), 1);
+
+    // Driven again, and after a resume: the hand-off never answers it again.
+    wf.devrun_drive(&coding_id).unwrap();
+    wf.devruns_resume(json!({})).unwrap();
+    wf.devrun_drive(&coding_id).unwrap();
+    assert_eq!(handoffs(), 1);
+    assert_eq!(get(&wf, &coding_id)["wait"]["person_only"], true);
+
+    // The person may retry it themselves.
+    wf.devruns_respond(
+        json!({"run_id": coding_id, "wait_id": wait_id, "choice": "retry"}),
+        "local:test",
+    )
+    .unwrap();
+    let persons: Vec<Value> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v["answered_by"] == "person")
+        .collect();
+    assert_eq!(persons.len(), 1);
+    assert_eq!(persons[0]["choice"], "retry");
 }

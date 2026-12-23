@@ -48,13 +48,26 @@ pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRe
 }
 
 /// Builds the idempotency key for `POST /v1/workflows/respond`, scoped to `run_id` so two
-/// runs whose waits share a per-run wait id (such as `wait-approve-1`) never collide.
-pub fn respond_client_request_id(run_id: &str, wait_id: &str, choice: &str) -> String {
-    let direct = format!("{run_id}:{wait_id}:{choice}");
+/// runs whose waits share a per-run wait id (such as `wait-approve-1`) never collide. An answer
+/// given on the person's behalf has a key of its own: when Tamma AI refuses it, the person's
+/// answer to the same wait is a new request, never a replay of the refusal.
+pub fn respond_client_request_id(
+    run_id: &str,
+    wait_id: &str,
+    choice: &str,
+    answered_by: Option<AnsweredBy>,
+) -> String {
+    let by = if answered_by == Some(AnsweredBy::Auto) {
+        ":auto"
+    } else {
+        ""
+    };
+    let direct = format!("{run_id}:{wait_id}:{choice}{by}");
     if direct.len() <= 128 {
         return direct;
     }
-    let digest = crate::device::sha256_hex(format!("{run_id}\0{wait_id}\0{choice}").as_bytes());
+    let digest =
+        crate::device::sha256_hex(format!("{run_id}\0{wait_id}\0{choice}\0{by}").as_bytes());
     format!("req-respond-{}", &digest[..32])
 }
 
@@ -130,7 +143,12 @@ impl BrainService {
             answered_by,
             reason_code: None,
             resume_state: None,
-            client_request_id: Some(respond_client_request_id(run_id, wait_id, choice)),
+            client_request_id: Some(respond_client_request_id(
+                run_id,
+                wait_id,
+                choice,
+                answered_by,
+            )),
         };
         self.check_can_continue(Some(run_token))?;
         self.client()?.respond(&req).await
@@ -284,17 +302,36 @@ mod tests {
 
     #[test]
     fn respond_client_request_id_includes_run_id_and_stays_within_limit() {
-        let a = respond_client_request_id("run-1", "wait-approve-1", "approve");
-        let b = respond_client_request_id("run-2", "wait-approve-1", "approve");
+        let a = respond_client_request_id("run-1", "wait-approve-1", "approve", None);
+        let b = respond_client_request_id("run-2", "wait-approve-1", "approve", None);
         assert_ne!(a, b);
         assert_eq!(a, "run-1:wait-approve-1:approve");
         assert_eq!(b, "run-2:wait-approve-1:approve");
 
-        let long = respond_client_request_id(&"r".repeat(120), "wait-approve-1", "approve");
+        let long = respond_client_request_id(&"r".repeat(120), "wait-approve-1", "approve", None);
         assert!(long.len() <= 128, "len={}", long.len());
         assert_ne!(
             long,
-            respond_client_request_id(&"s".repeat(120), "wait-approve-1", "approve")
+            respond_client_request_id(&"s".repeat(120), "wait-approve-1", "approve", None)
+        );
+    }
+
+    #[test]
+    fn the_persons_answer_after_a_refused_automatic_one_is_a_new_request() {
+        let user = Some(AnsweredBy::User);
+        let auto = Some(AnsweredBy::Auto);
+        assert_eq!(
+            respond_client_request_id("run-1", "wait-approve-1", "approve", user),
+            "run-1:wait-approve-1:approve"
+        );
+        assert_eq!(
+            respond_client_request_id("run-1", "wait-approve-1", "approve", auto),
+            "run-1:wait-approve-1:approve:auto"
+        );
+        let long = "r".repeat(120);
+        assert_ne!(
+            respond_client_request_id(&long, "wait-approve-1", "approve", user),
+            respond_client_request_id(&long, "wait-approve-1", "approve", auto)
         );
     }
 }

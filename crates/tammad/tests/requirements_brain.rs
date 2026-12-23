@@ -637,6 +637,20 @@ fn pair(choice: &str, by: &str) -> (String, String) {
     (choice.to_owned(), by.to_owned())
 }
 
+/// No approve was recorded but the person's.
+async fn no_approve_but_the_persons(c: &mut Client) {
+    let automatic = events_of(c)
+        .await
+        .into_iter()
+        .filter(|e| {
+            e["type"] == "REQUIREMENTS.RUN.ANSWERED"
+                && e["payload"]["choice"] == "approve"
+                && e["payload"]["answeredBy"] != "person"
+        })
+        .count();
+    assert_eq!(automatic, 0);
+}
+
 async fn events_of(c: &mut Client) -> Vec<Value> {
     let mut out = Vec::new();
     let mut after = json!("0");
@@ -826,10 +840,9 @@ async fn a_restart_after_the_refusal_never_sends_the_automatic_answer_again() {
     let (d, mut c) = restart(d, &home, &mock, &chat, &model, true).await;
     let run = waiting_at(&mut c, "approve").await;
     assert_eq!(run["wait"]["person_only"], true);
-    // Give the recovered run time to act; it must not answer for the person.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let run = waiting_at(&mut c, "approve").await;
+    // The recovered run waits on the person: a run in `human` sends nothing until answered.
     assert_eq!(run["status"], "active");
+    assert_eq!(run["phase"], "human");
     assert_eq!(
         answers_sent(&mock),
         vec![pair("answer", "user"), pair("approve", "auto")]
@@ -885,7 +898,23 @@ async fn an_assumption_that_changes_behaviour_keeps_the_approval_for_the_person(
         let asked = waiting_at(&mut c, "ask").await;
         answer(&mut c, &asked).await;
         let run = waiting_at(&mut c, "approve").await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The dial's decision is taken with the wait, in one transaction: a run waiting in
+        // `human`, its wait shown to the person and no approve recorded, sends none.
+        assert_eq!(run["phase"], "human", "engine 20: {engine_20}");
+        let shown = events_of(&mut c)
+            .await
+            .into_iter()
+            .filter(|e| {
+                e["type"] == "REQUIREMENTS.RUN.WAITING"
+                    && e["payload"]["waitId"] == run["wait"]["wait_id"]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(shown.len(), 1, "engine 20: {engine_20}");
+        assert_eq!(
+            shown[0]["payload"]["automated"], false,
+            "engine 20: {engine_20}"
+        );
+        no_approve_but_the_persons(&mut c).await;
         assert_eq!(
             answers_sent(&mock),
             vec![pair("answer", "user")],

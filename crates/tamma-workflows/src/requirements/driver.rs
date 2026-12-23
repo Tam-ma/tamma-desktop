@@ -585,6 +585,12 @@ enum ApprovalBlock {
 
 /// Whether the document rests on assumptions (from local state, Brain's wait flag, or the
 /// document text) or leaves points open that only the person can settle.
+///
+/// An assumption the document states may change what the system does today (none says it
+/// keeps existing behaviour), so the approval stays with the person whatever the dial, also
+/// when they skipped the questions or settled them in chat: skipping questions is not
+/// approving a behaviour change. Only the run's own assumed flag, with no stated assumption,
+/// is settled by the person's skip or chat answers.
 fn approval_on_assumptions(
     row: &RequirementsRunRow,
     data: &store::LocalData,
@@ -595,12 +601,12 @@ fn approval_on_assumptions(
         .assumption_reason
         .as_deref()
         .or(wait.assumption_reason.as_deref());
-    let assumes = assumed
-        || data
-            .document
-            .as_deref()
-            .is_some_and(stages::states_assumptions);
-    (assumes && !stages::decides_open_points(reason))
+    let states = data
+        .document
+        .as_deref()
+        .is_some_and(stages::states_assumptions);
+    states
+        || (assumed && !stages::decides_open_points(reason))
         || data
             .document
             .as_deref()
@@ -729,46 +735,89 @@ const CHANGES_SCOPE: &str = "requirements.changes";
 /// [`MAX_LATE_CHANGES`]).
 const LATE_SCOPE: &str = "requirements.late";
 
-/// What an answer not given by the person is about to change in a run's local data: kept
-/// until Tamma AI takes or refuses that answer (see [`keep_undo`], [`undo_refused_answer`]).
-const UNDO_SCOPE: &str = "requirements.answer_undo";
+/// What an answer not given by the person (the Orchestrator's, the dial's, a late change)
+/// added to a run's local data at one wait: kept until Tamma AI takes or refuses that answer,
+/// and forgotten once the run leaves `respond` ([`store::save`]). Only what that answer added
+/// is kept, so taking it back leaves what the person did meanwhile (a message routed as an
+/// answer while the run was in `respond`). Only the person's own answers take a held message,
+/// so none is ever taken back here.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnswerUndo {
+    wait_id: String,
+    /// The answer round it added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    round: Option<AnswerRound>,
+    /// The change it appended to the run's change list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change: Option<String>,
+    /// The run's change request before it, and as it set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change_request: Option<(Option<String>, Option<String>)>,
+    /// A late change: the run's late-change count before it, and the answer rounds whose late
+    /// messages it took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    late: Option<LateUndo>,
+}
 
-/// Keeps the local data an answer not given by the person (the Orchestrator's, the dial's, a
-/// late change) is about to change at `wait_id`: its answer rounds, change, held message and
-/// the run's change list. Written in the same transaction as the answer.
-fn keep_undo(tx: &Connection, run_id: &str, wait_id: &str, data: &store::LocalData) -> Result<()> {
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LateUndo {
+    count: u64,
+    rounds: Vec<usize>,
+}
+
+/// Keeps `undo`, written in the same transaction as the answer it takes back.
+fn keep_undo(tx: &Connection, run_id: &str, undo: &AnswerUndo) -> Result<()> {
     crate::inputs::keep(
         tx,
-        UNDO_SCOPE,
+        crate::inputs::REQUIREMENTS_ANSWER_UNDO,
         run_id,
-        &json!({
-            "waitId": wait_id,
-            "answers": data.answers,
-            "changeRequest": data.change_request,
-            "heldMessage": data.held_message,
-            "changes": changes(tx, run_id)?,
-        }),
+        &serde_json::to_value(undo)?,
     )
 }
 
-/// Tamma AI never took the refused answer at `wait_id`: the local data it changed goes back
-/// to what it was before, so nothing of it stays recorded as an answer, a change or an
-/// assumption. Nothing to undo when the person's answer was the one sent.
+/// Tamma AI never took the refused answer at `wait_id`: what it added to the local data is
+/// taken out again, so nothing of it stays recorded as an answer, a change or an assumption.
+/// What the person added meanwhile stays. Nothing to undo when the person's answer was the
+/// one sent.
 fn undo_refused_answer(tx: &Connection, run_id: &str, wait_id: &str) -> Result<()> {
-    let Some(undo) = crate::inputs::kept(tx, UNDO_SCOPE, run_id)? else {
+    let scope = crate::inputs::REQUIREMENTS_ANSWER_UNDO;
+    let Some(raw) = crate::inputs::kept(tx, scope, run_id)? else {
         return Ok(());
     };
-    crate::inputs::forget(tx, UNDO_SCOPE, run_id)?;
-    if undo["waitId"] != wait_id {
+    crate::inputs::forget(tx, scope, run_id)?;
+    let undo: AnswerUndo = serde_json::from_value(raw)?;
+    if undo.wait_id != wait_id {
         return Ok(());
     }
     let mut data = store::data(tx, run_id)?;
-    data.answers = serde_json::from_value(undo["answers"].clone())?;
-    data.change_request = undo["changeRequest"].as_str().map(str::to_owned);
-    data.held_message = Some(undo["heldMessage"].clone()).filter(|v| !v.is_null());
+    if let Some(round) = &undo.round {
+        if let Some(i) = data.answers.iter().rposition(|r| r == round) {
+            data.answers.remove(i);
+        }
+    }
+    if let Some((before, after)) = undo.change_request {
+        if data.change_request == after {
+            data.change_request = before;
+        }
+    }
+    if let Some(late) = &undo.late {
+        for &i in &late.rounds {
+            if let Some(r) = data.answers.get_mut(i) {
+                r.unwritten = true;
+            }
+        }
+        crate::inputs::keep(tx, LATE_SCOPE, run_id, &json!({"count": late.count}))?;
+    }
     store::save_data(tx, run_id, &data)?;
-    let before: Vec<String> = serde_json::from_value(undo["changes"].clone())?;
-    crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(before))
+    if let Some(change) = &undo.change {
+        let mut all = changes(tx, run_id)?;
+        if let Some(i) = all.iter().rposition(|c| c == change) {
+            all.remove(i);
+        }
+        crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
+    }
+    Ok(())
 }
 
 /// The changes the person asked for at approval of requirements run `run_id`, oldest first.
@@ -1355,6 +1404,7 @@ impl Workflows {
                 // Tamma AI kept the wait for the person: it goes back to them, never sent again.
                 Err(e)
                     if row.phase == phase::RESPOND
+                        && row.answered_by.as_deref() != Some(crate::orc::asks::PERSON)
                         && e.stable_code() == Some(crate::inputs::APPROVAL_REQUIRES_USER) =>
                 {
                     self.requirements_answer_refused(&row)?;
@@ -1433,7 +1483,10 @@ impl Workflows {
                 &r,
                 json!({"waitId": wait_id, "code": crate::inputs::APPROVAL_REQUIRES_USER}),
             )?;
-            let note = if r.stage == APPROVE {
+            let unwritten = store::data(tx, &r.run_id)?.answers.iter().any(|a| a.unwritten);
+            let note = if r.stage == APPROVE && unwritten {
+                "The requirements have been written, but a message you sent while they were being written may be missing. Check them, then approve the requirements or ask for a change."
+            } else if r.stage == APPROVE {
                 "The requirements have been written. Approve them or ask for a change."
             } else {
                 "Tamma has a question before planning."
@@ -2227,21 +2280,37 @@ impl Workflows {
                         }
                     }
                     if late {
-                        keep_undo(tx, run_id, &wait_id, &data)?;
                         // The late messages, as the change the writer applies. When the late
                         // rewrite budget is spent (`unwritten && !late`), keep `unwritten` set
                         // so neither automation nor the orchestrator can approve without them.
+                        let rounds: Vec<usize> = data
+                            .answers
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, r)| r.unwritten.then_some(i))
+                            .collect();
                         let notes: Vec<String> = data
                             .answers
                             .iter_mut()
                             .filter_map(|r| std::mem::take(&mut r.unwritten).then(|| r.note.clone()).flatten())
                             .collect();
                         crate::inputs::keep(tx, LATE_SCOPE, run_id, &json!({"count": late_used + 1}))?;
-                        let change = match data.change_request.take() {
+                        let before = data.change_request.take();
+                        let change = match &before {
                             Some(c) if !c.trim().is_empty() => format!("{c}\n{}", notes.join("\n")),
                             _ => notes.join("\n"),
                         };
                         data.change_request = Some(clip(&change, MAX_ANSWER_CHARS));
+                        keep_undo(
+                            tx,
+                            run_id,
+                            &AnswerUndo {
+                                wait_id: wait_id.clone(),
+                                change_request: Some((before, data.change_request.clone())),
+                                late: Some(LateUndo { count: late_used, rounds }),
+                                ..AnswerUndo::default()
+                            },
+                        )?;
                         row.phase = phase::RESPOND.into();
                         row.pending_choice = Some(policy::CHOICE_CHANGE.into());
                         row.choice_at_ms = Some(now_ms);
@@ -2858,20 +2927,24 @@ impl Workflows {
                     )?;
                 }
             }
-            if by != crate::orc::asks::PERSON {
-                keep_undo(tx, run_id, wait_id, &data)?;
-            }
+            let change_request_before = data.change_request.clone();
+            let mut undo = AnswerUndo {
+                wait_id: wait_id.to_owned(),
+                ..AnswerUndo::default()
+            };
             let approve_note = note.clone();
             let count = answers.len() + usize::from(note.is_some());
             if choice == policy::CHOICE_ANSWER
                 || (choice == "retry" && (!answers.is_empty() || note.is_some()))
             {
-                data.answers.push(AnswerRound {
+                let round = AnswerRound {
                     round: row.round,
                     answers,
                     note,
                     ..AnswerRound::default()
-                });
+                };
+                undo.round = Some(round.clone());
+                data.answers.push(round);
             }
             // When the person approves requirements that carry `## Open points` with explicit
             // person-authored answer text (verified chat `person_words` on forwarded chat
@@ -2910,11 +2983,16 @@ impl Workflows {
                     let mut all = changes(tx, run_id)?;
                     all.push(text.clone());
                     crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
+                    undo.change = Some(text.clone());
                 }
                 data.change_request = change;
+                undo.change_request = Some((change_request_before, data.change_request.clone()));
             }
             if let Some(message_id) = held {
                 take_held(&mut data, message_id);
+            }
+            if by != crate::orc::asks::PERSON {
+                keep_undo(tx, run_id, &undo)?;
             }
             row.phase = phase::RESPOND.into();
             row.pending_choice = Some(choice.clone());
