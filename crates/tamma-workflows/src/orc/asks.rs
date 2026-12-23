@@ -246,11 +246,14 @@ pub(crate) fn wake_holds_ask(tx: &Connection, message_id: &str) -> Result<bool> 
 pub(crate) enum ForAsk {
     /// No run holds that wait for the Orchestrator.
     NotHeld,
-    /// An approval already asked in chat that the person has replied to since: the card is
-    /// the next step, never the same question again.
+    /// A question already asked in chat that the person has replied to since: their reply is
+    /// passed on or the card is the next step, never the same question again.
     Replied,
     /// A wait decided on its card only (an issue filing).
     CardOnly,
+    /// Already asked in chat, with no reply yet: asking again would make the person's reply
+    /// to the first question look like a reply to a later one.
+    AlreadyAsked,
     Held(AskedWait),
 }
 
@@ -278,25 +281,28 @@ pub(crate) fn held_for_ask(
     } else {
         None
     };
-    if approval.is_some() {
-        if let Some(shown) = crate::inputs::kept(tx, SHOWN_SCOPE, &key(&kind, &id))?
-            .filter(|e| e["wait_id"].as_str() == Some(wait_id))
-        {
-            // A message written before the question was shown (it waited in the queue) is no
-            // reply to it.
-            let replied: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM orc_messages
-                 WHERE project_id = ?1 AND channel = 'chat' AND direction = 'inbound'
-                   AND kind = 'user' AND json_extract(body, '$.person') = 1 AND seq > ?2
-                   AND (json_extract(body, '$.seen_seq') IS NULL
-                        OR json_extract(body, '$.seen_seq') >= ?2))",
-                params![project_id, shown["shown_seq"].as_i64().unwrap_or(i64::MAX)],
-                |r| r.get(0),
-            )?;
-            if replied {
-                return Ok(ForAsk::Replied);
-            }
-        }
+    // Already asked in chat (the same wait, and for an approval the same document): never
+    // asked again, so the person's reply to the first question stays their first reply.
+    if let Some(shown) = crate::inputs::kept(tx, SHOWN_SCOPE, &key(&kind, &id))?.filter(|e| {
+        e["wait_id"].as_str() == Some(wait_id)
+            && (approval.is_none() || e["document_sha256"].as_str() == approval.as_deref())
+    }) {
+        // A message recorded after the question counts as a reply; one written before it was
+        // shown (it waited in the queue) does not.
+        let replied: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orc_messages
+             WHERE project_id = ?1 AND channel = 'chat' AND direction = 'inbound'
+               AND kind = 'user' AND json_extract(body, '$.person') = 1 AND seq > ?2
+               AND (json_extract(body, '$.seen_seq') IS NULL
+                    OR json_extract(body, '$.seen_seq') >= ?2))",
+            params![project_id, shown["shown_seq"].as_i64().unwrap_or(i64::MAX)],
+            |r| r.get(0),
+        )?;
+        return Ok(if replied {
+            ForAsk::Replied
+        } else {
+            ForAsk::AlreadyAsked
+        });
     }
     Ok(ForAsk::Held(AskedWait {
         kind,
@@ -593,6 +599,64 @@ pub(crate) fn record_wait_shown(
         entry["document_sha256"] = json!(sha);
     }
     crate::inputs::keep(tx, SHOWN_SCOPE, &key(kind, id), &entry)
+}
+
+/// Why the person's message at `msg_seq` is not their first reply to a decision shown at
+/// `shown_seq`, if it is not: a decision is taken only from the reply right after it.
+/// - Tamma asked another question in between: the message answers that later question.
+/// - The person wrote anything else in between: Tamma's reply to that may have asked them
+///   something in plain words. A message the requirements run answered itself does not count:
+///   its reply (how to approve, or the card asking where a held message goes) is the run's
+///   own, never a question the next message could answer.
+pub(crate) fn not_first_reply(
+    tx: &Connection,
+    project_id: &str,
+    shown_seq: i64,
+    msg_seq: i64,
+) -> Result<Option<&'static str>> {
+    let between = |direction: &str, filter: &str| -> Result<bool> {
+        Ok(tx.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM orc_messages m
+                 WHERE m.project_id = ?1 AND m.channel = 'chat' AND m.direction = '{direction}'
+                   AND {filter} AND m.seq > ?2 AND m.seq < ?3)"
+            ),
+            params![project_id, shown_seq, msg_seq],
+            |r| r.get(0),
+        )?)
+    };
+    if between(
+        "outbound",
+        "m.kind = 'orc' AND json_extract(m.body, '$.asks') = 1",
+    )? {
+        return Ok(Some(
+            "Tamma asked another question in chat after this one, so that chat message answers the later question, not this decision. Give the person the card with workflow.ask_person.",
+        ));
+    }
+    if between(
+        "inbound",
+        "m.kind = 'user' AND json_extract(m.body, '$.person') = 1
+         AND NOT EXISTS(SELECT 1 FROM orc_messages r
+             WHERE r.causation_id = m.message_id
+               AND json_extract(r.body, '$.run_id') IS NOT NULL)",
+    )? {
+        return Ok(Some(
+            "That chat message is not the person's first reply to this question: they wrote something else in between, so it may answer something else. Give the person the card with workflow.ask_person.",
+        ));
+    }
+    Ok(None)
+}
+
+/// When wait `wait_id` of `(kind, id)` was first shown to the person (its message's `seq`).
+pub(crate) fn first_shown_seq(
+    tx: &Connection,
+    kind: &str,
+    id: &str,
+    wait_id: &str,
+) -> Result<Option<i64>> {
+    Ok(crate::inputs::kept(tx, SHOWN_SCOPE, &key(kind, id))?
+        .filter(|e| e["wait_id"].as_str() == Some(wait_id))
+        .and_then(|e| e["shown_seq"].as_i64()))
 }
 
 /// What kind of wait decision a forwarded person chat message is being used to authorize.
@@ -990,42 +1054,18 @@ pub(crate) fn verify_and_consume_person_reply(
     };
     let shown_seq = shown["shown_seq"].as_i64().unwrap_or(i64::MAX);
     let seen_seq = body["seen_seq"].as_i64();
+    // A message recorded after the question counts as a reply to it (the person may have
+    // written it while the question was reaching them); one they wrote before it was shown
+    // (`seen_seq`, it waited in the queue) does not.
     let after_shown = msg_seq > shown_seq && seen_seq.is_none_or(|s| s >= shown_seq);
     if !after_shown {
         return Err(WorkflowError::invalid(
             "That chat message was sent before this question (or this version) was shown to the person, so it cannot answer it.",
         ));
     }
-    // A decision is the reply to the question right before it: once Tamma asked anything else in
-    // between, "approve" answers that later question, never this one.
     if intent.requires_unambiguous_decision() {
-        let asked_since: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM orc_messages
-             WHERE project_id = ?1 AND channel = 'chat' AND direction = 'outbound'
-               AND kind = 'orc' AND json_extract(body, '$.asks') = 1
-               AND seq > ?2 AND seq < ?3)",
-            params![project_id, shown_seq, msg_seq],
-            |r| r.get(0),
-        )?;
-        if asked_since {
-            return Err(WorkflowError::invalid(
-                "Tamma asked another question in chat after this one, so that chat message answers the later question, not this decision. Give the person the card with workflow.ask_person.",
-            ));
-        }
-        // And it is the person's first message after the question: after they wrote anything
-        // else, Tamma's reply to that may have asked them something in plain words.
-        let wrote_since: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM orc_messages
-             WHERE project_id = ?1 AND channel = 'chat' AND direction = 'inbound'
-               AND kind = 'user' AND json_extract(body, '$.person') = 1
-               AND seq > ?2 AND seq < ?3)",
-            params![project_id, shown_seq, msg_seq],
-            |r| r.get(0),
-        )?;
-        if wrote_since {
-            return Err(WorkflowError::invalid(
-                "That chat message is not the person's first reply to this question: they wrote something else in between, so it may answer something else. Give the person the card with workflow.ask_person.",
-            ));
+        if let Some(why) = not_first_reply(tx, project_id, shown_seq, msg_seq)? {
+            return Err(WorkflowError::invalid(why));
         }
     }
     if let Some(expected_sha) = required_document_sha256 {
@@ -1170,12 +1210,6 @@ pub(crate) fn open_person_questions(conn: &Connection, workflow_id: &str) -> Res
         }));
     }
     Ok(out)
-}
-
-/// Drops the hold on `(kind, id)` when it goes to the person on its card: it is not answered,
-/// so its first showing stays (a decision from chat is the first reply after it).
-pub(crate) fn released(conn: &Connection, kind: &str, id: &str) -> Result<()> {
-    crate::inputs::forget(conn, SCOPE, &key(kind, id))
 }
 
 /// Drops the hold on `(kind, id)`: it was answered.
@@ -1359,6 +1393,11 @@ impl Workflows {
             let id = e["id"].as_str().unwrap_or_default();
             let wait_id = e["wait_id"].as_str().unwrap_or_default();
             let note = e["note"].as_str().unwrap_or_default();
+            // Only the hold goes, and first: what the release shows (the card, the work run's
+            // sub-thread) reads the wait as the person's. The wait is not answered, so its
+            // first showing stays (a decision from chat is the person's first reply after it;
+            // [`settled`] clears it).
+            crate::inputs::forget(tx, SCOPE, &k)?;
             let shown = match e["kind"].as_str() {
                 Some(DEVRUN) => self.devrun_release_held(tx, id, wait_id, note, now)?,
                 Some(REQUIREMENTS) => {
@@ -1374,7 +1413,6 @@ impl Workflows {
                 }
                 _ => false,
             };
-            crate::inputs::forget(tx, SCOPE, &k)?;
             released += usize::from(shown);
         }
         Ok(released)

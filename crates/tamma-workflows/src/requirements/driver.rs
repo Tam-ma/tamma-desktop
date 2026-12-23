@@ -44,6 +44,11 @@ pub const ROUTE_QUESTION_TAMMA: &str =
 const NOT_EXACT_IN_THREAD: &str = "I read that as a yes, but nothing is approved yet. To approve the requirements, reply with the single word \"approve\" or press Approve on the card.";
 /// [`NOT_EXACT_IN_THREAD`] for a reply written in Arabic.
 const NOT_EXACT_IN_THREAD_AR: &str = "فهمت أنك توافق، لكن لم تتم الموافقة بعد. للموافقة على المتطلبات ردّ بكلمة واحدة: «موافق»، أو اضغط زر الموافقة على البطاقة.";
+/// The reply to an approval word that is not the person's first reply to the document: Tamma
+/// asked or was asked something else since, so the approval is taken from the card only.
+const NOT_FIRST_IN_THREAD: &str = "Nothing is approved yet: more was said in this chat after the requirements were posted, so please press Approve on the card to approve them.";
+/// [`NOT_FIRST_IN_THREAD`] for a reply written in Arabic.
+const NOT_FIRST_IN_THREAD_AR: &str = "لم تتم الموافقة بعد: قيل في هذه المحادثة شيء آخر بعد نشر المتطلبات، لذلك اضغط زر الموافقة على البطاقة للموافقة عليها.";
 /// Longest answer, note or change kept (characters).
 const MAX_ANSWER_CHARS: usize = 8_000;
 
@@ -457,6 +462,37 @@ enum Plan {
     Run(ChatRoute),
     /// Held: the person says whether it replies to Tamma or answers the run's questions.
     Which,
+    /// An approval word that is not the person's first reply to the document: nothing is
+    /// approved, and the card stays.
+    NotFirst,
+}
+
+/// Whether the person's message `message_id` comes after more was said in chat since `row`'s
+/// open wait was shown ([`crate::orc::asks::not_first_reply`]).
+fn not_first(tx: &Connection, row: &RequirementsRunRow, message_id: &str) -> Result<bool> {
+    let Some(wait) = row.wait.as_ref() else {
+        return Ok(false);
+    };
+    let Some(shown_seq) = crate::orc::asks::first_shown_seq(
+        tx,
+        crate::orc::asks::REQUIREMENTS,
+        &row.run_id,
+        &wait.wait_id,
+    )?
+    else {
+        return Ok(false);
+    };
+    let msg_seq: Option<i64> = tx
+        .query_row(
+            "SELECT seq FROM orc_messages WHERE message_id = ?1",
+            [message_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(msg_seq) = msg_seq else {
+        return Ok(false);
+    };
+    Ok(crate::orc::asks::not_first_reply(tx, &row.project_id, shown_seq, msg_seq)?.is_some())
 }
 
 /// "No held message with that id": already routed, dismissed, or never held. The code lets
@@ -483,7 +519,6 @@ pub(crate) fn release_held(
     }) else {
         return Ok(false);
     };
-    crate::orc::asks::released(tx, crate::orc::asks::REQUIREMENTS, run_id)?;
     event(
         tx,
         "REQUIREMENTS.RUN.WAITING",
@@ -998,10 +1033,14 @@ pub(crate) fn approved_requirements(
     // Only the person's own answer, on the card, settles points: the question itself, and any
     // open point that restates it. Never the Orchestrator's answer or its reading of a chat
     // reply it passed on. A round with no `by` settles nothing. A reply to the whole round
-    // answers its question only when the round asked exactly one; otherwise it only informs
-    // (#1113's `informs_only`). The person's round of a passed-on chat reply is their message
-    // only, so the same holds for it.
-    for round in data.answers.iter().filter(|r| r.by_person()) {
+    // answers its question only when the round asked exactly one; otherwise it only informs.
+    // The person's chat message passed on only informs (`informs_only`), whatever the round
+    // asked: the open-points card asks again.
+    for round in data
+        .answers
+        .iter()
+        .filter(|r| r.by_person() && !r.informs_only)
+    {
         let prefix = format!("r{}q", round.round);
         let mut asked = data.questions.iter().filter(|q| q.id.starts_with(&prefix));
         let whole_round = round
@@ -2805,9 +2844,9 @@ impl Workflows {
                 || (choice == "retry" && (!answers.is_empty() || note.is_some()))
             {
                 // A chat reply passed on (`person_message_id`) is two rounds: the person's
-                // message, redacted, up to the answer limit, as theirs, and the Orchestrator's
-                // reading of it (its answers and its note) as its own. Each round says who
-                // gave it.
+                // message, redacted, up to the answer limit, as theirs (it informs only, and
+                // settles nothing), and the Orchestrator's reading of it (its answers and its
+                // note) as its own. Each round says who gave it.
                 if let Some(msg_id) = person_message_id.filter(|_| person_words.is_some()) {
                     data.answers.push(AnswerRound {
                         round: row.round,
@@ -2817,6 +2856,7 @@ impl Workflows {
                             MAX_ANSWER_CHARS,
                         )?),
                         by: Some(crate::orc::asks::PERSON.to_owned()),
+                        informs_only: true,
                         ..AnswerRound::default()
                     });
                     if !answers.is_empty() || note.is_some() {
@@ -3427,6 +3467,14 @@ impl Workflows {
                 ChatTarget::Run(route) => Plan::Run(route),
                 ChatTarget::AskWhich => Plan::Which,
             };
+            // An approval word is taken only as the person's first reply to the document, as a
+            // reply the Orchestrator passes on (`crate::orc::asks::not_first_reply`).
+            let plan = if plan == Plan::Run(ChatRoute::Approve) && not_first(tx, &row, message_id)?
+            {
+                Plan::NotFirst
+            } else {
+                plan
+            };
             let held = !author.person || matches!(plan, Plan::Run(ChatRoute::Ask) | Plan::Which);
             if held {
                 // Only an asked question can be ambiguous, and only the person's message is asked about.
@@ -3510,12 +3558,20 @@ impl Workflows {
                     },
                     "not_exact",
                 )),
+                Plan::NotFirst => Ok((
+                    if crate::orc::asks::reads_arabic(text) {
+                        NOT_FIRST_IN_THREAD_AR
+                    } else {
+                        NOT_FIRST_IN_THREAD
+                    },
+                    "not_first",
+                )),
                 Plan::Which => Ok((ROUTE_QUESTION_TAMMA, "ask")),
                 Plan::Run(ChatRoute::Ask) => Ok((ROUTE_QUESTION, "ask")),
             };
             // An answer that can no longer be applied (the run moved meanwhile) is held too.
             let (reply, name) = outcome.unwrap_or((ROUTE_QUESTION, "ask"));
-            answered = !matches!(name, "ask" | "not_exact");
+            answered = !matches!(name, "ask" | "not_exact" | "not_first");
             (reply.to_owned(), name)
         };
         let now = self.now();
@@ -3728,6 +3784,7 @@ impl Workflows {
                     busy: true,
                     unwritten,
                     by: Some(crate::orc::asks::PERSON.to_owned()),
+                    ..AnswerRound::default()
                 });
                 row.updated_at_ms = now_ms;
                 store::save(tx, &row)?;

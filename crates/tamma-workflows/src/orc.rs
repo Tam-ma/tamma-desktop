@@ -2884,7 +2884,10 @@ impl Workflows {
                         "No run holds that question for you (workflow_id and wait_id). Ask without them, or name the wait from the wake-up.",
                     )),
                     asks::ForAsk::Replied => return Ok(Err(
-                        "The person already replied to this approval in chat. Do not ask it again: give them the approval card with workflow.ask_person.",
+                        "The person already replied to this question in chat. Do not ask it again: pass their reply on with workflow.answer (person_message_id) when it answers it, or give them the card with workflow.ask_person.",
+                    )),
+                    asks::ForAsk::AlreadyAsked => return Ok(Err(
+                        "This question is already with the person in chat. Do not ask it again: wait for their reply, or give them the card with workflow.ask_person.",
                     )),
                     asks::ForAsk::CardOnly => return Ok(Err(
                         "This is an issue filing: the person decides it on its card, never in chat. Give it to them with workflow.ask_person.",
@@ -2896,26 +2899,24 @@ impl Workflows {
             // suggestion is the exact word: picking it approves.
             let (mut question, mut questions, mut options) = (question, questions, options);
             if let Some(word) = held.as_ref().and_then(|h| h.approving_option(&question)) {
-                // No suggestion reads as a yes without being the word ("Approve as described",
-                // "Looks good", «نعم، موافق»); the word goes under the approval question only
-                // (the last, which carries the approval line).
-                options.retain(|o| !asks::near_approval(o));
-                if questions.is_empty() {
-                    options.insert(0, word.to_owned());
-                }
-                let last = questions.len().saturating_sub(1);
-                for (i, q) in questions.iter_mut().enumerate() {
-                    let mut list: Vec<String> = q["options"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|o| o.as_str().map(str::to_owned))
-                        .filter(|o| !asks::near_approval(o))
-                        .collect();
-                    if i == last {
-                        list.insert(0, word.to_owned());
-                    }
-                    if i == last || q["options"].is_array() {
+                // The approval question (the last, which carries the approval line, or the
+                // question itself when there are no structured questions) suggests the word,
+                // never something that reads as a yes without being it ("Approve as
+                // described", "Looks good", «نعم، موافق»). Other questions keep their own.
+                let approving = |list: &mut Vec<String>| {
+                    list.retain(|o| !asks::near_approval(o));
+                    list.insert(0, word.to_owned());
+                };
+                match questions.last_mut() {
+                    None => approving(&mut options),
+                    Some(q) => {
+                        let mut list: Vec<String> = q["options"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|o| o.as_str().map(str::to_owned))
+                            .collect();
+                        approving(&mut list);
                         q["options"] = json!(list);
                     }
                 }

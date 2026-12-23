@@ -2645,6 +2645,58 @@ fn a_generic_yes_in_the_requirements_thread_approves_nothing() {
     }
 }
 
+/// #1109 review (shepherd): in the requirements thread, as for a reply the Orchestrator passes
+/// on, an approval word is taken only as the person's first reply to the document. After the
+/// person wrote Tamma something else, Tamma's reply may have asked them anything: "approve"
+/// approves nothing, and the card stays. The thread's own reply to a generic yes asks nothing,
+/// so "approve" after it still approves.
+#[test]
+fn an_approval_in_the_thread_after_the_person_wrote_tamma_something_else_approves_nothing() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 75);
+    let (_work, run) = start(&wf, "Let people export invoices");
+    let at = get(&wf, &run);
+    assert_eq!(at["stage"], "approve", "{at}");
+    assert_eq!(at["waiting_for_you"], true, "{at}");
+    let thread = thread_of(&wf, &run);
+
+    tamma_says(
+        &h,
+        "It covers every invoice. Is that what you meant?",
+        vec![],
+    );
+    let r = person_says(&wf, "Does this cover old invoices too?");
+    assert!(r["requirements"].is_null(), "a Tamma turn took it: {r}");
+    let r = person_says_on(&wf, &thread, "approve");
+    assert_eq!(r["requirements"]["route"], "not_first", "{r}");
+    assert!(
+        r["reply"].as_str().unwrap().contains("Approve on the card"),
+        "the person is told to use the card"
+    );
+    let at = get(&wf, &run);
+    assert_eq!(at["status"], "active", "{at}");
+    assert_eq!(at["stage"], "approve", "{at}");
+    assert_eq!(at["waiting_for_you"], true, "the card stays: {at}");
+    let r = person_says_on(&wf, &thread, "موافق");
+    assert_eq!(r["requirements"]["route"], "not_first", "{r}");
+    assert!(r["reply"].as_str().unwrap().contains("البطاقة"));
+
+    // The thread's own reply to a generic yes asks nothing: "approve" after it approves.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 75);
+    let (_work, run) = start(&wf, "Let people export invoices");
+    let thread = thread_of(&wf, &run);
+    let r = person_says_on(&wf, &thread, "Looks good");
+    assert_eq!(r["requirements"]["route"], "not_exact", "{r}");
+    let r = person_says_on(&wf, &thread, "approve");
+    assert_eq!(r["requirements"]["route"], "approve", "{r}");
+    assert_eq!(get(&wf, &run)["status"], "completed");
+}
+
 fn runs_started(h: &Harness) -> usize {
     events(h, "WORKFLOW.RUN.STARTED").len()
 }
@@ -8003,7 +8055,7 @@ fn a_held_approval_asked_in_chat_takes_the_persons_reply() {
         );
     }
     let result = person_reply_passed_on(&h, &wf, &work, "approve", "approve");
-    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["status"], "completed", "{}", brief(&result));
     assert_eq!(get(&wf, &run)["status"], "completed");
     let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
     assert_eq!(answered[0]["answeredBy"], "person", "{answered:?}");
@@ -8144,14 +8196,14 @@ fn an_approval_asked_in_chat_offers_the_exact_word_as_its_answer() {
             ),
             json!([["موافق", "أريد تغييرات"]]),
         ),
-        // The word goes under the approval question (the last) only; agreeing suggestions go
-        // from every question.
+        // The word, and the dropping of agreeing suggestions, are for the approval question
+        // (the last) only: another question keeps its own options.
         (
             json!([
                 {"id": "a", "text": "Which format should the export use?", "options": ["CSV", "Looks good"]},
                 {"id": "b", "text": "Approve the requirements?", "options": ["Approve as described", "I want changes"]}
             ]),
-            json!([["CSV"], ["approve", "I want changes"]]),
+            json!([["CSV", "Looks good"], ["approve", "I want changes"]]),
         ),
     ] {
         let h = Harness::new();
@@ -8178,12 +8230,19 @@ fn an_approval_asked_in_chat_offers_the_exact_word_as_its_answer() {
     }
 }
 
+/// A tool result as an assert prints it: its tool, status and reason, never the person's
+/// words it carries (`person_words`).
+fn brief(result: &Value) -> Value {
+    json!({"tool": result["tool"], "status": result["status"], "reason": result["reason"]})
+}
+
 /// Each refusal says why, so the Orchestrator can tell the person what really happened.
 fn refused_because(result: &Value, why: &str) {
-    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["status"], "failed", "{}", brief(result));
     assert!(
         result["reason"].as_str().unwrap_or_default().contains(why),
-        "expected a refusal naming {why:?}: {result}"
+        "expected a refusal naming {why:?}: {}",
+        brief(result)
     );
 }
 
@@ -8212,7 +8271,7 @@ fn an_approval_asked_in_arabic_tells_the_person_to_reply_with_the_arabic_word() 
         "{text}"
     );
     let result = person_reply_passed_on(&h, &wf, &work, "approve", "موافق");
-    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["status"], "completed", "{}", brief(&result));
     assert_eq!(get(&wf, &run)["status"], "completed");
 }
 
@@ -8351,6 +8410,50 @@ fn a_chat_reply_approves_only_the_wait_and_document_it_was_asked_about() {
     );
 }
 
+/// #1109 review (Fable M3): an approval already asked in chat is not asked there again before
+/// the person replies: a second named `chat.ask` for the same wait and version posts nothing,
+/// and the person's exact approval after the one question still approves.
+#[test]
+fn an_approval_asked_in_chat_is_not_asked_again_before_the_person_replies() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, wake, wait) = held_approval_wake(&h, &model, &wf);
+    let named = |question: &str| ToolCall {
+        tool: "chat.ask".into(),
+        args: json!({"questions": [{"id": "q", "text": question,
+            "options": ["Approve", "I want changes (I'll explain)"]}],
+            "workflow_id": work, "wait_id": wait}),
+    };
+    tamma_says(
+        &h,
+        "",
+        vec![
+            named("Approve the requirements?"),
+            named("Once more: approve the requirements?"),
+        ],
+    );
+    tamma_says(&h, "It is with you.", vec![]);
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    assert_eq!(
+        out["tool_results"][0]["status"],
+        "completed",
+        "{}",
+        brief(&out["tool_results"][0])
+    );
+    refused_because(&out["tool_results"][1], "already with the person in chat");
+    let asked = h
+        .events_of("ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter(|e| e["asks"] == true)
+        .count();
+    assert_eq!(asked, 1, "asked once");
+
+    let result = person_reply_passed_on(&h, &wf, &work, "approve", "approve");
+    assert_eq!(result["status"], "completed", "{}", brief(&result));
+    assert_eq!(get(&wf, &run)["status"], "completed");
+}
+
 /// #1109 review: after the person replied to an approval asked in chat and the reply did not
 /// approve, the same approval is not asked again in chat: the card is the next step.
 #[test]
@@ -8437,18 +8540,21 @@ fn a_natural_reply_to_a_chat_approval_gets_a_card_or_a_change_never_an_approval(
         tamma_says(&h, "Noted.", vec![]);
         let out = person_says(&wf, reply);
         let refused = &out["tool_results"][0];
-        assert_eq!(refused["status"], "failed", "{reply}: {out}");
+        assert_eq!(refused["status"], "failed", "{reply}: {}", brief(refused));
         assert!(
             refused["reason"]
                 .as_str()
                 .unwrap()
                 .contains("Do not ask the questions again"),
-            "{reply}: {out}"
+            "{reply}: {}",
+            brief(refused)
         );
         if is_change {
             assert_eq!(
-                out["tool_results"][1]["status"], "completed",
-                "{reply}: {out}"
+                out["tool_results"][1]["status"],
+                "completed",
+                "{reply}: {}",
+                brief(&out["tool_results"][1])
             );
             let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
             assert_eq!(answered[0]["choice"], "change", "{answered:?}");
@@ -8624,7 +8730,12 @@ fn roombook_open_points_written(
             let (wake, _) = ask_wakes(&h).remove(0);
             workflow_answer(json!({"workflow_id": work, "choice": "answer", "answers": answers}));
             let out = wf.orc_wake("proj", &wake).unwrap();
-            assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+            assert_eq!(
+                out["tool_results"][0]["status"],
+                "completed",
+                "{}",
+                brief(&out["tool_results"][0])
+            );
             let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
             assert_eq!(answered[0]["answeredBy"], "orchestrator", "{answered:?}");
         }
@@ -8635,7 +8746,12 @@ fn roombook_open_points_written(
                 "person_message_id": tamma_workflows::ports::TURN_MESSAGE_ID}),
             );
             let out = person_says(&wf, LEFT_TO_TAMMA);
-            assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+            assert_eq!(
+                out["tool_results"][0]["status"],
+                "completed",
+                "{}",
+                brief(&out["tool_results"][0])
+            );
             // The person's own words go on with the round.
             assert!(model.last_prompt("incorporate").contains(LEFT_TO_TAMMA));
         }
@@ -8892,4 +9008,75 @@ fn reworded_open_points_the_writer_links_are_settled_by_the_persons_card_answers
     );
     // What 0.1.70's writer gave: no link, so the rewordings are asked again.
     assert_eq!(moved_meeting_open_points(false).len(), 4);
+}
+
+/// #1109 review (Fable, M2; shepherd ruling): a chat reply the Orchestrator passes on informs
+/// only. In a round that asked one question, the person's message ("also make it blue") is
+/// still no answer to that question's linked open point: the open-points card asks it.
+#[test]
+fn a_chat_reply_passed_on_in_a_one_question_round_settles_no_open_point() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 75);
+    wf.set_waker(Arc::new(|_, _| {}));
+    model.push("assess", vague());
+    let colour = "Which colour should the export button be?";
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [
+            {"text": colour, "options": ["Blue", "Grey"]},
+        ]}),
+    );
+    let point = "Should the export button be blue in the dark theme too?";
+    let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
+    model.push(
+        "write",
+        json!({
+            "issueId": "local",
+            "summary": "Add an export button.",
+            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "An export button exports invoices.", "asks": asks}],
+            "outOfScope": [],
+            "assumptions": [],
+            "openPoints": [{"point": point, "restates": "r1q1", "description": point}]
+        }),
+    );
+    let (work, run) = start(&wf, "Add an export button for invoices.");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    tamma_says(
+        &h,
+        "",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer",
+                "answers": [{"question_id": "r1q1", "answer": "Blue"}],
+                "person_message_id": tamma_workflows::ports::TURN_MESSAGE_ID}),
+        }],
+    );
+    tamma_says(&h, "Passed on.", vec![]);
+    let out = person_says(&wf, "also make it blue");
+    assert_eq!(
+        out["tool_results"][0]["status"], "completed",
+        "{}",
+        out["tool_results"][0]["reason"]
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    respond(&wf, &run, "approve");
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    wf.drive(&work).unwrap();
+    let card = open_points_task(&wf, &work);
+    let questions = card["subject"]["questions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("an open-points card: {card}"));
+    assert_eq!(questions.len(), 1, "{card}");
+    assert!(
+        questions[0]["question"]
+            .as_str()
+            .unwrap()
+            .starts_with(point),
+        "{card}"
+    );
 }

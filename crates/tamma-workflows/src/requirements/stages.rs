@@ -110,6 +110,11 @@ pub struct AnswerRound {
     /// nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// The person's own chat message the Orchestrator passed on: the next steps read it, but it
+    /// settles no question or open point (the open-points card asks again), as #1113's rounds
+    /// that only inform.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub informs_only: bool,
 }
 
 impl AnswerRound {

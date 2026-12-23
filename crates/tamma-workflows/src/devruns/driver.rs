@@ -8593,12 +8593,13 @@ impl Workflows {
                     "An issue filing is decided on its card only, never from a chat message. Give it to the person with workflow.ask_person.",
                 ));
             }
+            // And by the person: the Orchestrator neither files it nor skips it.
+            if file_issue_wait && by_orchestrator {
+                return Err(WorkflowError::invalid("Only the person can approve filing this issue, or skip it: give it to them with workflow.ask_person."));
+            }
             if file_issue_wait && choice == super::file_issue::CHOICE_APPROVE {
                 // The person's approval of a filing is recorded here, on this computer: it is
                 // what lets the step the server sends again file the issue.
-                if by_orchestrator {
-                    return Err(WorkflowError::invalid("Only the person can approve filing this issue: give it to them with workflow.ask_person."));
-                }
                 let mut d = run_facts;
                 d.facts.file_issue_approved = d.facts.file_issue_asked.clone();
                 store::save_facts(tx, &p.run_id, &d.facts)?;
@@ -8881,7 +8882,6 @@ impl Workflows {
         }) else {
             return Ok(false);
         };
-        crate::orc::asks::released(tx, crate::orc::asks::DEVRUN, run_id)?;
         devrun_event(
             tx,
             "DEVRUN.RUN.WAITING",

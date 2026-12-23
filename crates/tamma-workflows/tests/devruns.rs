@@ -7339,7 +7339,11 @@ fn a_held_coding_wait_asked_in_chat_takes_the_persons_reply() {
         )],
     );
     let out = wf.orc_wake("proj", &wake).unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["status"], "completed",
+        "{}",
+        out["tool_results"][0]["reason"]
+    );
     let asked =
         f.h.events_of("ORC.MESSAGE.APPENDED")
             .into_iter()
@@ -7367,8 +7371,82 @@ fn a_held_coding_wait_asked_in_chat_takes_the_persons_reply() {
         )
         .unwrap();
     let result = &out["tool_results"][0];
-    assert_eq!(result["status"], "completed", "{out}");
-    assert_eq!(result["result"]["answered_by"], "person", "{out}");
+    assert_eq!(result["status"], "completed", "{}", result["reason"]);
+    assert_eq!(
+        result["result"]["answered_by"], "person",
+        "{}",
+        result["reason"]
+    );
+}
+
+/// #1109 review (Fable, L5): a held coding wait asked in chat, the person writes something
+/// else, the turn asks nothing more so the wait goes to its card, and then "stop" is passed on.
+/// Giving the card keeps the first showing, so "stop" is not the person's first reply and is
+/// refused: the run is not stopped from chat.
+#[test]
+fn a_decision_after_the_person_wrote_something_else_is_not_taken_from_chat_once_the_card_is_given()
+{
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = red_that_repeats(&f, &work, &wf);
+    let r = get(&wf, &id);
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    let wait = r["wait"]["wait_id"].as_str().unwrap().to_owned();
+    let (wake, _) = ask_wakes(&f).remove(0);
+    orc_says(
+        &f,
+        "",
+        vec![call(
+            "chat.ask",
+            json!({"question": "The tests fail the same way again. Try again with your guidance, or stop?",
+                "options": ["Try again", "Stop"], "workflow_id": work, "wait_id": wait}),
+        )],
+    );
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    // The person writes something else; the turn answers in plain words and asks nothing.
+    orc_says(&f, "It fails on the totals test each time.", vec![]);
+    wf.orc_project_chat_from(
+        json!({"text": "Which test fails?", "project_id": "proj"}),
+        "local:test",
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(get(&wf, &id)["waiting_for_you"], true, "the card is given");
+    orc_says(
+        &f,
+        "",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "abort",
+                "person_message_id": tamma_workflows::ports::TURN_MESSAGE_ID}),
+        )],
+    );
+    orc_says(&f, "It waits on its card.", vec![]);
+    let out = wf
+        .orc_project_chat_from(
+            json!({"text": "stop", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    let result = &out["tool_results"][0];
+    assert_eq!(result["status"], "failed", "{}", result["reason"]);
+    assert!(
+        result["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not the person's first reply"),
+        "{}",
+        result["reason"]
+    );
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{r}");
 }
 
 #[test]
@@ -13388,9 +13466,9 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
         .iter()
         .filter(|t| t["tool"] == "chat.ask")
         .collect();
-    assert_eq!(asks.len(), 2, "{out}");
+    assert_eq!(asks.len(), 2, "{}", out["tool_results"]);
     for (refused, why) in asks.iter().zip(["name the wait", "issue filing"]) {
-        assert_eq!(refused["status"], "failed", "{out}");
+        assert_eq!(refused["status"], "failed", "{}", refused["reason"]);
         assert!(
             refused["reason"].as_str().unwrap_or_default().contains(why),
             "expected {why:?}: {out}"
@@ -13426,17 +13504,33 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
             )
             .unwrap();
         let result = &out["tool_results"][0];
-        assert_eq!(result["status"], "failed", "{reply}: {out}");
+        assert_eq!(result["status"], "failed", "{reply}: {}", result["reason"]);
         assert!(
             result["reason"]
                 .as_str()
                 .unwrap_or_default()
                 .contains("decided on its card only"),
-            "{reply}: {out}"
+            "{reply}: {}",
+            result["reason"]
         );
         let r = get(&wf, &id);
         assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{reply}: {r}");
         assert_eq!(r["waiting_for_you"], true, "{reply}: {r}");
+    }
+    // Nor does the Orchestrator decide it itself, to file or to skip.
+    for choice in ["approve", "skip"] {
+        let e = wf
+            .devruns_answer_as_orchestrator_for_tests(
+                json!({"run_id": id, "wait_id": wait, "choice": choice}),
+            )
+            .unwrap_err();
+        assert!(
+            e.message.contains("Only the person can approve filing"),
+            "{choice}: {}",
+            e.message
+        );
+        let r = get(&wf, &id);
+        assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{choice}: {r}");
     }
     assert!(issues.creates().is_empty(), "nothing was filed");
 }
