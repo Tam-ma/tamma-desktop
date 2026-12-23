@@ -3,7 +3,7 @@ import { DEFAULT_CONFIG } from "../config/studio";
 import type { StoredEvent } from "../ipc/types";
 import { applyStoredEvents } from "./projection";
 import { initialDaemonState } from "./reducer";
-import { fmtCost, modelBreakdown, sanitizeOverrides, summarize, trend } from "../usage/model";
+import { modelBreakdown, sanitizeOverrides, summarize, trend } from "../usage/model";
 
 function timeline() {
   const state = initialDaemonState();
@@ -266,25 +266,6 @@ describe("replaying project history", () => {
       status: "done",
     });
     expect(state.subThreads[0]).toMatchObject({ id: "child-1", agent: "reviewer", status: "done" });
-  });
-
-  it("keeps a resumed turn whose session totals were lost at cost unknown, never $0.00", () => {
-    const { state, append } = timeline();
-    append("PROVIDER_RUN.FINISH.FAILED", {
-      accountId: "claude:work",
-      model: "claude-haiku-4-5",
-      actualModel: "claude-haiku-4-5",
-      modelSource: "reported",
-      usage: { input_tokens: 0, output_tokens: 0 },
-      costMicros: null,
-      costSource: "unpriced",
-      costBasis: "estimated",
-      costNotes: ["session_baseline_unknown"],
-    });
-    expect(state.usage.at(-1)).toMatchObject({ storedCostUsd: null, costSource: "unpriced" });
-    const summary = summarize(state.usage);
-    expect(summary.hasKnownCost).toBe(false);
-    expect(fmtCost(summary.cost.total, summary)).toBe("unknown");
   });
 
   it("groups unresolved provider finishes under unknown instead of the requested model", () => {

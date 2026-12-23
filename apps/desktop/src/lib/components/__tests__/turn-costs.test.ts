@@ -10,7 +10,7 @@ import { i18n } from "../../i18n/i18n.svelte";
 import type { RunCompletionItem } from "../../ipc/types";
 import { daemon } from "../../stores/daemon.svelte";
 import { normalizeQuotaSnapshot } from "../../usage/limits";
-import { hasUnreported, normalizeTotals, reportedTokens, roleLabel } from "../../usage/turn-costs";
+import { fmtTotalsCost, hasUnreported, normalizeTotals, reportedTokens, roleLabel } from "../../usage/turn-costs";
 import RunCompletionCard from "../canvas/RunCompletionCard.svelte";
 import TurnCostsSection from "../usage/TurnCostsSection.svelte";
 
@@ -109,11 +109,41 @@ describe("run summary beside the stamp", () => {
     const mixed = { ...row("total", 2, 646_595), cost_known_turns: 1, session_baseline_unknown_turns: 1 };
     vi.spyOn(daemon, "request").mockResolvedValue({ ...totals, total: mixed } as never);
     render(RunCompletionCard, { props: { completion } });
-    expect((await screen.findByTestId("run-cost-summary")).textContent).toContain("≥ $0.65, some unknown");
+    const partial = (await screen.findByTestId("run-cost-summary")).textContent ?? "";
+    expect(partial).toContain("at least $0.65 at API prices, some unknown");
+    expect(partial).not.toContain("about");
     cleanup();
     render(TurnCostsSection, { props: { since: null } });
     expect((await screen.findByTestId("turn-costs-total")).textContent).toContain("≥ $0.65, some unknown");
     expect(screen.getByTestId("turn-costs-session-unknown")).toBeTruthy();
+  });
+
+  it("says when a turn's cost holds an interrupted turn's spend or comes from a new session", async () => {
+    const noted = { ...row("total", 2, 400_000), estimated_turns: 1, includes_interrupted_turns: 1, session_changed_turns: 1 };
+    vi.spyOn(daemon, "request").mockResolvedValue({ ...totals, total: noted } as never);
+    render(RunCompletionCard, { props: { completion } });
+    expect((await screen.findByTestId("run-cost-includes-interrupted")).textContent).toBe(i18n.t("runCost.includesInterrupted"));
+    expect(screen.getByTestId("run-cost-session-changed").textContent).toBe(i18n.t("runCost.sessionChanged"));
+    cleanup();
+    render(TurnCostsSection, { props: { since: null } });
+    expect(await screen.findByTestId("turn-costs-includes-interrupted")).toBeTruthy();
+    expect(screen.getByTestId("turn-costs-session-changed")).toBeTruthy();
+  });
+
+  it("words an unknown cost in the reader's language", () => {
+    const lost = normalizeTotals({ total: { ...row("total", 1, 0), cost_known_turns: 0 } }).total;
+    const partial = normalizeTotals({ total: { ...row("total", 2, 650_000), cost_known_turns: 1 } }).total;
+    expect(fmtTotalsCost(lost)).toBe("unknown");
+    i18n.setExperimental(["arabic"]);
+    try {
+      i18n.setLocale("ar");
+      expect(fmtTotalsCost(lost)).toBe(i18n.t("costTotal.unknown"));
+      expect(fmtTotalsCost(lost)).not.toBe("unknown");
+      expect(fmtTotalsCost(partial)).toBe(i18n.t("costTotal.someUnknown", { cost: "$0.65" }));
+    } finally {
+      i18n.setExperimental([]);
+      i18n.setLocale("en");
+    }
   });
 
   it("stays quiet when totals cannot be read", async () => {

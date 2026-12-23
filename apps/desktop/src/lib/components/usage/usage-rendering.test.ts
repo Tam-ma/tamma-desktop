@@ -112,6 +112,8 @@ it("renders unknown instead of $0.00 for unpriced usage in UsageTab", async () =
       incompletePricingTurns: 0,
       costKnownTurns: 0,
       sessionBaselineUnknownTurns: 0,
+      includesInterruptedTurns: 0,
+      sessionChangedTurns: 0,
       unpricedModels: [],
       durationMs: 0,
       priceTableVersions: [],

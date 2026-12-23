@@ -271,9 +271,10 @@ struct HubState {
     /// fail to load the whole file if its values changed shape; they ignore this key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     claude_session_totals: BTreeMap<String, BTreeMap<String, ClaudeBaseline>>,
-    /// Session cost totals as builds up to 0.1.70 saved them: moved into
-    /// `claude_session_totals` on load and never written.
-    #[serde(default, skip_serializing)]
+    /// Session cost totals in the shape builds up to 0.1.70 read and write: merged into
+    /// `claude_session_totals` on load (that key wins), and saved from it by [`SavedState`],
+    /// so a downgraded build keeps exact baselines.
+    #[serde(default, skip_serializing, deserialize_with = "lenient_cost_totals")]
     claude_cost_totals: BTreeMap<String, BTreeMap<String, Micros>>,
     #[serde(default)]
     pending_switches: BTreeMap<String, PendingSwitch>,
@@ -887,6 +888,54 @@ fn failed_turn_status(kind: ErrorKind) -> &'static str {
     } else {
         "failed"
     }
+}
+
+/// `state.json` as saved: the state, plus each Claude session's cost total under
+/// `claude_cost_totals` in the plain shape builds up to 0.1.70 read.
+#[derive(Debug, Serialize)]
+struct SavedState<'a> {
+    #[serde(flatten)]
+    state: &'a HubState,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    claude_cost_totals: BTreeMap<&'a str, BTreeMap<&'a str, Micros>>,
+}
+
+impl<'a> SavedState<'a> {
+    fn of(state: &'a HubState) -> Self {
+        let claude_cost_totals = state
+            .claude_session_totals
+            .iter()
+            .map(|(account, sessions)| {
+                let costs = sessions
+                    .iter()
+                    .map(|(session, baseline)| (session.as_str(), baseline.cost_micros))
+                    .collect();
+                (account.as_str(), costs)
+            })
+            .collect();
+        SavedState {
+            state,
+            claude_cost_totals,
+        }
+    }
+}
+
+/// Reads `claude_cost_totals` keeping only plain costs: a value of another shape (as unreleased
+/// builds of this change wrote) is skipped, never a reason to fail the whole state.
+fn lenient_cost_totals<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, BTreeMap<String, Micros>>, D::Error> {
+    let raw = Value::deserialize(deserializer)?;
+    let accounts = raw.as_object().into_iter().flatten();
+    Ok(accounts
+        .map(|(account, sessions)| {
+            let costs = sessions.as_object().into_iter().flatten();
+            let costs = costs
+                .filter_map(|(session, cost)| Some((session.clone(), cost.as_i64()?)))
+                .collect();
+            (account.clone(), costs)
+        })
+        .collect())
 }
 
 /// Why a pinned account could not run, in the words the chat shows.
@@ -2749,7 +2798,12 @@ impl HubState {
 
     /// Marks `session`'s baseline as having a turn in flight, which a later total includes
     /// even if this turn never settles. Returns the baseline as it was.
-    fn mark_claude_unsettled(&mut self, account: &str, session: &str) -> Option<ClaudeBaseline> {
+    fn mark_claude_unsettled(
+        &mut self,
+        account: &str,
+        session: &str,
+        now_ms: i64,
+    ) -> Option<ClaudeBaseline> {
         let seq = self.next_claude_seq(account);
         let baseline = self
             .claude_session_totals
@@ -2758,6 +2812,7 @@ impl HubState {
         let before = baseline.clone();
         baseline.unsettled = true;
         baseline.seq = seq;
+        baseline.at_ms = now_ms;
         Some(before)
     }
 
@@ -2767,11 +2822,13 @@ impl HubState {
         account: String,
         session: &str,
         mut baseline: ClaudeBaseline,
+        now_ms: i64,
     ) {
         baseline.seq = self.next_claude_seq(&account);
+        baseline.at_ms = now_ms;
         let sessions = self.claude_session_totals.entry(account).or_default();
         sessions.insert(session.to_owned(), baseline);
-        crate::claude_totals::cap(sessions);
+        crate::claude_totals::cap(sessions, now_ms);
     }
 
     /// Turns the session-wide numbers Claude reports (`total_cost_usd`, `modelUsage`) into this
@@ -2781,6 +2838,7 @@ impl HubState {
         dispatch: &Dispatch,
         outcome: &mut TurnOutcome,
         resumable: bool,
+        now_ms: i64,
     ) -> SessionTotals {
         let resumed = dispatch
             .request
@@ -2811,7 +2869,7 @@ impl HubState {
             Some(_) => crate::claude_totals::take_share(dispatch.prior_watermark.as_ref(), outcome),
         };
         match reported.filter(|_| resumable) {
-            Some(baseline) => self.keep_claude_baseline(account, &session, baseline),
+            Some(baseline) => self.keep_claude_baseline(account, &session, baseline, now_ms),
             // A continued session with no total keeps its baseline, marked unsettled at
             // dispatch: the next total includes this turn's spend.
             None if resumable && resumed.is_some() && !changed => {}
@@ -4782,6 +4840,17 @@ impl ProviderHub {
                     .or_insert_with(|| ClaudeBaseline::cost_only(cost_micros));
             }
         }
+        // Baselines saved without a time start their age now.
+        let loaded_at = config.clock.now_ms();
+        for baseline in state
+            .claude_session_totals
+            .values_mut()
+            .flat_map(|s| s.values_mut())
+        {
+            if baseline.at_ms == 0 {
+                baseline.at_ms = loaded_at;
+            }
+        }
         let registry = &state.registry;
         state.claude_session_totals.retain(|account, _| {
             registry
@@ -4949,7 +5018,7 @@ impl ProviderHub {
             tracing::debug!("provider state not saved: the hub is closed");
             return Ok(());
         }
-        crate::persist::write_atomic(&self.state_path, &inner.state)
+        crate::persist::write_atomic(&self.state_path, &SavedState::of(&inner.state))
     }
 
     /// Ends this hub's writes, for a daemon that is draining, within about `timeout`:
@@ -9642,12 +9711,16 @@ impl ProviderHub {
                 // settlement: the baseline stays, marked so the next settled share says it
                 // holds this turn's spend. Persist the mark before giving the driver the turn.
                 let account = inst.instance_id.fold_key();
+                let dispatched_at = self.now();
                 let resumed_session = request
                     .native_thread_id
                     .as_deref()
                     .filter(|s| !s.is_empty() && inst.driver == DriverKind::ClaudeAgent);
-                let prior_watermark = resumed_session
-                    .and_then(|session| inner.state.mark_claude_unsettled(&account, session));
+                let prior_watermark = resumed_session.and_then(|session| {
+                    inner
+                        .state
+                        .mark_claude_unsettled(&account, session, dispatched_at)
+                });
                 if let Err(error) = self.save(inner) {
                     if let Some((session, before)) = resumed_session.zip(prior_watermark) {
                         inner
@@ -10174,7 +10247,7 @@ impl ProviderHub {
         let session_totals = if inst.driver == DriverKind::ClaudeAgent {
             inner
                 .state
-                .settle_claude_turn(d, &mut outcome, !review && !spec.ephemeral)
+                .settle_claude_turn(d, &mut outcome, !review && !spec.ephemeral, now)
         } else {
             SessionTotals::TurnOwn
         };
@@ -10775,6 +10848,7 @@ impl ProviderHub {
                         d,
                         &mut outcome,
                         !is_review(spec) && !spec.ephemeral,
+                        now,
                     )
                 } else {
                     SessionTotals::TurnOwn
@@ -10820,8 +10894,10 @@ impl ProviderHub {
             record.trace.error_code = Some(err.kind);
             // A resumed turn whose session numbers could not be split spent something unknown:
             // it is recorded (no cost, no tokens) so turn counts and audit stay complete.
-            if session_totals == SessionTotals::BaselineUnknown
-                || record.tokens.any_reported()
+            if matches!(
+                session_totals,
+                SessionTotals::BaselineUnknown | SessionTotals::TotalNotReported
+            ) || record.tokens.any_reported()
                 || record.effective_cost_micros().is_some()
             {
                 let cash = match inst.billing {

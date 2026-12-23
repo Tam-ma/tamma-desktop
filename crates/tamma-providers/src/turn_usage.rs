@@ -414,6 +414,11 @@ pub enum SessionTotals {
     /// none was kept as the turn's. The turn is estimated with
     /// [`cost_note::SESSION_BASELINE_UNKNOWN`] and has no cost.
     BaselineUnknown,
+    /// A resumed session with known previous totals whose result reported no
+    /// `total_cost_usd`: its numbers span earlier turns, so none was kept as the turn's. Its
+    /// spend is in the session's next total, which goes to the turn that reports it
+    /// ([`cost_note::SESSION_TOTAL_NOT_REPORTED`]).
+    TotalNotReported,
     /// The turn asked to resume one session and the result names another (a fork or a reset),
     /// which may carry history: its reported total is never charged as exact. Its tokens are
     /// priced per model as an estimate with [`cost_note::SESSION_CHANGED`].
@@ -633,6 +638,9 @@ pub mod cost_note {
     /// The turn resumed one session and the result named another, so its reported total may
     /// carry history: the cost is its tokens priced per model, an estimate.
     pub const SESSION_CHANGED: &str = "session_changed";
+    /// The turn resumed a session with known previous totals but reported no session total:
+    /// its cost and tokens are unknown here, and its spend goes to the session's next turn.
+    pub const SESSION_TOTAL_NOT_REPORTED: &str = "session_total_not_reported";
     /// The turn's share of its session includes the spend of an earlier turn on the session
     /// that was interrupted or failed before reporting a total.
     pub const INCLUDES_INTERRUPTED_TURN: &str = "includes_interrupted_turn";
@@ -729,10 +737,13 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
         push_unique(&mut notes, cost_note::SESSION_CHANGED);
     }
     let session_delta = matches!(f.session_totals, SessionTotals::Delta { .. });
-    let (resolved, mut cost, mut basis, prices) = if f.session_totals
-        == SessionTotals::BaselineUnknown
-    {
-        push_unique(&mut notes, cost_note::SESSION_BASELINE_UNKNOWN);
+    let unsplit_note = match f.session_totals {
+        SessionTotals::BaselineUnknown => Some(cost_note::SESSION_BASELINE_UNKNOWN),
+        SessionTotals::TotalNotReported => Some(cost_note::SESSION_TOTAL_NOT_REPORTED),
+        _ => None,
+    };
+    let (resolved, mut cost, mut basis, prices) = if let Some(note) = unsplit_note {
+        push_unique(&mut notes, note);
         (None, None, CostBasis::Estimated, UnitPrices::default())
     } else if !f.model_usage.is_empty() {
         let mut sum_input = 0u64;
@@ -1140,6 +1151,14 @@ pub struct Totals {
     /// unknown, so the cost of a bucket that holds one is incomplete.
     #[serde(default)]
     pub session_baseline_unknown_turns: u64,
+    /// Turns whose cost includes the spend of an earlier, interrupted turn of their session
+    /// (which may have belonged to another run).
+    #[serde(default)]
+    pub includes_interrupted_turns: u64,
+    /// Turns that resumed a session and were answered under another one: their cost is an
+    /// estimate from their tokens.
+    #[serde(default)]
+    pub session_changed_turns: u64,
     /// Those models' ids (sorted, at most 32), so the table can be filled in.
     #[serde(default)]
     pub unpriced_models: Vec<String>,
@@ -1186,11 +1205,15 @@ impl Totals {
         if r.has_incomplete_pricing() {
             self.incomplete_pricing_turns += 1;
         }
-        if r.cost_notes
-            .iter()
-            .any(|n| n == cost_note::SESSION_BASELINE_UNKNOWN)
-        {
+        let noted = |note: &str| r.cost_notes.iter().any(|n| n == note);
+        if noted(cost_note::SESSION_BASELINE_UNKNOWN) {
             self.session_baseline_unknown_turns += 1;
+        }
+        if noted(cost_note::INCLUDES_INTERRUPTED_TURN) {
+            self.includes_interrupted_turns += 1;
+        }
+        if noted(cost_note::SESSION_CHANGED) {
+            self.session_changed_turns += 1;
         }
         if r.cost_notes.iter().any(|n| n == cost_note::PRICE_UNKNOWN) {
             self.price_unknown_turns += 1;
@@ -1263,6 +1286,13 @@ impl Totals {
         }
         if first_for_model_in_turn {
             self.turns += 1;
+            let noted = |note: &str| r.cost_notes.iter().any(|n| n == note);
+            if noted(cost_note::INCLUDES_INTERRUPTED_TURN) {
+                self.includes_interrupted_turns += 1;
+            }
+            if noted(cost_note::SESSION_CHANGED) {
+                self.session_changed_turns += 1;
+            }
         }
         if first_known_cost_for_model_in_turn {
             self.cost_known_turns += 1;

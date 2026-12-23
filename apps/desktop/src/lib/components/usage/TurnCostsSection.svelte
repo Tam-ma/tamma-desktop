@@ -118,6 +118,12 @@
     {#if result.total.sessionBaselineUnknownTurns > 0}
       <p class="px-3 pt-1 text-2xs text-warn" data-testid="turn-costs-session-unknown">{i18n.t("runCost.sessionUnknown")}</p>
     {/if}
+    {#if result.total.includesInterruptedTurns > 0}
+      <p class="px-3 pt-1 text-2xs text-faint" data-testid="turn-costs-includes-interrupted">{i18n.t("runCost.includesInterrupted")}</p>
+    {/if}
+    {#if result.total.sessionChangedTurns > 0}
+      <p class="px-3 pt-1 text-2xs text-faint" data-testid="turn-costs-session-changed">{i18n.t("runCost.sessionChanged")}</p>
+    {/if}
     {#if result.total.unpricedModels.length > 0}
       <p class="px-3 pt-1 text-2xs text-warn" data-testid="turn-costs-unpriced">{i18n.t("turnCosts.unpriced", { models: result.total.unpricedModels.join(", ") })}</p>
     {/if}

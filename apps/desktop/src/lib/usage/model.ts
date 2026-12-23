@@ -10,6 +10,7 @@
  */
 
 import { registryLabel } from "../components/settings/providers/providerDriverMeta";
+import { i18n } from "../i18n/i18n.svelte";
 
 export const USAGE_PROVIDERS = ["claude", "codex", "kimi", "antigravity", "gemini", "opencode", "cursor"] as const;
 export type UsageProvider = (typeof USAGE_PROVIDERS)[number];
@@ -752,8 +753,8 @@ export function fmtCost(
   opts: { hasKnownCost?: boolean | undefined; incompletePricing?: boolean | undefined; hasRecords?: boolean | undefined } = {},
 ): string {
   const hasRecords = opts.hasRecords ?? true;
-  if (hasRecords && opts.hasKnownCost === false) return "unknown";
-  if (opts.incompletePricing) return `≥ ${fmtUsd(v)}, some unknown`;
+  if (hasRecords && opts.hasKnownCost === false) return i18n.t("costTotal.unknown");
+  if (opts.incompletePricing) return i18n.t("costTotal.someUnknown", { cost: fmtUsd(v) });
   return fmtUsd(v);
 }
 

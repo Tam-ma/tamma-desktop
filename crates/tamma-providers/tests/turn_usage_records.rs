@@ -253,6 +253,10 @@ fn claude_resumes_record_no_cost_when_a_delta_is_unavailable() {
     }
     // A turn that reported no total keeps the baseline: the next total holds both turns' spend.
     assert_eq!(fx.claude_cost_turn("wf", "s1", Some("s1"), None), None);
+    assert!(has_note(
+        &fx.records().pop().unwrap(),
+        cost_note::SESSION_TOTAL_NOT_REPORTED
+    ));
     assert_eq!(
         fx.claude_cost_turn("wf", "s1", Some("s1"), Some(400_000)),
         Some(format_usd(150_000))
@@ -276,7 +280,8 @@ fn claude_resumes_record_no_cost_when_a_delta_is_unavailable() {
                 .any(|n| n == cost_note::SESSION_BASELINE_UNKNOWN)
         })
         .count();
-    assert_eq!(unknown, 3);
+    // The first resume (no baseline yet) and the lower total; not the turn with no total.
+    assert_eq!(unknown, 2);
 }
 
 #[test]
@@ -335,7 +340,7 @@ fn interrupted_claude_resumes_charge_their_spend_to_the_next_turn_and_keep_only_
         let mut turn = Fixture::claude_turn_spec("wf");
         turn.strict_pin = true;
         let result = fx.hub.run_turn_streaming(turn, &exec).unwrap();
-        assert_eq!(result["status"], "failed", "{result}");
+        assert_eq!(result["status"], "failed", "{}", result["error"]["kind"]);
         assert_eq!(result["error"]["kind"], json!(kind));
         assert_eq!(
             account
@@ -373,6 +378,8 @@ fn interrupted_claude_resumes_charge_their_spend_to_the_next_turn_and_keep_only_
             &fx.records().pop().unwrap(),
             cost_note::INCLUDES_INTERRUPTED_TURN
         ));
+        let summary = summarize(&fx.records(), &TotalsFilter::default(), &[]);
+        assert_eq!(summary.total.includes_interrupted_turns, 1);
         let settled = fx.hub.budget_status(None).unwrap();
         assert_eq!(settled["reservations"], failed["reservations"]);
         // The ledger holds all of the session's spend.
@@ -394,7 +401,7 @@ fn claude_resume_with_empty_result_session_keeps_the_requested_watermark() {
     result.native_thread_id = Some(String::new());
     fx.factory.account("claude-work").next_turn(result);
     let turn = fx.hub.run_turn(Fixture::claude_turn_spec("wf")).unwrap();
-    assert_eq!(turn["status"], "completed", "{turn}");
+    assert_eq!(turn["status"], "completed", "{}", turn["error"]);
     assert_eq!(
         fx.records().pop().unwrap().provider_reported_cost_usd,
         Some(format_usd(300_000))
@@ -479,6 +486,7 @@ fn a_claude_resume_answered_by_another_session_is_estimated_from_its_tokens() {
     assert_eq!(changed.equivalent_cost_micros, Some(10_000));
     let summary = summarize(&[changed], &TotalsFilter::default(), &[]);
     assert_eq!(summary.total.estimated_turns, 1);
+    assert_eq!(summary.total.session_changed_turns, 1);
     // The resumed session's baseline is dropped; the new one is seeded with what it reported.
     assert_eq!(fx.watermark_costs(), json!({"s2": 100_000}));
     assert_eq!(
@@ -772,7 +780,7 @@ fn failed_resumed_turn_is_recorded(kind: ErrorKind, status: &str) {
     .with_control(control);
     let result = fx.hub.run_turn_streaming(turn, &exec).unwrap();
     assert_eq!(result["status"], "failed");
-    assert_eq!(result["error"]["kind"], json!(kind), "{result}");
+    assert_eq!(result["error"]["kind"], json!(kind));
     let records = fx.records();
     assert_eq!(records.len(), 1);
     let record = &records[0];
@@ -805,7 +813,9 @@ fn a_resumed_claude_turn_without_a_session_total_is_unknown_not_its_model_costs(
         Some("dev"),
     );
     assert_eq!(cost(&second), (None, None));
-    assert!(has_note(&second, cost_note::SESSION_BASELINE_UNKNOWN));
+    // Its baseline is intact: the cost is not lost, only reported with the next total.
+    assert!(has_note(&second, cost_note::SESSION_TOTAL_NOT_REPORTED));
+    assert!(!has_note(&second, cost_note::SESSION_BASELINE_UNKNOWN));
     // The session's baseline stays: the next total holds that turn's spend too, and says so.
     for (total, expected, includes) in [(0.4, 300_000, true), (0.45, 50_000, false)] {
         let record = fx.claude_step(
@@ -950,48 +960,100 @@ fn the_claude_session_cap_evicts_the_oldest_session_not_the_first_by_id() {
     assert_eq!(cost(&resumed), reported(250_000));
 }
 
-/// Builds up to 0.1.70 keep session totals as plain costs under `claude_cost_totals` and fail
-/// to load the whole state if those values are anything else. The totals now live under their
-/// own key: a saved state still loads in such a build, and its totals load here.
-#[test]
-fn claude_session_totals_load_from_and_stay_readable_by_older_builds() {
-    #[derive(serde::Deserialize)]
-    struct OlderState {
-        #[serde(default)]
-        claude_cost_totals:
-            std::collections::BTreeMap<String, std::collections::BTreeMap<String, Micros>>,
+/// `claude_cost_totals` as builds up to 0.1.70 read it: plain costs, and any other shape fails
+/// the whole state.
+#[derive(serde::Deserialize)]
+struct OlderState {
+    #[serde(default)]
+    claude_cost_totals:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, Micros>>,
+}
+
+impl Fixture {
+    fn saved_state(&self) -> Value {
+        serde_json::from_slice(
+            &std::fs::read(self.dir.path().join("providers/state.json")).unwrap(),
+        )
+        .unwrap()
     }
+}
+
+/// This build writes each session's cost total under `claude_cost_totals` in the plain shape
+/// too, so a downgraded build loads the state and charges a resume the difference.
+#[test]
+fn a_downgraded_build_reads_exact_claude_session_costs() {
     let mut fx = Fixture::with_billing(Billing::Api);
     let dev = |total: f64| claude_result("dev", Some(total), &[line(total)]);
     fx.claude_step(dev(3.399103), None);
-    let saved: Value =
-        serde_json::from_slice(&std::fs::read(fx.dir.path().join("providers/state.json")).unwrap())
-            .unwrap();
-    assert!(saved.get("claude_cost_totals").is_none());
-    let older: OlderState = serde_json::from_value(saved.clone()).unwrap();
-    assert!(older.claude_cost_totals.is_empty());
-    // The same totals under the old key would not load in an older build.
-    let mut under_old_key = saved;
-    under_old_key["claude_cost_totals"] = under_old_key["claude_session_totals"].clone();
-    assert!(serde_json::from_value::<OlderState>(under_old_key).is_err());
-
-    // An older build's totals become this build's baselines.
+    let saved = fx.saved_state();
+    let older: OlderState = serde_json::from_value(saved).unwrap();
+    assert_eq!(older.claude_cost_totals["claude-work"]["dev"], 3_399_103);
+    // An older build saves only that key: from it, the next resume is charged the difference.
     fx.edit_state(|saved| {
-        let totals = saved.as_object_mut().unwrap();
-        totals.remove("claude_session_totals");
-        totals.insert(
-            "claude_cost_totals".into(),
-            json!({"claude-work": {"dev": 3_399_103}}),
-        );
+        saved
+            .as_object_mut()
+            .unwrap()
+            .remove("claude_session_totals");
     });
     let _before = fx.reopen();
     let resumed = fx.claude_step(dev(4.045698), Some("dev"));
     assert_eq!(cost(&resumed), reported(646_595));
-    let saved: Value =
-        serde_json::from_slice(&std::fs::read(fx.dir.path().join("providers/state.json")).unwrap())
-            .unwrap();
-    assert!(saved.get("claude_cost_totals").is_none());
+    let older: OlderState = serde_json::from_value(fx.saved_state()).unwrap();
+    assert_eq!(older.claude_cost_totals["claude-work"]["dev"], 4_045_698);
     assert_eq!(fx.watermark_costs(), json!({"dev": 4_045_698}));
+}
+
+/// Both keys: a session in `claude_session_totals` keeps that baseline; one only under the old
+/// key gets its cost. An old-key value that is not a plain cost is skipped, not a failed load.
+#[test]
+fn claude_session_totals_merge_both_keys_and_skip_values_of_another_shape() {
+    let mut fx = Fixture::with_billing(Billing::Api);
+    let step = |fx: &Fixture, session: &str, resume, total: f64| {
+        fx.claude_step_in(
+            &format!("wf-{session}"),
+            claude_result(session, Some(total), &[line(total)]),
+            resume,
+        )
+    };
+    step(&fx, "s1", None, 0.5);
+    fx.edit_state(|saved| {
+        saved["claude_cost_totals"] = json!({"claude-work": {
+            "s1": 999_999, "s2": 300_000, "s3": {"cost_micros": 100_000, "seq": 7}
+        }});
+    });
+    let _before = fx.reopen();
+    assert_eq!(cost(&step(&fx, "s1", Some("s1"), 0.8)), reported(300_000));
+    assert_eq!(cost(&step(&fx, "s2", Some("s2"), 0.45)), reported(150_000));
+    let s3 = step(&fx, "s3", Some("s3"), 0.4);
+    assert_eq!(cost(&s3), (None, None));
+    assert!(has_note(&s3, cost_note::SESSION_BASELINE_UNKNOWN));
+}
+
+/// When the save that marks a dispatched resume fails, the turn does not run and the baseline
+/// is as it was: the next resume's share does not claim an interrupted turn.
+#[cfg(unix)]
+#[test]
+fn a_failed_dispatch_save_restores_the_claude_baseline() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::with_billing(Billing::Api);
+    let dev = |total: f64| claude_result("dev", Some(total), &[line(total)]);
+    fx.claude_step(dev(0.5), None);
+    let providers = fx.dir.path().join("providers");
+    let writable = std::fs::metadata(&providers).unwrap().permissions();
+    std::fs::set_permissions(&providers, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut turn = Fixture::claude_turn_spec("wf-run");
+    turn.fresh_session = true;
+    turn.resume_session_if_same = Some((
+        "claude-work".to_owned(),
+        "claude-haiku-4-5".to_owned(),
+        "dev".to_owned(),
+    ));
+    let failed = fx.hub.run_turn(turn);
+    std::fs::set_permissions(&providers, writable).unwrap();
+    assert!(!failed.is_ok_and(|result| result["status"] == "completed"));
+    let resumed = fx.claude_step(dev(0.8), Some("dev"));
+    assert_eq!(cost(&resumed), reported(300_000));
+    assert!(!has_note(&resumed, cost_note::INCLUDES_INTERRUPTED_TURN));
 }
 
 #[test]
@@ -1194,25 +1256,41 @@ impl Fixture {
 fn assert_actual_only_when_reported(rec: &TurnUsageRecord, finish: &Value, source: &str) {
     match source {
         "reported" => {
-            assert_eq!(json_source(rec), "reported", "{finish}");
-            assert_eq!(finish["modelSource"], "reported", "{finish}");
-            assert_eq!(finish["actualModel"], rec.model.as_str(), "{finish}");
+            assert_eq!(json_source(rec), "reported");
+            assert_eq!(finish["modelSource"], "reported");
+            assert_eq!(finish["actualModel"], rec.model.as_str());
         }
         "unresolved" => {
-            assert_eq!(json_source(rec), "unresolved", "{finish}");
-            assert_eq!(finish["modelSource"], "unresolved", "{finish}");
-            assert_eq!(rec.model, "unknown", "{finish}");
-            assert!(finish.get("actualModel").is_none(), "{finish}");
-            assert!(finish.get("resolvedModel").is_none(), "{finish}");
-            assert_eq!(finish["resolvedModelSource"], "unresolved", "{finish}");
+            assert_eq!(json_source(rec), "unresolved");
+            assert_eq!(finish["modelSource"], "unresolved");
+            assert_eq!(rec.model, "unknown");
+            assert!(
+                finish.get("actualModel").is_none(),
+                "{:?}",
+                finish.get("actualModel")
+            );
+            assert!(
+                finish.get("resolvedModel").is_none(),
+                "{:?}",
+                finish.get("resolvedModel")
+            );
+            assert_eq!(finish["resolvedModelSource"], "unresolved");
         }
         _ => {
-            assert_eq!(json_source(rec), "unresolved", "{finish}");
-            assert_eq!(finish["modelSource"], "unresolved", "{finish}");
-            assert_eq!(rec.model, "unknown", "{finish}");
-            assert!(finish.get("actualModel").is_none(), "{finish}");
-            assert!(finish.get("resolvedModel").is_some(), "{finish}");
-            assert_eq!(finish["resolvedModelSource"], source, "{finish}");
+            assert_eq!(json_source(rec), "unresolved");
+            assert_eq!(finish["modelSource"], "unresolved");
+            assert_eq!(rec.model, "unknown");
+            assert!(
+                finish.get("actualModel").is_none(),
+                "{:?}",
+                finish.get("actualModel")
+            );
+            assert!(
+                finish.get("resolvedModel").is_some(),
+                "{:?}",
+                finish.get("resolvedModel")
+            );
+            assert_eq!(finish["resolvedModelSource"], source);
         }
     }
 }
@@ -1232,19 +1310,23 @@ fn finish_actual_model_is_the_reported_model() {
 fn a_reported_model_other_than_the_resolved_one_keeps_each_kind_apart() {
     let fx = Fixture::new();
     let (rec, finish) = fx.finish(Some("claude-haiku-4-5"), Some("claude-opus-4-1"));
-    assert_eq!(finish["model"], "claude-haiku-4-5", "{finish}");
-    assert_eq!(finish["requestedModel"], "claude-haiku-4-5", "{finish}");
-    assert_eq!(finish["resolvedModel"], "claude-haiku-4-5", "{finish}");
-    assert_eq!(finish["resolvedModelSource"], "selected", "{finish}");
-    assert_eq!(finish["actualModel"], "claude-opus-4-1", "{finish}");
-    assert_eq!(finish["modelSource"], "reported", "{finish}");
+    assert_eq!(finish["model"], "claude-haiku-4-5");
+    assert_eq!(finish["requestedModel"], "claude-haiku-4-5");
+    assert_eq!(finish["resolvedModel"], "claude-haiku-4-5");
+    assert_eq!(finish["resolvedModelSource"], "selected");
+    assert_eq!(finish["actualModel"], "claude-opus-4-1");
+    assert_eq!(finish["modelSource"], "reported");
     // The usage record is priced on the model that ran.
     assert_eq!(rec.model, "claude-opus-4-1");
     let result = fx.last_result.lock().unwrap().clone().unwrap();
-    assert_eq!(result["model_requested"], "claude-haiku-4-5", "{result}");
-    assert_eq!(result["model_resolved"], "claude-haiku-4-5", "{result}");
-    assert_eq!(result["model_reported"], "claude-opus-4-1", "{result}");
-    assert!(result.get("model_used").is_none(), "{result}");
+    assert_eq!(result["model_requested"], "claude-haiku-4-5");
+    assert_eq!(result["model_resolved"], "claude-haiku-4-5");
+    assert_eq!(result["model_reported"], "claude-opus-4-1");
+    assert!(
+        result.get("model_used").is_none(),
+        "{:?}",
+        result.get("model_used")
+    );
 }
 
 /// Nothing reported: the result the workflows read has no reported model, never the resolved
@@ -1254,8 +1336,12 @@ fn an_unreported_turn_result_has_no_reported_model() {
     let fx = Fixture::new();
     let _ = fx.finish(Some("claude-haiku-4-5"), None);
     let result = fx.last_result.lock().unwrap().clone().unwrap();
-    assert_eq!(result["model_resolved"], "claude-haiku-4-5", "{result}");
-    assert!(result["model_reported"].is_null(), "{result}");
+    assert_eq!(result["model_resolved"], "claude-haiku-4-5");
+    assert!(
+        result["model_reported"].is_null(),
+        "{}",
+        result["model_reported"]
+    );
 }
 
 #[test]
@@ -1299,7 +1385,7 @@ fn finish_has_no_actual_model_when_the_model_is_a_placeholder() {
         .unwrap();
     let (rec, finish) = fx.finish_on("cursor-work", None, None);
     assert_actual_only_when_reported(&rec, &finish, "unresolved");
-    assert_eq!(rec.model, "unknown", "{finish}");
+    assert_eq!(rec.model, "unknown");
 }
 
 #[test]
@@ -1307,8 +1393,12 @@ fn finish_never_copies_the_requested_model_into_the_actual_model() {
     let fx = Fixture::new();
     for reported in [None, Some(""), Some("   ")] {
         let (_, finish) = fx.finish(Some("claude-sonnet-4-5"), reported);
-        assert_eq!(finish["model"], "claude-sonnet-4-5", "{finish}");
-        assert!(finish.get("actualModel").is_none(), "{finish}");
+        assert_eq!(finish["model"], "claude-sonnet-4-5");
+        assert!(
+            finish.get("actualModel").is_none(),
+            "{:?}",
+            finish.get("actualModel")
+        );
     }
 }
 
@@ -1330,8 +1420,12 @@ fn unreported_usage_is_not_zero_and_the_account_default_is_resolved() {
     let result = fx.run("implementer", None);
     // The tool reported no model: the result and the role event name the resolved model and
     // no reported one.
-    assert_eq!(result["model_resolved"], "sonnet", "{result}");
-    assert!(result["model_reported"].is_null(), "{result}");
+    assert_eq!(result["model_resolved"], "sonnet");
+    assert!(
+        result["model_reported"].is_null(),
+        "{}",
+        result["model_reported"]
+    );
     let resolved = fx
         .events
         .lock()
@@ -1342,7 +1436,11 @@ fn unreported_usage_is_not_zero_and_the_account_default_is_resolved() {
         .map(|e| e.payload.clone())
         .unwrap();
     assert_eq!(resolved["resolvedModel"], "sonnet", "{resolved}");
-    assert!(resolved["actualModel"].is_null(), "{resolved}");
+    assert!(
+        resolved["actualModel"].is_null(),
+        "{}",
+        resolved["actualModel"]
+    );
     let rec = fx.records().pop().unwrap();
     assert!(!rec.model.is_empty(), "the model is never empty");
     // Unreported model stays "unknown" as the actual model identity; the separate pricing hint
@@ -1569,8 +1667,16 @@ fn a_step_turn_records_its_place_and_real_role_and_a_plain_turn_adds_nothing() {
     assert_eq!(resolved["role"], "architect");
     assert_eq!(resolved["brainRole"], "planner");
     assert_eq!(resolved["stage"], "assess");
-    assert!(resolved.get("routingRole").is_none(), "{resolved}");
-    assert!(resolved.get("workRole").is_none(), "{resolved}");
+    assert!(
+        resolved.get("routingRole").is_none(),
+        "{:?}",
+        resolved.get("routingRole")
+    );
+    assert!(
+        resolved.get("workRole").is_none(),
+        "{:?}",
+        resolved.get("workRole")
+    );
 
     // A plain turn: the record carries the owner's role (`chat`) and leaves trace fields out.
     fx.run("orc", Some("run-1"));
@@ -1629,7 +1735,7 @@ fn ambiguous_multi_model_turn_records_unknown_and_keeps_launched_model_separate(
         tool_activity: false,
     });
     let res = fx.run("planner", Some("run-ambig"));
-    assert!(res["model_reported"].is_null(), "{res}");
+    assert!(res["model_reported"].is_null(), "{}", res["model_reported"]);
     let rec = fx.records().pop().unwrap();
     assert_eq!(rec.model, "unknown");
     assert_eq!(
@@ -1790,7 +1896,7 @@ fn unreported_model_and_launch_only_opus_stay_unknown_with_estimated_cost() {
             "model": {"instance_id": "claude-work", "model": "opus"},
         })))
         .unwrap();
-    assert!(res["model_reported"].is_null(), "{res}");
+    assert!(res["model_reported"].is_null(), "{}", res["model_reported"]);
     let rec = fx.records().pop().unwrap();
     assert_eq!(rec.model, "unknown");
     assert_eq!(rec.model_source, ModelSource::Unresolved);

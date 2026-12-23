@@ -37,6 +37,10 @@ export interface TurnTotals {
   costKnownTurns: number;
   /** Turns that resumed a session whose earlier totals were lost: their cost is unknown. */
   sessionBaselineUnknownTurns: number;
+  /** Turns whose cost includes an earlier interrupted turn of their session (maybe another run's). */
+  includesInterruptedTurns: number;
+  /** Turns answered under a new session: their cost is an estimate from their tokens. */
+  sessionChangedTurns: number;
   unpricedModels: string[];
   durationMs: number;
   priceTableVersions: string[];
@@ -90,6 +94,8 @@ function totals(raw: unknown): TurnTotals {
     incompletePricingTurns: n(o["incomplete_pricing_turns"]),
     costKnownTurns,
     sessionBaselineUnknownTurns: n(o["session_baseline_unknown_turns"]),
+    includesInterruptedTurns: n(o["includes_interrupted_turns"]),
+    sessionChangedTurns: n(o["session_changed_turns"]),
     unpricedModels: arr(o["unpriced_models"]).filter((v): v is string => typeof v === "string"),
     durationMs: n(o["duration_ms"]),
     priceTableVersions: arr(o["price_table_versions"]).filter((v): v is string => typeof v === "string"),
@@ -111,6 +117,11 @@ export function normalizeTotals(raw: unknown): TotalsResult {
 /** True when the row has turns and none of them has a known cost. */
 export function costAllUnknown(t: TurnTotals): boolean {
   return t.turns > 0 && t.costKnownTurns === 0;
+}
+
+/** True when some, not all, of the row's turns lack a known cost or a full price. */
+export function costIncomplete(t: TurnTotals): boolean {
+  return !costAllUnknown(t) && (t.incompletePricingTurns > 0 || t.priceUnknownTurns > 0 || (t.turns > 0 && t.costKnownTurns < t.turns));
 }
 
 /** The row's cost, never `$0.00` for turns whose cost is unknown: `"unknown"` when none has a
