@@ -149,6 +149,10 @@ impl ChatModel for FlowAwareHarnessChat {
     }
 }
 
+/// How long [`Harness::wait_for_events`] waits for the events it needs.
+#[allow(dead_code)]
+pub const EVENT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub struct Harness {
     pub tmp: tempfile::TempDir,
     pub base: PathBuf,
@@ -295,15 +299,29 @@ impl Harness {
             .collect()
     }
 
-    /// Waits, without a timer, until the recorded events satisfy `done`; returns its value.
+    /// Waits until the recorded events satisfy `done`; returns its value. Woken by each new
+    /// event; gives up after [`EVENT_WAIT`] with the events recorded so far, so a wait that is
+    /// never met fails and says where it stood instead of hanging the run.
     #[allow(dead_code)]
     pub fn wait_for_events<T>(&self, done: impl Fn(&[WorkflowEvent]) -> Option<T>) -> T {
+        let give_up = std::time::Instant::now() + EVENT_WAIT;
         let mut events = self.events.lock().unwrap();
         loop {
             if let Some(found) = done(&events) {
                 return found;
             }
-            events = self.events_changed.wait(events).unwrap();
+            let left = give_up.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                let seen: Vec<String> = events
+                    .iter()
+                    .map(|e| match e.payload["outcome"].as_str() {
+                        Some(outcome) => format!("{} ({outcome})", e.event_type),
+                        None => e.event_type.clone(),
+                    })
+                    .collect();
+                panic!("the awaited events never came within {EVENT_WAIT:?}; recorded: {seen:#?}");
+            }
+            events = self.events_changed.wait_timeout(events, left).unwrap().0;
         }
     }
 

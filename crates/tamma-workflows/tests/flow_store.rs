@@ -962,3 +962,72 @@ fn a_cycle_between_two_flows_from_the_signed_store_is_refused() {
         );
     }
 }
+
+/// `min_desktop` sits on the version entry beside `requires` (not inside it). The store picks
+/// the newest listed version whose `min_desktop` is at or below the app's version, falling back
+/// to `active` when no version fits; an entry without `min_desktop` counts as fitting only if it
+/// is `active`.
+#[test]
+fn min_desktop_picks_newest_fitting_version_and_falls_back_to_active() {
+    use tamma_workflows::shared_flows::FlowVersion;
+
+    let ver = |s: &str| FlowVersion::try_from(s.to_owned()).unwrap();
+
+    let mut p = Publisher::new();
+    // Active stays at 1.0.0 (no `min_desktop`) for 0.1.69; 2.0.0 targets 0.1.70; 2.1.0 targets
+    // 0.1.71; 3.0.0 is staged without `min_desktop` and is NOT active, so it must never be picked.
+    p.add(ONE, "1.0.0", &flow(ONE, "1.0.0"), json!({"engine": ">=1"}));
+    p.add(ONE, "2.0.0", &flow(ONE, "2.0.0"), json!({"engine": ">=1"}));
+    p.add(ONE, "2.1.0", &flow(ONE, "2.1.0"), json!({"engine": ">=1"}));
+    p.add(ONE, "3.0.0", &flow(ONE, "3.0.0"), json!({"engine": ">=1"}));
+    p.payload["flows"][ONE]["active"] = json!("1.0.0");
+    p.payload["flows"][ONE]["versions"]["2.0.0"]["min_desktop"] = json!("0.1.70");
+    p.payload["flows"][ONE]["versions"]["2.1.0"]["min_desktop"] = json!("0.1.71");
+
+    // 0.1.69: neither 2.0.0 nor 2.1.0 fits, and 3.0.0 has no min_desktop and isn't active -> 1.0.0
+    let root69 = tempfile::tempdir().unwrap();
+    let mut store69 = open(root69.path(), &p).with_app_version(ver("0.1.69"));
+    store69.take_index(&p.index(), None).unwrap();
+    let chosen69 = fetch(&store69, &p);
+    assert_eq!(versions(&chosen69), vec![format!("{ONE}@1.0.0")]);
+
+    // 0.1.70: 2.0.0 fits, 2.1.0 does not, 3.0.0 has no min_desktop and isn't active -> 2.0.0
+    let root70 = tempfile::tempdir().unwrap();
+    let mut store70 = open(root70.path(), &p).with_app_version(ver("0.1.70"));
+    store70.take_index(&p.index(), None).unwrap();
+    let chosen70 = fetch(&store70, &p);
+    assert_eq!(versions(&chosen70), vec![format!("{ONE}@2.0.0")]);
+
+    // 0.1.71: 2.1.0 is the newest fitting version -> 2.1.0
+    let root71 = tempfile::tempdir().unwrap();
+    let mut store71 = open(root71.path(), &p).with_app_version(ver("0.1.71"));
+    store71.take_index(&p.index(), None).unwrap();
+    let chosen71 = fetch(&store71, &p);
+    assert_eq!(versions(&chosen71), vec![format!("{ONE}@2.1.0")]);
+}
+
+/// A malformed `min_desktop` entry is skipped cleanly instead of failing the whole flow.
+#[test]
+fn malformed_min_desktop_is_skipped_and_falls_back_to_active() {
+    use tamma_workflows::shared_flows::FlowVersion;
+
+    let mut p = Publisher::new();
+    p.add(ONE, "1.0.0", &flow(ONE, "1.0.0"), json!({"engine": ">=1"}));
+    p.add(ONE, "2.0.0", &flow(ONE, "2.0.0"), json!({"engine": ">=1"}));
+    p.payload["flows"][ONE]["active"] = json!("1.0.0");
+    p.payload["flows"][ONE]["versions"]["2.0.0"]["min_desktop"] = json!("not-a-semver");
+
+    let root = tempfile::tempdir().unwrap();
+    let mut store =
+        open(root.path(), &p).with_app_version(FlowVersion::try_from("0.1.70".to_owned()).unwrap());
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    assert_eq!(versions(&chosen), vec![format!("{ONE}@1.0.0")]);
+    assert!(
+        chosen.skipped.iter().any(|s| s.id == ONE
+            && s.version.to_string() == "2.0.0"
+            && s.reason.contains("min_desktop")),
+        "{:?}",
+        chosen.skipped
+    );
+}

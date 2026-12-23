@@ -1361,6 +1361,8 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.guide.entitlement": "يتطلب هذا Tamma AI. فعّل Tamma AI (بخطة تشمله). ومن دونه يواصل Tamma تشغيل كل شيء على هذا الحاسوب.",
   "tammaAi.guide.retired": "أُحيل هذا الإصدار من مسار العمل إلى التقاعد. أعد محاولة الطلب لاستخدام الإصدار الحالي.",
   "tammaAi.guide.notAvailable": "هذا المسار غير متاح بعد.",
+  "tammaAi.guide.updateRequired": "يحتاج Tamma إلى تحديث لتشغيل مسار العمل هذا. حدّث Tamma ثم أعد المحاولة.",
+  "tammaAi.guide.updateButton": "تحديث Tamma",
   "tammaAi.guide.cell": "Tamma AI غير متاح مؤقتًا. يمكن متابعة العمل عند عودة الخدمة.",
   "tammaAi.guide.signin": "سجّل الدخول مجددًا (Tamma AI ← تسجيل الدخول، أو tamma ai login) ثم أعد المحاولة.",
   "tammaAi.guide.device": "اربط هذا الحاسوب قبل بدء مسار عمل في Tamma AI.",
