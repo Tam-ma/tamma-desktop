@@ -2333,7 +2333,13 @@ fn a_clock_set_back_neither_freezes_the_reading_nor_stretches_the_wait() {
     let h = Harness::new();
     let wf = open(&h);
     let machine = Machine::new(low_memory());
-    gate(&wf, machine.clone(), flows());
+    // Memory that cannot be read counts as over, so a read the clock leaves unfinished still
+    // holds the step and it waits its time out (the sample flow proceeds on it: #1082).
+    gate(
+        &wf,
+        machine.clone(),
+        judge_with(|p| p["on_unknown"]["memory"] = json!("hold")),
+    );
     let (ended, done) = channel();
     {
         let wf = wf.clone();
@@ -2343,6 +2349,9 @@ fn a_clock_set_back_neither_freezes_the_reading_nor_stretches_the_wait() {
     }
     wait_for(&h, "held");
     let reads = machine.on_read();
+    // The read after the clock goes back is still going when the clock moves on (#1082): the
+    // ordering a busy runner can give, made certain here, so the read ends unread.
+    let read_held = machine.hang();
     later(&h, &wf, -60_000);
     assert!(
         reads.recv_timeout(STUCK).is_ok(),
@@ -2350,12 +2359,15 @@ fn a_clock_set_back_neither_freezes_the_reading_nor_stretches_the_wait() {
     );
     // The flow's whole wait from here, not the minute the clock went back on top of it.
     later(&h, &wf, WAIT);
+    let ended = done.recv_timeout(STUCK);
+    drop(read_held);
     assert!(
-        done.recv_timeout(STUCK).is_ok(),
+        ended.is_ok_and(|r| r.is_ok()),
         "the wait was stretched by the clock going back"
     );
     let out = wait_for(&h, "waited_out");
     assert_eq!(out["over"], json!(["memory"]));
+    assert_eq!(out["waitedMs"], json!(WAIT), "{out}");
 }
 
 /// #966 delta review: the `load.read` step clamps what its flow asks, as the gate does: a flow
