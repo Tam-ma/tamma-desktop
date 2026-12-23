@@ -268,6 +268,25 @@ where = ["in"]
 double_dash = "forbidden"
 examples = { match = ["true"] }
 
+# `set -e`, `set -euo pipefail` and the like at the top of a script: they change only when the
+# shell stops and what it prints, never what runs, what it reads or where (no `set --`, no
+# `-a`/`-f`/`-o posix`; a `+` form is not read). A bare `set` prints every variable, secrets
+# included, so one option is required.
+[[form]]
+id = "set.shell_options"
+command = "set"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+double_dash = "forbidden"
+options = [
+  { names = ["-e", "-u", "-x", "-E"], arity = "flag" },
+  { names = ["-o"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["errexit", "nounset", "pipefail", "xtrace", "errtrace"] }, cluster_tail = true },
+]
+required_any_option = ["-e", "-u", "-x", "-E", "-o"]
+examples = { match = ["set -e", "set -eu", "set -euo pipefail", "set -o pipefail", "set -x"], not_match = ["set -- a b", "set -a", "set -f", "set -o posix", "set x", "set"] }
+
 [[form]]
 id = "false.noop"
 command = "false"
