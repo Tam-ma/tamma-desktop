@@ -8,10 +8,11 @@
 //! 1. the project layer: Tamma's own per-project override (runtime config rows in Tamma's
 //!    state, keyed by project, written by Desktop);
 //! 2. the user layer (`~/.tamma/templates/prompts/roles/<role>/<action>.md`);
-//! 3. the cached R2 store prompt (`prompts/<role>/<action>.md`, verified by sha256);
+//! 3. the cached R2 store prompt (the file the signed index names, verified by sha256);
 //! 4. the role's `_system` prompt (through the same three layers);
-//! 5. otherwise a loud error (no built-in vendored fallback; if offline with no cached store,
-//!    tells the person to connect to the internet once).
+//! 5. otherwise a loud error (no built-in vendored fallback). It says why: the store was never
+//!    downloaded (go online once), this app refused some of its prompt entries (an update may
+//!    be needed), some of its files are still downloading, or the store has no such prompt.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -128,6 +129,34 @@ pub struct Layers {
     pub user: BTreeMap<String, String>,
     /// Verified prompts downloaded from the R2 store (empty until downloaded; no vendored fallback).
     pub builtin: BTreeMap<String, String>,
+    /// What the store's signed index gave, so a missing prompt is explained truthfully.
+    pub store: StoreStatus,
+}
+
+/// What the R2 store's signed index gave this app, beside the prompts in [`Layers::builtin`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreStatus {
+    /// A signed index is here.
+    pub downloaded: bool,
+    /// How many prompt entries the index lists.
+    pub listed: usize,
+    /// How many of them this app refused.
+    pub refused: usize,
+    /// How many of them are listed but their files are not downloaded yet.
+    pub downloading: usize,
+}
+
+/// Why no layer answered, as the person is told it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreState {
+    /// Nothing from the store is here: it was never downloaded.
+    NotDownloaded,
+    /// The index is here, and this app refused `refused` of its `listed` prompt entries.
+    Refused { refused: usize, listed: usize },
+    /// The index is here, and `missing` of its prompt files are not downloaded yet.
+    Downloading { missing: usize },
+    /// The store's prompts are here; none answers this.
+    Loaded,
 }
 
 fn body_of(v: &Value) -> Option<String> {
@@ -182,6 +211,34 @@ impl Layers {
             project,
             user,
             builtin,
+            store: StoreStatus::default(),
+        }
+    }
+
+    /// These layers, with what the store's index gave.
+    pub fn with_store(mut self, store: StoreStatus) -> Self {
+        self.store = store;
+        self
+    }
+
+    /// Why the store layer may lack a prompt. Refused entries come first: they are why a store
+    /// that downloaded has nothing to answer with, and "go online" would send the person the
+    /// wrong way.
+    pub fn store_state(&self) -> StoreState {
+        let s = self.store;
+        if s.refused > 0 {
+            StoreState::Refused {
+                refused: s.refused,
+                listed: s.listed,
+            }
+        } else if !s.downloaded && self.builtin.is_empty() {
+            StoreState::NotDownloaded
+        } else if s.downloading > 0 {
+            StoreState::Downloading {
+                missing: s.downloading,
+            }
+        } else {
+            StoreState::Loaded
         }
     }
 
@@ -283,7 +340,7 @@ pub enum PromptError {
     NotFound {
         role: String,
         action: String,
-        store_empty: bool,
+        store: StoreState,
     },
     /// The prompt that answered does not render (malformed `{{…}}`).
     Template { key: String, message: String },
@@ -295,7 +352,7 @@ impl std::fmt::Display for PromptError {
             PromptError::NotFound {
                 role,
                 action,
-                store_empty: true,
+                store: StoreState::NotDownloaded,
             } => write!(
                 f,
                 "no prompt for role `{role}` action `{action}`: Tamma's prompt store has not been downloaded yet; go online once so Tamma can download its prompts"
@@ -303,7 +360,23 @@ impl std::fmt::Display for PromptError {
             PromptError::NotFound {
                 role,
                 action,
-                store_empty: false,
+                store: StoreState::Refused { refused, listed },
+            } => write!(
+                f,
+                "no prompt for role `{role}` action `{action}`: Tamma downloaded its prompt store, but this version of Tamma could not use {refused} of its {listed} prompts (Tamma's log names them). If there's an update for Tamma, please install it"
+            ),
+            PromptError::NotFound {
+                role,
+                action,
+                store: StoreState::Downloading { missing },
+            } => write!(
+                f,
+                "no prompt for role `{role}` action `{action}`: {missing} of the prompt store's prompts have not been downloaded yet; Tamma keeps trying, and needs this computer online once to finish"
+            ),
+            PromptError::NotFound {
+                role,
+                action,
+                store: StoreState::Loaded,
             } => write!(
                 f,
                 "no prompt for role `{role}` action `{action}`: neither this project's override, your prompts, the prompt store action nor the role's _system prompt has one"
@@ -319,11 +392,11 @@ impl std::error::Error for PromptError {}
 
 /// Resolves a role+action prompt through the Tamma-owned layers. `role` may be a Desktop role.
 pub fn resolve(l: &Layers, role: &str, action: &str) -> Result<RolePrompt, PromptError> {
-    let store_empty = l.builtin.is_empty();
+    let store = l.store_state();
     let not_found = || PromptError::NotFound {
         role: role.to_owned(),
         action: action.to_owned(),
-        store_empty,
+        store,
     };
     let wire = wire_role(role).ok_or_else(not_found)?;
     if !valid_name(action) {

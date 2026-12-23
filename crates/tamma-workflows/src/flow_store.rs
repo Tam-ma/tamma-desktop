@@ -10,6 +10,7 @@
 //! index.etag.json              its ETag, with the sha256 of the index it belongs to
 //! trusted.json                 the highest seq ever trusted, and that payload's sha256
 //! flows/<id>/<version>.json    the versions in use
+//! prompts/<role>/<action>/<sha256>.md   the prompt texts in use, named as the index names them
 //! ```
 //!
 //! Trusting an index writes `trusted.json` first, so a crash between the two writes leaves an
@@ -164,6 +165,62 @@ pub struct StoredPrompt {
     pub raw: String,
 }
 
+/// Why one prompt entry of the index was not taken. Safe to log: a code, never what was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptRefusal {
+    /// The key is not `<role>/<action>` with plain names.
+    Key,
+    /// `sha256` is not 64 lowercase hex digits.
+    Sha256,
+    /// `size` is missing, 0 or above [`MAX_PROMPT_BYTES`].
+    Size,
+    /// `path` is neither `prompts/<role>/<action>/<sha256>.md` nor `prompts/<role>/<action>.md`
+    /// for this entry's key and `sha256`.
+    Path,
+    /// `prompts` is there but is not an object; no entry of it was read.
+    NotAnObject,
+}
+
+impl PromptRefusal {
+    /// The code a log line carries.
+    pub fn code(self) -> &'static str {
+        match self {
+            PromptRefusal::Key => "key_not_role_action",
+            PromptRefusal::Sha256 => "sha256_not_hex",
+            PromptRefusal::Size => "size_out_of_range",
+            PromptRefusal::Path => "path_not_for_key_and_sha256",
+            PromptRefusal::NotAnObject => "prompts_not_an_object",
+        }
+    }
+}
+
+/// A prompt entry of the index this app did not take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedPrompt {
+    /// The entry's key as the index has it (`*` when `prompts` is not an object).
+    pub key: String,
+    pub reason: PromptRefusal,
+}
+
+/// The longest part of a refused key a log line shows.
+const MAX_LOGGED_KEY_CHARS: usize = 130;
+
+/// Logs each prompt entry in `each`, by key and reason code, then one line with how many of the
+/// index's `listed` prompt entries were refused in all. Never the prompt text or a file's bytes.
+pub fn log_refused_prompts(each: &[&RefusedPrompt], refused: usize, listed: usize) {
+    for r in each {
+        let key: String = r.key.chars().take(MAX_LOGGED_KEY_CHARS).collect();
+        tracing::warn!(prompt = %key.escape_debug(), reason = r.reason.code(), "a prompt entry of the flow index was refused");
+    }
+    if refused > 0 {
+        tracing::warn!(
+            refused,
+            listed,
+            "prompt entries of the flow index were refused; a stage that needs one cannot start"
+        );
+    }
+}
+
 /// All verified prompts currently available from the R2 store.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadedPrompts {
@@ -175,6 +232,10 @@ pub struct LoadedPrompts {
     pub no_index: bool,
     /// The index `seq` these prompts came from (for pinning per run).
     pub seq: Option<u64>,
+    /// How many prompt entries the index lists, refused ones included.
+    pub listed: usize,
+    /// How many of them this app refused ([`Chosen::refused_prompts`] says which and why).
+    pub refused: usize,
 }
 
 impl LoadedPrompts {
@@ -274,6 +335,7 @@ struct Index {
     payload_sha256: String,
     flows: BTreeMap<String, Option<Entry>>,
     prompts: BTreeMap<String, ListedPrompt>,
+    refused_prompts: Vec<RefusedPrompt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,14 +391,22 @@ pub struct Chosen {
     pub wanted_prompts: Vec<WantedPrompt>,
     /// Relative paths of prompt files in use (protected from pruning).
     used_prompts: BTreeSet<String>,
+    /// The index's prompt entries this app did not take.
+    pub refused_prompts: Vec<RefusedPrompt>,
 }
 
 fn version_path(id: &str, version: FlowVersion) -> String {
     format!("flows/{id}/{version}.json")
 }
 
-fn prompt_path(role: &str, action: &str) -> String {
+/// The path of an older index's prompt entry: one object per prompt.
+fn flat_prompt_path(role: &str, action: &str) -> String {
     format!("prompts/{role}/{action}.md")
+}
+
+/// The path STORE.md names: one object per text of a prompt, named by its sha256.
+fn hashed_prompt_path(role: &str, action: &str, sha256: &str) -> String {
+    format!("prompts/{role}/{action}/{sha256}.md")
 }
 
 fn is_valid_prompt_ident(s: &str) -> bool {
@@ -509,6 +579,9 @@ impl FlowStore {
             return out;
         };
         out.prompts.seq = Some(index.seq);
+        out.prompts.listed = index.prompts.len() + index.refused_prompts.len();
+        out.prompts.refused = index.refused_prompts.len();
+        out.refused_prompts = index.refused_prompts.clone();
         for (id, entry) in &index.flows {
             match entry {
                 Some(entry) => self.choose_one(id, entry, &mut out),
@@ -668,18 +741,30 @@ impl FlowStore {
                 }
             }
         }
+        // `prompts/<role>/<action>.md` and `prompts/<role>/<action>/<sha256>.md`.
         for role_dir in entries(&self.dir.join("prompts")) {
             let role = role_dir.file_name().to_string_lossy().into_owned();
             for file in entries(&role_dir.path()) {
                 let name = file.file_name().to_string_lossy().into_owned();
                 let rel = format!("prompts/{role}/{name}");
-                if chosen.used_prompts.contains(&rel) {
-                    continue;
-                }
-                if let Err(e) = remove(&file.path()) {
-                    tracing::warn!(prompt = %rel, error = %e.kind(), "an unused prompt file was not deleted");
+                if file.file_type().is_ok_and(|t| t.is_dir()) {
+                    for text in entries(&file.path()) {
+                        let text_name = text.file_name().to_string_lossy().into_owned();
+                        self.prune_prompt(chosen, &format!("{rel}/{text_name}"), &text.path());
+                    }
+                } else {
+                    self.prune_prompt(chosen, &rel, &file.path());
                 }
             }
+        }
+    }
+
+    fn prune_prompt(&self, chosen: &Chosen, rel: &str, path: &Path) {
+        if chosen.used_prompts.contains(rel) {
+            return;
+        }
+        if let Err(e) = remove(path) {
+            tracing::warn!(prompt = %rel, error = %e.kind(), "an unused prompt file was not deleted");
         }
     }
 
@@ -725,12 +810,27 @@ impl FlowStore {
             return Err(Refused::NotAnIndex);
         };
         let mut prompts = BTreeMap::new();
-        if let Some(raw_prompts) = doc.get("prompts").and_then(Value::as_object) {
-            for (key, p) in raw_prompts {
-                if let Some(listed) = prompt_entry(key, p) {
-                    prompts.insert(key.clone(), listed);
+        let mut refused_prompts = Vec::new();
+        match doc.get("prompts") {
+            // STORE.md: a reader takes a missing one as empty.
+            None | Some(Value::Null) => {}
+            Some(Value::Object(raw_prompts)) => {
+                for (key, p) in raw_prompts {
+                    match prompt_entry(key, p) {
+                        Ok(listed) => {
+                            prompts.insert(key.clone(), listed);
+                        }
+                        Err(reason) => refused_prompts.push(RefusedPrompt {
+                            key: key.clone(),
+                            reason,
+                        }),
+                    }
                 }
             }
+            Some(_) => refused_prompts.push(RefusedPrompt {
+                key: "*".into(),
+                reason: PromptRefusal::NotAnObject,
+            }),
         }
         Ok(Index {
             seq,
@@ -740,6 +840,7 @@ impl FlowStore {
                 .map(|(id, e)| (id.clone(), entry(id, e)))
                 .collect(),
             prompts,
+            refused_prompts,
         })
     }
 }
@@ -899,29 +1000,34 @@ fn entry(id: &str, e: &Value) -> Option<Entry> {
         .then_some(Entry { active, versions })
 }
 
-/// One prompt's entry in the signed index (`prompts["<role>/<action>"]`), or `None` if malformed.
-fn prompt_entry(key: &str, p: &Value) -> Option<ListedPrompt> {
-    let (role, action) = key.split_once('/')?;
+/// One prompt's entry in the signed index (`prompts["<role>/<action>"]`), or why it is refused.
+/// The path is never joined as given: it must be one this function builds from the key and
+/// `sha256`, the hashed form STORE.md names or the flat form of older indexes.
+fn prompt_entry(key: &str, p: &Value) -> Result<ListedPrompt, PromptRefusal> {
+    let (role, action) = key.split_once('/').ok_or(PromptRefusal::Key)?;
     if action.contains('/') || !is_valid_prompt_ident(role) || !is_valid_prompt_ident(action) {
-        return None;
+        return Err(PromptRefusal::Key);
     }
-    let expected_path = prompt_path(role, action);
-    let path = p["path"].as_str()?;
-    if path != expected_path {
-        return None;
-    }
-    let sha256 = p["sha256"].as_str()?;
+    let sha256 = p["sha256"].as_str().ok_or(PromptRefusal::Sha256)?;
     if sha256.len() != 64
         || !sha256
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
-        return None;
+        return Err(PromptRefusal::Sha256);
     }
-    let size = p["size"].as_u64()?;
+    let size = p["size"].as_u64().ok_or(PromptRefusal::Size)?;
     if size == 0 || size > MAX_PROMPT_BYTES as u64 {
-        return None;
+        return Err(PromptRefusal::Size);
     }
+    let given = p["path"].as_str().ok_or(PromptRefusal::Path)?;
+    let path = [
+        hashed_prompt_path(role, action, sha256),
+        flat_prompt_path(role, action),
+    ]
+    .into_iter()
+    .find(|built| built == given)
+    .ok_or(PromptRefusal::Path)?;
     let version = p.get("version").and_then(Value::as_u64);
     let variables = p
         .get("variables")
@@ -933,10 +1039,10 @@ fn prompt_entry(key: &str, p: &Value) -> Option<ListedPrompt> {
                 .collect()
         })
         .unwrap_or_default();
-    Some(ListedPrompt {
+    Ok(ListedPrompt {
         role: role.to_owned(),
         action: action.to_owned(),
-        path: expected_path,
+        path,
         sha256: sha256.to_owned(),
         size,
         version,

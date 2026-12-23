@@ -40,6 +40,8 @@ fn seed_tester_prompts(threads: &Threads) {
         downloading: Default::default(),
         no_index: false,
         seq: Some(1),
+        listed: 0,
+        refused: 0,
     });
 }
 

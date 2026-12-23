@@ -80,20 +80,24 @@ fn known(layers: &role_prompts::Layers, role: &str, action: &str) -> Result<()> 
             || layers.user.contains_key(&k)
             || layers.project.contains_key(&k));
     if ok {
-        Ok(())
-    } else if layers.builtin.is_empty() {
-        Err(ThreadsError::invalid_coded(
-            codes::PROMPT_UNKNOWN,
-            format!(
-                "unknown prompt `{role}/{action}` (prompts have not been downloaded yet; go online once)"
-            ),
-        ))
-    } else {
-        Err(ThreadsError::invalid_coded(
-            codes::PROMPT_UNKNOWN,
-            format!("unknown prompt `{role}/{action}`"),
-        ))
+        return Ok(());
     }
+    let why = match layers.store_state() {
+        role_prompts::StoreState::NotDownloaded => {
+            " (prompts have not been downloaded yet; go online once)".to_owned()
+        }
+        role_prompts::StoreState::Refused { refused, listed } => format!(
+            " (Tamma downloaded its prompt store, but this version of Tamma could not use {refused} of its {listed} prompts)"
+        ),
+        role_prompts::StoreState::Downloading { missing } => {
+            format!(" ({missing} of the prompt store's prompts have not been downloaded yet)")
+        }
+        role_prompts::StoreState::Loaded => String::new(),
+    };
+    Err(ThreadsError::invalid_coded(
+        codes::PROMPT_UNKNOWN,
+        format!("unknown prompt `{role}/{action}`{why}"),
+    ))
 }
 
 /// Refuses a symlink anywhere along `rel` below the user layer `root`.
@@ -158,12 +162,19 @@ impl Threads {
             Some(repo) => self.inputs(Some(repo))?.runtime,
             None => Vec::new(),
         };
-        let store = self.store_prompts().to_role_map();
+        let loaded = self.store_prompts();
+        let store = role_prompts::StoreStatus {
+            downloaded: !loaded.no_index && loaded.seq.is_some(),
+            listed: loaded.listed,
+            refused: loaded.refused,
+            downloading: loaded.downloading.len(),
+        };
         Ok(role_prompts::Layers::load(
             self.cfg.global_dir.as_deref(),
             &runtime,
-            store,
-        ))
+            loaded.to_role_map(),
+        )
+        .with_store(store))
     }
 
     /// Looks up a local project or user override (project → user only; never falls back to the

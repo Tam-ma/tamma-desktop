@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use common::{err_code, ok, Fx};
 use serde_json::{json, Value};
-use tamma_threads::config::role_prompts::{Layers, PromptError, Source};
+use tamma_threads::config::role_prompts::{Layers, PromptError, Source, StoreState, StoreStatus};
 use tamma_threads::config::{self, role_prompts, Inputs};
 use tamma_workflows::flow_store::{LoadedPrompts, StoredPrompt};
 use tamma_workflows::role_prompts::{stage_prompt, STAGE_PROMPTS};
@@ -117,6 +117,8 @@ fn sample_loaded_prompts() -> LoadedPrompts {
         downloading: Default::default(),
         no_index: false,
         seq: Some(42),
+        listed: SAMPLE_STORE_PROMPTS.len(),
+        refused: 0,
     }
 }
 
@@ -152,7 +154,7 @@ fn empty_offline_store_fails_loudly_without_vendored_fallback() {
     assert!(matches!(
         err,
         PromptError::NotFound {
-            store_empty: true,
+            store: StoreState::NotDownloaded,
             ..
         }
     ));
@@ -168,6 +170,85 @@ fn empty_offline_store_fails_loudly_without_vendored_fallback() {
         .unwrap_err();
     assert_eq!(rpc_err.stable_code(), Some("PROMPT.NOT_FOUND"));
     assert!(rpc_err.message.contains("go online once"));
+}
+
+/// The 0.1.70 failure: the signed index downloaded, this app refused all its prompt entries,
+/// and the person was told to go online. Only a failed download says that.
+#[test]
+fn a_downloaded_store_whose_prompts_were_refused_says_so_and_not_go_online() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    t.set_store_prompts(LoadedPrompts {
+        seq: Some(96),
+        listed: 403,
+        refused: 403,
+        ..LoadedPrompts::default()
+    });
+    let err = t.role_prompt(None, "architect", "plan-work").unwrap_err();
+    assert_eq!(err.stable_code(), Some("PROMPT.NOT_FOUND"));
+    assert!(!err.message.contains("go online"), "{}", err.message);
+    assert!(
+        err.message.contains("could not use 403 of its 403 prompts"),
+        "{}",
+        err.message
+    );
+
+    // Settings' edit check says the same.
+    let layers = Layers::load(None, &[], BTreeMap::new()).with_store(StoreStatus {
+        downloaded: true,
+        listed: 403,
+        refused: 403,
+        downloading: 0,
+    });
+    assert_eq!(
+        layers.store_state(),
+        StoreState::Refused {
+            refused: 403,
+            listed: 403
+        }
+    );
+}
+
+#[test]
+fn only_a_failed_download_says_go_online() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    // No index downloaded: go online.
+    t.set_store_prompts(LoadedPrompts {
+        no_index: true,
+        ..LoadedPrompts::default()
+    });
+    let err = t.role_prompt(None, "architect", "plan-work").unwrap_err();
+    assert!(err.message.contains("go online once"), "{}", err.message);
+
+    // The index is here; its prompt files did not download: says how many, still needs online.
+    t.set_store_prompts(LoadedPrompts {
+        seq: Some(96),
+        listed: 2,
+        downloading: [
+            "architect/plan-work".to_owned(),
+            "architect/_system".to_owned(),
+        ]
+        .into(),
+        ..LoadedPrompts::default()
+    });
+    let err = t.role_prompt(None, "architect", "plan-work").unwrap_err();
+    assert!(
+        err.message
+            .contains("2 of the prompt store's prompts have not been downloaded yet"),
+        "{}",
+        err.message
+    );
+    assert!(!err.message.contains("could not use"), "{}", err.message);
+
+    // Everything here; the store has no such prompt: neither hint.
+    t.set_store_prompts(sample_loaded_prompts());
+    let err = t.role_prompt(None, "nobody", "plan").unwrap_err();
+    assert!(
+        !err.message.contains("go online") && !err.message.contains("could not use"),
+        "{}",
+        err.message
+    );
 }
 
 #[test]
