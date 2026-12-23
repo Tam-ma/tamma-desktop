@@ -1,0 +1,21 @@
+name: Scratch Windows diagnosis (delete after)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/scratch-win-diag.yml'
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - run: cargo test --locked -p tammad --lib -- brain_exec::tests::out_of_time::a_command_whose_when_fact_fails_is_put_to_a_person_not_refused --nocapture
+        continue-on-error: true
+      - run: cargo test --locked -p tammad --lib -- brain_exec::tests::full_cycle_tools::a_pinned_check_on_a_15k_checkout --nocapture
+        continue-on-error: true

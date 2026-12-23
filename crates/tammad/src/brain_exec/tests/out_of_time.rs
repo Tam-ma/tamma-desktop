@@ -1318,6 +1318,20 @@ async fn a_command_whose_when_fact_fails_is_put_to_a_person_not_refused() {
         let step = with_budget(step(&w, &repo, Some(run.clone())), ALL_THE_TIME);
         let step = if writes { step } else { read_only(step) };
         let classified = step.policy.classify("", "", Some(&repo), &call);
+        eprintln!(
+            "DIAG case {i}: verbatim_repo={} primary={:?} part_ids={:?} in_scope={} reason={:?}",
+            repo.to_string_lossy().starts_with(r"\\?\"),
+            classified.request.action.primary,
+            classified.part_action_ids,
+            classified.in_scope,
+            classified.reason,
+        );
+        for p in &classified.request.action.parts {
+            eprintln!(
+                "DIAG part: action={} command={} reason={} level={}",
+                p.action_id, p.command, p.reason, p.level
+            );
+        }
         assert!(
             classified
                 .request
