@@ -65,6 +65,15 @@ no scratch folder, so the hub doesn't confine them; that predates this change. T
 folder. The Desktop host test that waited for such an ask (an `echo`) now asks for a change of
 user, which always reaches the person. The PR body has the line for the 0.1.71 release notes.
 
+Dropping the resume was not enough on its own. The hub still planned the handoff as if the
+session would be resumed, and then dropped that session: a turn's second step got strategy
+`none` and nothing of step 1, and after a switch back it got only the runs the session had
+missed. CI caught it in the daemon's failover test (`tammad/tests/providers.rs`), where every
+`provider.turn.run` names no folder. The plan now treats a folderless turn as having no session
+to resume, so it is handed every earlier run (`full`). Its session is not kept in the lineage
+either, so a later turn that has a folder never resumes a session whose folder is gone. The
+resume and delta handoff after a switch back are now checked in `quota_fallback` with a folder.
+
 ## Keep doing
 
 Look for the place that decides confinement before patching each caller. Replay the exact

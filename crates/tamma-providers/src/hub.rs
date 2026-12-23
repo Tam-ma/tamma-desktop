@@ -9432,7 +9432,8 @@ impl ProviderHub {
                 // both its folder and its scratch folder, so on a driver that wraps its commands
                 // in Tamma's sandbox, where a sandbox confines turns (not Windows), it is
                 // confined like any other turn, `TAMMA_SANDBOX_WRITE_ROOTS` included. It never
-                // resumes a native session. A folder that cannot be made refuses the turn; a
+                // resumes a native session, and is handed every earlier run of its work
+                // instead. A folder that cannot be made refuses the turn; a
                 // turn that then has no sandbox still refuses to start in the driver when write
                 // roots are set.
                 let folderless = cwd.is_none();
@@ -9538,11 +9539,16 @@ impl ProviderHub {
                 for run in &carried {
                     lineage.record_run(run.clone(), inst.credential_generation, None);
                 }
+                // A folderless turn runs in a new folder each attempt (a CLI finds a session by
+                // its folder), so it never resumes one, on any driver: it is planned as a turn
+                // with no session to resume, and is handed every run instead of only the runs a
+                // session it cannot reach has missed.
+                let native_resume = caps.native_resume && !folderless;
                 let mut handoff = lineage.plan(
                     uuid::Uuid::now_v7().to_string(),
                     inst.instance_id.as_str(),
                     inst.credential_generation,
-                    caps.native_resume && caps.handoff_injection,
+                    native_resume && caps.handoff_injection,
                     now,
                 );
                 let applied_switch = pending_here.filter(|pending| {
@@ -9604,7 +9610,7 @@ impl ProviderHub {
                     .to_owned();
                 let continued_native_thread = if !is_review(&spec)
                     && handoff.target_native_thread_id.is_none()
-                    && caps.native_resume
+                    && native_resume
                 {
                     spec.resume_session_if_same
                         .as_ref()
@@ -9627,13 +9633,10 @@ impl ProviderHub {
                         local_server,
                         &spec.input,
                     ),
-                    // A folderless turn is advisory and runs in a new folder each attempt (a
-                    // CLI finds a session by its folder): it never resumes one, on any driver.
                     native_thread_id: handoff
                         .target_native_thread_id
                         .clone()
-                        .or(continued_native_thread)
-                        .filter(|_| !folderless),
+                        .or(continued_native_thread),
                     handoff: handoff.has_prompt().then_some(handoff),
                     max_output_tokens: spec.max_output_tokens,
                     mcp_servers: spec.mcp_servers.clone(),
@@ -10186,7 +10189,9 @@ impl ProviderHub {
             ordinal: 0,
             instance_id: inst.instance_id.to_string(),
             model: d.selection.model.clone(),
-            native_thread_id: outcome.native_thread_id.clone(),
+            // A folderless turn's session lives in a folder removed when its attempt ends: no
+            // later turn of the work can resume it, so it is not kept as one to resume.
+            native_thread_id: outcome.native_thread_id.clone().filter(|_| !d.folderless),
             input: if spec.ephemeral {
                 String::new()
             } else {

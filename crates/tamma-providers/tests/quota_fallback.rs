@@ -2500,3 +2500,109 @@ fn a_second_account_of_the_same_tool_answers_the_chat_after_a_refusal() {
     assert_eq!(rig.turns("a"), 1);
     assert_eq!(rig.turns("b"), 1);
 }
+
+/// Five steps of one coder workflow: steps 1–2 on `a`, a weekly stop on `a` at step 3 moves it
+/// to `b` (steps 3–4), and once `a`'s reset passes step 5 is back on `a`. Each step is made by
+/// `turn`; the results come back in order.
+fn five_steps_with_a_switch_back(
+    rig: &Rig,
+    turn: impl Fn(&str) -> tamma_providers::hub::TurnSpec,
+) -> Vec<Value> {
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let mut results = Vec::new();
+    for step in 1..=5 {
+        if step == 3 {
+            rig.factory
+                .account("a")
+                .fail_next_turn(weekly_out(T0 + HOUR));
+        }
+        if step == 5 {
+            rig.clock.set(T0 + HOUR + 1);
+        }
+        let r = rig
+            .hub
+            .run_turn_streaming(turn(&format!("step {step}")), &exec)
+            .unwrap();
+        assert_eq!(r["status"], "completed", "step {step}: {r}");
+        let on = if (3..=4).contains(&step) { "b" } else { "a" };
+        assert_eq!(r["selected"]["instance_id"], on, "step {step}: {r}");
+        results.push(r);
+    }
+    results
+}
+
+#[test]
+fn in_its_folder_a_turn_resumes_its_session_and_is_handed_only_the_runs_it_missed() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    let r = five_steps_with_a_switch_back(&rig, |input| coder_turn("wf-back", &root, input));
+
+    let a = rig.factory.account("a").requests();
+    let thread = a[1]
+        .native_thread_id
+        .clone()
+        .expect("step 2 resumes step 1's session");
+    assert!(r[1]["handoff"].is_null(), "{}", r[1]);
+    assert_eq!(r[2]["handoff"]["strategy"], "full", "{}", r[2]);
+    assert_eq!(r[2]["handoff"]["covered_runs"], json!([1, 2]), "{}", r[2]);
+    // Back on `a`: its session already has steps 1–2, so it is handed only 3–4.
+    assert_eq!(r[4]["handoff"]["strategy"], "delta", "{}", r[4]);
+    assert_eq!(r[4]["handoff"]["covered_runs"], json!([3, 4]), "{}", r[4]);
+    let last = a.last().unwrap();
+    assert_eq!(last.native_thread_id.as_deref(), Some(thread.as_str()));
+    let summary = &last.handoff.as_ref().unwrap().summary;
+    assert!(
+        summary.contains("step 3") && summary.contains("step 4") && !summary.contains("step 2")
+    );
+}
+
+#[test]
+fn a_turn_with_no_folder_resumes_no_session_and_is_handed_every_run() {
+    let rig = Rig::new();
+    let r = five_steps_with_a_switch_back(&rig, |input| {
+        spec(json!({"workflow_id": "wf-back", "role": "coder", "input": input}))
+    });
+
+    // It runs in a new folder each attempt, so no session of `a` is ever resumed, and what
+    // that session saw is handed again instead of being lost.
+    let a = rig.factory.account("a").requests();
+    assert!(a.iter().all(|q| q.native_thread_id.is_none()), "{a:?}");
+    assert_eq!(r[1]["handoff"]["strategy"], "full", "{}", r[1]);
+    assert_eq!(r[1]["handoff"]["covered_runs"], json!([1]), "{}", r[1]);
+    assert_eq!(r[4]["handoff"]["strategy"], "full", "{}", r[4]);
+    assert_eq!(
+        r[4]["handoff"]["covered_runs"],
+        json!([1, 2, 3, 4]),
+        "{}",
+        r[4]
+    );
+    let summary = &a.last().unwrap().handoff.as_ref().unwrap().summary;
+    assert!(
+        (1..=4).all(|s| summary.contains(&format!("step {s}"))),
+        "{summary}"
+    );
+}
+
+#[test]
+fn a_turn_in_a_folder_never_resumes_a_session_a_turn_with_no_folder_started() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    rig.hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-mixed", "project_id": "project", "role": "coder", "input": "step 1"})),
+            &exec,
+        )
+        .unwrap();
+    // That session's folder is gone: the next step starts a session and is handed step 1.
+    let r = rig
+        .hub
+        .run_turn_streaming(coder_turn("wf-mixed", &root, "step 2"), &exec)
+        .unwrap();
+    assert_eq!(r["selected"]["instance_id"], "a", "{r}");
+    assert_eq!(r["handoff"]["strategy"], "full", "{r}");
+    assert_eq!(r["handoff"]["covered_runs"], json!([1]), "{r}");
+    let last = rig.factory.account("a").requests().last().cloned().unwrap();
+    assert_eq!(last.native_thread_id, None);
+    assert!(last.handoff.unwrap().summary.contains("step 1"));
+}
