@@ -20,6 +20,8 @@ The flows repository asked Desktop to read `enabled`, the on/off switch the flow
 - Load-time `refuse_cycles` only covers `load.leftovers` chains. The start-time walk still needs its own guard for flows that start each other.
 - `startable()` is shared by the catalog and the stop sweep. Putting the refusal there gave both the off rule at once. The devrun driver needs its own check in `devrun_start`, because there `startable() == None` used to mean the built-in path.
 
+- A parked step must save what it decided before parking, or the resume decides it again. Here that meant a person's escalation answer: the supervisor ruled that asking it twice is the repeated-question defect.
+
 ## Keep doing
 
 - Answer "cannot start" as a skipped reply with a reason code, as the absent reasons do, so callers such as the repository search can show a plain line instead of failing.

@@ -15894,3 +15894,110 @@ fn a_coding_run_going_when_the_store_turns_coding_off_finishes_and_its_work_goes
     assert_past_implement(&wf, &work);
     assert_eq!(devruns(&wf).len(), 1);
 }
+
+/// How often the work run said it waits for a flow the store turned off: its waits and its
+/// chat notes.
+fn flow_off_said(h: &Harness, work: &str) -> (usize, usize) {
+    let waits = h.events_of("WORKFLOW.RUN.WAITING");
+    let waits = waits
+        .iter()
+        .filter(|e| e["gate"] == "flow_off" && e["workflow_id"] == work)
+        .count();
+    let notes = h.events_of("ORC.MESSAGE.APPENDED");
+    let notes = notes
+        .iter()
+        .filter(|e| e["kind"] == "run.paused" && e["workflowId"] == work)
+        .count();
+    (waits, notes)
+}
+
+#[test]
+fn restarting_work_while_coding_is_still_off_waits_again_on_the_same_request() {
+    let f = fx();
+    let wf = f.open();
+    wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    assert_eq!(work_status(&wf, &work), "waiting");
+    assert_eq!(flow_off_said(&f.h, &work), (1, 1));
+    let before = status(&wf, &work);
+    assert_eq!(
+        before["escalation"]["flow_off"]["flow_id"],
+        coding::LOCAL_WORKFLOW_ID
+    );
+    // The person restarts it while coding is still off: refused again, it waits on the same
+    // request, and says nothing twice.
+    wf.workflow_resume(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    let after = status(&wf, &work);
+    assert_eq!(after["status"], "waiting", "{after}");
+    assert_eq!(after["escalation"], before["escalation"]);
+    assert_eq!(flow_off_said(&f.h, &work), (1, 1));
+    assert!(devruns(&wf).is_empty());
+    assert!(f.agent.calls().is_empty());
+    // It still goes on once coding is on again.
+    wf.set_shared_flows(Default::default());
+    wf.drive(&work).unwrap();
+    assert_past_implement(&wf, &work);
+}
+
+#[test]
+fn an_answered_escalation_is_kept_while_coding_is_off_and_never_asked_again() {
+    let f = fx();
+    let wf = f.open();
+    // Coding runs are driven in the background, as in the daemon.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let first = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    // The coding run stopped on purpose: the person decides whether it goes on.
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE dev_runs SET status = 'escalated', outcome_code = 'needs_person' WHERE run_id = ?1",
+        [&first],
+    )
+    .unwrap();
+    wf.drive(&work).unwrap();
+    let task = pending_task(&wf, &work);
+    assert_eq!(task["kind"], "escalation", "{task}");
+    // Coding is turned off before the continuation the answer asks for starts.
+    wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
+    respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "Try a smaller step."}),
+    );
+    wf.drive(&work).unwrap();
+    let parked = status(&wf, &work);
+    assert_eq!(parked["status"], "waiting", "{parked}");
+    assert_eq!(
+        parked["escalation"]["flow_off"]["flow_id"],
+        coding::LOCAL_WORKFLOW_ID
+    );
+    assert_eq!(devruns(&wf).len(), 1);
+    // Kept with the stage: the answer, for the attempt it was given for.
+    let kept = &parked["outputs"]["implement"]["devrun_continuation"];
+    assert_eq!(kept["guidance"], "Try a smaller step.", "{parked}");
+    assert_eq!(kept["from_person_escalation"], true);
+    // On again: it goes on with that answer, and the question is never asked again.
+    wf.set_shared_flows(Default::default());
+    wf.drive(&work).unwrap();
+    assert_eq!(devruns(&wf).len(), 2);
+    assert_eq!(f.h.events_of("WORKFLOW.LIFECYCLE.ESCALATED").len(), 1);
+    let inbox = wf.task_inbox(json!({"workflow_id": work})).unwrap();
+    assert_eq!(inbox["tasks"], json!([]), "{inbox}");
+    let resumed = status(&wf, &work);
+    assert!(
+        resumed["outputs"]["implement"]
+            .get("devrun_continuation")
+            .is_none(),
+        "{resumed}"
+    );
+}

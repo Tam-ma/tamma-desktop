@@ -12238,9 +12238,17 @@ impl Workflows {
                 // An escalated run stopped on purpose (it found it would only loop, or needs a
                 // person): starting it again unasked would loop at the work run instead. Any
                 // other unfinished end (a crash, a failed run) is continued a few times first.
+                // A continuation that waited for its flow to be on again (`flow_off`) was
+                // decided before it parked: what the person answered is kept with it, and
+                // nothing is asked again.
+                let kept_key = format!("{key}_continuation");
+                let kept = state[&kept_key].clone();
                 let mut guidance = None;
                 let mut from_person_escalation = false;
-                if status == "escalated" || auto >= MAX_AUTO_DEVRUN_CONTINUATIONS {
+                if kept["attempt"].as_u64() == Some(next_attempt) {
+                    guidance = kept["guidance"].as_str().map(str::to_owned);
+                    from_person_escalation = kept["from_person_escalation"] == true;
+                } else if status == "escalated" || auto >= MAX_AUTO_DEVRUN_CONTINUATIONS {
                     match self.devrun_escalation(wf, stage_id, &key, &run, next_attempt)? {
                         DevrunEscalation::Waiting(step) => return Ok(Some(step)),
                         DevrunEscalation::Go(feedback) => {
@@ -12255,8 +12263,22 @@ impl Workflows {
                 let next_id =
                     match start_devrun(next_attempt, guidance.as_deref(), from_person_escalation) {
                         Ok(id) => id,
-                        Err(e) => return flow_off(&e).map(Some).ok_or(e),
+                        Err(e) => {
+                            let Some(step) = flow_off(&e) else {
+                                return Err(e);
+                            };
+                            state[&kept_key] = json!({
+                                "attempt": next_attempt,
+                                "guidance": guidance,
+                                "from_person_escalation": from_person_escalation,
+                            });
+                            self.save_stage_state(&wf.workflow_id, stage_id, state)?;
+                            return Ok(Some(step));
+                        }
                     };
+                if let Some(fields) = state.as_object_mut() {
+                    fields.remove(&kept_key);
+                }
                 state[&attempts_key] = json!(next_attempt);
                 state[&key] = json!(next_id);
                 self.save_stage_state(&wf.workflow_id, stage_id, state)?;
