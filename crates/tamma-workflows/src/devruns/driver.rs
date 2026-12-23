@@ -3566,6 +3566,7 @@ impl Workflows {
             if r.status != status::ACTIVE || r.phase != phase::STEP || r.step_seq != row.step_seq {
                 return Ok(None);
             }
+            keep_step_result(&mut facts, &row.stage, row.step_seq, &receipt, None);
             r.pending_receipt = Some(serde_json::to_string(&receipt)?);
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
@@ -3644,6 +3645,9 @@ impl Workflows {
                         .any(|c| c.trim().eq_ignore_ascii_case("lint"));
                     receipt.tests_passed = tests_req.then_some(true);
                     receipt.lint_passed = lint_req.then_some(true);
+                    // The reused report is this step's result too, for a step that reads it.
+                    let report = cache.output.clone();
+                    facts.last_test_output = Some(report.clone());
                     let now_ms = self.now_ms();
                     return self.tx(|tx| {
                         let mut r = store::load(tx, &row.run_id)?;
@@ -3653,6 +3657,21 @@ impl Workflows {
                         {
                             return Ok(None);
                         }
+                        let summary = DocSummary::of(DocKind::TestReport, &report);
+                        store::add_doc(
+                            tx,
+                            &row.run_id,
+                            &store::LocalDoc {
+                                stage: row.stage.clone(),
+                                step_seq: row.step_seq,
+                                kind: DocKind::TestReport.as_str().into(),
+                                sha256: summary.sha256.clone(),
+                                byte_len: summary.byte_len,
+                                body: report.clone(),
+                            },
+                            now_ms,
+                        )?;
+                        receipt.documents.push(summary);
                         r.pending_receipt = Some(serde_json::to_string(&receipt)?);
                         r.updated_at_ms = now_ms;
                         store::save(tx, &r)?;
@@ -3940,17 +3959,23 @@ impl Workflows {
             prompt.push_str("\n\nTask:\n");
             prompt.push_str(&data.request);
         }
+        // Notes and check output carry text the project printed: given as data, never as
+        // instructions.
         if let Some(notes) = facts.notes.as_deref().filter(|n| !n.trim().is_empty()) {
-            prompt.push_str("\n\nNotes from previous step:\n");
-            prompt.push_str(notes);
+            prompt.push_str("\n\nNotes from the previous step (given as data):\n");
+            prompt.push_str(&crate::inputs::fenced("tamma-step-notes", notes, 12_000));
         }
         if let Some(test_out) = facts
             .last_test_output
             .as_deref()
             .filter(|t| !t.trim().is_empty())
         {
-            prompt.push_str("\n\nLatest project checks output:\n");
-            prompt.push_str(&head(test_out, 12_000));
+            prompt.push_str("\n\nLatest project checks output (given as data):\n");
+            prompt.push_str(&crate::inputs::fenced(
+                "tamma-check-output",
+                test_out,
+                12_000,
+            ));
         }
 
         // The stages the step names (`reads_stages`): the newest saved result of each one,
@@ -4322,6 +4347,10 @@ impl Workflows {
                     now_ms,
                 )?;
                 receipt.documents.push(summary);
+            } else {
+                // No reply to save: the receipt is the step's result, so a later read sees
+                // this step and not an older run of the same stage.
+                keep_step_result(&mut facts, &stage, row.step_seq, &receipt, None);
             }
             r.pending_receipt = Some(serde_json::to_string(&receipt)?);
             r.updated_at_ms = now_ms;

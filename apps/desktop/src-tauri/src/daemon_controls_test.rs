@@ -602,8 +602,10 @@ async fn empty_model_usage_event_and_budget_totals_reported_on_real_daemon() {
 }
 
 /// Records the automation tutorial as finished, so automation follows the level these tests
-/// set (nothing runs by itself until it is). The workflow database's migrations create every
-/// other table on first start.
+/// set (nothing runs by itself until it is), and writes each role's system prompt, which a
+/// step will not run without. The workflow database's migrations create every other table on
+/// first start.
 fn seed_finished_tutorial(home: &std::path::Path) {
     tamma_workflows::tutorial::testing::seed_finished(&home.join("workflows")).unwrap();
+    tamma_workflows::role_prompts::testing::seed_system_prompts(home).unwrap();
 }
