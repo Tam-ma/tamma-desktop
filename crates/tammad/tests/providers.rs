@@ -91,6 +91,14 @@ async fn register(c: &mut Client, params: Value) -> Value {
     c.call("provider.account.register", params).await.unwrap()
 }
 
+/// What a turn was handed, for assert messages: its strategy and the runs it covered only.
+fn handed(r: &Value) -> String {
+    format!(
+        "strategy {} covering {}",
+        r["handoff"]["strategy"], r["handoff"]["covered_runs"]
+    )
+}
+
 fn weekly(pct: f64, at: i64) -> UsageSnapshot {
     UsageSnapshot {
         checked_at_ms: at,
@@ -376,8 +384,13 @@ async fn weekly_exhaustion_failover_handoff_and_verified_switchback() {
 
     let r = c.call("provider.turn.run", turn("step 4")).await.unwrap();
     assert_eq!(r["selected"]["instance_id"], "codex-work");
-    assert_eq!(r["handoff"]["strategy"], "full", "{r}");
-    assert_eq!(r["handoff"]["covered_runs"], json!([1, 2, 3]), "{r}");
+    assert_eq!(r["handoff"]["strategy"], "full", "{}", handed(&r));
+    assert_eq!(
+        r["handoff"]["covered_runs"],
+        json!([1, 2, 3]),
+        "{}",
+        handed(&r)
+    );
 
     // A probe still showing 100% is not a recovery; a past-looking reset is not trusted either.
     let t0 = now_ms() + 1_000;
@@ -423,14 +436,19 @@ async fn weekly_exhaustion_failover_handoff_and_verified_switchback() {
     // Back on claude, which resumes no session: it is handed every run, steps 1–4.
     let r = c.call("provider.turn.run", turn("step 5")).await.unwrap();
     assert_eq!(r["selected"]["instance_id"], "claude-work");
-    assert_eq!(r["handoff"]["strategy"], "full", "{r}");
-    assert_eq!(r["handoff"]["covered_runs"], json!([1, 2, 3, 4]), "{r}");
+    assert_eq!(r["handoff"]["strategy"], "full", "{}", handed(&r));
+    assert_eq!(
+        r["handoff"]["covered_runs"],
+        json!([1, 2, 3, 4]),
+        "{}",
+        handed(&r)
+    );
     let last = claude.requests().last().cloned().unwrap();
     assert_eq!(last.native_thread_id, None);
     let summary = last.handoff.unwrap().summary;
     assert!(
         (1..=4).all(|s| summary.contains(&format!("step {s}"))),
-        "{summary}"
+        "step 5 is handed steps 1 to 4"
     );
 
     let plan = c
@@ -441,8 +459,8 @@ async fn weekly_exhaustion_failover_handoff_and_verified_switchback() {
         .await
         .unwrap();
     // No session of this work is kept to resume, so a switch would hand every run.
-    assert_eq!(plan["strategy"], "full", "{plan}");
-    assert_eq!(plan["covered_runs"], json!([1, 2, 3, 4, 5]), "{plan}");
+    assert_eq!(plan["strategy"], "full");
+    assert_eq!(plan["covered_runs"], json!([1, 2, 3, 4, 5]));
     // A fresh-session step (a workflow step) of the same work is handed nothing here (no
     // stopped attempt of its stage) and resumes no session, as its turn would be; so is a review.
     for step in [
@@ -477,8 +495,23 @@ async fn weekly_exhaustion_failover_handoff_and_verified_switchback() {
     assert_eq!(trig[0]["payload"]["chainRevision"], 1);
     assert!(trig[0]["payload"]["decisions"].as_array().unwrap().len() == 2);
     let prepared = of_type(&events, "CONTEXT_HANDOFF.PREPARE.SUCCEEDED");
-    // Steps 2–5 are each handed the runs before them.
-    assert_eq!(prepared.len(), 4);
+    // Every attempt after step 1 is handed the runs before it: step 2 on claude, step 3's
+    // attempt on claude that hits the weekly limit and its attempt on codex, step 4 on codex,
+    // and step 5 back on claude.
+    let targets: Value = prepared
+        .iter()
+        .map(|p| p["payload"]["targetInstanceId"].clone())
+        .collect();
+    assert_eq!(
+        targets,
+        json!([
+            "claude-work",
+            "claude-work",
+            "codex-work",
+            "codex-work",
+            "claude-work"
+        ])
+    );
     assert!(prepared.iter().all(|p| p["payload"]["strategy"] == "full"));
     // Causal order: exhausted before the replacement turn completed.
     let pos = |ty: &str| events.iter().position(|e| e["type"] == ty).unwrap();

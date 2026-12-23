@@ -73,6 +73,16 @@ missed. CI caught it in the daemon's failover test (`tammad/tests/providers.rs`)
 to resume, so it is handed every earlier run (`full`). Its session is not kept in the lineage
 either, so a later turn that has a folder never resumes a session whose folder is gone. The
 resume and delta handoff after a switch back are now checked in `quota_fallback` with a folder.
+The switch-back in that test needs a verified recovery: a usage read newer than the stop, a
+probe and a try-again. Moving the clock past the reset is not enough for an account whose
+usage can be read. The handoff preview (`provider.handoff.plan`, `HandoffStep.folderless`)
+follows the same resume rule, and a folderless turn's result names no session.
+
+The Orchestrator chat for a project outside Git sent no folder, so it became folderless too:
+every turn started a new session and a long chat kept only a capped digest of its early turns.
+It now runs in a folder of its own, `<workflows>/orc-chat/<project>` (`0700`, kept across turns),
+and resumes as it did before. Any turn sent with no folder (the shape of an advisory turn) is
+also planned as one that resumes nothing, which is how this showed up.
 
 ## Keep doing
 

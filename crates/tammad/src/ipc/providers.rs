@@ -229,6 +229,9 @@ struct HandoffParams {
     /// The next turn is a review: it is handed nothing.
     #[serde(default)]
     review: bool,
+    /// The next turn names no folder (as a `provider.turn.run` turn): it resumes no session.
+    #[serde(default)]
+    folderless: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -606,6 +609,7 @@ fn call(
                 fresh_session: p.fresh_session,
                 stage_id: p.stage_id,
                 review: p.review,
+                folderless: p.folderless,
             };
             hub.plan_handoff_for(&p.workflow_id, &p.target_instance_id, &step)
                 .map(|h| serde_json::to_value(h).expect("a context hand-off serializes"))

@@ -541,6 +541,10 @@ pub struct HandoffStep {
     /// The turn is a review: it never carries the author's conversation.
     #[serde(default)]
     pub review: bool,
+    /// The turn names no folder (as a [`TurnSpec`] with no `cwd`, which every
+    /// `provider.turn.run` is): it resumes no session, so it is handed every run.
+    #[serde(default)]
+    pub folderless: bool,
 }
 
 /// `provider.turn.run` params.
@@ -8884,11 +8888,13 @@ impl ProviderHub {
                 full
             }
         };
+        // The same resume rule as the turn's own plan in `run_turn_inner`.
+        let native_resume = caps.native_resume && !step.folderless;
         Ok(lineage.plan(
             uuid::Uuid::now_v7().to_string(),
             inst.instance_id.as_str(),
             inst.credential_generation,
-            caps.native_resume && caps.handoff_injection,
+            native_resume && caps.handoff_injection,
             self.now(),
         ))
     }
@@ -10355,7 +10361,8 @@ impl ProviderHub {
             "provider": inst.driver.display_provider(),
             "vendor": inst.driver.vendor(),
             "output": outcome.output,
-            "native_thread_id": outcome.native_thread_id,
+            // A folderless turn's session cannot be resumed (its folder is gone): none is named.
+            "native_thread_id": outcome.native_thread_id.clone().filter(|_| !d.folderless),
             "ordinal": ordinal,
             "usage": outcome.usage,
             "handoff": applied,

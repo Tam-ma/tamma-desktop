@@ -3,6 +3,8 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::sync::Arc;
 
 use serde_json::json;
@@ -554,4 +556,56 @@ fn accounts_refused_for_billing_and_sign_in_are_listed_not_blamed_on_the_connect
         ]
     );
     assert!(e.message.contains("needs sign-in"), "{:?}", e.reason);
+}
+
+#[test]
+fn the_chat_of_a_project_outside_git_resumes_its_session_in_a_folder_of_its_own() {
+    let (factory, chat) = chat();
+    let h = common::Harness::new();
+    let mut cfg = h.config();
+    let state = cfg.dir.clone();
+    cfg.ports.chat = Arc::new(chat);
+    let wf =
+        common::open_after_tutorial(cfg, Arc::new(|_: &tamma_workflows::WorkflowEvent| Ok(())))
+            .unwrap();
+    let account = factory.account("first");
+    for _ in 0..2 {
+        account.next_turn_from(|req| tamma_providers::driver::TurnOutcome {
+            output: "Hello.".into(),
+            native_thread_id: Some(
+                req.native_thread_id
+                    .clone()
+                    .unwrap_or_else(|| "chat-session".into()),
+            ),
+            ..Default::default()
+        });
+    }
+    for text in ["hello", "and again"] {
+        wf.orc_chat(json!({"text": text, "project_id": "proj"}), "local:test")
+            .unwrap();
+    }
+
+    // The chat's own turns (its route), with the folder each ran in.
+    let turns: Vec<_> = account
+        .requests()
+        .into_iter()
+        .zip(account.cwd_seen())
+        .filter(|(req, _)| req.workflow_id == "orc-proj")
+        .collect();
+    assert_eq!(turns.len(), 2, "two chat turns");
+    assert_eq!(turns[0].0.native_thread_id, None);
+    assert_eq!(
+        turns[1].0.native_thread_id.as_deref(),
+        Some("chat-session"),
+        "the second turn resumes the first one's session"
+    );
+    // Both ran in the same private folder of the chat's own, not one made per attempt.
+    let folder = tamma_core::paths::canonicalize(&state.join("orc-chat").join("proj")).unwrap();
+    assert!(turns.iter().all(|(_, cwd)| cwd.as_ref() == Some(&folder)));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
 }

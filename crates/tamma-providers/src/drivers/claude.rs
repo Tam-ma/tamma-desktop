@@ -1957,7 +1957,8 @@ impl ClaudeDriver {
         let transport = ClaudeTransport::from_config(&ctx.instance.config)?;
         let model = super::harness::optional_model(&req.model)?;
         // A turn in a folder the hub made for it alone never resumes: Claude Code keeps a
-        // session with its folder, and each attempt's folder is new.
+        // session with its folder, and each attempt's folder is new. The hub already sends
+        // such a turn no session to resume; this is the driver's own floor under that rule.
         let resume = req
             .native_thread_id
             .as_deref()

@@ -1497,6 +1497,17 @@ fn safe_attachment_segment(raw: &str, fallback: &str, max_len: usize) -> String 
     }
 }
 
+/// The folder the chat of `project` runs in when it has no checkout:
+/// `<state>/orc-chat/<project>` (`0700`, real folders only, never through a link), kept across
+/// its turns. Canonical, as the hub takes a turn's folder. `None` when it cannot be made: the
+/// turn then names no folder and the hub gives it a new private one.
+fn chat_folder(state_dir: &Path, project: &str) -> Option<std::path::PathBuf> {
+    let proj = safe_attachment_segment(project, "_default", 96);
+    tamma_core::private_dir::ensure_private_dir(state_dir, &["orc-chat", &proj])
+        .and_then(tamma_core::paths::canonicalize)
+        .ok()
+}
+
 fn chat_attachments_dir(state_dir: &Path, project: &str) -> std::path::PathBuf {
     let proj = safe_attachment_segment(project, "_default", 96);
     state_dir.join("attachments").join(proj)
@@ -4360,9 +4371,17 @@ impl Workflows {
             .environment_facts_note(workdir.as_ref().and_then(|w| w.path.as_deref()));
         prompt.push_str("\n\n");
         prompt.push_str(&env_note);
+        // A chat with no checkout (a project outside Git, or no workspace) runs in a folder of
+        // its own, the same for every turn, so its session resumes as a chat turn's does. A
+        // turn that names no folder is advisory: it gets a new folder each attempt and resumes
+        // nothing, which would leave a long chat only a capped digest of its early turns.
+        let cwd = workdir
+            .as_ref()
+            .and_then(|w| w.path.clone())
+            .or_else(|| chat_folder(&self.cfg.dir, &project));
         let mut req = ChatRequest {
             approval_policy,
-            cwd: workdir.as_ref().and_then(|w| w.path.clone()),
+            cwd,
             message_id: message_id.clone(),
             project_id: project.clone(),
             prompt,
