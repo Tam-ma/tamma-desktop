@@ -1,0 +1,30 @@
+---
+schema: 1
+kind: pr
+pr: 1138
+title: A reply blocked by Tamma's red-edit refusal goes to the red-edit decision; no debug run with nothing failing
+date: 2026-12-23
+agent: claude-code
+---
+
+## What happened
+In benchmark run `cod-01a2a395` (one session), Tamma refused two attempts that passed 40/40
+as `red_tests_edited`. The third attempt reported `blocked` with the missing tool "read
+access to Tamma's red-test record", and that opened a missing-tool card. The Orchestrator
+answered `proceed`, which only skips checks the agent runs, so Tamma's comparison refused
+twice more. A `failed` reply then cleared the edit, because `revise()` keeps it only for
+`red_tests_edited`. The run went to a debug hunt (`dbg-01a2a39f`, 17 turns, about $9) with
+nothing failing.
+
+Now a blocked or failed green or session reply keeps the edit standing when the suite passed
+with it, and the run asks for the red-edit decision. On that card `proceed` is refused with
+its reason. The policy keeps Tamma's last measurement, and a hand-off whose last run passed
+escalates to the person instead of starting a debug run.
+
+## What we learned
+- A free-text "missing tool" can name Tamma's own check. When the agent is blocked, look at
+  what Tamma refused first, before reading the reply's words.
+- An answer to a card it was not made for must be refused with the reason. Here the answer
+  was accepted and changed nothing Tamma checks.
+- Choosing by "dominant failure code" counted `red_tests_edited` as debuggable. Whether
+  anything failed is the measurement's call, not the failure codes'.
