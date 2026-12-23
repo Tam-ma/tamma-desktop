@@ -51,6 +51,9 @@ use crate::triage::{
     build_desktop_triage_receipt, is_desktop_triage_stage, DESKTOP_TRIAGE_WORKFLOW_ID,
 };
 
+mod engine8;
+use engine8::{report_from_reply, Engine8, HashLocks};
+
 /// Everything an executor may read while running one step. Borrowed: it cannot outlive the
 /// step, so directive content cannot be retained by an executor through this view.
 #[derive(Debug)]
@@ -1292,6 +1295,9 @@ pub struct RemoteRunDriver {
     event_poll: Duration,
     /// Per-run start inputs kept in RAM for Engine 9 local `{input.<name>}` template filling.
     run_inputs: Arc<Mutex<HashMap<String, BTreeMap<String, ReportValue>>>>,
+    /// Engine 8: which stage locked each hash, by `(run_id, hash name)`. The hash itself is
+    /// recomputed from that stage's saved output whenever it is needed.
+    hash_locks: HashLocks,
 }
 
 impl std::fmt::Debug for RemoteRunDriver {
@@ -1318,6 +1324,7 @@ impl RemoteRunDriver {
             waits: HumanWaits::default(),
             event_poll: DEFAULT_EVENT_POLL,
             run_inputs: Arc::new(Mutex::new(HashMap::new())),
+            hash_locks: Arc::default(),
         }
     }
 
@@ -1835,6 +1842,7 @@ impl RemoteRunDriver {
         let run_id = run_id.to_owned();
         let workflow_id = workflow_id.to_owned();
         let run_inputs = self.inputs_for(&run_id);
+        let hash_locks = self.hash_locks.clone();
         let task = tokio::task::spawn_blocking(move || {
             let mut directive = directive;
             let stage_id = directive.stage_id.clone();
@@ -1886,6 +1894,16 @@ impl RemoteRunDriver {
                 );
             }
 
+            // Engine 8: the step's report contract and hash rule, from the directive.
+            let engine8 = match Engine8::before(exec.as_ref(), &run_id, &directive, &hash_locks) {
+                Ok(e) => e,
+                Err(receipt) => return (*receipt, false, false, cancel.is_cancelled(), false),
+            };
+            if let Some(format) = engine8.reply_format(&directive) {
+                directive.compiled_brief.push_str(&format);
+            }
+            let mut report_fits = None;
+
             let main_end = calls.len() - raw_after_calls;
             let ctx = StepContext {
                 run_id: &run_id,
@@ -1902,6 +1920,14 @@ impl RemoteRunDriver {
                     break;
                 }
                 let o = exec.execute(&ctx, call);
+                let o = match (&engine8.contract, call) {
+                    (Some(contract), ExactCall::ProviderTurn { .. }) => {
+                        let (o, fits) = report_from_reply(exec.as_ref(), &ctx, call, contract, o);
+                        report_fits = Some(fits);
+                        o
+                    }
+                    _ => o,
+                };
                 // One delivery action per stage: a `git_action` naming it, `file_issue`, or an
                 // executor that reported an outcome on a stage named after a delivery action.
                 // `tracker_action` is matched BEFORE the delivery-stage fallback so a tracker
@@ -2051,6 +2077,14 @@ impl RemoteRunDriver {
                     crate::protocol::ReportValue::Text("no-remote".to_owned()),
                 );
             }
+            engine8.after(
+                &mut receipt,
+                exec.as_ref(),
+                &run_id,
+                &stage_id,
+                report_fits,
+                &hash_locks,
+            );
             (
                 receipt,
                 unsupported,
@@ -2845,6 +2879,17 @@ impl RemoteRunDriver {
             }
             (None, None) => None,
         };
+        // Engine 8: a gate that binds a hash shows the saved output that locked it, which is
+        // exactly what was hashed; the evidence is checked against `binds.sha256` below.
+        if wait.evidence_stage_id.is_none() {
+            if let Some(crate::protocol::WaitBinds::Structured { name, .. }) = &wait.binds {
+                wait.evidence_stage_id = self
+                    .hash_locks
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&(run_id.to_owned(), name.clone())).cloned());
+            }
+        }
         let evidence = self.exec.wait_plan_evidence(run_id, &wait);
         let explicit_evidence_stage_id = wait.evidence_stage_id.clone();
         let pending = PendingHuman::from_directive(run_id, wait)

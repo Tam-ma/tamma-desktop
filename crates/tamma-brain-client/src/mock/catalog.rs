@@ -33,7 +33,7 @@ use crate::protocol::{
 pub enum CatalogStage {
     /// A step, with `output` and `hash` as the cell declares them (`{"lock": N}` or
     /// `{"match": N}`; the mock adds the kept `sha256` to a match).
-    Step(StepDirective),
+    Step(Box<StepDirective>),
     /// A gate. `binds` names the hash its answer is for; `choices` are `(id, label)`; the
     /// choices in `forward` go on to the next stage, any other ends the run as `declined`.
     Gate {
@@ -79,7 +79,9 @@ fn is_sha256(s: &str) -> bool {
 /// `CatalogReportField.Fits`.
 fn fits(field: &Value, value: &Value) -> bool {
     if let Some(values) = field.get("enum").and_then(Value::as_array) {
-        return value.as_str().is_some_and(|v| values.iter().any(|e| e == v));
+        return value
+            .as_str()
+            .is_some_and(|v| values.iter().any(|e| e == v));
     }
     if field.get("count") == Some(&json!(true)) {
         return value.as_u64().is_some_and(|n| n <= 1_000_000);
@@ -184,9 +186,10 @@ pub(super) fn issue(st: &mut State, run_id: &str) -> (u16, Value) {
                 let Some(kept) = c.kept.get(&name).cloned() else {
                     return escalate(st, run_id, &d.stage_id, "hash_missing");
                 };
-                let bound = c.stages.iter().any(
-                    |s| matches!(s, CatalogStage::Gate { binds: Some(b), .. } if *b == name),
-                );
+                let bound = c
+                    .stages
+                    .iter()
+                    .any(|s| matches!(s, CatalogStage::Gate { binds: Some(b), .. } if *b == name));
                 let approved = c
                     .answers
                     .iter()
@@ -199,7 +202,7 @@ pub(super) fn issue(st: &mut State, run_id: &str) -> (u16, Value) {
                 d.hash = Some(json!({"match": name, "sha256": kept}));
             }
             let token = mint(st, run_id);
-            answer(token, &Decision::Execute(d))
+            answer(token, &Decision::Execute(*d))
         }
         CatalogStage::Gate {
             stage_id,
@@ -251,7 +254,12 @@ pub(super) fn issue(st: &mut State, run_id: &str) -> (u16, Value) {
 }
 
 /// `next-step` with the receipt of the step the run is at.
-pub(super) fn next(st: &mut State, run_id: &str, req: &NextStepRequest, body: &Value) -> (u16, Value) {
+pub(super) fn next(
+    st: &mut State,
+    run_id: &str,
+    req: &NextStepRequest,
+    body: &Value,
+) -> (u16, Value) {
     let receipt = &body["receipt"];
     let Some(r) = st.runs.get_mut(run_id) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
@@ -351,8 +359,10 @@ pub(super) fn respond(st: &mut State, run_id: &str, req: &RespondRequest) -> (u1
         }
     }
     r.waiting = None;
-    r.event(json!({"kind": "run.resumed", "wait_id": wait_id, "choice": choice,
-                   "answered_by": req.answered_by}));
+    r.event(
+        json!({"kind": "run.resumed", "wait_id": wait_id, "choice": choice,
+                   "answered_by": req.answered_by}),
+    );
     if !goes_on {
         return escalate(st, run_id, &stage_id, "declined");
     }

@@ -1558,7 +1558,11 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         Some(r) => (r.phase, r.scenario_full, r.parent.clone()),
         None => return err(401, ErrorCode::InvalidRunToken, "invalid run token"),
     };
-    if st.runs.get(&run_id).is_some_and(|r| r.catalog.is_some() && r.waiting.is_none()) {
+    if st
+        .runs
+        .get(&run_id)
+        .is_some_and(|r| r.catalog.is_some() && r.waiting.is_none())
+    {
         return catalog::next(st, &run_id, &req, body);
     }
     if let Some(r) = st.runs.get_mut(&run_id) {

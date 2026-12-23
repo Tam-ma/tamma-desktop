@@ -47,6 +47,7 @@ pub mod scrub;
 pub mod seat_refresh;
 pub mod seat_vault;
 pub mod service;
+pub mod step_output;
 pub mod store;
 pub mod triage;
 

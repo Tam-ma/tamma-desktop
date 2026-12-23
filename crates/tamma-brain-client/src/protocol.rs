@@ -1287,7 +1287,13 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "tracker_action.failed"
         | "project_probe.unsupported"
         | "hygiene_action.unsupported"
-        | "done_facts.unsupported" => Some(value),
+        | "done_facts.unsupported"
+        // Engine 8 (`output`, `hash`): the cell's own reasons, for a step whose report did not
+        // fit after its repair turn, whose output could not be hashed, or whose locked output
+        // changed before it ran.
+        | "output_invalid"
+        | "hash_missing"
+        | "hash_changed" => Some(value),
         // The `git-commit-push` / `repo-hygiene` step and run outcomes (REPO-HYGIENE-CONTRACT).
         v if is_hygiene_outcome(v) => Some(value),
         _ => None,

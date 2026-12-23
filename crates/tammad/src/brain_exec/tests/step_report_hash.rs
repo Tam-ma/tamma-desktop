@@ -69,7 +69,7 @@ fn install_flow(w: &World) {
     w.mock.set_catalog_flow(
         FLOW,
         vec![
-            CatalogStage::Step(step(
+            CatalogStage::Step(Box::new(step(
                 "draft",
                 Role::Planner,
                 Some(json!({"report": {
@@ -78,7 +78,7 @@ fn install_flow(w: &World) {
                     "risky": {"bool": true},
                 }})),
                 json!({"lock": "proposal"}),
-            )),
+            ))),
             CatalogStage::Gate {
                 stage_id: "confirm".into(),
                 binds: Some("proposal".into()),
@@ -88,12 +88,12 @@ fn install_flow(w: &World) {
                 ],
                 forward: vec!["yes".into()],
             },
-            CatalogStage::Step(step(
+            CatalogStage::Step(Box::new(step(
                 "apply",
                 Role::Implementer,
                 None,
                 json!({"match": "proposal"}),
-            )),
+            ))),
         ],
     );
 }
@@ -145,14 +145,18 @@ async fn a_step_reports_declared_values_locks_its_saved_output_and_the_gate_and_
     install_flow(&w);
     // First reply: `files` missing, `kind` not a declared value, and a hash of its own.
     w.account.next_turn_from(|_| {
-        reply(json!({"kind": "chore", "risky": false, "hashes": {"proposal": MODEL_HASH}}).to_string())
+        reply(
+            json!({"kind": "chore", "risky": false, "hashes": {"proposal": MODEL_HASH}})
+                .to_string(),
+        )
     });
     let repaired = json!({"kind": "bug", "files": 3, "risky": true,
                           "plan": "Round the ledger totals once", "sha256": MODEL_HASH})
     .to_string();
     let saved = repaired.clone();
     w.account.next_turn_from(move |_| reply(saved));
-    w.account.next_turn_from(|_| reply("Applied the plan.".into()));
+    w.account
+        .next_turn_from(|_| reply("Applied the plan.".into()));
 
     let exec = w.executor("acme/ledger#21");
     let run = w.svc.run_from_chat(start_params(), exec);
@@ -186,13 +190,22 @@ async fn a_step_reports_declared_values_locks_its_saved_output_and_the_gate_and_
         json!({"proposal": sha256(&repaired)}),
         "the lock is the app's hash of the saved output: {receipts:?}"
     );
-    assert_eq!(receipts[1]["hashes"], json!({"proposal": sha256(&repaired)}));
+    assert_eq!(
+        receipts[1]["hashes"],
+        json!({"proposal": sha256(&repaired)})
+    );
     assert!(receipts[1].get("report").is_none(), "{receipts:?}");
 
     let turns = w.account.requests();
     assert_eq!(turns.len(), 3, "the draft, its one repair, the apply step");
     // The reply format comes from the declaration.
-    for field in ["\"kind\"", "\"files\"", "\"risky\"", "\"bug\"", "\"feature\""] {
+    for field in [
+        "\"kind\"",
+        "\"files\"",
+        "\"risky\"",
+        "\"bug\"",
+        "\"feature\"",
+    ] {
         assert!(turns[0].input.contains(field), "reply format names {field}");
     }
     // The repair turn names each problem.
@@ -218,8 +231,15 @@ async fn a_match_step_whose_locked_output_changed_fires_hash_changed_and_never_r
         assert_eq!(wait["plan_sha256"], sha256(&drafted), "{wait}");
         // The saved output changes after it was locked and shown.
         let run_id = wait["run_id"].as_str().unwrap();
-        w.wf.keep_cloud_output(&row, run_id, "planner", "draft", 1, "changed after the lock")
-            .unwrap();
+        w.wf.keep_cloud_output(
+            &row,
+            run_id,
+            "planner",
+            "draft",
+            1,
+            "changed after the lock",
+        )
+        .unwrap();
         answer(&w, &wait, "yes").await;
     };
     let (result, ()) = tokio::join!(run, gate);
@@ -250,8 +270,9 @@ async fn a_report_still_wrong_after_its_repair_turn_is_output_invalid() {
     let w = world().await;
     install_flow(&w);
     for _ in 0..2 {
-        w.account
-            .next_turn_from(|_| reply(json!({"kind": "bug", "files": -1, "risky": "yes"}).to_string()));
+        w.account.next_turn_from(|_| {
+            reply(json!({"kind": "bug", "files": -1, "risky": "yes"}).to_string())
+        });
     }
     let exec = w.executor("acme/ledger#23");
     let result = w.svc.run_from_chat(start_params(), exec).await.unwrap();
