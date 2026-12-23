@@ -226,8 +226,10 @@ impl Assumed {
 /// An option is picked only by a spelling that cannot change its meaning ([`folded`]): "C#" is
 /// not "C++", "-5" is not "5", and a question ("PDF export?") picks nothing. Then only their
 /// whole message is theirs, kept as they wrote it. The picked option is passed on as it
-/// reads or as their whole message ("2" for the second option). Two options of the question
-/// that read alike are no pick, and nothing of theirs: which one they meant is not known.
+/// reads or as what they said ("2" for the second option), compared the same way. Their
+/// exact text of one option picks it before any reading as a number ("1" among "2" and "1").
+/// Two options of the question that read alike are no pick, and nothing of theirs, even when
+/// they typed one exactly: which one they meant is not known.
 pub(crate) fn persons_answer(words: &str, answer: &str, options: &[String]) -> Option<String> {
     let said = words.trim();
     if plain(answer).is_empty() || plain(said).is_empty() {
@@ -250,8 +252,11 @@ pub(crate) fn persons_answer(words: &str, answer: &str, options: &[String]) -> O
         }
     };
     if let Some(option) = picked {
-        return (folded(option) == folded(answer) || whole_message(said, answer))
-            .then(|| option.clone());
+        // Passed on as the option or as what they said, in a spelling that cannot change its
+        // meaning: "5" passed on for their "-5" is neither (letter-and-digit matching would
+        // drop the sign).
+        let as_said = folded(answer);
+        return (folded(option) == as_said || folded(said) == as_said).then(|| option.clone());
     }
     whole_message(said, answer).then(|| said.to_owned())
 }
