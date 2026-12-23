@@ -12883,6 +12883,26 @@ mod ask_reasons {
         }
     }
 
+    /// A delegated `scratch` thread works in a folder of its own, as its root and its scratch
+    /// folder (`tamma-threads` `drive_inner`), with a thread turn's default policy (dial 0): a
+    /// read there (`echo`, `fs.read` at level 0) runs without asking. The same call with no
+    /// folder asks, naming the missing checkout: what a scratch thread got before it had one.
+    #[test]
+    fn a_read_in_a_threads_own_folder_runs_and_with_no_folder_it_asks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let echo = bash("echo scripted");
+        let own = ReadPolicy {
+            scratch_dir: Some(folder.clone()),
+            ..ReadPolicy::default()
+        };
+        assert_eq!(own.baseline(Some(&folder), &echo), Baseline::Run);
+        assert_eq!(
+            ReadPolicy::default().baseline(None, &echo),
+            Baseline::Ask(Some(AskReason::NoCheckout))
+        );
+    }
+
     /// The run's mounted `/tmp` (a unix sandbox's private scratch): a write there with no
     /// scratch folder, and a search that leaves the scratch through a symlink, are outside it. Windows mounts no private `/tmp`.
     #[cfg(unix)]

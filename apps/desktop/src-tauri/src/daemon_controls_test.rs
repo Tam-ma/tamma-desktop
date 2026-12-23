@@ -277,9 +277,12 @@ async fn composer_reaches_model_and_running_driver_receives_answers_and_input() 
         .call("thread.create", json!({"title":"Team","project_id":"work"}))
         .await
         .unwrap();
+    // The child is a `scratch` thread working in a folder of its own, where a read (the
+    // scripted `echo`) runs without asking. A change of user asks the person at every dial.
     driver.next_interactive_turn(InteractiveTurn {
         text_before: "Working".into(),
         approval_tool: Some("Bash".into()),
+        approval_input: Some(json!({"command": "sudo true"})),
         wait_for_steer: true,
         text_after: "done".into(),
         ..Default::default()
