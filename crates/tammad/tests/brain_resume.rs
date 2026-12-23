@@ -835,13 +835,24 @@ async fn stopped_before_push_and_checkout_lost(deleted: bool) {
 
     set_rules(&home, json!([implement, approve]));
     let (d, mut c) = boot(&home, &mock).await;
-    let ended = drive_cards(&mut c, &mock, &workflow, || {
+    // Today's loop (until the flow can send such a run back to its checks): the push asks for
+    // an approval, and once approved it is blocked again. It never pushes.
+    let pushes = |mock: &MockBrain| {
         mock.requests()
             .iter()
-            .any(|(p, b)| p == "/v1/workflows/next-step" && b["stage_id"] == "push")
-    })
-    .await;
+            .filter(|(p, b)| p == "/v1/workflows/next-step" && b["stage_id"] == "push")
+            .count()
+    };
+    let ended = drive_cards(&mut c, &mock, &workflow, || pushes(&mock) >= 2).await;
     assert_eq!(run_id(&ended), run, "the same run: {ended}");
+    assert!(
+        mock.requests()
+            .iter()
+            .any(|(p, b)| p == "/v1/workflows/respond" && b["choice"] == "approve"),
+        "the push was approved once: {:?}",
+        brain_trail(&mock)
+    );
+    assert!(pushes(&mock) >= 2, "{:?}", brain_trail(&mock));
     assert_eq!(push_effects(&mut c, &workflow).await, 0, "nothing pushed");
     let push: Vec<_> = mock
         .requests()

@@ -151,6 +151,9 @@ struct RunState {
     /// Lite: the wait the run's token was last given for, and when it opened (on the mock's
     /// Lite clock). A wait shown again keeps it: the token dies 48 hours after the wait opened.
     wait_opened: Option<(String, u64)>,
+    /// The delivery step an open `action_needs_approval` wait runs again once approved, as
+    /// the cell runs the stage again with its action approved.
+    approve_again: Option<StepDirective>,
 }
 
 impl RunState {
@@ -1893,6 +1896,13 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             "Approve this delivery action?",
                         )
                     };
+                    if !failed {
+                        r.approve_again = r
+                            .playbook
+                            .iter()
+                            .find(|s| s.stage_id == req.stage_id)
+                            .cloned();
+                    }
                     let wait_id = format!("wait-approve-{}", req.step_seq);
                     let expires_at_ms = now_ms() + 600_000;
                     r.waiting = Some((wait_id.clone(), expires_at_ms));
@@ -2596,6 +2606,20 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         json!({"kind": "run.resumed", "wait_id": wait_id, "choice": choice,
                    "answered_by": req.answered_by}),
     );
+    if let Some(mut again) = r.approve_again.take().filter(|_| choice == "approve") {
+        again.step_seq = r
+            .current
+            .as_ref()
+            .and_then(|c| c["body"]["step_seq"].as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(again.step_seq);
+        let token = mint(st, &run_id);
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION, "run_token": token,
+                   "decision": Decision::Execute(again)}),
+        );
+    }
     let stage = r
         .current
         .as_ref()
