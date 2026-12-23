@@ -75,6 +75,9 @@ impl Env {
 }
 
 fn main() {
+    if answered_a_list_request("live_orc_prompt_turn") {
+        return;
+    }
     let env = match Env::from_env() {
         Ok(env) => env,
         Err(reason) => {
@@ -344,4 +347,19 @@ fn git(dir: &Path, args: &[&str]) {
         .output()
         .unwrap();
     assert!(out.status.success(), "git {args:?} failed");
+}
+
+/// cargo-nextest asks a test binary for its tests with `--list` before running them, then runs
+/// each by name. This binary holds one test, so it answers the way libtest would and runs the
+/// test only when not listing (a list request that ran the test would print free text, which
+/// nextest refuses).
+fn answered_a_list_request(name: &str) -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.iter().any(|a| a == "--list") {
+        return false;
+    }
+    if !args.iter().any(|a| a == "--ignored") {
+        println!("{name}: test");
+    }
+    true
 }
