@@ -861,7 +861,6 @@ class ThisRepoTests(unittest.TestCase):
         # The guard tests the test audit (its section 12) found reading files outside their
         # crate: a change to the file each reads must select the reader.
         for path, reader in [
-            ("crates/tamma-threads/prompts/roles/architect/_system.md", "tamma-workflows"),
             ("packages/saqr-protocol/fixtures/saqr-vectors.v1.json", "tamma-saqr-ffi"),
             ("packages/saqr-protocol/fixtures/saqr-vectors.v1.json", "tamma-saqr"),
             ("crates/tamma-decide/src/matrix/action-matrix-v2.toml", "tamma-core"),

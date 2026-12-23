@@ -58,6 +58,7 @@ fn step(seq: u32, stage: &str, role: Role, calls: Vec<ExactCall>) -> StepDirecti
         after_calls: None,
         seats: Vec::new(),
         pass: None,
+        prompt: None,
         count_targets: None,
     }
 }
@@ -89,10 +90,12 @@ fn wait(wait_id: &str, stage: &str, question: &str) -> AwaitHumanDirective {
             WaitOption {
                 id: "yes".into(),
                 label: "Tidy them".into(),
+                orchestrator: false,
             },
             WaitOption {
                 id: "no".into(),
                 label: "Leave them".into(),
+                orchestrator: false,
             },
         ],
         action_key: None,
@@ -100,9 +103,7 @@ fn wait(wait_id: &str, stage: &str, question: &str) -> AwaitHumanDirective {
         assumption_reason: None,
         expires_at_ms: 0,
         questions: Vec::new(),
-        timeout: None,
         binds: None,
-        evidence_stage_id: None,
         question_fill: None,
         questions_from: None,
         reads_stages: Vec::new(),
@@ -532,7 +533,6 @@ async fn a_wait_whose_fill_has_no_stage_output_is_answered_not_shown() {
 fn open_wait() -> AwaitHumanDirective {
     let mut ask = wait("wait-open", "confirm", "Go ahead with the made-up change?");
     ask.expires_at_ms = 0;
-    ask.timeout = Some("none".into());
     ask
 }
 

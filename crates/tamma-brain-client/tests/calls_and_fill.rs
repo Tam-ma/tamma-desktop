@@ -70,6 +70,7 @@ fn step_directive(
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        prompt: None,
     }
 }
 
@@ -379,10 +380,12 @@ async fn wait_fill_questions_from_answer_stays_local_and_answer_not_shown() {
             WaitOption {
                 id: "yes".into(),
                 label: "Yes".into(),
+                orchestrator: false,
             },
             WaitOption {
                 id: "no".into(),
                 label: "No".into(),
+                orchestrator: false,
             },
         ],
         action_key: None,
@@ -390,9 +393,7 @@ async fn wait_fill_questions_from_answer_stays_local_and_answer_not_shown() {
         assumption_reason: None,
         expires_at_ms: 0,
         questions: Vec::new(),
-        timeout: None,
         binds: None,
-        evidence_stage_id: None,
         question_fill: Some(json!({"fill": "Tidy {plan.files} files?"})),
         questions_from: Some(json!({"stage": "plan", "field": "questions", "dedupe": true})),
         reads_stages: vec!["plan".into()],
@@ -770,15 +771,14 @@ async fn edge_cases_reject_triage_after_calls_oversized_calls_for_each_after_cal
         options: vec![WaitOption {
             id: "yes".into(),
             label: "Yes".into(),
+            orchestrator: false,
         }],
         action_key: None,
         assumed: None,
         assumption_reason: None,
         expires_at_ms: 0,
         questions: Vec::new(),
-        timeout: None,
         binds: None,
-        evidence_stage_id: None,
         question_fill: Some(json!({"fill": "Approve {plan.detail}?"})),
         questions_from: None,
         reads_stages: vec!["plan".into()],

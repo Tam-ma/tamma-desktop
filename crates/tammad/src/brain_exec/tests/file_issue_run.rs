@@ -60,6 +60,7 @@ fn directive() -> StepDirective {
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        prompt: None,
     }
 }
 
@@ -107,6 +108,14 @@ async fn a_file_issue_step_files_in_the_runs_repository_scrubbed_and_reuses_its_
     );
     assert!(forge.fake.gh_issue("other/secret", filed.number).is_none());
 
+    // The same step sent again in the same run (a retry before the server took the first
+    // answer) files nothing new and lists the issue once.
+    let replay = exec.execute(&ctx, &call(&title, &body));
+    assert_eq!(
+        replay.filed_issue.as_ref().map(|f| f.number),
+        Some(filed.number)
+    );
+
     // The same filing sent again (another run) reuses the open issue.
     let ctx2 = StepContext {
         run_id: "run-file-2",
@@ -123,4 +132,38 @@ async fn a_file_issue_step_files_in_the_runs_repository_scrubbed_and_reuses_its_
     let other = other.filed_issue.unwrap();
     assert!(!other.reused);
     assert_ne!(other.number, filed.number);
+
+    // Each run's result lists the issues it filed or reused, in order, and the step's local
+    // result carries `data.filed_issue` for a later step that reads it.
+    let wf_id = exec.workflow.as_ref().unwrap().workflow_id.clone();
+    let row = w.wf.workflow_status(json!({"workflow_id": wf_id})).unwrap();
+    let runs = &row["outputs"]["cloud_runs"];
+    let numbers = |run: &str| -> Vec<(u64, bool)> {
+        runs[run]["filed_issues"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{run}: {runs}"))
+            .iter()
+            .map(|f| {
+                (
+                    f["number"].as_u64().unwrap(),
+                    f["reused"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(numbers("run-file-1"), [(filed.number, false)]);
+    assert_eq!(
+        numbers("run-file-2"),
+        [(filed.number, true), (other.number, false)]
+    );
+    let kept =
+        w.wf.cloud_step_output_by_stage(&wf_id, "run-file-1", &directive.stage_id)
+            .unwrap()
+            .unwrap();
+    let kept: serde_json::Value = serde_json::from_str(&kept.text).unwrap();
+    assert_eq!(kept["status"], "done", "{kept}");
+    assert_eq!(
+        kept["data"]["filed_issue"]["number"], filed.number,
+        "{kept}"
+    );
 }

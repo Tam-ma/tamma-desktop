@@ -469,6 +469,21 @@ pub struct ApprovedRedChange {
     pub reason: String,
 }
 
+/// What a stage that wrote no document of its own keeps, so a later step that names the stage
+/// in `reads_stages` still reads why it ended as it did (its receipt, notes and checks).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepResult {
+    pub step_seq: u32,
+    pub body: String,
+    /// How many documents the run had saved when this was kept, so a read can tell which of
+    /// the two is newer. `None` on a result kept before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_saved: Option<usize>,
+}
+
+/// The most of one [`StepResult`] kept.
+pub const MAX_STEP_RESULT: usize = 16 * 1024;
+
 /// A deterministic test or lint run recorded against a specific worktree code fingerprint so
 /// subsequent stages (`VERIFY`, `SELF_REVIEW`, etc.) reuse the verified result instead of
 /// re-running the same command when the code has not changed.
@@ -516,6 +531,17 @@ pub struct Facts {
     /// The current step's brief (from the policy that runs the run).
     #[serde(default)]
     pub brief: String,
+    /// The earlier stages the current step reads (see `DevDecision::Execute::reads_stages`).
+    /// Stage ids only; the results stay in `dev_run_docs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads_stages: Vec<String>,
+    /// The newest [`StepResult`] of each stage that wrote no document, by stage id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub step_results: std::collections::BTreeMap<String, StepResult>,
+    /// Every issue this run filed or reused, in the order filed (the run result's
+    /// `filed_issues`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filed_issues: Vec<super::receipt::FiledIssue>,
     /// The tail of Desktop's last test run (local; the next prompt and a debug hand-off read it).
     #[serde(default)]
     pub last_test_output: Option<String>,
@@ -928,6 +954,16 @@ pub(crate) fn add_doc(conn: &Connection, run_id: &str, doc: &LocalDoc, now_ms: i
 }
 
 /// Every document of a run, oldest first.
+/// How many documents a run has saved.
+pub(crate) fn doc_count(conn: &Connection, run_id: &str) -> Result<usize> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM dev_run_docs WHERE run_id = ?1",
+        [run_id],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
 pub(crate) fn docs(conn: &Connection, run_id: &str) -> Result<Vec<LocalDoc>> {
     let mut stmt = conn.prepare(
         "SELECT stage, step_seq, kind, sha256, byte_len, body FROM dev_run_docs

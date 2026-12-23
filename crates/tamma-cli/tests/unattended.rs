@@ -1217,6 +1217,8 @@ async fn the_kit_grants_another_fix_round_on_a_review_escalation_card() {
     let home = tmp.path().join("h");
     expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
     tamma_workflows::tutorial::testing::seed_finished(&home.join("workflows")).unwrap();
+    // With no downloaded prompt store, the roles need prompts to run stages.
+    tamma_workflows::role_prompts::testing::seed_system_prompts(&home).unwrap();
 
     // Scripted agents: the plan's review approves; the first diff review and both fix rounds'
     // reviews (max_rounds 2) ask for changes; the round the kit grants is approved.
