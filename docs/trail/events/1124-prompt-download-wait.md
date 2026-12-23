@@ -39,8 +39,9 @@ without a run says why in its project's chat, in the same transaction that lets 
 offered, a definition that did not load, a flow that does not take the start, a recent run,
 waited too long, or a revoked device asked for it. One whose project is gone is only logged.
 Code floors, safety only: 64 kept per project and 64 KiB each (refused with
-`WORKFLOW.HELD_START.TOO_MANY` / `TOO_LARGE`), and 30 days at most. The flow's trigger sets
-its own age (`held_start_max_age_secs`, engine 3) up to that floor. With no flow store on this
+`WORKFLOW.HELD_START.TOO_MANY` / `TOO_LARGE`). A kept start has no age limit unless its flow's
+trigger sets one (`held_start_max_age_secs`, engine 3, at most 30 days, refused at load past
+that); the most a flow may set is never a default. With no flow store on this
 computer the daemon calls `set_shared_flows_off`: nothing is kept, and those kept end. Tamma's
 own starts are not kept, and schedules never start store flows.
 
@@ -63,8 +64,11 @@ own starts are not kept, and schedules never start store flows.
   resolver falls back to the role's `_system`. Make a fake answer the way the real one does,
   and compare a run that waited with a control run by status, escalation and verdict, not by
   status alone.
-- Anything kept for later needs bounds and an end the person sees: a code floor on count, size
-  and age, the flow's own age under it, and a line for every way it ends.
+- Anything kept for later needs bounds and an end the person sees: code floors on count and
+  size, an age only when the flow sets one (a ruled "no limit" default stands), and a line for
+  every way it ends.
+- `&self.db()?` does not coerce a `MutexGuard` to `&Connection`: `?` fixes the type first.
+  Bind the guard (`let conn = self.db()?;`), as the file's other callers do.
 - A test clock gives every row the same `held_at`: order kept rows by `rowid`, never by a
   random id, or "in the order made" is flaky.
 

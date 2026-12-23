@@ -1127,8 +1127,9 @@ fn a_definitions_folder_holds_one_file_per_version_and_sets_aside_what_does_not_
 }
 
 /// Review of #1124 (M3): how long a trigger's starts may be kept while the flow downloads is the
-/// flow's (`held_start_max_age_secs`, engine 3), up to the code floor: a definition asking for
-/// more, or naming it below engine 3, is refused when it loads. The format schema says the same.
+/// flow's (`held_start_max_age_secs`, engine 3, optional), at most 30 days: a definition asking
+/// for more, or naming it below engine 3, is refused when it loads. The format schema says the
+/// same.
 #[test]
 fn a_trigger_keeps_starts_as_long_as_it_says_up_to_the_code_floor() {
     use tamma_workflows::prompt_wait::HELD_START_MAX_AGE_SECS;
@@ -1158,7 +1159,7 @@ fn a_trigger_keeps_starts_as_long_as_it_says_up_to_the_code_floor() {
         loaded.flow(SAMPLE).unwrap().triggers["person-request"].held_start_max_age_secs,
         Some(HELD_START_MAX_AGE_SECS)
     );
-    // Not given: none, and the floor applies.
+    // Not given: none, and a kept start has no limit.
     let plain = load(&[(SAMPLE, &flow.to_string())]);
     assert_eq!(
         plain.flow(SAMPLE).unwrap().triggers["person-request"].held_start_max_age_secs,
@@ -1269,32 +1270,29 @@ fn a_kept_start_its_flow_does_not_run_says_why_by_how_the_flow_came() {
     assert_eq!(sample_runs_and_kept(&h), (1, 0));
 }
 
-/// Review of #1124 (M3): a kept start waits no longer than its flow's trigger says
-/// (`held_start_max_age_secs`), nor than the code floor when the flow says nothing: past it, it
-/// ends without a run and says so.
+/// Review of #1124 (M3, shepherd ruling): a kept start waits with no limit unless its flow's
+/// trigger says how long (`held_start_max_age_secs`): with no value, one kept for longer than
+/// the most a flow may set still runs when its flow comes; with one, past it, it ends without a
+/// run and says so. (A value past the most a flow may set is refused at load:
+/// `a_trigger_keeps_starts_as_long_as_it_says_up_to_the_code_floor`.)
 #[test]
-fn a_kept_start_waits_no_longer_than_its_flow_says_or_the_code_floor() {
+fn a_kept_start_ages_out_only_when_its_flow_says_how_long_it_may_wait() {
     use tamma_workflows::prompt_wait::{HeldStartEnd, HELD_START_MAX_AGE_SECS};
-    let expired = HeldStartEnd::Expired.kind().to_owned();
-    let ms = |secs: u64| i64::try_from(secs).unwrap() * 1000;
     let h = harness();
     let root = project(&h);
     let (wf, _) = open(&h, &root, false);
     let provided = (*wf.shared_flows()).clone();
 
-    // The flow says nothing: the floor.
+    // The flow says nothing: no limit, also past the most a flow may set.
     wf.set_shared_flows(not_fetched());
     kept_start(&wf, "person-request", "local:test");
-    h.clock.advance(ms(HELD_START_MAX_AGE_SECS));
-    let in_time = kept_start(&wf, "person-request", "local:test");
-    h.clock.advance(1_000);
+    h.clock
+        .advance(i64::try_from(HELD_START_MAX_AGE_SECS + 86_400).unwrap() * 1000);
     wf.set_shared_flows(provided);
-    assert_eq!(held_lines(&h), std::slice::from_ref(&expired));
-    // The one kept a second under the floor ran.
+    assert_eq!(held_lines(&h), Vec::<String>::new());
     assert_eq!(sample_runs_and_kept(&h), (1, 0));
-    assert!(in_time.starts_with("held-"));
 
-    // The flow says 60 s.
+    // The flow says 60 s: one kept 61 s ends, one kept 59 s runs.
     let mut doc = sample_value();
     doc["requires"]["engine"] = json!(">=3");
     doc["triggers"]["person-request"]["held_start_max_age_secs"] = json!(60);
@@ -1302,10 +1300,12 @@ fn a_kept_start_waits_no_longer_than_its_flow_says_or_the_code_floor() {
     assert!(sixty.broken.is_empty(), "{:?}", sixty.broken);
     wf.set_shared_flows(not_fetched());
     kept_start(&wf, "person-request", "local:test");
-    h.clock.advance(61_000);
+    h.clock.advance(2_000);
+    kept_start(&wf, "person-request", "local:test");
+    h.clock.advance(59_000);
     wf.set_shared_flows(sixty);
-    assert_eq!(held_lines(&h), [expired.clone(), expired]);
-    assert_eq!(sample_runs_and_kept(&h), (1, 0));
+    assert_eq!(held_lines(&h), [HeldStartEnd::Expired.kind()]);
+    assert_eq!(sample_runs_and_kept(&h).1, 0);
 }
 
 /// Review of #1124 (M3, M5): the code floors on kept starts. A project keeps at most

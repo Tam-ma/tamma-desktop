@@ -18,8 +18,8 @@
 //!
 //! Kept starts have code floors, for safety only: at most [`MAX_HELD_STARTS_PER_PROJECT`] for a
 //! project and [`MAX_HELD_START_BYTES`] each (a start past one is refused with its code, never
-//! dropped), and none waits longer than [`HELD_START_MAX_AGE_SECS`]. How long a flow's start may
-//! wait is the flow's own (its trigger's `held_start_max_age_secs`), up to that floor.
+//! dropped). A kept start waits with no limit unless its flow's trigger says how long
+//! (`held_start_max_age_secs`, at most [`HELD_START_MAX_AGE_SECS`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -116,8 +116,8 @@ pub const HELD_START_KEPT_EVENT: &str = "WORKFLOW.HELD_START.KEPT";
 /// A kept start was cancelled; it never runs (ids only).
 pub const HELD_START_CANCELLED_EVENT: &str = "WORKFLOW.HELD_START.CANCELLED";
 
-/// The longest any start is kept, whatever its flow says: 30 days. A flow's trigger asks for
-/// less with `held_start_max_age_secs`; a definition asking for more is refused when it loads.
+/// The most a flow's trigger may set as `held_start_max_age_secs`: 30 days. A definition asking
+/// for more is refused when it loads. Not a default: with no value a kept start never ages out.
 pub const HELD_START_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// The most starts kept at once for one project.
@@ -172,7 +172,7 @@ pub enum HeldStartEnd {
     Invalid,
     /// A run a moment ago already did it; its result stands.
     Recent,
-    /// It waited longer than its flow, or the code floor, lets a start wait.
+    /// It waited longer than its flow's trigger lets a start wait.
     Expired,
     /// Who asked for it (a paired device since revoked) may no longer.
     NotAllowed,
@@ -569,7 +569,8 @@ impl Workflows {
     }
 
     /// Makes kept start `id` if it is still kept and its flow no longer may come: unless it
-    /// waited too long, or who asked may no longer. It is let go in the transaction that says
+    /// waited longer than its flow's trigger allows (no value: no limit), or who asked may no
+    /// longer. It is let go in the transaction that says
     /// how it ended, so a line that could not be written leaves it kept, to end again.
     fn start_held(&self, id: &str) -> Result<()> {
         let _one = lock(&self.prompt_waits.held_starts);
@@ -597,10 +598,11 @@ impl Workflows {
         let max_age = flows
             .startable(&flow)
             .and_then(|f| f.triggers.get(&trigger))
-            .and_then(|rule| rule.held_start_max_age_secs)
-            .unwrap_or(HELD_START_MAX_AGE_SECS);
-        let end = if i128::from(self.secs_since(&held_at)) > i128::from(max_age) {
-            tracing::info!(flow = %flow, max_age, "a kept flow start waited too long");
+            .and_then(|rule| rule.held_start_max_age_secs);
+        let end = if max_age
+            .is_some_and(|max| i128::from(self.secs_since(&held_at)) > i128::from(max))
+        {
+            tracing::info!(flow = %flow, ?max_age, "a kept flow start waited too long");
             Some(HeldStartEnd::Expired)
         } else if !self.principal_allowed(&principal) {
             tracing::info!(flow = %flow, "who asked for a kept flow start may no longer");
