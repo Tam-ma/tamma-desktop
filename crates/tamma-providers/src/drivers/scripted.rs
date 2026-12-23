@@ -432,6 +432,9 @@ pub struct SeenSandbox {
     pub scratch: std::path::PathBuf,
     /// The policy's write roots (`None`: unlimited within the run).
     pub write_roots: Option<Vec<std::path::PathBuf>>,
+    /// The turn's commands may run local servers (the person's setting, unless the hub took it
+    /// away for this turn).
+    pub local_server: bool,
     /// What the turn's working folder held when the turn started: each entry's name and
     /// whether it is an empty folder (`None`: no folder, or it could not be read).
     pub cwd_entries: Option<Vec<(String, bool)>>,
@@ -567,6 +570,7 @@ impl ProviderDriver for ScriptedDriver {
                 run_root: prepared.policy.run_root().to_path_buf(),
                 scratch: prepared.policy.scratch().to_path_buf(),
                 write_roots: prepared.policy.write_roots().map(<[_]>::to_vec),
+                local_server: prepared.local_server,
                 cwd_entries: ctx.cwd.as_deref().and_then(folder_entries),
             });
         let (script, streamed) = {

@@ -2305,6 +2305,29 @@ mod tests {
     mod flow_triggers;
     mod watchdog;
 
+    /// A daemon that stopped mid-turn left a turn's private folder: the next one clears it at
+    /// startup (`open_sandbox`), before any turn can run, and leaves everything else there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_clears_folders_turns_left_behind() {
+        let dir = tempfile::Builder::new().prefix("dl").tempdir().unwrap();
+        let root = StateRoot::open(dir.path()).unwrap();
+        let folders = root.path().join("turn-scratch");
+        let left = folders.join(format!("turn-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(left.join("nested")).unwrap();
+        std::fs::write(left.join("nested").join("file"), b"x").unwrap();
+        let other = folders.join("keep-me");
+        std::fs::create_dir_all(&other).unwrap();
+        let mut config = DaemonConfig::new(root);
+        config.schedule_tick = None;
+        let daemon = crate::start(config).await.unwrap();
+        assert!(
+            !left.exists(),
+            "the leftover turn folder is cleared at startup"
+        );
+        assert!(other.is_dir(), "only turn folders are touched");
+        daemon.shutdown().await;
+    }
+
     /// The drain closes the provider hub: a thread of this daemon still running afterwards (a
     /// model refresh, a sign-in) never writes `state.json`, which the next daemon on the folder
     /// owns once this one has stopped.

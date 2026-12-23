@@ -853,6 +853,63 @@ fn bridge_interrupt_deny_and_errors() {
 
 // --- launch preparation ------------------------------------------------------------------------
 
+/// A folder the hub made for a turn that named none is no project: no read is pre-approved, the
+/// person's setting sources stay out, a session is never resumed there, and none is kept.
+#[test]
+fn an_own_folder_turn_is_treated_as_having_no_project_folder() {
+    let (tmp, mut ctx) = context(json!({}));
+    let folder = tmp.path().join("turn-scratch").join("turn-1");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "judge this");
+    req.allowed_tools = Some(vec!["Read".into()]);
+    req.native_thread_id = Some("s-1".into());
+
+    // A project folder: the read is pre-approved, the account's own settings load, and the
+    // session resumes.
+    ctx.cwd = Some(folder.clone());
+    let project = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    assert!(
+        project.args.iter().any(|a| a == "--allowedTools"),
+        "{:?}",
+        project.args
+    );
+    assert!(
+        project.args.iter().any(|a| a == "--setting-sources=user"),
+        "{:?}",
+        project.args
+    );
+    assert!(
+        project.args.iter().any(|a| a == "--resume=s-1"),
+        "{:?}",
+        project.args
+    );
+    assert!(!project.args.iter().any(|a| a == "--no-session-persistence"));
+    drop(project);
+
+    ctx.own_folder = true;
+    let own = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    assert!(
+        !own.args.iter().any(|a| a == "--allowedTools"),
+        "{:?}",
+        own.args
+    );
+    assert!(
+        own.args.iter().any(|a| a == "--setting-sources="),
+        "{:?}",
+        own.args
+    );
+    assert!(
+        !own.args.iter().any(|a| a.starts_with("--resume")),
+        "{:?}",
+        own.args
+    );
+    assert!(
+        own.args.iter().any(|a| a == "--no-session-persistence"),
+        "{:?}",
+        own.args
+    );
+}
+
 fn absolute_missing_binary() -> String {
     std::env::temp_dir()
         .join("tamma-no-such-claude-binary")
@@ -888,6 +945,7 @@ fn context(config: Value) -> (tempfile::TempDir, DriverContext) {
         mcp_servers: Vec::new(),
         agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
         sandbox_write_roots: Vec::new(),
+        own_folder: false,
     };
     (tmp, ctx)
 }

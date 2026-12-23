@@ -648,6 +648,44 @@ fn no_reply_by_the_deadline_a_failed_turn_or_no_judge_goes_to_the_person() {
         Some("the judge turn failed: The account is out of usage.")
     );
 
+    // A cause naming a home path and a person keeps neither, and stays on one line.
+    let home = tempfile::tempdir().unwrap();
+    let home = tamma_core::paths::canonicalize(home.path()).unwrap();
+    let config = home.join(".claude").join("settings.json");
+    let email = format!("{}@{}", "someone", "example.org");
+    let failing = Arc::new(FakeJudge {
+        seen: Mutex::default(),
+        cancelled: Mutex::default(),
+        reply: Err(format!(
+            "could not read {} for {email}\nsecond\tline",
+            config.display()
+        )),
+        hold: None,
+    });
+    let record = run(
+        Some(&Attached::new(failing, JUDGE_DEADLINE)),
+        &ask,
+        "p",
+        &|| false,
+    );
+    assert_eq!(record.outcome, JudgeOutcome::Failed);
+    let reason = record.reason.unwrap();
+    assert!(
+        reason.starts_with("the judge turn failed: could not read "),
+        "{reason}"
+    );
+    assert!(!reason.contains(&*home.to_string_lossy()), "{reason}");
+    assert!(!reason.contains(&email), "{reason}");
+    assert!(
+        reason.contains(tamma_core::redact::LOCAL_PATH_REDACTED),
+        "{reason}"
+    );
+    assert!(
+        reason.contains(tamma_core::redact::EMAIL_REDACTED),
+        "{reason}"
+    );
+    assert!(!reason.contains(['\n', '\t']), "{reason}");
+
     let record = run(None, &ask, "p", &|| false);
     assert_eq!(record.outcome, JudgeOutcome::Unavailable);
 }

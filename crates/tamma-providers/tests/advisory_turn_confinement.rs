@@ -5,11 +5,12 @@
 //! denied (even a plain `git ls-files`), and the flow check never ran. Each such turn now gets
 //! an empty folder of its own for the attempt, confined (with the write roots where the backend
 //! can hold them: macOS's Seatbelt; Linux's backends refuse such a policy, so there the turn is
-//! refused, as every turn with write roots is) and removed after.
+//! refused, as every turn with write roots is) and removed after. Such a turn never resumes a
+//! native session (each attempt's folder is new), gets no local servers, and does not start
+//! when its folder cannot be made.
 //!
 //! The test executable also serves as the sandbox's probe and exec entry points, and sets this
 //! process's environment, so it holds its cases in one `main` (no libtest harness).
-#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -25,10 +26,14 @@ use tamma_providers::sandbox::CommandSandbox;
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderHub};
 use tamma_sandbox::{probe, SandboxConfig};
 
-const TESTS: [&str; 3] = [
+const TESTS: [&str; 7] = [
     "a_judge_turn_with_no_folder_is_confined_to_the_write_roots",
     "a_flow_planner_turn_with_no_folder_is_confined_to_the_write_roots",
     "without_a_sandbox_a_judge_turn_with_write_roots_still_refuses_to_start",
+    "a_folderless_turn_never_resumes_a_native_session",
+    "a_folderless_turn_whose_folder_cannot_be_made_does_not_start",
+    "a_turn_naming_only_a_temp_folder_is_confined_there",
+    "claude_code_gets_a_launcher_for_a_folderless_turn",
 ];
 
 fn main() {
@@ -61,6 +66,22 @@ fn main() {
     if wanted(TESTS[2]) {
         without_a_sandbox_a_judge_turn_with_write_roots_still_refuses_to_start();
         println!("{}: ok", TESTS[2]);
+    }
+    if wanted(TESTS[3]) {
+        a_folderless_turn_never_resumes_a_native_session();
+        println!("{}: ok", TESTS[3]);
+    }
+    if wanted(TESTS[4]) {
+        a_folderless_turn_whose_folder_cannot_be_made_does_not_start();
+        println!("{}: ok", TESTS[4]);
+    }
+    if wanted(TESTS[5]) {
+        a_turn_naming_only_a_temp_folder_is_confined_there();
+        println!("{}: ok", TESTS[5]);
+    }
+    if wanted(TESTS[6]) {
+        claude_code_gets_a_launcher_for_a_folderless_turn();
+        println!("{}: ok", TESTS[6]);
     }
 }
 
@@ -323,6 +344,7 @@ fn confined_with_and_without_write_roots(turn: fn() -> TurnSpec) {
     assert_eq!(confined.run_root, cwd);
     assert_eq!(confined.scratch, cwd, "one folder for both");
     assert_eq!(confined.write_roots, None);
+    assert!(!confined.local_server, "an advisory turn runs no servers");
     starts_empty(&confined);
 
     // Write roots set: confined to them where the backend can say so; elsewhere nothing is
@@ -353,8 +375,8 @@ fn a_flow_planner_turn_with_no_folder_is_confined_to_the_write_roots() {
     confined_with_and_without_write_roots(flow_planner_turn);
 }
 
-/// No sandbox backend: no folder is made, and Claude Code's own check still refuses the turn
-/// before anything starts, naming the setting (fail closed).
+/// No sandbox backend: the turn still gets a private folder (never the profile folder), and
+/// Claude Code's own check refuses it before anything starts, naming the setting (fail closed).
 fn without_a_sandbox_a_judge_turn_with_write_roots_still_refuses_to_start() {
     if cfg!(not(unix)) {
         // The stand-in Claude Code below is a shell script.
@@ -401,4 +423,170 @@ fn without_a_sandbox_a_judge_turn_with_write_roots_still_refuses_to_start() {
     assert!(text.contains(ENV), "{text}");
     assert!(text.contains("could not be confined"), "{text}");
     assert!(own_folders(&f.state).is_empty());
+}
+
+/// A hub whose one account is a scripted driver that wraps its commands (as Claude Code's
+/// stream-json transport does), with Tamma's folder at `f.state` and no sandbox.
+fn scripted_hub(f: &Folders) -> (Arc<ScriptedAccountHandle>, Arc<ProviderHub>) {
+    let factory = ScriptedFactory::new();
+    let hub = hub(&f.state, factory.clone(), scripted_instance());
+    let account = factory.account("first");
+    account.set_command_sandbox(true);
+    hub.set_sandbox(None);
+    (account, hub)
+}
+
+type ScriptedAccountHandle = tamma_providers::drivers::ScriptedAccount;
+
+/// `{wf}:fix-size` and `{wf}:settle` reuse their key across rounds. Each attempt runs in a new
+/// folder, and Claude Code finds a session by its folder, so the second turn on the key is never
+/// handed the first one's session to resume.
+fn a_folderless_turn_never_resumes_a_native_session() {
+    let f = folders();
+    let (account, hub) = scripted_hub(&f);
+    let turn = || {
+        let mut t = judge_turn();
+        t.workflow_id = "wf-1:fix-size".into();
+        t
+    };
+    for _ in 0..2 {
+        let exec = TurnExecutionContext::new(Arc::new(NullSink));
+        let v = hub.run_turn_streaming(turn(), &exec).unwrap();
+        assert_eq!(v["status"], "completed", "{v}");
+    }
+    let requests = account.requests();
+    assert_eq!(requests.len(), 2);
+    for r in &requests {
+        assert_eq!(r.native_thread_id, None, "{r:?}");
+        assert!(!r.fork_session);
+    }
+    let cwd = account.cwd_seen();
+    assert_eq!(cwd.len(), 2);
+    let (a, b) = (cwd[0].clone().unwrap(), cwd[1].clone().unwrap());
+    assert_ne!(a, b, "each attempt gets a new folder");
+    for d in [&a, &b] {
+        assert!(d.starts_with(f.state.join("turn-scratch")), "{d:?}");
+        assert!(!d.exists());
+    }
+}
+
+/// `turn-scratch` planted as a link out of Tamma's folder: no folder is made there (or
+/// anywhere), and the turn does not start, with write roots set or not.
+fn a_folderless_turn_whose_folder_cannot_be_made_does_not_start() {
+    if cfg!(not(unix)) {
+        return;
+    }
+    let f = folders();
+    let elsewhere = f.home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&elsewhere, f.state.join("turn-scratch")).unwrap();
+    let (account, hub) = scripted_hub(&f);
+    for roots in [true, false] {
+        if roots {
+            std::env::set_var(ENV, std::env::join_paths([f.out.as_path()]).unwrap());
+        }
+        let exec = TurnExecutionContext::new(Arc::new(NullSink));
+        let result = hub.run_turn_streaming(judge_turn(), &exec);
+        std::env::remove_var(ENV);
+        let err = result.expect_err("a turn whose folder cannot be made does not start");
+        assert!(err.message.contains("did not start"), "{}", err.message);
+    }
+    assert_eq!(account.counters().turns, 0, "no driver ran");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    assert!(std::fs::symlink_metadata(f.state.join("turn-scratch"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+/// The Orchestrator's chat for a project that is not in Git names only its private temp folder
+/// (`orc.rs`): the turn runs there, confined to it, not in the account's profile folder.
+fn a_turn_naming_only_a_temp_folder_is_confined_there() {
+    let f = folders();
+    let Some(sb) = sandbox(&f) else { return };
+    let temp = f.state.join("workflows").join("temp").join("orc-1");
+    std::fs::create_dir_all(&temp).unwrap();
+    let mut turn = judge_turn();
+    turn.approval_policy.scratch_dir = Some(temp.clone());
+    let seen = dispatch(&f, &sb, turn, false);
+    assert_eq!(seen.cwd, Some(temp.clone()));
+    let confined = seen
+        .sandbox
+        .expect("a turn naming only a temp folder is confined");
+    assert_eq!(confined.run_root, temp);
+    assert_eq!(confined.scratch, temp);
+    assert!(!confined.local_server, "an advisory turn runs no servers");
+    assert!(own_folders(&f.state).is_empty(), "no other folder is made");
+}
+
+/// The real Claude Code driver, not a scripted one: for a folderless turn it starts Claude Code
+/// in the turn's own folder with the sandbox launcher as its shell prefix, a fresh session that
+/// is not kept, and none of the person's settings.
+fn claude_code_gets_a_launcher_for_a_folderless_turn() {
+    if cfg!(not(unix)) {
+        return;
+    }
+    let f = folders();
+    let Some(sb) = sandbox(&f) else { return };
+    let bin = f.home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = f.home.join("launches");
+    let binary = bin.join("claude");
+    // One `printf` per start, so a background version read and the turn never interleave.
+    std::fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\nprintf '%s|%s|%s\\n' \"${prefix}\" \"$(pwd -P)\" \"$*\" >> '{log}'\nexit 1\n",
+            prefix = tamma_providers::sandbox::CLAUDE_SHELL_PREFIX_ENV,
+            log = log.display(),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hub = hub(
+        &f.state,
+        Arc::new(OfficialDriverFactory),
+        json!({
+            "instance_id": "first", "driver": "claude", "account": "first",
+            "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+            "credential": {"source": "inline", "value": "test-token"},
+            "config": {"binary": binary.to_string_lossy()},
+        }),
+    );
+    hub.set_sandbox(Some(sb));
+    let exec = TurnExecutionContext::new(Arc::new(NullSink));
+    let v = hub.run_turn_streaming(judge_turn(), &exec);
+    assert!(
+        v.as_ref().map_or(true, |v| v["status"] != "completed"),
+        "the stand-in never answers: {v:?}"
+    );
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let turn = text
+        .lines()
+        .find(|l| {
+            l.split('|')
+                .nth(2)
+                .is_some_and(|args| args.split(' ').any(|a| a == "-p"))
+        })
+        .unwrap_or_else(|| panic!("Claude Code was started for the turn: {text:?}"));
+    let parts: Vec<&str> = turn.splitn(3, '|').collect();
+    let (prefix, cwd, args) = (parts[0], Path::new(parts[1]), parts[2]);
+    assert!(
+        Path::new(prefix).starts_with(&f.state),
+        "the sandbox launcher is the shell prefix: {turn:?}"
+    );
+    assert!(cwd.starts_with(f.state.join("turn-scratch")), "{turn:?}");
+    let args: Vec<&str> = args.split(' ').collect();
+    assert!(args.contains(&"--no-session-persistence"), "{args:?}");
+    assert!(!args.iter().any(|a| a.starts_with("--resume")), "{args:?}");
+    assert!(args.contains(&"--setting-sources="), "{args:?}");
+    assert!(
+        own_folders(&f.state).is_empty(),
+        "removed after the attempt"
+    );
 }
