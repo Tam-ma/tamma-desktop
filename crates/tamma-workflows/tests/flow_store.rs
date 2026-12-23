@@ -1571,6 +1571,9 @@ fn kept_flow_starts_run_once_each_across_a_restart_and_a_cancelled_one_never() {
     assert_eq!(made.data.as_ref().unwrap()["workflow_id"], json!(first));
 }
 
+/// The project the kept starts are for: an id no line's words could contain by chance.
+const KEPT_PROJECT: &str = "shop-7f3a";
+
 /// A store flow, kept, and the flow its store will bring; `folder`: the project has one.
 struct Kept {
     h: Harness,
@@ -1617,7 +1620,7 @@ impl Kept {
     }
 
     fn start(&self, wf: &tamma_workflows::Workflows, trigger: &str, q: &str) -> Value {
-        let ask = json!({"flow_id": OWN, "project_id": "proj", "trigger": trigger,
+        let ask = json!({"flow_id": OWN, "project_id": KEPT_PROJECT, "trigger": trigger,
                          "input": {"q": q}});
         wf.shared_flow_start(ask, "local:test").unwrap()
     }
@@ -1765,7 +1768,8 @@ fn a_kept_start_that_ends_without_a_run_says_why() {
     k.arrive(&wf);
     assert_eq!(asked_of(&k.h, OWN), Vec::<Value>::new());
     assert_eq!(k.lines(), [line(HeldStartEnd::NoProject)]);
-    assert!(!k.lines()[0].1.contains(&id) && !k.lines()[0].1.contains("proj"));
+    // Neither the kept start's id nor the project's id is in what the person reads.
+    assert!(!k.lines()[0].1.contains(&id) && !k.lines()[0].1.contains(KEPT_PROJECT));
     assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
 
     // Failed: the start itself failed.
