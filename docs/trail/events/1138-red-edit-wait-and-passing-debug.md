@@ -85,3 +85,7 @@ The server's list for tamma #873 settled what counts toward debugging and what d
   `answered_result` with `red_tests_edited`, and the attempt right after it asks the card
   again at once, with no attempt spent (tamma #873). The debug run's own copy of the rule
   still ends that run, which keeps the pinned tabby fix.
+- On Tamma AI, a refused `n/a` went out as `failed`, which engine 21 counts as a measured
+  verify failure. `wire_receipt` now sends it as `n/a` with empty evidence, which the
+  engine reads as an evidence gap (a refusal), with no wire change. A real failure, a build
+  Tamma ran included, still goes as `failed`.

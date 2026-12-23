@@ -87,6 +87,10 @@ impl BrainDev {
 /// conversion cannot fail. `every_receipt_field_fits_the_cell` fills every field to keep it so.
 /// `tests_passed` goes only when Tamma measured it (ran the test command itself): the agent's
 /// word about its tests is no result for the cell to count.
+///
+/// An `n/a` Tamma did not accept (`na_refused`) is kept locally as a failed item; it goes as
+/// `n/a` with no evidence, which the cell reads as an evidence gap: a refusal, never a measured
+/// failure. An item that really failed (a build Tamma ran included) goes as `failed`.
 pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
     // Whether the turn was stopped is the local policy's business, not the cell's; the names of
     // the new tests that already pass are the project's, and stay on this computer.
@@ -94,15 +98,20 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
         turn_stopped: false,
         tests_measured: false,
         tests_passed: r.tests_passed.filter(|_| r.tests_measured),
-        coding: r
-            .coding
-            .clone()
-            .map(|c| tamma_workflows::devruns::receipt::CodingReceipt {
+        coding: r.coding.clone().map(|mut c| {
+            let refused = c.na_refused.take().unwrap_or_default();
+            for x in c.checks.iter_mut().flatten() {
+                if refused.contains(&x.id) {
+                    x.status = "n/a".into();
+                    x.evidence = String::new();
+                }
+            }
+            tamma_workflows::devruns::receipt::CodingReceipt {
                 already_passing: None,
                 head_red_tests_sha256: None,
-                na_refused: None,
                 ..c
-            }),
+            }
+        }),
         ..r.clone()
     };
     serde_json::to_value(&r)
@@ -578,6 +587,62 @@ mod tests {
             message: "/home/dev/shop".into(),
             retry_after_ms: None,
         }
+    }
+
+    /// An `n/a` Tamma did not accept goes to the cell as `n/a` with no evidence (an evidence gap
+    /// there, a refusal), never as `failed`; a build Tamma ran that failed still goes as
+    /// `failed`, and Tamma's measured `tests_passed` goes as it is.
+    #[test]
+    fn a_refused_na_goes_as_an_evidence_gap_and_a_real_failure_as_failed() {
+        let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut r = StepReceipt::with_status(Status::Succeeded);
+        r.tests_measured = true;
+        r.tests_passed = Some(true);
+        r.coding = Some(CodingReceipt {
+            checks: Some(vec![
+                CodingCheck {
+                    id: "build".into(),
+                    status: "failed".into(),
+                    evidence: digest('b'),
+                },
+                CodingCheck {
+                    id: "data".into(),
+                    status: "failed".into(),
+                    evidence: digest('d'),
+                },
+                CodingCheck {
+                    id: "logs".into(),
+                    status: "done".into(),
+                    evidence: digest('l'),
+                },
+            ]),
+            na_refused: Some(vec!["data".into()]),
+            ..CodingReceipt::default()
+        });
+        let wire = wire_receipt(&r);
+        let v = serde_json::to_value(&wire).unwrap();
+        let check = |id: &str| {
+            v["coding"]["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(
+            check("data"),
+            json!({"id": "data", "status": "n/a", "evidence": ""})
+        );
+        assert_eq!(check("build")["status"], "failed");
+        assert_eq!(check("build")["evidence"], digest('b'));
+        assert_eq!(check("logs")["status"], "done");
+        assert_eq!(wire.tests_passed, Some(true));
+        assert!(wire.coding.as_ref().unwrap().is_closed());
+        assert!(!v.to_string().contains("na_refused"));
+        // The local receipt keeps the item as Tamma recorded it.
+        let local = r.coding.as_ref().unwrap().checks.as_ref().unwrap();
+        assert_eq!(local[1].status, "failed");
     }
 
     #[test]
