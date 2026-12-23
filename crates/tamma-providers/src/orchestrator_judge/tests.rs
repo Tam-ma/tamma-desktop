@@ -535,7 +535,8 @@ fn each_judge_turn_has_its_own_key_never_the_orchestrator_chat() {
     let policy = policy();
     let req = bash(UNREAD_NO_PATH);
     let audit = rules(&policy, root.path(), &req);
-    assert_eq!(audit.reason.code(), ReasonCode::ActionMissing, "{audit:?}");
+    // `nohup` keeps the rules from proving the read: above the dial, for the model to map.
+    assert_eq!(audit.reason.code(), ReasonCode::ExceedsDial, "{audit:?}");
     let ask = Ask::from_rules(&policy, Some(root.path()), &req, &audit, AskedBy::default());
     let judge = FakeJudge::answering(&list(&[&[("agent.analyze", &[], &[])]]));
     for _ in 0..2 {
