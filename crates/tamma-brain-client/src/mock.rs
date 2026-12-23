@@ -148,17 +148,21 @@ struct RunState {
     escalates_at_end: bool,
     /// The `sub_flow` stage whose children are still to start, one per answer
     /// (`sequential`): the stage's step, the stage, and the children left with their number.
-    pending_flow: Option<(
-        StepDirective,
-        MockSubFlowStage,
-        VecDeque<(usize, MockChildFlow)>,
-    )>,
+    pending_flow: Option<PendingFlow>,
     /// Waits the test scripted (see [`MockBrain::set_playbook_waits`]): `(after stage, wait)`.
     scripted_waits: VecDeque<(String, AwaitHumanDirective)>,
     /// The open wait is a scripted one: `respond` takes any choice and goes on with the
     /// playbook.
     scripted_open: bool,
 }
+
+/// A `sequential` `for_each` stage still starting children: the stage's step, the stage,
+/// and the children left, each with its target number.
+type PendingFlow = (
+    StepDirective,
+    MockSubFlowStage,
+    VecDeque<(usize, MockChildFlow)>,
+);
 
 /// A `sub_flow` stage of a made-up flow: the children it starts in one answer (more than one
 /// is a `for_each` stage, each with its `target`), and whether the run goes on when one of
@@ -513,7 +517,7 @@ impl MockBrain {
     pub fn child_runs(&self, run_id: &str) -> Vec<String> {
         self.state
             .lock()
-            .unwrap()
+            .expect("mock state")
             .runs
             .get(run_id)
             .map(|r| r.children.clone())
