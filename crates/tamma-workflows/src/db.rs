@@ -821,10 +821,16 @@ fn migrate_23(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
-/// Store flow starts kept until their flow comes (`crate::prompt_wait`): one per flow, project,
-/// trigger and input, made once.
+/// The store flow starts kept until their flow comes (#1124).
 fn migrate_24(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
-    tx.execute_batch(
+    held_flow_starts(tx)
+}
+
+/// Makes the table of kept store flow starts if it is not there. Run by its migration and again
+/// on every open, so it does not hang on its migration's number: a file another build stamped
+/// with that number for something else still gets it.
+fn held_flow_starts(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS held_flow_starts (
             held_id TEXT PRIMARY KEY,
             flow_id TEXT NOT NULL,
@@ -904,6 +910,7 @@ pub fn open(path: &Path, now: &str) -> Result<Connection> {
         }
         tx.commit()?;
     }
+    held_flow_starts(&conn)?;
     Ok(conn)
 }
 
@@ -954,6 +961,52 @@ pub fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file another build stamped 24 for its own change (#1111 marks status checks) still
+    /// gets the kept store flow starts' table, whatever number that migration has here.
+    #[test]
+    fn a_file_stamped_24_by_another_change_still_gets_the_held_flow_starts_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            for (target, migrate) in MIGRATIONS.iter().filter(|(v, _)| *v <= 23) {
+                let tx = conn.transaction().unwrap();
+                migrate(&tx, "2026-11-01T00:00:00Z").unwrap();
+                set_version(&tx, *target).unwrap();
+                tx.commit().unwrap();
+            }
+            // The other change's 24: something else, and the stamp.
+            let tx = conn.transaction().unwrap();
+            tx.execute("UPDATE workflows SET params = params", [])
+                .unwrap();
+            set_version(&tx, 24).unwrap();
+            tx.commit().unwrap();
+            let tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'held_flow_starts'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(tables, 0);
+        }
+        let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        let insert = "INSERT INTO held_flow_starts
+            (held_id, flow_id, project_id, trigger, input, raw, principal, held_at)
+            VALUES (?1, 'f', 'p', 't', '\"a\"', '{}', 'local:test', 'now')";
+        conn.execute(insert, ["held-1"]).unwrap();
+        // One kept start per flow, project, trigger and input.
+        assert!(conn.execute(insert, ["held-2"]).is_err());
+        drop(conn);
+        // Opened again, what was kept stays.
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM held_flow_starts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1);
+    }
 
     /// A file at schema 6 (the release before alert triage) with one intake row.
     fn schema_6(path: &Path) {
