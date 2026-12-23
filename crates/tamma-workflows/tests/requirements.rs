@@ -8788,3 +8788,108 @@ fn an_open_point_that_repeats_a_question_is_settled_only_by_the_persons_own_answ
         );
     }
 }
+
+/// Bench run s1 (orch-claude-opus-5, 0.1.70, 15:43–15:45): the person answered round 1 on the
+/// card (r1q3, r1q4 and r1q5 with "No preference …"), the writer reworded r1q4, r1q5 and r1q3
+/// as open points 1–3 without naming them, and the open-points card asked them again. The
+/// questions, answers and points are the run's, word for word. With `linked` the writer names
+/// each reworded point's question (`restates`, the write step's output shape since #1109): the
+/// person's card answers settle them, and the card asks only the new point. Without it (what
+/// 0.1.70's writer gave) the reworded points are still asked: a link is the only way a
+/// rewording is known to repeat a question.
+fn moved_meeting_open_points(linked: bool) -> Vec<String> {
+    const LEFT: &str =
+        "No preference; the ticket doesn't specify that. Use your judgment and keep to the original request.";
+    const SERIES: &str = "For a recurring meeting, ask: \"this one\" or \"this and following\". \"This and following\" shifts every later meeting by the same amount, the same number of days and the same new local start time, and they all stay in the one series. If any new time is taken or outside opening hours, refuse the whole move, say which dates, and leave everything as it was.";
+    let length = "When a move crosses a clock change or a time zone, should \"keeps its length\" mean the same elapsed (UTC) time or the same local wall-clock length?";
+    let moved = "When a \"this and following\" move covers a meeting that was already moved on its own, should that meeting shift from its current time, shift from its original time, or be skipped?";
+    let london = "For the London end-of-day fix, should only an end of exactly 00:00 be allowed, with other bookings that cross into the next day still refused?";
+    let room = "For a \"this and following\" move to another room, do the later meetings also move to the new room at the same new local start time?";
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 75);
+    wf.set_waker(Arc::new(|_, _| {}));
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [
+            {"text": "When someone moves a meeting that is part of a series, what should move?", "options": ["Only that one meeting", "The whole series", "Let the person choose", "That meeting and all later ones"]},
+            {"text": "If some meetings in a series can't move because the new slot is taken, what should happen?", "options": ["Move none of them and explain why", "Move the free ones and list the ones that clash"]},
+            {"text": "For the London 23:30–00:00 bug, what end times should be allowed?", "options": ["End at exactly 00:00 only", "Allow bookings that run past midnight"]},
+            {"text": "When a move crosses a clock change, or a room in another time zone, how is \"keeps its length\" measured?", "options": ["Real elapsed minutes", "Same clock times in the new room"]},
+            {"text": "If a meeting has already been moved and someone later moves the whole series, what happens to that meeting?", "options": ["It keeps its own new time", "It follows the series move"]},
+        ]}),
+    );
+    let open_points = if linked {
+        json!([
+            {"point": length, "restates": "r1q4", "description": length},
+            {"point": moved, "restates": "r1q5", "description": moved},
+            {"point": london, "restates": "r1q3", "description": london},
+            room
+        ])
+    } else {
+        json!([length, moved, london, room])
+    };
+    let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
+    model.push(
+        "write",
+        json!({
+            "issueId": "local",
+            "summary": "Move a booking to another time, day or room, recurring meetings included.",
+            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A booking or a series can be moved.", "asks": asks}],
+            "outOfScope": [],
+            "assumptions": ["A move keeps the booking's identity (its id and feed UID) and increases SEQUENCE."],
+            "openPoints": open_points
+        }),
+    );
+    let (work, run) = start(
+        &wf,
+        "Move a booking instead of cancelling and re-booking, recurring meetings included. A moved meeting keeps its length. Fix the London room, our 24-hour night desk.",
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    let answers: Vec<Value> = r["wait"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| {
+            let id = q["id"].as_str().unwrap();
+            let answer = if matches!(id, "r1q1" | "r1q2") {
+                SERIES
+            } else {
+                LEFT
+            };
+            json!({"question_id": id, "answer": answer})
+        })
+        .collect();
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    respond(&wf, &run, "approve");
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    wf.drive(&work).unwrap();
+    let card = open_points_task(&wf, &work);
+    card["subject"]["questions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("an open-points card: {card}"))
+        .iter()
+        .map(|q| q["question"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn reworded_open_points_the_writer_links_are_settled_by_the_persons_card_answers() {
+    let asked = moved_meeting_open_points(true);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].starts_with("For a \"this and following\" move to another room"),
+        "{asked:?}"
+    );
+    // What 0.1.70's writer gave: no link, so the rewordings are asked again.
+    assert_eq!(moved_meeting_open_points(false).len(), 4);
+}
