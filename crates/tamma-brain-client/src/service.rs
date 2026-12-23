@@ -1892,6 +1892,10 @@ impl BrainService {
                 release();
                 return Ok(ResumeOutcome::CellUnavailable);
             }
+            Ok(Pick::FailedHere) => {
+                release();
+                return Ok(ResumeOutcome::FailedHere);
+            }
             Err(e) => {
                 release();
                 return Err(e);
@@ -2678,6 +2682,10 @@ pub enum ResumeOutcome {
     /// The cell could not answer right now (it could not be reached, was busy, or failed on
     /// its side): as [`ResumeOutcome::Retry`], and the caller bounds how often in a row.
     CellUnavailable,
+    /// The try failed on this computer (its local state, its input, its Brain URL): tried
+    /// again and counted with [`ResumeOutcome::CellUnavailable`], so it too ends at the
+    /// caller's bound.
+    FailedHere,
     /// The person is asked, for this reason: nothing tells where the run stopped
     /// ([`HISTORY_INCOMPLETE`]), the cell refused the resume for good ([`RESUME_REFUSED`]),
     /// it finished in a way this computer cannot end it with ([`ENDED_ON_CELL`]), or what the
@@ -2708,6 +2716,8 @@ enum Pick {
     Later,
     /// The cell could not answer now.
     CellLater,
+    /// The try failed on this computer.
+    FailedHere,
     /// Its kept `for_each` lists cannot be read: the run cannot go on.
     Unreadable,
     /// The person is asked, for this reason ([`HISTORY_INCOMPLETE`], [`RESUME_REFUSED`],
@@ -2728,14 +2738,16 @@ enum AtStep {
 
 /// A try to resume that failed with `e`: [`Pick::Later`] when only this computer can put it
 /// right ([`BrainClientError::this_computer_can_fix`], never counted), [`Pick::CellLater`]
-/// when the cell could not answer now or the try failed on this computer
-/// ([`BrainClientError::failed_here`]): tried again and counted, so it too ends at the
-/// engine's bound. Otherwise it is the cell's own answer, which asking again would only
+/// when the cell could not answer now, and [`Pick::FailedHere`] when the try failed on this
+/// computer ([`BrainClientError::failed_here`]): both tried again and counted, so they end at
+/// the engine's bound. Otherwise it is the cell's own answer, which asking again would only
 /// repeat: the person is asked ([`RESUME_REFUSED`]).
 fn failed_try(e: &BrainClientError) -> Pick {
     if e.this_computer_can_fix() {
         Pick::Later
-    } else if e.cell_may_answer_later() || e.failed_here() {
+    } else if e.failed_here() {
+        Pick::FailedHere
+    } else if e.cell_may_answer_later() {
         Pick::CellLater
     } else {
         Pick::Escalate(RESUME_REFUSED)

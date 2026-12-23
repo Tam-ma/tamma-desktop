@@ -214,6 +214,7 @@ describe("WORKFLOW.RUN.* and WORKFLOW.STAGE.* projection", () => {
     for (const [code, key] of [
       ["history_incomplete", "tammaAi.escalated.historyIncomplete"],
       ["resume_tries_spent", "tammaAi.escalated.resumeTriesSpent"],
+      ["resume_failed_here", "tammaAi.escalated.resumeFailedHere"],
       ["resume_refused", "tammaAi.escalated.resumeRefused"],
       ["ended_on_cell", "tammaAi.escalated.endedOnCell"],
       ["kept_delivery_unusable", "tammaAi.escalated.keptDeliveryUnusable"],

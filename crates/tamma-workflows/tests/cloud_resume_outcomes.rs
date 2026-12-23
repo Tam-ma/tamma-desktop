@@ -309,6 +309,39 @@ fn a_cell_that_cannot_answer_twelve_times_in_a_row_asks_the_person() {
     assert!(chat_lines(&h).is_empty());
 }
 
+/// A try that failed on this computer counts toward the same bound as one the cell could not
+/// answer. When the last counted try failed here, the person is asked saying so
+/// (`resume_failed_here`), not that Tamma AI did not answer.
+#[test]
+fn tries_that_failed_here_count_and_the_last_one_says_why() {
+    for last_here in [false, true] {
+        let (h, id) = interrupted();
+        let mut outcomes = Vec::new();
+        for i in 0..12 {
+            outcomes.push(if (i % 2 == 0) != last_here {
+                CloudResume::FailedHere
+            } else {
+                CloudResume::CellUnavailable
+            });
+        }
+        let planner = Restarted::new(outcomes);
+        let next = restarted(&h, &planner);
+        assert_eq!(
+            tries_until_asked(&h, &next, &id),
+            12,
+            "last here {last_here}"
+        );
+        assert_eq!(
+            escalation(&next, &id)["reason_code"],
+            if last_here {
+                "resume_failed_here"
+            } else {
+                "resume_tries_spent"
+            }
+        );
+    }
+}
+
 /// Once the cell answers, the tries are forgotten: the next run of failures counts from one.
 #[test]
 fn the_tries_are_forgotten_once_the_cell_answers() {

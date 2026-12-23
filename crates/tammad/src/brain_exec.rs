@@ -5111,6 +5111,7 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             ResumeOutcome::Stopping => CloudResume::Stopping,
             ResumeOutcome::Retry => CloudResume::Retry,
             ResumeOutcome::CellUnavailable => CloudResume::CellUnavailable,
+            ResumeOutcome::FailedHere => CloudResume::FailedHere,
             ResumeOutcome::Escalated(reason) => CloudResume::Escalated {
                 reason: reason.to_owned(),
             },

@@ -376,6 +376,10 @@ pub enum CloudResume {
     /// later, as often in a row as the engine's bound allows (`CLOUD_RESUME_TRIES`); then the
     /// person is asked.
     CellUnavailable,
+    /// The try failed on this computer (its local state, its input, its Brain URL): tried
+    /// again and counted with [`CloudResume::CellUnavailable`]. When the last counted try
+    /// failed so, the person is asked with `resume_failed_here`.
+    FailedHere,
     /// The cell had finished it while Tamma was stopped (completed, not delivered or
     /// escalated): it ends as the run's own ending says, and nothing says it went on.
     Finished,

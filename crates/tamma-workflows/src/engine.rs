@@ -817,6 +817,9 @@ pub const CLOUD_PREFIX: &str = "tamma-ai.";
 /// Escalation `reason_code` of a Tamma AI run the cell could not answer about after a restart,
 /// [`CLOUD_RESUME_TRIES`] times in a row.
 pub const RESUME_TRIES_SPENT: &str = "resume_tries_spent";
+/// Escalation `reason_code` of a Tamma AI run whose resume tries ran out
+/// ([`CLOUD_RESUME_TRIES`]) when the last of them failed on this computer.
+pub const RESUME_FAILED_HERE: &str = "resume_failed_here";
 /// How often in a row a resume the cell could not answer is tried before the person is asked:
 /// with [`cloud_backoff_ms`], about 18.5 minutes. "In a row" counts the cell's failures only:
 /// a try this computer could not make in between (signed out, a locked keychain) neither
@@ -7827,15 +7830,17 @@ impl Workflows {
     }
 
     /// Waits before asking again to resume `run_id` ([`cloud_backoff_ms`]): the run stays
-    /// bound, so the next drive tries the resume again instead of starting a fresh run. A try
-    /// the cell could not answer (`cell`) counts: after [`CLOUD_RESUME_TRIES`] in a row the
-    /// person is asked instead ([`RESUME_TRIES_SPENT`]), and the run stays bound for them.
+    /// bound, so the next drive tries the resume again instead of starting a fresh run. A
+    /// counted try (`spent_as`: the cell could not answer, or the try failed on this computer)
+    /// counts: after [`CLOUD_RESUME_TRIES`] in a row the person is asked instead, with the code
+    /// of the last one ([`RESUME_TRIES_SPENT`] or [`RESUME_FAILED_HERE`]), and the run stays
+    /// bound for them. `None`: what only this computer can put right, never counted.
     fn cloud_resume_later(
         &self,
         wf: &WorkflowRow,
         playbook: &str,
         run_id: &str,
-        cell: bool,
+        spent_as: Option<&'static str>,
     ) -> Result<Step> {
         let latest = self.read(|c| load_workflow(c, &wf.workflow_id))?;
         let field = |name: &str| {
@@ -7847,8 +7852,8 @@ impl Workflows {
                 .unwrap_or(0)
         };
         let tries = field("resume_retries");
-        let cell_tries = field("cell_resume_tries") + u64::from(cell);
-        let spent = cell && cell_tries >= CLOUD_RESUME_TRIES;
+        let cell_tries = field("cell_resume_tries") + u64::from(spent_as.is_some());
+        let spent = spent_as.filter(|_| cell_tries >= CLOUD_RESUME_TRIES);
         let mut binding = json!({
             "run_id": run_id,
             "playbook": playbook,
@@ -7859,15 +7864,15 @@ impl Workflows {
         });
         // The person asked once the tries are spent is not made to wait: their go-on asks the
         // cell at once, so no wait is set for it.
-        if !spent {
+        if spent.is_none() {
             binding["retry_after_ms"] =
                 json!(self.now_ms().saturating_add(cloud_backoff_ms(tries)));
         }
         self.save_cloud_binding_state(&wf.workflow_id, playbook, &binding, None)?;
-        if spent {
+        if let Some(reason) = spent {
             return Ok(Step::CloudEscalated {
                 run_id: run_id.to_owned(),
-                reason: Some(RESUME_TRIES_SPENT.to_owned()),
+                reason: Some(reason.to_owned()),
             });
         }
         Ok(Step::Waiting {
@@ -8323,17 +8328,30 @@ impl Workflows {
                         // This computer or the cell could not ask now: wait and ask again,
                         // never start a fresh run that would repeat the finished steps.
                         Ok(crate::service::CloudResume::Retry) => {
-                            return self.cloud_resume_later(wf, playbook, &id, false);
+                            return self.cloud_resume_later(wf, playbook, &id, None);
                         }
                         Ok(crate::service::CloudResume::CellUnavailable) => {
-                            return self.cloud_resume_later(wf, playbook, &id, true);
+                            return self.cloud_resume_later(
+                                wf,
+                                playbook,
+                                &id,
+                                Some(RESUME_TRIES_SPENT),
+                            );
+                        }
+                        Ok(crate::service::CloudResume::FailedHere) => {
+                            return self.cloud_resume_later(
+                                wf,
+                                playbook,
+                                &id,
+                                Some(RESUME_FAILED_HERE),
+                            );
                         }
                         Err(e) => {
                             tracing::warn!(
                                 code = e.stable_code().unwrap_or("unknown"),
                                 "could not resume the Tamma AI run"
                             );
-                            return self.cloud_resume_later(wf, playbook, &id, false);
+                            return self.cloud_resume_later(wf, playbook, &id, None);
                         }
                     };
                     if said.is_some() {

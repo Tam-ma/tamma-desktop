@@ -283,6 +283,8 @@ function tammaAiEscalationText(code: string | null): string | null {
       return i18n.t("tammaAi.escalated.historyIncomplete");
     case "resume_tries_spent":
       return i18n.t("tammaAi.escalated.resumeTriesSpent");
+    case "resume_failed_here":
+      return i18n.t("tammaAi.escalated.resumeFailedHere");
     case "resume_refused":
       return i18n.t("tammaAi.escalated.resumeRefused");
     case "ended_on_cell":

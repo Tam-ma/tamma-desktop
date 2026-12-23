@@ -168,7 +168,7 @@ fn run_pending_attaches_root_run_id_for_child_waits_and_omits_it_for_root_waits(
 }
 
 /// A resume try that failed on this computer (its store, its input, its Brain URL) is not the
-/// cell's answer: it is tried again and counted (`CellLater`), never refused for good and
+/// cell's answer: it is tried again and counted (`FailedHere`), never refused for good and
 /// never left uncounted. A refusal of the cell's own asks the person; what only this
 /// computer can put right waits uncounted.
 #[test]
@@ -179,7 +179,7 @@ fn a_resume_try_that_failed_here_is_tried_again_and_counted() {
         BrainClientError::InvalidUrl(String::new()),
     ] {
         assert!(
-            matches!(failed_try(&here), Pick::CellLater),
+            matches!(failed_try(&here), Pick::FailedHere),
             "{}",
             here.stable_code()
         );
@@ -197,5 +197,9 @@ fn a_resume_try_that_failed_here_is_tried_again_and_counted() {
     assert!(matches!(
         failed_try(&BrainClientError::NotSignedIn),
         Pick::Later
+    ));
+    assert!(matches!(
+        failed_try(&BrainClientError::Transport(String::new())),
+        Pick::CellLater
     ));
 }
