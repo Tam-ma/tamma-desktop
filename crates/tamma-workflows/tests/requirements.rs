@@ -7993,14 +7993,18 @@ fn a_claim_written_with_a_failed_tool_call_never_reaches_the_chat() {
         json!({
             "issueId": "local",
             "summary": "Move a room booking.",
-            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A booking can be moved.", "asks": []}],
+            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A booking can be moved.",
+                "asks": (1..=20).map(|i| format!("ASK-{i}")).collect::<Vec<_>>()}],
             "outOfScope": [],
             "assumptions": [],
             "openPoints": ["Is the London room open all 24 hours?"]
         }),
     );
     let (work, run) = start(&wf, "Let users move a room booking");
-    assert_eq!(get(&wf, &run)["stage"], "approve");
+    // Waiting for the person: the open point keeps the approval theirs.
+    let at_approve = get(&wf, &run);
+    assert_eq!(at_approve["stage"], "approve", "{at_approve}");
+    assert_eq!(at_approve["status"], "active", "{at_approve}");
 
     // The model's reply: a claim, with the call that would make it true.
     tamma_says(

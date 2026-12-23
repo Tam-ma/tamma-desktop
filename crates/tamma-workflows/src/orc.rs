@@ -4495,8 +4495,8 @@ impl Workflows {
             }
             rounds += 1;
             // Text that comes with tool calls is held until they ran: it often says what the calls
-            // do ("I've approved the requirements"), so it is shown only once every call before
-            // it completed, never in the same moment a call fails.
+            // do ("I've approved the requirements"), so it is shown only when no call before it
+            // failed or was refused, never in the same moment a call fails.
             let mut step_text = Some(reply.text.trim()).filter(|t| !t.is_empty());
             let mut round_ok = true;
             req.prompt.push_str(&format!("\nTamma: {}\n", reply.text));
@@ -4609,7 +4609,9 @@ impl Workflows {
                         .emit(tx)
                 })?;
                 }
-                round_ok &= r["status"] == "completed";
+                // A call held for the person's OK shows its card in the chat: the words that
+                // ask for it go with it. Only a call that failed or was refused withholds them.
+                round_ok &= !matches!(r["status"].as_str(), Some("failed" | "denied") | None);
                 tool_results.push(r);
             }
             if let Some(text) = step_text {

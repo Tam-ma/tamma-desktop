@@ -9,10 +9,13 @@ agent: claude-code
 ---
 
 ## What happened
-In bench run s1 (orch-claude-opus-5), the chat said "I've approved the requirements" (seq 5060) in the same millisecond that the approval failed (seq 5061). The text a model writes in the same reply as its tool calls was recorded before those calls ran. Now that text is held until the round's calls have run, and it is shown only when every call completed. It is shown before a `chat.ask` question when every call before the question completed. Otherwise it is withheld, and the next round is told that the person did not see it.
+In bench run s1 (orch-claude-opus-5), the chat said "I've approved the requirements" (seq 5060) in the same millisecond that the approval failed (seq 5061). The text a model writes in the same reply as its tool calls was recorded before those calls ran. Now that text is held until the round's calls have run, and it is shown only when no call failed or was refused (a call held for the person's OK shows its card with it). It is shown before a `chat.ask` question on the same terms. Otherwise it is withheld, and the next round is told that the person did not see it.
 
 ## What we learned
 The message was not written by app code. It was the model's own text from the same reply as the tool call. The app can't make the model stop claiming, but it decides when that text is shown.
 
 ## Keep doing
 Look up the event order in the run's `events.json` (message seq against tool seq) before you blame the prompt. A claim in the same millisecond as the failure points to the order in which things are recorded.
+
+## Stop doing
+Treating "not completed" as "failed". The first version also held back text from a call that returned `approval_required`. That text was the Orchestrator's question about the check commands, so the person's "yes" in `gridcalc_v0160_the_first_yes_in_chat_starts_the_work` confirmed nothing. A call held for the person's OK is shown with its card. Only `failed` and `denied` hold the text back.
