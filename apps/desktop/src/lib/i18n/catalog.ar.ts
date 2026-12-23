@@ -1371,6 +1371,7 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.guide.forbidden": "لا يملك حسابك صلاحية تشغيل مسار العمل هذا.",
   "tammaAi.guide.providerRestrictions": "اختر من الإعدادات ← حسابات الذكاء الاصطناعي حسابًا يمكنه فرض قيود الأدوات وعدد الأدوار لهذه الخطوة.",
   "tammaAi.guide.noWorkspace": "اختر مجلد مشروع قبل تشغيل هذه الخطوة من Tamma AI.",
+  "tammaAi.guide.startedBeforeUpdate": "بدأ هذا العمل قبل تحديث Tamma، لذا لا يمكن أن يكمل. ابدأه من جديد.",
   "tammaAi.guide.badRequest": "رفضت الخدمة تفاصيل مسار العمل. تحقّق من معرّف مسار العمل والحقول ثم حاول مجددًا.",
   "tammaAi.guide.offline": "Tamma لا يعمل الآن. أعد الاتصال ثم حاول مجددًا.",
   "tammaAi.guide.generic": "تعذّر الإكمال ({code}). حاول مجددًا.",

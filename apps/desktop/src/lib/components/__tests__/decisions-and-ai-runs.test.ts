@@ -218,6 +218,7 @@ describe("Tamma AI workflow start UI", () => {
     expect(guidanceFor("BRAIN.FORBIDDEN")).toBe("forbidden");
     expect(guidanceFor("BRAIN.RESTRICTIONS_UNENFORCED")).toBe("providerRestrictions");
     expect(guidanceFor("BRAIN.NO_WORKSPACE")).toBe("noWorkspace");
+    expect(guidanceFor("BRAIN.STARTED_BEFORE_UPDATE")).toBe("startedBeforeUpdate");
     expect(guidanceFor("DAEMON.NOT_CONNECTED")).toBe("offline");
     expect(runStatusKey("completed")).toBe("tammaAi.run.status.completed");
     expect(runStatusKey("weird")).toBe("tammaAi.run.status.unknown");

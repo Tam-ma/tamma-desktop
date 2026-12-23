@@ -2500,9 +2500,7 @@ impl RemoteRunDriver {
         // is chained to: with no list kept for `from_stage`, it cannot tell which list is the
         // right one, so it stops with an error rather than run on a wrong one.
         if !for_each_lists.kept && !for_each_lists.stages.contains_key(&spec.from_stage) {
-            return Err(BrainClientError::Local(
-                "the run started before its for_each lists were kept".into(),
-            ));
+            return Err(BrainClientError::StartedBeforeUpdate);
         }
         let for_each_history = &mut for_each_lists.stages;
         let exec = self.exec.clone();

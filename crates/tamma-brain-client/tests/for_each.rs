@@ -1331,11 +1331,15 @@ async fn a_run_started_before_its_lists_were_kept_stops_at_a_chained_stage() {
         )
         .await;
     assert!(
-        matches!(&outcome, tamma_brain_client::driver::RunOutcome::Failed { code } if code == "BRAIN.LOCAL_STATE"),
+        matches!(&outcome, tamma_brain_client::driver::RunOutcome::Failed { code } if code == "BRAIN.STARTED_BEFORE_UPDATE"),
         "{outcome:?}"
     );
     let row = store.run("run-fe-chain").unwrap().unwrap();
     assert_eq!(row.status, "failed");
+    assert_eq!(
+        row.last_error_code.as_deref(),
+        Some("BRAIN.STARTED_BEFORE_UPDATE")
+    );
     assert_eq!(
         exec.seen.lock().unwrap().len(),
         seen,

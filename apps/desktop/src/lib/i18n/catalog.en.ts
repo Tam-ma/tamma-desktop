@@ -1316,6 +1316,7 @@ export const en = {
   "tammaAi.guide.forbidden": "Your account does not have permission to run this workflow.",
   "tammaAi.guide.providerRestrictions": "Choose a provider account that can enforce this step’s allowed tools and turn limit in Settings → AI accounts.",
   "tammaAi.guide.noWorkspace": "Choose a project folder before running this Tamma AI step.",
+  "tammaAi.guide.startedBeforeUpdate": "This work started before Tamma was updated, so it cannot go on. Start it again.",
   "tammaAi.guide.badRequest": "The workflow details were rejected. Check the workflow ID and fields, then try again.",
   "tammaAi.guide.offline": "Tamma isn't running right now. Reconnect and try again.",
   "tammaAi.guide.generic": "Couldn't complete ({code}). Try again.",

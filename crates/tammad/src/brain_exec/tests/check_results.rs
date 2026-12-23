@@ -184,6 +184,13 @@ fn an_unattached_executor_cannot_supply_a_coding_child_completion_proof() {
     let held_code = workflow_error_code("WORKFLOW.NOT_AVAILABLE");
     assert_eq!(held_code.stable_code(), Some("WORKFLOW.NOT_AVAILABLE"));
     assert_eq!(held_code.to_string(), "This flow is not available yet.");
+    // A run from before the update ends with one plain line, no ids.
+    let old = workflow_error_code("BRAIN.STARTED_BEFORE_UPDATE");
+    assert_eq!(old.stable_code(), Some("TAMMA_AI.STARTED_BEFORE_UPDATE"));
+    assert_eq!(
+        old.to_string(),
+        "This work started before Tamma was updated, so it cannot go on. Start it again."
+    );
 }
 
 #[test]
