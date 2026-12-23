@@ -2984,7 +2984,7 @@ impl Workflows {
                         let picks: Vec<(&str, Vec<&str>)> = round_questions
                             .iter()
                             .map(|q| {
-                                let alike = q
+                                let alike: Vec<&str> = q
                                     .options
                                     .iter()
                                     .filter(|o| super::assumed::picks_option(&n, o))
