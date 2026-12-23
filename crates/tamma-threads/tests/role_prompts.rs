@@ -752,3 +752,173 @@ fn every_store_prompt_has_an_entry_and_user_path_is_stable() {
         std::path::Path::new("templates/prompts/roles/tester/write-tests.md")
     );
 }
+
+fn stored(role: &str, action: &str, raw: String) -> StoredPrompt {
+    StoredPrompt {
+        key: format!("{role}/{action}"),
+        role: role.to_owned(),
+        action: action.to_owned(),
+        sha256: config::sha256_hex(raw.as_bytes()),
+        version: Some(1),
+        variables: Vec::new(),
+        raw,
+    }
+}
+
+#[test]
+fn the_list_carries_no_prompt_text_and_one_prompt_comes_with_its_text() {
+    let fx = Fx::new();
+    let t = threads_with_store(&fx);
+    let list = ok(&t, "config.prompts", json!({}));
+    assert!(list["next_after"].is_null(), "one page");
+    for p in list["prompts"].as_array().unwrap() {
+        assert!(
+            p.get("body").is_none() && p.get("builtin_body").is_none(),
+            "{} carries text",
+            p["key"]
+        );
+        assert_eq!(p["front_matter"]["variables"], json!([]), "{}", p["key"]);
+    }
+    let (_, _, raw) = SAMPLE_STORE_PROMPTS
+        .iter()
+        .find(|(r, a, _)| *r == "developer" && *a == "implement-fix")
+        .unwrap();
+    let listed = find(&list, "developer", "implement-fix");
+    assert_eq!(listed["size"], raw.len());
+    assert_eq!(listed["digest"], config::sha256_hex(raw.as_bytes()));
+    assert_eq!(listed["front_matter"]["version"], 3);
+
+    ok(
+        &t,
+        "config.prompt_set",
+        json!({"role": "developer", "action": "implement-fix", "body": USER}),
+    );
+    let one = ok(
+        &t,
+        "config.prompt",
+        json!({"role": "developer", "action": "implement-fix"}),
+    );
+    assert!(one["body"] == USER, "the text is your edit");
+    assert!(one["builtin_body"] == *raw, "the store's text");
+    assert_eq!(one["source"], "user");
+    assert_eq!(one["size"], USER.len());
+    let store_one = ok(
+        &t,
+        "config.prompt",
+        json!({"role": "developer", "action": "implement-feature"}),
+    );
+    assert_eq!(store_one["front_matter"]["maxTokens"], 16384);
+    // Edits and resets answer with the list entry: the editor asks for the text again.
+    let reset = ok(
+        &t,
+        "config.prompt_reset",
+        json!({"role": "developer", "action": "implement-fix"}),
+    );
+    assert!(reset.get("body").is_none(), "a reset sends no text");
+
+    for bad in [
+        json!({"role": "developer", "action": "made-up"}),
+        json!({"role": "../x", "action": "implement-fix"}),
+    ] {
+        assert_eq!(
+            err_code(&t, "config.prompt", bad),
+            "PROMPT.UNKNOWN_ROLE_ACTION"
+        );
+    }
+}
+
+#[test]
+fn a_store_prompt_for_a_role_tamma_does_not_know_is_neither_listed_nor_sent() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let mut loaded = sample_loaded_prompts();
+    let odd = stored("release_engineer", "ship", "Ship it.\n".to_owned());
+    loaded.prompts.insert(odd.key.clone(), odd);
+    t.set_store_prompts(loaded);
+    let list = ok(&t, "config.prompts", json!({}));
+    assert!(list["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["role"] != "release_engineer"));
+    assert_eq!(
+        err_code(
+            &t,
+            "config.prompt",
+            json!({"role": "release_engineer", "action": "ship"})
+        ),
+        "PROMPT.UNKNOWN_ROLE_ACTION"
+    );
+}
+
+#[test]
+fn a_prompt_too_large_to_send_is_refused_by_name() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let mut loaded = sample_loaded_prompts();
+    // Six bytes each as JSON, sent twice (the text and the store's copy).
+    let huge = stored("tester", "huge", "\u{1}".repeat(100_000));
+    loaded.prompts.insert(huge.key.clone(), huge);
+    t.set_store_prompts(loaded);
+    let err = t
+        .call(
+            "config.prompt",
+            "test",
+            json!({"role": "tester", "action": "huge"}),
+        )
+        .unwrap_err();
+    assert_eq!(err.stable_code(), Some("PROMPT.TOO_LARGE"));
+    assert_eq!(err.code, tamma_core::ErrorCode::FrameTooLarge);
+    assert!(err.message.contains("tester/huge"), "names the prompt");
+    let list = ok(&t, "config.prompts", json!({}));
+    assert_eq!(find(&list, "tester", "huge")["size"], 100_000);
+}
+
+#[test]
+fn thousands_of_prompts_list_in_pages_under_a_quarter_frame_each() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let roles = role_prompts::KNOWN_WIRE_ROLES;
+    let mut loaded = LoadedPrompts::default();
+    for i in 0..3000 {
+        // The longest names a key may have, so each entry is as large as one can be.
+        let role = roles[i % roles.len()];
+        let action = format!("{i:04}-{}", "a".repeat(59));
+        let p = stored(role, &action, format!("Prompt {i}.\n"));
+        loaded.prompts.insert(p.key.clone(), p);
+    }
+    t.set_store_prompts(loaded);
+    let mut keys = Vec::new();
+    let (mut after, mut pages) = (None::<String>, 0);
+    loop {
+        let params = match &after {
+            Some(a) => json!({"after": a}),
+            None => json!({}),
+        };
+        let page = ok(&t, "config.prompts", params);
+        pages += 1;
+        let entries = page["prompts"].to_string().len();
+        assert!(
+            entries <= tamma_core::MAX_FRAME_BYTES / 4,
+            "page {pages}: {entries} bytes"
+        );
+        assert!(
+            page.to_string().len() < tamma_core::MAX_FRAME_BYTES / 2,
+            "page {pages}"
+        );
+        keys.extend(
+            page["prompts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["key"].as_str().unwrap().to_owned()),
+        );
+        match page["next_after"].as_str() {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    let unique: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!((keys.len(), unique.len()), (3000, 3000), "{pages} pages");
+    assert!(pages > 2, "{pages} pages");
+}

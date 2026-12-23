@@ -1054,3 +1054,186 @@ fn every_request_and_every_saved_file_is_recorded() {
     // The first version went when the second took its place.
     assert!(of("ACT.STATE.REMOVED").any(|a| a.payload["status"] == "ok"));
 }
+
+impl Publisher {
+    /// An index of no flows and `prompts` (`(role, action, text)`), with their files.
+    fn publish_prompts(
+        &self,
+        seq: u64,
+        prompts: &[(&str, String, String)],
+    ) -> (Vec<u8>, BTreeMap<String, Vec<u8>>) {
+        let mut files = BTreeMap::new();
+        let mut listed = json!({});
+        for (role, action, text) in prompts {
+            let path = format!("prompts/{role}/{action}.md");
+            let bytes = text.as_bytes().to_vec();
+            listed[format!("{role}/{action}")] =
+                json!({"path": path, "sha256": sha(&bytes), "size": bytes.len(), "version": 1});
+            files.insert(path, bytes);
+        }
+        let payload = json!({"schema": "tamma.flow-index.v1", "target": "desktop",
+            "channel": "production", "seq": seq, "commit": "0", "flows": {}, "prompts": listed});
+        let payload = serde_json::to_vec(&payload).unwrap();
+        let covered = [b"tamma-flow-index.v1\n".as_slice(), &payload].concat();
+        let sig = URL_SAFE_NO_PAD.encode(self.key.sign(&covered).to_bytes());
+        let index = json!({"schema": "tamma.signed-flow-index.v1",
+            "payload": URL_SAFE_NO_PAD.encode(&payload),
+            "signatures": [{"key_id": "test-a", "sig": sig}]});
+        (serde_json::to_vec(&index).unwrap(), files)
+    }
+}
+
+/// Saves `prompts` under `root` as an earlier daemon with `config` would have downloaded them.
+fn save_prompts(
+    root: &std::path::Path,
+    p: &Publisher,
+    config: &FlowStoreConfig,
+    prompts: &[(&str, String, String)],
+) {
+    let (index, files) = p.publish_prompts(1, prompts);
+    let (address, keys) = (&config.address, config.keys.clone());
+    let mut store = FlowStore::open(root, address, "production", keys);
+    store.take_index(&index, None).unwrap();
+    let wanted = store.choose().wanted_prompts;
+    assert_eq!(wanted.len(), prompts.len(), "every prompt is listed");
+    for w in wanted {
+        store.take_prompt(&w, &files[&w.path]).unwrap();
+    }
+}
+
+/// A daemon whose saved prompt store holds `prompts`, and a client of it.
+async fn daemon_with_prompts(
+    dir: &std::path::Path,
+    prompts: &[(&str, String, String)],
+) -> (crate::daemon::RunningDaemon, crate::Client) {
+    let p = Publisher::new();
+    let address = dir.join("gone/production");
+    let config = p.config(&address.to_string_lossy());
+    let root = tamma_core::StateRoot::open(&dir.join("state")).unwrap();
+    save_prompts(&root.path().join("flows"), &p, &config, prompts);
+    start_daemon(root, config, None).await
+}
+
+/// The bytes a reply takes on the wire, as the router frames it.
+fn reply_bytes(result: &Value) -> usize {
+    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": result}))
+        .unwrap()
+        .len()
+        + 1
+}
+
+/// The live store's prompts made the one-shot list 2.5 MB and the router refused it (#1115):
+/// with 2000 prompts of 700 bytes each, every `config.prompts` page fits well inside one frame,
+/// carries no prompt text, and the pages together list each prompt once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_of_thousands_of_prompts_lists_in_pages_that_fit_the_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = tamma_threads::config::role_prompts::KNOWN_WIRE_ROLES;
+    let prompts: Vec<(&str, String, String)> = (0..2000)
+        .map(|i| {
+            let role = roles[i % roles.len()];
+            let text = format!("Prompt {i} for {{{{role}}}}. {}\n", "x".repeat(700));
+            (role, format!("action-{i:04}"), text)
+        })
+        .collect();
+    let text_bytes: usize = prompts.iter().map(|(_, _, t)| t.len()).sum();
+    assert!(
+        2 * text_bytes > tamma_core::MAX_FRAME_BYTES,
+        "the fixture's text alone is more than one frame"
+    );
+    let (daemon, mut client) = daemon_with_prompts(dir.path(), &prompts).await;
+
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut after, mut pages) = (None::<String>, 0);
+    loop {
+        let params = match &after {
+            Some(a) => json!({"after": a}),
+            None => json!({}),
+        };
+        let page = client.call("config.prompts", params).await.unwrap();
+        pages += 1;
+        let bytes = reply_bytes(&page);
+        assert!(
+            bytes < tamma_core::MAX_FRAME_BYTES / 2,
+            "page {pages} is {bytes} bytes"
+        );
+        for entry in page["prompts"].as_array().unwrap() {
+            assert!(
+                entry.get("body").is_none() && entry.get("builtin_body").is_none(),
+                "page {pages} carries prompt text"
+            );
+            assert!(entry["size"].as_u64().unwrap() > 700);
+            assert!(seen.insert(entry["key"].as_str().unwrap().to_owned()));
+        }
+        match page["next_after"].as_str() {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+        assert!(pages < 100, "paging ends");
+    }
+    assert_eq!(
+        seen.len(),
+        prompts.len(),
+        "{} of {} listed",
+        seen.len(),
+        prompts.len()
+    );
+    assert!(pages > 1, "{pages} pages");
+    daemon.shutdown().await;
+}
+
+/// `config.prompt` sends one prompt's text; a text too large to send as one reply is refused by
+/// name, not cut off and not dropped by the router.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_prompt_comes_with_its_text_and_one_too_large_to_send_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = "Write the tests for {{role}}.\n".to_owned();
+    // Each control character is six bytes as JSON: 1.2 MB for the text, as much again for the
+    // store's copy.
+    let huge = "\u{1}".repeat(200_000);
+    let prompts = vec![
+        ("tester", "write-tests".to_owned(), small.clone()),
+        ("tester", "huge".to_owned(), huge),
+    ];
+    let (daemon, mut client) = daemon_with_prompts(dir.path(), &prompts).await;
+
+    let one = client
+        .call(
+            "config.prompt",
+            json!({"role": "tester", "action": "write-tests"}),
+        )
+        .await
+        .unwrap();
+    assert!(one["body"] == small.as_str(), "the text differs");
+    assert!(
+        one["builtin_body"] == small.as_str(),
+        "the store text differs"
+    );
+    assert_eq!(one["source"], "builtin");
+
+    let err = client
+        .call("config.prompt", json!({"role": "tester", "action": "huge"}))
+        .await
+        .unwrap_err();
+    let crate::ClientError::Rpc(err) = err else {
+        panic!("not a reply error")
+    };
+    assert_eq!(err.code, -32003, "frame too large");
+    assert_eq!(err.data.unwrap()["code"], "PROMPT.TOO_LARGE");
+    assert!(
+        err.message.contains("tester/huge"),
+        "the error names the prompt"
+    );
+
+    // The list still has both, with sizes and no text.
+    let list = client.call("config.prompts", json!({})).await.unwrap();
+    let sizes: Vec<u64> = list["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["size"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sizes, [200_000, small.len() as u64]);
+    assert!(list["next_after"].is_null());
+    daemon.shutdown().await;
+}
