@@ -41,7 +41,10 @@ export function overviewStatusFingerprint(
   projectId: string,
 ): string {
   const parts: string[] = [];
+  // A status check's sub-threads (classify, gather, reconcile, answer, fix-stale) are its own too.
+  const statusRuns = new Set<string>();
   for (const r of Object.values(state.workflowRuns)) {
+    if (isStatusAnswerRun(r)) statusRuns.add(r.workflowId);
     if (r.projectId !== projectId || isStatusAnswerRun(r)) continue;
     const stages = Object.values(r.stages).map((st) => `${st.stageId}=${st.status}`).join(",");
     parts.push(`r|${r.workflowId}|${r.status}|${r.currentStageId ?? ""}|${stages}`);
@@ -49,7 +52,7 @@ export function overviewStatusFingerprint(
   for (const d of state.decisions) if (!d.projectId || d.projectId === projectId) parts.push(`d|${d.id}|${d.status}|${d.lawhStatus ?? ""}`);
   for (const t of state.tasks) if (!t.projectId || t.projectId === projectId) parts.push(`t|${t.id}|${t.status}`);
   for (const c of Object.values(state.completions)) if (!c.projectId || c.projectId === projectId) parts.push(`c|${c.id}|${c.verdict}|${c.closed ? 1 : 0}`);
-  for (const s of state.subThreads) if (s.projectId === projectId) parts.push(`s|${s.id}|${s.status}`);
+  for (const s of state.subThreads) if (s.projectId === projectId && !(s.workflowId && statusRuns.has(s.workflowId))) parts.push(`s|${s.id}|${s.status}`);
   for (const a of approvals) if (!a.projectId || a.projectId === projectId) parts.push(`a|${a.turnId}|${a.requestId}`);
   const pr = state.projects.find((p) => p.id === projectId)?.pr;
   if (pr) parts.push(`p|${pr.number}|${pr.state}|${pr.checks}`);
@@ -371,13 +374,17 @@ function rollupRun(childStatuses: readonly WorkStatus[], runSt: WorkStatus): Sta
   return rollup;
 }
 
-/** The current stage of a stuck run carries the run's state. */
+/**
+ * The current stage of a stuck run carries the run's state. A waiting stage waits on you only
+ * when its run does: a run that waits on its own coding run, or on the Orchestrator, works on.
+ */
 function stageWorkStatus(run: WorkflowRunState, stage: WorkflowRunState["stages"][string]): WorkStatus {
   const st = stageStatusToWorkStatus(stage.status, stage.title || stage.stageId);
   if (stage.stageId !== run.currentStageId || st === "done") return st;
   const runSt = runStatusToWorkStatus(run);
   if (runSt === "done" && st === "in_progress") return "done";
-  return runSt === "blocked" || runSt === "waiting_on_person" ? runSt : st;
+  if (runSt === "blocked" || runSt === "waiting_on_person") return runSt;
+  return st === "waiting_on_person" ? runSt : st;
 }
 
 export type OverviewTranslator = (key: MessageKey, params?: Params) => string;
@@ -391,6 +398,8 @@ function runWaitingReason(run: WorkflowRunState, t: OverviewTranslator): string 
   if (run.codingStalled) return t("overview.reason.stalledAt", { stage: run.codingStalled.step ?? run.codingStalled.kind });
   if (run.codingAsks) return t("overview.reason.needsAnswer", { stage: run.codingAsks.step ?? run.codingAsks.kind });
   if (run.waitingForLimits) return t("overview.reason.waitingApproval");
+  // Waiting on its own coding run, or on the Orchestrator, it waits on no one's approval.
+  if (run.status === "waiting" && (run.codingWait || run.heldForOrchestrator)) return undefined;
   if (run.status === "waiting") return t("overview.reason.waitingApproval");
   if (run.status === "escalated") return t("overview.reason.escalated");
   return undefined;

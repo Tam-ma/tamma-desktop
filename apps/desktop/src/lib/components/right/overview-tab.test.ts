@@ -7,10 +7,19 @@ import { STATUS_BACKOFF_MS, STATUS_RECHECK_DELAY_MS, STATUS_STALE_AFTER_MS, stat
 import type { DaemonOp } from "../../ipc/daemon-ops";
 import { applyWorkflowRoute } from "../../shell/actions";
 import { daemon } from "../../stores/daemon.svelte";
+import { applyStoredEvents } from "../../stores/projection";
 import { initialDaemonState } from "../../stores/reducer";
 import { isRightTabEnabled, LAYOUT_STORAGE_KEY, resolveRightTab, ui } from "../../stores/ui.svelte";
 import PreferencesView from "../prefs/PreferencesView.svelte";
 import RightPane from "./RightPane.svelte";
+import {
+  RUN_STARTED_1175,
+  RUN_WAITING_CODING_8154,
+  RUN_WAITING_PERSON_6636,
+  STAGE_STARTED_IMPLEMENT_8116,
+  SUBTHREAD_CODING_8155,
+  SUBTHREAD_WAITING_6637,
+} from "./overview-bench-events.fixture";
 
 function setLawh(on: boolean): void {
   lawhAccess.signedIn = on;
@@ -693,6 +702,17 @@ describe("Overview status from status-answer, tasks by person and role (D15-26 g
       await vi.advanceTimersByTimeAsync(5_000);
       expect(call).toHaveBeenCalledTimes(1);
 
+      // The status check's own sub-threads land (seqs 350-375 of the benchmark run): still no ask.
+      daemon.state.subThreads = [
+        ...daemon.state.subThreads,
+        ...["classify", "gather", "reconcile", "answer", "fix-stale"].map((step) => ({
+          id: `wf-status:${step}`, projectId: "p1", workflowId: "wf-status", status: "done" as const,
+          agent: "Tamma", title: step, lines: [],
+        })),
+      ] as typeof daemon.state.subThreads;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(call).toHaveBeenCalledTimes(1);
+
       // The work moves on: one ask once the records settle.
       daemon.state.workflowRuns = { ...daemon.state.workflowRuns, "wf-work": run("wf-work", "adl.feature", "completed") };
       await vi.advanceTimersByTimeAsync(1_000);
@@ -1031,5 +1051,45 @@ describe("Overview status from status-answer, tasks by person and role (D15-26 g
     const titled = truncated.filter((el) => el.hasAttribute("title"));
     expect(titled.length).toBeGreaterThan(0);
     for (const el of titled) expect(el.getAttribute("dir")).toBe("auto");
+  });
+});
+
+describe("Overview: a run waiting on its own coding run (benchmark s1, run wf-01a2a30f)", () => {
+  const WF = "wf-01a2a30f-78e3-774b-8722-d6cd03efeb7b";
+
+  function replay(events: Parameters<typeof applyStoredEvents>[1]) {
+    daemon.state = initialDaemonState();
+    daemon.state.activeProjectId = "default";
+    applyStoredEvents(daemon.state, events, false, []);
+    return buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
+  }
+
+  function findNode(node: { id: string; children: unknown[] } | null, id: string): { id: string; status: string } | undefined {
+    if (!node) return undefined;
+    if (node.id === id) return node as { id: string; status: string };
+    for (const c of node.children as { id: string; children: unknown[] }[]) {
+      const hit = findNode(c, id);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+
+  it("is in progress, not waiting on you, in the tree and on the subway (seqs 8154, 8155)", () => {
+    const model = replay([RUN_STARTED_1175, STAGE_STARTED_IMPLEMENT_8116, RUN_WAITING_CODING_8154, SUBTHREAD_CODING_8155]);
+    expect(daemon.state.workflowRuns[WF]?.codingWait).toEqual({ kind: "coding", step: "start" });
+    expect(findNode(model.tree, `stage:${WF}:implement`)?.status).toBe("in_progress");
+    const station = model.subway.stations.find((s) => s.id === `st:${WF}:implement`)!;
+    expect(station.status).toBe("in_progress");
+    expect(station.isCurrent).toBe(true);
+    expect(station.reason).toBeUndefined();
+    expect(JSON.stringify([model.tree, model.subway])).not.toContain("waiting_on_person");
+  });
+
+  it("a real wait on the person still shows waiting on you (seqs 6636, 6637)", () => {
+    const model = replay([RUN_STARTED_1175, RUN_WAITING_PERSON_6636, SUBTHREAD_WAITING_6637]);
+    expect(findNode(model.tree, `stage:${WF}:brief`)?.status).toBe("waiting_on_person");
+    const station = model.subway.stations.find((s) => s.id === `st:${WF}:brief`)!;
+    expect(station.status).toBe("waiting_on_person");
+    expect(model.tree!.status).toBe("waiting_on_person");
   });
 });
