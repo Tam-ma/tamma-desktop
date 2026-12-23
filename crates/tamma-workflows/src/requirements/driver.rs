@@ -2953,6 +2953,7 @@ impl Workflows {
                     answers,
                     informs_only: informs_only && person_note.is_some(),
                     note: person_note,
+                    by: Some(crate::orc::asks::PERSON.to_owned()),
                     ..AnswerRound::default()
                 });
             }
@@ -3888,7 +3889,7 @@ impl Workflows {
                     informs_only: false,
                     unwritten,
                     // The person's own held message: `requirements_route` refuses an agent.
-                    by: None,
+                    by: Some(crate::orc::asks::PERSON.to_owned()),
                 });
                 row.updated_at_ms = now_ms;
                 store::save(tx, &row)?;
@@ -4318,11 +4319,19 @@ mod tests {
             by: by.map(str::to_owned),
             ..AnswerRound::default()
         };
-        let theirs = note_id("run-1", &note(None, false), 0);
+        let theirs = note_id("run-1", &note(Some("person"), false), 0);
         let tammas = note_id("run-1", &note(Some("orchestrator"), false), 1);
         assert_eq!(theirs, "run-1:r1:note");
         assert_eq!(tammas, "run-1:r1:tamma-note");
         assert_ne!(theirs, tammas);
-        assert_eq!(note_id("run-1", &note(None, true), 2), "run-1:r1:note2");
+        assert_eq!(
+            note_id("run-1", &note(Some("person"), true), 2),
+            "run-1:r1:note2"
+        );
+        // A round kept before rounds named their author is not taken as the person's.
+        assert_eq!(
+            note_id("run-1", &note(None, false), 3),
+            "run-1:r1:tamma-note"
+        );
     }
 }

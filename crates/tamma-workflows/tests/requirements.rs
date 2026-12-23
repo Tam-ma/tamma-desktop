@@ -8706,7 +8706,7 @@ fn an_excerpted_answer_is_not_the_persons() {
     assert_eq!(results[1]["status"], "completed", "{results:?}");
     let r = get(&wf, &run);
     let round = &r["answers"][0];
-    assert!(round["by"].is_null(), "{r}");
+    assert_eq!(round["by"], "person", "{r}");
     assert_eq!(round["answers"][0]["answer"], said, "{r}");
     let incorporate = model.last_prompt("incorporate");
     assert!(

@@ -42,7 +42,9 @@ function approvalRun() {
       { id: "q2", text: "Which midnight-crossing bookings should London allow?", options: [] },
     ],
     answers: [
-      { round: 1, answers: [{ question_id: "q1", answer: "Only the London room." }], note: null },
+      { round: 1, answers: [{ question_id: "q1", answer: "Only the London room." }], note: null, by: "person" },
+      // Kept before rounds named their author: not known to be the person's.
+      { round: 1, answers: [{ question_id: "q1", answer: "Any room." }], note: null },
       { round: 1, answers: [{ question_id: "q2", answer: "Allow them within opening hours." }], note: null, by: "orchestrator" },
     ],
     document: "# Requirements\n\n## Acceptance criteria\n- AC-1: London bookings may cross midnight. [source assumption]\n",
@@ -110,7 +112,10 @@ describe("RequirementsCard: Tamma's assumptions are never the person's answers",
 
     await screen.findByTestId("requirements-qa-history");
     const answers = screen.getAllByTestId("requirements-qa-answer");
-    expect(answers).toHaveLength(2);
+    expect(answers).toHaveLength(3);
+    const legacy = answers.find((a) => a.textContent?.includes("Any room."))!;
+    expect(legacy).toHaveAttribute("data-by", "tamma");
+    expect(legacy.textContent).not.toContain("Your answer");
     const mine = answers.find((a) => a.textContent?.includes("Only the London room."))!;
     const tamma = answers.find((a) => a.textContent?.includes("Allow them within opening hours."))!;
     expect(mine).toHaveAttribute("data-by", "person");

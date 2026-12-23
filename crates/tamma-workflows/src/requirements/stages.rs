@@ -109,9 +109,10 @@ pub struct AnswerRound {
     /// again before the person is asked to approve it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unwritten: bool,
-    /// Who gave this round's answers and note when it was not the person (`orchestrator`, …):
-    /// then they are Tamma's assumptions, never the person's words. `None` is the person (on
-    /// the card, or a chat message of theirs the app recorded).
+    /// Who gave this round's answers and note: `person` (on the card, or a chat message of
+    /// theirs the app recorded), or Tamma's side (`orchestrator`, …), whose are Tamma's
+    /// assumptions, never the person's words. A round with none (one kept before rounds named
+    /// their author) is not known to be the person's, so it settles nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
 }
@@ -125,9 +126,9 @@ impl AnswerRound {
             .filter(|_| !self.busy && !self.informs_only)
     }
 
-    /// Whether the person gave this round (see [`AnswerRound::by`]).
+    /// Whether the person gave this round: only an explicit `person` (see [`AnswerRound::by`]).
     pub fn by_person(&self) -> bool {
-        self.by.is_none()
+        self.by.as_deref() == Some(crate::orc::asks::PERSON)
     }
 }
 
