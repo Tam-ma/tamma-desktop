@@ -1639,6 +1639,66 @@ fn a_repository_with_no_commit_gets_no_worktree() {
     assert!(fx.workspace.list(None).unwrap().is_empty());
 }
 
+/// The project's own thread (`orch`) names its orch worktree as its folder, so it needs no
+/// folder of its own: with no worktree attached (a crash, or Git failed) it runs no turn at all,
+/// never one without a folder. Once the worktree is attached again it runs there.
+#[test]
+fn a_project_thread_without_its_worktree_runs_no_turn_until_it_is_attached() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let project = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Payments", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "orch"}),
+    );
+    assert_eq!(project["workspace_mode"], "orch", "{project}");
+    let id = project["thread_id"].as_str().unwrap().to_owned();
+    drop(t);
+    // As after a crash before its worktree was attached.
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET worktree_path = NULL, workspace_state = 'failed' WHERE thread_id = ?1",
+        [&id],
+    )
+    .unwrap();
+    drop(db);
+
+    // Without the workspace service the worktree cannot be attached: no turn runs.
+    let mut cfg = fx.config();
+    cfg.workspace = None;
+    let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": id, "text": "Summarize the plan"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": id}));
+    let account = fx.factory.account("claude-work");
+    assert!(
+        account.requests().is_empty(),
+        "a project thread never runs without its worktree"
+    );
+    assert!(get(&t, &id)["thread"]["worktree_path"].is_null());
+    drop(t);
+
+    // With it, the worktree is attached on the next drive and the waiting turn runs there.
+    let t = fx.threads();
+    ok(&t, "thread.drive", json!({"thread_id": id}));
+    let got = get(&t, &id);
+    let worktree = got["thread"]["worktree_path"]
+        .as_str()
+        .expect("the worktree is attached again")
+        .to_owned();
+    let requests = account.requests();
+    assert_eq!(requests.len(), 1, "{got}");
+    assert!(requests[0].input.contains("Summarize the plan"));
+    assert_eq!(
+        account.cwd_seen(),
+        vec![Some(std::path::PathBuf::from(worktree))],
+        "it runs in its worktree"
+    );
+}
+
 #[test]
 fn the_project_threads_children_never_share_its_orch_worktree() {
     let fx = Fx::new();
