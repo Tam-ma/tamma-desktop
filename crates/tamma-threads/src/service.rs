@@ -249,6 +249,8 @@ pub struct Threads {
     local_device: Mutex<Option<tamma_core::origin::LocalDeviceId>>,
     /// Verified prompts loaded from the R2 store (installed by the host from `FlowStore`).
     pub(crate) store_prompts: Mutex<Arc<tamma_workflows::flow_store::LoadedPrompts>>,
+    /// The `<role>/<action>\0<reason>` of each general-prompt fallback logged so far.
+    pub(crate) fallback_logged: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for Threads {
@@ -311,6 +313,7 @@ impl Threads {
             config_lock: Mutex::new(()),
             local_device: Mutex::new(None),
             store_prompts: Mutex::default(),
+            fallback_logged: Mutex::default(),
         })
     }
 

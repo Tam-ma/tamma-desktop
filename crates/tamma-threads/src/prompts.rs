@@ -97,25 +97,53 @@ fn scope_of(raw: Option<&str>, repo: Option<&Path>) -> Result<Scope> {
 /// keeping paths and keys plain.
 fn known(layers: &role_prompts::Layers, role: &str, action: &str) -> Result<()> {
     let k = role_prompts::key(role, action);
+    // An action the store lists but whose text this app could not use can get an edit too:
+    // that is how the person replaces the general prompt it falls back to.
     let ok = role_prompts::valid_name(role)
         && role_prompts::valid_name(action)
         && (layers.builtin.contains_key(&k)
             || layers.user.contains_key(&k)
-            || layers.project.contains_key(&k));
+            || layers.project.contains_key(&k)
+            || layers.store_gap(role, action).is_some());
     if ok {
-        Ok(())
-    } else if layers.builtin.is_empty() {
-        Err(ThreadsError::invalid_coded(
-            codes::PROMPT_UNKNOWN,
-            format!(
-                "unknown prompt `{role}/{action}` (prompts have not been downloaded yet; go online once)"
-            ),
-        ))
-    } else {
-        Err(ThreadsError::invalid_coded(
-            codes::PROMPT_UNKNOWN,
-            format!("unknown prompt `{role}/{action}`"),
-        ))
+        return Ok(());
+    }
+    let why = match layers.store_state(role_prompts::wire_role(role), action) {
+        role_prompts::StoreState::NotDownloaded => {
+            " (prompts have not been downloaded yet; go online once)".to_owned()
+        }
+        role_prompts::StoreState::Refused { refused, listed } => format!(
+            " (Tamma downloaded its prompt store, but this version of Tamma could not use {refused} of its {listed} prompts)"
+        ),
+        role_prompts::StoreState::Downloading { missing } => {
+            format!(" ({missing} of the prompt store's prompts have not been downloaded yet)")
+        }
+        role_prompts::StoreState::Loaded => String::new(),
+    };
+    Err(ThreadsError::invalid_coded(
+        codes::PROMPT_UNKNOWN,
+        format!("unknown prompt `{role}/{action}`{why}"),
+    ))
+}
+
+impl Threads {
+    /// Logs, once per role, action and reason in this daemon, that a stage uses the role's
+    /// general prompt because the store's own prompt for the action is not usable here. Names
+    /// and the reason code only, escaped.
+    fn log_fallback_once(&self, role: &str, action: &str, reason: role_prompts::FallbackReason) {
+        let first = self
+            .fallback_logged
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(format!("{role}/{action}\0{}", reason.code()));
+        if first {
+            tracing::warn!(
+                role = %role.escape_debug(),
+                action = %action.escape_debug(),
+                reason = reason.code(),
+                "a stage uses its role's general prompt: the store's prompt for this action is not usable here"
+            );
+        }
     }
 }
 
@@ -181,12 +209,19 @@ impl Threads {
             Some(repo) => self.inputs(Some(repo))?.runtime,
             None => Vec::new(),
         };
-        let store = self.store_prompts().to_role_map();
+        let loaded = self.store_prompts();
+        let store = role_prompts::StoreStatus {
+            downloaded: loaded.seq.is_some(),
+            listed: loaded.listed,
+            refused: loaded.refused.clone(),
+            downloading: loaded.downloading.clone(),
+        };
         Ok(role_prompts::Layers::load(
             self.cfg.global_dir.as_deref(),
             &runtime,
-            store,
-        ))
+            loaded.to_role_map(),
+        )
+        .with_store(store))
     }
 
     /// Looks up a local project or user override (project → user only; never falls back to the
@@ -242,6 +277,7 @@ impl Threads {
             "source": "r2_store",
             "seq": store.seq,
             "downloading": store.downloading,
+            "refused": store.refused,
             "prompts": prompts,
             "next_after": next_after,
             "stages": stages,
@@ -367,7 +403,13 @@ impl Threads {
     /// Tamma-owned layers. Fails loudly: `PROMPT.NOT_FOUND` when nothing answers,
     /// `PROMPT.TEMPLATE_INVALID` when the prompt that answered does not render.
     pub fn role_prompt(&self, repo: Option<&Path>, role: &str, action: &str) -> Result<String> {
-        role_prompts::render(&self.prompt_layers(repo)?, role, action).map_err(|e| {
+        let layers = self.prompt_layers(repo)?;
+        if let Ok(p) = role_prompts::resolve(&layers, role, action) {
+            if let Some(reason) = p.fallback {
+                self.log_fallback_once(&p.role, &p.action, reason);
+            }
+        }
+        role_prompts::render(&layers, role, action).map_err(|e| {
             let code = match e {
                 role_prompts::PromptError::NotFound { .. } => codes::PROMPT_NOT_FOUND,
                 role_prompts::PromptError::Template { .. } => codes::PROMPT_TEMPLATE,

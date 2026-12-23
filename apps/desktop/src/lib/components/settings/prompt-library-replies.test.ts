@@ -236,6 +236,25 @@ describe("prompt library replies", () => {
     expect(asked).toBe(2);
   });
 
+  it("shows an action that runs on its role's general prompt, and why", async () => {
+    const fallback = (action: string, reason: string) => ({
+      role: "architect", action, key: `roles/architect/${action}`, source: "builtin", digest: "d", size: 31,
+      stages: ["plan"], fallback: reason,
+    });
+    vi.spyOn(daemon, "call").mockResolvedValue({
+      prompts: [fallback("plan-work", "refused"), fallback("review-design", "downloading"), prompt],
+    });
+    render(PromptsPanel);
+    const notes = await screen.findAllByTestId("prompt-fallback");
+    expect(notes.map((n) => n.getAttribute("data-reason"))).toEqual(["refused", "downloading"]);
+    expect(notes[0]).toHaveTextContent("Using the general prompt for this role: this version of Tamma couldn't use");
+    expect(notes[1]).toHaveTextContent("hasn't downloaded yet");
+    // A prompt that answers itself has no such note.
+    const rows = screen.getAllByTestId("prompt-row");
+    const own = rows.find((r) => r.getAttribute("data-prompt") === "release_engineer/review-release");
+    expect(own?.querySelector("[data-testid=prompt-fallback]")).toBeNull();
+  });
+
   it("retains the draft if a save returns no usable prompt", async () => {
     daemonReplies({ config_prompts: { prompts: [prompt] }, config_prompt: detail, config_prompt_set: null });
     render(PromptsPanel);
