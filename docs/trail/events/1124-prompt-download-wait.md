@@ -1,0 +1,43 @@
+---
+schema: 1
+kind: pr
+pr: 1124
+title: A stage waits for prompts still downloading, then goes on by itself
+date: 2026-12-23
+session: fe6feb44-5249-4ce4-a866-ff8b7a3c9ce0
+agent: claude-code
+---
+
+## What happened
+A request made during the first prompt download (about 50 s, or as long as the computer is
+offline) took a different path in each engine:
+- classic planning failed with `PROMPT.NOT_FOUND`;
+- a coding run stalled;
+- a requirements run ran a turn with no prompt;
+- a store flow start was skipped for good;
+- with #1105, a downloading action ran on the role's general prompt.
+
+Now the resolver returns `PROMPT.DOWNLOADING` with the store keys it waits for. Every engine
+stops its drive and leaves the run as it is (`tamma_workflows::prompt_wait`).
+`set_store_prompts` drives each run again once its keys are here, and kept flow starts are
+made when their flow comes. There is no wait limit. The chat says one line per project while
+runs wait: the prompts are coming, the computer seems offline, or the store is failing.
+
+## What we learned
+- One error code reached four engines, and each handled it its own way. A silent `warn` and a
+  `?` gave two different outages from the same missing file. A new error kind needs a trace
+  through every caller of the port (`stage_role_prompt`, the requirements and devruns
+  `role_prompts` sites), not only the one that was reported.
+- A wake-up that comes from outside the drive must be consumed by the drive's claim. The
+  classic loop returns with `claim.finish(true)`, as the limits wait does, or a kick that
+  arrives mid-drive is lost.
+- The prompts' store hook feeds the threads' copy of the prompts. Waits are released after it
+  runs, or a woken run reads the old copy and waits again.
+
+## Keep doing
+- One in-memory wait list keyed by run id, woken through `kick`. Recovery drives the runs again
+  after a restart, so no new run status or database column was needed.
+
+## Open
+- The red runs on main and the green local runs are still owed. They wait for the benchmark
+  hold to lift and the shepherd's go.
