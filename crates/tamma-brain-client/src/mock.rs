@@ -618,6 +618,17 @@ impl MockBrain {
         }
     }
 
+    /// Every open wait expires now, as the cell's timer closes it at its deadline.
+    pub fn expire_waits(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            for r in s.runs.values_mut() {
+                if let Some((_, expires)) = r.waiting.as_mut() {
+                    *expires = 0;
+                }
+            }
+        }
+    }
+
     /// How many `next-step` requests were held (see [`Self::hold_next_step`]).
     pub fn held_hits(&self) -> usize {
         self.state.lock().map(|s| s.held_hits).unwrap_or(0)
