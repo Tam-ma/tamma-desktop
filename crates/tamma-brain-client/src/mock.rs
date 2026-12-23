@@ -146,6 +146,9 @@ struct RunState {
     /// The open wait is a scripted one: `respond` takes any choice and goes on with the
     /// playbook.
     scripted_open: bool,
+    /// Lite: the wait the run's token was last given for, and when it opened (on the mock's
+    /// Lite clock). A wait shown again keeps it: the token dies 48 hours after the wait opened.
+    wait_opened: Option<(String, u64)>,
 }
 
 impl RunState {
@@ -215,6 +218,13 @@ struct State {
     end_on_answer: Option<String>,
     /// `await-human.v1`'s question has no deadline (`expires_at_ms: 0`).
     waits_without_deadline: bool,
+    /// The seat is on Tamma AI Lite (see [`MockBrain::lite`]).
+    lite: bool,
+    /// How far the test moved the Lite clock past the real one.
+    lite_clock_ms: u64,
+    /// Lite: the reply a resume of a run not at a wait gave, by the token it was sent with,
+    /// so a repeat replays it.
+    lite_replies: HashMap<String, Value>,
 }
 
 /// How the cell's compiled workflow leaves the playbook's straight path, as far as the mock
@@ -675,6 +685,25 @@ impl MockBrain {
         }
     }
 
+    /// The seat is on Tamma AI Lite (tamma-brain #113): there is no `/workflows/active` list
+    /// (404), and `respond {run_token, resume_state}` at a question or approval gives the same
+    /// wait back with the token it was sent with, caches nothing and records no event. A token
+    /// the run moved on from is `409 stale_step`; a token dies 48 hours after its wait opened
+    /// (`401 run_token_expired`), a wait shown again not renewing it. A run not at a wait gets
+    /// its step again with a higher step sequence, cached: a repeat replays it.
+    pub fn lite(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.lite = true;
+        }
+    }
+
+    /// Moves the Lite clock on by `ms` (see [`Self::lite`]).
+    pub fn advance_lite_clock(&self, ms: u64) {
+        if let Ok(mut s) = self.state.lock() {
+            s.lite_clock_ms += ms;
+        }
+    }
+
     /// `run_id` runs past its time limit now: the cell ends it (`run.finished` with outcome
     /// `run_expired`) and lists it no more.
     pub fn expire_run(&self, run_id: &str) {
@@ -1106,6 +1135,11 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
             let out = next_step(ctx, &mut st, &body);
             record_current(&mut st, out)
         }
+        "/v1/workflows/respond"
+            if st.lite && body.get("resume_state").is_some_and(|v| !v.is_null()) =>
+        {
+            lite_resume(&mut st, &body)
+        }
         "/v1/workflows/respond" if body.get("resume_state").is_some_and(|v| !v.is_null()) => {
             resume(&mut st, &body)
         }
@@ -1113,6 +1147,7 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
             let out = respond(ctx, &mut st, &body);
             record_current(&mut st, out)
         }
+        "/v1/workflows/active" if st.lite => err(404, ErrorCode::NotFound, "not found"),
         "/v1/workflows/active" => {
             let generic = generic_active(&mut st, &body);
             let (code, mut out) = requirements_active(&st, &body);
@@ -2882,10 +2917,74 @@ fn record_current(st: &mut State, out: (u16, Value)) -> (u16, Value) {
         None => out.1["decision"].clone(),
     };
     let token = out.1["run_token"].as_str().unwrap_or_default();
+    let now = now_ms() + st.lite_clock_ms;
     if let Some(r) = st.runs.values_mut().find(|r| r.token == token) {
+        if decision["kind"] == "await_human" {
+            let wait_id = decision["body"]["wait_id"].as_str().unwrap_or_default();
+            if r.wait_opened.as_ref().is_none_or(|(w, _)| w != wait_id) {
+                r.wait_opened = Some((wait_id.to_owned(), now));
+            }
+        }
         r.current = Some(decision);
     }
     out
+}
+
+/// How long a Lite token lives after its wait opened.
+const LITE_TOKEN_TTL_MS: u64 = 48 * 60 * 60 * 1000;
+
+/// `respond {run_token, resume_state}` on Lite (see [`MockBrain::lite`]).
+fn lite_resume(st: &mut State, body: &Value) -> (u16, Value) {
+    let req: RespondRequest = match serde_json::from_value(body.clone()) {
+        Ok(r) => r,
+        Err(_) => return err(400, ErrorCode::BadRequest, "respond"),
+    };
+    if req.wait_id.is_some() || req.choice.is_some() {
+        return err(400, ErrorCode::BadRequest, "resume_state with an answer");
+    }
+    if let Some(replay) = st.lite_replies.get(&req.run_token) {
+        return (200, replay.clone());
+    }
+    let now = now_ms() + st.lite_clock_ms;
+    let Some((run_id, r)) = st
+        .runs
+        .iter_mut()
+        .find(|(_, r)| r.token == req.run_token || r.spent.contains(&req.run_token))
+    else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    let run_id = run_id.clone();
+    if r.token != req.run_token {
+        return err(409, ErrorCode::StaleStep, "stale step");
+    }
+    let Some(current) = r.current.clone().filter(|d| !is_terminal_decision(d)) else {
+        return err(409, ErrorCode::InstanceFinished, "run finished");
+    };
+    if current["kind"] == "await_human" && r.waiting.is_some() {
+        let opened = r.wait_opened.as_ref().map_or(0, |(_, at)| *at);
+        if now >= opened + LITE_TOKEN_TTL_MS {
+            return err(401, ErrorCode::RunTokenExpired, "run token expired");
+        }
+        // The same wait, the same token: nothing cached, no event.
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION, "run_token": req.run_token,
+                   "decision": current}),
+        );
+    }
+    let mut again = current;
+    if let Some(seq) = again["body"]["step_seq"].as_u64() {
+        again["body"]["step_seq"] = json!(seq + 1);
+    }
+    if let Some(r) = st.runs.get_mut(&run_id) {
+        r.event(json!({"kind": "run.resumed", "reason_code": "resume_interrupted"}));
+        r.current = Some(again.clone());
+    }
+    let token = mint(st, &run_id);
+    let reply =
+        json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": again});
+    st.lite_replies.insert(req.run_token, reply.clone());
+    (200, reply)
 }
 
 fn is_terminal_decision(d: &Value) -> bool {

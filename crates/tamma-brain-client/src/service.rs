@@ -1960,9 +1960,11 @@ impl BrainService {
         }
     }
 
-    /// `respond {run_token, resume_state: interrupted}`: the step the run is at. The cell's
-    /// own refusals (the run waits, ended, or is unknown to it) end the try for good; anything
-    /// else is tried again later.
+    /// `respond {run_token, resume_state: interrupted}`: where the run is. On Lite that is its
+    /// open wait shown again exactly as the cell sends it (binds, deadline and marks), with the
+    /// same token, or its step given again. The cell's own refusals (a Full cell's run that
+    /// waits, a run that ended or is unknown to it, a token the run moved on from or that
+    /// expired) end the try for good; anything else is tried again later.
     async fn resume_at_step(&self, client: &RemoteWorkflowBrain, token: String) -> BrainResult<Pick> {
         let req = crate::protocol::RespondRequest {
             run_token: token,
@@ -1989,6 +1991,7 @@ impl BrainService {
                             | ErrorCode::UnknownInstance
                             | ErrorCode::NotFound
                             | ErrorCode::StaleStep
+                            | ErrorCode::RunTokenExpired
                     )
                 ) || matches!(e.http_status(), Some(404 | 409));
                 Ok(if for_good { Pick::Not } else { Pick::Later })

@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tamma_brain_client::mock::MockBrain;
-use tamma_brain_client::protocol::{ErrorCode, ExactCall, HaltCode};
+use tamma_brain_client::protocol::{
+    AwaitHumanDirective, ErrorCode, ExactCall, HaltCode, HumanWaitKind, ModelTier, Role,
+    StepDirective, WaitBinds, WaitOption,
+};
 use tamma_brain_client::{
     BrainClientError, BrainConfig, BrainService, CallOutcome, ConfigureParams, ExactCallExecutor,
     RegisterParams, ResumeOutcome, RetryPolicy, RunIdParams, RunPendingParams, RunRespondParams,
@@ -504,5 +507,240 @@ async fn a_question_with_no_deadline_shown_again_after_a_restart_still_needs_a_p
         .await
         .unwrap();
     until("the run finished", || status(&svc, &run)["status"] == "completed").await;
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+// ── Lite (tamma-brain #113): no `/workflows/active`, `respond {run_token, resume_state}` ─────
+
+/// The `respond` bodies that asked the cell to resume.
+fn resume_bodies(mock: &MockBrain) -> Vec<Value> {
+    mock.requests()
+        .into_iter()
+        .filter(|(path, b)| path == "/v1/workflows/respond" && !b["resume_state"].is_null())
+        .map(|(_, b)| b)
+        .collect()
+}
+
+/// On Lite a restart at a question asks the cell where the run is (there is no list to read),
+/// and gets the same wait back with the token it sent: the person answers it as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_lite_a_restart_at_a_question_shows_the_same_wait_with_the_same_token() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    mock.lite();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    let started = svc.run_start(start_params("await-human.v1")).await.unwrap();
+    let run = started["run_id"].as_str().unwrap().to_owned();
+    until("the question", || !pending(&svc, &run).is_empty()).await;
+    let asked = pending(&svc, &run)[0].clone();
+    svc.shutdown(Duration::from_secs(5)).await;
+    drop(svc);
+
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    assert_eq!(
+        svc.resume_run(&run, Arc::new(Counting::default()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Resumed
+    );
+    until("the same question", || !pending(&svc, &run).is_empty()).await;
+    assert_eq!(pending(&svc, &run)[0], asked, "shown again exactly");
+    let sent = resume_bodies(&mock);
+    assert_eq!(sent.len(), 1, "one resume");
+    assert!(sent[0].get("wait_id").is_none() && sent[0].get("choice").is_none());
+    assert_eq!(mock.resumes(&run), 0, "a wait shown again records nothing");
+    svc.run_respond(respond(&run, &asked, "reject", "user"))
+        .await
+        .unwrap();
+    until("the run finished", || status(&svc, &run)["status"] == "completed").await;
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+/// A wait shown again on Lite is the cell's own wait, as it sent it: its binding, its deadline
+/// and the options it marked for the Orchestrator are kept exactly, never filled in here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_lite_a_wait_shown_again_keeps_its_binds_deadline_and_marks() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    mock.lite();
+    let deadline = 4_102_444_800_000; // 2100-01-01
+    let plan = StepDirective {
+        step_id: "step-plan-1".into(),
+        step_seq: 1,
+        stage_id: "plan".into(),
+        pack_version: "made-up@1.0.0".into(),
+        workflow_version: "1".into(),
+        role: Role::Planner,
+        recommended_tier: ModelTier::Balanced,
+        compiled_brief: "Plan it.".into(),
+        acceptance_checks: Vec::new(),
+        exact_calls: vec![ExactCall::ProviderTurn {
+            role: Role::Planner,
+            tier: ModelTier::Balanced,
+            allowed_tools: vec!["read".into()],
+            max_turns: Some(2),
+            skill: None,
+            timeout_ms: None,
+        }],
+        max_retries: 0,
+        directive_hash: "0".repeat(64),
+        expires_at_ms: 0,
+        watermark_id: "wm-lite".into(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
+        reads_stages: Vec::new(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
+        output: None,
+        hash: None,
+        for_each: None,
+        brief_fill: None,
+        after_calls: None,
+        seats: Vec::new(),
+        pass: None,
+        count_targets: None,
+    };
+    let option = |id: &str, orchestrator: bool| WaitOption {
+        id: id.into(),
+        label: id.into(),
+        orchestrator,
+    };
+    let ask = AwaitHumanDirective {
+        wait_id: "wait-lite".into(),
+        step_seq: 2,
+        stage_id: "approve_plan".into(),
+        kind: HumanWaitKind::PlanDecision,
+        reason_code: None,
+        question: "Go ahead with the plan?".into(),
+        options: vec![
+            option("approve", false),
+            option("decline", true),
+            option("later", true),
+        ],
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: deadline,
+        questions: Vec::new(),
+        binds: Some(WaitBinds::Structured {
+            name: "plan".into(),
+            sha256: "0".repeat(64),
+        }),
+        question_fill: None,
+        questions_from: None,
+        reads_stages: Vec::new(),
+        answer_stays_local: None,
+    };
+    mock.set_playbook_directives("lite-ask", vec![plan]);
+    mock.set_playbook_waits("lite-ask", vec![("plan", ask)]);
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    let started = svc.run_start(start_params("lite-ask")).await.unwrap();
+    let run = started["run_id"].as_str().unwrap().to_owned();
+    until("the question", || !pending(&svc, &run).is_empty()).await;
+    let asked = pending(&svc, &run)[0].clone();
+    svc.shutdown(Duration::from_secs(5)).await;
+    drop(svc);
+
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    assert_eq!(
+        svc.resume_run(&run, Arc::new(Counting::default()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Resumed
+    );
+    until("the question again", || !pending(&svc, &run).is_empty()).await;
+    let again = pending(&svc, &run)[0].clone();
+    assert_eq!(again, asked, "shown again exactly");
+    assert_eq!(again["binds"], "plan", "{again}");
+    assert_eq!(again["expires_at_ms"], deadline, "{again}");
+    let marks: Vec<(String, bool)> = again["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            (
+                o["id"].as_str().unwrap().to_owned(),
+                o["orchestrator"].as_bool().unwrap_or(false),
+            )
+        })
+        .collect();
+    assert_eq!(
+        marks,
+        [
+            ("approve".to_owned(), false),
+            ("decline".to_owned(), true),
+            ("later".to_owned(), true)
+        ]
+    );
+    assert!(again.get("approval_unchecked").is_none(), "{again}");
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+/// A Lite token dies 48 hours after its wait opened. A resume that finds it expired ends the
+/// try for good: it is not tried again, and the run is left for a fresh one to continue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_lite_an_expired_token_ends_the_resume_without_a_retry() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    mock.lite();
+    let dir = tempfile::tempdir().unwrap();
+    let run = stopped_at_question(dir.path(), &mock).await;
+    mock.advance_lite_clock(48 * 60 * 60 * 1000);
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    assert_eq!(
+        svc.resume_run(&run, Arc::new(Counting::default()))
+            .await
+            .unwrap(),
+        ResumeOutcome::NotResumable
+    );
+    assert_eq!(resume_bodies(&mock).len(), 1, "asked once, not again");
+    assert!(pending(&svc, &run).is_empty());
+    assert_eq!(status(&svc, &run)["status"], "interrupted");
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+/// On Lite a run stopped at its step gets the step again (a higher step sequence) and runs it
+/// once, however many resumes ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_lite_a_run_stopped_at_its_step_runs_it_once_after_the_restart() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    mock.lite();
+    let dir = tempfile::tempdir().unwrap();
+    let stopped = Arc::new(Counting {
+        stop_first: 1,
+        ..Default::default()
+    });
+    let svc = paid(dir.path(), &mock, stopped).await;
+    let started = svc
+        .run_start(start_params("provider_turn.v1"))
+        .await
+        .unwrap();
+    let run = started["run_id"].as_str().unwrap().to_owned();
+    until("the stop left the run", || {
+        status(&svc, &run)["status"] == "interrupted"
+    })
+    .await;
+
+    let exec = Arc::new(Counting::default());
+    let (a, b) = tokio::join!(
+        svc.resume_run(&run, exec.clone()),
+        svc.resume_run(&run, exec.clone())
+    );
+    let mut outcomes = [a.unwrap(), b.unwrap()];
+    outcomes.sort_by_key(|o| format!("{o:?}"));
+    assert_eq!(
+        outcomes,
+        [ResumeOutcome::AlreadyDriven, ResumeOutcome::Resumed]
+    );
+    until("the resumed run finished", || {
+        status(&svc, &run)["status"] == "completed"
+    })
+    .await;
+    assert_eq!(exec.ran.load(Ordering::SeqCst), 1, "the step ran once");
+    assert_eq!(mock.resumes(&run), 1, "one resume reached the cell");
     svc.shutdown(Duration::from_secs(1)).await;
 }
