@@ -18,6 +18,98 @@ exact_programs = [
   "dotnet", "flask", "gradlew", "heroku", "jest", "netlify", "rails", "swift", "uvicorn",
   "vercel", "vite", "vitest", "wrangler", "xcodebuild",
 ]
+# The project's own wrapper of a listed tool, run by its path and read by its own forms
+# (`gradlew.tasks`): not a program file the rules cannot read.
+project_wrappers = ["./gradlew"]
+
+# The flags a build or package tool takes before its subcommand that change only what it
+# prints (`cargo -q test`, `npm --silent test`, `pnpm -s exec vitest run`). None of them
+# chooses what runs, where, or against which host: `docker -H`, `docker --context`, `pnpm
+# --dir` and `go -C` are never here, and stay as written. The matcher and the router both
+# read this one table.
+[[output_flags]]
+program = "cargo"
+plain = ["-q", "--quiet", "-v", "-vv", "--verbose"]
+valued = [{ name = "--color", values = ["auto", "always", "never"] }]
+
+[[output_flags]]
+program = "npm"
+plain = ["-s", "--silent", "-q", "--quiet", "-d", "--verbose"]
+valued = [{ name = "--loglevel", values = ["silent", "error", "warn", "notice", "http", "info", "verbose", "silly"] }]
+
+[[output_flags]]
+program = "pnpm"
+plain = ["-s", "--silent"]
+valued = [{ name = "--reporter", values = ["silent", "default", "append-only", "ndjson"] }]
+
+[[output_flags]]
+program = "yarn"
+plain = ["-s", "--silent", "--verbose"]
+
+[[output_flags]]
+program = "bun"
+plain = ["--silent"]
+
+[[output_flags]]
+program = "docker"
+valued = [{ name = "--log-level", values = ["debug", "info", "warn", "error", "fatal"] }]
+
+# A package manager's launcher runs the program after it and its own flags. The matcher
+# reads that program in the launcher's place only when the launcher cannot fetch it (`npx
+# --no CMD`, `pnpm exec CMD`, `npm exec --offline -- CMD`), and then never below a local
+# run and only inside a verified sandbox; the router looks through every launcher to the
+# program it runs (`npx vercel deploy`). A flag not listed here (`npx -p pkg`, `npm exec
+# -c`) hides the program: the launcher stays as written.
+[[launchers]]
+program = "npx"
+fetch = "unless_offline"
+flags = ["-q", "--quiet", "--silent", "-s"]
+offline_flags = ["--no", "--no-install", "--offline"]
+fetch_flags = ["-y", "--yes"]
+
+[[launchers]]
+program = "npm"
+subcommand = "exec"
+fetch = "unless_offline"
+flags = ["-q", "--quiet", "--silent", "-s", "--no"]
+offline_flags = ["--offline"]
+fetch_flags = ["-y", "--yes"]
+offline_needs_double_dash = true
+
+[[launchers]]
+program = "pnpm"
+subcommand = "exec"
+fetch = "never"
+flags = ["--silent", "-s"]
+
+[[launchers]]
+program = "pnpm"
+subcommand = "dlx"
+fetch = "always"
+flags = ["--silent", "-s"]
+
+[[launchers]]
+program = "yarn"
+subcommand = "exec"
+fetch = "never"
+flags = ["-q", "--quiet"]
+
+[[launchers]]
+program = "yarn"
+subcommand = "dlx"
+fetch = "always"
+flags = ["-q", "--quiet"]
+
+[[launchers]]
+program = "bunx"
+fetch = "always"
+flags = ["--bun", "-b", "--silent"]
+
+[[launchers]]
+program = "bun"
+subcommand = "x"
+fetch = "always"
+flags = ["--bun", "--silent"]
 
 [[form]]
 id = "ls.read"

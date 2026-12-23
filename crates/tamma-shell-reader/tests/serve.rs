@@ -35,7 +35,7 @@ const TOO_LARGE_TO_SHOW: &str = concat!("nohup echo '", include_str!("support/qu
 /// in the source for the secret scan.
 fn github_shaped_call() -> &'static str {
     let call = format!(
-        "nohup echo --token {}{}",
+        "nohup echo {}{}",
         "ghp_", "0123456789abcdefghijklmnopqrstuvwxyzAB"
     );
     Box::leak(call.into_boxed_str())

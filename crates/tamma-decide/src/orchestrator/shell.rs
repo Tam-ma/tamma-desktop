@@ -3,6 +3,8 @@
 //! (`env`, `nohup`, `xargs`, `bash -c`, ...), and whether it raises privilege anywhere.
 use std::collections::BTreeSet;
 
+use crate::matrix::command_map::Launched;
+
 /// The programs whose job is to change the user or the privileges a command runs with.
 /// Always-ask at every dial wherever they appear (supervisor's ruling): alone, behind a
 /// wrapper, in a script, in a function, in any case (a macOS volume is case-insensitive, and
@@ -130,8 +132,21 @@ pub fn parsed_segments(
             .filter(|p| !p.argv.is_empty())
             .map(|p| {
                 // Quoted again where the shell would read a word as more than itself, so the
-                // command decided is the one the parser read.
-                let words = p.argv.iter().map(|w| quoted(w)).collect::<Vec<_>>();
+                // command decided is the one the parser read. A word whose value comes from a
+                // `$` or a substitution stays as written: quoted, `bash -c "$X"` would name a
+                // program called `$X`.
+                let words = p
+                    .argv
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| {
+                        if p.dynamic.get(i).copied().unwrap_or(true) {
+                            w.clone()
+                        } else {
+                            quoted(w)
+                        }
+                    })
+                    .collect::<Vec<_>>();
                 peel(&words.iter().map(String::as_str).collect::<Vec<_>>())
             })
             .collect(),
@@ -252,33 +267,13 @@ fn unwrap_at(words: &[&str], i: usize) -> Result<Option<usize>, Hidden> {
         return Ok(Some(i + 1));
     }
     let name = program(w);
-    // A package manager's launcher runs the program after it (`npx vercel deploy`, `pnpm exec
-    // wrangler deploy`): two words for `pnpm`/`yarn`/`npm`/`bun`, with the launcher's quiet and
-    // yes flags; any other flag (`npx -p pkg`, `npm exec -c`) hides the program.
-    let launcher: Option<(usize, &[&str])> = match (name, words.get(i + 1).copied()) {
-        ("npx", _) => Some((
-            1,
-            &[
-                "-y",
-                "--yes",
-                "--no",
-                "--no-install",
-                "-q",
-                "--quiet",
-                "--silent",
-                "-s",
-                "--offline",
-            ],
-        )),
-        ("bunx", _) => Some((1, &["--bun", "-b", "--silent"])),
-        ("pnpm", Some("exec" | "dlx")) => Some((2, &["--silent", "-s"])),
-        ("yarn", Some("exec" | "dlx")) => Some((2, &["-q", "--quiet"])),
-        ("npm", Some("exec")) => Some((2, &["--offline", "-q", "--quiet", "--no", "--yes", "-y"])),
-        ("bun", Some("x")) => Some((2, &["--bun", "--silent"])),
-        _ => None,
-    };
-    if let Some((skip, plain)) = launcher {
-        return skip_flags(words, i + skip, name, plain, &[]).map(Some);
+    // A package manager's launcher runs the program after it (`npx vercel deploy`, `pnpm -s
+    // exec wrangler deploy`), read from the command map's one table, as the matcher reads it;
+    // any flag the table does not list (`npx -p pkg`, `npm exec -c`) hides the program.
+    match crate::matrix::CommandMap::builtin_ref().launched(words, i) {
+        Launched::Runs { at, .. } => return Ok(Some(at)),
+        Launched::Hidden => return Err(Hidden),
+        Launched::NotLauncher => {}
     }
     // The flags a wrapper takes before its program: (no value, with a value).
     let (plain, valued): (&[&str], &[&str]) = match name {
@@ -481,6 +476,14 @@ mod tests {
             two.iter().any(|s| matches!(s, Segment::Runs(r) if r.last().map(String::as_str) == Some("frobnicate a"))),
             "{two:?}"
         );
+        // A word with a value nobody sees stays as written: the program is still `$X`'s.
+        assert_eq!(
+            segs(r#"bash -c "$X""#),
+            [Segment::Runs(vec![
+                "bash -c $X".to_owned(),
+                "$X".to_owned()
+            ])]
+        );
         assert_eq!(quoted("it's"), r#"'it'\''s'"#);
         assert_eq!(quoted(""), "''");
         assert_eq!(quoted("src/a.txt"), "src/a.txt");
@@ -517,6 +520,10 @@ mod tests {
             "yarn dlx -q ssh host ls",
             "npm exec --offline -- ssh host ls",
             "bun x ssh host ls",
+            // The launcher's output flags come off as the matcher takes them off (#1100).
+            "pnpm -s exec ssh host ls",
+            "npm --silent exec --offline -- ssh host ls",
+            "npx --no -- ssh host ls",
         ] {
             let runs = runs(command);
             assert_eq!(runs.first().map(String::as_str), Some(command));
