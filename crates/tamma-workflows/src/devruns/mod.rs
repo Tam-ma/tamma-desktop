@@ -55,24 +55,35 @@ pub const FLOW_TURNED_OFF: &str = "DEVRUN.FLOW.TURNED_OFF";
 /// The gate a work run waits on while the flow its next debug or coding run needs is turned
 /// off: its request is kept, and it goes on by itself once the flow is on again.
 pub const FLOW_OFF_GATE: &str = "flow_off";
+/// Why work already waiting on [`FLOW_OFF_GATE`] stays waiting: a flow store is in use but no
+/// index of it could be read (none saved, a damaged one, one signed by a key this app no longer
+/// trusts, an address it cannot use), so whether the flow is on again is not known. It fails
+/// closed: the work goes on once an index loads, which Tamma keeps trying on its own.
+pub const FLOW_STORE_UNREADABLE: &str = "flow_store_unreadable";
 
 /// The flow that keeps a new `kind` run on this computer from starting: the first one the flow
 /// store turned off in its tree, as a shared flow's start walks `requires.flows`. A coding run
-/// hands off to debug, so debug is in coding's tree. `None` when the whole tree is on.
+/// hands off to debug, so debug is in coding's tree. A tree nested too deep to start
+/// ([`crate::shared_flows::Refusal::TooDeep`]) is held as off too, named by the flow whose
+/// start it refuses: no new run starts on a tree that could not run. `None` when the whole
+/// tree is on.
 pub(crate) fn flow_off(flows: &crate::shared_flows::Loaded, kind: Kind) -> Option<String> {
     let tree: &[Kind] = match kind {
         Kind::Coding => &[Kind::Coding, Kind::Debug],
         Kind::Debug => &[Kind::Debug],
     };
-    tree.iter()
-        .find_map(|k| match flows.start_refused(k.local_workflow_id()) {
-            Some(crate::shared_flows::Refusal::TurnedOff(off)) => Some(off),
-            _ => None,
-        })
+    tree.iter().find_map(|k| {
+        flows
+            .start_refused(k.local_workflow_id())
+            .map(|refused| match refused {
+                crate::shared_flows::Refusal::TurnedOff(off) => off,
+                crate::shared_flows::Refusal::TooDeep => k.local_workflow_id().to_owned(),
+            })
+    })
 }
 
 /// [`FLOW_TURNED_OFF`] for a new `kind` run held back by `off` (named in the error's data as
-/// `flow_id`, which the work run's wait records).
+/// `flow_id`, which the work run's wait records, with the kind as `run`).
 pub(crate) fn flow_turned_off(kind: Kind, off: &str) -> crate::WorkflowError {
     crate::WorkflowError::new(
         tamma_core::ErrorCode::Conflict,
@@ -81,7 +92,7 @@ pub(crate) fn flow_turned_off(kind: Kind, off: &str) -> crate::WorkflowError {
             Kind::Coding => "Coding is switched off in Tamma's flow store at the moment.",
         },
     )
-    .with_data(serde_json::json!({"code": FLOW_TURNED_OFF, "flow_id": off}))
+    .with_data(serde_json::json!({"code": FLOW_TURNED_OFF, "flow_id": off, "run": kind.as_str()}))
 }
 
 /// Every choice a debug or coding run's wait offers (`devruns.respond`). Desktop's shell checks

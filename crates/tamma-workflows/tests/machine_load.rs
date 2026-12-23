@@ -792,6 +792,28 @@ fn checks_that_stop_leftovers_with_each_other_are_refused() {
     }
 }
 
+/// #1116 review, L5: loading refuses a cycle only through the first `load.leftovers` start,
+/// but `requires.flows` may list a flow no step starts, so flows can still name each other
+/// there after loading. A start of either follows each flow once and ends.
+#[test]
+fn flows_that_name_each_other_in_requires_flows_still_load_and_a_start_ends() {
+    let other = "sample.other.check";
+    // The check stops leftovers with the stop flow and also lists `other`, unused.
+    let mut one = check_starting(CHECK_FLOW, STOP_FLOW);
+    one["requires"]["flows"][other] = json!("^1.0");
+    // `other` stops leftovers with the check.
+    let two = check_starting(other, CHECK_FLOW);
+    let stop = common::sample_stop().to_string();
+    let loaded = load(&[
+        (CHECK_FLOW, &one.to_string()),
+        (other, &two.to_string()),
+        (STOP_FLOW, &stop),
+    ]);
+    assert!(loaded.broken.is_empty(), "{:?}", loaded.broken);
+    assert_eq!(loaded.start_refused(CHECK_FLOW), None);
+    assert_eq!(loaded.start_refused(other), None);
+}
+
 #[test]
 fn a_flow_that_lists_no_stop_trigger_never_stops() {
     let h = Harness::new();
@@ -1617,6 +1639,44 @@ fn a_held_step_whose_project_has_leftovers_starts_their_stop_once() {
         .filter(|e| e["outcome"] == "leftovers_stop_started")
         .count();
     assert_eq!(starts, 1);
+}
+
+/// #1116 review, L7: the check flow turned off in the store still sets the gate's limits (off
+/// refuses new check runs, never the check itself), and a hold still starts its stop flow
+/// (`stop_on_hold`), which is not off. 500 MB free is above the code's floor and below the
+/// flow's 700 MB: only the flow's limit holds it.
+#[test]
+fn the_gate_keeps_the_check_flows_limits_and_its_stop_while_the_check_flow_is_off() {
+    let (h, _repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let os = Os::with(&[(RECORDED, 111)]);
+    use_os(&wf, &os);
+    let mine = live_run(&wf, "proj");
+    recorded(&wf, "proj", "run-gone", RECORDED);
+    let machine = Machine::new(low_memory());
+    let mut off = flows();
+    off.turned_off.insert(CHECK_FLOW.to_owned());
+    gate(&wf, machine.clone(), off);
+    let step = {
+        let wf = wf.clone();
+        std::thread::spawn(move || wf.heavy_step(Some(&mine), HeavyKind::TestRun, || 1))
+    };
+    wait_for(&h, "held");
+    wait_for(&h, "leftovers_stop_started");
+    assert_eq!(os.seen(RECORDED), Seen::Gone);
+    machine.set(calm());
+    later(&h, &wf, LOOK);
+    assert_eq!(step.join().unwrap().unwrap(), 1);
+    wait_for(&h, "released");
+    // And a new check run is refused, as off.
+    let refused = wf
+        .shared_flow_run(
+            json!({"flow_id": CHECK_FLOW, "project_id": "proj", "trigger": "person-request",
+                   "wait": true}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(refused["reason"], "flow_turned_off");
 }
 
 /// Without `heavy-hold` in the flow's `stop_on`, a hold starts no stop.

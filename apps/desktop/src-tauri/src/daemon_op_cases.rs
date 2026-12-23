@@ -136,6 +136,7 @@ cases! {
     WorkflowNestedChanges "workflow_nested_changes" => "workflow.nested_changes", r#"{"workflow_id":"wf-5"}"#;
     WorkflowTiming "workflow_timing" => "workflow.timing", r#"{"workflow_id":"wf-5"}"#;
     WorkflowStatusAnswer "workflow_status_answer" => "workflow.status_answer", r#"{"project_id":"p1"}"#;
+    WorkflowCancel "workflow_cancel" => "workflow.cancel", r#"{"workflow_id":"wf-1"}"#;
     WorkflowResume "workflow_resume" => "workflow.resume", r#"{"workflow_id":"wf-1","force_retest":true,"wait":false}"#;
     OrcChat "orc_chat" => "orc.chat", r#"{"project_id":"p","text":"message","command_id":"web-id"}"#;
     OrcQueueEnqueue "orc_queue_enqueue" => "orc.queue.enqueue", r#"{"project_id":"p","text":" message ","model":{"instance_id":"claude-1","model":"opus"}}"#

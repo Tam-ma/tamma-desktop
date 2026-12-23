@@ -336,16 +336,28 @@ impl std::fmt::Debug for Flows {
 }
 
 impl Flows {
-    /// Opens the saved flows under `root` and gives them to `workflows`. No network.
+    /// Opens the saved flows under `root` and gives them to `workflows`. No network. A store
+    /// that cannot be opened (an address or an HTTP client this app cannot use) gives them a
+    /// store with no index: a store is in use, and none of it can be read, so work waiting on
+    /// a flow it turned off stays waiting (it fails closed) and the person can cancel it.
     pub async fn open(
         config: &FlowStoreConfig,
         root: PathBuf,
         workflows: Arc<Workflows>,
     ) -> Option<Arc<Flows>> {
+        let unreadable = |workflows: Arc<Workflows>| {
+            blocking(move || {
+                workflows.set_shared_flows(tamma_workflows::shared_flows::Loaded {
+                    no_index: true,
+                    ..Default::default()
+                });
+            })
+        };
         let (source, channel) = match Source::parse(&config.address) {
             Ok(parsed) => parsed,
             Err(reason) => {
                 tracing::error!(reason, "the flow store address is not usable; no flows");
+                unreadable(workflows).await;
                 return None;
             }
         };
@@ -358,6 +370,7 @@ impl Flows {
             Ok(http) => http,
             Err(e) => {
                 tracing::error!(error = %e, "no HTTP client for the flow store; no flows");
+                unreadable(workflows).await;
                 return None;
             }
         };

@@ -94,6 +94,15 @@ fn rpc_error(e: BrainClientError) -> RpcError {
     RpcError::new(kind, message).with_data(data)
 }
 
+/// Whether a successful `method` may have signed this computer in to Tamma AI: a session
+/// set, a test seat enrolled, or a browser sign-in seen finished.
+fn may_sign_in(method: &str) -> bool {
+    matches!(
+        method,
+        "brain.auth.set_session" | "brain.auth.enroll_test_seat" | "brain.login.status"
+    )
+}
+
 fn brain_of(state: &ServerState) -> Result<Arc<BrainService>, RpcError> {
     state.brain.clone().ok_or_else(|| {
         RpcError::new(
@@ -251,6 +260,18 @@ pub(crate) async fn dispatch(
             // sign-out in between is caught on the next poll.
             "brain.login.status" | "brain.status" => h.check_account(),
             _ => {}
+        }
+    }
+    // Signed in: work waiting for a debug or coding flow this computer's flow store turned off
+    // may now start its run on Tamma AI, where that store has no say (#1116). Checked off the
+    // async threads; the drive of each run checks again.
+    if r.is_ok() && may_sign_in(method) {
+        if let Some(w) = state.workflows.clone() {
+            drop(tokio::task::spawn_blocking(move || {
+                if let Err(e) = w.resume_flow_off_waits() {
+                    tracing::warn!(error = %e, "work waiting on a turned-off flow was not checked");
+                }
+            }));
         }
     }
     let mut value = r.map_err(rpc_error)?;
@@ -725,6 +746,28 @@ fn apply_brain_completion_verdict(run: &mut Value, check: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1116 review, M2: each way of signing in checks the work waiting on a turned-off flow
+    /// again (it may now start on Tamma AI); nothing else does.
+    #[test]
+    fn only_a_sign_in_checks_work_waiting_on_a_turned_off_flow() {
+        for method in [
+            "brain.auth.set_session",
+            "brain.auth.enroll_test_seat",
+            "brain.login.status",
+        ] {
+            assert!(may_sign_in(method), "{method}");
+        }
+        for method in [
+            "brain.auth.clear_session",
+            "brain.logout",
+            "brain.status",
+            "brain.login.start",
+            "brain.run.start",
+        ] {
+            assert!(!may_sign_in(method), "{method}");
+        }
+    }
 
     #[test]
     fn brain_completion_verdict_treats_done_with_outside_checks_as_completed() {

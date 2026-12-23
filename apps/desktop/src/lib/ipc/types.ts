@@ -562,6 +562,12 @@ export interface WorkflowRunState {
    * step leaves the gate.
    */
   waitingForMachine?: { limits: string[]; shown?: string };
+  /**
+   * Waiting to start its next coding or debug run (`run`) because Tamma's flow store turned a
+   * flow it needs off, or (`unreadable`) because the store cannot be read, so whether it is on
+   * again is not known. It goes on by itself; the person can only cancel it.
+   */
+  waitingForFlow?: { run: "coding" | "debug"; unreadable: boolean };
   /** Waiting for an account's usage to reset (every account for the step is out). */
   waitingForLimits?: { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean };
   /**

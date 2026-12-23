@@ -203,3 +203,37 @@ it("shows a signed-out model as unavailable and preserves the existing project s
     daemon.modelCatalog = [];
   }
 });
+
+it("says why work waits for a flow store flow, and only lets the person cancel it", async () => {
+  const call = vi.spyOn(daemon, "call").mockResolvedValue({ workflow_id: "wf", status: "cancelled" });
+  Object.assign(daemon.state, initialDaemonState());
+  daemon.state.workflowRuns["wf"] = {
+    workflowId: "wf",
+    projectId: "repo",
+    definitionId: null,
+    issueId: null,
+    status: "waiting",
+    currentStageId: null,
+    stages: {},
+    updatedAt: 1,
+    waitingForFlow: { run: "coding", unreadable: true },
+  };
+  const item = { id: "row", kind: "activity" as const, projectId: "repo", label: "Build", proposalId: null, runId: "wf", at: 1, details: [] };
+  const { unmount } = render(OrcRow, { item });
+  expect(screen.getByTestId("run-waiting-flow")).toHaveTextContent(
+    "Tamma can't read its flow store right now, so it can't tell whether this work may go on yet. Your request is kept, and Tamma keeps trying",
+  );
+  await fireEvent.click(screen.getByTestId("run-waiting-flow-cancel"));
+  expect(call).toHaveBeenCalledWith({ op: "workflow_cancel", workflow_id: "wf" });
+  unmount();
+
+  daemon.state.workflowRuns["wf"] = { ...daemon.state.workflowRuns["wf"]!, waitingForFlow: { run: "debug", unreadable: false } };
+  render(OrcRow, { item });
+  expect(screen.getByTestId("run-waiting-flow")).toHaveTextContent("Debugging is switched off in Tamma's flow store at the moment.");
+  cleanup();
+
+  // Running again: no line.
+  daemon.state.workflowRuns["wf"] = { ...daemon.state.workflowRuns["wf"]!, status: "running" };
+  render(OrcRow, { item });
+  expect(screen.queryByTestId("run-waiting-flow")).toBeNull();
+});

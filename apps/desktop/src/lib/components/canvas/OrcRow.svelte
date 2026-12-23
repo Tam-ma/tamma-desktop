@@ -61,6 +61,21 @@
     const t = setInterval(() => (now = Date.now()), 1000);
     return () => clearInterval(t);
   });
+  let cancelling = $state(false);
+  let cancelError = $state("");
+  /** Cancels work waiting for a flow (the only thing the person can do with that wait). */
+  async function cancelRun() {
+    if (!liveRun || cancelling) return;
+    cancelling = true;
+    cancelError = "";
+    try {
+      await daemon.call({ op: "workflow_cancel", workflow_id: liveRun.workflowId });
+    } catch (cause) {
+      cancelError = startFailureMessage(cause, i18n.t("run.flowOff.cancelFailed"));
+    } finally {
+      cancelling = false;
+    }
+  }
   let actionText = $state("");
   let busy = $state(false);
   let openAttachmentId = $state<string | null>(null);
@@ -115,6 +130,13 @@
             <span class="ms-1"><TryAgainButton id={a.id} label={a.label} /></span>
           {/each}
         </p>
+      {/if}
+      {#if liveRun.status === "waiting" && liveRun.waitingForFlow}
+        <p class="mt-1.5 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-xs text-warn" role="status" data-testid="run-waiting-flow">
+          {i18n.t(liveRun.waitingForFlow.unreadable ? "run.flowOff.unreadable" : liveRun.waitingForFlow.run === "debug" ? "run.flowOff.debug" : "run.flowOff.coding")}
+          <button class="btn btn-sm ms-1" disabled={cancelling} onclick={cancelRun} data-testid="run-waiting-flow-cancel">{i18n.t("run.flowOff.cancel")}</button>
+        </p>
+        {#if cancelError}<p class="mt-1 text-xs text-danger" role="alert">{cancelError}</p>{/if}
       {/if}
       {#if liveRun.status === "escalated" && liveRun.source === "tamma_ai"}
         <p class="mt-1.5 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-xs text-warn" role="status" data-testid="tamma-ai-escalated-notice">

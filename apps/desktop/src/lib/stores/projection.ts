@@ -2570,6 +2570,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       } else {
         delete run.waitingForLimits;
       }
+      if (p["gate"] === "flow_off") {
+        run.waitingForFlow = {
+          run: p["run"] === "debug" ? "debug" : "coding",
+          unreadable: p["reason"] === "flow_store_unreadable",
+        };
+      } else {
+        delete run.waitingForFlow;
+      }
       // Waiting on its own coding run is not waiting on you (older events carry no `waiting_on`).
       // Asking you or stalled, it is still followed: its next step says it works again.
       const coding = p["coding"] && typeof p["coding"] === "object" ? (p["coding"] as Payload) : null;
@@ -2641,6 +2649,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       delete run.failure;
       delete run.reason;
       delete run.waitingForLimits;
+      delete run.waitingForFlow;
       clearCodingRun(run);
       const stageId = str(p, "stage_id") ?? run.currentStageId;
       if (stageId) {

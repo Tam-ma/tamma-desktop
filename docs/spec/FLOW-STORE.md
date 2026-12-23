@@ -97,7 +97,12 @@ downloaded and kept, so:
   or `flow_disabled` for a broken one) and a plain `text`, never under `definitions`.
 - Turned on again, the next start runs it.
 - The load gate keeps reading its limits from the check flow while that flow is off: off
-  refuses new check runs, never the check itself.
+  refuses new check runs, never the check itself. A hold still starts the check's stop flow
+  (`stop_on_hold`, its `load.leftovers` step with `heavy-hold` in `stop_on`): only that stop
+  flow's own switch, or a flow it starts, stops it.
+- A run that ended with its stop flow (`project.processes.stop`) off, or nested too deep,
+  stops nothing it left, and says so (`FLOW.UNAVAILABLE`, `reason: "flow_turned_off"` or
+  `"flow_too_deep"`), as one with no stop flow does.
 
 ### Coding and debug (`adl.coding`, `adl.debug`)
 
@@ -105,23 +110,42 @@ Off means off for these too, and for the whole tree a run needs, as a shared flo
 walks `requires.flows`. A coding run can hand off to debug, so coding's tree holds both
 `adl.coding` and `adl.debug` (and what a store definition of either starts); debug's holds
 `adl.debug`. A new local run while a flow of its tree is turned off is refused
-(`DEVRUN.FLOW.TURNED_OFF`, with `flow_id` naming the flow that is off). The built-in path does
-not run in its place.
+(`DEVRUN.FLOW.TURNED_OFF`, with `flow_id` naming the flow that is off). A tree nested deeper
+than a start may go (`flow_too_deep`) is held as off too, named by the flow whose start it
+refuses: it fails closed. The built-in path does not run in its place.
 
 - The work run that asked for it waits: status `waiting`, escalation
   `{"flow_off": {"run": "coding" | "debug", "flow_id"}}` (`flow_id` names the flow that is off),
-  and `WORKFLOW.RUN.WAITING` with `gate: "flow_off"`, `bookmark_id` naming the flow that is off,
-  `reason: "flow_turned_off"` and a plain
-  `message` (coding's or debugging's, after the flow that is off). The same text goes to its
+  and `WORKFLOW.RUN.WAITING` with `gate: "flow_off"`, `run` (the kind of run it waits to
+  start), `bookmark_id` naming the flow that is off, `reason: "flow_turned_off"` and a plain
+  `message`: coding's or debugging's, after the run it waits to start, whichever flow of its
+  tree is off (coding work waiting because debug is off reads that coding is off). Desktop shows
+  the same line on the run, in the person's language, with Cancel. The same text goes to its
   chat thread as a `run.paused` note: the work is switched off at the moment and the request is
   kept. It is neither done nor failed. Its stage reads as working, never "Waiting on you": the
   person can only cancel it.
 - The request lives in that work run, also across a restart. It goes on by itself
-  (`WORKFLOW.RUN.RESUMED`, `resumed_by: "flow_on"`) once its whole tree is on again, and starts
-  its coding or debug run then. That is checked on every publish of the flows (each store
-  check, and the daemon's start once its saved index is loaded), on every drive of the waiting
-  run (a person's restart, a recovery after a daemon start, also one that loaded no store at
-  all), and once more right after the wait is written. A flow whose entry is gone, or broken
+  (`WORKFLOW.RUN.RESUMED`, `resumed_by: "flow_on"`) once its whole tree is on again, or once a
+  new run of its kind would start on Tamma AI instead (signed in: there this store has no say),
+  and starts its coding or debug run then. That is checked on every publish of the flows (each
+  store check, and the daemon's start once its saved index is loaded), on every drive of the
+  waiting run (a person's restart, a recovery after a daemon start), on each sign-in to Tamma
+  AI (`brain.auth.set_session`, `brain.auth.enroll_test_seat`, a `brain.login.status` that
+  answers), and once more right after the wait is written.
+- It fails closed. With a flow store in use but no index of it readable (none saved, a damaged
+  one, one signed by a key this app no longer trusts, an address or HTTP client it cannot use),
+  whether the tree is on again is not known, so the work stays waiting: its escalation gains
+  `"unreadable": true`, and it says so once (`WORKFLOW.RUN.WAITING` and a `run.paused` note,
+  `reason: "flow_store_unreadable"`: the store cannot be read, Tamma keeps trying, the person
+  can cancel). The last good index saved on this computer is used first, with no network, so
+  that holds only when there is none. Tamma keeps checking on its own (at start, then about
+  every hour, sooner after a failure), and the first check that reads an index publishes it
+  and releases the work if its tree is on, with no restart or click; an index with the flow
+  still off says that again. An address the app cannot use is never fetched: there Cancel, or
+  a restart with a usable one, ends the wait. With no flow store in use at all, nothing can be
+  off, and the work goes on.
+- Only work already waiting fails closed. A new start with no readable index is not refused:
+  it runs as it always did. A flow whose entry is gone, or broken
   without `"enabled": false`, is on: the built-in path runs. The person can also cancel it: a
   cancelled run stays cancelled when the flow comes back on.
 - Only a new run is refused: the run a stage attempt already started (a crash between starting
@@ -140,7 +164,10 @@ not run in its place.
   that is not the contract's, versions that fail to load). It is listed as broken and stays
   off, so new work is still refused and never falls back to the built-in path. Any other value,
   such as the string `"false"`, is no switch: that entry is broken, and not off.
-- A run on Tamma AI follows Tamma AI's own index, not this one.
+- A run on Tamma AI follows Tamma AI's own index, not this one. Tamma AI work whose debug hunt
+  the server named starts it on this computer; while not signed in that is a local run, and
+  with a flow of its tree off it waits on `flow_off` as local work does, starting the hunt
+  again once it may.
 
 ## Which version runs
 

@@ -1470,7 +1470,7 @@ impl Workflows {
         flows.flow(id).filter(|f| f.has_model_stages()).cloned()
     }
 
-    fn dev_backend_for_new(&self, kind: Kind) -> Arc<dyn DevBackend> {
+    pub(crate) fn dev_backend_for_new(&self, kind: Kind) -> Arc<dyn DevBackend> {
         match lock(&self.dev_brain).iter().find(|b| b.kind() == kind) {
             Some(b) if b.available() => b.clone(),
             _ => Arc::new(self.dev_local(kind)),
@@ -1674,7 +1674,8 @@ impl Workflows {
             }
             init
         });
-        let refused = (backend.engine() == "local" && start.parent_run_id.is_none())
+        // Checked only for a new top-level row below: a hand-off never reaches it.
+        let refused = (backend.engine() == "local")
             .then(|| super::flow_off(&self.shared_flows(), kind))
             .flatten();
         let made = self.tx(|tx| {

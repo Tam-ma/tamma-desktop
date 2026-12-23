@@ -1446,3 +1446,63 @@ async fn the_store_key_sets_and_every_page_fit_the_frame_with_the_largest_index(
     assert!(pages > 1, "{pages} pages");
     daemon.shutdown().await;
 }
+
+/// #1116 review, M3: what a daemon start gives the workflows decides whether work waiting on a
+/// turned-off flow may go on. The last good index saved here is used first, with no network;
+/// a store that is in use but has none it can read (an address it cannot use, a saved index
+/// signed by a key it no longer trusts) is published as having no index, so that work stays
+/// waiting; and the next check that reads an index publishes it, with no restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_with_no_readable_index_is_published_as_none_until_a_check_reads_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let wf = workflows(dir.path());
+    // An address this app cannot use.
+    let p = Publisher::new();
+    let unusable = p.config("ftp://127.0.0.1/production/");
+    assert!(Flows::open(&unusable, dir.path().join("flows"), wf.clone())
+        .await
+        .is_none());
+    assert!(wf.shared_flows().no_index);
+
+    // A good check saves the index; a new daemon uses it before asking anything, even with
+    // the store unreachable.
+    let (server, p) = (Server::start(), Publisher::new());
+    let (index, files) = p.publish(1, &["1.0.0"]);
+    server.put("index.json", 200, None, &index);
+    for (path, bytes) in &files {
+        server.put(path, 200, None, bytes);
+    }
+    let config = p.config(&server.address);
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    assert!(flows.await.unwrap().check().await);
+    assert!(!wf.shared_flows().no_index);
+    wf.set_shared_flows(Default::default());
+    *lock(&server.fail_unasked) = true;
+    server.asked();
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let flows = flows.await.unwrap();
+    assert!(server.asked().is_empty(), "opening asks for nothing");
+    assert!(!wf.shared_flows().no_index);
+    assert_eq!(running(&wf), ["1.0.0"]);
+    drop(flows);
+
+    // The key changed: the saved index is no longer trusted, so none is readable.
+    let next = Publisher::new();
+    let config = next.config(&server.address);
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let flows = flows.await.unwrap();
+    assert!(wf.shared_flows().no_index);
+    // The store still fails: still none.
+    assert!(!flows.check().await);
+    assert!(wf.shared_flows().no_index);
+    // It answers with an index the new key signed: the next check publishes it.
+    *lock(&server.fail_unasked) = false;
+    let (index, files) = next.publish(2, &["1.0.0"]);
+    server.put("index.json", 200, None, &index);
+    for (path, bytes) in &files {
+        server.put(path, 200, None, bytes);
+    }
+    assert!(flows.check().await);
+    assert!(!wf.shared_flows().no_index);
+    assert_eq!(running(&wf), ["1.0.0"]);
+}

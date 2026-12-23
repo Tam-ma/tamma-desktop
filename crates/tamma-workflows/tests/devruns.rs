@@ -1540,6 +1540,8 @@ struct FakeBrain {
     active_calls: Mutex<Vec<Option<String>>>,
     /// The choices this server marks for the Orchestrator (`orchestrator: true`) on its waits.
     marks: Mutex<Vec<&'static str>>,
+    /// Signed out: no new run can start here (`available`), shared by the pair.
+    signed_out: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What the fake `/workflows/active` answers.
@@ -1610,6 +1612,7 @@ impl Inject {
 impl FakeBrain {
     fn pair() -> (Vec<Arc<FakeBrain>>, Arc<Mutex<Vec<String>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
+        let signed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let make = |kind| {
             Arc::new(FakeBrain {
                 local: tamma_workflows::devruns::LocalBackend {
@@ -1628,6 +1631,7 @@ impl FakeBrain {
                 active: Mutex::new(Active::Unsupported),
                 active_calls: Mutex::new(Vec::new()),
                 marks: Mutex::new(Vec::new()),
+                signed_out: signed_out.clone(),
             })
         };
         (vec![make(Kind::Debug), make(Kind::Coding)], sent)
@@ -1684,6 +1688,9 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
     }
     fn engine(&self) -> &'static str {
         "brain"
+    }
+    fn available(&self) -> bool {
+        !self.signed_out.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn start(
         &self,
@@ -15831,6 +15838,21 @@ fn only_an_explicit_off_refuses_a_new_debug_or_coding_run_and_a_hand_off_goes_on
     assert_eq!(err.stable_code(), Some("DEVRUN.HANDOFF.STALE"));
 }
 
+/// #1116 review, L4: a live hand-off inside a coding run already going starts its debug run
+/// even while the store turned debugging off: it is part of the run that started.
+#[test]
+fn a_live_debug_hand_off_goes_on_while_debug_is_turned_off() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_to_handoff(&f);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.set_shared_flows(turned_off(&[debug::LOCAL_WORKFLOW_ID]));
+    wf.devrun_drive(&id).unwrap();
+    let child = run_of(&wf, "debug");
+    assert_eq!(child["parent_run_id"], id.as_str());
+    assert_eq!(child["workflow_id"], debug::LOCAL_WORKFLOW_ID);
+}
+
 #[test]
 fn coding_turned_off_in_the_store_keeps_the_work_waiting_and_on_again_it_goes_on() {
     let f = fx();
@@ -16000,7 +16022,9 @@ fn coding_needs_debug_too_so_debug_off_keeps_new_coding_work_waiting_until_debug
         parked["escalation"],
         json!({"flow_off": {"run": "coding", "flow_id": debug::LOCAL_WORKFLOW_ID}})
     );
-    assert_eq!(flow_off_message(&f.h, &work), DEBUG_OFF_TEXT);
+    // What the person reads follows the run the work waits to start (#1116 review, L2): it is
+    // coding that cannot start, whichever flow of its tree is off.
+    assert_eq!(flow_off_message(&f.h, &work), CODING_OFF_TEXT);
     let said = f.h.events_of("WORKFLOW.RUN.WAITING");
     assert_eq!(
         said.last().unwrap()["bookmark_id"],
@@ -16129,9 +16153,13 @@ fn an_automatic_continuation_parked_while_coding_is_off_is_counted_once() {
     wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
     wf.drive(&work).unwrap();
     let parked = status(&wf, &work);
-    assert_eq!(parked["status"], "waiting", "{parked}");
+    assert_eq!(parked["status"], "waiting", "{}", parked["escalation"]);
     let stage = &parked["outputs"]["implement"];
-    assert_eq!(stage["devrun_auto_continuations"], 1, "{parked}");
+    assert_eq!(
+        stage["devrun_auto_continuations"], 1,
+        "{}",
+        parked["status"]
+    );
     assert_eq!(
         stage["devrun_continuation"],
         json!({"attempt": 1, "guidance": null, "from_person_escalation": false})
@@ -16141,18 +16169,143 @@ fn an_automatic_continuation_parked_while_coding_is_off_is_counted_once() {
     wf.drive(&work).unwrap();
     let resumed = status(&wf, &work);
     let stage = &resumed["outputs"]["implement"];
-    assert_eq!(stage["devrun_auto_continuations"], 1, "{resumed}");
-    assert!(stage.get("devrun_continuation").is_none(), "{resumed}");
+    assert_eq!(
+        stage["devrun_auto_continuations"], 1,
+        "{}",
+        resumed["status"]
+    );
+    assert!(
+        stage.get("devrun_continuation").is_none(),
+        "{}",
+        resumed["status"]
+    );
     assert_eq!(devruns(&wf).len(), 2);
 }
 
+/// #1116 review, M2: work parked while signed out (its coding run would start here, and
+/// coding is off here) goes on once signed in: the run starts on Tamma AI, where this
+/// computer's flow store has no say. Checked when the work is driven, and by the check a
+/// sign-in runs.
 #[test]
-fn a_daemon_start_that_loads_no_store_lets_work_waiting_on_an_off_flow_go_on() {
+fn work_parked_while_signed_out_goes_on_on_tamma_ai_once_signed_in() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    brains[0]
+        .signed_out
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let wf = f.open_on_brain(&brains);
+    let work = waiting_on_coding_off(&f, &wf);
+    assert!(devruns(&wf).is_empty());
+    // Still signed out: nothing is released.
+    assert!(wf.resume_flow_off_waits().unwrap().is_empty());
+    wf.drive(&work).unwrap();
+    assert_eq!(work_status(&wf, &work), "waiting");
+    // Signed in: the check a sign-in runs releases it, and its coding run is on Tamma AI.
+    brains[0]
+        .signed_out
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(wf.resume_flow_off_waits().unwrap(), vec![work.clone()]);
+    wf.drive(&work).unwrap();
+    assert_eq!(run_of(&wf, "coding")["engine"], "brain");
+    assert_eq!(flow_off_said(&f.h, &work), (1, 1));
+
+    // Released at drive time too, with no check before it.
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    brains[0]
+        .signed_out
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let wf = f.open_on_brain(&brains);
+    let work = waiting_on_coding_off(&f, &wf);
+    brains[0]
+        .signed_out
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    wf.drive(&work).unwrap();
+    assert_eq!(run_of(&wf, "coding")["engine"], "brain");
+}
+
+/// Loaded as a store in use whose index could not be read (none saved, damaged, signed by a
+/// key this app no longer trusts, or an address it cannot use).
+fn unreadable() -> tamma_workflows::shared_flows::Loaded {
+    tamma_workflows::shared_flows::Loaded {
+        no_index: true,
+        ..Default::default()
+    }
+}
+
+const UNREADABLE_TEXT: &str = "Tamma can't read its flow store right now, so it can't tell \
+     whether this work may go on yet. Your request is kept, and Tamma keeps trying: it goes on \
+     by itself once the store can be read. You can cancel it.";
+
+/// #1116 review, M3: a daemon start whose flow store is in use but whose index cannot be read
+/// keeps work already waiting on an off flow parked (fail closed), says why once, and lets
+/// it go on as soon as an index loads, with no restart or click.
+#[test]
+fn a_daemon_start_that_reads_no_index_keeps_parked_work_waiting_until_one_loads() {
     let f = fx();
     let wf = f.open();
     let work = waiting_on_coding_off(&f, &wf);
     drop(wf);
-    // No store this time (its address is unusable): nothing is published, nothing is off.
+    // As the daemon does: what the store holds is published before recovery drives runs.
+    let wf = f.open();
+    wf.set_shared_flows(unreadable());
+    let report = wf.recover().unwrap();
+    assert_eq!(
+        report["resumed"],
+        json!([{"workflow_id": work, "status": "waiting"}]),
+        "{}",
+        report["resumed"]
+    );
+    assert_eq!(work_status(&wf, &work), "waiting");
+    assert!(devruns(&wf).is_empty());
+    assert!(f.agent.calls().is_empty());
+    let parked = status(&wf, &work);
+    assert_eq!(
+        parked["escalation"],
+        json!({"flow_off": {"run": "coding", "flow_id": coding::LOCAL_WORKFLOW_ID,
+                            "unreadable": true}})
+    );
+    // Said once, with what is wrong: the store cannot be read, and Tamma keeps trying.
+    let said = f.h.events_of("WORKFLOW.RUN.WAITING");
+    let said = said.last().unwrap();
+    assert_eq!(said["gate"], "flow_off");
+    assert_eq!(said["reason"], "flow_store_unreadable");
+    assert_eq!(said["run"], "coding");
+    assert_eq!(said["message"], UNREADABLE_TEXT);
+    assert_eq!(flow_off_said(&f.h, &work), (2, 2));
+    assert_eq!(stage_says(&f.h, &work), "running");
+    // Published again (a later check that read nothing new), and driven: nothing new is said.
+    wf.set_shared_flows(unreadable());
+    wf.drive(&work).unwrap();
+    assert_eq!(flow_off_said(&f.h, &work), (2, 2));
+    assert_eq!(work_status(&wf, &work), "waiting");
+    // An index loads with coding still off: still waiting, now saying so again.
+    wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
+    assert_eq!(work_status(&wf, &work), "waiting");
+    assert_eq!(flow_off_message(&f.h, &work), CODING_OFF_TEXT);
+    assert_eq!(
+        status(&wf, &work)["escalation"],
+        json!({"flow_off": {"run": "coding", "flow_id": coding::LOCAL_WORKFLOW_ID}})
+    );
+    assert_eq!(flow_off_said(&f.h, &work), (3, 3));
+    // Unreadable again, then an index with coding on: it goes on by itself.
+    wf.set_shared_flows(unreadable());
+    assert_eq!(flow_off_message(&f.h, &work), UNREADABLE_TEXT);
+    wf.set_shared_flows(turned_off(&[]));
+    assert_ne!(work_status(&wf, &work), "waiting");
+    wf.drive(&work).unwrap();
+    assert_past_implement(&wf, &work);
+    assert_eq!(devruns(&wf).len(), 1);
+}
+
+/// #1116 review, M3: with no flow store in use at all (nothing published), there is nothing
+/// that could still be off: work waiting on an off flow goes on.
+#[test]
+fn a_daemon_start_with_no_flow_store_lets_work_waiting_on_an_off_flow_go_on() {
+    let f = fx();
+    let wf = f.open();
+    let work = waiting_on_coding_off(&f, &wf);
+    drop(wf);
     let wf = f.open();
     let report = wf.recover().unwrap();
     assert!(
@@ -16161,11 +16314,29 @@ fn a_daemon_start_that_loads_no_store_lets_work_waiting_on_an_off_flow_go_on() {
             .unwrap()
             .iter()
             .any(|r| r["workflow_id"] == work.as_str()),
-        "{report}"
+        "{}",
+        report["resumed"]
     );
     assert_past_implement(&wf, &work);
     assert_eq!(devruns(&wf).len(), 1);
     assert_eq!(flow_off_said(&f.h, &work), (1, 1));
+}
+
+/// #1116 review, M3: only work already parked on an off flow fails closed. New work, with a
+/// store in use whose index cannot be read, starts as it always did.
+#[test]
+fn new_work_starts_normally_while_the_flow_store_cannot_be_read() {
+    let f = fx();
+    let wf = f.open();
+    wf.set_shared_flows(unreadable());
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    assert_past_implement(&wf, &work);
+    assert_eq!(devruns(&wf).len(), 1);
+    assert_eq!(flow_off_said(&f.h, &work), (0, 0));
 }
 
 #[test]
@@ -16261,7 +16432,7 @@ fn an_answered_escalation_is_kept_while_coding_is_off_and_never_asked_again() {
     );
     wf.drive(&work).unwrap();
     let parked = status(&wf, &work);
-    assert_eq!(parked["status"], "waiting", "{parked}");
+    assert_eq!(parked["status"], "waiting", "{}", parked["escalation"]);
     assert_eq!(
         parked["escalation"]["flow_off"]["flow_id"],
         coding::LOCAL_WORKFLOW_ID
@@ -16269,7 +16440,11 @@ fn an_answered_escalation_is_kept_while_coding_is_off_and_never_asked_again() {
     assert_eq!(devruns(&wf).len(), 1);
     // Kept with the stage: the answer, for the attempt it was given for.
     let kept = &parked["outputs"]["implement"]["devrun_continuation"];
-    assert_eq!(kept["guidance"], "Try a smaller step.", "{parked}");
+    assert_eq!(
+        kept["guidance"], "Try a smaller step.",
+        "{}",
+        parked["status"]
+    );
     assert_eq!(kept["from_person_escalation"], true);
     // On again: it goes on with that answer, and the question is never asked again.
     wf.set_shared_flows(Default::default());
@@ -16283,6 +16458,7 @@ fn an_answered_escalation_is_kept_while_coding_is_off_and_never_asked_again() {
         resumed["outputs"]["implement"]
             .get("devrun_continuation")
             .is_none(),
-        "{resumed}"
+        "{}",
+        resumed["status"]
     );
 }

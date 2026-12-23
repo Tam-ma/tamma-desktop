@@ -1285,6 +1285,30 @@ fn without_a_stop_flow_nothing_is_stopped_and_that_is_said() {
     assert_eq!(row_end(&h, id), None, "kept for when the flow is there");
 }
 
+/// With the stop flow turned off in the flow store, a run that leaves processes stops nothing,
+/// and that is said with the reason (`flow_turned_off`): it is never silent.
+#[test]
+fn with_the_stop_flow_turned_off_nothing_is_stopped_and_that_is_said() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let mut off = common::sample_flows(&[(STOP_FLOW, &sample())]);
+    off.turned_off.insert(STOP_FLOW.to_owned());
+    wf.set_shared_flows(off);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    wf.set_process_control(os.clone());
+    let id = left_behind(&h, &wf, "proj", 4242);
+    wf.drive("run-gone").unwrap_err();
+    assert_eq!(
+        h.events_of(UNAVAILABLE_EVENT),
+        [
+            json!({"flowId": STOP_FLOW, "projectId": "proj", "trigger": "run-ended",
+                "reason": "flow_turned_off"})
+        ]
+    );
+    assert!(os.sent().is_empty());
+    assert_eq!(row_end(&h, id), None, "kept for when the flow is on again");
+}
+
 /// First start with no fetched flow index (`flows_not_fetched`) and while the stop flow is still
 /// downloading (`flow_downloading`) must both emit `SHARED_FLOW.DEFINITION.UNAVAILABLE` with the
 /// actual absent reason — for both the start sweep and a run ending — and keep the stop owed.

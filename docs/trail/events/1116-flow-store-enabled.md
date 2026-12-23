@@ -22,6 +22,9 @@ The flows repository asked Desktop to read `enabled`, the on/off switch the flow
 
 - A parked step must save what it decided before parking, or the resume decides it again. Here that meant a person's escalation answer: the supervisor ruled that asking it twice is the repeated-question defect.
 - `drive_step` sets every waiting run back to running before it runs the stage. A new kind of wait needs its own early return there, or every resume or recovery drive runs the stage again. Here that refused the start again and posted a second `WORKFLOW.RUN.WAITING` event and a second `run.paused` note (caught by CI as `(2, 2)` instead of `(1, 1)`).
+- Off is a local switch, so a wait on it must also end when the run would no longer start locally. Signed in to Tamma AI, a new coding or debug run starts there, where this store has no say. The release check asks which backend a new run of that kind would use, at every drive and on each sign-in.
+- A wait whose release depends on what the store says has to fail closed when the store can't be read (the supervisor's ruling). That covers no saved index, a damaged one, a key that changed, and an address the app can't use. Opening the store with an unusable address used to publish nothing, and nothing looked like "no store in use", so the work was released. Only work already parked fails closed: a new start with no index runs as before.
+- `load.leftovers` cycle refusal at load reads only the first leftovers step, and `requires.flows` may list a flow no step starts. Flows can still name each other after loading, so the start-time `seen` guard is reachable through the real load path.
 
 ## Keep doing
 
