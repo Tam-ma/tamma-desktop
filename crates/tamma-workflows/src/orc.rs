@@ -2872,6 +2872,12 @@ impl Workflows {
         };
         let id = self.tx(|tx| {
             let held = match wait {
+                // On a wake-up that holds a question for the Orchestrator, a question naming
+                // no wait would ask the person the same thing again without its card (bench
+                // run s1).
+                None if asks::wake_holds_ask(tx, message_id)? => return Ok(Err(
+                    "This wake-up holds a question for you: name the wait (workflow_id and wait_id from the wake-up) to ask the person, or give the card with workflow.ask_person.",
+                )),
                 None => None,
                 Some((workflow_id, wait_id)) => match asks::held_for_ask(tx, project, workflow_id, wait_id)? {
                     asks::ForAsk::NotHeld => return Ok(Err(
@@ -2890,22 +2896,26 @@ impl Workflows {
             // suggestion is the exact word: picking it approves.
             let (mut question, mut questions, mut options) = (question, questions, options);
             if let Some(word) = held.as_ref().and_then(|h| h.approving_option(&question)) {
-                let approving = |options: &mut Vec<String>| {
-                    options.retain(|o| !asks::starts_with_approval_word(o));
+                // No suggestion reads as a yes without being the word ("Approve as described",
+                // "Looks good", «نعم، موافق»); the word goes under the approval question only
+                // (the last, which carries the approval line).
+                options.retain(|o| !asks::near_approval(o));
+                if questions.is_empty() {
                     options.insert(0, word.to_owned());
-                };
-                if !options.is_empty() || questions.is_empty() {
-                    approving(&mut options);
                 }
-                for q in &mut questions {
+                let last = questions.len().saturating_sub(1);
+                for (i, q) in questions.iter_mut().enumerate() {
                     let mut list: Vec<String> = q["options"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter_map(|o| o.as_str().map(str::to_owned))
+                        .filter(|o| !asks::near_approval(o))
                         .collect();
-                    if !list.is_empty() {
-                        approving(&mut list);
+                    if i == last {
+                        list.insert(0, word.to_owned());
+                    }
+                    if i == last || q["options"].is_array() {
                         q["options"] = json!(list);
                     }
                 }

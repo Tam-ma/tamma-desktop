@@ -8029,8 +8029,73 @@ fn an_approval_answered_after_a_later_question_in_chat_is_never_taken_from_chat(
     // 4. The person answers «موافق»; 5. the Orchestrator passes it on as the approval.
     let result = person_reply_passed_on(&h, &wf, &work, "approve", "موافق");
     refused_because(&result, "asked another question in chat after this one");
-    assert_eq!(get(&wf, &run)["status"], "active");
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "active");
+    // Still held for the Orchestrator, which is told to give the card: never approved here.
+    assert_eq!(r["waiting_for_you"], false, "{r}");
     assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
+}
+
+/// #1109 review (Fable, HIGH 2): the person asks something back, Tamma answers in plain words
+/// that end with a question of its own (no `chat.ask`), and the person writes «موافق». That word
+/// may answer Tamma's plain question, so a decision is taken only from the person's first
+/// message after the approval question: passing it on is refused.
+#[test]
+fn an_approval_is_taken_only_from_the_persons_first_reply_to_it() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, wake, wait) = held_approval_wake(&h, &model, &wf);
+    orc_asks_in_wake(
+        &h,
+        &wf,
+        &wake,
+        &work,
+        Some(&wait),
+        "هل توافق على متطلبات تصدير الفواتير؟",
+    );
+    tamma_says(
+        &h,
+        "نعم، المرتجعات خارج النطاق. هل أضيف ملاحظة بذلك؟",
+        vec![],
+    );
+    person_says(&wf, "هل يشمل ذلك المرتجعات؟");
+    let result = person_reply_passed_on(&h, &wf, &work, "approve", "موافق");
+    refused_because(&result, "not the person's first reply");
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["waiting_for_you"], false, "{r}");
+    assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
+}
+
+/// #1109 review (Fable, MEDIUM 3, the s1 repeat): on a wake-up that holds the approval, a
+/// `chat.ask` naming no wait would ask the same thing again without its card. It is refused and
+/// posts nothing.
+#[test]
+fn a_question_naming_no_wait_on_a_wake_up_that_holds_one_is_refused() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (_, run, wake, _) = held_approval_wake(&h, &model, &wf);
+    tamma_says(
+        &h,
+        "",
+        vec![ToolCall {
+            tool: "chat.ask".into(),
+            args: json!({"question": "Do you approve the requirements?",
+                "options": ["Approve", "I want changes"]}),
+        }],
+    );
+    tamma_says(&h, "", vec![]);
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    refused_because(&out["tool_results"][0], "name the wait");
+    assert!(
+        !h.events_of("ORC.MESSAGE.APPENDED")
+            .iter()
+            .any(|e| e["asks"] == true),
+        "no question was posted: {out}"
+    );
+    assert_eq!(get(&wf, &run)["status"], "active");
 }
 
 /// #1109 review (Fable, MEDIUM 3): under a held approval the suggested answers offer the exact
@@ -8038,20 +8103,37 @@ fn an_approval_answered_after_a_later_question_in_chat_is_never_taken_from_chat(
 /// typed back), in the language of the question.
 #[test]
 fn an_approval_asked_in_chat_offers_the_exact_word_as_its_answer() {
-    for (text, options, expected) in [
+    let approval =
+        |text: &str, options: Value| json!([{"id": "q", "text": text, "options": options}]);
+    for (questions, expected) in [
         (
-            "Approve the requirements for the invoice export?",
-            json!([
-                "Approve as described",
-                "Approve",
-                "I want changes (I'll explain)"
-            ]),
-            json!(["approve", "I want changes (I'll explain)"]),
+            approval(
+                "Approve the requirements for the invoice export?",
+                json!([
+                    "Approve as described",
+                    "Approve",
+                    "Yes, approve as described",
+                    "Looks good",
+                    "I want changes (I'll explain)"
+                ]),
+            ),
+            json!([["approve", "I want changes (I'll explain)"]]),
         ),
         (
-            "هل توافق على متطلبات تصدير الفواتير؟",
-            json!(["موافق على كل شيء", "أريد تغييرات"]),
-            json!(["موافق", "أريد تغييرات"]),
+            approval(
+                "هل توافق على متطلبات تصدير الفواتير؟",
+                json!(["موافق على كل شيء", "نعم، موافق", "أريد تغييرات"]),
+            ),
+            json!([["موافق", "أريد تغييرات"]]),
+        ),
+        // The word goes under the approval question (the last) only; agreeing suggestions go
+        // from every question.
+        (
+            json!([
+                {"id": "a", "text": "Which format should the export use?", "options": ["CSV", "Looks good"]},
+                {"id": "b", "text": "Approve the requirements?", "options": ["Approve as described", "I want changes"]}
+            ]),
+            json!([["CSV"], ["approve", "I want changes"]]),
         ),
     ] {
         let h = Harness::new();
@@ -8063,13 +8145,18 @@ fn an_approval_asked_in_chat_offers_the_exact_word_as_its_answer() {
             "",
             vec![ToolCall {
                 tool: "chat.ask".into(),
-                args: json!({"workflow_id": work, "wait_id": wait,
-                    "questions": [{"id": "q", "text": text, "options": options}]}),
+                args: json!({"workflow_id": work, "wait_id": wait, "questions": questions}),
             }],
         );
         wf.orc_wake("proj", &wake).unwrap();
         let asked = asked_in_chat(&h);
-        assert_eq!(asked["questions"][0]["options"], expected, "{asked}");
+        let options: Vec<Value> = asked["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|q| q["options"].clone())
+            .collect();
+        assert_eq!(Value::Array(options), expected, "{asked}");
     }
 }
 
@@ -8117,7 +8204,8 @@ fn an_approval_asked_in_arabic_tells_the_person_to_reply_with_the_arabic_word() 
 /// [`an_approval_answered_after_a_later_question_in_chat_is_never_taken_from_chat`].)
 #[test]
 fn a_chat_reply_approves_only_the_wait_and_document_it_was_asked_about() {
-    // A question about something else: "approve" answers it, not the held approval.
+    // A question naming no wait on the wake-up is refused, and "approve" after it approves
+    // nothing: the wait was never shown.
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
@@ -8375,6 +8463,9 @@ enum RoundBy {
     WholeRound,
     /// The person in chat; the Orchestrator passes the reply on with its reading of it.
     Relayed,
+    /// The person on the card, stored without who gave the round (as written before rounds
+    /// said so).
+    Unrecorded,
 }
 
 /// The s1 roombook run up to the open-points card: the person answers the round (`answer` for
@@ -8483,7 +8574,7 @@ fn roombook_open_points_written(
         tamma_says(&h, "Passed on.", vec![]);
     };
     match by {
-        RoundBy::Card => {
+        RoundBy::Card | RoundBy::Unrecorded => {
             wf.requirements_respond(
                 json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
                 "local:test",
@@ -8517,6 +8608,25 @@ fn roombook_open_points_written(
             // The person's own words go on with the round.
             assert!(model.last_prompt("incorporate").contains(LEFT_TO_TAMMA));
         }
+    }
+    if by == RoundBy::Unrecorded {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        let rounds: String = db
+            .query_row(
+                "SELECT answers FROM requirements_data WHERE run_id = ?1",
+                [&run],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut rounds: Value = serde_json::from_str(&rounds).unwrap();
+        for round in rounds.as_array_mut().unwrap() {
+            round.as_object_mut().unwrap().remove("by");
+        }
+        db.execute(
+            "UPDATE requirements_data SET answers = ?2 WHERE run_id = ?1",
+            rusqlite::params![run, rounds.to_string()],
+        )
+        .unwrap();
     }
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "approve", "{r}");
@@ -8598,6 +8708,15 @@ fn linked_open_points_stay_open_after_answers_that_are_not_the_persons_own() {
     let left = |_: &str| Some(LEFT_TO_TAMMA);
     asks_both_linked_points(&roombook_open_points(RoundBy::Orchestrator, left));
     asks_both_linked_points(&roombook_open_points(RoundBy::WholeRound, left));
+}
+
+/// #1109 review (Fable, LOW 6): a round that does not say who gave it settles nothing, even
+/// the person's own card answers stored before rounds said so: the card asks both points.
+#[test]
+fn a_round_that_does_not_say_who_gave_it_settles_nothing() {
+    asks_both_linked_points(&roombook_open_points(RoundBy::Unrecorded, |_| {
+        Some(LEFT_TO_TAMMA)
+    }));
 }
 
 /// #1109 review: when the Orchestrator passes the person's chat reply on, the per-question

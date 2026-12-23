@@ -995,19 +995,32 @@ pub(crate) fn approved_requirements(
             Some(v) => serde_json::from_value(v)?,
             None => Vec::new(),
         };
-    // Only the person's own answer to a question, on the card, settles points: the question
-    // itself, and any open point that restates it. Never the Orchestrator's answer, a chat
-    // reply it passed on, nor a reply to the whole round. A round with no `by` settles
-    // nothing. The person's round of a passed-on chat reply carries no per-question answers
-    // (only their whole message as its note), so it settles nothing either: the same rule as
-    // #1113's `informs_only` rounds.
+    // Only the person's own answer, on the card, settles points: the question itself, and any
+    // open point that restates it. Never the Orchestrator's answer or its reading of a chat
+    // reply it passed on. A round with no `by` settles nothing. A reply to the whole round
+    // answers its question only when the round asked exactly one; otherwise it only informs
+    // (#1113's `informs_only`). The person's round of a passed-on chat reply is their message
+    // only, so the same holds for it.
     for round in data.answers.iter().filter(|r| r.by_person()) {
-        for answer in &round.answers {
-            let text = answer.answer.trim();
+        let prefix = format!("r{}q", round.round);
+        let mut asked = data.questions.iter().filter(|q| q.id.starts_with(&prefix));
+        let whole_round = round
+            .round_reply()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .and_then(|n| match (asked.next(), asked.next()) {
+                (Some(only), None) => Some((only.id.clone(), n.to_owned())),
+                _ => None,
+            });
+        let per_question = round
+            .answers
+            .iter()
+            .map(|a| (a.question_id.clone(), a.answer.trim().to_owned()));
+        for (question_id, text) in per_question.chain(whole_round) {
             let Some(question) = data
                 .questions
                 .iter()
-                .find(|q| q.id == answer.question_id)
+                .find(|q| q.id == question_id)
                 .filter(|_| !text.is_empty())
             else {
                 continue;
@@ -2792,12 +2805,17 @@ impl Workflows {
                 || (choice == "retry" && (!answers.is_empty() || note.is_some()))
             {
                 // A chat reply passed on (`person_message_id`) is two rounds: the person's
-                // message, whole (as verified, redacted), as theirs, and the Orchestrator's reading of it (its answers
-                // and its note) as its own. Each round says who gave it.
-                if let Some(words) = &person_words {
+                // message, redacted, up to the answer limit, as theirs, and the Orchestrator's
+                // reading of it (its answers and its note) as its own. Each round says who
+                // gave it.
+                if let Some(msg_id) = person_message_id.filter(|_| person_words.is_some()) {
                     data.answers.push(AnswerRound {
                         round: row.round,
-                        note: Some(clip(words, MAX_ANSWER_CHARS)),
+                        note: Some(crate::orc::asks::person_reply_text(
+                            tx,
+                            msg_id,
+                            MAX_ANSWER_CHARS,
+                        )?),
                         by: Some(crate::orc::asks::PERSON.to_owned()),
                         ..AnswerRound::default()
                     });
@@ -2811,18 +2829,12 @@ impl Workflows {
                         });
                     }
                 } else {
-                    // The person on the card is recorded as `person`; Tamma or an agent by
-                    // its own name.
-                    let who = if by == crate::orc::asks::BY || !crate::open_points::may_answer(by) {
-                        by
-                    } else {
-                        crate::orc::asks::PERSON
-                    };
+                    // `person` on the card, `orchestrator` for Tamma.
                     data.answers.push(AnswerRound {
                         round: row.round,
                         answers,
                         note,
-                        by: Some(who.to_owned()),
+                        by: Some(by.to_owned()),
                         ..AnswerRound::default()
                     });
                 }

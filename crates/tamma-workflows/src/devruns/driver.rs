@@ -8113,18 +8113,8 @@ impl Workflows {
                                 );
                                 let shown_msg_id = thread_note(tx, &row, &chat_note, &now)?;
                                 if let Some(mid) = shown_msg_id.as_deref() {
-                                    let step_is_file_issue = data
-                                        .facts
-                                        .step_meta
-                                        .as_ref()
-                                        .is_some_and(|m| m.is_file_issue)
-                                        && row.stage == wait_ref.stage_id;
-                                    let approval_key = super::file_issue::is_approval_wait_for(
-                                        wait_ref,
-                                        step_is_file_issue,
-                                    )
-                                    .then_some(data.facts.file_issue_asked.as_deref())
-                                    .flatten();
+                                    // An issue filing is decided on its card only, so no
+                                    // version is pinned for a chat reply.
                                     crate::orc::asks::record_wait_shown(
                                         tx,
                                         crate::orc::asks::DEVRUN,
@@ -8132,7 +8122,7 @@ impl Workflows {
                                         &wait_id,
                                         &row.project_id,
                                         mid,
-                                        approval_key,
+                                        None,
                                     )?;
                                 }
                             } else {
@@ -8595,9 +8585,15 @@ impl Workflows {
                 .as_ref()
                 .is_some_and(|m| m.is_file_issue)
                 && row.stage == wait.stage_id;
-            if super::file_issue::is_approval_wait_for(&wait, step_is_file_issue)
-                && choice == super::file_issue::CHOICE_APPROVE
-            {
+            let file_issue_wait = super::file_issue::is_approval_wait_for(&wait, step_is_file_issue);
+            // An issue filing is decided on its card only: never from a chat reply passed on,
+            // to file or to skip.
+            if file_issue_wait && person_message_id.is_some() {
+                return Err(WorkflowError::invalid(
+                    "An issue filing is decided on its card only, never from a chat message. Give it to the person with workflow.ask_person.",
+                ));
+            }
+            if file_issue_wait && choice == super::file_issue::CHOICE_APPROVE {
                 // The person's approval of a filing is recorded here, on this computer: it is
                 // what lets the step the server sends again file the issue.
                 if by_orchestrator {
@@ -8606,9 +8602,7 @@ impl Workflows {
                 let mut d = run_facts;
                 d.facts.file_issue_approved = d.facts.file_issue_asked.clone();
                 store::save_facts(tx, &p.run_id, &d.facts)?;
-            } else if super::file_issue::is_approval_wait_for(&wait, step_is_file_issue)
-                && choice == super::file_issue::CHOICE_SKIP
-            {
+            } else if file_issue_wait && choice == super::file_issue::CHOICE_SKIP {
                 let mut d = run_facts;
                 d.facts.file_issue_asked = None;
                 d.facts.file_issue_approved = None;
@@ -8639,36 +8633,17 @@ impl Workflows {
             }
             let mut person_words = None;
             if let Some(msg_id) = person_message_id {
-                let (intent, required_key) = if super::file_issue::is_approval_wait_for(
-                    &wait,
-                    step_is_file_issue,
-                ) && choice == super::file_issue::CHOICE_APPROVE
-                {
-                    let key = store::data(tx, &p.run_id)?
-                        .facts
-                        .file_issue_asked
-                        .filter(|k| !k.is_empty())
-                        .ok_or_else(|| {
-                            WorkflowError::invalid(
-                                "The pending issue filing details are missing, so it cannot be approved from chat.",
-                            )
-                        })?;
-                    (crate::orc::asks::PersonReplyIntent::FileIssueApprove, Some(key))
-                } else if super::file_issue::is_approval_wait_for(&wait, step_is_file_issue)
-                    && choice == super::file_issue::CHOICE_SKIP
-                {
-                    (crate::orc::asks::PersonReplyIntent::FileIssueSkip, None)
-                } else if choice == coding::CHOICE_ABORT {
-                    (crate::orc::asks::PersonReplyIntent::StopRun, None)
+                let intent = if choice == coding::CHOICE_ABORT {
+                    crate::orc::asks::PersonReplyIntent::StopRun
                 } else if choice == coding::CHOICE_RETRY
                     && matches!(
                         wait.reason_code.as_deref(),
                         Some(shell::CANNOT_RUN_COMMANDS | "base_verification_unavailable")
                     )
                 {
-                    (crate::orc::asks::PersonReplyIntent::RetryRun, None)
+                    crate::orc::asks::PersonReplyIntent::RetryRun
                 } else {
-                    (crate::orc::asks::PersonReplyIntent::Answer, None)
+                    crate::orc::asks::PersonReplyIntent::Answer
                 };
                 person_words = Some(crate::orc::asks::verify_and_consume_person_reply(
                     tx,
@@ -8679,7 +8654,7 @@ impl Workflows {
                     &row.project_id,
                     msg_id,
                     intent,
-                    required_key.as_deref(),
+                    None,
                 )?);
             }
             let count = answers.len() + usize::from(note.is_some());
@@ -8920,14 +8895,6 @@ impl Workflows {
         let chat_note = crate::orc::asks::format_wait_chat_note(note, wait, include_body);
         let shown_msg_id = thread_note(tx, &row, &chat_note, now)?;
         if let Some(mid) = shown_msg_id.as_deref() {
-            let approval_key = store::data(tx, run_id).ok().and_then(|d| {
-                let step_is_file_issue =
-                    d.facts.step_meta.as_ref().is_some_and(|m| m.is_file_issue)
-                        && row.stage == wait.stage_id;
-                super::file_issue::is_approval_wait_for(wait, step_is_file_issue)
-                    .then_some(d.facts.file_issue_asked)
-                    .flatten()
-            });
             crate::orc::asks::record_wait_shown(
                 tx,
                 crate::orc::asks::DEVRUN,
@@ -8935,7 +8902,7 @@ impl Workflows {
                 &wait.wait_id,
                 &row.project_id,
                 mid,
-                approval_key.as_deref(),
+                None,
             )?;
         }
         self.sync_work_sub_thread(tx, &row)?;

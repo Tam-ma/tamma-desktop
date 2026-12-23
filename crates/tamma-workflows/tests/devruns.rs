@@ -13278,8 +13278,9 @@ fn only_the_persons_approval_on_this_computer_files_a_resent_step() {
 
 /// #1109 review (Fable, MEDIUM 2): a filing on a run of the Orchestrator's is held for it
 /// first, but the person decides it on its card only. The wake-up offers no chat path, a
-/// `chat.ask` naming the wait is refused and posts nothing, and the card shows exactly once
-/// however often the Orchestrator gives it.
+/// `chat.ask` naming the wait, or naming none on that wake-up, is refused and posts nothing,
+/// the card shows exactly once however often the Orchestrator gives it, and the person's
+/// "file it" or "skip" in chat, passed on, is refused and files nothing.
 #[test]
 fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
     let f = fx();
@@ -13317,6 +13318,9 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
     let _woken = recording_waker(&wf);
     wf.governance_dial_set(json!({"value": 50}), "local:test")
         .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    wf.set_issue_tracker(issues.clone());
     let brain = &brains[0];
     brain.respond_with.lock().unwrap().push(file_issue_step(2));
     *brain.inject.lock().unwrap() = Some(Inject::decide(file_issue_approval(2)));
@@ -13353,7 +13357,15 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
             .count()
     };
     let questions_before = asked(&f);
-    // The question in one round, the card in the next.
+    // A question naming no wait, then one naming it, then the card: one round each.
+    orc_says(
+        &f,
+        "",
+        vec![call(
+            "chat.ask",
+            json!({"question": "Shall I file the issue?", "options": ["File it", "Skip"]}),
+        )],
+    );
     orc_says(
         &f,
         "",
@@ -13370,20 +13382,20 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
     );
     orc_says(&f, "It is on its card.", vec![]);
     let out = wf.orc_wake("proj", &wake).unwrap();
-    let refused = out["tool_results"]
+    let asks: Vec<&Value> = out["tool_results"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["tool"] == "chat.ask")
-        .unwrap_or_else(|| panic!("the chat.ask result: {out}"));
-    assert_eq!(refused["status"], "failed", "{out}");
-    assert!(
-        refused["reason"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("issue filing"),
-        "{out}"
-    );
+        .filter(|t| t["tool"] == "chat.ask")
+        .collect();
+    assert_eq!(asks.len(), 2, "{out}");
+    for (refused, why) in asks.iter().zip(["name the wait", "issue filing"]) {
+        assert_eq!(refused["status"], "failed", "{out}");
+        assert!(
+            refused["reason"].as_str().unwrap_or_default().contains(why),
+            "expected {why:?}: {out}"
+        );
+    }
     assert_eq!(asked(&f), questions_before, "no question was posted");
     assert_eq!(cards(&f), 1, "{out}");
     assert_eq!(get(&wf, &id)["waiting_for_you"], true);
@@ -13392,6 +13404,41 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
         .unwrap();
     assert_eq!(again["already_with_person"], true, "{again}");
     assert_eq!(cards(&f), 1, "the card shows once");
+
+    // The person answers in chat: passing it on files nothing and skips nothing.
+    for (choice, reply) in [("approve", "file it"), ("skip", "skip")] {
+        orc_says(
+            &f,
+            "",
+            vec![call(
+                "workflow.answer",
+                json!({"workflow_id": work, "choice": choice,
+                    "person_message_id": tamma_workflows::ports::TURN_MESSAGE_ID}),
+            )],
+        );
+        orc_says(&f, "It waits on its card.", vec![]);
+        let out = wf
+            .orc_project_chat_from(
+                json!({"text": reply, "project_id": "proj"}),
+                "local:test",
+                None,
+                true,
+            )
+            .unwrap();
+        let result = &out["tool_results"][0];
+        assert_eq!(result["status"], "failed", "{reply}: {out}");
+        assert!(
+            result["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("decided on its card only"),
+            "{reply}: {out}"
+        );
+        let r = get(&wf, &id);
+        assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{reply}: {r}");
+        assert_eq!(r["waiting_for_you"], true, "{reply}: {r}");
+    }
+    assert!(issues.creates().is_empty(), "nothing was filed");
 }
 
 /// A credential and a home folder in the call never reach the card or the tracker: the card

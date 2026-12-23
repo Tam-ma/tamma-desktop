@@ -236,6 +236,12 @@ pub(crate) struct AskedWait {
     approval: Option<String>,
 }
 
+/// Whether the wake-up `message_id` holds a question for the Orchestrator that has not gone
+/// to the person yet.
+pub(crate) fn wake_holds_ask(tx: &Connection, message_id: &str) -> Result<bool> {
+    Ok(!held_where(tx, "message_id", message_id)?.is_empty())
+}
+
 /// What a `chat.ask` naming `workflow_id` and `wait_id` may do.
 pub(crate) enum ForAsk {
     /// No run holds that wait for the Orchestrator.
@@ -585,10 +591,6 @@ pub(crate) enum PersonReplyIntent {
     Answer,
     /// Approving a hash-bound requirements document (`requirements` `approve`).
     RequirementsApprove,
-    /// Approving a hash-bound deferred issue filing (`devruns` `file_issue` `approve`).
-    FileIssueApprove,
-    /// Declining a deferred issue filing (`devruns` `file_issue` `skip`).
-    FileIssueSkip,
     /// Stopping/cancelling an open run (`devruns` `abort`).
     StopRun,
     /// Retrying after a person-only stop (`shell::CANNOT_RUN_COMMANDS` / `base_verification_unavailable`).
@@ -596,7 +598,7 @@ pub(crate) enum PersonReplyIntent {
 }
 
 impl PersonReplyIntent {
-    /// Whether this intent authorizes a discrete decision (approval/stop/retry/skip) that must
+    /// Whether this intent authorizes a discrete decision (approval/stop/retry) that must
     /// match an unambiguous, action-specific phrase and cannot be guessed when multiple waits
     /// are open concurrently in the same project.
     fn requires_unambiguous_decision(self) -> bool {
@@ -606,9 +608,15 @@ impl PersonReplyIntent {
 
 fn normalize_chat_phrase(text: &str) -> String {
     // Quotes and guillemets around the words ("approve", «موافق») are not part of them.
+    // One full stop or exclamation mark at the end ends the sentence; a comma or "..." leaves
+    // it open ("approve, …"), so it stays and the words are not exact.
     const QUOTES: [char; 8] = ['"', '\'', '“', '”', '‘', '’', '«', '»'];
-    text.trim_matches(|c: char| c.is_whitespace() || QUOTES.contains(&c))
-        .trim_end_matches(['.', '!', '،', ','])
+    let unquoted = text.trim_matches(|c: char| c.is_whitespace() || QUOTES.contains(&c));
+    let ended = unquoted
+        .strip_suffix(['.', '!'])
+        .filter(|rest| !rest.ends_with('.'))
+        .unwrap_or(unquoted);
+    ended
         .trim_matches(|c: char| c.is_whitespace() || QUOTES.contains(&c))
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -668,6 +676,71 @@ const APPROVAL_WORDS: &[&str] = &[
     "اعتمد",
 ];
 
+/// Words of a message that reads as a yes without approving: "Looks good", "yes, approve",
+/// "Approve as described", «نعم، موافق». Under an approval none of them is the exact word
+/// ([`is_exact_approval`]).
+const AGREEING_WORDS: &[&str] = &[
+    "approve",
+    "approved",
+    "i",
+    "yes",
+    "please",
+    "ok",
+    "okay",
+    "go",
+    "ahead",
+    "looks",
+    "good",
+    "great",
+    "to",
+    "me",
+    "lgtm",
+    "ship",
+    "it",
+    "sounds",
+    "agreed",
+    "agree",
+    "as",
+    "described",
+    "written",
+    "is",
+    "the",
+    "requirements",
+    "these",
+    "this",
+    "them",
+    "plan",
+    "fine",
+    "sure",
+    "thanks",
+    "thank",
+    "you",
+    "نعم",
+    "تمام",
+    "ممتاز",
+    "موافق",
+    "اوافق",
+    "اعتمد",
+    "شكرا",
+];
+
+/// Whether every word of `text` is an agreeing word ([`AGREEING_WORDS`], alef forms read as
+/// one).
+pub(crate) fn only_agreeing_words(text: &str) -> bool {
+    let lower = plain_alef(&text.to_lowercase());
+    let mut words = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .peekable();
+    words.peek().is_some() && words.all(|w| AGREEING_WORDS.contains(&w))
+}
+
+/// Whether `text` reads as an approval without being the exact word: it starts with an
+/// approval word ("approve, thanks", «موافق شكرا») or says only agreeing words ("yes, approve").
+pub(crate) fn near_approval(text: &str) -> bool {
+    starts_with_approval_word(text) || only_agreeing_words(text)
+}
+
 /// `text` with every alef form (أ إ آ) written as the plain alef: "اوافق" is "أوافق".
 fn plain_alef(text: &str) -> String {
     text.chars()
@@ -698,6 +771,21 @@ pub(crate) fn is_exact_approval(text: &str) -> bool {
     matches_requirements_approve(&normalize_chat_phrase(text))
 }
 
+/// The person's chat message `message_id`, redacted, up to `max` characters: what their own
+/// round keeps (the tool receipt keeps less, [`MAX_TEXT`]).
+pub(crate) fn person_reply_text(tx: &Connection, message_id: &str, max: usize) -> Result<String> {
+    let body: String = tx.query_row(
+        "SELECT body FROM orc_messages WHERE message_id = ?1",
+        [message_id],
+        |r| r.get(0),
+    )?;
+    let body: Value = serde_json::from_str(&body)?;
+    Ok(tamma_core::redact::sanitize_history_text(
+        body["text"].as_str().unwrap_or_default(),
+        max,
+    ))
+}
+
 /// Whether `text` is written in Arabic, by its first letter (a code or a name in Latin letters
 /// later in an Arabic sentence leaves it Arabic, and the other way round): then the words Tamma
 /// adds to it are Arabic too.
@@ -720,41 +808,9 @@ fn matches_person_reply_intent(text: &str, intent: PersonReplyIntent) -> bool {
     if is_pure_courtesy_or_greeting(&norm) {
         return false;
     }
-    if intent == PersonReplyIntent::Answer {
-        return true;
-    }
     match intent {
         PersonReplyIntent::Answer => true,
         PersonReplyIntent::RequirementsApprove => matches_requirements_approve(&norm),
-        PersonReplyIntent::FileIssueApprove => {
-            matches!(
-                norm.as_str(),
-                "file it"
-                    | "file the issue"
-                    | "yes, file it"
-                    | "yes file it"
-                    | "yes, file the issue"
-                    | "yes file the issue"
-                    | "go ahead and file it"
-                    | "go ahead and file the issue"
-                    | "approve filing"
-                    | "approve the issue"
-            ) || matches_requirements_approve(&norm)
-        }
-        PersonReplyIntent::FileIssueSkip => matches!(
-            norm.as_str(),
-            "skip"
-                | "skip it"
-                | "skip filing"
-                | "don't file it"
-                | "dont file it"
-                | "do not file it"
-                | "don't file the issue"
-                | "do not file the issue"
-                | "no, don't file it"
-                | "no, skip"
-                | "تخطي"
-        ),
         PersonReplyIntent::StopRun => matches!(
             norm.as_str(),
             "stop"
@@ -943,6 +999,21 @@ pub(crate) fn verify_and_consume_person_reply(
         if asked_since {
             return Err(WorkflowError::invalid(
                 "Tamma asked another question in chat after this one, so that chat message answers the later question, not this decision. Give the person the card with workflow.ask_person.",
+            ));
+        }
+        // And it is the person's first message after the question: after they wrote anything
+        // else, Tamma's reply to that may have asked them something in plain words.
+        let wrote_since: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orc_messages
+             WHERE project_id = ?1 AND channel = 'chat' AND direction = 'inbound'
+               AND kind = 'user' AND json_extract(body, '$.person') = 1
+               AND seq > ?2 AND seq < ?3)",
+            params![project_id, shown_seq, msg_seq],
+            |r| r.get(0),
+        )?;
+        if wrote_since {
+            return Err(WorkflowError::invalid(
+                "That chat message is not the person's first reply to this question: they wrote something else in between, so it may answer something else. Give the person the card with workflow.ask_person.",
             ));
         }
     }
@@ -1725,8 +1796,25 @@ mod resume_tests {
             "«موافق»",
             "اوافق",
             "'I approve'",
+            "approve!",
         ] {
             assert!(is_exact_approval(yes), "{yes}");
+        }
+        // Only one full stop or exclamation mark ends it: a comma or "..." leaves it open.
+        for no in ["approve,", "approve...", "موافق،", "approve!!"] {
+            assert!(!is_exact_approval(no), "{no}");
+            assert!(near_approval(no), "{no}");
+        }
+        for near in [
+            "Yes, approve as described",
+            "Looks good",
+            "نعم، موافق",
+            "إعتمد تمام",
+        ] {
+            assert!(near_approval(near), "{near}");
+        }
+        for not_near in ["I want changes", "CSV", "Drop the PDF criterion"] {
+            assert!(!near_approval(not_near), "{not_near}");
         }
     }
 

@@ -361,11 +361,15 @@ pub fn qa_text(asked: &[ReqQuestion], answers: &[AnswerRound]) -> String {
                     "The person added while Tamma worked (round {}): {note}\n",
                     round.round
                 ));
-            } else {
+            } else if round.by_person() {
                 out.push_str(&format!(
                     "The person's reply to round {}: {note}\n",
                     round.round
                 ));
+            } else if round.by.is_some() {
+                out.push_str(&format!("Tamma's note on round {}: {note}\n", round.round));
+            } else {
+                out.push_str(&format!("A note on round {}: {note}\n", round.round));
             }
         }
     }

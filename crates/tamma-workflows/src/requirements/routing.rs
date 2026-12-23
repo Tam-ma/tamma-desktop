@@ -60,61 +60,6 @@ const NEW_REQUEST_OPENERS: &[&str] = &[
     "موضوع آخر",
 ];
 
-/// Words of a message that reads as a yes to the document without approving it ("Looks good",
-/// "yes, approve", "Approve as described"): an approval is only the explicit word alone
-/// ([`crate::orc::asks::is_exact_approval`]).
-const AGREEING_WORDS: &[&str] = &[
-    "approve",
-    "approved",
-    "i",
-    "yes",
-    "please",
-    "ok",
-    "okay",
-    "go",
-    "ahead",
-    "looks",
-    "good",
-    "great",
-    "to",
-    "me",
-    "lgtm",
-    "ship",
-    "it",
-    "sounds",
-    "agreed",
-    "agree",
-    "as",
-    "described",
-    "written",
-    "is",
-    "the",
-    "requirements",
-    "these",
-    "this",
-    "them",
-    "plan",
-    "fine",
-    "sure",
-    "نعم",
-    "تمام",
-    "ممتاز",
-    "موافق",
-    "أوافق",
-    "اوافق",
-    "اعتمد",
-];
-
-/// Whether every word of `text` is an agreeing word ([`AGREEING_WORDS`]).
-fn only_agreeing_words(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    let mut words = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .peekable();
-    words.peek().is_some() && words.all(|w| AGREEING_WORDS.contains(&w))
-}
-
 fn normalized(text: &str) -> String {
     text.trim()
         .trim_end_matches(['.', '!', '،', '.'])
@@ -159,8 +104,16 @@ pub fn classify_chat(text: &str, stage: &str) -> ChatRoute {
         policy::APPROVE => {
             if crate::orc::asks::is_exact_approval(text) {
                 ChatRoute::Approve
-            } else if only_agreeing_words(text) {
-                ChatRoute::NotExact
+            } else if crate::orc::asks::near_approval(text) {
+                // A question ("Is this approved?") is no yes: it is held as a question.
+                if text.contains(['?', '؟']) {
+                    ChatRoute::Ask
+                } else {
+                    // An approval that is not the exact word ("approve, thanks", "Approve as
+                    // described") approves nothing and changes nothing: the person is told
+                    // the word.
+                    ChatRoute::NotExact
+                }
             } else {
                 ChatRoute::Change
             }
@@ -233,6 +186,24 @@ mod tests {
                 "{word}"
             );
         }
+        // Near-approvals are never a change, and a question is never read as a yes.
+        for near in [
+            "approve, thanks",
+            "موافق شكرا",
+            "إعتمد تمام",
+            "approve,",
+            "approve...",
+        ] {
+            assert_eq!(
+                classify_chat(near, policy::APPROVE),
+                ChatRoute::NotExact,
+                "{near}"
+            );
+        }
+        assert_eq!(
+            classify_chat("Is this approved?", policy::APPROVE),
+            ChatRoute::Ask
+        );
         // The explicit word alone approves, also in quotes or written with a plain alef.
         for word in ["approve", "\"approve\"", "«موافق»", "اوافق", "“Approved.”"] {
             assert_eq!(
