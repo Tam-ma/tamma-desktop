@@ -226,6 +226,28 @@ pub enum ForEachTargetSource {
     Truncated,
 }
 
+/// The entry of its caller's target list a `for_each` child is for (its `target-N`). It stays
+/// on this computer: the Brain names the target only by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildItem {
+    /// `N` of `target-N`, from 0.
+    pub index: usize,
+    /// How many entries the list holds.
+    pub total: usize,
+    /// The target id the Brain gave the child (`target-N`).
+    pub id: String,
+    /// The entry itself.
+    pub text: String,
+}
+
+/// Where each child of a `for_each` stage sits in its caller's target list: `indexes[i]` is
+/// the target of the stage's `i`-th child in this answer, out of `total`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildTargets {
+    pub total: usize,
+    pub indexes: Vec<usize>,
+}
+
 /// Extracts an ordered list of local target items from a completed earlier stage's output text.
 ///
 /// Supports:
@@ -460,6 +482,48 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         }
     }
 
+    /// Records that every step of the child run `child_run_id` reads `stages` of its caller's
+    /// run `parent_run_id` (`SubWorkflowSpawn.reads_stages`) and, for a `for_each` child, the
+    /// target list entry `item` it is for, before the child's first step. They stay on this
+    /// computer; a step then gets them, or stops as for its own `reads_stages` when a stage is
+    /// missing. An executor that keeps no step outputs cannot hand them over, so by default
+    /// the child does not start.
+    fn link_child_reads(
+        &self,
+        _parent_run_id: &str,
+        _child_run_id: &str,
+        _stages: &[String],
+        _item: Option<&ChildItem>,
+    ) -> BrainResult<()> {
+        Err(BrainClientError::Local(
+            "this computer cannot hand the calling flow's stage outputs to a child flow".into(),
+        ))
+    }
+
+    /// Drops what [`Self::link_child_reads`] recorded for the child run `child_run_id` once its
+    /// caller's stage is done with it: it ended, or the stage stopped before or after it ran,
+    /// Tamma stopping included (a stopped child run is never picked up again).
+    fn unlink_child(&self, _child_run_id: &str) -> BrainResult<()> {
+        Ok(())
+    }
+
+    /// Keeps what `children` (every child the stage started in this answer, in spawn order,
+    /// with how each ended) left as the result of the caller's stage `stage_id` (step
+    /// `step_seq`) in `parent_run_id`, for later stages and later children that name it. For
+    /// a `for_each` stage `targets` says which target each child is for, and the result holds
+    /// every target's child, those of earlier answers too. An executor that keeps no step
+    /// outputs keeps nothing: a step that names the stage then finds it missing.
+    fn keep_child_result(
+        &self,
+        _parent_run_id: &str,
+        _stage_id: &str,
+        _step_seq: u32,
+        _children: &[ChildRunSummary],
+        _targets: Option<&ChildTargets>,
+    ) -> BrainResult<()> {
+        Ok(())
+    }
+
     /// Drives a child run it takes to its end (blocking) and returns how it ended with its
     /// final token as the completion proof. The directive is moved in and dropped there.
     fn run_child(
@@ -473,49 +537,12 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         ))
     }
 
-    /// Copies requested parent stage outputs (`reads_stages`) and parent fixed inputs into a
-    /// child run's local storage before the child's first step executes.
-    fn prepare_child_inputs(
-        &self,
-        _parent_run_id: &str,
-        _child_run_id: &str,
-        _reads_stages: &[String],
-        _parent_inputs: &BTreeMap<String, ReportValue>,
-    ) {
-    }
-
-    /// Reads the final local step result (including `status`, `summary`, and `open_questions`)
-    /// recorded by a finished child run.
-    fn child_final_result(&self, _child_run_id: &str) -> Option<ChildStepResult> {
+    /// The `status` of the final step result a finished child run saved on this computer
+    /// (`"done"`, `"needs_revision"`, `"blocked"`, `"failed"`), when it saved a structured one.
+    /// A child whose last step says `failed` or `blocked` makes its stage's receipt say so.
+    fn child_final_status(&self, _child_run_id: &str) -> Option<String> {
         None
     }
-
-    /// Records the child sub-workflow's final step result(s) as the parent calling stage's local
-    /// output so later parent steps listing `stage_id` in `reads_stages` receive the child's
-    /// `status`, `summary`, `data` (including `open_questions`), and `files`.
-    fn record_child_fan_in(
-        &self,
-        _parent_run_id: &str,
-        _stage_id: &str,
-        _step_seq: u32,
-        _results: &[ChildStepResult],
-    ) {
-    }
-}
-
-/// Local-only final step result of a completed child sub-workflow, propagated back to the
-/// parent run's calling stage for `reads_stages` without crossing the Brain wire.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChildStepResult {
-    pub child_run_id: String,
-    /// Final step status (`"done"`, `"needs_revision"`, `"blocked"`, `"failed"`), if structured.
-    pub status: Option<String>,
-    /// Short local summary of how the child ended (never sent to Brain).
-    pub summary: Option<String>,
-    /// Full local JSON (or text) output of the child's final step.
-    pub raw_output: String,
-    /// Any `data.open_questions` emitted by the child to carry forward to the parent's next step.
-    pub open_questions: Vec<String>,
 }
 
 /// How a child run an executor drove ended.
@@ -725,6 +752,50 @@ struct ForEachStageHistory {
     is_for_each_stage_alias: bool,
     /// Per-target prior outcomes recorded by earlier `for_each` stages (`index -> [(stage_id, ItemOutcome)]`).
     prior_outcomes_by_index: Vec<Vec<(String, ItemOutcome)>>,
+}
+
+/// The entry of `list` (the caller's target list) that the child with target id `target`
+/// (`target-N`) is for.
+fn child_item(list: &[String], target: Option<&str>) -> BrainResult<ChildItem> {
+    let id = target.unwrap_or_default();
+    let missing = |why: &str| BrainClientError::TargetMissing(format!("{id:?}: {why}"));
+    let index = id
+        .strip_prefix("target-")
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<usize>().ok())
+        .ok_or_else(|| missing("not a target id"))?;
+    let text = list
+        .get(index)
+        .ok_or_else(|| missing(&format!("the target list holds {} entries", list.len())))?;
+    Ok(ChildItem {
+        index,
+        total: list.len(),
+        id: id.to_owned(),
+        text: text.clone(),
+    })
+}
+
+/// The entries of `list` the children of one answer are for, by their target ids, in spawn
+/// order. A target the list does not hold, or one named twice, stops the stage before any
+/// child starts (`for_each.target_missing`).
+fn child_items<'a>(
+    list: &[String],
+    targets: impl IntoIterator<Item = Option<&'a str>>,
+) -> BrainResult<Vec<ChildItem>> {
+    let mut seen = std::collections::BTreeSet::new();
+    targets
+        .into_iter()
+        .map(|target| {
+            let item = child_item(list, target)?;
+            if !seen.insert(item.index) {
+                return Err(BrainClientError::TargetMissing(format!(
+                    "{:?}: named twice in one answer",
+                    item.id
+                )));
+            }
+            Ok(item)
+        })
+        .collect()
 }
 
 fn hash_target_list(targets: &[String]) -> String {
@@ -1598,7 +1669,9 @@ impl RemoteRunDriver {
                         },
                     )?;
                     let (seq, stage) = (spawn.step_seq, spawn.stage_id.clone());
-                    let receipt = self.fan_out(run_id, depth, spawn).await?;
+                    let receipt = self
+                        .fan_out(run_id, depth, spawn, &mut for_each_history)
+                        .await?;
                     let resp = self
                         .next(NextStepRequest {
                             run_token: run_token.clone(),
@@ -1740,6 +1813,7 @@ impl RemoteRunDriver {
         parent_id: &str,
         depth: u8,
         spawn: SpawnSubWorkflows,
+        for_each_history: &mut HashMap<String, ForEachStageHistory>,
     ) -> BrainResult<StepReceipt> {
         if spawn.children.is_empty() || spawn.children.len() > limits::MAX_CHILD_SUMMARIES {
             return Err(BrainClientError::Protocol(format!(
@@ -1747,192 +1821,290 @@ impl RemoteRunDriver {
                 limits::MAX_CHILD_SUMMARIES
             )));
         }
-        let parent_stage_id = spawn.stage_id.clone();
-        let parent_step_seq = spawn.step_seq;
-        let parent_inputs = self.inputs_for(parent_id);
-        let mut summaries = Vec::with_capacity(spawn.children.len());
-        let mut child_results = Vec::with_capacity(spawn.children.len());
-        for child in spawn.children {
-            if child.depth > limits::MAX_WORKFLOW_DEPTH || child.depth != depth.saturating_add(1) {
-                return Err(BrainClientError::Protocol(format!(
-                    "child depth {} is not allowed under depth {depth} (max {})",
-                    child.depth,
-                    limits::MAX_WORKFLOW_DEPTH
-                )));
-            }
-            self.store.insert_run(&NewRun {
-                run_id: &child.child_run_id,
-                parent_run_id: Some(parent_id),
-                depth: child.depth,
-                workflow_id: &child.workflow_id,
-                pack_version: &child.directive.pack_version,
-                workflow_version: &child.directive.workflow_version,
-                stage_id: &child.directive.stage_id,
-                step_seq: child.directive.step_seq,
-                run_token: &child.child_run_token,
-                delivers_changes: None,
-            })?;
-            let child_id = child.child_run_id.clone();
-            // Collect requested parent stages from the spawn and the child's initial directive.
-            let mut requested_stages = child.reads_stages.clone();
-            for st in &child.directive.reads_stages {
-                if !requested_stages.contains(st) {
-                    requested_stages.push(st.clone());
-                }
-            }
-            if !requested_stages.is_empty() || !parent_inputs.is_empty() {
-                self.exec.prepare_child_inputs(
-                    parent_id,
-                    &child_id,
-                    &requested_stages,
-                    &parent_inputs,
-                );
-            }
-            if self.exec.takes_child(&child.workflow_id) {
-                let exec = self.exec.clone();
-                let cancel = self.cancel.clone();
-                let parent = parent_id.to_owned();
-                let ran =
-                    tokio::task::spawn_blocking(move || exec.run_child(&parent, child, &cancel))
-                        .await
-                        .map_err(|_| {
-                            BrainClientError::Protocol("the child run stopped".into())
-                        })??;
-                let st = if ran.cancelled {
-                    status::CANCELLED
-                } else {
-                    match ran.outcome {
-                        ChildOutcome::Completed => status::COMPLETED,
-                        ChildOutcome::Escalated => status::ESCALATED,
-                        ChildOutcome::Halted => status::HALTED,
-                    }
+        // A `for_each` stage's children each get their entry of the caller's target list,
+        // found as a `for_each` work step finds its targets. One the list does not hold stops
+        // the stage before any child starts.
+        let (items, targets): (Vec<Option<ChildItem>>, _) = match &spawn.for_each {
+            None => (vec![None; spawn.children.len()], None),
+            Some(spec) => {
+                let list =
+                    self.child_target_list(parent_id, &spawn.stage_id, spec, for_each_history)?;
+                let items = child_items(&list, spawn.children.iter().map(|c| c.target.as_deref()))?;
+                let targets = ChildTargets {
+                    total: list.len(),
+                    indexes: items.iter().map(|i| i.index).collect(),
                 };
-                self.store.update_run(
-                    &child_id,
-                    &RunUpdate {
-                        status: Some(st),
-                        run_token: Some(&ran.completion_proof),
-                        ..Default::default()
-                    },
-                )?;
-                if let Some(res) = self.exec.child_final_result(&child_id) {
-                    child_results.push(res);
-                }
-                summaries.push(ChildRunSummary {
-                    child_run_id: child_id,
-                    outcome: ran.outcome,
-                    completion_proof: ran.completion_proof,
-                    summary_id: None,
-                });
-                continue;
+                (items.into_iter().map(Some).collect(), Some(targets))
             }
-            // Propagate parent fixed inputs into the child, with explicit child inputs overriding.
-            let mut merged_inputs = parent_inputs.clone();
-            if let Some(child_inputs) = child.inputs.as_ref() {
-                for (k, v) in child_inputs {
-                    if let Ok(rv) = serde_json::from_value::<ReportValue>(v.clone()) {
-                        if rv.is_valid() {
-                            merged_inputs.insert(k.clone(), rv);
+        };
+        // Every child linked here is unlinked when the stage is done with it, however it ends,
+        // so a work run never fills its link table. One stopped by Tamma stopping too: a run
+        // stopped in its children is never picked up again (it goes on in a fresh run), nor is
+        // a child run.
+        let mut linked: Vec<String> = Vec::new();
+        let result: BrainResult<StepReceipt> = async {
+            let parent_inputs = self.inputs_for(parent_id);
+            let mut summaries = Vec::with_capacity(spawn.children.len());
+            let mut child_statuses: Vec<String> = Vec::with_capacity(spawn.children.len());
+            for (child, item) in spawn.children.into_iter().zip(items) {
+                if child.depth > limits::MAX_WORKFLOW_DEPTH
+                    || child.depth != depth.saturating_add(1)
+                {
+                    return Err(BrainClientError::Protocol(format!(
+                        "child depth {} is not allowed under depth {depth} (max {})",
+                        child.depth,
+                        limits::MAX_WORKFLOW_DEPTH
+                    )));
+                }
+                self.store.insert_run(&NewRun {
+                    run_id: &child.child_run_id,
+                    parent_run_id: Some(parent_id),
+                    depth: child.depth,
+                    workflow_id: &child.workflow_id,
+                    pack_version: &child.directive.pack_version,
+                    workflow_version: &child.directive.workflow_version,
+                    stage_id: &child.directive.stage_id,
+                    step_seq: child.directive.step_seq,
+                    run_token: &child.child_run_token,
+                    delivers_changes: None,
+                })?;
+                let child_id = child.child_run_id.clone();
+                if self.exec.takes_child(&child.workflow_id) {
+                    if item.is_some() {
+                        return Err(self.child_not_started(
+                            &child_id,
+                            BrainClientError::Protocol(
+                                "a child this computer drives itself takes no target list entry"
+                                    .into(),
+                            ),
+                        )?);
+                    }
+                    let exec = self.exec.clone();
+                    let cancel = self.cancel.clone();
+                    let parent = parent_id.to_owned();
+                    let ran = tokio::task::spawn_blocking(move || {
+                        exec.run_child(&parent, child, &cancel)
+                    })
+                    .await
+                    .map_err(|_| BrainClientError::Protocol("the child run stopped".into()))??;
+                    let st = if ran.cancelled {
+                        status::CANCELLED
+                    } else {
+                        match ran.outcome {
+                            ChildOutcome::Completed => status::COMPLETED,
+                            ChildOutcome::Escalated => status::ESCALATED,
+                            ChildOutcome::Halted => status::HALTED,
+                        }
+                    };
+                    self.store.update_run(
+                        &child_id,
+                        &RunUpdate {
+                            status: Some(st),
+                            run_token: Some(&ran.completion_proof),
+                            ..Default::default()
+                        },
+                    )?;
+                    child_statuses.extend(self.exec.child_final_status(&child_id));
+                    summaries.push(ChildRunSummary {
+                        child_run_id: child_id,
+                        outcome: ran.outcome,
+                        completion_proof: ran.completion_proof,
+                        summary_id: None,
+                    });
+                    continue;
+                }
+                if !child.reads_stages.is_empty() || item.is_some() {
+                    if let Err(e) = self.exec.link_child_reads(
+                        parent_id,
+                        &child_id,
+                        &child.reads_stages,
+                        item.as_ref(),
+                    ) {
+                        return Err(self.child_not_started(&child_id, e)?);
+                    }
+                    linked.push(child_id.clone());
+                }
+                // Propagate parent fixed inputs into the child, with explicit child inputs overriding.
+                let mut merged_inputs = parent_inputs.clone();
+                if let Some(child_inputs) = child.inputs.as_ref() {
+                    for (k, v) in child_inputs {
+                        if let Ok(rv) = serde_json::from_value::<ReportValue>(v.clone()) {
+                            if rv.is_valid() {
+                                merged_inputs.insert(k.clone(), rv);
+                            }
                         }
                     }
                 }
-            }
-            if !merged_inputs.is_empty() {
-                self.set_run_inputs(&child_id, merged_inputs);
-            }
-            let outcome = self
-                .drive(
-                    child_id.clone(),
-                    child.child_run_token,
-                    child.directive,
-                    child.depth,
-                )
-                .await;
-            let (outcome, proof) = match outcome {
-                RunOutcome::Completed { run_token, .. } => (ChildOutcome::Completed, run_token),
-                RunOutcome::Escalated { run_token, .. } => (ChildOutcome::Escalated, run_token),
-                RunOutcome::Halted { run_token, .. } => (ChildOutcome::Halted, run_token),
-                RunOutcome::Cancelled => return Err(BrainClientError::Cancelled),
-                RunOutcome::Interrupted => return Err(BrainClientError::Stopping),
-                RunOutcome::Failed { code } => {
-                    if code == BrainClientError::RestrictionsUnenforced.stable_code() {
-                        return Err(BrainClientError::RestrictionsUnenforced);
-                    }
-                    if code == BrainClientError::NoWorkspace.stable_code() {
-                        return Err(BrainClientError::NoWorkspace);
-                    }
-                    if code == BrainClientError::WaitExpired.stable_code() {
-                        return Err(BrainClientError::WaitExpired);
-                    }
-                    return Err(BrainClientError::Protocol(format!(
-                        "child run failed ({code})"
-                    )));
+                if !merged_inputs.is_empty() {
+                    self.set_run_inputs(&child_id, merged_inputs);
                 }
-            };
-            if let Some(res) = self.exec.child_final_result(&child_id) {
-                child_results.push(res);
+                let outcome = self
+                    .drive(
+                        child_id.clone(),
+                        child.child_run_token,
+                        child.directive,
+                        child.depth,
+                    )
+                    .await;
+                let (outcome, proof) = match outcome {
+                    RunOutcome::Completed { run_token, .. } => (ChildOutcome::Completed, run_token),
+                    RunOutcome::Escalated { run_token, .. } => (ChildOutcome::Escalated, run_token),
+                    RunOutcome::Halted { run_token, .. } => (ChildOutcome::Halted, run_token),
+                    RunOutcome::Cancelled => return Err(BrainClientError::Cancelled),
+                    RunOutcome::Interrupted => return Err(BrainClientError::Stopping),
+                    RunOutcome::Failed { code } => {
+                        if code == BrainClientError::RestrictionsUnenforced.stable_code() {
+                            return Err(BrainClientError::RestrictionsUnenforced);
+                        }
+                        if code == BrainClientError::NoWorkspace.stable_code() {
+                            return Err(BrainClientError::NoWorkspace);
+                        }
+                        if code == BrainClientError::WaitExpired.stable_code() {
+                            return Err(BrainClientError::WaitExpired);
+                        }
+                        return Err(BrainClientError::Protocol(format!(
+                            "child run failed ({code})"
+                        )));
+                    }
+                };
+                child_statuses.extend(self.exec.child_final_status(&child_id));
+                summaries.push(ChildRunSummary {
+                    child_run_id: child_id,
+                    outcome,
+                    completion_proof: proof,
+                    summary_id: None,
+                });
             }
-            summaries.push(ChildRunSummary {
-                child_run_id: child_id,
-                outcome,
-                completion_proof: proof,
-                summary_id: None,
-            });
-        }
-        if !child_results.is_empty() {
-            self.exec.record_child_fan_in(
+            self.exec.keep_child_result(
                 parent_id,
-                &parent_stage_id,
-                parent_step_seq,
-                &child_results,
+                &spawn.stage_id,
+                spawn.step_seq,
+                &summaries,
+                targets.as_ref(),
+            )?;
+            let any_child_failed = child_statuses.iter().any(|s| s == "failed");
+            let any_child_blocked = child_statuses.iter().any(|s| s == "blocked");
+            let (status, result) = if any_child_failed {
+                (ReceiptStatus::Failed, Some("failed".to_owned()))
+            } else if any_child_blocked {
+                (ReceiptStatus::Blocked, Some("blocked".to_owned()))
+            } else if summaries
+                .iter()
+                .all(|s| s.outcome == ChildOutcome::Completed)
+            {
+                (ReceiptStatus::Succeeded, None)
+            } else {
+                (ReceiptStatus::NeedsRevision, None)
+            };
+            Ok::<_, BrainClientError>(StepReceipt {
+                status,
+                documents: Vec::new(),
+                tests_passed: None,
+                lint_passed: None,
+                review_approved: None,
+                changed: None,
+                notes: None,
+                child_summaries: summaries,
+                triage: None,
+                action_outcome: None,
+                action_key: None,
+                requirements: None,
+                debug: None,
+                coding: None,
+                review_issues: None,
+                filed_issue: None,
+                executed_role: None,
+                acceptance: None,
+                result,
+                report: std::collections::BTreeMap::new(),
+                hashes: std::collections::BTreeMap::new(),
+                items: None,
+                calls: None,
+                reason_code: None,
+                votes: None,
+                targets: None,
+            })
+        }
+        .await;
+        let unlinked = linked
+            .iter()
+            .try_for_each(|child| self.exec.unlink_child(child));
+        result.and_then(|receipt| unlinked.map(|()| receipt))
+    }
+
+    /// The caller's target list of the `for_each` stage `stage_id`, read from the stage that
+    /// made it: `spec.from_stage`, or, when that is an earlier `for_each` stage, the listing
+    /// stage it read. The list is recorded under that listing stage, and `stage_id` is
+    /// indexed as a `for_each` stage of it, for a later one that names it. A list with no
+    /// complete output, or one that is no longer the list an earlier stage or answer read
+    /// from it, stops the stage (`for_each.target_missing`).
+    fn child_target_list(
+        &self,
+        parent_id: &str,
+        stage_id: &str,
+        spec: &ForEachSpec,
+        for_each_history: &mut HashMap<String, ForEachStageHistory>,
+    ) -> BrainResult<Vec<String>> {
+        let missing = |why: String| BrainClientError::TargetMissing(format!("{stage_id:?}: {why}"));
+        let prior = for_each_history.get(&spec.from_stage).cloned();
+        let listing = prior
+            .as_ref()
+            .map_or(spec.from_stage.clone(), |h| h.source_listing_stage.clone());
+        let source = if is_wire_id(&listing) {
+            self.exec.for_each_targets(parent_id, &listing)
+        } else {
+            ForEachTargetSource::Missing
+        };
+        let ForEachTargetSource::Targets(targets) = source else {
+            return Err(missing(format!(
+                "the target list stage {listing:?} has no complete output"
+            )));
+        };
+        let digest = hash_target_list(&targets);
+        if prior.is_some_and(|h| h.original_count != targets.len() || h.targets_digest != digest) {
+            return Err(missing(format!(
+                "the target list of {listing:?} changed since an earlier stage or answer read it"
+            )));
+        }
+        let listed = for_each_history
+            .entry(listing.clone())
+            .or_insert_with(|| ForEachStageHistory {
+                original_count: targets.len(),
+                targets_digest: digest,
+                source_listing_stage: listing.clone(),
+                is_for_each_stage_alias: false,
+                prior_outcomes_by_index: vec![Vec::new(); targets.len()],
+            })
+            .clone();
+        if stage_id != listing {
+            for_each_history.insert(
+                stage_id.to_owned(),
+                ForEachStageHistory {
+                    is_for_each_stage_alias: true,
+                    ..listed
+                },
             );
         }
-        let any_child_failed = child_results
-            .iter()
-            .any(|r| r.status.as_deref() == Some("failed"));
-        let any_child_blocked = child_results
-            .iter()
-            .any(|r| r.status.as_deref() == Some("blocked"));
-        let (status, result) = if any_child_failed {
-            (ReceiptStatus::Failed, Some("failed".to_owned()))
-        } else if any_child_blocked {
-            (ReceiptStatus::Blocked, Some("blocked".to_owned()))
-        } else if summaries
-            .iter()
-            .all(|s| s.outcome == ChildOutcome::Completed)
-        {
-            (ReceiptStatus::Succeeded, None)
-        } else {
-            (ReceiptStatus::NeedsRevision, None)
-        };
-        Ok(StepReceipt {
-            status,
-            documents: Vec::new(),
-            tests_passed: None,
-            lint_passed: None,
-            review_approved: None,
-            changed: None,
-            notes: None,
-            child_summaries: summaries,
-            triage: None,
-            action_outcome: None,
-            action_key: None,
-            requirements: None,
-            debug: None,
-            coding: None,
-            review_issues: None,
-            filed_issue: None,
-            executed_role: None,
-            acceptance: None,
-            result,
-            report: std::collections::BTreeMap::new(),
-            hashes: std::collections::BTreeMap::new(),
-            items: None,
-            calls: None,
-            reason_code: None,
-            votes: None,
-            targets: None,
-        })
+        Ok(targets)
+    }
+
+    /// Marks the child run `child_id` failed with `e`'s code before it starts, and hands `e`
+    /// back for the caller to stop on.
+    fn child_not_started(
+        &self,
+        child_id: &str,
+        e: BrainClientError,
+    ) -> BrainResult<BrainClientError> {
+        let code = e.stable_code();
+        self.store.update_run(
+            child_id,
+            &RunUpdate {
+                status: Some(status::FAILED),
+                last_error_code: Some(&code),
+                ..Default::default()
+            },
+        )?;
+        Ok(e)
     }
 
     /// Executes one directive's calls on a blocking thread. The directive is moved into that
@@ -3171,6 +3343,60 @@ mod driver_recovery;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_for_each_child_gets_the_entry_of_its_target_or_none_at_all() {
+        let list = vec!["alpha".to_owned(), "beta".to_owned()];
+        let item = child_item(&list, Some("target-1")).unwrap();
+        assert_eq!(
+            item,
+            ChildItem {
+                index: 1,
+                total: 2,
+                id: "target-1".into(),
+                text: "beta".into(),
+            }
+        );
+        for (list, target) in [
+            (list.clone(), Some("target-2")),
+            (list.clone(), Some("target-")),
+            (list.clone(), Some("target-+1")),
+            (list.clone(), Some("1")),
+            (list.clone(), None),
+            (Vec::new(), Some("target-0")),
+        ] {
+            let e = child_item(&list, target).unwrap_err();
+            assert_eq!(
+                e.stable_code(),
+                "for_each.target_missing",
+                "{target:?}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_answer_never_starts_two_children_for_the_same_target() {
+        let list = vec!["alpha".to_owned(), "beta".to_owned()];
+        let items = child_items(&list, [Some("target-1"), Some("target-0")]).unwrap();
+        assert_eq!(
+            items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            ["beta", "alpha"]
+        );
+        for targets in [
+            [Some("target-1"), Some("target-1")],
+            [Some("target-0"), Some("target-00")],
+        ] {
+            let e = child_items(&list, targets).unwrap_err();
+            assert_eq!(
+                e.stable_code(),
+                "for_each.target_missing",
+                "{targets:?}: {e}"
+            );
+        }
+        // A target the list does not hold stops it too.
+        let e = child_items(&list, [Some("target-0"), Some("target-2")]).unwrap_err();
+        assert_eq!(e.stable_code(), "for_each.target_missing", "{e}");
+    }
 
     #[test]
     fn receipts_carry_digests_and_worst_status() {

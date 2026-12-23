@@ -58,7 +58,7 @@ pub use client::{validate_brain_url, CatalogFetch, HttpSettings, RemoteWorkflowB
 pub use device::{DeviceIdentity, SeatSession, SessionStore};
 pub use driver::{
     build_receipt, derive_action_outcome, parse_for_each_targets, ApprovedWaitBinding, Artifact,
-    CallOutcome, CallStatus, ChildRun, ChildStepResult, ExactCallExecutor, ForEachTarget,
+    CallOutcome, CallStatus, ChildItem, ChildRun, ChildTargets, ExactCallExecutor, ForEachTarget,
     ForEachTargetSource, HumanAnswer, HumanWaits, PendingHuman, RemoteRunDriver, RetryPolicy,
     RunOutcome, SeatReviewOutcome, StepContext, WaitPlanEvidence, STOPPING,
 };

@@ -2171,17 +2171,40 @@ impl DaemonExecutor {
         })
     }
 
+    /// The store a child flow's links are kept in: none, and a child is never linked.
+    fn child_store(&self) -> tamma_brain_client::BrainResult<(Arc<Workflows>, &WorkflowRow)> {
+        match (self.workflows.upgrade(), self.workflow.as_ref()) {
+            (Some(w), Some(wf)) => Ok((w, wf)),
+            _ => Err(tamma_brain_client::BrainClientError::Local(
+                "cannot hand the calling flow's stage outputs or target to a child without an attached workflow store".into(),
+            )),
+        }
+    }
+
+    /// The target list entry the run `run_id` is for, when it is a `for_each` child. `Err`
+    /// when the store cannot be read: the step does not run without the target it may be for.
+    fn child_item(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<tamma_workflows::cloud_inputs::ChildItem>, ()> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Ok(None);
+        };
+        w.cloud_child_item(&wf.workflow_id, run_id).map_err(|e| {
+            tracing::warn!(error = %e, "could not read a child run's target");
+        })
+    }
+
     /// Validates `StepDirective.reads_stages` and enforces the mutating-step stop BEFORE any
     /// approval prompt, worktree creation, `expect_cloud_plan`, or non-provider exact call
     /// (`GitAction`, `FileIssue`, `sync`, triage writes). Returns `Some(CallOutcome::blocked)`
     /// when the directive must not run; `None` when execution may proceed.
     fn preflight_reads_stages(&self, ctx: &StepContext<'_>) -> Option<CallOutcome> {
         let d = ctx.directive;
-        if d.reads_stages.is_empty() {
-            return None;
-        }
         let mutating = directive_is_mutating(d);
         match (self.workflows.upgrade(), self.workflow.as_ref()) {
+            // Also with no `reads_stages` of its own: a child step reads the stages its
+            // caller handed it (`link_child_reads`), which only the store knows.
             (Some(w), Some(wf)) => {
                 let step = tamma_workflows::cloud_inputs::CloudStep {
                     role: d.role.as_str(),
@@ -2199,6 +2222,7 @@ impl DaemonExecutor {
                     Err(e) => Some(CallOutcome::blocked(reads_stages_error_reason(&e))),
                 }
             }
+            _ if d.reads_stages.is_empty() => None,
             _ => {
                 if tamma_workflows::cloud_inputs::validate_reads_stages(
                     &d.stage_id,
@@ -2483,6 +2507,72 @@ impl ExactCallExecutor for DaemonExecutor {
         }
     }
 
+    fn link_child_reads(
+        &self,
+        parent_run_id: &str,
+        child_run_id: &str,
+        stages: &[String],
+        item: Option<&tamma_brain_client::ChildItem>,
+    ) -> tamma_brain_client::BrainResult<()> {
+        let (w, wf) = self.child_store()?;
+        let item = item.map(|i| tamma_workflows::cloud_inputs::ChildItem {
+            index: i.index,
+            total: i.total,
+            id: i.id.clone(),
+            text: i.text.clone(),
+        });
+        w.link_cloud_child(wf, parent_run_id, child_run_id, stages, item)
+            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
+    }
+
+    fn unlink_child(&self, child_run_id: &str) -> tamma_brain_client::BrainResult<()> {
+        let (w, wf) = self.child_store()?;
+        w.unlink_cloud_child(&wf.workflow_id, child_run_id)
+            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
+    }
+
+    fn keep_child_result(
+        &self,
+        parent_run_id: &str,
+        stage_id: &str,
+        step_seq: u32,
+        children: &[tamma_brain_client::protocol::ChildRunSummary],
+        targets: Option<&tamma_brain_client::ChildTargets>,
+    ) -> tamma_brain_client::BrainResult<()> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Ok(());
+        };
+        let children: Vec<(&str, bool)> = children
+            .iter()
+            .map(|c| {
+                (
+                    c.child_run_id.as_str(),
+                    c.outcome == tamma_brain_client::protocol::ChildOutcome::Completed,
+                )
+            })
+            .collect();
+        let kept = match targets {
+            None => w.keep_cloud_child_result(wf, parent_run_id, stage_id, step_seq, &children),
+            Some(t) => {
+                let children: Vec<(usize, &str, bool)> = t
+                    .indexes
+                    .iter()
+                    .zip(&children)
+                    .map(|(i, (c, done))| (*i, *c, *done))
+                    .collect();
+                w.keep_cloud_for_each_child_result(
+                    wf,
+                    parent_run_id,
+                    stage_id,
+                    step_seq,
+                    t.total,
+                    &children,
+                )
+            }
+        };
+        kept.map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
+    }
+
     fn takes_child(&self, workflow_id: &str) -> bool {
         workflow_id == tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID
             && self.workflows.upgrade().is_some_and(|w| w.devruns_ready())
@@ -2547,8 +2637,15 @@ impl ExactCallExecutor for DaemonExecutor {
                 "cannot persist answer_stays_local without an attached workflow store".into(),
             ));
         };
-        w.keep_cloud_output(wf, run_id, "user", stage_id, 0, answer)
-            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
+        w.keep_cloud_output(
+            wf,
+            run_id,
+            tamma_workflows::cloud_inputs::LOCAL_ANSWER_ROLE,
+            stage_id,
+            0,
+            answer,
+        )
+        .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
     }
 
     fn preflight_for_each_calls(
@@ -2604,156 +2701,16 @@ impl ExactCallExecutor for DaemonExecutor {
         self.execute_inner(ctx, call, None)
     }
 
-    fn prepare_child_inputs(
-        &self,
-        parent_run_id: &str,
-        child_run_id: &str,
-        reads_stages: &[String],
-        _parent_inputs: &std::collections::BTreeMap<String, tamma_brain_client::ReportValue>,
-    ) {
-        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
-            return;
-        };
-        for stage in reads_stages {
-            if let Ok(Some(parent_step)) =
-                w.cloud_step_output_by_stage(&wf.workflow_id, parent_run_id, stage)
-            {
-                let _ = w.keep_cloud_output(
-                    wf,
-                    child_run_id,
-                    &parent_step.role,
-                    stage,
-                    parent_step.step_seq,
-                    &parent_step.text,
-                );
-            }
-        }
-    }
-
-    fn child_final_result(
-        &self,
-        child_run_id: &str,
-    ) -> Option<tamma_brain_client::ChildStepResult> {
-        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
-            return None;
-        };
+    fn child_final_status(&self, child_run_id: &str) -> Option<String> {
+        let (w, wf) = (self.workflows.upgrade()?, self.workflow.as_ref()?);
         let step = w
-            .latest_cloud_output_for_run(&wf.workflow_id, child_run_id)
+            .latest_cloud_result_for_run(&wf.workflow_id, child_run_id)
             .ok()??;
-        let parsed = tamma_workflows::step_result::extract_json_object(&step.text).ok();
-        let status = parsed
-            .as_ref()
-            .and_then(|v| v.get("status"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let summary = parsed
-            .as_ref()
-            .and_then(|v| v.get("summary"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let open_questions = parsed
-            .as_ref()
-            .and_then(|v| v.pointer("/data/open_questions"))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|q| {
-                        q.as_str()
-                            .or_else(|| q.get("question").and_then(Value::as_str))
-                            .or_else(|| q.get("text").and_then(Value::as_str))
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Some(tamma_brain_client::ChildStepResult {
-            child_run_id: child_run_id.to_owned(),
-            status,
-            summary,
-            raw_output: step.text,
-            open_questions,
-        })
-    }
-
-    fn record_child_fan_in(
-        &self,
-        parent_run_id: &str,
-        stage_id: &str,
-        step_seq: u32,
-        results: &[tamma_brain_client::ChildStepResult],
-    ) {
-        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
-            return;
-        };
-        let payload = if results.len() == 1 {
-            let r = &results[0];
-            if let Ok(mut v) = tamma_workflows::step_result::extract_json_object(&r.raw_output) {
-                if v.get("status").is_some() && v.get("summary").is_some() {
-                    v.to_string()
-                } else {
-                    if !r.open_questions.is_empty() {
-                        if let Some(obj) = v.as_object_mut() {
-                            obj.insert("open_questions".into(), json!(r.open_questions));
-                        }
-                    }
-                    json!({
-                        "status": r.status.as_deref().unwrap_or("done"),
-                        "summary": r.summary.as_deref().unwrap_or("Child sub-workflow finished."),
-                        "data": v,
-                        "files": [],
-                    })
-                    .to_string()
-                }
-            } else {
-                json!({
-                    "status": r.status.as_deref().unwrap_or("done"),
-                    "summary": r.summary.as_deref().unwrap_or("Child sub-workflow finished."),
-                    "data": { "raw": r.raw_output, "open_questions": r.open_questions },
-                    "files": [],
-                })
-                .to_string()
-            }
-        } else {
-            let mut all_open_questions = Vec::new();
-            let mut child_entries = Vec::with_capacity(results.len());
-            let mut overall = "done";
-            for r in results {
-                all_open_questions.extend(r.open_questions.iter().cloned());
-                if r.status.as_deref() == Some("failed") {
-                    overall = "failed";
-                } else if r.status.as_deref() == Some("blocked") && overall != "failed" {
-                    overall = "blocked";
-                }
-                let parsed = tamma_workflows::step_result::extract_json_object(&r.raw_output)
-                    .unwrap_or_else(|_| json!({ "raw": r.raw_output }));
-                child_entries.push(json!({
-                    "child_run_id": r.child_run_id,
-                    "status": r.status.as_deref().unwrap_or("done"),
-                    "summary": r.summary,
-                    "result": parsed,
-                }));
-            }
-            json!({
-                "status": overall,
-                "summary": format!("{} child sub-workflow(s) finished ({overall}).", results.len()),
-                "data": {
-                    "children": child_entries,
-                    "open_questions": all_open_questions,
-                },
-                "files": [],
-            })
-            .to_string()
-        };
-        let _ = w.keep_cloud_output(
-            wf,
-            parent_run_id,
-            "subworkflow",
-            stage_id,
-            step_seq,
-            &payload,
-        );
+        tamma_workflows::step_result::extract_json_object(&step.text)
+            .ok()?
+            .get("status")?
+            .as_str()
+            .map(str::to_owned)
     }
 }
 
@@ -2998,6 +2955,15 @@ impl DaemonExecutor {
         let mut input = Zeroizing::new(String::with_capacity(assembled_brief.len() + 256));
         input.push_str(&assembled_brief);
         input.push_str(&format!("\n\nReview seat role: {routed}."));
+        let Ok(item) = self.child_item(ctx.run_id) else {
+            return SeatReviewOutcome::Aborted(CallOutcome::failed("step.failed"));
+        };
+        if let Some(i) = item {
+            input.push_str("\n\n");
+            input.push_str(&tamma_workflows::cloud_inputs::child_target_section(
+                i.index, i.total, &i.id, &i.text,
+            ));
+        }
         let live_turn_id = uuid::Uuid::now_v7().to_string();
         let local = match (self.workflows.upgrade(), self.workflow.as_ref()) {
             (Some(w), Some(wf)) => {
@@ -3431,6 +3397,15 @@ Return a JSON object with:
         {
             return CallOutcome::failed("for_each.unsupported_call");
         }
+        // A `for_each` child's model steps get its target as a work step gets its own; a
+        // child's own `for_each` work step gets both, the child's first.
+        let item = match call {
+            ExactCall::ProviderTurn { .. } => match self.child_item(ctx.run_id) {
+                Ok(item) => item,
+                Err(()) => return CallOutcome::failed("step.failed"),
+            },
+            _ => None,
+        };
         let mut delivery = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         let mut outcome = match call {
             ExactCall::TrackerAction { action, params } => {
@@ -3471,16 +3446,20 @@ Return a JSON object with:
                         if let Some(spec) = skill_spec {
                             extra.push_str(&tamma_workflows::skills::format_skill_section(spec));
                         }
+                        if let Some(i) = &item {
+                            if !extra.is_empty() {
+                                extra.push_str("\n\n");
+                            }
+                            extra.push_str(&tamma_workflows::cloud_inputs::child_target_section(
+                                i.index, i.total, &i.id, &i.text,
+                            ));
+                        }
                         if let Some(t) = target {
                             if !extra.is_empty() {
                                 extra.push_str("\n\n");
                             }
-                            extra.push_str(&format!(
-                                "Current target ({} of {}, id {}):\n{}",
-                                t.index + 1,
-                                t.total,
-                                t.id,
-                                t.value
+                            extra.push_str(&tamma_workflows::cloud_inputs::target_section(
+                                t.index, t.total, t.id, t.value,
                             ));
                             if !t.prior_outcomes.is_empty() {
                                 extra.push_str("\n\nEarlier for_each outcomes for this target:");
@@ -8881,6 +8860,7 @@ mod tests {
     }
 
     mod check_results;
+    mod child_flows;
     mod engine9_fill_open_wait;
     mod file_issue_run;
     mod full_cycle_tools;

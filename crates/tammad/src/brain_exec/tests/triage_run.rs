@@ -89,6 +89,9 @@ pub(super) struct World {
     pub(super) issues: Arc<RecordingIssues>,
     pub(super) mock: MockBrain,
     pub(super) svc: BrainService,
+    /// What the Brain client opened with, for opening it again as after a restart.
+    brain_root: PathBuf,
+    event_poll: Option<std::time::Duration>,
     checkout: PathBuf,
     worktree: PathBuf,
     pids: tamma_core::agent_pids::AgentPidRegistry,
@@ -210,7 +213,38 @@ async fn world_built(
         ],
         MARKER,
     );
-    let bcfg = brain_config(dir.path(), event_poll);
+    let svc = open_brain(brain_config(dir.path(), event_poll), &mock, &pids).await;
+
+    // The person's checkout and the run's own worktree are different folders.
+    let checkout = dir.path().join("checkout");
+    let worktree = dir.path().join("run-worktree");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(checkout.join("README.md"), "person's file\n").unwrap();
+    let brain_root = dir.path().to_path_buf();
+    World {
+        _dir: dir,
+        workflows_db,
+        wf,
+        hub,
+        account,
+        issues,
+        mock,
+        svc,
+        brain_root,
+        event_poll,
+        checkout: tamma_core::paths::canonicalize(checkout).unwrap(),
+        worktree: tamma_core::paths::canonicalize(worktree).unwrap(),
+        pids,
+    }
+}
+
+/// The Brain client opened with `bcfg`, signed in to `mock` with this computer registered.
+async fn open_brain(
+    bcfg: BrainConfig,
+    mock: &MockBrain,
+    pids: &tamma_core::agent_pids::AgentPidRegistry,
+) -> BrainService {
     let idle = Arc::new(DaemonExecutor::new(
         None,
         None,
@@ -232,31 +266,37 @@ async fn world_built(
     svc.register_device(RegisterParams { label: None })
         .await
         .unwrap();
-
-    // The person's checkout and the run's own worktree are different folders.
-    let checkout = dir.path().join("checkout");
-    let worktree = dir.path().join("run-worktree");
-    std::fs::create_dir_all(&checkout).unwrap();
-    std::fs::create_dir_all(&worktree).unwrap();
-    std::fs::write(checkout.join("README.md"), "person's file\n").unwrap();
-    World {
-        _dir: dir,
-        workflows_db,
-        wf,
-        hub,
-        account,
-        issues,
-        mock,
-        svc,
-        checkout: tamma_core::paths::canonicalize(checkout).unwrap(),
-        worktree: tamma_core::paths::canonicalize(worktree).unwrap(),
-        pids,
-    }
+    svc
 }
 
 impl World {
+    /// Stops the Brain client as the daemon does when it quits, and opens it again on the same
+    /// folder, as the next daemon does.
+    pub(super) async fn restart_brain(&mut self) {
+        self.svc.shutdown(std::time::Duration::from_secs(10)).await;
+        self.svc = open_brain(
+            brain_config(&self.brain_root, self.event_poll),
+            &self.mock,
+            &self.pids,
+        )
+        .await;
+    }
+
+    /// [`Self::executor_for`] without the triage issue: an executor for any run of `row`.
+    pub(super) fn plain_executor(&self, row: WorkflowRow) -> Arc<DaemonExecutor> {
+        let exec = DaemonExecutor::new(
+            Some(self.hub.clone()),
+            Some(self.checkout.clone()),
+            Arc::downgrade(&self.wf),
+            Some(row),
+            self.pids.clone(),
+        );
+        exec.worktree.set(self.worktree.clone()).unwrap();
+        Arc::new(exec)
+    }
+
     /// A running work run on this computer, as the triage run's local record.
-    fn work(&self) -> WorkflowRow {
+    pub(super) fn work(&self) -> WorkflowRow {
         let started = self
             .wf
             .workflow_start(
