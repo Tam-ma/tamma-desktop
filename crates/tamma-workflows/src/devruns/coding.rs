@@ -1864,7 +1864,7 @@ impl State {
                 missing_tool::CHOICE_INSTALL => {
                     let tool = next.tools.last_asked().unwrap_or_default().to_owned();
                     next.last_notes = Some(truncate(
-                        &missing_tool::install_note(&tool, None),
+                        &missing_tool::install_note(&tool),
                         MAX_NOTES_CHARS,
                     ));
                 }

@@ -10,10 +10,11 @@ use std::sync::Arc;
 
 use tamma_brain_client::devruns::{DESKTOP_CODING_WORKFLOW_ID, DESKTOP_DEBUG_WORKFLOW_ID};
 use tamma_brain_client::protocol::{
-    ActiveRunsRequest, Decision, ErrorCode, ExactCall, NextStepRequest, NextStepResponse,
-    RunContext as Wire, RunOrigin, StepReceipt as WireReceipt,
+    ActiveRun as WireActiveRun, ActiveRunsRequest, Decision, ErrorCode, ExactCall, NextStepRequest,
+    NextStepResponse, RunContext as Wire, RunOrigin, StepReceipt as WireReceipt,
 };
 use tamma_brain_client::{BrainClientError, BrainService};
+use tamma_workflows::devruns::refusal::REASON_DISPUTED;
 use tamma_workflows::devruns::{DevAdvance, DevBackend, DevDecision, Kind, StartSpec, StepReceipt};
 use tamma_workflows::requirements::{ActiveRun, RunContext};
 use tamma_workflows::{Result, WorkflowError};
@@ -541,13 +542,7 @@ impl DevBackend for BrainDev {
             project_id: None,
         };
         match self.block(self.service.devrun_active(&req)) {
-            Ok(r) => Ok(Some(
-                r.runs
-                    .iter()
-                    .filter(|r| r.workflow_id == self.workflow_id())
-                    .map(active)
-                    .collect(),
-            )),
+            Ok(r) => Ok(Some(listed(&r.runs, self.workflow_id()))),
             Err(
                 BrainClientError::NotSignedIn
                 | BrainClientError::TammaAiDisabled
@@ -557,6 +552,28 @@ impl DevBackend for BrainDev {
             Err(e) => Err(remote_error(e)),
         }
     }
+}
+
+/// The runs of `workflow_id` that `/active` lists: its roots, and any child (a coding step an
+/// issue cycle spawned) at a disputed refusal's wait, the one child wait this computer shows
+/// and answers (#1146). Other children stay with their cycle.
+fn listed(runs: &[WireActiveRun], workflow_id: &str) -> Vec<ActiveRun> {
+    fn disputed_children<'a>(run: &'a WireActiveRun, out: &mut Vec<&'a WireActiveRun>) {
+        for c in &run.children {
+            if c.wait.as_ref().and_then(|w| w.reason_code.as_deref()) == Some(REASON_DISPUTED) {
+                out.push(c);
+            }
+            disputed_children(c, out);
+        }
+    }
+    let mut out: Vec<&WireActiveRun> = runs.iter().collect();
+    for r in runs {
+        disputed_children(r, &mut out);
+    }
+    out.into_iter()
+        .filter(|r| r.workflow_id == workflow_id)
+        .map(active)
+        .collect()
 }
 
 #[cfg(test)]
@@ -760,6 +777,7 @@ mod tests {
                 refusal: Some(tamma_workflows::devruns::refusal::Settle {
                     refusal_id: "rf-0123456789abcdef".into(),
                     dispute_id: "dp-0123456789abcdef".into(),
+                    subject_sha256: "ab".repeat(32),
                     verdict: tamma_workflows::devruns::refusal::Verdict::Upheld,
                     choices: vec![tamma_workflows::devruns::refusal::Outcome::RefusalAgreed],
                     tests_edited: false,
@@ -926,9 +944,10 @@ mod tests {
                 service: service.clone(),
                 runtime: tokio::runtime::Handle::current(),
             };
+            // Only a child at a disputed refusal is listed (#1146); this one waits for none.
             assert!(
                 backend.active(None).unwrap().unwrap().is_empty(),
-                "children are absent from the active roots"
+                "a child at no disputed refusal is absent from the active runs"
             );
             let mut seen = self.seen.lock().unwrap();
             let mut token = child.child_run_token.clone();
@@ -1016,6 +1035,55 @@ mod tests {
             .unwrap();
         let _ = exec.service.set(svc.clone());
         (dir, exec, svc)
+    }
+
+    fn wire_run(id: &str, workflow_id: &str, reason: Option<&str>) -> WireActiveRun {
+        let wait = reason.map(|r| {
+            json!({"wait_id": format!("w-{id}"), "stage_id": "red", "kind": "escalation",
+                   "reason_code": r, "question": "q"})
+        });
+        serde_json::from_value(json!({
+            "run_id": id,
+            "workflow_id": workflow_id,
+            "stage_id": "red",
+            "waiting_for": if wait.is_some() { "human" } else { "step" },
+            "wait": wait,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn active_lists_a_child_only_at_a_disputed_refusal() {
+        let mut cycle = wire_run("cycle", "issue-cycle", None);
+        let mut disputed = wire_run("child-a", DESKTOP_CODING_WORKFLOW_ID, Some(REASON_DISPUTED));
+        disputed.children = vec![wire_run(
+            "grandchild",
+            DESKTOP_CODING_WORKFLOW_ID,
+            Some(REASON_DISPUTED),
+        )];
+        cycle.children = vec![
+            disputed,
+            wire_run("child-b", DESKTOP_CODING_WORKFLOW_ID, Some("missing_tool")),
+            wire_run("child-c", DESKTOP_CODING_WORKFLOW_ID, None),
+            wire_run("child-d", DESKTOP_DEBUG_WORKFLOW_ID, Some(REASON_DISPUTED)),
+        ];
+        let root = wire_run("root", DESKTOP_CODING_WORKFLOW_ID, Some("missing_tool"));
+        let ids = |kind: &str| -> Vec<String> {
+            listed(&[cycle.clone(), root.clone()], kind)
+                .into_iter()
+                .map(|r| r.remote_run_id)
+                .collect()
+        };
+        assert_eq!(
+            ids(DESKTOP_CODING_WORKFLOW_ID),
+            ["root", "child-a", "grandchild"]
+        );
+        assert_eq!(ids(DESKTOP_DEBUG_WORKFLOW_ID), ["child-d"]);
+        let a = &listed(std::slice::from_ref(&cycle), DESKTOP_CODING_WORKFLOW_ID)[0];
+        assert_eq!(
+            a.wait.as_ref().and_then(|w| w.reason_code.as_deref()),
+            Some(REASON_DISPUTED)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

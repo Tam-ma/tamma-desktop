@@ -138,6 +138,21 @@ fn child_stopped() -> WorkflowError {
     )
 }
 
+/// Whether a run is a coding child an issue cycle on Tamma AI spawned.
+fn is_child_row(row: &DevRunRow) -> bool {
+    row.work_stage
+        .as_deref()
+        .is_some_and(|s| s.starts_with("child/"))
+}
+
+/// Whether a run waits for the settling of a disputed refusal.
+fn at_dispute(row: &DevRunRow) -> bool {
+    row.status == status::ACTIVE
+        && row.phase == phase::HUMAN
+        && row.wait.as_ref().and_then(|w| w.reason_code.as_deref())
+            == Some(super::refusal::REASON_DISPUTED)
+}
+
 /// Where a spawned child starts.
 struct ChildInit {
     remote_run_id: String,
@@ -1583,8 +1598,9 @@ impl Workflows {
     /// A `desktop-coding` child that an issue cycle on Tamma AI spawned: Desktop drives it
     /// here, through the Tamma AI backend, like a coding run of its own (the values the flow
     /// trusts are measured here), from the step the spawn carried to its end. Returns how it
-    /// ended and its final token (the parent's completion proof). A child never waits for a
-    /// person: the cell escalates instead.
+    /// ended and its final token (the parent's completion proof). A child waits for no one but
+    /// at a disputed refusal (shown and answered like a root run's wait); at any other wait
+    /// the cell escalates instead.
     pub fn devrun_run_child(
         &self,
         child: DevChild,
@@ -1642,6 +1658,12 @@ impl Workflows {
         } else {
             // A spawn retried after this child stopped short goes on from where it is.
             self.recorded_drive(&id, || self.devrun_drive(&id))?;
+            // A disputed refusal is the one wait a child holds for: the person or the
+            // Orchestrator settles it (#1146), then the child goes on. Every other wait stops
+            // the child as before.
+            while self.child_dispute_answered(&id, stopped)? {
+                self.recorded_drive(&id, || self.devrun_drive(&id))?;
+            }
         }
         let row = self.read(|c| store::load(c, &id))?;
         if row.status == status::ACTIVE {
@@ -1668,6 +1690,30 @@ impl Workflows {
             ));
         }
         Ok((row.status, row.bookmark_token.unwrap_or_default()))
+    }
+
+    /// Whether a child that sits at a disputed refusal's wait was answered and can be driven
+    /// again: `false` at once when it is not at that wait. Waits while it is, or while the
+    /// answer's own driver runs; `false` when the cycle or the daemon stops first.
+    fn child_dispute_answered(&self, run_id: &str, stopped: &dyn Fn() -> bool) -> Result<bool> {
+        let row = self.read(|c| store::load(c, run_id))?;
+        if !at_dispute(&row) {
+            return Ok(false);
+        }
+        loop {
+            if stopped() || self.devrun_stopping() {
+                return Ok(false);
+            }
+            let row = self.read(|c| store::load(c, run_id))?;
+            let driving = lock(&self.driving);
+            if !at_dispute(&row) && !driving.contains_key(run_id) {
+                return Ok(row.status == status::ACTIVE);
+            }
+            // An answer's driver ends with `drive_done`; the timeout also sees a stop.
+            let _ = self
+                .drive_done
+                .wait_timeout(driving, std::time::Duration::from_millis(250));
+        }
     }
 
     /// The issue cycle on Tamma AI that spawned this coding child stopped: the child stops
@@ -4674,6 +4720,11 @@ impl Workflows {
             }
             Some(value) => rf::read_dispute(&value).and_then(|d| {
                 let raised = open.clone().ok_or(rf::NotTaken::UnknownRefusal)?;
+                // A good result that also disputes is taken as it is: the floors this step
+                // ran on its changes refused nothing, so there is nothing to dispute.
+                if matches!(seen, FloorSeen::Checked) {
+                    return Err(rf::NotTaken::NotNeeded);
+                }
                 let evidence = facts.refusal_ledger.take(&raised, &d)?;
                 Ok((raised, d, evidence))
             }),
@@ -4707,7 +4758,6 @@ impl Workflows {
         absent.extend(shell_absent);
         let measured = rf::Measured {
             recheck,
-            step_changed_worktree: receipt.worktree_changed,
             failed_checks: facts.verify_failed_checks.clone(),
             absent,
             denied,
@@ -4745,6 +4795,7 @@ impl Workflows {
         let settle = rf::Settle {
             refusal_id: raised.refusal_id.clone(),
             dispute_id: v.dispute_id.clone(),
+            subject_sha256: raised.subject_sha256.clone(),
             verdict: v.verdict,
             choices: v.choices(),
             tests_edited: v.tests_edited,
@@ -4765,7 +4816,7 @@ impl Workflows {
                     &target,
                 ),
             ));
-        } else {
+        } else if settle.asks() {
             facts.refusal_pending = Some(settle.clone());
         }
         receipt.refusal = Some(settle);
@@ -4788,8 +4839,6 @@ impl Workflows {
             FloorSeen::Refused(code, files) if *code == raised.code => {
                 Recheck::Refused(files.clone())
             }
-            FloorSeen::Refused(..) | FloorSeen::Failed => Recheck::Failed,
-            FloorSeen::Checked => Recheck::Clear,
             FloorSeen::NotRun if raised.code == rf::EXISTING_TESTS_EDITED => {
                 match super::tracked_guard::find_base_tracked_edits(
                     place.git,
@@ -4822,6 +4871,9 @@ impl Workflows {
                     Err(_) => Recheck::Failed,
                 }
             }
+            // A floor that could not check, or refused something else. (A step whose floors
+            // checked its changes is not disputed: its dispute is `not_needed`.)
+            FloorSeen::Refused(..) | FloorSeen::Failed | FloorSeen::Checked => Recheck::Failed,
         }
     }
 
@@ -8451,6 +8503,7 @@ impl Workflows {
                             Some(coding::RED_TESTS_EDITED) => "The change passes its tests, but the attempts edited the failing tests written first without saying why. The card shows what changed: restore the tests and try again, have the change reviewed, or stop.",
                             r if coding::is_review_decision(r) => "The self-review keeps finding problems the fixes have not settled. The card lists the findings and the ways on.",
                             Some(debug::REPEATING) => "Tamma got the same result again and again, so it stopped instead of trying again the same way. Tell it what to change, or stop.",
+                            Some(super::refusal::REASON_DISPUTED) => super::refusal::DISPUTED_NOTE,
                             Some(missing_tool::MISSING_TOOL) => "A step needs a program Tamma could not install. The card says which and why: install it, skip the checks that need it, use an alternative, or stop.",
                             Some("not_reproduced") => "Tamma could not reproduce the bug. Add information, go on without a reproduction, or hand it to a person.",
                             Some("no_root_cause") => "Tamma has not confirmed a root cause yet. Add information for one more round, or hand it to a person.",
@@ -9595,15 +9648,13 @@ impl Workflows {
         open: &[DevRunRow],
     ) -> Result<()> {
         // A coding child an issue cycle spawned is no root on the server: its cycle settles it.
+        // The one exception is a child at a disputed refusal, which `/active` lists (#1146):
+        // its wait is refreshed here, but only its cycle ever ends it.
         let on_brain: Vec<&DevRunRow> = open
             .iter()
             .filter(|r| r.engine != "local" && r.kind == kind.as_str())
             .filter(|r| r.remote_run_id.as_deref().is_some_and(|id| !id.is_empty()))
-            .filter(|r| {
-                !r.work_stage
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("child/"))
-            })
+            .filter(|r| !is_child_row(r) || at_dispute(r))
             .collect();
         let Some(first) = on_brain.first() else {
             return Ok(());
@@ -9642,7 +9693,7 @@ impl Workflows {
                 // A run working on a step is settled by its next call; one waiting on the
                 // person makes no call until the person answers. A coding run waiting on its
                 // debug hand-off is settled with that hand-off, never here.
-                None if MissingWait::of(row).is_some() => missing.push(row),
+                None if !is_child_row(row) && MissingWait::of(row).is_some() => missing.push(row),
                 None => {}
             }
         }
@@ -9662,7 +9713,7 @@ impl Workflows {
         // server): end them there now.
         for a in &active {
             let stale = self.read(|c| store::by_remote(c, kind.as_str(), &a.remote_run_id))?;
-            if let Some(r) = stale.filter(|r| r.status != status::ACTIVE) {
+            if let Some(r) = stale.filter(|r| r.status != status::ACTIVE && !is_child_row(r)) {
                 if let Some(token) = r.bookmark_token.clone() {
                     self.devrun_after(After::CancelRemote(r.run_id, kind, r.engine, token));
                 }

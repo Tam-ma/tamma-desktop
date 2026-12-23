@@ -34,6 +34,9 @@ pub const NEW_TESTS_PASS_ON_BASE: &str = "new_tests_pass_on_base";
 
 /// The wait the Orchestrator settles a dispute at.
 pub const REASON_DISPUTED: &str = "refusal_disputed";
+
+/// The thread note of a [`REASON_DISPUTED`] wait: Tamma's own measurement did not lift it.
+pub const DISPUTED_NOTE: &str = "The agent disputed a refusal. Tamma measured it again and the refusal stands. The card says what was measured and how the work can go on.";
 /// The escalation of a dispute routed to the person.
 pub const REASON_UNSETTLED: &str = "refusal_unsettled";
 
@@ -172,6 +175,9 @@ pub enum NotTaken {
     NoNewEvidence,
     /// The `dispute` object is not the format.
     Malformed,
+    /// The step's own result is good (it changed the worktree and its floors refused nothing):
+    /// it is taken as it is, and the dispute is not needed.
+    NotNeeded,
 }
 
 impl NotTaken {
@@ -182,6 +188,7 @@ impl NotTaken {
             NotTaken::AlreadyDisputed => "already_disputed",
             NotTaken::NoNewEvidence => "no_new_evidence",
             NotTaken::Malformed => "malformed",
+            NotTaken::NotNeeded => "not_needed",
         }
     }
 }
@@ -458,9 +465,6 @@ impl ToolState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Measured {
     pub recheck: Recheck,
-    /// The disputing step changed the worktree: a clear re-check then shows a fix, not a wrong
-    /// refusal.
-    pub step_changed_worktree: bool,
     /// Checks of Tamma's own last verification that failed (lint left out): the tamma#873 list.
     pub failed_checks: Vec<String>,
     /// Checks and programs measured absent: exit 127, "command not found", or recorded as
@@ -517,7 +521,6 @@ pub fn verdict(m: &Measured) -> Verdict {
     match m.recheck {
         Recheck::Failed => Verdict::Inconclusive,
         Recheck::Refused(_) => Verdict::Upheld,
-        Recheck::Clear if m.step_changed_worktree => Verdict::Upheld,
         Recheck::Clear => Verdict::Lifted,
     }
 }
@@ -683,11 +686,32 @@ pub fn wait_choices(choices: &[Outcome]) -> Vec<crate::requirements::WaitChoice>
 pub struct Settle {
     pub refusal_id: String,
     pub dispute_id: String,
+    /// What the refusal was about ([`Raised::subject_sha256`]): a lift refunds the attempt
+    /// once per subject.
+    #[serde(default)]
+    pub subject_sha256: String,
     pub verdict: Verdict,
     pub choices: Vec<Outcome>,
     pub tests_edited: bool,
     /// The question the wait shows: what Tamma refused, what the agent says, what Tamma measured.
     pub card: String,
+}
+
+impl Settle {
+    /// Whether the Orchestrator, and after it the person, is asked to settle it: an upheld
+    /// refusal, or an inconclusive one that allows more than `refusal_agreed` and `unsettled`
+    /// (for example `tool_missing`). Otherwise an inconclusive refusal stands and nobody is
+    /// asked; a lifted one Tamma settles itself.
+    pub fn asks(&self) -> bool {
+        match self.verdict {
+            Verdict::Upheld => true,
+            Verdict::Lifted => false,
+            Verdict::Inconclusive => self
+                .choices
+                .iter()
+                .any(|o| !matches!(o, Outcome::RefusalAgreed | Outcome::Unsettled)),
+        }
+    }
 }
 
 /// Where an outcome goes, as the flow's `refusal_routes` names it.
@@ -833,15 +857,22 @@ pub fn file_fact(
             tool_state: None,
         };
     };
+    let expected = expected.map(str::to_ascii_lowercase);
+    let observed = file_sha256(path);
+    // `blob_equal` only when both hashes are there and equal (tamma#877 rule 2); a hash that
+    // is missing or different is no fact either way.
+    let code = if changed.iter().any(|c| c == reference) {
+        FactCode::BlobDiffers
+    } else if expected.is_some() && expected == observed {
+        FactCode::BlobEqual
+    } else {
+        FactCode::RefUnresolved
+    };
     Fact {
         kind: EvidenceKind::File,
-        code: if changed.iter().any(|c| c == reference) {
-            FactCode::BlobDiffers
-        } else {
-            FactCode::BlobEqual
-        },
-        expected_sha256: expected.map(str::to_ascii_lowercase),
-        observed_sha256: file_sha256(path),
+        code,
+        expected_sha256: expected,
+        observed_sha256: observed,
         tool_state: None,
     }
 }
@@ -912,6 +943,7 @@ pub mod events {
         json!({
             "refusalId": raised.refusal_id,
             "disputeId": v.dispute_id,
+            "stepSeq": raised.step_seq,
             "refusalCode": raised.code,
             "claimCode": dispute.claim_code,
             "evidenceCount": dispute.evidence.len(),
@@ -996,7 +1028,6 @@ mod tests {
     fn measured(recheck: Recheck) -> Measured {
         Measured {
             recheck,
-            step_changed_worktree: false,
             failed_checks: Vec::new(),
             absent: Vec::new(),
             denied: Vec::new(),
@@ -1036,15 +1067,36 @@ mod tests {
     }
 
     #[test]
-    fn refusal_wrong_needs_a_clear_recheck_of_content_the_step_did_not_change() {
+    fn refusal_wrong_needs_a_clear_recheck() {
         let lifted = allowed(&measured(Recheck::Clear), &[]);
         assert!(lifted.contains(&Outcome::RefusalWrong));
-        let mut fixed = measured(Recheck::Clear);
-        fixed.step_changed_worktree = true;
-        assert_eq!(verdict(&fixed), Verdict::Upheld);
-        assert!(!allowed(&fixed, &[]).contains(&Outcome::RefusalWrong));
         let held = measured(Recheck::Refused(vec!["test/a.test.js".into()]));
         assert!(!allowed(&held, &[]).contains(&Outcome::RefusalWrong));
+    }
+
+    /// tamma#877 rule 6, as the cell contract on #1146 has it: an inconclusive check asks
+    /// nobody unless it allows more than `refusal_agreed` and `unsettled`.
+    #[test]
+    fn only_an_upheld_refusal_or_an_inconclusive_one_with_a_real_choice_asks() {
+        let settle = |verdict, choices: Vec<Outcome>| Settle {
+            refusal_id: String::new(),
+            dispute_id: String::new(),
+            subject_sha256: String::new(),
+            verdict,
+            choices,
+            tests_edited: false,
+            card: String::new(),
+        };
+        let plain = vec![Outcome::RefusalAgreed, Outcome::Unsettled];
+        let tool = vec![
+            Outcome::RefusalAgreed,
+            Outcome::ToolMissing,
+            Outcome::Unsettled,
+        ];
+        assert!(settle(Verdict::Upheld, plain.clone()).asks());
+        assert!(!settle(Verdict::Inconclusive, plain.clone()).asks());
+        assert!(settle(Verdict::Inconclusive, tool).asks());
+        assert!(!settle(Verdict::Lifted, plain).asks());
     }
 
     #[test]
@@ -1072,7 +1124,6 @@ mod tests {
     #[test]
     fn real_bug_needs_a_measured_failed_check_with_the_tests_unedited() {
         let mut m = measured(Recheck::Clear);
-        m.step_changed_worktree = true;
         assert!(!allowed(&m, &[]).contains(&Outcome::RealBug));
         m.failed_checks = vec!["test".into()];
         assert!(allowed(&m, &[]).contains(&Outcome::RealBug));
@@ -1125,7 +1176,7 @@ mod tests {
     fn requirement_unclear_needs_a_matching_requirement_and_a_test_tamma_ran() {
         let m = measured(Recheck::Refused(vec!["test/a.test.js".into()]));
         let req = fact(EvidenceKind::Requirement, FactCode::DocHashMatch);
-        assert!(!allowed(&m, &[req.clone()]).contains(&Outcome::RequirementUnclear));
+        assert!(!allowed(&m, std::slice::from_ref(&req)).contains(&Outcome::RequirementUnclear));
         let absent = fact(EvidenceKind::Test, FactCode::TestAbsent);
         assert!(!allowed(&m, &[req.clone(), absent]).contains(&Outcome::RequirementUnclear));
         let ran = fact(EvidenceKind::Test, FactCode::TestPassed);
@@ -1136,7 +1187,7 @@ mod tests {
     fn design_change_needs_the_design_and_a_measured_failure() {
         let design = fact(EvidenceKind::Design, FactCode::DocHashMatch);
         let mut m = measured(Recheck::Refused(vec!["test/a.test.js".into()]));
-        assert!(!allowed(&m, &[design.clone()]).contains(&Outcome::DesignChange));
+        assert!(!allowed(&m, std::slice::from_ref(&design)).contains(&Outcome::DesignChange));
         m.failed_checks = vec!["build".into()];
         assert!(allowed(&m, &[design]).contains(&Outcome::DesignChange));
         let mismatch = fact(EvidenceKind::Design, FactCode::DocHashMismatch);
@@ -1329,6 +1380,32 @@ mod tests {
             assert!(resolve_file(&wt, Some(&run), "link.txt").is_none());
             assert!(resolve_file(&wt, Some(&run), "up/outside.txt").is_none());
         }
+    }
+
+    /// tamma#877 rule 2: `blob_equal` counts only when both hashes are there and equal. A
+    /// missing or different hash is no fact either way; a re-check that found the file changed
+    /// says `blob_differs` whatever the hashes say.
+    #[test]
+    fn blob_equal_needs_both_hashes_and_equal_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.test.js");
+        std::fs::write(&file, "test('a', () => {});\n").unwrap();
+        let sha = file_sha256(&file).unwrap();
+        let code = |changed: &[String], expected: Option<&str>| {
+            file_fact(Some(&file), changed, "test/a.test.js", expected).code
+        };
+        assert_eq!(code(&[], Some(&sha)), FactCode::BlobEqual);
+        assert_eq!(
+            code(&[], Some(&sha.to_ascii_uppercase())),
+            FactCode::BlobEqual
+        );
+        assert_eq!(code(&[], None), FactCode::RefUnresolved);
+        assert_eq!(code(&[], Some(&"0".repeat(64))), FactCode::RefUnresolved);
+        let changed = vec!["test/a.test.js".to_owned()];
+        assert_eq!(code(&changed, Some(&sha)), FactCode::BlobDiffers);
+        let gone = dir.path().join("gone.test.js");
+        let f = file_fact(Some(&gone), &[], "test/gone.test.js", Some(&sha));
+        assert_eq!((f.code, f.observed_sha256), (FactCode::RefUnresolved, None));
     }
 
     #[test]

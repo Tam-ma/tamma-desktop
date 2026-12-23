@@ -2492,6 +2492,18 @@ fn spawn_child(
     remote: &str,
     inject: Inject,
 ) -> tamma_workflows::Result<(String, String)> {
+    spawn_child_for(f, wf, brain, remote, inject, "wf-none")
+}
+
+/// [`spawn_child`] for the issue cycle of work run `work`.
+fn spawn_child_for(
+    f: &Fx,
+    wf: &Workflows,
+    brain: &FakeBrain,
+    remote: &str,
+    inject: Inject,
+    work: &str,
+) -> tamma_workflows::Result<(String, String)> {
     use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
     script_coding_design_red(&f.agent);
     let ctx = tamma_workflows::requirements::RunContext {
@@ -2513,9 +2525,11 @@ fn spawn_child(
         panic!("not a step");
     };
     *brain.inject.lock().unwrap() = Some(inject);
+    let mut start = start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    start.work_workflow_id = work.into();
     wf.devrun_run_child(
         DevChild {
-            start: start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()])),
+            start,
             remote_run_id: remote.into(),
             token: spawned.token,
             stage_id,
@@ -2624,6 +2638,207 @@ fn a_cancel_answer_that_is_not_an_end_keeps_the_token_for_the_next_resume() {
     wf.devruns_resume(json!({"project_id": "proj"})).unwrap();
     assert_eq!(brains[1].cancels.lock().unwrap().len(), 2);
     assert_eq!(wf.remote_cancels_in_flight(), 0);
+}
+
+/// A wait on a spawned coding child's first step, with `reason` as its code.
+fn child_wait(reason: &str) -> tamma_workflows::devruns::DevDecision {
+    use tamma_workflows::devruns::refusal::{wait_choices, Outcome};
+    tamma_workflows::devruns::DevDecision::Await(tamma_workflows::requirements::ReqWait {
+        wait_id: format!("wait-{reason}-1"),
+        stage_id: "design".into(),
+        kind: "escalation".into(),
+        reason_code: Some(reason.into()),
+        question: "q".into(),
+        // The cell marks what the Orchestrator may answer: here, that the refusal stands.
+        options: wait_choices(&[Outcome::RefusalAgreed, Outcome::RealBug])
+            .into_iter()
+            .map(|o| {
+                let marked = o.id == tamma_workflows::devruns::refusal::CHOICE_REFUSAL_AGREED;
+                o.for_orchestrator(marked)
+            })
+            .collect(),
+        questions: Vec::new(),
+        action_key: None,
+        assumed: false,
+        assumption_reason: None,
+        expires_at_ms: None,
+    })
+}
+
+/// #1146: a child at a disputed refusal waits for its answer (shown like a root run's wait)
+/// and goes on from it; at any other wait it stops as before and its cycle escalates.
+#[test]
+fn a_coding_child_waits_only_at_a_disputed_refusal() {
+    use tamma_workflows::devruns::refusal::{CHOICE_REFUSAL_AGREED, REASON_DISPUTED};
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let b = &brains[1];
+
+    let err = spawn_child(
+        &f,
+        &wf,
+        b,
+        "run-1-coding-2",
+        Inject::decide(child_wait("needs_input")),
+    )
+    .unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.CHILD.STOPPED"));
+
+    b.respond_with.lock().unwrap().push(halt());
+    std::thread::scope(|s| {
+        let driver = s.spawn(|| {
+            spawn_child(
+                &f,
+                &wf,
+                b,
+                "run-1-coding-3",
+                Inject::decide(child_wait(REASON_DISPUTED)),
+            )
+        });
+        let run = child_at_dispute(&wf, "run-1-coding-3");
+        assert_eq!(run["status"], "active");
+        assert!(
+            !driver.is_finished(),
+            "the child stopped at its disputed refusal"
+        );
+        wf.devruns_respond(
+            json!({"run_id": run["run_id"], "wait_id": run["wait"]["wait_id"], "choice": CHOICE_REFUSAL_AGREED}),
+            "local:test",
+        )
+        .unwrap();
+        let (status, _) = driver.join().unwrap().unwrap();
+        assert_eq!(status, "halted");
+    });
+    let answered: Vec<Value> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v["choice"] == CHOICE_REFUSAL_AGREED)
+        .collect();
+    assert_eq!(answered.len(), 1, "{answered:?}");
+}
+
+/// The spawned child `remote` once it waits at a disputed refusal.
+fn child_at_dispute(wf: &Workflows, remote: &str) -> Value {
+    use tamma_workflows::devruns::refusal::REASON_DISPUTED;
+    let deadline = std::time::Instant::now() + GATE_WAIT;
+    loop {
+        let run = devruns(wf)
+            .into_iter()
+            .find(|r| r["remote_run_id"] == remote);
+        if let Some(r) = run.filter(|r| r["wait"]["reason_code"] == REASON_DISPUTED) {
+            return r;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{remote} never waited"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// #1146: what the `refusal_dispute` capability promises. A child's disputed refusal reaches
+/// the person (a card and a note in the work run's thread) when no Orchestrator runs the work,
+/// and is held for the Orchestrator when one does. Both answers take the same path: the child
+/// goes on, and the cell gets the answer once, marked with who gave it.
+#[test]
+fn a_coding_childs_disputed_refusal_reaches_the_person_or_the_orchestrator() {
+    use tamma_workflows::devruns::refusal::{
+        CHOICE_REFUSAL_AGREED, DISPUTED_NOTE, REASON_DISPUTED,
+    };
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let _woken = recording_waker(&wf);
+    let b = &brains[1];
+    let work = orchestrators_run(&f, &wf);
+    for (remote, work_id, by) in [
+        ("run-1-coding-2", "wf-none", "person"),
+        ("run-1-coding-3", work.as_str(), "orchestrator"),
+    ] {
+        b.respond_with.lock().unwrap().push(halt());
+        let wakes = ask_wakes(&f).len();
+        std::thread::scope(|s| {
+            let driver = s.spawn(|| {
+                let wait = Inject::decide(child_wait(REASON_DISPUTED));
+                spawn_child_for(&f, &wf, b, remote, wait, work_id)
+            });
+            let run = child_at_dispute(&wf, remote);
+            assert_eq!(run["status"], "active");
+            if by == "person" {
+                assert_eq!(run["waiting_for_you"], true, "{run}");
+                assert!(run["held_for"].is_null(), "{run}");
+                assert_eq!(ask_wakes(&f).len(), wakes, "no Orchestrator was asked");
+                let noted = f.h.events_of("ORC.MESSAGE.APPENDED").iter().any(|e| {
+                    e["kind"] == "devrun"
+                        && e["runId"] == run["run_id"]
+                        && e["text"]
+                            .as_str()
+                            .is_some_and(|t| t.contains(DISPUTED_NOTE))
+                });
+                assert!(noted, "no note in the work run's thread");
+                assert!(
+                    !driver.is_finished(),
+                    "the child stopped at its disputed refusal"
+                );
+                wf.devruns_respond(
+                    json!({"run_id": run["run_id"], "wait_id": run["wait"]["wait_id"], "choice": CHOICE_REFUSAL_AGREED}),
+                    "local:test",
+                )
+                .unwrap();
+            } else {
+                assert_eq!(run["waiting_for_you"], false, "{run}");
+                let all = ask_wakes(&f);
+                assert_eq!(all.len(), wakes + 1, "the Orchestrator was not asked");
+                let (message_id, body) = all.last().unwrap().clone();
+                assert_eq!(body["workflow_id"], work.as_str(), "{body}");
+                assert_eq!(body["ask"]["reason_code"], REASON_DISPUTED, "{body}");
+                assert!(
+                    !driver.is_finished(),
+                    "the child stopped at its disputed refusal"
+                );
+                orc_says(
+                    &f,
+                    "Answering the coding step.",
+                    vec![call(
+                        "workflow.answer",
+                        json!({"workflow_id": work, "choice": CHOICE_REFUSAL_AGREED}),
+                    )],
+                );
+                orc_says(&f, "The refusal stands.", vec![]);
+                let out = wf.orc_wake("proj", &message_id).unwrap();
+                assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+                assert_eq!(out["tool_results"][0]["result"]["answered_by"], by, "{out}");
+            }
+            let (status, _) = driver.join().unwrap().unwrap();
+            assert_eq!(status, "halted");
+        });
+        let r = child_run(&wf, remote);
+        assert_eq!(r["answered_by"], by, "{r}");
+        let answered: Vec<Value> =
+            f.h.events_of("DEVRUN.RUN.ANSWERED")
+                .into_iter()
+                .filter(|e| e["runId"] == r["run_id"])
+                .collect();
+        assert_eq!(answered.len(), 1, "{answered:?}");
+        assert_eq!(answered[0]["answeredBy"], by);
+        assert_eq!(answered[0]["choice"], CHOICE_REFUSAL_AGREED);
+    }
+    let to_cell: Vec<Value> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v["choice"] == CHOICE_REFUSAL_AGREED)
+        .collect();
+    let by: Vec<&Value> = to_cell.iter().map(|v| &v["answered_by"]).collect();
+    assert_eq!(
+        by,
+        [&json!("person"), &json!("orchestrator")],
+        "{to_cell:?}"
+    );
 }
 
 #[test]
@@ -5119,7 +5334,11 @@ fn a_program_that_cannot_be_installed_is_asked_about_once() {
         tamma_workflows::devruns::missing_tool::MISSING_TOOL,
         "asked at the first block: {r}"
     );
-    assert_eq!(wait_options(&r), ["proceed", "more_info", "abort"]);
+    // Install comes first: the run never stops at a recommendation.
+    assert_eq!(
+        wait_options(&r),
+        ["install", "proceed", "more_info", "abort"]
+    );
     let question = r["wait"]["question"].as_str().unwrap();
     assert!(
         question.contains("needs wrangler")

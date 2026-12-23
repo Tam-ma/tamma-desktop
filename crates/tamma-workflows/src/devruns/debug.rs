@@ -738,7 +738,7 @@ impl State {
                 // The next attempt installs it, as a normal action under the run's levels.
                 missing_tool::CHOICE_INSTALL => {
                     let tool = next.tools.last_asked().unwrap_or_default().to_owned();
-                    next.guidance = Some(missing_tool::install_note(&tool, None));
+                    next.guidance = Some(missing_tool::install_note(&tool));
                 }
                 CHOICE_MORE_INFO => next.guidance = guidance,
                 _ => return next.terminal(HALT, "stopped", "Stopped by the person."),

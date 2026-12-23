@@ -69,7 +69,7 @@ const FEATURES: &[(&str, u32)] = &[
     ("field:deliverable", 2),
     ("field:needs_project_folder", 2),
     ("field:bounds", 3),
-    ("field:refusal_routes", 4),
+    ("field:refusal_routes", 5),
     ("field:stage.when", 3),
     ("field:stage.on", 3),
     ("trigger_option:each_start_runs", 2),

@@ -31,9 +31,9 @@ fn flow(routes: Option<Value>) -> Value {
     let mut doc = json!({
         "id": "adl.coding",
         "version": "2.1.0",
-        "requires": { "engine": ">=4" },
+        "requires": { "engine": ">=5" },
         "title": "Coding flow with refusal routes",
-        "description": "Synthetic engine-4 coding flow for refusal tests.",
+        "description": "Synthetic engine-5 coding flow for refusal tests.",
         "bounds": { "max_steps": 12, "max_rounds": 4, "max_review_rounds": 2 },
         "triggers": { "coding-task": { "each_start_runs": true } },
         "stages": [
@@ -91,6 +91,7 @@ fn settle(verdict: Verdict, choices: Vec<Outcome>, tests_edited: bool) -> Settle
     Settle {
         refusal_id: "rf-0123456789abcdef".into(),
         dispute_id: "dp-0123456789abcdef".into(),
+        subject_sha256: "subject".into(),
         verdict,
         choices,
         tests_edited,
@@ -245,8 +246,183 @@ fn each_outcome_goes_where_the_flow_routes_it() {
     assert_eq!(execute_stage(&back).0, "build");
 }
 
+/// A backend on `flow`'s build stage with no `needs_revision` target of its own, so its
+/// attempts are counted against `max_attempts`, and both settled outcomes going back to it.
+fn counting_backend(max_attempts: u32) -> (DeclarativeFlowBackend, DevAdvance) {
+    let mut doc = flow(Some(json!({
+        "refusal_wrong": "same_stage",
+        "refusal_agreed": "same_stage"
+    })));
+    let build = &mut doc["stages"][0];
+    build["on"]
+        .as_object_mut()
+        .unwrap()
+        .remove("needs_revision");
+    build["max_attempts"] = json!(max_attempts);
+    let loaded = load(&doc);
+    let backend = DeclarativeFlowBackend::new(
+        loaded.flow("adl.coding").unwrap().clone(),
+        Kind::Coding,
+        300,
+    );
+    let ctx = RunContext {
+        device_id: "dev-1".into(),
+        project_id: Some("proj-1".into()),
+        thread_id: "thr-1".into(),
+        request_id: None,
+        origin: "chat".into(),
+    };
+    let first = backend
+        .start("run-1", &ctx, &StartSpec::default(), 1_000)
+        .unwrap();
+    (backend, first)
+}
+
+/// The disputing step's receipt, with Tamma's verdict on a refusal of `subject`.
+fn disputed(verdict: Verdict, subject: &str, choices: Vec<Outcome>) -> StepReceipt {
+    let mut r = StepReceipt::with_status(tamma_workflows::devruns::receipt::Status::Blocked);
+    let mut s = settle(verdict, choices, false);
+    s.subject_sha256 = subject.into();
+    r.refusal = Some(s);
+    r
+}
+
+fn plain() -> Vec<Outcome> {
+    vec![Outcome::RefusalAgreed, Outcome::Unsettled]
+}
+
+/// A step Tamma refused (the floors' `needs_revision`): it spends an attempt.
+fn refused() -> StepReceipt {
+    StepReceipt::with_status(tamma_workflows::devruns::receipt::Status::NeedsRevision)
+}
+
+/// The reason of a wait, or `None` for a step.
+fn wait_reason(a: &DevAdvance) -> Option<String> {
+    match &a.decision {
+        DevDecision::Await(w) => w.reason_code.clone(),
+        DevDecision::Execute { .. } => None,
+        other => panic!("expected a step or a wait, got {other:?}"),
+    }
+}
+
+/// Feeds `receipts` to the build stage one after another; returns the last answer.
+fn feed(
+    backend: &DeclarativeFlowBackend,
+    first: &DevAdvance,
+    receipts: &[StepReceipt],
+) -> DevAdvance {
+    let mut at = first.clone();
+    for (n, r) in receipts.iter().enumerate() {
+        let (stage, seq, _) = execute_stage(&at);
+        assert_eq!(stage, "build", "receipt {n}");
+        at = backend
+            .next_step(&at.token, seq, "build", r, 2_000 + n as i64)
+            .unwrap();
+        assert_eq!(wait_reason(&at), None, "receipt {n} asked someone");
+    }
+    at
+}
+
+fn escalated(a: &DevAdvance) -> bool {
+    wait_reason(a).as_deref() == Some(tamma_workflows::devruns::flow_backend::REASON_FLOW_ESCALATED)
+}
+
+/// tamma#877 rule 6, with #1146's cell contract: a dispute Tamma's check could not settle asks
+/// nobody unless it allows a real choice. The refusal stands and the stage runs again as a
+/// normal retry; the taken dispute spends no attempt, and only the refusals' own attempts run
+/// out to the usual escalation.
 #[test]
-fn refusal_routes_need_engine_4_and_a_real_stage() {
+fn an_inconclusive_dispute_asks_nobody_unless_it_allows_a_real_choice() {
+    let (backend, first) = counting_backend(2);
+    let inconclusive = || disputed(Verdict::Inconclusive, "s1", plain());
+    let at = feed(
+        &backend,
+        &first,
+        &[refused(), inconclusive(), inconclusive()],
+    );
+    let (_, seq, _) = execute_stage(&at);
+    let out = backend
+        .next_step(&at.token, seq, "build", &refused(), 9_000)
+        .unwrap();
+    assert!(
+        escalated(&out),
+        "the second refusal is the stage's last attempt"
+    );
+
+    let (backend, first) = counting_backend(2);
+    let (_, seq, _) = execute_stage(&first);
+    let tool = disputed(
+        Verdict::Inconclusive,
+        "s1",
+        vec![
+            Outcome::RefusalAgreed,
+            Outcome::ToolMissing,
+            Outcome::Unsettled,
+        ],
+    );
+    let a = backend
+        .next_step(&first.token, seq, "build", &tool, 2_000)
+        .unwrap();
+    assert_eq!(wait_reason(&a).as_deref(), Some(REASON_DISPUTED));
+}
+
+/// tamma#877 rule 7, with #1146's cell contract: a lifted refusal refunds the attempt it
+/// spent, once per subject and at most as often as the stage has attempts (`max_attempts`
+/// from the flow). After that a lift still corrects the result, but the attempt stays spent.
+#[test]
+fn a_lift_refunds_once_per_subject_up_to_the_stages_attempts() {
+    let lift = |subject: &str| disputed(Verdict::Lifted, subject, plain());
+    // The same subject lifted twice refunds once.
+    let (backend, first) = counting_backend(2);
+    let at = feed(
+        &backend,
+        &first,
+        &[refused(), lift("s1"), refused(), lift("s1")],
+    );
+    let (_, seq, _) = execute_stage(&at);
+    assert!(escalated(
+        &backend
+            .next_step(&at.token, seq, "build", &refused(), 9_000)
+            .unwrap()
+    ));
+
+    // Two subjects refund two attempts; a third is past the stage's two.
+    let (backend, first) = counting_backend(2);
+    let at = feed(
+        &backend,
+        &first,
+        &[
+            refused(),
+            lift("a"),
+            refused(),
+            lift("b"),
+            refused(),
+            lift("c"),
+        ],
+    );
+    let (_, seq, _) = execute_stage(&at);
+    assert!(escalated(
+        &backend
+            .next_step(&at.token, seq, "build", &refused(), 9_000)
+            .unwrap()
+    ));
+
+    // Without the cap, the same receipts leave one attempt: no escalation yet.
+    let (backend, first) = counting_backend(2);
+    let at = feed(
+        &backend,
+        &first,
+        &[refused(), lift("a"), refused(), lift("b")],
+    );
+    let (_, seq, _) = execute_stage(&at);
+    let a = backend
+        .next_step(&at.token, seq, "build", &refused(), 9_000)
+        .unwrap();
+    assert_eq!(execute_stage(&a).0, "build", "the refunds left an attempt");
+}
+
+#[test]
+fn refusal_routes_need_engine_5_and_a_real_stage() {
     let good = flow(Some(
         json!({ "refusal_agreed": "same_stage", "tests_change": "tests_review" }),
     ));
@@ -254,7 +430,7 @@ fn refusal_routes_need_engine_4_and_a_real_stage() {
     assert!(reading.problems.is_empty(), "{:?}", reading.problems);
 
     let mut too_low = good.clone();
-    too_low["requires"]["engine"] = json!(">=3");
+    too_low["requires"]["engine"] = json!(">=4");
     let reading = flow_tooling::read_definition(&too_low, &flow_tooling::features());
     assert!(
         reading.problems.iter().any(|p| p.code == "engine_too_low"),
@@ -625,6 +801,11 @@ fn a_refusal_the_measurement_contradicts_is_lifted_by_tamma_as_a_fault() {
     let verified = payloads(&events, rf_events::VERIFIED);
     assert_eq!(verified.len(), 1);
     assert_eq!(verified[0]["verdict"], "lifted");
+    // tamma#877 rule 4: the measurement that lifts it is newer than the refusal.
+    let refused_at = payloads(&events, rf_events::DISPUTED)[0]["stepSeq"]
+        .as_u64()
+        .unwrap();
+    assert!(verified[0]["measuredSeq"].as_u64().unwrap() > refused_at);
     assert_eq!(payloads(&events, rf_events::FAULT).len(), 1);
     let settled = payloads(&events, rf_events::SETTLED);
     assert_eq!(settled.len(), 1);

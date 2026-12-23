@@ -58,6 +58,10 @@ pub struct DeclarativeState {
     /// A dispute waiting for the Orchestrator to settle it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_refusal: Option<Settle>,
+    /// Per stage: the subjects whose lifted refusal refunded an attempt (once each, and at
+    /// most the stage's own attempt count).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub refunded: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +77,16 @@ impl DeclarativeFlowBackend {
             flow,
             kind,
             wait_secs,
+        }
+    }
+
+    /// A stage's own attempt count: its `max_attempts` from the flow, under the ceiling.
+    fn attempts_of(stage: &StageDef) -> u32 {
+        match stage {
+            StageDef::Model { max_attempts, .. } => {
+                max_attempts.unwrap_or(3).min(FLOW_BOUNDS_CEILINGS.3)
+            }
+            _ => 3,
         }
     }
 
@@ -334,6 +348,7 @@ impl DevBackend for DeclarativeFlowBackend {
             extra_rounds: 0,
             extra_review_rounds: 0,
             pending_refusal: None,
+            refunded: BTreeMap::new(),
         };
         let Some(first) = self.next_matching_stage(0, &state) else {
             return Err(WorkflowError::invalid(format!(
@@ -411,22 +426,36 @@ impl DevBackend for DeclarativeFlowBackend {
             _ => {}
         }
 
-        // A dispute Tamma checked: its measurements lifted the refusal, or the Orchestrator
-        // settles what they leave open. Neither spends an attempt.
-        if let Some(settle) = receipt.refusal.clone() {
-            if settle.verdict == refusal::Verdict::Lifted {
-                return self.refusal_route(state, Outcome::RefusalWrong, &settle, None, now_ms);
-            }
-            return self.refusal_wait(state, settle, now_ms);
-        }
-
-        let (on_map, max_attempts) = match current {
-            StageDef::Model {
-                on, max_attempts, ..
-            } => (on, max_attempts.unwrap_or(3).min(FLOW_BOUNDS_CEILINGS.3)),
-            StageDef::Action { on, .. } => (on, 3),
+        let max_attempts = Self::attempts_of(current);
+        let on_map = match current {
+            StageDef::Model { on, .. } | StageDef::Action { on, .. } => on,
             _ => unreachable!(),
         };
+
+        // A dispute Tamma checked spends no attempt. Lifted, Tamma settles it and the attempt
+        // the refusal spent is refunded: once per subject, and at most as often as the stage
+        // has attempts (after that a lift still corrects the result, the attempt stays spent).
+        // Upheld, or inconclusive with a real choice, the Orchestrator settles it. Otherwise
+        // the refusal stands, nobody is asked, and the stage runs again as a normal retry.
+        if let Some(settle) = receipt.refusal.clone() {
+            let stage = current.id().to_owned();
+            if settle.verdict == refusal::Verdict::Lifted {
+                let refunded = state.refunded.entry(stage.clone()).or_default();
+                if !refunded.contains(&settle.subject_sha256)
+                    && refunded.len() < max_attempts as usize
+                {
+                    refunded.push(settle.subject_sha256.clone());
+                    if let Some(count) = state.stage_attempts.get_mut(&stage) {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+                return self.refusal_route(state, Outcome::RefusalWrong, &settle, None, now_ms);
+            }
+            if settle.asks() {
+                return self.refusal_wait(state, settle, now_ms);
+            }
+            return self.advance_to(state, &stage, &stage, now_ms);
+        }
 
         let explicit_target = on_map
             .get(outcome)
