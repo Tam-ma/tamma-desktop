@@ -990,6 +990,16 @@ fn min_desktop_picks_newest_fitting_version_and_falls_back_to_active() {
     store69.take_index(&p.index(), None).unwrap();
     let chosen69 = fetch(&store69, &p);
     assert_eq!(versions(&chosen69), vec![format!("{ONE}@1.0.0")]);
+    // The versions passed over were for a newer app: not ones this app should have run.
+    let newer: Vec<_> = chosen69
+        .skipped
+        .iter()
+        .map(|s| (s.version.to_string(), s.for_newer_app))
+        .collect();
+    assert_eq!(
+        newer,
+        [("2.1.0".to_owned(), true), ("2.0.0".to_owned(), true)]
+    );
 
     // 0.1.70: 2.0.0 fits, 2.1.0 does not, 3.0.0 has no min_desktop and isn't active -> 2.0.0
     let root70 = tempfile::tempdir().unwrap();
@@ -1026,7 +1036,8 @@ fn malformed_min_desktop_is_skipped_and_falls_back_to_active() {
     assert!(
         chosen.skipped.iter().any(|s| s.id == ONE
             && s.version.to_string() == "2.0.0"
-            && s.reason.contains("min_desktop")),
+            && s.reason.contains("min_desktop")
+            && !s.for_newer_app),
         "{:?}",
         chosen.skipped
     );

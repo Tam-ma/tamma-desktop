@@ -66,6 +66,17 @@ impl FlowStoreConfig {
     }
 }
 
+/// What a daemon with `config` saved under `root` (`TAMMA_HOME/flows`), read as the daemon
+/// reads it, and the channel it is for. No network, and nothing is written.
+pub fn open_saved(
+    config: &FlowStoreConfig,
+    root: &std::path::Path,
+) -> Result<(FlowStore, &'static str), &'static str> {
+    let (source, channel) = Source::parse(&config.address)?;
+    let store = FlowStore::open(root, &source.name(), channel, config.keys.clone());
+    Ok((store, channel))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Source {
     Web(url::Url),

@@ -262,12 +262,22 @@ impl DaemonConfig {
     }
 
     pub fn new(state_root: StateRoot) -> Self {
+        // A test binary never reaches the real keychain: its secrets stay in memory.
+        Self::for_harness(state_root, tamma_core::os_keychain::is_test_harness())
+    }
+
+    /// A daemon on a throwaway home that reaches nothing of this computer's own, as a test
+    /// binary's does: secrets stay in memory (no keychain, no 1Password), no flow store, and no
+    /// machine-load gate. `tammad store-smoke` runs the shipped binary this way.
+    pub fn hermetic(state_root: StateRoot) -> Self {
+        Self::for_harness(state_root, true)
+    }
+
+    fn for_harness(state_root: StateRoot, test_harness: bool) -> Self {
         let mut connectors = tamma_connectors::ConnectorsConfig::for_state_root(&state_root);
         if std::env::var("TAMMA_CONNECTORS_OFFLINE").as_deref() != Ok("1") {
             connectors.transport = Arc::new(tamma_connectors::http::HttpsTransport::default());
         }
-        // A test binary never reaches the real keychain: its secrets stay in memory.
-        let test_harness = tamma_core::os_keychain::is_test_harness();
         // Secret providers (this computer's keychain through `os_store`, and 1Password), shared
         // by connector credentials, the Fast-decisions key, account keys and secret requests.
         let secrets = Arc::new(crate::secret_providers::registry(

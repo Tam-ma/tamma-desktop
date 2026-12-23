@@ -1,0 +1,105 @@
+name: Live store smoke
+
+# Runs the shipped `tammad store-smoke` against the live flow store (flows.tamma.dev,
+# production): every prompt and flow meant for this version must be taken, and a planning run's
+# first prompted turn must get the store's prompt. v0.1.70 refused all of the store's prompts
+# and nothing before the release had started the app against the store.
+#
+# - Called by release.yml with the packaged `tammad` of that release (`release-artifacts`), and
+#   `publish-release` waits for it.
+# - Daily and by hand, it builds `tammad` from the ref it runs on (main on the schedule), so a
+#   store change that breaks this app is caught without a release.
+#
+# Store-side, Tam-ma/flows runs the latest released `tammad store-smoke` against staging before
+# promoting to production (TAMMA_FLOWS_URL names staging there; this file never sets it).
+
+on:
+  workflow_call:
+    inputs:
+      release-artifacts:
+        description: "Use the caller's packaged cli-<platform> archives instead of building"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  smoke:
+    name: Live store smoke (${{ matrix.platform }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            os: macos-latest
+          - platform: linux-x64
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        if: ${{ !inputs.release-artifacts }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !inputs.release-artifacts }}
+
+      - name: Build tammad
+        if: ${{ !inputs.release-artifacts }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p tammad
+          echo "TAMMAD_BIN=$PWD/target/release/tammad" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.release-artifacts }}
+        with:
+          name: cli-${{ matrix.platform }}
+          path: cli
+
+      - name: Unpack the packaged tammad
+        if: ${{ inputs.release-artifacts }}
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mkdir -p cli/bin
+          tar -C cli/bin -xzf "cli/tamma-cli-${PLATFORM}.tar.gz"
+          echo "TAMMAD_BIN=$PWD/cli/bin/tammad" >> "$GITHUB_ENV"
+
+      # A new home made now; the built-in store address and keys (no TAMMA_FLOWS_URL). Only
+      # variable names are printed: CI logs are public.
+      - name: Run tammad store-smoke
+        run: |
+          set -euo pipefail
+          unset TAMMA_FLOWS_URL
+          TAMMA_HOME="$(mktemp -d)"
+          export TAMMA_HOME
+          echo "SMOKE_HOME=$TAMMA_HOME" >> "$GITHUB_ENV"
+          mkdir -p smoke-log
+          "$TAMMAD_BIN" --version
+          "$TAMMAD_BIN" store-smoke --turn-timeout 120 2>&1 | tee smoke-log/store-smoke.txt
+
+      - name: Collect the daemon log
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p smoke-log
+          if [ -n "${SMOKE_HOME:-}" ] && [ -d "$SMOKE_HOME/logs" ]; then
+            cp -R "$SMOKE_HOME/logs" smoke-log/daemon-logs
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-store-smoke-${{ matrix.platform }}
+          path: smoke-log
+          if-no-files-found: warn
+          retention-days: 14
