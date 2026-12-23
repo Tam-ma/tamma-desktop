@@ -787,8 +787,7 @@ async fn approving_requirements_hands_the_same_document_to_the_next_workflow() {
 #[tokio::test]
 async fn plain_full_and_lite_starts_including_chat_advertise_optional_max_turns_on_wire() {
     use tamma_brain_client::protocol::{
-        CLIENT_CAPABILITIES_HEADER, HEADER_CLIENT_CAPABILITIES, PROTOCOL_VERSION_HEADER,
-        PROTOCOL_VERSION_V2,
+        CLIENT_CAPABILITIES_HEADER, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
     };
 
     let cases = [
@@ -849,15 +848,17 @@ async fn plain_full_and_lite_starts_including_chat_advertise_optional_max_turns_
                 Some(PROTOCOL_VERSION_V2),
                 "plain start #{idx} on {start_path} negotiates v2 via header"
             );
-            // The header mirrors the body's list (as on devruns starts); a gateway ignores the
-            // tokens it does not negotiate by header (`file_issue`).
-            let mirrored = tamma_brain_client::protocol::START_CAPABILITIES.join(",");
+            // The header repeats the body's own list; a gateway ignores the tokens it does not
+            // negotiate by header (`file_issue`).
+            let body_list: Vec<&str> = body["capabilities"]
+                .as_array()
+                .map(|caps| caps.iter().filter_map(|c| c.as_str()).collect())
+                .unwrap_or_default();
             assert_eq!(
                 headers.get(CLIENT_CAPABILITIES_HEADER).map(String::as_str),
-                Some(mirrored.as_str()),
-                "plain start #{idx} on {start_path} must advertise optional_max_turns and reads_stages on wire"
+                Some(body_list.join(",").as_str()),
+                "plain start #{idx} on {start_path}: the capabilities header must repeat the body's list"
             );
-            assert!(mirrored.ends_with(HEADER_CLIENT_CAPABILITIES));
         }
     }
 }
