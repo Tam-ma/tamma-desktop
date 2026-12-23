@@ -135,6 +135,8 @@ fn checks(stage: &str) -> Value {
 /// What a one-session run did after its session wrote `files`.
 struct Ran {
     h: Harness,
+    id: String,
+    base_oid: String,
     repo: std::path::PathBuf,
     status: Option<String>,
     run: Value,
@@ -192,7 +194,7 @@ fn one_session(files: &[(&str, &str)]) -> Ran {
             request_id: None,
             test_command: Some(vec!["npm".into(), "test".into()]),
             lint_command: None,
-            base_oid: Some(base_oid),
+            base_oid: Some(base_oid.clone()),
             single_session: true,
             direct_fix_reason: None,
         })
@@ -207,6 +209,8 @@ fn one_session(files: &[(&str, &str)]) -> Ran {
         .count();
     Ran {
         h,
+        id,
+        base_oid,
         repo,
         status,
         run,
@@ -258,6 +262,48 @@ fn a_session_that_rewrites_the_guarded_data_file_is_refused_as_red_tests_edited(
     );
     assert_ne!(r.status.as_deref(), Some("completed"));
     assert!(r.sessions >= 2, "the session runs again");
+    red_first_and_refused_files_after(&facts_of(&r.h, &r.id), &r.repo, &r.base_oid);
+}
+
+/// The run's facts as Tamma stored them.
+fn facts_of(h: &Harness, id: &str) -> Value {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let text: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The blob `snapshot` keeps for `path`, if it keeps one.
+fn blob_in(snapshot: &Value, path: &str) -> Option<String> {
+    snapshot["files"]
+        .as_array()?
+        .iter()
+        .find(|f| f[0] == path)
+        .and_then(|f| f[1].as_str())
+        .map(str::to_owned)
+}
+
+/// What the benchmark kit reads: red's record is the first snapshot, and the data file as the
+/// refused (or rejected) attempt left it is in a later one.
+fn red_first_and_refused_files_after(facts: &Value, repo: &Path, base_oid: &str) {
+    let snaps = facts["red_snapshots"].as_array().expect("snapshots kept");
+    assert!(snaps.len() >= 2, "red's record and the refused files");
+    assert_eq!(
+        snaps[0]["sha256"], facts["red_tests_sha256"],
+        "red's record is the first snapshot"
+    );
+    let base_blob = git(repo, &["rev-parse", &format!("{base_oid}:{DATA_FILE}")]);
+    assert!(
+        snaps[1..]
+            .iter()
+            .any(|s| blob_in(s, DATA_FILE).is_some_and(|b| b != base_blob)),
+        "the data file as the attempt changed it is kept after red's record"
+    );
 }
 
 /// Two sessions: green changes the tracked data file with a reason, base verification confirms
@@ -277,6 +323,7 @@ fn a_tracked_helper_edit_green_reverts_leaves_red_s_guarded_files() {
     std::fs::create_dir_all(repo.join("src")).unwrap();
     std::fs::write(repo.join(SOURCE_FILE), SOURCE).unwrap();
     commit_all(&repo, "base");
+    let base_oid = git(&repo, &["rev-parse", "HEAD"]);
 
     let agent = ScriptedDevAgent::new();
     let runner = Arc::new(QueueRunner::default());
@@ -397,4 +444,5 @@ fn a_tracked_helper_edit_green_reverts_leaves_red_s_guarded_files() {
         Some("completed"),
         "the green that reverted the data file goes on"
     );
+    red_first_and_refused_files_after(&facts_of(&h, &id), &repo, &base_oid);
 }

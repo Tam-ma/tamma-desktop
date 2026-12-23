@@ -6190,6 +6190,17 @@ impl Workflows {
                     bool,
                     Option<String>,
                 )> = None;
+                // A later step that changed the red tests (refactor, verify, self-review) is
+                // refused for it: the files it left are kept after red's record, as green's are.
+                if stage != coding::GREEN && checked_hash.is_some() {
+                    let held = facts
+                        .held_red_sha256
+                        .clone()
+                        .or_else(|| facts.red_tests_sha256.clone());
+                    if checked_hash != held {
+                        keep_red_snapshot(git, root, facts, false);
+                    }
+                }
                 if stage == coding::GREEN {
                     let held = facts
                         .held_red_sha256
@@ -6397,9 +6408,11 @@ impl Workflows {
                         green_base_verify =
                             Some((validated_edits, hash_changed, raw_reason.clone()));
                     }
-                    // An edit nobody refused is kept even without a reason: a decision may approve
-                    // it, and the run is then held to it (restores go back to it).
-                    if !tracked_refused && (raw_reason.is_some() || hash_changed) {
+                    // An edit is kept, after red's record: one nobody refused, even without a
+                    // reason, as a decision may approve it and the run is then held to it
+                    // (restores go back to it); one Tamma refused, as the record of what it
+                    // refused.
+                    if hash_changed || (!tracked_refused && raw_reason.is_some()) {
                         keep_red_snapshot(git, root, facts, false);
                     }
                     if !tracked_refused && raw_reason.is_some() {
@@ -7475,9 +7488,10 @@ impl Workflows {
             .head_red_tests_sha256
             .clone()
             .filter(|_| !tracked_refused && facts.changed_tracked_test_files.is_empty());
-        // An edit nobody refused is kept even without a reason: a decision may approve it, and
-        // the run is then held to it (restores go back to it).
-        if !tracked_refused && (raw_reason.is_some() || hash_changed) {
+        // An edit is kept, after red's record: one nobody refused, even without a reason, as a
+        // decision may approve it and the run is then held to it (restores go back to it); one
+        // Tamma refused, as the record of what it refused.
+        if hash_changed || (!tracked_refused && raw_reason.is_some()) {
             keep_red_snapshot(git, root, facts, false);
         }
         facts.red_edit_changes = c
