@@ -743,7 +743,7 @@ fn render_fills_placeholders_with_any_inner_whitespace() {
 fn every_store_prompt_has_an_entry_and_user_path_is_stable() {
     let layers = builtin();
     for (role, action, _) in SAMPLE_STORE_PROMPTS {
-        let entry = role_prompts::entry(&layers, role, action)
+        let entry = role_prompts::summary(&layers, role, action)
             .unwrap_or_else(|| panic!("{role}/{action} has no store entry"));
         assert_eq!(entry["source"], json!("builtin"), "{role}/{action}");
     }

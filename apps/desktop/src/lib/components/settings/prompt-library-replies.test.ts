@@ -1,14 +1,26 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { DaemonOp } from "../../ipc/daemon-ops";
 import { daemon } from "../../stores/daemon.svelte";
 import { initialDaemonState } from "../../stores/reducer";
 import PromptsPanel from "./PromptsPanel.svelte";
 
+/** A list entry: `config.prompts` carries no prompt text. */
 const prompt = {
-  role: "release_engineer", action: "review-release", source: "builtin", body: "Original",
-  stages: ["release"], front_matter: { version: 2 },
+  role: "release_engineer", action: "review-release", key: "roles/release_engineer/review-release", source: "builtin",
+  digest: "d", size: 8, stages: ["release"], front_matter: { version: 2 },
 };
+/** The same prompt as `config.prompt` gives it, with its text. */
+const detail = { ...prompt, body: "Original", builtin_body: "Original" };
+
+/** Answers each op with `replies[op]`: a value, or a function of the op. */
+function daemonReplies(replies: Partial<Record<DaemonOp["op"], unknown | ((op: DaemonOp) => unknown)>>) {
+  return vi.spyOn(daemon, "call").mockImplementation(async (op) => {
+    const reply = replies[op.op];
+    return typeof reply === "function" ? (reply as (op: DaemonOp) => unknown)(op) : reply;
+  });
+}
 
 beforeEach(() => {
   daemon.state = initialDaemonState();
@@ -29,14 +41,75 @@ describe("prompt library replies", () => {
     expect(screen.queryByTestId("prompt-row")).toBeNull();
   });
 
+  it("lists every page and asks for one prompt's text only when its editor opens", async () => {
+    const second = { ...prompt, action: "sign-release", key: "roles/release_engineer/sign-release" };
+    const call = daemonReplies({
+      config_prompts: (op: DaemonOp) =>
+        op.op === "config_prompts" && op.after === prompt.key
+          ? { prompts: [second], next_after: null }
+          : { prompts: [prompt], next_after: prompt.key },
+      config_prompt: detail,
+    });
+    render(PromptsPanel);
+    expect((await screen.findAllByTestId("prompt-row")).map((r) => r.getAttribute("data-prompt"))).toEqual([
+      "release_engineer/review-release", "release_engineer/sign-release",
+    ]);
+    expect(call.mock.calls.map(([op]) => op)).toEqual([
+      { op: "config_prompts" },
+      { op: "config_prompts", after: prompt.key },
+    ]);
+    await fireEvent.click(screen.getAllByTestId("prompt-edit")[0]!);
+    expect(await screen.findByRole("textbox")).toHaveValue("Original");
+    expect(call).toHaveBeenLastCalledWith({ op: "config_prompt", role: "release_engineer", action: "review-release" });
+  });
+
+  it("shows why a prompt's text did not come and opens no editor", async () => {
+    daemonReplies({
+      config_prompts: { prompts: [prompt] },
+      config_prompt: () => { throw new Error("prompt `release_engineer/review-release` is too large to send"); },
+    });
+    render(PromptsPanel);
+    await fireEvent.click(await screen.findByTestId("prompt-edit"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("too large to send");
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByTestId("prompt-opening")).toBeNull();
+  });
+
+  it("opens no editor for a reply without the prompt's text", async () => {
+    daemonReplies({ config_prompts: { prompts: [prompt] }, config_prompt: prompt });
+    render(PromptsPanel);
+    await fireEvent.click(await screen.findByTestId("prompt-edit"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not open this prompt.");
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
+  it("drops a prompt's text that arrives after the picked project changed", async () => {
+    let finish!: (value: unknown) => void;
+    const late = new Promise((resolve) => { finish = resolve; });
+    daemonReplies({ config_prompts: { prompts: [prompt] }, config_prompt: () => late });
+    render(PromptsPanel);
+    await fireEvent.click(await screen.findByTestId("prompt-edit"));
+    expect(screen.getByTestId("prompt-opening")).toHaveTextContent("Opening the prompt…");
+    await fireEvent.change(screen.getByTestId("prompts-project"), { target: { value: "/work/example" } });
+    finish(detail);
+    await late;
+    await tick();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByTestId("prompt-opening")).toBeNull();
+  });
+
   it("keeps an unsaved draft editable after a write error and discards it on cancel", async () => {
-    vi.spyOn(daemon, "call").mockResolvedValueOnce({ prompts: [prompt] }).mockRejectedValue("Write refused");
+    daemonReplies({
+      config_prompts: { prompts: [prompt] },
+      config_prompt: detail,
+      config_prompt_set: () => Promise.reject("Write refused"),
+    });
     render(PromptsPanel);
     const row = await screen.findByTestId("prompt-row");
     expect(row).toHaveTextContent("Release engineer");
     expect(row).toHaveTextContent("release · Version 2");
     await fireEvent.click(screen.getByTestId("prompt-edit"));
-    const editor = screen.getByRole("textbox");
+    const editor = await screen.findByRole("textbox");
     const save = screen.getByTestId("prompt-save");
     expect(save).toBeDisabled();
     await fireEvent.input(editor, { target: { value: " " } });
@@ -48,7 +121,7 @@ describe("prompt library replies", () => {
     expect(save).toBeEnabled();
     await fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await fireEvent.click(screen.getByTestId("prompt-edit"));
-    expect(screen.getByRole("textbox")).toHaveValue("Original");
+    expect(await screen.findByRole("textbox")).toHaveValue("Original");
   });
 
   it("keeps the selected project's library when the previous listing arrives late", async () => {
@@ -67,10 +140,10 @@ describe("prompt library replies", () => {
   });
 
   it("retains the draft if a save returns no usable prompt", async () => {
-    vi.spyOn(daemon, "call").mockResolvedValueOnce({ prompts: [prompt] }).mockResolvedValue(null);
+    daemonReplies({ config_prompts: { prompts: [prompt] }, config_prompt: detail, config_prompt_set: null });
     render(PromptsPanel);
     await fireEvent.click(await screen.findByTestId("prompt-edit"));
-    await fireEvent.input(screen.getByRole("textbox"), { target: { value: "Revised" } });
+    await fireEvent.input(await screen.findByRole("textbox"), { target: { value: "Revised" } });
     await fireEvent.click(screen.getByTestId("prompt-save"));
     expect(screen.queryByRole("textbox")).toHaveValue("Revised");
     expect(screen.queryByRole("status")).toBeNull();

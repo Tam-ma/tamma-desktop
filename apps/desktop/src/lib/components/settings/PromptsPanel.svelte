@@ -1,6 +1,7 @@
 <!--
   Settings → Automation → Prompts: the prompt each kind of work starts from, by
-  role and action, with where it comes from. With no project picked, Edit
+  role and action, with where it comes from. The list has no prompt text;
+  Edit asks for the one prompt's text. With no project picked, Edit
   writes your own copy on this computer and Reset removes it. With a project
   picked, both act on that project's edit, which Tamma keeps in its own
   settings (never in the repository) and which outranks yours.
@@ -16,8 +17,9 @@
     SOURCE_KEY,
     STAGE_KEY,
     humanize,
+    loadLibrary,
+    parseDetail,
     parseEntry,
-    parseLibrary,
     replaceEntry,
     roles,
     stageEntries,
@@ -35,9 +37,14 @@
   let view = $state<string>(STEPS);
   let repoPath = $state<string>("");
   let editing = $state<string | null>(null);
+  /** The prompt whose text is being fetched for its editor. */
+  let opening = $state<string | null>(null);
+  /** The text the open editor started from. */
+  let original = $state("");
   let draft = $state("");
   let busy = $state(false);
   let loadGeneration = 0;
+  let openGeneration = 0;
 
   const projects = $derived(daemon.activeProjects.filter((p) => !!p.repoPath));
   const projectName = $derived(projects.find((p) => p.repoPath === repoPath)?.name ?? repoPath);
@@ -75,9 +82,9 @@
     loading = true;
     error = null;
     try {
-      const raw = await daemon.call({ op: "config_prompts", ...(path ? { repo_path: path } : {}) });
+      const where = path ? { repo_path: path } : {};
+      const lib = await loadLibrary((after) => daemon.call({ op: "config_prompts", ...where, ...(after ? { after } : {}) }));
       if (!isCurrent()) return;
-      const lib = parseLibrary(raw);
       prompts = lib.prompts;
       commit = lib.commit;
     } catch (e) {
@@ -93,17 +100,42 @@
     const path = repoPath;
     untrack(() => {
       editing = null;
+      opening = null;
+      openGeneration++;
+      original = "";
       draft = "";
       status = null;
       void load(path);
     });
   });
 
-  function startEdit(p: PromptEntry): void {
-    editing = id(p);
-    draft = p.body;
+  async function startEdit(p: PromptEntry): Promise<void> {
+    const generation = ++openGeneration;
+    const path = repoPath;
+    const isCurrent = () => generation === openGeneration && path === repoPath;
+    editing = null;
+    opening = id(p);
     status = null;
     error = null;
+    try {
+      const raw = await daemon.call({ op: "config_prompt", role: p.role, action: p.action, ...(path ? { repo_path: path } : {}) });
+      if (!isCurrent()) return;
+      const detail = parseDetail(raw);
+      if (!detail || id(detail) !== id(p)) throw new Error(i18n.t("prompts.openFailed"));
+      original = detail.body;
+      draft = detail.body;
+      editing = id(p);
+    } catch (e) {
+      if (isCurrent()) fail(e);
+    } finally {
+      if (isCurrent()) opening = null;
+    }
+  }
+
+  function cancelEdit(): void {
+    openGeneration++;
+    opening = null;
+    editing = null;
   }
 
   async function apply(p: PromptEntry, op: "config_prompt_set" | "config_prompt_reset"): Promise<void> {
@@ -121,7 +153,7 @@
           : await daemon.call({ op, role: p.role, action: p.action, ...where });
       if (!isCurrent()) return;
       const next = parseEntry(raw);
-      if (!next || id(next) !== id(p) || !next.body.trim()) {
+      if (!next || id(next) !== id(p)) {
         throw new Error(i18n.t("app.settingError"));
       }
       prompts = replaceEntry(prompts, next);
@@ -187,7 +219,7 @@
               <span
                 class="rounded-full px-2 py-0.5 text-2xs font-medium {p.source === 'builtin' ? 'bg-surface-2 text-muted' : 'bg-accent/15 text-accent'}"
                 data-testid="prompt-source">{i18n.t(SOURCE_KEY[p.source])}</span>
-              <button type="button" class="btn btn-sm" disabled={busy} onclick={() => startEdit(p)} data-testid="prompt-edit">{i18n.t("prompts.edit")}</button>
+              <button type="button" class="btn btn-sm" disabled={busy || opening === id(p)} onclick={() => void startEdit(p)} data-testid="prompt-edit">{i18n.t("prompts.edit")}</button>
               {#if hasOverride(p)}
                 <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void apply(p, "config_prompt_reset")} data-testid="prompt-reset">{i18n.t("prompts.reset")}</button>
               {/if}
@@ -195,6 +227,9 @@
           </div>
           {#if p.source === "project"}
             <p class="text-2xs text-muted">{i18n.t("prompts.projectWins")}</p>
+          {/if}
+          {#if opening === id(p)}
+            <p class="text-2xs text-muted" role="status" data-testid="prompt-opening">{i18n.t("prompts.opening")}</p>
           {/if}
           {#if editing === id(p)}
             <textarea {...plainText}
@@ -206,8 +241,8 @@
               data-testid="prompt-editor"
             ></textarea>
             <div class="flex items-center justify-end gap-2">
-              <button type="button" class="btn btn-sm" disabled={busy} onclick={() => (editing = null)}>{i18n.t("prompts.cancel")}</button>
-              <button type="button" class="btn btn-sm btn-primary" disabled={busy || !draft.trim() || draft === p.body} onclick={() => void apply(p, "config_prompt_set")} data-testid="prompt-save">{i18n.t("prompts.save")}</button>
+              <button type="button" class="btn btn-sm" disabled={busy} onclick={cancelEdit}>{i18n.t("prompts.cancel")}</button>
+              <button type="button" class="btn btn-sm btn-primary" disabled={busy || !draft.trim() || draft === original} onclick={() => void apply(p, "config_prompt_set")} data-testid="prompt-save">{i18n.t("prompts.save")}</button>
             </div>
           {/if}
         </li>

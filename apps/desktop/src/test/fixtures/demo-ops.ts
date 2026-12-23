@@ -54,6 +54,10 @@ const demoPrompt = (role: string, action: string, stages: string[], text: string
   stages,
   body: `---\nvariables: role\nmaxTokens: 8192\nversion: 1\n---\n${text}\n`,
 });
+
+/** Demo prompts per `config_prompts` page, so the panel pages as it does against the daemon. */
+const DEMO_PROMPT_PAGE = 5;
+
 const DEMO_PROMPTS: readonly DemoPrompt[] = [
   demoPrompt("product_owner", "triage-intake", ["triage"], "You are a {{role}} triaging an incoming request."),
   demoPrompt("architect", "plan-system-design", ["plan"], "You are a {{role}} designing the change."),
@@ -486,8 +490,19 @@ export class DemoOps {
         return op.json ? {valid:true, diagnostics:[]} : validateDemoToml(op.content);
       case "config_provenance":
         return demoProvenance(op.path);
-      case "config_prompts":
-        return { repository: "Tam-ma/tamma", commit: DEMO_PROMPT_COMMIT, prompts: DEMO_PROMPTS.map((p) => this.promptEntry(p, op.repo_path)), stages: [] };
+      case "config_prompts": {
+        // Pages in key order, without prompt text, as the daemon lists them.
+        const sorted = DEMO_PROMPTS.map((p) => this.promptEntry(p, op.repo_path)).sort((x, y) => (x.key < y.key ? -1 : 1));
+        const rest = sorted.filter((p) => !op.after || p.key > op.after);
+        const page = rest.slice(0, DEMO_PROMPT_PAGE);
+        const next = rest.length > page.length ? (page.at(-1)?.key ?? null) : null;
+        return { repository: "Tam-ma/tamma", commit: DEMO_PROMPT_COMMIT, prompts: page, next_after: next, stages: [] };
+      }
+      case "config_prompt": {
+        const p = DEMO_PROMPTS.find((x) => x.role === op.role && x.action === op.action);
+        if (!p) throw new Error(`unknown prompt ${op.role}/${op.action}`);
+        return this.promptDetail(p, op.repo_path);
+      }
       case "config_prompt_set": {
         const p = DEMO_PROMPTS.find((x) => x.role === op.role && x.action === op.action);
         if (!p) throw new Error(`unknown prompt ${op.role}/${op.action}`);
@@ -773,21 +788,37 @@ export class DemoOps {
     };
   }
 
-  private promptEntry(p: DemoPrompt, repo?: string): Record<string, unknown> {
+  private promptText(p: DemoPrompt, repo?: string): { edit?: string; projectEdit?: string; body: string } {
     const key = `${p.role}/${p.action}`;
     const edit = this.promptEdits.get(key);
     const projectEdit = repo ? this.projectPromptEdits.get(`${repo}\0${key}`) : undefined;
+    return { edit, projectEdit, body: projectEdit ?? edit ?? p.body };
+  }
+
+  /** A list entry: no prompt text, as `config.prompts` gives it. */
+  private promptEntry(p: DemoPrompt, repo?: string): Record<string, unknown> & { key: string } {
+    const { edit, projectEdit, body } = this.promptText(p, repo);
     return {
       role: p.role,
       action: p.action,
-      key: `roles/${key}`,
+      key: `roles/${p.role}/${p.action}`,
       source: projectEdit !== undefined ? "project" : edit !== undefined ? "user" : "builtin",
-      body: projectEdit ?? edit ?? p.body,
-      builtin_body: p.body,
+      digest: "sha256:demo",
+      size: body.length,
       user_override: edit !== undefined,
       project_override: projectEdit !== undefined,
-      front_matter: { variables: ["role"], maxTokens: 8192, version: 1 },
+      front_matter: { variables: [], maxTokens: 8192, version: 1 },
       stages: p.stages,
+    };
+  }
+
+  /** One prompt with its text, as `config.prompt` gives it. */
+  private promptDetail(p: DemoPrompt, repo?: string): Record<string, unknown> {
+    return {
+      ...this.promptEntry(p, repo),
+      body: this.promptText(p, repo).body,
+      builtin_body: p.body,
+      front_matter: { variables: ["role"], maxTokens: 8192, version: 1 },
     };
   }
 

@@ -2222,6 +2222,8 @@ export const ar: Record<MessageKey, string> = {
   "prompts.project": "للمشروع",
   "prompts.project.none": "لا شيء (المضمّنة وتعديلاتك)",
   "prompts.loading": "جارٍ تحميل التعليمات…",
+  "prompts.opening": "جارٍ فتح التعليمات…",
+  "prompts.openFailed": "تعذّر فتح هذه التعليمات.",
   "prompts.source.builtin": "مضمّنة",
   "prompts.source.user": "تعديلك",
   "prompts.source.project": "هذا المشروع",

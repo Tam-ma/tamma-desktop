@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../App.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { searchSettings } from "../../settings/pages";
-import { humanize, parseLibrary, stageEntries } from "../../settings/prompts";
+import { humanize, loadLibrary, parseDetail, parsePage, stageEntries } from "../../settings/prompts";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
 
@@ -47,8 +47,11 @@ describe("Settings → Automation → Prompts", () => {
     expect(searchSettings("implement fix").map((h) => `${h.section}/${h.page}`)).toContain("automation/prompts");
   });
 
-  it("lists each workflow step's prompt with its source", async () => {
+  it("lists each workflow step's prompt with its source, from every page", async () => {
+    const call = vi.spyOn(daemon, "call");
     const panel = await openPrompts();
+    await waitFor(() => expect(within(panel).getAllByTestId("prompt-row")).toHaveLength(8));
+    expect(call.mock.calls.filter(([op]) => op.op === "config_prompts").length).toBeGreaterThan(1);
     expect(screen.getByTestId("settings-content")).toHaveAttribute("data-page", "prompts");
     const keys = within(panel)
       .getAllByTestId("prompt-row")
@@ -76,7 +79,7 @@ describe("Settings → Automation → Prompts", () => {
     const call = vi.spyOn(daemon, "call");
     let r = row(panel, "developer/implement-fix");
     await fireEvent.click(within(r).getByTestId("prompt-edit"));
-    const editor = within(r).getByTestId("prompt-editor") as HTMLTextAreaElement;
+    const editor = (await within(r).findByTestId("prompt-editor")) as HTMLTextAreaElement;
     expect(editor.value).toContain("implementing a bug fix");
     await fireEvent.input(editor, { target: { value: "Fix the smallest thing for {{role}}." } });
     await fireEvent.click(within(r).getByTestId("prompt-save"));
@@ -105,7 +108,7 @@ describe("Settings → Automation → Prompts", () => {
 
     let r = row(panel, "tester/write-tests");
     await fireEvent.click(within(r).getByTestId("prompt-edit"));
-    await fireEvent.input(within(r).getByTestId("prompt-editor"), { target: { value: "Project tests for {{role}}." } });
+    await fireEvent.input(await within(r).findByTestId("prompt-editor"), { target: { value: "Project tests for {{role}}." } });
     await fireEvent.click(within(r).getByTestId("prompt-save"));
     expect(call).toHaveBeenCalledWith({ op: "config_prompt_set", role: "tester", action: "write-tests", body: "Project tests for {{role}}.", repo_path: "/work/demo-repo", scope: "project" });
     await waitFor(() => expect(row(panel, "tester/write-tests")).toHaveAttribute("data-source", "project"));
@@ -131,12 +134,12 @@ describe("Settings → Automation → Prompts", () => {
     // Save once (your edit) so a status message is showing, then start another draft.
     let r = row(panel, "developer/implement-fix");
     await fireEvent.click(within(r).getByTestId("prompt-edit"));
-    await fireEvent.input(within(r).getByTestId("prompt-editor"), { target: { value: "Yours for {{role}}." } });
+    await fireEvent.input(await within(r).findByTestId("prompt-editor"), { target: { value: "Yours for {{role}}." } });
     await fireEvent.click(within(r).getByTestId("prompt-save"));
     await waitFor(() => expect(panel).toHaveTextContent("Saved your prompt for Developer · implement-fix."));
     r = row(panel, "tester/write-tests");
     await fireEvent.click(within(r).getByTestId("prompt-edit"));
-    await fireEvent.input(within(r).getByTestId("prompt-editor"), { target: { value: "Meant for you only, {{role}}." } });
+    await fireEvent.input(await within(r).findByTestId("prompt-editor"), { target: { value: "Meant for you only, {{role}}." } });
 
     const call = vi.spyOn(daemon, "call");
     await fireEvent.change(select, { target: { value: "/work/demo-repo" } });
@@ -145,9 +148,9 @@ describe("Settings → Automation → Prompts", () => {
     expect(panel).not.toHaveTextContent("Saved your prompt");
 
     // Opening the editor again starts from the prompt in the new scope, not the old draft.
-    r = row(panel, "tester/write-tests");
+    r = await waitFor(() => row(panel, "tester/write-tests"));
     await fireEvent.click(within(r).getByTestId("prompt-edit"));
-    expect((within(r).getByTestId("prompt-editor") as HTMLTextAreaElement).value).not.toContain("Meant for you only");
+    expect(((await within(r).findByTestId("prompt-editor")) as HTMLTextAreaElement).value).not.toContain("Meant for you only");
     expect(call.mock.calls.map(([op]) => op.op)).not.toContain("config_prompt_set");
   });
 
@@ -160,19 +163,46 @@ describe("Settings → Automation → Prompts", () => {
 
 describe("prompt library helpers", () => {
   it("parses the daemon listing and marks project overrides", () => {
-    const lib = parseLibrary({
+    const lib = parsePage({
       commit: "abc",
       prompts: [
-        { role: "tester", action: "write-tests", source: "project", body: "b", builtin_body: "a", user_override: false, project_override: true, front_matter: { variables: ["role"], maxTokens: 8192 }, stages: ["test"] },
-        { role: "architect", action: "plan-system-design", source: "builtin", body: "a", stages: ["plan"] },
+        { role: "tester", action: "write-tests", source: "project", digest: "d", size: 12, user_override: false, project_override: true, front_matter: { variables: [], maxTokens: 8192 }, stages: ["test"] },
+        { role: "architect", action: "plan-system-design", source: "builtin", stages: ["plan"] },
         { role: "x", action: "y", source: "elsewhere" },
       ],
+      next_after: "roles/tester/write-tests",
     });
     expect(lib.prompts).toHaveLength(2);
-    expect(lib.prompts[0]).toMatchObject({ source: "project", projectOverride: true, userOverride: false, frontMatter: { maxTokens: 8192 } });
+    expect(lib.nextAfter).toBe("roles/tester/write-tests");
+    expect(lib.prompts[0]).toMatchObject({ source: "project", projectOverride: true, userOverride: false, digest: "d", size: 12, frontMatter: { maxTokens: 8192 } });
     expect(lib.prompts[1]).toMatchObject({ projectOverride: false });
     expect(stageEntries(lib.prompts).map((p) => p.action)).toEqual(["plan-system-design", "write-tests"]);
     expect(humanize("senior_developer")).toBe("Senior developer");
     expect(humanize("_system")).toBe("System");
+  });
+
+  it("reads one prompt's text only from a reply that has it", () => {
+    const entry = { role: "tester", action: "write-tests", source: "user", stages: ["test"] };
+    expect(parseDetail({ ...entry, body: "Mine", builtin_body: "Store" })).toMatchObject({ body: "Mine", builtinBody: "Store", source: "user" });
+    expect(parseDetail(entry)).toBeNull();
+    expect(parseDetail({ ...entry, body: "  " })).toBeNull();
+    expect(parseDetail(null)).toBeNull();
+  });
+
+  it("asks for every page in turn and refuses a cursor that does not move on", async () => {
+    const entry = (action: string) => ({ role: "tester", action, source: "builtin", stages: [] });
+    const pages: Record<string, unknown> = {
+      "": { commit: "c", prompts: [entry("a")], next_after: "roles/tester/a" },
+      "roles/tester/a": { prompts: [entry("b")], next_after: "roles/tester/b" },
+      "roles/tester/b": { prompts: [entry("c")], next_after: null },
+    };
+    const asked: (string | undefined)[] = [];
+    const lib = await loadLibrary(async (after) => { asked.push(after); return pages[after ?? ""]; });
+    expect(asked).toEqual([undefined, "roles/tester/a", "roles/tester/b"]);
+    expect(lib).toMatchObject({ commit: "c" });
+    expect(lib.prompts.map((p) => p.action)).toEqual(["a", "b", "c"]);
+
+    const stuck = loadLibrary(async () => ({ prompts: [entry("a")], next_after: "roles/tester/a" }));
+    await expect(stuck).rejects.toThrow("did not move to its next page");
   });
 });

@@ -410,29 +410,55 @@ pub fn render(l: &Layers, role: &str, action: &str) -> Result<String, PromptErro
     })
 }
 
-/// One resolved entry for Settings → Automation → Prompts.
-pub fn entry(l: &Layers, role: &str, action: &str) -> Option<Value> {
+/// One resolved entry for the Settings → Automation → Prompts list: everything the list shows,
+/// and never a prompt's text, so a list's size does not grow with the prompts' size. The text
+/// comes one prompt at a time from [`detail`].
+// #1105 adds why a stage fell back to another prompt; that field belongs here.
+pub fn summary(l: &Layers, role: &str, action: &str) -> Option<Value> {
     let p = resolve(l, role, action).ok()?;
     if p.system_fallback {
         return None;
     }
-    Some(json!({
+    Some(summary_of(l, &p))
+}
+
+fn summary_of(l: &Layers, p: &RolePrompt) -> Value {
+    json!({
         "role": p.role,
         "action": p.action,
         "key": p.key,
         "source": p.source,
-        "front_matter": p.front_matter,
-        "body": p.raw,
+        // The variables a prompt names are only in its text, so they come with `detail`.
+        "front_matter": FrontMatter {
+            variables: Vec::new(),
+            ..p.front_matter.clone()
+        },
         "digest": p.digest,
-        "builtin_body": l.builtin.get(&p.key).cloned().unwrap_or_default(),
+        "size": p.raw.len(),
         "user_override": l.user.contains_key(&p.key),
         "project_override": l.project.contains_key(&p.key),
         "stages": stages_of(&p.role, &p.action),
-    }))
+    })
 }
 
-/// Every role+action currently present in the R2 prompt store or local override layers, resolved.
-pub fn list(l: &Layers) -> Vec<Value> {
+/// One resolved entry with its text (`body`, front matter included), the store's text
+/// (`builtin_body`) and the variables it names, for the prompt editor.
+pub fn detail(l: &Layers, role: &str, action: &str) -> Option<Value> {
+    let p = resolve(l, role, action).ok()?;
+    if p.system_fallback {
+        return None;
+    }
+    let mut entry = summary_of(l, &p);
+    entry["front_matter"] = json!(p.front_matter);
+    entry["builtin_body"] = json!(l.builtin.get(&p.key).cloned().unwrap_or_default());
+    entry["body"] = json!(p.raw);
+    Some(entry)
+}
+
+/// One page of the list: the entries after the key `after` (from the start with none), in key
+/// order, while their JSON fits in `budget` bytes, and the key to pass as `after` for the next
+/// page (`None` on the last). A page always holds at least one entry, so paging always ends.
+pub fn list_page(l: &Layers, after: Option<&str>, budget: usize) -> (Vec<Value>, Option<String>) {
     let mut keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for k in l
         .builtin
@@ -442,10 +468,22 @@ pub fn list(l: &Layers) -> Vec<Value> {
     {
         keys.insert(k.as_str());
     }
-    keys.into_iter()
-        .filter_map(parse_key)
-        .filter_map(|(role, action)| entry(l, role, action))
-        .collect()
+    let mut page = Vec::new();
+    let (mut used, mut last) = (0, None);
+    for k in keys.into_iter().filter(|k| after.is_none_or(|a| *k > a)) {
+        let Some(entry) = parse_key(k).and_then(|(role, action)| summary(l, role, action)) else {
+            continue;
+        };
+        // The entry and the comma before it.
+        let size = entry.to_string().len() + 1;
+        if used + size > budget && last.is_some() {
+            return (page, last.map(str::to_owned));
+        }
+        used += size;
+        last = Some(k);
+        page.push(entry);
+    }
+    (page, None)
 }
 
 /// The stages that use a role+action (shown next to the prompt).

@@ -2221,6 +2221,8 @@ export const en = {
   "prompts.project": "For project",
   "prompts.project.none": "None (built-in and yours)",
   "prompts.loading": "Loading prompts…",
+  "prompts.opening": "Opening the prompt…",
+  "prompts.openFailed": "Could not open this prompt.",
   "prompts.source.builtin": "Built-in",
   "prompts.source.user": "Your edit",
   "prompts.source.project": "This project",

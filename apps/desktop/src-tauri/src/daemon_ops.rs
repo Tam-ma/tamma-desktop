@@ -1109,8 +1109,18 @@ pub enum DaemonOp {
         #[serde(default)]
         repo_path: Option<String>,
     },
-    /// Settings → Automation → Prompts: every SaaS role+action prompt and where it comes from.
+    /// Settings → Automation → Prompts: one page of the SaaS role+action prompts and where each
+    /// comes from, without their text; `after` is the page before's `next_after`.
     ConfigPrompts {
+        #[serde(default)]
+        repo_path: Option<String>,
+        #[serde(default)]
+        after: Option<String>,
+    },
+    /// One role+action prompt with its text, for the editor.
+    ConfigPrompt {
+        role: String,
+        action: String,
         #[serde(default)]
         repo_path: Option<String>,
     },
@@ -2437,6 +2447,10 @@ fn prompt_scope(
         Some(_) => Err(bad("scope must be `user` or `project`")),
     }
 }
+
+/// A `config.prompts` page cursor is a prompt key: `roles/<role>/<action>`, names of at most
+/// 64 bytes each.
+const MAX_PROMPT_CURSOR: usize = 256;
 
 /// A SaaS prompt role or action name (`senior_developer`, `code-review`, `_system`).
 fn prompt_name(field: &str, v: &str) -> Result<String, CommandError> {
@@ -4082,9 +4096,27 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
             "config.provenance"
         }
-        DaemonOp::ConfigPrompts { repo_path } => {
+        DaemonOp::ConfigPrompts { repo_path, after } => {
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            put(
+                &mut m,
+                "after",
+                after
+                    .as_deref()
+                    .map(|a| text("after", a, MAX_PROMPT_CURSOR))
+                    .transpose()?,
+            );
             "config.prompts"
+        }
+        DaemonOp::ConfigPrompt {
+            role,
+            action,
+            repo_path,
+        } => {
+            m.insert("role".into(), json!(prompt_name("role", role)?));
+            m.insert("action".into(), json!(prompt_name("action", action)?));
+            put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            "config.prompt"
         }
         DaemonOp::ConfigPromptSet {
             role,
@@ -6264,6 +6296,10 @@ mod tests {
             ),
             (json!({"op": "config_prompts"}), "config.prompts"),
             (
+                json!({"op": "config_prompt", "role": "tester", "action": "write-tests"}),
+                "config.prompt",
+            ),
+            (
                 json!({"op": "config_prompt_set", "role": "senior_developer", "action": "code-review", "body": "Review it."}),
                 "config.prompt_set",
             ),
@@ -6698,6 +6734,9 @@ mod tests {
             json!({"op": "config_prompt_set", "role": "tester", "action": "write-tests", "body": "b", "scope": "repo", "repo_path": "/work/app"}),
             json!({"op": "config_prompt_set", "role": "tester", "action": "write-tests", "body": "b", "scope": "project"}),
             json!({"op": "config_prompt_reset", "role": "tester", "action": "write-tests", "scope": "project"}),
+            json!({"op": "config_prompt", "role": "../x", "action": "write-tests"}),
+            json!({"op": "config_prompts", "after": "x".repeat(257)}),
+            json!({"op": "config_prompts", "after": "roles/tester/a\u{0}b"}),
         ] {
             let o = op(bad_prompt.clone()).unwrap();
             assert!(plan(&o).is_err(), "{bad_prompt}");

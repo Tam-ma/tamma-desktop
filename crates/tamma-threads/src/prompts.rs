@@ -1,5 +1,9 @@
-//! `config.prompts` / `config.prompt_set` / `config.prompt_reset`: the SaaS role+action prompt
-//! store as Settings → Automation → Prompts shows it.
+//! `config.prompts` / `config.prompt` / `config.prompt_set` / `config.prompt_reset`: the SaaS
+//! role+action prompt store as Settings → Automation → Prompts shows it.
+//!
+//! `config.prompts` lists the prompts without their text, in pages that fit a reply however
+//! many prompts there are; `config.prompt` returns one prompt's text for the editor. A reply
+//! over the IPC frame is refused whole, so neither ever builds one.
 //!
 //! Role prompts are agent instructions, so they come only from Tamma-owned layers:
 //! - `scope = "user"` (default) writes `~/.tamma/templates/prompts/roles/<role>/<action>.md`;
@@ -23,9 +27,28 @@ use crate::service::{parse, Threads};
 /// Same bound the config loader enforces on every layer file.
 const MAX_PROMPT_BYTES: usize = 256 * 1024;
 
+/// The most bytes of entries one `config.prompts` page carries: a quarter of the frame, which
+/// leaves the rest of the reply (stages, roles, the envelope) ample room.
+const LIST_PAGE_BYTES: usize = tamma_core::MAX_FRAME_BYTES / 4;
+
+/// The most bytes one `config.prompt` entry may take as JSON, leaving room for the envelope.
+const PROMPT_REPLY_BYTES: usize = tamma_core::MAX_FRAME_BYTES - 16 * 1024;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListParams {
+    #[serde(default)]
+    repo_path: Option<String>,
+    /// The `next_after` of the page before; none for the first page.
+    #[serde(default)]
+    after: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetParams {
+    role: String,
+    action: String,
     #[serde(default)]
     repo_path: Option<String>,
 }
@@ -188,12 +211,12 @@ impl Threads {
         layers.winning_override(&k)
     }
 
-    /// The entry for a pair [`known`] accepted, or `None` if a reset cleared a local-only override
-    /// with no backing R2 store entry.
+    /// The list entry (no text) for a pair [`known`] accepted, or `None` if a reset cleared a
+    /// local-only override with no backing R2 store entry.
     fn prompt_entry(&self, repo: Option<&Path>, role: &str, action: &str) -> Result<Value> {
         let layers = self.prompt_layers(repo)?;
         Ok(
-            role_prompts::entry(&layers, role, action).unwrap_or_else(|| {
+            role_prompts::summary(&layers, role, action).unwrap_or_else(|| {
                 json!({
                     "role": role,
                     "action": action,
@@ -208,6 +231,8 @@ impl Threads {
         let p: ListParams = parse(raw)?;
         let repo = repo_of(p.repo_path.as_ref())?;
         let layers = self.prompt_layers(repo.as_deref())?;
+        let (prompts, next_after) =
+            role_prompts::list_page(&layers, p.after.as_deref(), LIST_PAGE_BYTES);
         let store = self.store_prompts();
         let stages: Vec<Value> = tamma_workflows::role_prompts::STAGE_PROMPTS
             .iter()
@@ -217,13 +242,40 @@ impl Threads {
             "source": "r2_store",
             "seq": store.seq,
             "downloading": store.downloading,
-            "prompts": role_prompts::list(&layers),
+            "prompts": prompts,
+            "next_after": next_after,
             "stages": stages,
             "wire_roles": role_prompts::WIRE_ROLES
                 .iter()
                 .map(|(from, to)| json!({"role": from, "wire_role": to}))
                 .collect::<Vec<_>>(),
         }))
+    }
+
+    /// One prompt with its text and the store's, for the editor.
+    pub(crate) fn config_prompt(&self, raw: Value) -> Result<Value> {
+        let p: GetParams = parse(raw)?;
+        let repo = repo_of(p.repo_path.as_ref())?;
+        let layers = self.prompt_layers(repo.as_deref())?;
+        known(&layers, &p.role, &p.action)?;
+        let entry = role_prompts::detail(&layers, &p.role, &p.action).ok_or_else(|| {
+            ThreadsError::invalid_coded(
+                codes::PROMPT_UNKNOWN,
+                format!("unknown prompt `{}/{}`", p.role, p.action),
+            )
+        })?;
+        let size = entry.to_string().len();
+        if size > PROMPT_REPLY_BYTES {
+            return Err(ThreadsError::coded(
+                tamma_core::ErrorCode::FrameTooLarge,
+                codes::PROMPT_TOO_LARGE,
+                format!(
+                    "prompt `{}/{}` is {size} bytes to send, more than one reply carries ({PROMPT_REPLY_BYTES})",
+                    p.role, p.action
+                ),
+            ));
+        }
+        Ok(entry)
     }
 
     pub(crate) fn config_prompt_set(&self, raw: Value) -> Result<Value> {
