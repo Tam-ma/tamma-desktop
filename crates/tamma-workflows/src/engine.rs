@@ -818,8 +818,10 @@ pub const CLOUD_PREFIX: &str = "tamma-ai.";
 /// [`CLOUD_RESUME_TRIES`] times in a row.
 pub const RESUME_TRIES_SPENT: &str = "resume_tries_spent";
 /// How often in a row a resume the cell could not answer is tried before the person is asked:
-/// with [`cloud_backoff_ms`], about 25 minutes. A safety floor until a flow sets the bound
-/// (TAM-155: an inline `cloud.resume {max_tries}` step).
+/// with [`cloud_backoff_ms`], about 18.5 minutes. "In a row" counts the cell's failures only:
+/// a try this computer could not make in between (signed out, a locked keychain) neither
+/// counts nor breaks the row, and any answer of the cell's starts it again. A safety floor
+/// until a flow sets the bound (TAM-155: an inline `cloud.resume {max_tries}` step).
 pub(crate) const CLOUD_RESUME_TRIES: u64 = 12;
 /// The first wait before a Tamma AI run is asked about again; each try doubles it.
 const CLOUD_BACKOFF_BASE_MS: i64 = 1_000;
@@ -8252,10 +8254,16 @@ impl Workflows {
                     });
                 }
                 "escalated" => {
-                    return Ok(Step::CloudEscalated {
-                        run_id: id,
-                        reason: None,
-                    })
+                    // A reason Tamma itself gave goes with it to the person; one it cannot
+                    // read leaves the escalation without one.
+                    let reason = cloud.escalation_reason(&id).unwrap_or_else(|e| {
+                        tracing::warn!(
+                            code = e.stable_code().unwrap_or("unknown"),
+                            "could not read why the Tamma AI run was escalated"
+                        );
+                        None
+                    });
+                    return Ok(Step::CloudEscalated { run_id: id, reason });
                 }
                 status @ ("running" | "awaiting_children" | "awaiting_human") => {
                     // The question lives with the Tamma AI run (memory only), not in this

@@ -552,21 +552,26 @@ impl DaemonExecutor {
     /// Gives a run that goes on after a restart the delivery state it had reached (see
     /// [`KeptDelivery`]). Only `run_id`'s own state is taken; with a recorded change the
     /// checkout must still hold it, or its verification and approvals are dropped (the change
-    /// is checked and approved again). A kept state that cannot be read, or read back, is an
-    /// `Err`: the run never goes on without it (its approvals and the authors its review must
-    /// exclude would be gone).
-    pub(crate) fn restore_delivery(&self, run_id: &str) -> tamma_brain_client::BrainResult<()> {
+    /// is checked and approved again). The run never goes on without a kept state it has (its
+    /// approvals and the authors its review must exclude would be gone): one that cannot be
+    /// read now is `NotRestored::Unreadable` (tried again), one read that no longer parses is
+    /// `NotRestored::Unusable` with [`KEPT_DELIVERY_UNUSABLE`] (the person is asked).
+    pub(crate) fn restore_delivery(
+        &self,
+        run_id: &str,
+    ) -> Result<(), tamma_brain_client::NotRestored> {
+        use tamma_brain_client::NotRestored;
         let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
             return Ok(());
         };
-        let unreadable = || tamma_brain_client::BrainClientError::Local(String::new());
         let Some(kept) = w
             .cloud_delivery(&wf.workflow_id)
-            .map_err(|_| unreadable())?
+            .map_err(|_| NotRestored::Unreadable)?
         else {
             return Ok(());
         };
-        let kept = serde_json::from_value::<KeptDelivery>(kept).map_err(|_| unreadable())?;
+        let kept = serde_json::from_value::<KeptDelivery>(kept)
+            .map_err(|_| NotRestored::Unusable(KEPT_DELIVERY_UNUSABLE))?;
         if kept.run_id != run_id {
             return Ok(());
         }
@@ -2583,6 +2588,19 @@ impl DaemonExecutor {
     }
 }
 
+/// The escalation codes Tamma itself gives a Tamma AI run (the cell's own reasons are its own,
+/// TAM-154): each goes with the escalation to the person, who reads it in their language.
+const TAMMA_ESCALATIONS: [&str; 4] = [
+    tamma_brain_client::service::HISTORY_INCOMPLETE,
+    tamma_brain_client::service::RESUME_REFUSED,
+    tamma_brain_client::service::ENDED_ON_CELL,
+    KEPT_DELIVERY_UNUSABLE,
+];
+
+/// Escalation code of a run whose kept delivery state was read back after a restart and no
+/// longer parses: reading it again gives the same, and the run never goes on without it.
+pub(crate) const KEPT_DELIVERY_UNUSABLE: &str = "kept_delivery_unusable";
+
 /// What the person is told when a restart finds a run's checkout no longer holding its
 /// change: still there with other content, made again from the run's branch, or lost.
 pub(crate) const CHECKOUT_CHANGED: (&str, &str) = (
@@ -2712,7 +2730,7 @@ fn resolve_tracker_matrix_id(action: &str) -> Option<&'static str> {
 
 impl ExactCallExecutor for DaemonExecutor {
     /// What its delivery had reached: the change, its checks and approvals, its authors.
-    fn resuming(&self, run_id: &str) -> tamma_brain_client::BrainResult<()> {
+    fn resuming(&self, run_id: &str) -> Result<(), tamma_brain_client::NotRestored> {
         self.restore_delivery(run_id)
     }
 
@@ -4997,6 +5015,19 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             }
         }
         Ok(status.to_owned())
+    }
+
+    fn escalation_reason(&self, run_id: &str) -> tamma_workflows::Result<Option<String>> {
+        let run = self
+            .service
+            .run_status(tamma_brain_client::RunIdParams {
+                run_id: run_id.into(),
+            })
+            .map_err(workflow_error)?;
+        Ok(run["escalation_code"]
+            .as_str()
+            .filter(|code| TAMMA_ESCALATIONS.contains(code))
+            .map(str::to_owned))
     }
 
     fn cancel(&self, run_id: &str) -> tamma_workflows::Result<()> {
@@ -8007,6 +8038,55 @@ mod tests {
         let (family, _) = check_command(dir.path(), "tests").unwrap();
         assert_eq!(family, "tests");
         assert_eq!(sanitize_id("a b;c"), "abc");
+    }
+
+    /// A run's kept delivery that its store cannot give back now is tried again: the run never
+    /// goes on without it, and asking again may read it.
+    #[test]
+    fn a_kept_delivery_the_store_cannot_give_back_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf = Arc::new(
+            tamma_workflows::Workflows::open(
+                tamma_workflows::WorkflowsConfig::new(
+                    dir.path().into(),
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                ),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap(),
+        );
+        // A row the store does not hold: reading its kept state fails.
+        let row = tamma_workflows::engine::WorkflowRow {
+            workflow_id: "wf-not-stored".into(),
+            definition_id: "tamma-ai.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: String::new(),
+            project_id: String::new(),
+            correlation_id: String::new(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 0,
+            dry_run: false,
+            params: Value::Null,
+            graph: Vec::new(),
+            accepted: Default::default(),
+            outputs: Default::default(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let exec = DaemonExecutor::new(
+            None,
+            None,
+            Arc::downgrade(&wf),
+            Some(row),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        assert_eq!(
+            exec.restore_delivery("run-1"),
+            Err(tamma_brain_client::NotRestored::Unreadable)
+        );
     }
 
     #[test]

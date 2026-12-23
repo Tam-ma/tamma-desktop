@@ -217,7 +217,8 @@ async fn drive_cards(
         }
         assert!(
             Instant::now() < deadline,
-            "the run never got there: {run}\nBrain calls: {:?}",
+            "the run never got there ({})\nBrain calls: {:?}",
+            run["status"],
             brain_trail(mock)
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -240,7 +241,7 @@ fn brain_trail(mock: &MockBrain) -> Vec<String> {
 fn run_id(run: &Value) -> String {
     run["outputs"]["cloud_binding"]["run_id"]
         .as_str()
-        .unwrap_or_else(|| panic!("no Tamma AI run: {run}"))
+        .unwrap_or_else(|| panic!("no Tamma AI run"))
         .to_owned()
 }
 
@@ -311,7 +312,7 @@ async fn until_pending(c: &mut Client, workflow_id: &str, run_id: &str) -> Value
             return wait;
         }
         let run = status(c, workflow_id).await;
-        assert!(Instant::now() < deadline, "no question: {run}");
+        assert!(Instant::now() < deadline, "no question ({})", run["status"]);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
@@ -323,7 +324,7 @@ async fn until_bound(c: &mut Client, workflow_id: &str) -> String {
         if let Some(id) = run["outputs"]["cloud_binding"]["run_id"].as_str() {
             return id.to_owned();
         }
-        assert!(Instant::now() < deadline, "never bound: {run}");
+        assert!(Instant::now() < deadline, "never bound");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
@@ -356,10 +357,10 @@ async fn a_run_stopped_at_a_question_asks_it_again_after_a_restart_and_finishes_
             "reason_code",
             "stage_id",
         ] {
-            assert_eq!(again[key], asked[key], "{key}: {again} vs {asked}");
+            assert_eq!(again[key], asked[key], "{key}");
         }
         // The plan it approves cannot be checked again here: it can only be declined.
-        assert_eq!(again["approval_unchecked"], true, "{again}");
+        assert_eq!(again["approval_unchecked"], true);
         c.call(
             "brain.run.respond",
             json!({"run_id": run, "wait_id": again["wait_id"], "choice": "approve",
@@ -376,9 +377,9 @@ async fn a_run_stopped_at_a_question_asks_it_again_after_a_restart_and_finishes_
         .await;
         let ended = drive_cards(&mut c, &mock, &workflow, || false).await;
         common::assert_ended(&ended);
-        assert_eq!(run_id(&ended), run, "the same run: {ended}");
+        assert_eq!(run_id(&ended), run, "the same run");
         let brain = call(&mut c, "brain.run.status", json!({"run_id": run})).await;
-        assert_eq!(brain["status"], "completed", "{brain}");
+        assert_eq!(brain["status"], "completed");
         assert_eq!(mock.count("/v1/workflows/start"), 1, "never started again");
         assert_eq!(
             turns_for(&home, "plan"),
@@ -425,9 +426,9 @@ async fn a_run_stopped_in_the_middle_of_a_step_runs_that_step_again_and_finishes
         let (d, mut c) = boot(&home, &mock).await;
         let ended = drive_cards(&mut c, &mock, &workflow, || false).await;
         common::assert_ended(&ended);
-        assert_eq!(run_id(&ended), run, "the same run: {ended}");
+        assert_eq!(run_id(&ended), run, "the same run");
         let brain = call(&mut c, "brain.run.status", json!({"run_id": run})).await;
-        assert_eq!(brain["status"], "completed", "{brain}");
+        assert_eq!(brain["status"], "completed");
         assert_eq!(mock.count("/v1/workflows/start"), 1, "never started again");
         assert_eq!(mock.resumes(&run), 1, "resumed once");
         assert_eq!(turns_for(&home, "plan"), 1, "the finished plan never ran again");
@@ -524,11 +525,11 @@ async fn a_run_stopped_right_after_a_push_never_pushes_again_and_finishes_once()
         let (d, mut c) = boot(&home, &mock).await;
         let ended = drive_cards(&mut c, &mock, &workflow, || false).await;
         common::assert_ended(&ended);
-        assert_eq!(run_id(&ended), run, "the same run: {ended}");
+        assert_eq!(run_id(&ended), run, "the same run");
         // The cell finished the run; Tamma's own check holds a push that never landed on its
         // base as not done, as it holds any such run.
         let brain = call(&mut c, "brain.run.status", json!({"run_id": run})).await;
-        assert_eq!(brain["server_status"], "completed", "{brain}");
+        assert_eq!(brain["server_status"], "completed");
         assert_eq!(
             push_effects(&mut c, &workflow).await,
             1,
@@ -602,15 +603,15 @@ async fn a_run_the_cell_escalates_after_a_restart_escalates_the_work() {
             if !matches!(wf["status"].as_str(), Some("running" | "waiting")) {
                 break wf;
             }
-            assert!(Instant::now() < deadline, "never ended: {wf}");
+            assert!(Instant::now() < deadline, "never ended");
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
-        assert_eq!(ended["status"], "escalated", "{ended}");
-        assert_eq!(ended["escalation"]["source"], "tamma_ai", "{ended}");
+        assert_eq!(ended["status"], "escalated");
+        assert_eq!(ended["escalation"]["source"], "tamma_ai");
         assert_eq!(ended["escalation"]["run_id"], run.as_str());
         let brain = call(&mut c, "brain.run.status", json!({"run_id": run})).await;
-        assert_eq!(brain["status"], "escalated", "{brain}");
-        assert!(brain["last_error_code"].is_null(), "{brain}");
+        assert_eq!(brain["status"], "escalated");
+        assert!(brain["last_error_code"].is_null());
         assert_eq!(mock.count("/v1/workflows/start"), 1);
         assert_one_resumed_line(&mut c, &run).await;
         d.shutdown().await;
@@ -643,20 +644,17 @@ async fn a_run_whose_history_the_cell_lost_while_tamma_was_stopped_asks_the_pers
             if !matches!(wf["status"].as_str(), Some("running" | "waiting")) {
                 break wf;
             }
-            assert!(Instant::now() < deadline, "never ended: {wf}");
+            assert!(Instant::now() < deadline, "never ended");
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
-        assert_eq!(ended["status"], "escalated", "{ended}");
-        assert_eq!(ended["escalation"]["source"], "tamma_ai", "{ended}");
-        assert_eq!(ended["escalation"]["run_id"], run.as_str(), "{ended}");
-        assert_eq!(
-            ended["escalation"]["reason_code"], "history_incomplete",
-            "{ended}"
-        );
+        assert_eq!(ended["status"], "escalated");
+        assert_eq!(ended["escalation"]["source"], "tamma_ai");
+        assert_eq!(ended["escalation"]["run_id"], run.as_str());
+        assert_eq!(ended["escalation"]["reason_code"], "history_incomplete",);
         let brain = call(&mut c, "brain.run.status", json!({"run_id": run})).await;
-        assert_eq!(brain["status"], "escalated", "{brain}");
-        assert_eq!(brain["escalation_code"], "history_incomplete", "{brain}");
-        assert!(brain["last_error_code"].is_null(), "{brain}");
+        assert_eq!(brain["status"], "escalated");
+        assert_eq!(brain["escalation_code"], "history_incomplete");
+        assert!(brain["last_error_code"].is_null());
         assert_eq!(mock.count("/v1/workflows/start"), 1, "no fresh run");
         assert_eq!(turns_for(&home, "plan"), 1, "nothing done again");
         assert!(chat_lines(&mut c, RESUMED, &run).await.is_empty());
@@ -687,11 +685,11 @@ async fn a_question_that_expired_while_tamma_was_stopped_says_so_in_the_chat() {
         loop {
             let brain = call(&mut c, "brain.run.status", json!({"run_id": run})).await;
             if brain["status"] == "halted" {
-                assert_eq!(brain["escalation_code"], "wait_expired", "{brain}");
-                assert!(brain["last_error_code"].is_null(), "{brain}");
+                assert_eq!(brain["escalation_code"], "wait_expired");
+                assert!(brain["last_error_code"].is_null());
                 break;
             }
-            assert!(Instant::now() < deadline, "never ended: {brain}");
+            assert!(Instant::now() < deadline, "never ended");
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -782,7 +780,7 @@ async fn stopped_around_review(during: bool) {
     let (d, mut c) = boot(&home, &mock).await;
     let ended = drive_cards(&mut c, &mock, &workflow, || false).await;
     common::assert_ended(&ended);
-    assert_eq!(run_id(&ended), run, "the same run: {ended}");
+    assert_eq!(run_id(&ended), run, "the same run");
     assert_eq!(mock.count("/v1/workflows/start"), 1);
     assert_eq!(mock.resumes(&run), 1);
     assert_eq!(push_effects(&mut c, &workflow).await, 1, "pushed once");
@@ -815,7 +813,7 @@ async fn stopped_around_review(during: bool) {
         review["prompt"].as_str().unwrap().contains("change.txt"),
         "the review saw the change"
     );
-    assert!(ended["notice"].is_null(), "nothing was dropped: {ended}");
+    assert!(ended["notice"].is_null(), "nothing was dropped");
     assert_one_resumed_line(&mut c, &run).await;
     d.shutdown().await;
 }
@@ -923,7 +921,7 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost, again: bool) {
     .filter_map(|v| v.as_str().map(str::to_owned))
     .collect();
     changes.dedup();
-    assert!(!changes.is_empty(), "the recorded change: {outputs}");
+    assert!(!changes.is_empty(), "the recorded change");
     d.shutdown().await;
 
     let before = worktrees(&repo);
@@ -1087,12 +1085,9 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost, again: bool) {
 
     let ended = drive_cards(&mut c, &mock, &workflow, || false).await;
     common::assert_ended(&ended);
-    assert_eq!(run_id(&ended), run, "the same run: {ended}");
+    assert_eq!(run_id(&ended), run, "the same run");
     assert_eq!(push_effects(&mut c, &workflow).await, 1, "pushed once");
-    assert!(
-        ended["notice"].is_null(),
-        "cleared by the new checks: {ended}"
-    );
+    assert!(ended["notice"].is_null(), "cleared by the new checks");
 
     let steps = steps_since(&mock, since);
     let trail = || format!("{steps:?}");
@@ -1178,4 +1173,68 @@ async fn a_second_restart_after_the_checkout_was_made_again_keeps_it_as_made_aga
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_after_the_change_is_gone_does_the_work_again_before_pushing() {
     bounded(stopped_before_push_and_checkout_lost(Lost::Gone, false)).await;
+}
+
+/// A run's kept delivery that no longer parses when it is read back after a restart: reading
+/// it again gives the same, and the run never goes on without it (its checks and approvals
+/// would be gone). The work is escalated, saying why; nothing runs again and nothing is pushed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_delivery_that_no_longer_parses_asks_the_person() {
+    bounded(async {
+        let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+        mock.set_playbook("resume-review.v1", push_playbook(), MARKER);
+        mock.hold_next_step("review");
+        let home = Home::new();
+        let repo = project(&home);
+        origin(&home, &repo);
+        let implement = json!({"match": "## implement", "files": {"change.txt": "after"}});
+        let approve = json!({"match": "## review", "reply": {"verdict": "approve"}});
+        let (d, mut c, id) = first_boot(&home, &mock, &repo, json!([implement, approve])).await;
+        let workflow = start(&mut c, &id, "resume-review.v1").await;
+        let run = until_bound(&mut c, &workflow).await;
+        drive_cards(&mut c, &mock, &workflow, || mock.held_hits() == 1).await;
+        let kept = status(&mut c, &workflow).await["outputs"]["cloud_delivery"].clone();
+        assert!(kept.is_object(), "a delivery is kept before the stop");
+        d.shutdown().await;
+
+        let db = rusqlite::Connection::open(home.root.path().join("workflows/workflows.sqlite"))
+            .unwrap();
+        let changed = db
+            .execute(
+                "UPDATE workflows SET outputs = json_set(outputs, '$.cloud_delivery', \
+                 json('{\"run_id\": 5}')) WHERE workflow_id = ?1",
+                rusqlite::params![workflow],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        drop(db);
+
+        let (d, mut c) = boot(&home, &mock).await;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ended = loop {
+            let wf = status(&mut c, &workflow).await;
+            if !matches!(wf["status"].as_str(), Some("running" | "waiting")) {
+                break wf;
+            }
+            assert!(Instant::now() < deadline, "never ended ({})", wf["status"]);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(ended["status"], "escalated");
+        assert_eq!(ended["escalation"]["run_id"], run.as_str());
+        assert_eq!(ended["escalation"]["reason_code"], "kept_delivery_unusable");
+        let brain = call(&mut c, "brain.run.status", json!({"run_id": run})).await;
+        assert_eq!(brain["status"], "escalated");
+        assert_eq!(brain["escalation_code"], "kept_delivery_unusable");
+        assert!(brain["last_error_code"].is_null());
+        assert_eq!(mock.count("/v1/workflows/start"), 1, "no fresh run");
+        assert_eq!(turns_for(&home, "review"), 0, "nothing ran again");
+        assert_eq!(
+            push_effects(&mut c, &workflow).await,
+            0,
+            "nothing was pushed"
+        );
+        assert!(chat_lines(&mut c, RESUMED, &run).await.is_empty());
+        d.shutdown().await;
+    })
+    .await;
 }

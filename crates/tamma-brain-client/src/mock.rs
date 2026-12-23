@@ -585,7 +585,8 @@ impl MockBrain {
             .unwrap_or_default()
     }
 
-    /// The next request to `path` fails with `status` / `code` (queued, one per call).
+    /// The next request to `path` fails with `status` / `code` (queued, one per call). A
+    /// `status` of `200` answers a body no client can read (`code` is then unused).
     pub fn inject(&self, path: &str, status: u16, code: ErrorCode) {
         if let Ok(mut s) = self.state.lock() {
             s.injected.push_back((path.to_owned(), status, code));
@@ -1094,6 +1095,9 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
     };
     if let Some(i) = st.injected.iter().position(|(p, _, _)| *p == req.path) {
         if let Some((_, status, code)) = st.injected.remove(i) {
+            if status == 200 {
+                return (200, json!({"unreadable": true}));
+            }
             return err(status, code, "injected");
         }
     }

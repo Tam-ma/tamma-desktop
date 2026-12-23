@@ -181,6 +181,32 @@ impl BrainClientError {
             )
     }
 
+    /// The cell could not answer now but may later: it could not be reached, was busy (429), or
+    /// failed on its side (5xx). Any other refusal (a 4xx) is its answer, and asking again gives
+    /// the same one.
+    pub(crate) fn cell_may_answer_later(&self) -> bool {
+        matches!(
+            self,
+            BrainClientError::Transport(_) | BrainClientError::OutcomeUnknown(_)
+        ) || matches!(self.http_status(), Some(429 | 500..=599))
+            || self.is_transient()
+    }
+
+    /// Only this computer can put it right, and asking again once it has is worth it: Tamma AI
+    /// turned off, signed out, the data notice not accepted, the device not registered, the
+    /// keychain locked, or the seat's own sign-in refused (`401 unauthorized`). Anything else
+    /// the cell said is its answer.
+    pub(crate) fn this_computer_can_fix(&self) -> bool {
+        matches!(
+            self,
+            BrainClientError::TammaAiDisabled
+                | BrainClientError::NotSignedIn
+                | BrainClientError::ConsentRequired
+                | BrainClientError::DeviceNotRegistered
+                | BrainClientError::KeychainUnavailable
+        ) || (self.http_status() == Some(401) && self.code() == Some(ErrorCode::Unauthorized))
+    }
+
     /// The seat is not (or no longer) authorized: bearer rejected or device revoked.
     pub fn is_unauthorized(&self) -> bool {
         matches!(self.http_status(), Some(401))

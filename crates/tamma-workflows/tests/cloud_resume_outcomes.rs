@@ -257,7 +257,7 @@ fn cell_unavailable(n: usize) -> Vec<CloudResume> {
 
 fn escalation(next: &Workflows, id: &str) -> Value {
     let saved = common::status(next, id);
-    assert_eq!(saved["status"], "escalated", "{saved}");
+    assert_eq!(saved["status"], "escalated");
     saved["escalation"].clone()
 }
 
@@ -275,9 +275,8 @@ fn a_cell_that_cannot_answer_twelve_times_in_a_row_asks_the_person() {
     assert_eq!(
         asked["reason_code"],
         tamma_workflows::engine::RESUME_TRIES_SPENT,
-        "{asked}"
     );
-    assert_eq!(asked["run_id"], "server-run", "{asked}");
+    assert_eq!(asked["run_id"], "server-run");
     let said = h.events_of("WORKFLOW.RUN.ESCALATED");
     assert_eq!(
         said.last().unwrap()["reason_code"],
@@ -303,13 +302,13 @@ fn the_tries_are_forgotten_once_the_cell_answers() {
         assert!(next.resume_cloud_backoff(&id).unwrap());
     }
     let binding = common::status(&next, &id)["outputs"]["cloud_binding"].clone();
-    assert_eq!(binding["cell_resume_tries"], 11, "{binding}");
+    assert_eq!(binding["cell_resume_tries"], 11);
     // The cell answers and the run goes on (the planner then escalates it itself, with no
     // reason): nothing is left of the count.
     assert_eq!(next.drive(&id).unwrap(), "escalated");
     let binding = common::status(&next, &id)["outputs"]["cloud_binding"].clone();
-    assert!(binding.get("cell_resume_tries").is_none(), "{binding}");
-    assert!(binding.get("resume_retries").is_none(), "{binding}");
+    assert!(binding.get("cell_resume_tries").is_none());
+    assert!(binding.get("resume_retries").is_none());
     assert!(escalation(&next, &id).get("reason_code").is_none());
 }
 
@@ -326,15 +325,15 @@ fn tries_this_computer_could_not_make_never_ask_the_person() {
     // Asked only once the run went on (the planner then escalates it itself, with no reason).
     assert_eq!(tries_until_asked(&h, &next, &id), 18);
     let asked = escalation(&next, &id);
-    assert!(asked.get("reason_code").is_none(), "{asked}");
+    assert!(asked.get("reason_code").is_none());
     assert_eq!(
         chat_lines(&h),
         ["Tamma restarted, and this work went on from where it stopped."]
     );
     // Once the cell answered, the tries are forgotten.
     let binding = common::status(&next, &id)["outputs"]["cloud_binding"].clone();
-    assert!(binding.get("cell_resume_tries").is_none(), "{binding}");
-    assert!(binding.get("resume_retries").is_none(), "{binding}");
+    assert!(binding.get("cell_resume_tries").is_none());
+    assert!(binding.get("resume_retries").is_none());
 }
 
 /// A run another try already drives is left to it: nothing is said, nothing starts afresh.
@@ -372,13 +371,45 @@ fn a_run_nothing_tells_where_it_stopped_asks_the_person_saying_why() {
 #[test]
 fn a_run_the_cell_had_finished_ends_as_it_ended_and_says_nothing_went_on() {
     let (h, id) = interrupted();
-    let planner = Restarted::new([CloudResume::Finished]);
+    let planner = Restarted::new([CloudResume::CellUnavailable, CloudResume::Finished]);
     let next = restarted(&h, &planner);
+    // One try the cell could not answer, so there is a count to forget.
+    assert_eq!(next.drive(&id).unwrap(), "waiting");
+    let binding = common::status(&next, &id)["outputs"]["cloud_binding"].clone();
+    assert_eq!(binding["cell_resume_tries"], 1);
+    assert_eq!(binding["resume_retries"], 1);
+    h.clock.advance(1_000);
+    assert!(next.resume_cloud_backoff(&id).unwrap());
     assert_eq!(next.drive(&id).unwrap(), "escalated");
-    assert_eq!(planner.resumes(), 1);
+    assert_eq!(planner.resumes(), 2);
     assert!(chat_lines(&h).is_empty(), "nothing went on");
-    let saved = common::status(&next, &id);
-    assert!(saved["outputs"]["cloud_binding"]["resume_retries"].is_null());
+    let binding = common::status(&next, &id)["outputs"]["cloud_binding"].clone();
+    assert!(binding.get("cell_resume_tries").is_none());
+    assert!(binding.get("resume_retries").is_none());
+}
+
+/// Once the person was asked after the tries were spent, their go-on asks the cell again at
+/// once: the wait set before the last try is not waited out. (The count is not started again:
+/// a cell that still cannot answer asks them again at once, rather than for another round.)
+#[test]
+fn a_person_going_on_after_the_tries_were_spent_asks_the_cell_again_at_once() {
+    let (h, id) = interrupted();
+    let mut outcomes = cell_unavailable(12);
+    outcomes.push(CloudResume::Resumed);
+    let planner = Restarted::new(outcomes);
+    let next = restarted(&h, &planner);
+    assert_eq!(tries_until_asked(&h, &next, &id), 12);
+    let due = common::status(&next, &id)["outputs"]["cloud_binding"]["retry_after_ms"]
+        .as_i64()
+        .unwrap();
+    assert!(due > h.clock_now(), "a wait was set before the last try");
+    next.workflow_resume(json!({"workflow_id": id}), "local:test")
+        .unwrap();
+    assert_eq!(planner.resumes(), 13, "asked again at once");
+    assert_eq!(
+        chat_lines(&h),
+        ["Tamma restarted, and this work went on from where it stopped."]
+    );
 }
 
 /// The cell halts the bound run; a continuation's run escalates (so the work stops there).

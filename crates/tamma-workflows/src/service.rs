@@ -339,6 +339,12 @@ pub trait CloudPlanner: Send + Sync {
         Ok(None)
     }
     fn status(&self, run_id: &str) -> Result<String>;
+    /// Why an `escalated` remote run was escalated, when Tamma itself escalated it (its stable
+    /// code, such as `history_incomplete`): it goes with the escalation to the person. A
+    /// reason of the cell's own is not given here.
+    fn escalation_reason(&self, _run_id: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     fn cancel(&self, run_id: &str) -> Result<()>;
     /// Checks whether `run_id` still exists on the remote cell or has expired/been purged.
     fn cell_run_presence(&self, _run_id: &str) -> Result<CellRunPresence> {
@@ -367,14 +373,16 @@ pub enum CloudResume {
     /// could not be read): tried again later, never started afresh.
     Retry,
     /// The cell could not answer now (unreachable, busy, failed on its side): tried again
-    /// later, as often in a row as the flow's `cloud_resume.max_tries` allows; then the
+    /// later, as often in a row as the engine's bound allows (`CLOUD_RESUME_TRIES`); then the
     /// person is asked.
     CellUnavailable,
     /// The cell had finished it while Tamma was stopped (completed, not delivered or
     /// escalated): it ends as the run's own ending says, and nothing says it went on.
     Finished,
-    /// Nothing tells where the run stopped, for `reason` (`history_incomplete`): it is neither
-    /// redone nor skipped, and the person is asked.
+    /// The person is asked, for `reason`: nothing tells where the run stopped
+    /// (`history_incomplete`), the cell refused the resume for good (`resume_refused`), it
+    /// finished in a way Tamma cannot end it with (`ended_on_cell`), or what it had reached
+    /// here cannot be used (`kept_delivery_unusable`). It is neither redone nor skipped.
     Escalated { reason: String },
     /// The run had ended on the cell while Tamma was stopped, for `reason` (`wait_expired`,
     /// `run_expired`): it ends here the same way.
