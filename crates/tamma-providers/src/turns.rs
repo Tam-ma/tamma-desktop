@@ -1539,11 +1539,10 @@ impl LiveTurn {
                 .iter()
                 .map(|a| a.action.clone())
                 .collect::<Vec<_>>();
-            // An allow that rests on a folder the turn did not know is this call's alone.
-            let folder_unknown = crate::orchestrator_judge::unknown_folder(ask);
+            // The shape is an MCP tool's (Layer 3): no shell folder for the allow to rest on.
             if let Some(key) = shape
                 .as_ref()
-                .filter(|_| !kept && !folder_unknown)
+                .filter(|_| !kept)
                 .and_then(|s| s.key_for(&named))
             {
                 policy.memory.remember(&NewMemory {

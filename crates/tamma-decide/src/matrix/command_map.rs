@@ -33,6 +33,9 @@ pub const COMMAND_MAP_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum accepted size (in bytes) of the signed command-map envelope and decoded JSON payload.
 pub const MAX_COMMAND_MAP_BYTES: usize = 512 * 1024;
+/// The program a shape names for a program run by a path the rules cannot read (`./x.sh`,
+/// `bin/tool`, `/tmp/ls`, a shell running a script file whose body was not read).
+pub const UNTRUSTED_PATH: &str = "<untrusted_path>";
 
 /// Maximum number of forms accepted in a single command map.
 pub const MAX_COMMAND_MAP_FORMS: usize = 1_000;
@@ -379,6 +382,12 @@ pub struct CommandMapSpec {
     /// Defaults to `false` (off until the git commit/push workflow decision lands).
     #[serde(default)]
     pub allow_s1_git_commit_push_chain: bool,
+    /// Programs every use of which a form must name: one no form matches is ACTION.MISSING,
+    /// as a program the map does not list, never a rejection of a form (`map.*`, 85). For a
+    /// program that can also change things outside this computer (`wrangler deploy`,
+    /// `xcodebuild archive`, `rails s -e production`), whose forms list only its local uses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exact_programs: Vec<String>,
     #[serde(default)]
     pub forms: Vec<CommandFormSpec>,
 }
@@ -391,6 +400,8 @@ struct RawCommandMapPayload {
     schema_version: u32,
     #[serde(default)]
     allow_s1_git_commit_push_chain: bool,
+    #[serde(default)]
+    exact_programs: Vec<String>,
     #[serde(default)]
     forms: Vec<serde_json::Value>,
 }
@@ -447,6 +458,8 @@ pub struct CommandMap {
     key_id: Option<String>,
     issued_at: Option<String>,
     allow_s1_git_commit_push_chain: bool,
+    /// [`CommandMapSpec::exact_programs`].
+    exact_programs: HashSet<String>,
     dropped_forms: Vec<DroppedForm>,
 }
 
@@ -711,7 +724,7 @@ pub fn build_command_shape(
     let command = if untrusted_path || raw_argv0_full.contains('/') || raw_argv0_full.contains('\\')
     {
         if untrusted_path {
-            "<untrusted_path>".to_owned()
+            UNTRUSTED_PATH.to_owned()
         } else {
             let base = raw_argv0_full.rsplit(['/', '\\']).next().unwrap_or("");
             if is_valid_command_name(base) && base.len() <= 40 && shape_name_shown(base) {
@@ -2247,6 +2260,7 @@ impl CommandMap {
             key_id: None,
             issued_at: None,
             allow_s1_git_commit_push_chain: false,
+            exact_programs: HashSet::new(),
             dropped_forms: Vec::new(),
         }
     }
@@ -2410,6 +2424,7 @@ impl CommandMap {
             key_id: None,
             issued_at: None,
             allow_s1_git_commit_push_chain: raw.allow_s1_git_commit_push_chain,
+            exact_programs: raw.exact_programs.into_iter().collect(),
             dropped_forms,
         })
     }
@@ -2509,6 +2524,10 @@ impl CommandMap {
                     }
                 }
             }
+        }
+        // A use of an exact program no form names is not a rejected form of it.
+        if self.exact_programs.contains(cmd0) {
+            return SegmentMapOutcome::Rejected(MapRejectionReason::UnmappedSubcommand);
         }
         SegmentMapOutcome::Rejected(best_rejection)
     }

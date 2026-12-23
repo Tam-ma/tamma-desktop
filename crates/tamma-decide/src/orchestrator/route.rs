@@ -160,7 +160,7 @@ fn route_by_rules(ask: &Ask<'_>) -> Routing {
     // Unclear to the rules: the model maps it, unless the engine reads a command in it above
     // the dial itself.
     let unclear = || {
-        if known_escalation(ask) || runs_unlisted_program(ask) {
+        if known_escalation(ask) || runs_unlisted_program(ask) || runs_unread_program_path(ask) {
             routing(RouteTo::Person, RouteRule::AlwaysAsk, None)
         } else if ask.policy.held_beyond_reading() || read_only_write(ask) {
             // A policy or scope guard holds it too, or a read-only step's line writes the
@@ -171,12 +171,11 @@ fn route_by_rules(ask: &Ask<'_>) -> Routing {
             routing(RouteTo::Judge, RouteRule::Unclear, None)
         }
     };
-    // A tool the harness does not have, a command the engine could not take apart, or a
-    // program the command map does not know, whose other parts are all within the dial: the
-    // rules cannot read it either way.
+    // A tool the harness does not have, or a command the engine could not take apart whose
+    // other parts are all within the dial: the rules cannot read it either way. (A program the
+    // command map does not know is always-ask below: the person answers it, never the model.)
     if guard == ReasonCode::UnknownAction
         || (unreadable_shell(&ask.rules.action_id) && ask.shell && read_parts_within_dial(ask))
-        || (guard == ReasonCode::ActionMissing && only_unread_parts_reach(ask))
     {
         return unclear();
     }
@@ -370,6 +369,20 @@ fn runs_unlisted_program(ask: &Ask<'_>) -> bool {
                 unlisted(audit.shape.iter().flat_map(|s| s.parts.iter()))
             })
         })
+}
+
+/// Whether a shell call runs a program by a path the rules cannot read: a script whose body
+/// the part-by-part pass did not read whole (`./x.sh`, `bash scripts/x.sh`), or any other
+/// program file (`bin/tool`, `/tmp/ls`). The rules decide a script they read; one they cannot
+/// read is the person's, and the model is not asked (owner's rule for #1100).
+fn runs_unread_program_path(ask: &Ask<'_>) -> bool {
+    ask.shell
+        && ask
+            .rules
+            .shape
+            .iter()
+            .flat_map(|s| s.parts.iter())
+            .any(|p| p.command == crate::matrix::command_map::UNTRUSTED_PATH)
 }
 
 /// Whether a shell call the engine could not read whole has a command in it, between its
