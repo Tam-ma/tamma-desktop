@@ -1754,9 +1754,14 @@ mod peer_tests {
 
 #[cfg(test)]
 mod tests {
-    /// Review of #1124 (L11): a kept start's principal is checked as it is made. Only a paired
-    /// device's needs the device still paired; with remote access closed, a device's is not
-    /// made. (A revoked device reads as not active: tamma-saqr's lifecycle test.)
+    use std::sync::Arc;
+
+    use tamma_saqr::SaqrError;
+
+    /// Review of #1124 (L11, round 3 M2): a kept start's principal is checked as it is made.
+    /// Only a paired device's needs the device still paired; with remote access not open yet,
+    /// or its record unreadable, a device's cannot be told and stays kept. (A revoked device
+    /// reads as not active: tamma-saqr's lifecycle test.)
     #[test]
     fn a_kept_start_from_a_device_needs_remote_access_open() {
         use tamma_workflows::prompt_wait::Asker;
