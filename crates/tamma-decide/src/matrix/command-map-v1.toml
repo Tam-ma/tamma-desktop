@@ -268,6 +268,25 @@ where = ["in"]
 double_dash = "forbidden"
 examples = { match = ["true"] }
 
+# `set -e`, `set -euo pipefail` and the like at the top of a script: they change only when the
+# shell stops and what it prints, never what runs, what it reads or where (no `set --`, no
+# `-a`/`-f`/`-o posix`; a `+` form is not read). A bare `set` prints every variable, secrets
+# included, so one option is required.
+[[form]]
+id = "set.shell_options"
+command = "set"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+double_dash = "forbidden"
+options = [
+  { names = ["-e", "-u", "-x", "-E"], arity = "flag" },
+  { names = ["-o"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["errexit", "nounset", "pipefail", "xtrace", "errtrace"] }, cluster_tail = true },
+]
+required_any_option = ["-e", "-u", "-x", "-E", "-o"]
+examples = { match = ["set -e", "set -eu", "set -euo pipefail", "set -o pipefail", "set -x"], not_match = ["set -- a b", "set -a", "set -f", "set -o posix", "set x", "set"] }
+
 [[form]]
 id = "false.noop"
 command = "false"
@@ -4627,8 +4646,8 @@ verb = ["execute"]
 where = ["in"]
 double_dash = "forbidden"
 options = [
-  { names = ["-k", "--keep_going", "--nobuild", "--verbose_failures"], arity = "flag" },
-  { names = ["-c", "--compilation_mode"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["fastbuild", "dbg", "opt"] } },
+  { names = ["-k", "--nobuild"], arity = "flag" },
+  { names = ["-c"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["fastbuild", "dbg", "opt"] } },
   { names = ["--config"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
   { names = ["--jobs", "-j"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
 ]
@@ -4645,15 +4664,14 @@ verb = ["execute"]
 where = ["in"]
 double_dash = "forbidden"
 options = [
-  { names = ["-k", "--keep_going", "--verbose_failures", "--nocache_test_results"], arity = "flag" },
-  { names = ["-c", "--compilation_mode"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["fastbuild", "dbg", "opt"] } },
-  { names = ["--test_output"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["summary", "errors", "all", "streamed"] } },
-  { names = ["--config", "--test_filter"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-k"], arity = "flag" },
+  { names = ["-c"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["fastbuild", "dbg", "opt"] } },
+    { names = ["--config"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
   { names = ["--jobs", "-j"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
 ]
 positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["bazel test //...", "bazel test --test_output=errors //pkg:all"], not_match = ["bazel test --remote_executor=grpc://x //..."] }
+examples = { match = ["bazel test //...", "bazel test -c opt //pkg:all"], not_match = ["bazel test --remote_executor=grpc://x //..."] }
 
 [[form]]
 id = "bazel.run"
@@ -4663,7 +4681,7 @@ action_id = "shell.run.local"
 verb = ["execute"]
 where = ["in"]
 options = [
-  { names = ["-c", "--compilation_mode"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["fastbuild", "dbg", "opt"] } },
+  { names = ["-c"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["fastbuild", "dbg", "opt"] } },
   { names = ["--config"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
 ]
 positionals = { pre_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }], post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
@@ -4878,6 +4896,8 @@ action_id = "shell.run.local"
 verb = ["execute"]
 where = ["in"]
 double_dash = "forbidden"
+# The words after the task's name are the task's own arguments (`deno task test --watch`).
+options_after_positionals = false
 options = [
   { names = ["-q", "--quiet"], arity = "flag" },
   { names = ["--config", "-c"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
@@ -4936,7 +4956,6 @@ examples = { match = ["mix test", "mix test test/my_test.exs --trace", "mix comp
 [[form]]
 id = "mix.deps.get"
 command = "mix"
-subcommand = ["deps.get"]
 action_id = "deps.install"
 verb = ["read", "execute"]
 where = ["remote", "in"]
@@ -4944,6 +4963,7 @@ double_dash = "forbidden"
 options = [
   { names = ["--only"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
 ]
+positionals = { any = [{ kind = { kind = "literal", value = "deps.get" }, repeat = { type = "exact", count = 1 } }] }
 guards = ["requires_cwd_in_run"]
 examples = { match = ["mix deps.get"] }
 
