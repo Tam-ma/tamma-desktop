@@ -77,7 +77,9 @@ pub const OWN_RUN: &str = "own_run";
 /// The engine API version: it rises whenever the engine adds or changes an action, a node
 /// kind, an event shape or the definition schema. A definition names the lowest it needs
 /// (`requires.engine`), and a newer one than this engine is refused.
-pub const ENGINE_API_VERSION: u32 = 3;
+/// 4 (0.1.71): structured requirements `assumptions`, a criterion's `source` and
+/// `workflow.answer`'s `assumptions` (other 0.1.71 changes add theirs under the same number).
+pub const ENGINE_API_VERSION: u32 = 4;
 
 /// Prompt cell named by a `kind: "model"` stage in an engine >=3 local flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2001,6 +2003,26 @@ mod tests {
                 "sample.repos.scan 1.0.0 needs engine >={newer_engine}; this engine is \
                  {ENGINE_API_VERSION}"
             )
+        );
+    }
+
+    /// Engine 4 (0.1.71) still runs what needs an older engine, and refuses what needs 5.
+    #[test]
+    fn engine_4_loads_flows_for_engines_2_and_3_and_refuses_one_for_5() {
+        assert_eq!(ENGINE_API_VERSION, 4);
+        for older in [">=1", ">=2", ">=3", ">=4"] {
+            let text = discover_with(|f| f["requires"]["engine"] = json!(older));
+            let loaded = load(&[(SAMPLE_ID, &text)]);
+            assert!(
+                loaded.flow(SAMPLE_ID).is_some(),
+                "{older}: {:?}",
+                loaded.broken
+            );
+        }
+        let five = reason(&discover_with(|f| f["requires"]["engine"] = json!(">=5")));
+        assert_eq!(
+            five,
+            "sample.repos.scan 1.0.0 needs engine >=5; this engine is 4"
         );
     }
 
