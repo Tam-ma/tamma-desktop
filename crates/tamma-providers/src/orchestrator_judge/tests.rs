@@ -642,6 +642,11 @@ fn no_reply_by_the_deadline_a_failed_turn_or_no_judge_goes_to_the_person() {
         &|| false,
     );
     assert_eq!(record.outcome, JudgeOutcome::Failed);
+    // The ask's record says why the judge could not answer, not only that it failed.
+    assert_eq!(
+        record.reason.as_deref(),
+        Some("the judge turn failed: The account is out of usage.")
+    );
 
     let record = run(None, &ask, "p", &|| false);
     assert_eq!(record.outcome, JudgeOutcome::Unavailable);
