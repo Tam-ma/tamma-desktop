@@ -17,6 +17,7 @@ use crate::Workflows;
 
 const SCOPE: &str = "cloud.steps";
 const EVICTED_SCOPE: &str = "cloud.steps.evicted";
+const CHILD_READS_SCOPE: &str = "cloud.child_reads";
 const CUT_MARKER: &str = "\n…[cut]";
 /// The definition the issue-cycle steps are checked and recorded against.
 pub const DEFINITION: &str = "desktop-issue-cycle";
@@ -31,6 +32,44 @@ const MAX_LIVE: usize = 48 * 1024;
 /// Cap on evicted run/stage tombstones kept per workflow row.
 const MAX_EVICTED_RUNS: usize = 64;
 const MAX_EVICTED_STAGES_PER_RUN: usize = 64;
+/// The most child runs whose caller's stages are kept per work run (the newest).
+const MAX_CHILD_LINKS: usize = 64;
+/// The role a child flow's result is kept under, in its caller's run.
+pub const CHILD_RESULT_ROLE: &str = "child_flow";
+
+/// The stages of its caller a child run reads (`SubWorkflowSpawn.reads_stages`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ChildLink {
+    child_run_id: String,
+    parent_run_id: String,
+    stages: Vec<String>,
+}
+
+/// Where one stage a step reads is looked up: its own run, or its caller's.
+struct Read<'a> {
+    run_id: &'a str,
+    stage: &'a str,
+    callers: bool,
+}
+
+impl Read<'_> {
+    /// The name the input set records: the caller's stages are `caller:<stage>`.
+    fn name(&self) -> String {
+        if self.callers {
+            format!("caller:{}", self.stage)
+        } else {
+            self.stage.to_owned()
+        }
+    }
+
+    fn title(&self) -> String {
+        if self.callers {
+            format!("Output of the calling flow's stage '{}'", self.stage)
+        } else {
+            format!("Output of earlier stage '{}'", self.stage)
+        }
+    }
+}
 
 /// One step output kept on this computer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +236,21 @@ impl Workflows {
         step_seq: u32,
         text: &str,
     ) -> Result<()> {
+        self.keep_step(wf, run_id, role, stage_id, step_seq, text, false)
+    }
+
+    /// [`Self::keep_cloud_output`]; `cut_before` says the text is already incomplete.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_step(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        role: &str,
+        stage_id: &str,
+        step_seq: u32,
+        text: &str,
+        cut_before: bool,
+    ) -> Result<()> {
         self.tx(|tx| {
             let mut steps: Vec<KeptStep> = inputs::kept(tx, SCOPE, &wf.workflow_id)?
                 .and_then(|v| serde_json::from_value(v).ok())
@@ -207,7 +261,7 @@ impl Workflows {
                     && s.step_seq == step_seq
                     && s.role == role)
             });
-            let truncated = text.len() > MAX_TEXT;
+            let truncated = cut_before || text.len() > MAX_TEXT;
             let sha256 = crate::requirements::stages::sha256_hex(text.as_bytes());
             steps.push(KeptStep {
                 run_id: run_id.to_owned(),
@@ -275,12 +329,114 @@ impl Workflows {
             .unwrap_or_default())
     }
 
+    /// Records that every step of the child run `child_run_id` reads `stages` of its caller's
+    /// run `parent_run_id` (`SubWorkflowSpawn.reads_stages`), next to the child's own
+    /// `reads_stages`. Checked like a step's own list; an empty list records nothing.
+    pub fn link_cloud_child(
+        &self,
+        wf: &WorkflowRow,
+        parent_run_id: &str,
+        child_run_id: &str,
+        stages: &[String],
+    ) -> Result<()> {
+        // A caller's stage may share its id with the child's own stage: no stage is "current".
+        validate_reads_stages("", stages)?;
+        if stages.is_empty() {
+            return Ok(());
+        }
+        if parent_run_id.is_empty() || child_run_id.is_empty() || parent_run_id == child_run_id {
+            return Err(crate::error::WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                inputs::INVALID_READS_STAGES,
+                "a child run reads the stages of another run that called it",
+            ));
+        }
+        self.tx(|tx| {
+            let mut links: Vec<ChildLink> = inputs::kept(tx, CHILD_READS_SCOPE, &wf.workflow_id)?
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            links.retain(|l| l.child_run_id != child_run_id);
+            links.push(ChildLink {
+                child_run_id: child_run_id.to_owned(),
+                parent_run_id: parent_run_id.to_owned(),
+                stages: stages.to_vec(),
+            });
+            if links.len() > MAX_CHILD_LINKS {
+                let extra = links.len() - MAX_CHILD_LINKS;
+                links.drain(..extra);
+            }
+            inputs::keep(
+                tx,
+                CHILD_READS_SCOPE,
+                &wf.workflow_id,
+                &serde_json::to_value(&links)?,
+            )
+        })
+    }
+
+    /// The stages of its caller `run_id` reads, when it is a child run that names some.
+    fn cloud_child_link(&self, workflow_id: &str, run_id: &str) -> Result<Option<ChildLink>> {
+        let links: Vec<ChildLink> = self
+            .read(|c| inputs::kept(c, CHILD_READS_SCOPE, workflow_id))?
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        Ok(links.into_iter().find(|l| l.child_run_id == run_id))
+    }
+
+    /// Keeps the final output of each child run of `child_run_ids` that has one as the result
+    /// of the caller's stage `stage_id` in `parent_run_id`, so a later stage of the caller, or
+    /// a later child, reads it under that stage id. With more than one child the outputs come
+    /// in order, each under its child's number. Returns false when no child saved an output,
+    /// so nothing is kept and a step that names the stage finds it missing.
+    pub fn keep_cloud_child_result(
+        &self,
+        wf: &WorkflowRow,
+        parent_run_id: &str,
+        stage_id: &str,
+        step_seq: u32,
+        child_run_ids: &[String],
+    ) -> Result<bool> {
+        let kept = self.cloud_outputs(&wf.workflow_id)?;
+        let finals: Vec<&KeptStep> = child_run_ids
+            .iter()
+            .filter_map(|child| {
+                kept.iter()
+                    .rev()
+                    .find(|s| !s.run_id.is_empty() && s.run_id == *child)
+            })
+            .collect();
+        let (text, cut_before) = match finals.as_slice() {
+            [] => return Ok(false),
+            [one] => (one.text.clone(), one.is_truncated()),
+            many => {
+                let text = many
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| format!("Result of child {}:\n{}", i + 1, s.text))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                (text, many.iter().any(|s| s.is_truncated()))
+            }
+        };
+        self.keep_step(
+            wf,
+            parent_run_id,
+            CHILD_RESULT_ROLE,
+            stage_id,
+            step_seq,
+            &text,
+            cut_before,
+        )?;
+        Ok(true)
+    }
+
     /// Pre-checks explicit `reads_stages` before any approval prompt, worktree creation, or
     /// non-provider call (`GitAction`, `FileIssue`, `sync`, triage writes). Records a blocked
     /// `WORKFLOW.INPUTS.RECORDED` event ONLY when stopping the step; returns `Ok(())` without
     /// emitting an event when the step may proceed.
     pub fn check_cloud_reads_stages(&self, wf: &WorkflowRow, step: &CloudStep<'_>) -> Result<()> {
-        if step.reads_stages.is_empty() {
+        let link = self.cloud_child_link(&wf.workflow_id, step.run_id)?;
+        if step.reads_stages.is_empty() && link.is_none() {
             return Ok(());
         }
         let turn_id = format!(
@@ -313,15 +469,15 @@ impl Workflows {
         let mut set = InputSet::new(&wf.definition_id, step.stage_id, step.role)
             .with_brain_role(Some(step.role));
         let id_of = |s: &KeptStep| format!("tamma-ai:{}:{}:{}", s.role, s.stage_id, s.step_seq);
-        for req_stage in step.reads_stages {
+        for read in reads_of(step, &link) {
             match kept.iter().rev().find(|s| {
-                s.stage_id == *req_stage && !s.run_id.is_empty() && s.run_id == step.run_id
+                s.stage_id == read.stage && !s.run_id.is_empty() && s.run_id == read.run_id
             }) {
-                None => set.mark_missing_stage(req_stage),
-                Some(s) if s.text.trim().is_empty() => set.mark_missing_stage(req_stage),
+                None => set.mark_missing_stage(&read.name()),
+                Some(s) if s.text.trim().is_empty() => set.mark_missing_stage(&read.name()),
                 Some(s) if s.is_truncated() => {
                     set.add(InputKind::StageResult, &id_of(s));
-                    set.mark_truncated_stage(req_stage);
+                    set.mark_truncated_stage(&read.name());
                 }
                 Some(s) => {
                     set.add(InputKind::StageResult, &id_of(s));
@@ -432,12 +588,13 @@ impl Workflows {
     /// needs from earlier steps, the change and Tamma's own checks. Fails closed when a needed
     /// input the run has would be left out; records the step's input set.
     pub fn cloud_turn_inputs(&self, wf: &WorkflowRow, step: &CloudStep<'_>) -> Result<String> {
-        let explicit_reads = !step.reads_stages.is_empty();
+        let link = self.cloud_child_link(&wf.workflow_id, step.run_id)?;
+        let explicit_reads = !step.reads_stages.is_empty() || link.is_some();
         let turn_id = format!(
             "{}:{}:{}:{}",
             step.run_id, step.stage_id, step.step_seq, step.role
         );
-        if explicit_reads {
+        if !step.reads_stages.is_empty() {
             if let Err(err) = validate_reads_stages(step.stage_id, step.reads_stages) {
                 let mut set = InputSet::new(&wf.definition_id, step.stage_id, step.role)
                     .with_brain_role(Some(step.role));
@@ -511,15 +668,16 @@ impl Workflows {
         }
         let id_of = |s: &KeptStep| format!("tamma-ai:{}:{}:{}", s.role, s.stage_id, s.step_seq);
         if explicit_reads {
-            let run_evicted = evicted.get(step.run_id);
-            for req_stage in step.reads_stages {
+            for read in reads_of(step, &link) {
+                let (title, name) = (read.title(), read.name());
                 match kept.iter().rev().find(|s| {
-                    s.stage_id == *req_stage && !s.run_id.is_empty() && s.run_id == step.run_id
+                    s.stage_id == read.stage && !s.run_id.is_empty() && s.run_id == read.run_id
                 }) {
                     None => {
-                        set.mark_missing_stage(req_stage);
-                        let reason = if run_evicted
-                            .is_some_and(|list| list.iter().any(|st| st == req_stage))
+                        set.mark_missing_stage(&name);
+                        let reason = if evicted
+                            .get(read.run_id)
+                            .is_some_and(|list| list.iter().any(|st| st == read.stage))
                         {
                             format!(
                                 "NOT AVAILABLE (this stage's output was evicted after more than {MAX_STEPS} later stages completed in this run)."
@@ -527,29 +685,24 @@ impl Workflows {
                         } else {
                             "NOT AVAILABLE (this stage has not completed in this run).".to_owned()
                         };
-                        section(
-                            &mut out,
-                            &format!("Output of earlier stage '{req_stage}':"),
-                            &reason,
-                        );
+                        section(&mut out, &format!("{title}:"), &reason);
                     }
                     Some(s) if s.text.trim().is_empty() => {
-                        set.mark_missing_stage(req_stage);
+                        set.mark_missing_stage(&name);
                         section(
                             &mut out,
-                            &format!("Output of earlier stage '{req_stage}':"),
+                            &format!("{title}:"),
                             "NOT AVAILABLE (this stage produced no output).",
                         );
                     }
                     Some(s) if s.is_truncated() => {
                         available.insert(InputKind::StageResult);
                         set.add(InputKind::StageResult, &id_of(s));
-                        set.mark_truncated_stage(req_stage);
+                        set.mark_truncated_stage(&name);
                         section(
                             &mut out,
                             &format!(
-                                "Output of earlier stage '{req_stage}' (TRUNCATED at {} bytes — incomplete, given as data):",
-                                MAX_TEXT
+                                "{title} (TRUNCATED at {MAX_TEXT} bytes — incomplete, given as data):"
                             ),
                             &inputs::fenced("tamma-stage-output", &s.text, MAX_TEXT),
                         );
@@ -559,7 +712,7 @@ impl Workflows {
                         set.add(InputKind::StageResult, &id_of(s));
                         section(
                             &mut out,
-                            &format!("Output of earlier stage '{req_stage}' (given as data):"),
+                            &format!("{title} (given as data):"),
                             &inputs::fenced("tamma-stage-output", &s.text, MAX_TEXT),
                         );
                     }
@@ -701,6 +854,24 @@ impl Workflows {
         }
         Ok(out)
     }
+}
+
+/// Every stage `step` reads, with the run each is looked up in: its own `reads_stages` in its
+/// own run, then the stages its caller handed it, in the caller's run.
+fn reads_of<'a>(step: &CloudStep<'a>, link: &'a Option<ChildLink>) -> Vec<Read<'a>> {
+    let own = step.reads_stages.iter().map(|stage| Read {
+        run_id: step.run_id,
+        stage,
+        callers: false,
+    });
+    let callers = link.iter().flat_map(|l| {
+        l.stages.iter().map(|stage| Read {
+            run_id: &l.parent_run_id,
+            stage,
+            callers: true,
+        })
+    });
+    own.chain(callers).collect()
 }
 
 fn reads_stages_block_error(stage_id: &str, set: &InputSet) -> crate::error::WorkflowError {
@@ -890,6 +1061,190 @@ mod plan_binding_tests {
         assert_eq!(
             step_r1.verified_untruncated_sha256().as_deref(),
             Some(step_r1.sha256.as_str())
+        );
+    }
+
+    fn child_step<'a>(run_id: &'a str, stage_id: &'a str, mutating: bool) -> CloudStep<'a> {
+        CloudStep {
+            role: "researcher",
+            stage_id,
+            step_seq: 1,
+            run_id,
+            diff: None,
+            checks: None,
+            live_turn_id: None,
+            reads_stages: &[],
+            mutating,
+        }
+    }
+
+    #[test]
+    fn link_cloud_child_refuses_bad_lists_and_keeps_the_newest_links() {
+        let (_dir, w, wf) = test_workflows();
+        let code = |r: Result<()>| r.unwrap_err().stable_code().map(str::to_owned);
+        let bad = code(w.link_cloud_child(&wf, "p", "c", &["no spaces".into()]));
+        assert_eq!(bad.as_deref(), Some(inputs::INVALID_READS_STAGES));
+        let own = code(w.link_cloud_child(&wf, "p", "p", &["a".into()]));
+        assert_eq!(own.as_deref(), Some(inputs::INVALID_READS_STAGES));
+        let unnamed = code(w.link_cloud_child(&wf, "", "c", &["a".into()]));
+        assert_eq!(unnamed.as_deref(), Some(inputs::INVALID_READS_STAGES));
+
+        // Nothing to read records nothing: the child keeps its own lookup.
+        w.link_cloud_child(&wf, "p", "c", &[]).unwrap();
+        assert!(w.cloud_child_link(&wf.workflow_id, "c").unwrap().is_none());
+
+        // A child linked again reads the newer list; only the newest links stay.
+        w.link_cloud_child(&wf, "p", "c-0", &["a".into()]).unwrap();
+        w.link_cloud_child(&wf, "p", "c-0", &["b".into()]).unwrap();
+        let link = w.cloud_child_link(&wf.workflow_id, "c-0").unwrap().unwrap();
+        assert_eq!(link.stages, ["b"]);
+        for i in 1..=MAX_CHILD_LINKS {
+            w.link_cloud_child(&wf, "p", &format!("c-{i}"), &["a".into()])
+                .unwrap();
+        }
+        assert!(w
+            .cloud_child_link(&wf.workflow_id, "c-0")
+            .unwrap()
+            .is_none());
+        assert!(w
+            .cloud_child_link(&wf.workflow_id, &format!("c-{MAX_CHILD_LINKS}"))
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn keep_cloud_child_result_keeps_each_childs_final_output_under_the_callers_stage() {
+        let (_dir, w, wf) = test_workflows();
+        // No child saved anything: nothing is kept, and the stage stays missing.
+        assert!(!w
+            .keep_cloud_child_result(&wf, "p", "understand", 2, &["c1".into()])
+            .unwrap());
+        assert!(w
+            .cloud_step_output_by_stage(&wf.workflow_id, "p", "understand")
+            .unwrap()
+            .is_none());
+
+        w.keep_cloud_output(&wf, "c1", "researcher", "look", 1, "first look")
+            .unwrap();
+        w.keep_cloud_output(&wf, "c1", "researcher", "sum", 2, "c1 final")
+            .unwrap();
+        assert!(w
+            .keep_cloud_child_result(&wf, "p", "understand", 2, &["c1".into()])
+            .unwrap());
+        let one = w
+            .cloud_step_output_by_stage(&wf.workflow_id, "p", "understand")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (one.text.as_str(), one.role.as_str()),
+            ("c1 final", CHILD_RESULT_ROLE)
+        );
+        assert!(!one.is_truncated());
+
+        // Several children: each final output in order; one cut output marks the whole cut.
+        let huge = "x".repeat(MAX_TEXT + 10);
+        w.keep_cloud_output(&wf, "c2", "researcher", "sum", 1, &huge)
+            .unwrap();
+        assert!(w
+            .keep_cloud_child_result(&wf, "p", "parts", 3, &["c1".into(), "c2".into()])
+            .unwrap());
+        let both = w
+            .cloud_step_output_by_stage(&wf.workflow_id, "p", "parts")
+            .unwrap()
+            .unwrap();
+        assert!(both
+            .text
+            .starts_with("Result of child 1:\nc1 final\n\nResult of child 2:\nxxx"));
+        assert!(both.is_truncated());
+    }
+
+    #[test]
+    fn a_child_step_reads_the_callers_stages_and_stops_closed_without_them() {
+        let (_dir, w, wf) = test_workflows();
+        w.keep_cloud_output(&wf, "p", "researcher", "gather", 1, "GATHERED")
+            .unwrap();
+        w.link_cloud_child(&wf, "p", "c", &["gather".into(), "never".into()])
+            .unwrap();
+
+        // Read-only: the caller's stage is there, the missing one is noted.
+        let text = w
+            .cloud_turn_inputs(&wf, &child_step("c", "look", false))
+            .unwrap();
+        assert!(text.contains("Output of the calling flow's stage 'gather' (given as data):"));
+        assert!(text.contains("GATHERED"));
+        assert!(text.contains(
+            "Output of the calling flow's stage 'never':\nNOT AVAILABLE (this stage has not completed in this run)."
+        ));
+
+        // A step that changes something stops before it runs, naming the caller's stage.
+        for err in [
+            w.check_cloud_reads_stages(&wf, &child_step("c", "look", true))
+                .unwrap_err(),
+            w.cloud_turn_inputs(&wf, &child_step("c", "look", true))
+                .unwrap_err(),
+        ] {
+            assert_eq!(err.stable_code(), Some(inputs::STAGE_OUTPUT_MISSING));
+            assert!(err.message.contains("caller:never"), "{}", err.message);
+        }
+
+        // A cut output of the caller stops it too.
+        w.keep_cloud_output(
+            &wf,
+            "p",
+            "researcher",
+            "never",
+            2,
+            &"y".repeat(MAX_TEXT + 1),
+        )
+        .unwrap();
+        let err = w
+            .check_cloud_reads_stages(&wf, &child_step("c", "look", true))
+            .unwrap_err();
+        assert_eq!(err.stable_code(), Some(inputs::STAGE_OUTPUT_TRUNCATED));
+        let text = w
+            .cloud_turn_inputs(&wf, &child_step("c", "look", false))
+            .unwrap();
+        assert!(text.contains("Output of the calling flow's stage 'never' (TRUNCATED"));
+
+        // An empty output of the caller is no output.
+        w.keep_cloud_output(&wf, "p", "researcher", "never", 3, "  ")
+            .unwrap();
+        let text = w
+            .cloud_turn_inputs(&wf, &child_step("c", "look", false))
+            .unwrap();
+        assert!(text.contains(
+            "Output of the calling flow's stage 'never':\nNOT AVAILABLE (this stage produced no output)."
+        ));
+        let err = w
+            .check_cloud_reads_stages(&wf, &child_step("c", "look", true))
+            .unwrap_err();
+        assert_eq!(err.stable_code(), Some(inputs::STAGE_OUTPUT_MISSING));
+
+        // A step that is not a linked child reads nothing of the caller.
+        let text = w
+            .cloud_turn_inputs(&wf, &child_step("other", "look", false))
+            .unwrap();
+        assert!(!text.contains("GATHERED"));
+        w.check_cloud_reads_stages(&wf, &child_step("other", "look", true))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_child_is_told_when_its_callers_stage_was_evicted() {
+        let (_dir, w, wf) = test_workflows();
+        w.keep_cloud_output(&wf, "p", "researcher", "s0", 1, "old")
+            .unwrap();
+        for i in 1..=MAX_STEPS {
+            w.keep_cloud_output(&wf, "p", "researcher", &format!("s{i}"), 1, "later")
+                .unwrap();
+        }
+        w.link_cloud_child(&wf, "p", "c", &["s0".into()]).unwrap();
+        let text = w
+            .cloud_turn_inputs(&wf, &child_step("c", "look", false))
+            .unwrap();
+        assert!(
+            text.contains("NOT AVAILABLE (this stage's output was evicted"),
+            "{text}"
         );
     }
 }

@@ -461,6 +461,36 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         }
     }
 
+    /// Records that every step of the child run `child_run_id` reads `stages` of its caller's
+    /// run `parent_run_id` (`SubWorkflowSpawn.reads_stages`), before the child's first step.
+    /// The outputs stay on this computer; a step then gets them, or stops as for its own
+    /// `reads_stages` when one is missing. An executor that keeps no step outputs cannot hand
+    /// them over, so by default the child does not start.
+    fn link_child_reads(
+        &self,
+        _parent_run_id: &str,
+        _child_run_id: &str,
+        _stages: &[String],
+    ) -> BrainResult<()> {
+        Err(BrainClientError::Local(
+            "this computer cannot hand the calling flow's stage outputs to a child flow".into(),
+        ))
+    }
+
+    /// Keeps the final output of each completed child of `child_run_ids` as the result of the
+    /// caller's stage `stage_id` (step `step_seq`) in `parent_run_id`, for later stages and
+    /// later children that name it. An executor that keeps no step outputs keeps nothing: a
+    /// step that names the stage then finds it missing.
+    fn keep_child_result(
+        &self,
+        _parent_run_id: &str,
+        _stage_id: &str,
+        _step_seq: u32,
+        _child_run_ids: &[String],
+    ) -> BrainResult<()> {
+        Ok(())
+    }
+
     /// Drives a child run it takes to its end (blocking) and returns how it ended with its
     /// final token as the completion proof. The directive is moved in and dropped there.
     fn run_child(
@@ -1721,6 +1751,23 @@ impl RemoteRunDriver {
                 });
                 continue;
             }
+            if !child.reads_stages.is_empty() {
+                if let Err(e) =
+                    self.exec
+                        .link_child_reads(parent_id, &child_id, &child.reads_stages)
+                {
+                    let code = e.stable_code();
+                    self.store.update_run(
+                        &child_id,
+                        &RunUpdate {
+                            status: Some(status::FAILED),
+                            last_error_code: Some(&code),
+                            ..Default::default()
+                        },
+                    )?;
+                    return Err(e);
+                }
+            }
             if let Some(child_inputs) = child.inputs.as_ref() {
                 let mut parsed = BTreeMap::new();
                 for (k, v) in child_inputs {
@@ -1769,6 +1816,15 @@ impl RemoteRunDriver {
                 completion_proof: proof,
                 summary_id: None,
             });
+        }
+        let completed: Vec<String> = summaries
+            .iter()
+            .filter(|s| s.outcome == ChildOutcome::Completed)
+            .map(|s| s.child_run_id.clone())
+            .collect();
+        if !completed.is_empty() {
+            self.exec
+                .keep_child_result(parent_id, &spawn.stage_id, spawn.step_seq, &completed)?;
         }
         let status = if summaries
             .iter()

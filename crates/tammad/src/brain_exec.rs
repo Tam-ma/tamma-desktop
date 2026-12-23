@@ -2144,11 +2144,10 @@ impl DaemonExecutor {
     /// when the directive must not run; `None` when execution may proceed.
     fn preflight_reads_stages(&self, ctx: &StepContext<'_>) -> Option<CallOutcome> {
         let d = ctx.directive;
-        if d.reads_stages.is_empty() {
-            return None;
-        }
         let mutating = directive_is_mutating(d);
         match (self.workflows.upgrade(), self.workflow.as_ref()) {
+            // Also with no `reads_stages` of its own: a child step reads the stages its
+            // caller handed it (`link_child_reads`), which only the store knows.
             (Some(w), Some(wf)) => {
                 let step = tamma_workflows::cloud_inputs::CloudStep {
                     role: d.role.as_str(),
@@ -2166,6 +2165,7 @@ impl DaemonExecutor {
                     Err(e) => Some(CallOutcome::blocked(reads_stages_error_reason(&e))),
                 }
             }
+            _ if d.reads_stages.is_empty() => None,
             _ => {
                 if tamma_workflows::cloud_inputs::validate_reads_stages(
                     &d.stage_id,
@@ -2429,6 +2429,36 @@ impl ExactCallExecutor for DaemonExecutor {
                 map.insert((run_id.to_owned(), canonical.to_owned()), grant);
             }
         }
+    }
+
+    fn link_child_reads(
+        &self,
+        parent_run_id: &str,
+        child_run_id: &str,
+        stages: &[String],
+    ) -> tamma_brain_client::BrainResult<()> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Err(tamma_brain_client::BrainClientError::Local(
+                "cannot hand the calling flow's stage outputs to a child without an attached workflow store".into(),
+            ));
+        };
+        w.link_cloud_child(wf, parent_run_id, child_run_id, stages)
+            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
+    }
+
+    fn keep_child_result(
+        &self,
+        parent_run_id: &str,
+        stage_id: &str,
+        step_seq: u32,
+        child_run_ids: &[String],
+    ) -> tamma_brain_client::BrainResult<()> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Ok(());
+        };
+        w.keep_cloud_child_result(wf, parent_run_id, stage_id, step_seq, child_run_ids)
+            .map(|_| ())
+            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
     }
 
     fn takes_child(&self, workflow_id: &str) -> bool {

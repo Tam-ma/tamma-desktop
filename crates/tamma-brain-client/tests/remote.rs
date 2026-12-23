@@ -2737,3 +2737,141 @@ async fn pending_human_attaches_untruncated_local_plan_and_never_sends_it_to_bra
         "plan body must never reach Brain: {receipts_json}"
     );
 }
+
+/// A child flow that names its caller's stages (`SubWorkflowSpawn.reads_stages`).
+fn install_reading_child(mock: &MockBrain, workflow: &str) {
+    let step = |seq: u32, stage: &str| {
+        let mut d: tamma_brain_client::protocol::StepDirective = serde_json::from_value(json!({
+            "step_id": format!("{stage}-{seq}"), "step_seq": seq, "stage_id": stage,
+            "pack_version": "made-up@1.0.0", "workflow_version": "1", "role": "researcher",
+            "recommended_tier": "balanced", "compiled_brief": format!("## {stage}"),
+            "acceptance_checks": [], "exact_calls": [], "max_retries": 0,
+            "directive_hash": "0".repeat(64), "expires_at_ms": 0, "watermark_id": "wm-child",
+        }))
+        .unwrap();
+        d.exact_calls = vec![ExactCall::ProviderTurn {
+            role: tamma_brain_client::protocol::Role::Researcher,
+            tier: tamma_brain_client::protocol::ModelTier::Balanced,
+            allowed_tools: vec!["read".into()],
+            max_turns: Some(1),
+            timeout_ms: None,
+            skill: None,
+        }];
+        d
+    };
+    mock.set_playbook_directives(workflow, vec![step(1, "gather"), step(2, "understand")]);
+    mock.set_flow_child(
+        workflow,
+        "understand",
+        tamma_brain_client::mock::MockChildFlow {
+            workflow_id: "made-up-child".into(),
+            inputs: None,
+            reads_stages: vec!["gather".into()],
+            steps: vec![step(1, "look")],
+        },
+    );
+}
+
+#[tokio::test]
+async fn a_child_that_reads_its_callers_stages_never_starts_where_they_cannot_be_handed_over() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    install_reading_child(&mock, "made-up-parent");
+    let dir = tempfile::tempdir().unwrap();
+    // `Recorder` keeps no step outputs, so it cannot hand `gather` to the child.
+    let exec = Arc::new(Recorder::default());
+    let svc = paid(dir.path(), &mock, fixture, exec.clone()).await;
+
+    let _ = svc.run_start(start_params("made-up-parent", true)).await;
+    assert_eq!(
+        *exec.calls.lock().unwrap(),
+        ["provider_turn"],
+        "only the caller's `gather` ran; the child's `look` never did"
+    );
+    let runs = svc.run_list(RunListParams::default()).unwrap();
+    let child = runs["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["depth"] == 1)
+        .expect("the child's row")
+        .clone();
+    assert_eq!(child["status"], "failed", "{child}");
+    assert_eq!(child["last_error_code"], "BRAIN.LOCAL_STATE", "{child}");
+}
+
+/// Keeps what the driver hands it about child flows.
+#[derive(Default)]
+struct ChildLinks {
+    inner: Recorder,
+    links: Mutex<Vec<(String, String, Vec<String>)>>,
+    results: Mutex<Vec<(String, String, u32, Vec<String>)>>,
+}
+
+impl ExactCallExecutor for ChildLinks {
+    fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+        self.inner.execute(ctx, call)
+    }
+
+    fn link_child_reads(
+        &self,
+        parent_run_id: &str,
+        child_run_id: &str,
+        stages: &[String],
+    ) -> tamma_brain_client::BrainResult<()> {
+        self.links.lock().unwrap().push((
+            parent_run_id.into(),
+            child_run_id.into(),
+            stages.to_vec(),
+        ));
+        Ok(())
+    }
+
+    fn keep_child_result(
+        &self,
+        parent_run_id: &str,
+        stage_id: &str,
+        step_seq: u32,
+        child_run_ids: &[String],
+    ) -> tamma_brain_client::BrainResult<()> {
+        self.results.lock().unwrap().push((
+            parent_run_id.into(),
+            stage_id.into(),
+            step_seq,
+            child_run_ids.to_vec(),
+        ));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_driver_links_a_child_before_it_runs_and_keeps_its_result_under_the_callers_stage() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    install_reading_child(&mock, "made-up-parent");
+    let dir = tempfile::tempdir().unwrap();
+    let exec = Arc::new(ChildLinks::default());
+    let svc = paid(dir.path(), &mock, fixture, exec.clone()).await;
+
+    let v = svc
+        .run_start(start_params("made-up-parent", true))
+        .await
+        .unwrap();
+    assert_eq!(v["status"], "completed", "{v}");
+    let parent = v["run_id"].as_str().unwrap().to_owned();
+    let links = exec.links.lock().unwrap().clone();
+    assert_eq!(links.len(), 1);
+    assert_eq!(
+        (&links[0].0, &links[0].2),
+        (&parent, &vec!["gather".to_owned()])
+    );
+    let child = links[0].1.clone();
+    assert_eq!(
+        *exec.results.lock().unwrap(),
+        [(parent, "understand".to_owned(), 2, vec![child])]
+    );
+    assert_eq!(
+        *exec.inner.calls.lock().unwrap(),
+        ["provider_turn", "provider_turn"]
+    );
+}
