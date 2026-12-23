@@ -122,6 +122,7 @@ fn sample_loaded_prompts() -> LoadedPrompts {
         seq: Some(42),
         listed: SAMPLE_STORE_PROMPTS.len(),
         refused: Default::default(),
+        store_off: false,
     }
 }
 
@@ -160,11 +161,20 @@ fn project_row(role: &str, action: &str, body: &str) -> (String, Value) {
 }
 
 /// Nothing downloaded yet (a first start, offline or still downloading): a stage waits for its
-/// prompts, never runs without one or on another. A role that does not exist waits for nothing.
+/// prompts, never runs without one or on another. Settings shows what is here now (nothing). A
+/// role that does not exist waits for nothing, and neither does any lookup when no prompt
+/// store answers on this computer.
 #[test]
 fn an_empty_store_makes_a_stage_wait_without_vendored_fallback() {
     let empty = Layers::load(None, &[], BTreeMap::new());
-    let err = role_prompts::resolve(&empty, "developer", "implement-feature").unwrap_err();
+    assert!(matches!(
+        role_prompts::resolve(&empty, "developer", "implement-feature"),
+        Err(PromptError::NotFound {
+            store: StoreState::NotDownloaded,
+            ..
+        })
+    ));
+    let err = role_prompts::render(&empty, "developer", "implement-feature").unwrap_err();
     assert_eq!(
         err,
         PromptError::Downloading {
@@ -176,7 +186,17 @@ fn an_empty_store_makes_a_stage_wait_without_vendored_fallback() {
             ],
         }
     );
-    assert!(role_prompts::render(&empty, "developer", "implement-feature").is_err());
+    let off = Layers::load(None, &[], BTreeMap::new()).with_store(StoreStatus {
+        off: true,
+        ..StoreStatus::default()
+    });
+    assert!(matches!(
+        role_prompts::render(&off, "developer", "implement-feature"),
+        Err(PromptError::NotFound {
+            store: StoreState::NotDownloaded,
+            ..
+        })
+    ));
 
     let fx = Fx::new();
     let t = fx.threads();
@@ -190,7 +210,12 @@ fn an_empty_store_makes_a_stage_wait_without_vendored_fallback() {
     );
     let err = t.role_prompt(None, "nobody", "plan").unwrap_err();
     assert_eq!(err.stable_code(), Some("PROMPT.NOT_FOUND"));
-    assert!(err.message.contains("go online once"), "{}", err.message);
+    assert!(
+        err.message
+            .contains("Tamma's prompts have not been downloaded on this computer"),
+        "{}",
+        err.message
+    );
 }
 
 /// Index keys like the live store's: `architect/_system`, `architect/plan-work` and `n` more.
@@ -205,7 +230,7 @@ fn live_keys(n: usize) -> std::collections::BTreeSet<String> {
 }
 
 /// The 0.1.70 failure: the signed index downloaded, this app refused all its prompt entries,
-/// and the person was told to go online. Only a failed download says that.
+/// and the person was told to go online. That is never said any more.
 #[test]
 fn a_downloaded_store_whose_prompts_were_refused_says_so_and_not_go_online() {
     let fx = Fx::new();
@@ -238,6 +263,7 @@ fn refused_and_downloading_entries_each_explain_only_their_own_prompt() {
         listed: 5,
         refused: ["architect/plan-work".to_owned()].into(),
         downloading: ["tester/_system".to_owned(), "tester/write-tests".to_owned()].into(),
+        off: false,
     };
     let layers = Layers::load(None, &[], BTreeMap::new()).with_store(status);
     // The action's own entry was refused.
@@ -258,7 +284,7 @@ fn refused_and_downloading_entries_each_explain_only_their_own_prompt() {
 
     // Still downloading: the lookup waits for its action and the role's `_system` it is sent
     // with, or only for the `_system` it falls back to.
-    let waits = |action: &str| match role_prompts::resolve(&layers, "tester", action) {
+    let waits = |action: &str| match role_prompts::render(&layers, "tester", action) {
         Err(PromptError::Downloading { keys, .. }) => keys,
         other => panic!("{action}: {other:?}"),
     };
@@ -358,14 +384,20 @@ fn a_refused_action_uses_the_general_prompt_and_says_why_and_a_downloading_one_w
         listed: 4,
         refused: ["architect/plan-work".to_owned()].into(),
         downloading: ["tester/write-tests".to_owned()].into(),
+        off: false,
     });
     let p = role_prompts::resolve(&layers, "architect", "plan-work").unwrap();
     assert!(p.system_fallback);
     assert_eq!(p.fallback, Some(FallbackReason::Refused));
     assert!(matches!(
-        role_prompts::resolve(&layers, "tester", "write-tests"),
+        role_prompts::render(&layers, "tester", "write-tests"),
         Err(PromptError::Downloading { .. })
     ));
+    // Settings shows what answers now: the general prompt, with no reason to report (the
+    // action's own prompt is on its way), so the action is not listed as using it.
+    let p = role_prompts::resolve(&layers, "tester", "write-tests").unwrap();
+    assert!(p.system_fallback);
+    assert_eq!(p.fallback, None);
     // An action the store does not list falls back as before, with no reason to report.
     let p = role_prompts::resolve(&layers, "architect", "not-listed").unwrap();
     assert!(p.system_fallback);
@@ -1051,4 +1083,51 @@ fn every_store_prompt_has_an_entry_and_user_path_is_stable() {
         role_prompts::user_dir_rel("tester").join(role_prompts::user_file_name("write-tests")),
         std::path::Path::new("templates/prompts/roles/tester/write-tests.md")
     );
+}
+
+/// Review of #1124: Settings shows a role's prompts while its `_system` prompt downloads. Only a
+/// stage waits for it; the list and an edit use what is here now.
+#[test]
+fn settings_lists_a_roles_prompts_while_its_system_prompt_downloads() {
+    const PLAN: &str = "Plan the work.";
+    let fx = Fx::new();
+    let t = fx.threads();
+    t.set_store_prompts(LoadedPrompts {
+        prompts: BTreeMap::from([(
+            "architect/plan-work".to_owned(),
+            StoredPrompt {
+                key: "architect/plan-work".into(),
+                role: "architect".into(),
+                action: "plan-work".into(),
+                sha256: config::sha256_hex(PLAN.as_bytes()),
+                version: Some(1),
+                variables: Vec::new(),
+                raw: PLAN.into(),
+            },
+        )]),
+        downloading: ["architect/_system".to_owned()].into(),
+        seq: Some(96),
+        listed: 2,
+        ..LoadedPrompts::default()
+    });
+    let list = ok(&t, "config.prompts", json!({}));
+    let keys: Vec<&str> = list["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["roles/architect/plan-work"]);
+    assert_eq!(list["prompts"][0]["body"], PLAN);
+    // The person can still edit it.
+    let edited = ok(
+        &t,
+        "config.prompt_set",
+        json!({"role": "architect", "action": "plan-work", "body": "My plan prompt."}),
+    );
+    assert_eq!(edited["source"], "user");
+    // A stage waits for the `_system` prompt it is sent with.
+    let err = t.role_prompt(None, "architect", "plan-work").unwrap_err();
+    assert_eq!(err.stable_code(), Some("PROMPT.DOWNLOADING"));
+    assert_eq!(err.data.unwrap()["keys"], json!(["architect/_system"]));
 }

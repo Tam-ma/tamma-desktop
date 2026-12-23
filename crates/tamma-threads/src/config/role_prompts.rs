@@ -10,9 +10,13 @@
 //! 2. the user layer (`~/.tamma/templates/prompts/roles/<role>/<action>.md`);
 //! 3. the cached R2 store prompt (the file the signed index names, verified by sha256);
 //! 4. the role's `_system` prompt (through the same three layers);
-//! 5. otherwise a loud error (no built-in vendored fallback). It says why: the store was never
-//!    downloaded (go online once), this app refused some of its prompt entries (an update may
-//!    be needed), some of its files are still downloading, or the store has no such prompt.
+//! 5. otherwise a loud error (no built-in vendored fallback). It says why: no prompt store has
+//!    been downloaded here, this app refused some of its prompt entries (an update may be
+//!    needed), or the store has no such prompt.
+//!
+//! A stage's text ([`render`]) waits instead while the store may still bring a prompt it
+//! needs ([`PromptError::Downloading`]); Settings ([`resolve`], [`entry`]) shows what answers
+//! now.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -150,6 +154,8 @@ pub struct StoreStatus {
     pub refused: BTreeSet<String>,
     /// The entries whose files are not downloaded yet.
     pub downloading: BTreeSet<String>,
+    /// No prompt store answers on this computer: nothing more will come.
+    pub off: bool,
 }
 
 /// Why a stage uses its role's `_system` prompt for an action the store does list: this app
@@ -273,11 +279,13 @@ impl Layers {
             .then_some(FallbackReason::Refused)
     }
 
-    /// Whether the store may still bring `wire`/`action`'s prompt, which no layer has now: its
-    /// index has not come yet, or lists it and its file is still downloading.
+    /// Whether the store may still bring `wire`/`action`'s prompt, which no layer has now: a
+    /// store answers here, and its index has not come yet or lists it and its file is still
+    /// downloading.
     fn may_still_come(&self, wire: &str, action: &str) -> bool {
         let index_key = key_of(wire, action);
-        (!self.store.downloaded || self.store.downloading.contains(&index_key))
+        !self.store.off
+            && (!self.store.downloaded || self.store.downloading.contains(&index_key))
             && self.winning(&key(wire, action)).is_none()
     }
 
@@ -403,8 +411,9 @@ pub enum PromptError {
         action: String,
         store: StoreState,
     },
-    /// The prompt store may still bring a prompt this lookup needs (`keys`, the store's
-    /// `<wire role>/<action>`): the stage waits for it, never runs on another one.
+    /// The prompt store may still bring a prompt a stage needs (`keys`, the store's
+    /// `<wire role>/<action>`): the stage waits for it, never runs on another one. Only
+    /// [`render`], the stage's text, says this; [`resolve`] answers with what is here now.
     Downloading {
         role: String,
         action: String,
@@ -423,7 +432,7 @@ impl std::fmt::Display for PromptError {
                 store: StoreState::NotDownloaded,
             } => write!(
                 f,
-                "no prompt for role `{role}` action `{action}`: Tamma's prompt store has not been downloaded yet; go online once so Tamma can download its prompts"
+                "no prompt for role `{role}` action `{action}`: Tamma's prompts have not been downloaded on this computer"
             ),
             PromptError::NotFound {
                 role,
@@ -454,7 +463,8 @@ impl std::fmt::Display for PromptError {
 
 impl std::error::Error for PromptError {}
 
-/// Resolves a role+action prompt through the Tamma-owned layers. `role` may be a Desktop role.
+/// Resolves a role+action prompt through the Tamma-owned layers, as they are now (what Settings
+/// shows and edits). `role` may be a Desktop role.
 pub fn resolve(l: &Layers, role: &str, action: &str) -> Result<RolePrompt, PromptError> {
     let not_found = || PromptError::NotFound {
         role: role.to_owned(),
@@ -464,14 +474,6 @@ pub fn resolve(l: &Layers, role: &str, action: &str) -> Result<RolePrompt, Promp
     let wire = wire_role(role).ok_or_else(not_found)?;
     if !valid_name(action) {
         return Err(not_found());
-    }
-    let keys = l.waits_for(wire, action);
-    if !keys.is_empty() {
-        return Err(PromptError::Downloading {
-            role: wire.to_owned(),
-            action: action.to_owned(),
-            keys,
-        });
     }
     let action_key = key(wire, action);
     let (k, (source, raw), system_fallback) = match l.winning(&action_key) {
@@ -531,7 +533,20 @@ pub fn neutralise_block_closers(value: &str) -> String {
 
 /// The text a Desktop turn receives: the role's `_system` prompt, then the action template,
 /// both rendered the same way (with any `## Standalone input and reply` section cut).
+///
+/// A prompt the store may still bring is waited for ([`PromptError::Downloading`]): the stage
+/// never runs on what answers in its place meanwhile.
 pub fn render(l: &Layers, role: &str, action: &str) -> Result<String, PromptError> {
+    if let Some(wire) = wire_role(role).filter(|_| valid_name(action)) {
+        let keys = l.waits_for(wire, action);
+        if !keys.is_empty() {
+            return Err(PromptError::Downloading {
+                role: wire.to_owned(),
+                action: action.to_owned(),
+                keys,
+            });
+        }
+    }
     let p = resolve(l, role, action)?;
     let rendered = |key: &str, raw: &str| {
         let cut = tamma_workflows::stage_prompts::cut_standalone_section(raw);

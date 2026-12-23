@@ -9027,6 +9027,7 @@ impl Workflows {
         with_reason: bool,
         wake: bool,
     ) -> Result<()> {
+        self.forget_prompt_wait(run_id);
         let now_ms = self.now_ms();
         let (remote, wake_after, children, turns) = self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;

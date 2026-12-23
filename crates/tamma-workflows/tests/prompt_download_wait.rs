@@ -1,7 +1,7 @@
 //! A request made while Tamma's prompts download (the first ~50 s after a first start, or
 //! longer offline) waits for the prompts its stage needs, with no limit, and goes on by itself
-//! when they come: never on another prompt, never failed. The chat says why in one line while
-//! it waits; nothing more is said when it goes on.
+//! when they come: never on another prompt, never failed. The chat says why in one line, once
+//! the store answered, per project and state; nothing more is said when it goes on.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -51,40 +51,72 @@ fn plan_turns(h: &Harness) -> Vec<Option<String>> {
 
 type Kicks = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
-/// A plan started while its prompts and others download: it waits, as it was.
+fn keys(keys: &[&str]) -> BTreeSet<String> {
+    keys.iter().map(|k| (*k).to_owned()).collect()
+}
+
+fn line(link: PromptStoreLink) -> (String, String) {
+    (link.kind().to_owned(), link.text().to_owned())
+}
+
+/// A plan started while its prompts and others download: it waits, as it was, and the host was
+/// asked once to check the store.
 fn waiting_plan() -> (Harness, Workflows, DownloadingStore, String, Kicks) {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
     wf.governance_dial_set(json!({"value": 90}), "local:test")
         .unwrap();
     let kicks = record_kicks(&wf);
+    let checks = count_checks(&wf);
     let all: Vec<&str> = PLAN_KEYS.iter().chain(&OTHERS).copied().collect();
     let store = DownloadingStore::install(&wf, &all);
     let id = plan(&wf, &repo);
-    drive_kicked(&wf, &kicks);
-    // Not failed, and no plan turn ran without its prompt.
-    assert_eq!(status(&wf, &id), "running");
-    assert!(plan_turns(&h).is_empty(), "no plan turn without its prompt");
-    assert!(h.events_of("WORKFLOW.RUN.FAILED").is_empty());
+    assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
+    assert_waits(&h, &wf, &id);
+    // Driven again, it waits as it was: the host is not asked again.
+    wf.drive(&id).unwrap();
+    assert_eq!(*checks.lock().unwrap(), 1);
     (h, wf, store, id, kicks)
+}
+
+/// The store checks the host was asked for.
+fn count_checks(wf: &Workflows) -> std::sync::Arc<std::sync::Mutex<usize>> {
+    let checks = std::sync::Arc::new(std::sync::Mutex::new(0));
+    let count = checks.clone();
+    wf.on_prompt_wait(std::sync::Arc::new(move || *count.lock().unwrap() += 1));
+    checks
+}
+
+/// Run `id` waits for the plan's prompts: running, no plan turn, not failed.
+fn assert_waits(h: &Harness, wf: &Workflows, id: &str) {
+    assert_eq!(status(wf, id), "running");
+    assert_eq!(plan_turns(h), Vec::<Option<String>>::new());
+    assert_eq!(h.events_of("WORKFLOW.RUN.FAILED"), Vec::<Value>::new());
+    assert_eq!(wf.wanted_prompts(), keys(&PLAN_KEYS));
+    assert!(wf.waits_for_prompts());
+}
+
+/// Run `id` went on, once, on its own prompt, and finished its plan.
+fn assert_went_on(h: &Harness, wf: &Workflows, id: &str) {
+    assert_eq!(
+        plan_turns(h),
+        [Some("ROLE PROMPT architect/plan-system-design".to_owned())]
+    );
+    assert_eq!(status(wf, id), "completed");
+    assert_eq!(h.events_of("WORKFLOW.RUN.FAILED"), Vec::<Value>::new());
+    assert_eq!(wf.wanted_prompts(), BTreeSet::new());
+    assert!(!wf.waits_for_prompts());
 }
 
 #[test]
 fn planning_started_during_the_download_waits_then_goes_on_by_itself() {
     let (h, wf, store, id, kicks) = waiting_plan();
-    // The prompts it waits for are fetched first.
-    assert_eq!(
-        wf.wanted_prompts(),
-        PLAN_KEYS
-            .map(str::to_owned)
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-    );
-    // One line, in the project's chat, no ids in it.
-    let said = [(
-        "prompts.downloading".to_owned(),
-        PromptStoreLink::Downloading.text().to_owned(),
-    )];
+    // Nothing is said before the store answered.
+    assert_eq!(prompt_lines(&h), Vec::<(String, String)>::new());
+    // It answered with a file: one line, in the project's chat, no ids in it.
+    wf.set_prompt_store_link(PromptStoreLink::Downloading);
+    wf.set_prompt_store_link(PromptStoreLink::Downloading);
+    let said = [line(PromptStoreLink::Downloading)];
     assert_eq!(prompt_lines(&h), said);
     assert!(!said[0].1.contains(&id));
 
@@ -92,20 +124,16 @@ fn planning_started_during_the_download_waits_then_goes_on_by_itself() {
     store.arrive(&wf, &OTHERS);
     store.arrive(&wf, &PLAN_KEYS[1..]);
     assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
-    assert!(plan_turns(&h).is_empty());
+    assert_eq!(plan_turns(&h), Vec::<Option<String>>::new());
+    assert_eq!(wf.wanted_prompts(), keys(&PLAN_KEYS));
 
     // The last one comes: the run goes on by itself, on its own prompt.
     store.arrive(&wf, &PLAN_KEYS[..1]);
     assert_eq!(kicks.lock().unwrap().clone(), std::slice::from_ref(&id));
-    drive_kicked(&wf, &kicks);
-    assert_eq!(
-        plan_turns(&h).first().cloned().flatten().as_deref(),
-        Some("ROLE PROMPT architect/plan-system-design")
-    );
-    assert_ne!(status(&wf, &id), "failed");
-    assert!(h.events_of("WORKFLOW.RUN.FAILED").is_empty());
-    assert!(wf.wanted_prompts().is_empty());
-    // Nothing more is said when it goes on.
+    assert_eq!(drive_kicked(&wf, &kicks), [id.clone()]);
+    assert_went_on(&h, &wf, &id);
+    // Nothing more is said when it goes on, nor when the store answers again.
+    wf.set_prompt_store_link(PromptStoreLink::Offline);
     assert_eq!(prompt_lines(&h), said);
 }
 
@@ -119,14 +147,14 @@ fn an_offline_computer_is_told_how_to_get_the_prompts_and_the_run_still_goes_on(
         "prompts.offline".to_owned(),
         "I can't download Tamma's prompts right now. If this computer is offline, connect it to the internet. I'll go on by myself when they arrive.".to_owned(),
     );
-    let lines = prompt_lines(&h);
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    assert_eq!(lines.last(), Some(&offline));
-    // Back online, the prompts come and the run goes on, with nothing more said.
+    assert_eq!(prompt_lines(&h), [offline.clone()]);
+    // Back online, the prompts come and the run goes on.
     wf.set_prompt_store_link(PromptStoreLink::Downloading);
+    let lines = [offline, line(PromptStoreLink::Downloading)];
+    assert_eq!(prompt_lines(&h), lines);
     store.arrive(&wf, &PLAN_KEYS);
-    assert_eq!(drive_kicked(&wf, &kicks), [id]);
-    assert_eq!(plan_turns(&h).len(), 1);
+    assert_eq!(drive_kicked(&wf, &kicks), [id.clone()]);
+    assert_went_on(&h, &wf, &id);
     assert_eq!(prompt_lines(&h), lines);
 }
 
@@ -138,21 +166,125 @@ fn a_store_that_does_not_answer_is_said_and_the_run_keeps_waiting() {
         "prompts.failing".to_owned(),
         "Tamma's prompt store isn't answering right now. I'll keep trying, and your request starts as soon as the prompts are here.".to_owned(),
     );
-    assert_eq!(prompt_lines(&h).last(), Some(&failing));
     // No limit: driven again however often, the run is not failed and does not run without
     // its prompts.
     for _ in 0..3 {
         wf.drive(&id).unwrap();
+        wf.set_prompt_store_link(PromptStoreLink::Failing);
     }
-    drive_kicked(&wf, &kicks);
-    assert_eq!(status(&wf, &id), "running");
-    assert!(plan_turns(&h).is_empty());
-    assert!(h.events_of("WORKFLOW.RUN.FAILED").is_empty());
-    // Said once still.
+    assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
+    assert_waits(&h, &wf, &id);
+    assert_eq!(prompt_lines(&h), [failing]);
+}
+
+#[test]
+fn an_index_this_version_cannot_use_asks_for_an_update_and_the_run_keeps_waiting() {
+    let (h, wf, _store, id, kicks) = waiting_plan();
+    wf.set_prompt_store_link(PromptStoreLink::UpdateNeeded);
+    wf.set_prompt_store_link(PromptStoreLink::UpdateNeeded);
     assert_eq!(
-        prompt_lines(&h).iter().filter(|l| *l == &failing).count(),
-        1
+        prompt_lines(&h),
+        [(
+            "prompts.update_needed".to_owned(),
+            "Tamma needs an update to get its prompts. Please install it; your request starts as soon as the prompts are here.".to_owned(),
+        )]
     );
+    assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
+    assert_waits(&h, &wf, &id);
+}
+
+#[test]
+fn a_prompt_that_cannot_be_saved_says_so_and_the_run_keeps_waiting() {
+    let (h, wf, _store, id, kicks) = waiting_plan();
+    wf.set_prompt_store_link(PromptStoreLink::CannotSave);
+    assert_eq!(
+        prompt_lines(&h),
+        [(
+            "prompts.cannot_save".to_owned(),
+            "Tamma can't save prompts on this computer; check free disk space. Your request starts as soon as they're saved.".to_owned(),
+        )]
+    );
+    assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
+    assert_waits(&h, &wf, &id);
+}
+
+#[test]
+fn a_run_cancelled_while_it_waits_waits_for_nothing_and_is_not_said_or_driven() {
+    let (h, wf, store, id, kicks) = waiting_plan();
+    wf.workflow_cancel(json!({"workflow_id": id}), "local:test")
+        .unwrap();
+    assert_eq!(status(&wf, &id), "cancelled");
+    // Its prompts are no longer fetched first, and the store is not retried for it.
+    assert_eq!(wf.wanted_prompts(), BTreeSet::new());
+    assert!(!wf.waits_for_prompts());
+    // No line is said for it, and its prompts coming drive nothing.
+    wf.set_prompt_store_link(PromptStoreLink::Offline);
+    assert_eq!(prompt_lines(&h), Vec::<(String, String)>::new());
+    store.arrive(&wf, &PLAN_KEYS);
+    assert_eq!(kicks.lock().unwrap().clone(), Vec::<String>::new());
+    assert_eq!(plan_turns(&h), Vec::<Option<String>>::new());
+    assert_eq!(status(&wf, &id), "cancelled");
+}
+
+#[test]
+fn a_run_that_waited_across_a_restart_waits_again_then_goes_on() {
+    let (h, wf, _store, id, _kicks) = waiting_plan();
+    drop(wf);
+    // The app opens again, its prompts still downloading.
+    let wf = h.open();
+    let kicks = record_kicks(&wf);
+    let store = DownloadingStore::install(&wf, &PLAN_KEYS);
+    let _ = wf.drive(&id);
+    drive_kicked(&wf, &kicks);
+    assert_waits(&h, &wf, &id);
+    store.arrive(&wf, &PLAN_KEYS);
+    assert_eq!(drive_kicked(&wf, &kicks), [id.clone()]);
+    assert_went_on(&h, &wf, &id);
+}
+
+#[test]
+fn planning_before_the_index_came_waits_for_it_then_for_its_prompts() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let kicks = record_kicks(&wf);
+    let store = DownloadingStore::install_without_index(&wf, &PLAN_KEYS);
+    let id = plan(&wf, &repo);
+    assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
+    assert_waits(&h, &wf, &id);
+    // The index came, listing them as still downloading: it still waits.
+    store.index_came(&wf);
+    assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
+    assert_waits(&h, &wf, &id);
+    store.arrive(&wf, &PLAN_KEYS);
+    assert_eq!(drive_kicked(&wf, &kicks), [id.clone()]);
+    assert_went_on(&h, &wf, &id);
+}
+
+#[test]
+fn a_prompt_the_index_stops_listing_while_a_run_waits_fails_it_with_its_real_error() {
+    let (h, wf, store, id, kicks) = waiting_plan();
+    store.unlist(&wf, &PLAN_KEYS[..1]);
+    assert_eq!(drive_kicked(&wf, &kicks), [id.clone()]);
+    assert_eq!(status(&wf, &id), "failed");
+    assert_eq!(plan_turns(&h), Vec::<Option<String>>::new());
+    let failed = h.events_of("WORKFLOW.RUN.FAILED");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["error_code"], "PROMPT.NOT_FOUND");
+    assert_eq!(wf.wanted_prompts(), BTreeSet::new());
+}
+
+#[test]
+fn a_run_waiting_when_no_store_answers_any_more_goes_on_with_what_answers() {
+    let (h, wf, store, id, kicks) = waiting_plan();
+    store.turn_off(&wf);
+    assert_eq!(drive_kicked(&wf, &kicks), [id.clone()]);
+    assert_eq!(status(&wf, &id), "failed");
+    let failed = h.events_of("WORKFLOW.RUN.FAILED");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["error_code"], "PROMPT.NOT_FOUND");
+    assert!(!wf.waits_for_prompts());
 }
 
 #[test]
@@ -162,13 +294,12 @@ fn a_prompt_already_here_waits_for_nothing() {
     wf.governance_dial_set(json!({"value": 90}), "local:test")
         .unwrap();
     let kicks = record_kicks(&wf);
+    let checks = count_checks(&wf);
     DownloadingStore::install(&wf, &OTHERS);
-    plan(&wf, &repo);
+    let id = plan(&wf, &repo);
     drive_kicked(&wf, &kicks);
-    assert_eq!(
-        plan_turns(&h).first().cloned().flatten().as_deref(),
-        Some("ROLE PROMPT architect/plan-system-design")
-    );
-    assert!(prompt_lines(&h).is_empty());
-    assert!(wf.wanted_prompts().is_empty());
+    assert_went_on(&h, &wf, &id);
+    assert_eq!(*checks.lock().unwrap(), 0);
+    wf.set_prompt_store_link(PromptStoreLink::Downloading);
+    assert_eq!(prompt_lines(&h), Vec::<(String, String)>::new());
 }

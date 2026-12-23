@@ -13,6 +13,7 @@ use common::*;
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use tamma_workflows::ports::PortError;
+use tamma_workflows::prompt_wait::PromptStoreLink;
 use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
 use tamma_workflows::Workflows;
 
@@ -645,14 +646,11 @@ fn a_pause_never_overwrites_a_limits_wait_and_says_how_to_go_on() {
 }
 
 /// A request made while Tamma's prompts download: its requirements wait for the stage's prompt
-/// (never a turn without it, as before this change), with no error and one line in the chat,
-/// then go on by themselves when it comes.
+/// (never a turn without it, as before this change), with no error, and the chat says why once
+/// the store answered; then they go on by themselves when it comes, as a request made with the
+/// prompts here does.
 #[test]
 fn requirements_started_during_the_download_wait_then_go_on_by_themselves() {
-    let h = Harness::new();
-    let script = Arc::new(Script::default());
-    let wf = open(&h, &script);
-    let kicks = record_kicks(&wf);
     // Every requirements stage's prompt, and the role's `_system` sent with each.
     let keys = [
         "product_owner/score-ambiguity",
@@ -661,6 +659,26 @@ fn requirements_started_during_the_download_wait_then_go_on_by_themselves() {
         "product_owner/define-acceptance-criteria",
         "product_owner/_system",
     ];
+    // The same request with the prompts here: the turns it takes.
+    let (here, expected) = {
+        let h = Harness::new();
+        let script = Arc::new(Script::default());
+        let wf = open(&h, &script);
+        let kicks = record_kicks(&wf);
+        DownloadingStore::install(&wf, &[]);
+        let work = start(&wf);
+        drive_kicked(&wf, &kicks);
+        let req = req_of(&wf, &work);
+        let state = wf.requirements_get(json!({"run_id": req})).unwrap();
+        let turns = script.turns.lock().unwrap().clone();
+        (state["status"].clone(), turns)
+    };
+    assert_ne!(expected, Vec::<String>::new());
+
+    let h = Harness::new();
+    let script = Arc::new(Script::default());
+    let wf = open(&h, &script);
+    let kicks = record_kicks(&wf);
     let store = DownloadingStore::install(&wf, &keys);
     let work = start(&wf);
     drive_kicked(&wf, &kicks);
@@ -669,19 +687,22 @@ fn requirements_started_during_the_download_wait_then_go_on_by_themselves() {
     let state = wf.requirements_get(json!({"run_id": req})).unwrap();
     assert_eq!(state["status"], "active", "{state}");
     assert!(state["last_error"].is_null(), "{state}");
-    assert_eq!(
-        prompt_lines(&h)
-            .into_iter()
-            .map(|(kind, _)| kind)
-            .collect::<Vec<_>>(),
-        ["prompts.downloading"]
-    );
+    assert!(wf.waits_for_prompts());
+    assert_eq!(prompt_lines(&h), Vec::<(String, String)>::new());
+    let said = [(
+        "prompts.downloading".to_owned(),
+        PromptStoreLink::Downloading.text().to_owned(),
+    )];
+    wf.set_prompt_store_link(PromptStoreLink::Downloading);
+    assert_eq!(prompt_lines(&h), said);
 
     store.arrive(&wf, &keys);
-    assert!(drive_kicked(&wf, &kicks).contains(&req));
-    assert!(turns(&script) > 0, "the requirements went on");
+    assert_eq!(drive_kicked(&wf, &kicks)[0], req);
+    assert_eq!(*script.turns.lock().unwrap(), expected);
     let state = wf.requirements_get(json!({"run_id": req})).unwrap();
+    assert_eq!(state["status"], here, "{state}");
     assert!(state["last_error"].is_null(), "{state}");
+    assert!(!wf.waits_for_prompts());
     // Nothing more is said when it goes on.
-    assert_eq!(prompt_lines(&h).len(), 1);
+    assert_eq!(prompt_lines(&h), said);
 }

@@ -192,6 +192,8 @@ it.each([
   ["is not on this computer", () => OFF_REPLY, en["repos.scanOff"]],
   ["was never downloaded", () => ({ ...OFF_REPLY, reason: "flows_not_fetched" }), en["repos.scanNotFetched"]],
   ["is still downloading", () => ({ ...OFF_REPLY, reason: "flow_downloading" }), en["repos.scanDownloading"]],
+  // Kept until it arrives: no "try again", it starts by itself.
+  ["is still downloading and the search is kept", () => ({ ...OFF_REPLY, reason: "flow_downloading", held: true, held_id: "held-1" }), en["repos.scanHeld"]],
   ["has a definition that did not load", refusedAsOff, en["repos.scanDisabled"]],
 ])("when the search flow %s, opening and Scan again say only that, never that nothing was found", async (_, discover, words) => {
   host({ project_repos_list: () => ({ repos: [] }), project_repos_discover: discover });

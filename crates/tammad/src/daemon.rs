@@ -1866,6 +1866,14 @@ pub(crate) async fn start_workflow_background(
         Some((store, saved)) => crate::flow_store::Flows::open(store, saved, wf.clone()).await,
         None => None,
     };
+    // No store, or nothing that checks it: what is saved is all there will be, so no stage
+    // waits for a prompt to download (it gets what answers, or `PROMPT.NOT_FOUND`).
+    if flows.is_none() || tick.is_none() {
+        let off = wf.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || off.set_prompt_store_off()).await {
+            tracing::warn!(error = %e, "the prompts were not marked as final");
+        }
+    }
     let recovering = wf.clone();
     let recovery = tokio::task::spawn_blocking(move || match recovering.recover() {
         Ok(report) => tracing::info!(%report, "workflow runtime recovered"),
@@ -2300,6 +2308,7 @@ async fn serve(
 mod tests {
     use super::*;
     mod flow_triggers;
+    mod prompt_wait;
     mod watchdog;
 
     /// The drain closes the provider hub: a thread of this daemon still running afterwards (a

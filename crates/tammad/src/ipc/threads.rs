@@ -429,7 +429,7 @@ pub(crate) async fn dispatch(
                 let principal = principal_for_check.clone();
                 let wf = wf.clone();
                 tokio::task::spawn_blocking(move || {
-                    let out = wf.shared_flow_run(discover, &principal);
+                    let out = wf.shared_flow_start(discover, &principal);
                     if let Some(reason) = discovery_not_run(&out) {
                         tracing::warn!(%reason, "repository discovery did not start");
                     }

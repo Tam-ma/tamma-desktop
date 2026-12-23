@@ -893,25 +893,46 @@ impl tamma_workflows::machine::LoadSource for ClosingMachine {
     }
 }
 
-/// The prompt store while it downloads, answering as the daemon's resolver does: a lookup of a
-/// role+action waits (`PROMPT.DOWNLOADING`, with the store keys it waits for) while the action's
-/// prompt or its role's `_system` prompt is listed and not downloaded yet; then it answers
-/// `ROLE PROMPT <role>/<action>`. The store's index is here, as the live one gives it (`seq` 96,
-/// 403 entries listed, keys `<wire role>/<action>`).
+/// The prompt store while it downloads, answering as the daemon's resolver does for a stage: a
+/// lookup of a role+action waits (`PROMPT.DOWNLOADING`, with the store keys it waits for) while
+/// the action's prompt or its role's `_system` prompt may still come (no index yet, or listed
+/// and not downloaded); then it answers `ROLE PROMPT <role>/<action>`. One the index stopped
+/// listing, or any still missing once no store answers, is `PROMPT.NOT_FOUND`. The index, once
+/// here, is as the live one gives it (`seq` 96, 403 entries listed, keys `<wire role>/<action>`).
 #[derive(Clone, Default)]
 pub struct DownloadingStore {
-    downloading: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    state: Arc<Mutex<StoreState>>,
+}
+
+#[derive(Default)]
+struct StoreState {
+    no_index: bool,
+    off: bool,
+    downloading: std::collections::BTreeSet<String>,
+    unlisted: std::collections::BTreeSet<String>,
 }
 
 impl DownloadingStore {
-    /// Installs the store on `wf` with `keys` still downloading.
+    /// Installs the store on `wf`, its index here, with `keys` still downloading.
     pub fn install(wf: &Workflows, keys: &[&str]) -> DownloadingStore {
+        Self::installed(wf, keys, false)
+    }
+
+    /// Installs the store on `wf` before its index came; `keys` are what the index will list
+    /// as still downloading when it comes.
+    pub fn install_without_index(wf: &Workflows, keys: &[&str]) -> DownloadingStore {
+        Self::installed(wf, keys, true)
+    }
+
+    fn installed(wf: &Workflows, keys: &[&str], no_index: bool) -> DownloadingStore {
         let store = DownloadingStore::default();
-        store
-            .downloading
-            .lock()
-            .unwrap()
-            .extend(keys.iter().map(|k| (*k).to_owned()));
+        {
+            let mut state = store.state.lock().unwrap();
+            state.no_index = no_index;
+            state
+                .downloading
+                .extend(keys.iter().map(|k| (*k).to_owned()));
+        }
         let source = store.clone();
         wf.set_role_prompts(Arc::new(move |_, role, action| {
             source.resolve(role, action)
@@ -921,11 +942,18 @@ impl DownloadingStore {
     }
 
     fn resolve(&self, role: &str, action: &str) -> tamma_workflows::Result<String> {
-        let downloading = self.downloading.lock().unwrap();
-        let keys: Vec<String> = [format!("{role}/{action}"), format!("{role}/_system")]
-            .into_iter()
-            .filter(|k| downloading.contains(k))
-            .collect();
+        let state = self.state.lock().unwrap();
+        let needed = [format!("{role}/{action}"), format!("{role}/_system")];
+        let missing = |k: &String| state.no_index || state.downloading.contains(k);
+        let keys: Vec<String> = needed.iter().filter(|k| missing(k)).cloned().collect();
+        let gone = needed.iter().any(|k| state.unlisted.contains(k));
+        if gone || (state.off && !keys.is_empty()) {
+            return Err(tamma_workflows::WorkflowError::coded(
+                tamma_core::ErrorCode::Internal,
+                "PROMPT.NOT_FOUND",
+                format!("no prompt for role `{role}` action `{action}`"),
+            ));
+        }
         if keys.is_empty() {
             return Ok(format!("ROLE PROMPT {role}/{action}"));
         }
@@ -938,23 +966,54 @@ impl DownloadingStore {
 
     /// What the daemon publishes: the index's prompts, `downloading` still to come.
     pub fn loaded(&self) -> tamma_workflows::flow_store::LoadedPrompts {
+        let state = self.state.lock().unwrap();
         tamma_workflows::flow_store::LoadedPrompts {
-            downloading: self.downloading.lock().unwrap().clone(),
-            seq: Some(96),
-            listed: 403,
+            downloading: if state.no_index {
+                Default::default()
+            } else {
+                state.downloading.clone()
+            },
+            no_index: state.no_index,
+            seq: (!state.no_index).then_some(96),
+            listed: if state.no_index { 0 } else { 403 },
+            store_off: state.off,
             ..Default::default()
         }
+    }
+
+    /// The index came, listing what is still downloading.
+    pub fn index_came(&self, wf: &Workflows) {
+        self.state.lock().unwrap().no_index = false;
+        wf.set_store_prompts(self.loaded());
     }
 
     /// `keys` came: the daemon publishes the store's prompts again, as after each file.
     pub fn arrive(&self, wf: &Workflows, keys: &[&str]) {
         {
-            let mut downloading = self.downloading.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             for k in keys {
-                downloading.remove(*k);
+                state.downloading.remove(*k);
             }
         }
         wf.set_store_prompts(self.loaded());
+    }
+
+    /// A new index no longer lists `keys`: they will not come.
+    pub fn unlist(&self, wf: &Workflows, keys: &[&str]) {
+        {
+            let mut state = self.state.lock().unwrap();
+            for k in keys {
+                state.downloading.remove(*k);
+                state.unlisted.insert((*k).to_owned());
+            }
+        }
+        wf.set_store_prompts(self.loaded());
+    }
+
+    /// No store answers on this computer any more, as the daemon says when it has none.
+    pub fn turn_off(&self, wf: &Workflows) {
+        self.state.lock().unwrap().off = true;
+        wf.set_prompt_store_off();
     }
 }
 

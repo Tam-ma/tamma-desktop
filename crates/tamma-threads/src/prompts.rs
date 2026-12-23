@@ -92,7 +92,7 @@ fn known(layers: &role_prompts::Layers, role: &str, action: &str) -> Result<()> 
     }
     let why = match layers.store_state(role_prompts::wire_role(role), action) {
         role_prompts::StoreState::NotDownloaded => {
-            " (prompts have not been downloaded yet; go online once)".to_owned()
+            " (Tamma's prompts have not been downloaded on this computer)".to_owned()
         }
         role_prompts::StoreState::Refused { refused, listed } => format!(
             " (Tamma downloaded its prompt store, but this version of Tamma could not use {refused} of its {listed} prompts)"
@@ -194,6 +194,7 @@ impl Threads {
             listed: loaded.listed,
             refused: loaded.refused.clone(),
             downloading: loaded.downloading.clone(),
+            off: loaded.store_off,
         };
         Ok(role_prompts::Layers::load(
             self.cfg.global_dir.as_deref(),
@@ -356,12 +357,7 @@ impl Threads {
     /// does not render.
     pub fn role_prompt(&self, repo: Option<&Path>, role: &str, action: &str) -> Result<String> {
         let layers = self.prompt_layers(repo)?;
-        if let Ok(p) = role_prompts::resolve(&layers, role, action) {
-            if let Some(reason) = p.fallback {
-                self.log_fallback_once(&p.role, &p.action, reason);
-            }
-        }
-        role_prompts::render(&layers, role, action).map_err(|e| match &e {
+        let text = role_prompts::render(&layers, role, action).map_err(|e| match &e {
             role_prompts::PromptError::Downloading { keys, .. } => ThreadsError::coded(
                 tamma_core::ErrorCode::Conflict,
                 codes::PROMPT_DOWNLOADING,
@@ -378,6 +374,13 @@ impl Threads {
                 codes::PROMPT_TEMPLATE,
                 e.to_string(),
             ),
-        })
+        })?;
+        // Logged only when the stage runs on it, never while it waits for its own.
+        if let Ok(p) = role_prompts::resolve(&layers, role, action) {
+            if let Some(reason) = p.fallback {
+                self.log_fallback_once(&p.role, &p.action, reason);
+            }
+        }
+        Ok(text)
     }
 }

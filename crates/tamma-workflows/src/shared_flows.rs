@@ -1477,6 +1477,15 @@ impl Workflows {
         self.shared_flow_run_in(&flows, raw, principal)
     }
 
+    /// [`Self::shared_flow_run`] for a start the person or the Orchestrator asked for: when the
+    /// flow is not here yet and the store may still bring it, the start is kept (`held`, with its
+    /// `held_id`) and made when the flow comes, instead of being refused. Tamma's own starts (a
+    /// stop of leftover processes) do not wait like this.
+    pub fn shared_flow_start(&self, raw: Value, principal: &str) -> Result<Value> {
+        let flows = self.shared_flows();
+        self.shared_flow_run_holding(&flows, raw, principal, true)
+    }
+
     /// Makes `flows` the shared flow definitions starts use, in place of any before: the app
     /// ships none, so until the host provides them every start says the flow is unavailable.
     /// Flows that come after [`Self::recover`] also start what it could not: the stop of what
@@ -1537,6 +1546,18 @@ impl Workflows {
 
     /// [`Self::shared_flow_run`] over the definitions in `flows`.
     pub fn shared_flow_run_in(&self, flows: &Loaded, raw: Value, principal: &str) -> Result<Value> {
+        self.shared_flow_run_holding(flows, raw, principal, false)
+    }
+
+    /// A start over `flows`; `hold`: kept when the flow may still come
+    /// ([`Self::shared_flow_start`]).
+    pub(crate) fn shared_flow_run_holding(
+        &self,
+        flows: &Loaded,
+        raw: Value,
+        principal: &str,
+        hold: bool,
+    ) -> Result<Value> {
         let word = |field: &str| {
             raw[field]
                 .as_str()
@@ -1629,7 +1650,8 @@ impl Workflows {
                 (id, true)
             } else {
                 let Some((flow, rule)) = startable else {
-                    return self.shared_flow_not_startable(flows, flow_id, &raw, principal);
+                    let hold = hold.then_some((&raw, principal));
+                    return self.shared_flow_not_startable(flows, flow_id, hold);
                 };
                 if let (Some(within), Some((id, status, at, outputs))) =
                     (rule.skip_if_completed_within_secs, latest(false)?)
@@ -1674,6 +1696,13 @@ impl Workflows {
                 if flow.needs_project_folder {
                     start["repo_path"] = json!(folder.to_string_lossy());
                 }
+                // A kept start's id: made again after a restart, it is the same run.
+                if let Some(id) = raw["command_id"]
+                    .as_str()
+                    .filter(|id| crate::prompt_wait::is_held_id(id))
+                {
+                    start["command_id"] = json!(id);
+                }
                 // A start that is its own run may name its issue (a chat message's).
                 if let Some(issue) = raw["issue_id"].as_str().filter(|_| rule.each_start_runs) {
                     start["issue_id"] = json!(issue);
@@ -1697,29 +1726,30 @@ impl Workflows {
     }
 
     /// The answer to a start of a flow that cannot start: off, with its reason, or not
-    /// provided. A flow the store may still bring is not refused: the start is kept (`held`)
-    /// and made when the flow comes.
+    /// provided. With `hold` (the start and who asked), a flow the store may still bring is
+    /// not refused: the start is kept (`held`, `held_id`) and made when the flow comes.
     fn shared_flow_not_startable(
         &self,
         flows: &Loaded,
         flow_id: &str,
-        raw: &Value,
-        principal: &str,
+        hold: Option<(&Value, &str)>,
     ) -> Result<Value> {
         let Some(off) = flows.broken(flow_id) else {
-            let held = crate::prompt_wait::still_coming(flows, flow_id);
-            if held {
-                self.hold_shared_flow_start(raw, principal);
-            }
             // No definition provided: nothing runs now, and the answer says so (never an
             // error, so a project opening or a person's "Scan again" shows it as a plain line).
-            return Ok(json!({
+            let mut answer = json!({
                 "flow_id": flow_id,
                 "skipped": true,
                 "reason": flows.absent(flow_id),
-                "held": held,
                 "workflow_id": null,
-            }));
+            });
+            if let Some((raw, principal)) =
+                hold.filter(|_| crate::prompt_wait::still_coming(flows, flow_id))
+            {
+                answer["held"] = json!(true);
+                answer["held_id"] = json!(self.hold_shared_flow_start(raw, principal)?);
+            }
+            return Ok(answer);
         };
         // Said once per flow and version while this process runs; every start is refused.
         let first = crate::service::lock(&self.shared_flows_reported_off)

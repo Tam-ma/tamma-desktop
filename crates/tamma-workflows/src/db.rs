@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 23;
+pub const SCHEMA_VERSION: i64 = 24;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -821,6 +821,26 @@ fn migrate_23(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Store flow starts kept until their flow comes (`crate::prompt_wait`): one per flow, project,
+/// trigger and input, made once.
+fn migrate_24(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS held_flow_starts (
+            held_id TEXT PRIMARY KEY,
+            flow_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            trigger TEXT NOT NULL,
+            input TEXT NOT NULL,
+            raw TEXT NOT NULL,
+            principal TEXT NOT NULL,
+            held_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS held_flow_starts_one
+            ON held_flow_starts (flow_id, project_id, trigger, input);",
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -845,6 +865,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (21, migrate_21),
     (22, migrate_22),
     (23, migrate_23),
+    (24, migrate_24),
 ];
 
 /// Opens (creating if needed) and migrates the database.

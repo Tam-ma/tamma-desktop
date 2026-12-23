@@ -2866,6 +2866,7 @@ impl Workflows {
     }
 
     fn requirements_cancel_run(&self, run_id: &str, by: &str, with_reason: bool) -> Result<()> {
+        self.forget_prompt_wait(run_id);
         let now_ms = self.now_ms();
         let mut remote = None;
         let after = self.tx(|tx| {

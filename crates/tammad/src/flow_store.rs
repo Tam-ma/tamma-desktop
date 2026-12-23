@@ -119,15 +119,26 @@ enum Lost {
 
 impl Failed {
     /// How the store answers, as this failure tells it: not reached at all (this computer may
-    /// be offline), or reached and not giving the file.
+    /// be offline); reached with an index this version cannot use (only an update helps);
+    /// reached with a file that could not be saved here; or reached and not giving the file.
     fn link(&self) -> PromptStoreLink {
         match self {
             Failed::Lost(Lost::Dns | Lost::Timeout | Lost::Refused | Lost::Other) => {
                 PromptStoreLink::Offline
             }
+            Failed::Refused(Refused::UnknownSchema | Refused::Signature | Refused::OtherStore) => {
+                PromptStoreLink::UpdateNeeded
+            }
+            Failed::Refused(Refused::Save(_)) => PromptStoreLink::CannotSave,
             Failed::Lost(Lost::Http(_) | Lost::TooLarge(_) | Lost::Tls)
             | Failed::Read(_)
-            | Failed::Refused(_) => PromptStoreLink::Failing,
+            | Failed::Refused(
+                Refused::TooLarge(_)
+                | Refused::NotAnIndex
+                | Refused::Older { .. }
+                | Refused::Changed(_)
+                | Refused::WrongBytes,
+            ) => PromptStoreLink::Failing,
         }
     }
 }
@@ -417,9 +428,11 @@ impl Flows {
                     checked = self.check() => checked,
                 };
                 failures = if checked { 0 } else { failures + 1 };
-                let mut wait = wait_after(failures, random());
+                let random = random();
+                let mut wait = wait_after(failures, random);
+                // A run waits for prompts: tried again within a minute, still spread.
                 if failures > 0 && self.workflows.waits_for_prompts() {
-                    wait = wait.min(FIRST_RETRY);
+                    wait = wait.min(FIRST_RETRY.mul_f64(0.75 + random / 4.0));
                 }
                 tokio::select! {
                     biased;

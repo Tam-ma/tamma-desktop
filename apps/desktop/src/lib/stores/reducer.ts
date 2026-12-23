@@ -331,9 +331,10 @@ export type RepoDiscoveryState = { workflowId: string; status: string; failed: b
 /**
  * Why a search cannot run: the store has no such flow ("unavailable"), no flows were downloaded
  * yet ("not_fetched"), its version is still downloading ("downloading"), or it did not load
- * ("disabled"). About the computer, so it holds for every project.
+ * ("disabled"). A search kept until its flow arrives ("held") starts by itself then. About the
+ * computer, so it holds for every project.
  */
-export type RepoSearchOff = "" | "unavailable" | "not_fetched" | "downloading" | "disabled";
+export type RepoSearchOff = "" | "unavailable" | "not_fetched" | "downloading" | "disabled" | "held";
 
 /** The reasons `workflow.shared.run` gives when there is no flow to start. */
 const SEARCH_OFF: Record<string, RepoSearchOff> = {
@@ -347,7 +348,8 @@ const SEARCH_OFF: Record<string, RepoSearchOff> = {
  * whether this computer can search at all. An answer that names no run leaves the last one.
  */
 export function recordRepoDiscovery(state: DaemonState, projectId: string, raw: Record<string, unknown>): void {
-  state.repoSearchOff = (typeof raw["reason"] === "string" && SEARCH_OFF[raw["reason"]]) || "";
+  state.repoSearchOff =
+    raw["held"] === true ? "held" : (typeof raw["reason"] === "string" && SEARCH_OFF[raw["reason"]]) || "";
   const workflowId = raw["workflow_id"];
   const status = raw["status"];
   if (typeof workflowId !== "string" || typeof status !== "string") return;

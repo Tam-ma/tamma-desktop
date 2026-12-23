@@ -3831,6 +3831,12 @@ impl Workflows {
     /// already cancelled run cancels and cleans up nothing twice.
     pub fn workflow_cancel(&self, raw: Value, principal: &str) -> Result<Value> {
         let p: WorkflowRef = parse(raw)?;
+        // A store flow start kept until its flow comes: cancelled, it never starts.
+        if crate::prompt_wait::is_held_id(&p.workflow_id) {
+            return self.cancel_held_start(&p.workflow_id);
+        }
+        // Cancelled, it waits for no prompt any more.
+        self.forget_prompt_wait(&p.workflow_id);
         let now = self.now();
         let normalized = json!({"workflow_id": p.workflow_id, "reason": p.reason});
         struct CancelInFlightGuard<'a> {

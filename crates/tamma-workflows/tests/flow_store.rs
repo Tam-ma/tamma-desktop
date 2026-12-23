@@ -823,9 +823,10 @@ fn a_start_says_why_there_is_no_flow_and_a_run_keeps_its_version_and_hash() {
     let folder = h.base.join("project");
     std::fs::create_dir_all(&folder).unwrap();
     wf.set_registered_project_folder(std::sync::Arc::new(move |_| Ok(Some(folder.clone()))));
+    // The person's start: kept while its flow may still come.
     let start = |id: &str| {
         let ask = json!({"flow_id": id, "project_id": "proj", "trigger": "person-request"});
-        wf.shared_flow_run(ask, "local:test").unwrap()
+        wf.shared_flow_start(ask, "local:test").unwrap()
     };
     let p = Publisher::with(&[(ONE, "1.0.0")]);
     let mut store = open(root.path(), &p);
@@ -834,6 +835,17 @@ fn a_start_says_why_there_is_no_flow_and_a_run_keeps_its_version_and_hash() {
     let not_fetched = start(ONE);
     assert_eq!(not_fetched["reason"], "flows_not_fetched");
     assert_eq!(not_fetched["held"], true);
+    let held_id = not_fetched["held_id"].as_str().unwrap().to_owned();
+    assert!(held_id.starts_with("held-"), "{held_id}");
+    // Tamma's own start of the same flow is not kept: it says why, as before.
+    let own = wf
+        .shared_flow_run(
+            json!({"flow_id": ONE, "project_id": "proj", "trigger": "person-request"}),
+            "tamma:run-end",
+        )
+        .unwrap();
+    assert_eq!(own["reason"], "flows_not_fetched");
+    assert!(own.get("held").is_none(), "{own}");
     store.take_index(&p.index(), None).unwrap();
     wf.set_shared_flows(store.choose().loaded);
     let waiting = start(ONE);
@@ -846,10 +858,12 @@ fn a_start_says_why_there_is_no_flow_and_a_run_keeps_its_version_and_hash() {
         ),
         (&json!(true), &json!(true), &json!(null))
     );
+    // The same start again is the one kept.
+    assert_eq!(waiting["held_id"], held_id.as_str());
     // The index does not list this one: it will not come, so nothing is kept.
     let absent = start(TWO);
     assert_eq!(absent["reason"], "flow_unavailable");
-    assert_eq!(absent["held"], false);
+    assert!(absent.get("held").is_none(), "{absent}");
 
     let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
     let runs_of = |flow: &str| {
@@ -1413,4 +1427,130 @@ fn pruning_never_follows_a_linked_folder() {
     }
     // What the store uses is still there.
     assert!(saved.join("flows").join(ONE).join("1.0.0.json").exists());
+}
+
+const OWN: &str = "sample.own";
+
+/// A flow each start of which is its own run, with its own input.
+fn own_run_flow(version: &str) -> Value {
+    let mut doc = flow(OWN, version);
+    doc["triggers"] = json!({"person-request": {"each_start_runs": true}});
+    doc
+}
+
+/// What the runs of `flow` were asked, in the order they started.
+fn asked_of(h: &Harness, flow: &str) -> Vec<Value> {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT json_extract(params, '$.input.q') FROM workflows
+             WHERE definition_id = ?1 ORDER BY rowid",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([flow], |r| r.get::<_, Option<String>>(0))
+        .unwrap();
+    rows.map(|q| json!(q.unwrap())).collect()
+}
+
+/// The kept store flow starts, each row's columns in order, `held_id` first.
+fn kept_rows(h: &Harness) -> Vec<Vec<String>> {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT held_id, flow_id, project_id, trigger, input, raw, principal, held_at
+             FROM held_flow_starts ORDER BY held_id",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| (0..8).map(|i| r.get::<_, String>(i)).collect())
+        .unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+/// Review of #1124: starts the person made while the flow downloaded are kept in the database,
+/// one per input: each runs once when the flow comes, also across a restart, also when the
+/// restart came after a start was made but before it was let go; a cancelled one never runs.
+#[test]
+fn kept_flow_starts_run_once_each_across_a_restart_and_a_cancelled_one_never() {
+    let root = tempfile::tempdir().unwrap();
+    let h = Harness::new();
+    let folder = h.base.join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let opened = |h: &Harness| {
+        let wf = h.open();
+        let folder = folder.clone();
+        wf.set_registered_project_folder(std::sync::Arc::new(move |_| Ok(Some(folder.clone()))));
+        wf
+    };
+    let mut p = Publisher::new();
+    p.add(
+        OWN,
+        "1.0.0",
+        &own_run_flow("1.0.0"),
+        json!({"engine": ">=1"}),
+    );
+    let mut store = open(root.path(), &p);
+    let kept = |wf: &tamma_workflows::Workflows, q: &str| {
+        let ask = json!({"flow_id": OWN, "project_id": "proj", "trigger": "person-request",
+                         "input": {"q": q}});
+        let answer = wf.shared_flow_start(ask, "local:test").unwrap();
+        assert_eq!(answer["held"], true, "{answer}");
+        answer["held_id"].as_str().unwrap().to_owned()
+    };
+
+    let wf = opened(&h);
+    wf.set_shared_flows(store.choose().loaded);
+    let a = kept(&wf, "a");
+    let b = kept(&wf, "b");
+    let cancelled = kept(&wf, "c");
+    // Another input is another start; the same input again is the one kept.
+    assert_ne!(a, b);
+    assert_eq!(kept(&wf, "a"), a);
+    let answer = wf
+        .workflow_cancel(json!({"workflow_id": cancelled}), "local:test")
+        .unwrap();
+    assert_eq!(answer["status"], "cancelled");
+    let ids = |h: &Harness| -> BTreeSet<String> {
+        kept_rows(h).into_iter().map(|r| r[0].clone()).collect()
+    };
+    assert_eq!(ids(&h), BTreeSet::from([a.clone(), b.clone()]));
+    // A restart keeps them, and they are not made before the flow comes.
+    drop(wf);
+    let wf = opened(&h);
+    wf.set_shared_flows(store.choose().loaded);
+    store.take_index(&p.index(), None).unwrap();
+    wf.set_shared_flows(store.choose().loaded);
+    assert!(asked_of(&h, OWN).is_empty());
+    assert_eq!(ids(&h), BTreeSet::from([a.clone(), b.clone()]));
+
+    // The flow comes: each kept start runs once, in the order it was made.
+    let before = kept_rows(&h);
+    wf.set_shared_flows(fetch(&store, &p).loaded);
+    assert_eq!(asked_of(&h, OWN), [json!("a"), json!("b")]);
+    assert!(kept_rows(&h).is_empty());
+    wf.set_shared_flows(fetch(&store, &p).loaded);
+    assert_eq!(asked_of(&h, OWN), [json!("a"), json!("b")]);
+
+    // A restart that came after the starts were made but before they were let go: made again,
+    // they are the runs made before.
+    drop(wf);
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    for row in &before {
+        db.execute(
+            "INSERT INTO held_flow_starts
+               (held_id, flow_id, project_id, trigger, input, raw, principal, held_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params_from_iter(row),
+        )
+        .unwrap();
+    }
+    let wf = opened(&h);
+    wf.set_shared_flows(fetch(&store, &p).loaded);
+    assert_eq!(asked_of(&h, OWN), [json!("a"), json!("b")]);
+    assert!(kept_rows(&h).is_empty());
+    // A kept start that was made is no longer one to cancel.
+    assert!(wf
+        .workflow_cancel(json!({"workflow_id": a}), "local:test")
+        .is_err());
 }

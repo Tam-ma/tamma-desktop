@@ -603,10 +603,24 @@ fn a_failure_says_whether_the_store_was_reached() {
         Failed::Lost(Lost::TooLarge(10)),
         Failed::Lost(Lost::Tls),
         Failed::Read(std::io::ErrorKind::PermissionDenied),
+        Failed::Refused(Refused::WrongBytes),
+        Failed::Refused(Refused::NotAnIndex),
     ];
     for failed in failing {
         assert_eq!(failed.link(), PromptStoreLink::Failing, "{failed:?}");
     }
+    // An index this version cannot use is refused for good: only an update gets the prompts.
+    for refused in [
+        Refused::UnknownSchema,
+        Refused::Signature,
+        Refused::OtherStore,
+    ] {
+        let failed = Failed::Refused(refused);
+        assert_eq!(failed.link(), PromptStoreLink::UpdateNeeded, "{failed:?}");
+    }
+    // A file that came and could not be saved here (a full disk) is this computer's.
+    let full = Failed::Refused(Refused::Save(std::io::ErrorKind::StorageFull));
+    assert_eq!(full.link(), PromptStoreLink::CannotSave);
 }
 
 /// A check tells the workflows how the store answered: a prompt the store does not give makes
@@ -630,14 +644,14 @@ async fn a_check_says_how_the_store_answered() {
     let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
     let flows = flows.await.unwrap();
     assert!(!flows.check().await);
-    assert_eq!(wf.prompt_store_link(), PromptStoreLink::Failing);
+    assert_eq!(wf.prompt_store_link(), Some(PromptStoreLink::Failing));
     assert!(wf
         .store_prompts()
         .downloading
         .contains("architect/plan-work"));
     server.put(&path, 200, None, text);
     assert!(flows.check().await);
-    assert_eq!(wf.prompt_store_link(), PromptStoreLink::Downloading);
+    assert_eq!(wf.prompt_store_link(), Some(PromptStoreLink::Downloading));
 
     // Nothing listens there: not reached.
     let closed = {
@@ -650,7 +664,7 @@ async fn a_check_says_how_the_store_answered() {
     let flows = Flows::open(&config, other.path().join("flows"), wf.clone());
     let flows = flows.await.unwrap();
     assert!(!flows.check().await);
-    assert_eq!(wf.prompt_store_link(), PromptStoreLink::Offline);
+    assert_eq!(wf.prompt_store_link(), Some(PromptStoreLink::Offline));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

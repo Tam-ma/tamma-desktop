@@ -372,7 +372,7 @@ fn red_is_measured_on_the_tests_only_commit_a() {
 }
 
 /// A coding run started while Tamma's prompts download waits for its session prompt: no turn
-/// without it, never stalled or failed, one line in the chat. When the prompt comes it goes on by
+/// without it, never stalled or failed, one line in the chat once the store answered. When the prompt comes it goes on by
 /// itself, on that prompt, with nothing more said.
 #[test]
 fn a_coding_run_started_during_the_download_waits_then_goes_on_by_itself() {
@@ -406,16 +406,14 @@ fn a_coding_run_started_during_the_download_waits_then_goes_on_by_itself() {
     let run = wf.devruns_get(json!({"run_id": id})).unwrap();
     assert_eq!(run["status"], "active", "{run}");
     assert!(run["last_error"].is_null(), "not stalled: {run}");
-    let downloading = [(
-        "prompts.downloading".to_owned(),
-        tamma_workflows::prompt_wait::PromptStoreLink::Downloading
-            .text()
-            .to_owned(),
-    )];
+    assert_eq!(common::prompt_lines(&h), Vec::<(String, String)>::new());
+    let link = tamma_workflows::prompt_wait::PromptStoreLink::Downloading;
+    wf.set_prompt_store_link(link);
+    let downloading = [(link.kind().to_owned(), link.text().to_owned())];
     assert_eq!(common::prompt_lines(&h), downloading);
 
     store.arrive(&wf, &keys);
-    assert!(common::drive_kicked(&wf, &kicks).contains(&id));
+    assert_eq!(common::drive_kicked(&wf, &kicks), [id.clone()]);
     let turns = agent.turns();
     assert_eq!(turns.len(), 1);
     assert!(

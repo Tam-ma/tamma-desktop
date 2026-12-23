@@ -765,13 +765,13 @@ impl Workflows {
     /// then drives again each run that waited for prompts that are here now.
     pub fn set_store_prompts(&self, loaded: crate::flow_store::LoadedPrompts) {
         let hook = lock(&self.store_prompts_hook).clone();
-        *lock(&self.store_prompts) = Arc::new(loaded.clone());
-        // The listener first: it may be where the stages' prompts are read from.
-        let waits = loaded.clone();
+        // The listener first: it is where the stages' prompts are read from, so a stage that
+        // sees these prompts here finds them there too.
         if let Some(cb) = hook {
-            cb(loaded);
+            cb(loaded.clone());
         }
-        self.release_prompt_waits(&waits);
+        *lock(&self.store_prompts) = Arc::new(loaded.clone());
+        self.release_prompt_waits(&loaded);
     }
 
     /// Registers a listener invoked whenever [`Self::set_store_prompts`] updates the prompt cache

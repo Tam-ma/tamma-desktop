@@ -1698,9 +1698,15 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const flows = orc && (notice === "flows.missing" || notice === "flows.unusable") ? i18n.t(notice) : null;
       // And why a request waits for Tamma's prompts: they are coming, the computer seems offline,
       // or the prompt store is not answering.
-      const prompts = orc && (notice === "prompts.downloading" || notice === "prompts.offline" || notice === "prompts.failing")
-        ? i18n.t(notice)
-        : null;
+      const prompts =
+        orc &&
+        (notice === "prompts.downloading" ||
+          notice === "prompts.offline" ||
+          notice === "prompts.failing" ||
+          notice === "prompts.update_needed" ||
+          notice === "prompts.cannot_save")
+          ? i18n.t(notice)
+          : null;
       const updateNotice = orc && notice === "run.update_required" ? i18n.t("tammaAi.guide.updateRequired") : null;
       const updateRequired = orc && (notice === "run.update_required" || notice === "flows.unusable");
       const asks = orc && p["asks"] === true;
