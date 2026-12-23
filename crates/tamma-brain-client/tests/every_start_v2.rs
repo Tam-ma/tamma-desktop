@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 use tamma_brain_client::mock::MockBrain;
 use tamma_brain_client::protocol::{
     AwaitHumanDirective, ExactCall, HumanWaitKind, ModelTier, Role, RunContext, RunOrigin,
-    WaitOption, CAPABILITY_CALLS_AND_FILL, DEVRUN_CAPABILITIES, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_V2, REQUIREMENTS_CAPABILITIES, START_CAPABILITIES,
+    WaitOption, CAPABILITY_CALLS_AND_FILL, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
+    START_CAPABILITIES,
 };
 use tamma_brain_client::service::RunPendingParams;
 use tamma_brain_client::{
@@ -482,9 +482,9 @@ async fn a_lite_seat_starts_on_lite_and_only_the_hand_off_pins_full() {
 }
 
 /// Debug, coding and requirements starts are v2 with a run context both engines take, and
-/// declare only what their runtimes run (`DEVRUN_CAPABILITIES`, `REQUIREMENTS_CAPABILITIES`).
+/// declare the same capabilities as every other start.
 #[tokio::test]
-async fn devrun_and_requirements_starts_declare_what_their_runtimes_run() {
+async fn devrun_and_requirements_starts_declare_every_capability() {
     let s = seat("pro", Engine::Full).await;
     s.svc
         .requirements_start(thread(), "req-shape-1")
@@ -503,14 +503,45 @@ async fn devrun_and_requirements_starts_declare_what_their_runtimes_run() {
     let bodies = start_bodies(&s.mock);
     assert!(bodies.len() == 3, "expected three starts");
     for b in &bodies {
-        let caps: &[&str] = if b["workflow_id"]
-            == tamma_brain_client::requirements::DESKTOP_REQUIREMENTS_WORKFLOW_ID
-        {
-            &REQUIREMENTS_CAPABILITIES
-        } else {
-            &DEVRUN_CAPABILITIES
-        };
-        assert_start(b, caps, &[]);
+        assert_v2_start(b, &[]);
+    }
+}
+
+/// A requirements or devrun start an earlier version sent under the same `client_request_id`
+/// with another body gets `409 conflict`: it starts once more under the derived id.
+#[tokio::test]
+async fn devrun_and_requirements_starts_refused_for_a_reused_request_id_start_under_a_derived_id() {
+    use tamma_brain_client::protocol::ErrorCode;
+    let s = seat("pro", Engine::Full).await;
+    s.mock
+        .inject("/v1/workflows/start", 409, ErrorCode::Conflict);
+    if let Err(e) = s.svc.requirements_start(thread(), "req-reused").await {
+        panic!(
+            "the requirements start was not recovered: {}",
+            e.stable_code()
+        );
+    }
+    s.mock
+        .inject("/v1/workflows/start", 409, ErrorCode::Conflict);
+    // The body is what is checked; the mock runs a devrun only with a policy set.
+    let _ = s
+        .svc
+        .devrun_start(
+            tamma_brain_client::devruns::DESKTOP_DEBUG_WORKFLOW_ID,
+            thread(),
+            &[],
+            "dev-reused",
+        )
+        .await;
+    let bodies = start_bodies(&s.mock);
+    assert!(bodies.len() == 2, "expected one accepted start of each");
+    for (b, original) in bodies.iter().zip(["req-reused", "dev-reused"]) {
+        let cid = b["client_request_id"].as_str().unwrap_or_default();
+        assert!(
+            cid != original && cid.starts_with("v2-") && cid.len() == 35,
+            "the retry did not use a derived id"
+        );
+        assert_v2_start(b, &[]);
     }
 }
 

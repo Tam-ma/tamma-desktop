@@ -498,9 +498,8 @@ pub struct StartRunRequest {
     /// Where the run comes from on this computer: opaque ids only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,
-    /// What this client can do beyond its protocol version (Tamma #732, #745): a playbook start
-    /// declares [`START_CAPABILITIES`], a devrun [`DEVRUN_CAPABILITIES`], a requirements run
-    /// [`REQUIREMENTS_CAPABILITIES`]; the cell ignores values it does not know.
+    /// What this client can do beyond its protocol version (Tamma #732, #745): every start
+    /// declares [`START_CAPABILITIES`]; the cell ignores values it does not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
     /// This run fixes an issue another run filed with `when: fix_next` (Tamma #745). Sent with
@@ -566,11 +565,15 @@ pub const MAX_STAGE_PROMPT_TOTAL_BYTES: usize = 131_072;
 pub const HEADER_CLIENT_CAPABILITIES: &str =
     "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts";
 
-/// The capabilities a playbook start body declares (`brain.run.start`, chat, the hand-off):
-/// the playbook driver ([`crate::driver::RemoteRunDriver`]) runs every one of them. Both
-/// engines take the same list: Lite refuses none of them and ignores a value it does not know
+/// The capabilities every start body declares: playbook starts (`brain.run.start`, chat, the
+/// hand-off), `desktop-debug` / `desktop-coding` and `desktop-requirements`. The playbook
+/// driver ([`crate::driver::RemoteRunDriver`]) runs every one of them. The devrun and
+/// requirements runtimes run none of `for_each`, `calls_and_fill`, `seats` or stage `prompt`
+/// parts; they declare the same list because tamma-brain ran their flows to the end with it
+/// on both engines (#1099). Lite refuses none of them and ignores a value it does not know
 /// (tamma-brain `merge_header_capabilities_all`, `new_run_allowed`). The start's
-/// [`CLIENT_CAPABILITIES_HEADER`] names the same list.
+/// [`CLIENT_CAPABILITIES_HEADER`] names the same list. Never one that needs that header on
+/// next-step, respond and resume as well (tamma-brain #119).
 pub const START_CAPABILITIES: [&str; 7] = [
     CAPABILITY_FILE_ISSUE,
     CAPABILITY_OPTIONAL_MAX_TURNS,
@@ -581,33 +584,9 @@ pub const START_CAPABILITIES: [&str; 7] = [
     CAPABILITY_STAGE_PROMPTS,
 ];
 
-/// The capabilities a `desktop-debug` / `desktop-coding` start declares: only what the devrun
-/// runtime (`tamma-workflows` devruns, through `tammad` `brain_devruns::decision`) runs. It
-/// files deferred issues, takes a turn without `max_turns` and reads earlier stages; it does
-/// not run `for_each` steps, `after_calls` or fills (`calls_and_fill`), review `seats`, or
-/// stage `prompt` parts, so it never declares them, and a cell that needs one refuses the
-/// start (`422 client_update_required`) instead of the step running without it.
-pub const DEVRUN_CAPABILITIES: [&str; 3] = [
-    CAPABILITY_FILE_ISSUE,
-    CAPABILITY_OPTIONAL_MAX_TURNS,
-    CAPABILITY_READS_STAGES,
-];
-
-/// The capabilities a `desktop-requirements` start declares: only what the requirements
-/// runtime (`tammad` `brain_requirements::decision`) runs. It takes a turn without
-/// `max_turns` and reads its own earlier stages; it files no issues and runs none of
-/// `for_each`, `calls_and_fill`, `seats` or stage `prompt` parts.
-pub const REQUIREMENTS_CAPABILITIES: [&str; 2] =
-    [CAPABILITY_OPTIONAL_MAX_TURNS, CAPABILITY_READS_STAGES];
-
 /// [`START_CAPABILITIES`] as the start body's `capabilities` field.
 pub fn start_capabilities() -> Vec<String> {
-    capability_list(&START_CAPABILITIES)
-}
-
-/// `capabilities` as a start body's `capabilities` field.
-pub fn capability_list(capabilities: &[&str]) -> Vec<String> {
-    capabilities.iter().map(|c| (*c).to_owned()).collect()
+    START_CAPABILITIES.iter().map(|c| (*c).to_owned()).collect()
 }
 
 /// A start's link to the run whose deferred issue it fixes.
@@ -3526,18 +3505,12 @@ mod tests {
             "preview_teardown",
             "local_flows",
         ];
-        let starts = [
-            START_CAPABILITIES.as_slice(),
-            DEVRUN_CAPABILITIES.as_slice(),
-            REQUIREMENTS_CAPABILITIES.as_slice(),
-        ];
-        for list in starts {
-            assert!(
-                list.iter()
-                    .all(|cap| !NEEDS_HEADER_ON_EVERY_CALL.contains(cap)),
-                "a start list declares a capability that needs the header on every call"
-            );
-        }
+        assert!(
+            START_CAPABILITIES
+                .iter()
+                .all(|cap| !NEEDS_HEADER_ON_EVERY_CALL.contains(cap)),
+            "a start declares a capability that needs the header on every call"
+        );
     }
 
     #[test]
@@ -3567,10 +3540,7 @@ mod tests {
             "r1",
         );
         let v = serde_json::to_value(&req).unwrap();
-        assert_eq!(
-            v["capabilities"],
-            json!(["file_issue", "optional_max_turns", "reads_stages"])
-        );
+        assert_eq!(v["capabilities"], json!(START_CAPABILITIES));
         assert!(v.get("follow_up_of").is_none());
     }
 

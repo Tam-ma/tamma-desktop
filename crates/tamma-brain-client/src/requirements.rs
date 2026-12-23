@@ -33,10 +33,7 @@ pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRe
         client_request_id: Some(client_request_id.to_owned()),
         protocol_version: Some(PROTOCOL_VERSION_V2.to_owned()),
         run_context: Some(context),
-        // Only what the requirements runtime runs (see `REQUIREMENTS_CAPABILITIES`).
-        capabilities: Some(crate::protocol::capability_list(
-            &crate::protocol::REQUIREMENTS_CAPABILITIES,
-        )),
+        capabilities: Some(crate::protocol::start_capabilities()),
         follow_up_of: None,
         client_facts: None,
         inputs: std::collections::BTreeMap::new(),
@@ -88,9 +85,12 @@ impl BrainService {
                     .into(),
             ));
         }
-        let started = client
-            .start_run_on(route, &start_request(context, client_request_id))
-            .await?;
+        let client_ref = &client;
+        let req = start_request(context, client_request_id);
+        let started = crate::service::start_once_more_if_reused(&req, |r| async move {
+            client_ref.start_run_on(route, &r).await
+        })
+        .await?;
         self.report_engine(
             DESKTOP_REQUIREMENTS_WORKFLOW_ID,
             route,
@@ -184,7 +184,7 @@ mod tests {
                 "issue": {"title": "Desktop request", "summary": "", "labels": []},
                 "client_request_id": "req-1",
                 "protocol_version": "v2",
-                "capabilities": ["optional_max_turns", "reads_stages"],
+                "capabilities": crate::protocol::START_CAPABILITIES,
                 "run_context": {"device_id": "dev-1", "thread_id": "t-0123",
                     "project_id": "p-4567", "request_id": "r-89ab", "origin": "chat"},
             })

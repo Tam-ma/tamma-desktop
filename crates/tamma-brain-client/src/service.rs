@@ -363,6 +363,30 @@ async fn start_on_route(
     }
 }
 
+/// Sends `req`. When the server holds its `client_request_id` for another body (a start an
+/// earlier version sent, v1 or with other capabilities, that ended before its run was bound
+/// here), that run cannot be driven by this body: sends it once more under an id derived from
+/// the old one (the same id every time, so a repeat of this start replays). A second refusal
+/// fails the start.
+pub(crate) async fn start_once_more_if_reused<T, F, Fut>(
+    req: &StartRunRequest,
+    mut send: F,
+) -> BrainResult<T>
+where
+    F: FnMut(StartRunRequest) -> Fut,
+    Fut: std::future::Future<Output = BrainResult<T>>,
+{
+    let attempt = send(req.clone()).await;
+    match (&attempt, &req.client_request_id) {
+        (Err(e), Some(cid)) if is_reused_request_id(e) => {
+            let mut again = req.clone();
+            again.client_request_id = Some(upgraded_request_id(cid));
+            send(again).await
+        }
+        _ => attempt,
+    }
+}
+
 /// The server holds this start's `client_request_id` for another request body
 /// (`409 conflict`; tamma-brain: "client_request_id reused with a different request").
 fn is_reused_request_id(e: &BrainClientError) -> bool {
@@ -1756,19 +1780,11 @@ impl BrainService {
             .with_retry(self.cfg.retry)
             .with_human_waits(self.waits.clone())
             .with_event_poll(self.cfg.event_poll);
-        let mut req = req;
-        let mut attempt = start_on_route(&driver, pinned, &req).await;
-        // The same id with another body: a start an earlier version sent (v1, no run context)
-        // that ended before its run was bound here. That run cannot be driven by this body;
-        // start again once under an id derived from it (the same id every time, so a repeat
-        // of this start replays).
-        if attempt.as_ref().is_err_and(is_reused_request_id) {
-            if let Some(cid) = req.client_request_id.take() {
-                req.client_request_id = Some(upgraded_request_id(&cid));
-                attempt = start_on_route(&driver, pinned, &req).await;
-            }
-        }
-        let (started, inserted, route) = attempt?;
+        let driver_ref = &driver;
+        let (started, inserted, route) = start_once_more_if_reused(&req, |r| async move {
+            start_on_route(driver_ref, pinned, &r).await
+        })
+        .await?;
         // Also on a replay: the event is recorded once per run (a crash between the start and
         // the record is mended by the retry).
         self.report_engine(&req.workflow_id, route, &started.run_id, &started.run_token);
