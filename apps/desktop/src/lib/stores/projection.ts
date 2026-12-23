@@ -702,15 +702,6 @@ function clearCodingRun(run: WorkflowRunState): void {
   delete run.codingAsks;
   delete run.codingStalled;
   delete run.heldForOrchestrator;
-  delete run.waitsOnMachine;
-}
-
-/**
- * A waiting run that works on, waiting on no person: on its own coding run, on the Orchestrator
- * or, as tammad says, on the machine (a timed retry).
- */
-export function waitingRunWorksOn(run: WorkflowRunState): boolean {
-  return run.status === "waiting" && (run.codingWait !== undefined || run.heldForOrchestrator === true || run.waitsOnMachine === true);
 }
 
 /**
@@ -719,7 +710,7 @@ export function waitingRunWorksOn(run: WorkflowRunState): boolean {
  * stored events: the store adds them from the live turns (`subThreadWaitsOnApproval`).
  */
 function waitingStageStatus(run: WorkflowRunState): SubThreadStatus {
-  return waitingRunWorksOn(run) ? "running" : "waiting";
+  return run.status === "waiting" && (run.codingWait !== undefined || run.heldForOrchestrator === true) ? "running" : "waiting";
 }
 
 /**
@@ -854,10 +845,11 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
 
   // A status check (`status-answer`) reads how the work stands; it is not work.
   const runs = Object.values(state.workflowRuns).filter((r) => r.projectId === projectId && !isStatusAnswerRun(r));
-  // A run that waits on no person (its own coding run, the Orchestrator, the machine) is busy,
-  // not waiting on you (its stage's sub-thread says "running" for the same reason).
-  const waitingRun = runs.find((r) => (r.status === "waiting" && !waitingRunWorksOn(r)) || r.status === "escalated");
-  const runningRun = runs.find((r) => r.status === "running" || waitingRunWorksOn(r));
+  // A run that waits only on its own coding run is busy, not waiting on you (its stage's
+  // sub-thread says "running" for the same reason).
+  const coding = (r: WorkflowRunState): boolean => r.status === "waiting" && (r.codingWait !== undefined || r.heldForOrchestrator === true);
+  const waitingRun = runs.find((r) => (r.status === "waiting" && !coding(r)) || r.status === "escalated");
+  const runningRun = runs.find((r) => r.status === "running" || coding(r));
   const waitingSub = activeSubs.some((s) => s.status === "waiting");
 
   if (proj.pendingQuestion || waitingRun || proj.pendingDecisions > 0 || waitingSub) {
@@ -2569,11 +2561,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!run) return;
       run.status = isEscalated ? "escalated" : "waiting";
       const stageId = str(p, "stage_id") ?? run.currentStageId;
-      // A wait on the machine has nothing to say to you: its reason is a code, not copy.
-      const onMachine = !isEscalated && p["waiting_on"] === "machine";
       const reason = str(p, "reason");
-      if (onMachine) delete run.reason;
-      else if (reason) run.reason = reason;
+      if (reason) run.reason = reason;
       if (p["gate"] === "limits") {
         const accounts = Array.isArray(p["accounts"]) ? p["accounts"].filter((a): a is string => typeof a === "string") : [];
         const accountIds = Array.isArray(p["accountIds"]) ? p["accountIds"].filter((a): a is string => typeof a === "string") : [];
@@ -2605,8 +2594,6 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         run.codingAsks = codingRun;
       } else if (!isEscalated && p["gate"] === "devrun" && p["waiting_on"] === "stalled") {
         run.codingStalled = codingRun;
-      } else if (onMachine) {
-        run.waitsOnMachine = true;
       }
       if (stageId) {
         run.currentStageId = stageId;
