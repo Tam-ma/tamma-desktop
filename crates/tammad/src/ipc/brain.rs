@@ -599,7 +599,7 @@ async fn start_brain_workflow_run(
     let exec = Arc::new(crate::brain_exec::DaemonExecutor::new(
         state.providers.clone(),
         repo_path,
-        Arc::downgrade(&workflows),
+        Arc::downgrade(workflows),
         Some(wf.clone()),
         state.agent_pids.clone(),
     ));
