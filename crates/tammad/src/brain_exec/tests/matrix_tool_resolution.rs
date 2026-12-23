@@ -1141,6 +1141,7 @@ async fn b6_every_supported_matrix_action_is_actually_allowed_at_high_dial() {
             "net.request.local.other" => bash_req("s", "curl -s http://127.0.0.1:3002/health"),
             "net.request.local.service" => bash_req("s", "curl -s http://127.0.0.1:5432/health"),
             "net.request.local.write" => bash_req("s", "curl -s -X POST http://127.0.0.1:3000/api"),
+            "container.run" => bash_req("s", "docker compose up"),
             "process.server" => bash_req("s", "npm start"),
             "process.stop.own" => bash_req("s", "kill 4242"),
             "shell.run.local" => bash_req("s", "make build"),
@@ -1148,6 +1149,7 @@ async fn b6_every_supported_matrix_action_is_actually_allowed_at_high_dial() {
             "tracker.read" => bash_req("s", "gh issue list"),
             "worktree.create" => bash_req("s", "git worktree add -q old HEAD"),
             "worktree.remove.dirty" => bash_req("s", "git worktree remove --force subwt"),
+            "xcode.build" => bash_req("s", "xcodebuild build"),
             // Phase B (`level >= 85`) shell actions
             "container.run.host" => bash_req("s", "docker run -v /etc:/etc alpine"),
             "forge.pr.approve.others" => bash_req("s", "gh pr review 1 --approve"),

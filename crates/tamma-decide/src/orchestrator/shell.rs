@@ -3,6 +3,8 @@
 //! (`env`, `nohup`, `xargs`, `bash -c`, ...), and whether it raises privilege anywhere.
 use std::collections::BTreeSet;
 
+use crate::matrix::command_map::Launched;
+
 /// The programs whose job is to change the user or the privileges a command runs with.
 /// Always-ask at every dial wherever they appear (supervisor's ruling): alone, behind a
 /// wrapper, in a script, in a function, in any case (a macOS volume is case-insensitive, and
@@ -112,6 +114,56 @@ pub fn segments(input: &serde_json::Value) -> BTreeSet<Segment> {
         .collect()
 }
 
+/// The commands a shell call runs as the engine's own parser reads them
+/// ([`crate::matrix::shell_parts`]: quotes kept whole, so `grep -E "(a|b)"` and
+/// `awk '{print $2}'` are one command each; wrappers like `bash -c '…'` opened, branches
+/// unrolled), each with its wrappers peeled as [`segments`] peels them. `None` when the call
+/// has no command or the parser cannot read it part by part: the caller falls back to
+/// [`segments`]' split, which reads more commands than run, never fewer.
+pub fn parsed_segments(
+    input: &serde_json::Value,
+    cwd: Option<&std::path::Path>,
+) -> Option<BTreeSet<Segment>> {
+    let command = input.get("command")?.as_str()?;
+    let parts = crate::matrix::shell_parts(command, cwd, &crate::matrix::InheritedEnv::unknown())?;
+    Some(
+        parts
+            .iter()
+            .filter(|p| !p.argv.is_empty())
+            .map(|p| {
+                // Quoted again where the shell would read a word as more than itself, so the
+                // command decided is the one the parser read. A word whose value comes from a
+                // `$` or a substitution stays as written: quoted, `bash -c "$X"` would name a
+                // program called `$X`.
+                let words = p
+                    .argv
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| {
+                        if p.dynamic.get(i).copied().unwrap_or(true) {
+                            w.clone()
+                        } else {
+                            quoted(w)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                peel(&words.iter().map(String::as_str).collect::<Vec<_>>())
+            })
+            .collect(),
+    )
+}
+
+/// `word` as one shell word: as it is when every character is plain, otherwise in single
+/// quotes (a `'` in it written `'\''`).
+fn quoted(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_./=:,@%+-".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
 /// Whether `command`, one of [`segments`]' commands, is a piece the split makes of the shell's
 /// own grammar rather than a command: a bare `fi`, `done` or `esac` (anything after one, such
 /// as a redirection, is not passed over), or a `for`, `select` or `case` header with no `do`
@@ -215,6 +267,14 @@ fn unwrap_at(words: &[&str], i: usize) -> Result<Option<usize>, Hidden> {
         return Ok(Some(i + 1));
     }
     let name = program(w);
+    // A package manager's launcher runs the program after it (`npx vercel deploy`, `pnpm -s
+    // exec wrangler deploy`), read from the command map's one table, as the matcher reads it;
+    // any flag the table does not list (`npx -p pkg`, `npm exec -c`) hides the program.
+    match crate::matrix::CommandMap::builtin_ref().launched(words, i) {
+        Launched::Runs { at, .. } => return Ok(Some(at)),
+        Launched::Hidden => return Err(Hidden),
+        Launched::NotLauncher => {}
+    }
     // The flags a wrapper takes before its program: (no value, with a value).
     let (plain, valued): (&[&str], &[&str]) = match name {
         "env" => (
@@ -385,6 +445,55 @@ mod tests {
         }
     }
 
+    /// The parser's commands keep quoted text whole: no operator inside quotes starts one,
+    /// and each word is quoted again as written. Wrappers still come off.
+    #[test]
+    fn parsed_segments_keep_quoted_text_whole() {
+        let segs = |command: &str| {
+            parsed_segments(&bash(command), None)
+                .unwrap_or_else(|| panic!("{command}: not parsed"))
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            segs(r#"grep -E "(pass|fail)" out.txt"#),
+            [Segment::Runs(vec![
+                "grep -E '(pass|fail)' out.txt".to_owned()
+            ])]
+        );
+        assert_eq!(
+            segs("awk '{print $2}' out.txt"),
+            [Segment::Runs(vec!["awk '{print $2}' out.txt".to_owned()])]
+        );
+        // Two commands; the wrapper comes off the second.
+        let two = segs("ls; nohup frobnicate a");
+        assert_eq!(two.len(), 2, "{two:?}");
+        assert!(
+            two.contains(&Segment::Runs(vec!["ls".to_owned()])),
+            "{two:?}"
+        );
+        assert!(
+            two.iter().any(|s| matches!(s, Segment::Runs(r) if r.last().map(String::as_str) == Some("frobnicate a"))),
+            "{two:?}"
+        );
+        // A word with a value nobody sees stays as written: the program is still `$X`'s.
+        assert_eq!(
+            segs(r#"bash -c "$X""#),
+            [Segment::Runs(vec![
+                "bash -c $X".to_owned(),
+                "$X".to_owned()
+            ])]
+        );
+        assert_eq!(quoted("it's"), r#"'it'\''s'"#);
+        assert_eq!(quoted(""), "''");
+        assert_eq!(quoted("src/a.txt"), "src/a.txt");
+        // No command to read.
+        assert_eq!(
+            parsed_segments(&serde_json::json!({"file_path": "a"}), None),
+            None
+        );
+    }
+
     /// Each wrapper comes off, with its flags in every form, and the command it runs is read.
     #[test]
     fn a_wrapper_comes_off_with_its_flags() {
@@ -403,6 +512,18 @@ mod tests {
             "env -i -u HOME A=1 ssh host ls",
             "env -- ssh host ls",
             "/usr/bin/env ssh host ls",
+            "npx ssh host ls",
+            "npx --yes ssh host ls",
+            "bunx ssh host ls",
+            "pnpm exec ssh host ls",
+            "pnpm dlx ssh host ls",
+            "yarn dlx -q ssh host ls",
+            "npm exec --offline -- ssh host ls",
+            "bun x ssh host ls",
+            // The launcher's output flags come off as the matcher takes them off (#1100).
+            "pnpm -s exec ssh host ls",
+            "npm --silent exec --offline -- ssh host ls",
+            "npx --no -- ssh host ls",
         ] {
             let runs = runs(command);
             assert_eq!(runs.first().map(String::as_str), Some(command));
@@ -440,6 +561,9 @@ mod tests {
             "nice --frob ssh",
             "timeout --signalx 5 ssh",
             "nice - ssh",
+            "npx -p pkg ssh",
+            "npm exec -c ssh",
+            "bunx --frob ssh",
         ] {
             let words = command.split_whitespace().collect::<Vec<_>>();
             assert_eq!(peel(&words), Segment::Hidden, "{command}");

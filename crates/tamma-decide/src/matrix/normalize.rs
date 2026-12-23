@@ -59,6 +59,16 @@ const MAX_DEPTH: usize = 8;
 pub(crate) const MAX_NESTING: usize = 64;
 /// More parts than this is left to the whole-command path and its own caps.
 const MAX_PARTS: usize = 256;
+/// The largest script file whose body is read as the command ([`State::script_body`]).
+const MAX_SCRIPT_BYTES: u64 = 64 * 1024;
+/// Most script files read inside one another while one body is tried
+/// ([`State::script_body`]): a script that runs itself stops here.
+const MAX_SCRIPT_TRIALS: usize = 4;
+
+thread_local! {
+    /// How many script bodies are being tried on this thread, one inside another.
+    static SCRIPT_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
@@ -4872,6 +4882,73 @@ impl State {
     }
 
     /// Flattens a substitution or inner script into the parts list, as code that may not run.
+    /// The body of a shell script file `program` runs (`bash -e scripts/x.sh a`, `./x.sh`),
+    /// when this pass reads it whole: a file in the folder the call runs in (a relative path,
+    /// never through `..`), at most [`MAX_SCRIPT_BYTES`], text, and, run by its path, with a
+    /// shell's `#!` line. `None` for anything else, or a body this pass cannot read: the call
+    /// then stays as written. The project's Gradle wrapper is read by its own forms.
+    fn script_body(
+        &self,
+        program: &str,
+        is_shell: bool,
+        args: &[&str],
+        depth: usize,
+    ) -> Option<String> {
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        let file = if is_shell {
+            // Only option clusters that change no input come before the file (`-e`, `-eux`);
+            // `-c`, `-n`, `-s`, `-i`, `-o`, long options and `+` options are not a script run.
+            let mut file = None;
+            for w in args {
+                let w = literal(w)?;
+                if w.len() > 1 && w.starts_with('-') && w[1..].bytes().all(|b| b"euxv".contains(&b))
+                {
+                    continue;
+                }
+                file = Some(w);
+                break;
+            }
+            file?
+        } else {
+            if !program.contains('/')
+                || super::CommandMap::builtin_ref().is_project_wrapper(program)
+            {
+                return None;
+            }
+            program.to_owned()
+        };
+        if file.is_empty()
+            || file.starts_with(['/', '-', '+', '~', '\\'])
+            || file.split('/').any(|seg| seg == "..")
+        {
+            return None;
+        }
+        let cwd = self.cwd.as_deref()?;
+        let path = Path::new(cwd).join(&file);
+        let meta = super::host_disk::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_SCRIPT_BYTES {
+            return None;
+        }
+        let body = super::host_disk::read_to_string(&path).ok()?;
+        if body.contains('\0') || (!is_shell && !shell_shebang(body.lines().next().unwrap_or(""))) {
+            return None;
+        }
+        let trials = SCRIPT_TRIALS.with(std::cell::Cell::get);
+        if trials >= MAX_SCRIPT_TRIALS {
+            return None;
+        }
+        let scratch = self.scratch.as_deref().map(Path::new);
+        SCRIPT_TRIALS.with(|t| t.set(trials + 1));
+        let read = matches!(
+            split_from(&body, scratch, Some(Path::new(cwd)), None, &self.env),
+            Split::Parts(_)
+        );
+        SCRIPT_TRIALS.with(|t| t.set(trials));
+        read.then_some(body)
+    }
+
     fn inner(&mut self, script: &str, depth: usize, parts: &mut Vec<Part>) -> Option<()> {
         let script = join_continuations(script);
         let toks = match lex_checked(&script) {
@@ -5276,6 +5353,23 @@ impl State {
             if let Some(script) = literal_c_script(&words[1..]) {
                 self.nested_shell = true;
                 return self.inner(&script, depth, parts);
+            }
+        }
+        // A shell script file of the run's, run by a shell (`bash scripts/x.sh`) or by its path
+        // (`./x.sh`): its body is the command, as a `-c` script is, when this pass reads the
+        // body whole. Only output that goes nowhere may be redirected (`2>&1`, `>/dev/null`):
+        // a file the script's output goes to is not one of its body's parts. A script whose
+        // body is not read stays as written, and the router puts it to the person.
+        let quiet = assigns.is_empty()
+            && here_strings.is_empty()
+            && heredocs.is_empty()
+            && redirs
+                .iter()
+                .all(|(_, target)| target.as_deref().is_none_or(|t| t == "/dev/null"));
+        if quiet {
+            if let Some(body) = self.script_body(&program, is_shell, &words[1..], depth) {
+                self.nested_shell = true;
+                return self.inner(&body, depth, parts);
             }
         }
         // `eval` of literal words runs those words joined by spaces, like `bash -c`.
@@ -6079,6 +6173,33 @@ pub(crate) fn c_script_operand<T: AsRef<str>>(
 
 /// The script of `-c SCRIPT` when every option before it is a plain flag cluster (`-c`, `-lc`,
 /// `-ec`, `-xc`, `-euc`) and the script is a literal word.
+/// Whether `line` is a `#!` line that runs a POSIX-family shell (`#!/bin/sh`,
+/// `#!/usr/bin/env bash`, `#!/bin/bash -eu`): its interpreter, then only option clusters of
+/// `e`, `u`, `x` and `v`.
+fn shell_shebang(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("#!") else {
+        return false;
+    };
+    let mut words = rest.split_whitespace();
+    let shells = ["sh", "bash", "zsh", "dash"];
+    let interpreter = match words.next() {
+        Some("/usr/bin/env") => words.next(),
+        Some(path) => [
+            "/bin/",
+            "/usr/bin/",
+            "/usr/local/bin/",
+            "/opt/homebrew/bin/",
+        ]
+        .iter()
+        .find_map(|dir| path.strip_prefix(dir)),
+        None => None,
+    };
+    interpreter.is_some_and(|name| shells.contains(&name))
+        && words.all(|w| {
+            w.len() > 1 && w.starts_with('-') && w[1..].bytes().all(|b| b"euxv".contains(&b))
+        })
+}
+
 fn literal_c_script(args: &[&str]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {

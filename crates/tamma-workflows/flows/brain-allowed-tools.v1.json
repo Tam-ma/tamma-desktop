@@ -8,7 +8,9 @@
     "Read",
     "Write",
     "bash",
+    "container.run",
     "container.run.host",
+    "container_run",
     "container_run_host",
     "data.read",
     "data_read",
@@ -168,7 +170,9 @@
     "worktree_create",
     "worktree_remove_dirty",
     "write",
+    "xcode.build",
     "xcode.signing.change",
+    "xcode_build",
     "xcode_signing_change"
   ],
   "format": 1,
@@ -984,9 +988,10 @@
       "action_id": "container.run",
       "aliases": [],
       "name": "container_run",
-      "reason": "no_executable_tool",
-      "status": "no_tool_yet",
-      "tools": []
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
     },
     {
       "action_id": "container.run.host",
@@ -4006,9 +4011,10 @@
       "action_id": "xcode.build",
       "aliases": [],
       "name": "xcode_build",
-      "reason": "no_executable_tool",
-      "status": "no_tool_yet",
-      "tools": []
+      "status": "supported",
+      "tools": [
+        "Bash"
+      ]
     },
     {
       "action_id": "xcode.signing.change",
@@ -4256,10 +4262,8 @@
     "computer.use.input",
     "computer_use_input",
     "container.prune.global",
-    "container.run",
     "container.volume.delete.project",
     "container_prune_global",
-    "container_run",
     "container_volume_delete_project",
     "coverage.approve_threshold",
     "coverage_approve_threshold",
@@ -5109,9 +5113,7 @@
     "worktree_merge_back",
     "worktree_remove_clean",
     "worktree_restore",
-    "worktree_status",
-    "xcode.build",
-    "xcode_build"
+    "worktree_status"
   ],
   "schema": "tamma.brain-allowed-tools.v1"
 }

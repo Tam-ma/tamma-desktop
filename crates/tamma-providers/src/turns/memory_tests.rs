@@ -389,11 +389,11 @@ fn a_remembered_refusal_refuses_without_asking() {
 fn a_never_remembered_action_asks_every_time() {
     let rows = Arc::new(Rows::default());
     let t = turn("p1", project_memory(&rows, "p1"), always_allow);
-    // ACTION.MISSING, shell.opaque, an unknown tool and a raised part (an npm script with no
-    // verified sandbox: `raised_by: no_sandbox`, as the benchmark's `npm run … | tail` was)
-    // can't be trusted by their shape.
+    // shell.opaque, an unknown tool and a raised part (an npm script with no verified
+    // sandbox: `raised_by: no_sandbox`, as the benchmark's `npm run … | tail` was) can't be
+    // trusted by their shape. (A program the command map does not list is kept for its words:
+    // [`an_unlisted_programs_answer_is_kept_for_its_words_only`].)
     let requests = [
-        bash("missing", "frobnicate --all"),
         bash("opaque", "eval \"$STEP\""),
         request("tool", "NoSuchTool", json!({})),
         bash("raised", "npm run lint 2>&1 | tail -n 5"),
@@ -408,7 +408,7 @@ fn a_never_remembered_action_asks_every_time() {
         }
     }
     let cards = t.cards.lock().unwrap().clone();
-    assert_eq!(cards.len(), 8, "{cards:#?}");
+    assert_eq!(cards.len(), 6, "{cards:#?}");
     assert!(
         cards.iter().all(|c| c.get("remember").is_none()),
         "{cards:#?}"
@@ -416,7 +416,7 @@ fn a_never_remembered_action_asks_every_time() {
     assert!(rows.active().is_empty());
     // The person's "always" was refused, so it was answered once instead.
     let answers = t.answers.lock().unwrap().clone();
-    assert_eq!(answers.len(), 8);
+    assert_eq!(answers.len(), 6);
     assert!(answers
         .iter()
         .all(|a| a.as_ref().is_err_and(|e| e.contains("can't be remembered"))));
@@ -753,7 +753,7 @@ fn nothing_the_rules_or_memory_settle_waits_on_a_busy_model_or_an_open_ask() {
 /// Memory is consulted only after the always-ask and guard rules: with a memory that would
 /// allow anything, none of these is answered from it, and it is never even read for them.
 #[test]
-fn memory_never_answers_an_always_ask_unknown_opaque_missing_or_guarded_ask() {
+fn memory_never_answers_an_always_ask_unknown_opaque_or_guarded_ask() {
     let memory = Arc::new(AllowsEverything::default());
     let t = turn(
         "p1",
@@ -767,8 +767,6 @@ fn memory_never_answers_an_always_ask_unknown_opaque_missing_or_guarded_ask() {
         request("unknown", "NoSuchTool", json!({})),
         // Opaque: the shell grammar rejects it.
         bash("opaque", "echo $((1+"),
-        // ACTION.MISSING, which policy also puts before the person.
-        bash("missing", "frobnicate --all"),
         // A guard that needs the person: a path outside the project.
         request("outside", "Read", json!({"file_path": "/etc/hosts"})),
         // A shape that would widen: `rm -rf` reads as `rm <other>`, like `rm -rv`.
@@ -782,17 +780,14 @@ fn memory_never_answers_an_always_ask_unknown_opaque_missing_or_guarded_ask() {
     let cards = t.cards.lock().unwrap().clone();
     assert_eq!(cards.len(), requests.len(), "{cards:#?}");
     assert!(cards.iter().all(|c| c.get("remember").is_none()));
-    // Only the `ACTION.MISSING` ask reads memory, and only for the Orchestrator's own Layer-3
-    // keys (gridcalc v0.1.54: one per set of read actions a judge's allow may be kept for):
-    // the person's allow this memory gives back never answers it.
-    let layer3 = crate::approvals::JUDGE_MEMORY_ACTIONS.len() as u32;
-    assert_eq!(*memory.0.lock().unwrap(), layer3);
+    // None of them reads memory.
+    assert_eq!(*memory.0.lock().unwrap(), 0);
     // The control: an ordinary ask above the dial is answered by that memory.
     assert_eq!(
         ask(&t, &bash("plain", "mkdir -p build")),
         ApprovalDecision::AllowOnce
     );
-    assert_eq!(*memory.0.lock().unwrap(), layer3 + 1);
+    assert_eq!(*memory.0.lock().unwrap(), 1);
 }
 
 /// A project check that changed since the run pinned it puts the request before the person:
@@ -846,6 +841,33 @@ fn remembering_one_rm_never_answers_another() {
     ask(&t, &bash("f", "rm -f x"));
     ask(&t, &bash("rf2", "rm -rf x"));
     assert_eq!(t.cards.lock().unwrap().len(), 5);
+}
+
+/// Review of #1100 (supervisor's rule 1): a program the command map does not list asks the
+/// person, and their answer is kept for the command as written. The same command is not asked
+/// again; another command of the program, or the same one with another option, is.
+#[test]
+fn an_unlisted_programs_answer_is_kept_for_its_words_only() {
+    let rows = Arc::new(Rows::default());
+    let t = turn("p1", project_memory(&rows, "p1"), always_allow);
+    assert!(ask(&t, &bash("status", "acme-cloud status")).is_allow());
+    let cards = t.cards.lock().unwrap().clone();
+    assert_eq!(cards.len(), 1, "{cards:#?}");
+    assert!(cards[0].get("remember").is_some(), "{cards:#?}");
+    assert_eq!(rows.active().len(), 1);
+    assert_eq!(
+        ask(&t, &bash("status-2", "acme-cloud status")),
+        ApprovalDecision::AllowOnce
+    );
+    assert_eq!(t.cards.lock().unwrap().len(), 1, "asked again");
+    ask(&t, &bash("push", "acme-cloud push --all"));
+    assert_eq!(t.cards.lock().unwrap().len(), 2, "answered for the program");
+    ask(&t, &bash("status-all", "acme-cloud status --all"));
+    assert_eq!(
+        t.cards.lock().unwrap().len(),
+        3,
+        "answered for another option"
+    );
 }
 
 /// Round 2 of the #581 review, finding 3. Owner rule: every approval is recorded with why it
