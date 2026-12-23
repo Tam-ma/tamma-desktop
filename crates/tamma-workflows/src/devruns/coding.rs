@@ -723,6 +723,12 @@ pub struct State {
     /// Cleared by any other result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreasoned_red_tests_sha256: Option<String>,
+    /// What the reply that left that edit standing did not deliver (it was blocked, failed,
+    /// asked for a revision or lacked evidence), in Tamma's words. Approving the edit accepts
+    /// the change to the tests only: the fixing stage then runs again for this, held to the
+    /// approved tests. Set by each advance, `None` for a reply refused only for the edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_edit_missing: Option<String>,
     /// Green's attempts whose tests Tamma ran itself and saw fail (at green, the session or
     /// verify), as stage-prefixed [`TESTS_NOT_PASSING`] codes (and verify's
     /// [`VERIFY_CHECK_FAILED`]): only these count toward a debug hand-off and reach it, never a
@@ -1067,6 +1073,7 @@ impl State {
             measured_failures: Vec::new(),
             refusals: Vec::new(),
             failed_check_items: Vec::new(),
+            red_edit_missing: None,
             blocked_asked: false,
             measured_failure: None,
             failed_items: Vec::new(),
@@ -1277,6 +1284,7 @@ impl State {
         next.pending = None;
         next.rerun = None;
         next.now_ms = now_ms;
+        next.red_edit_missing = None;
         let outcome = receipt.map_or(Outcome::Failed, StepReceipt::outcome);
         let stage = self.stage.clone();
         // A green or session attempt that changed the red tests and said why keeps that reason,
@@ -1348,7 +1356,8 @@ impl State {
                 next.measured_failure = None;
                 if let Some(sha) = next.standing_red_edit(&stage, receipt) {
                     next.unreasoned_red_tests_sha256 = Some(sha);
-                    return next.red_edit_wait("");
+                    next.red_edit_missing = Some("The step reported that it is blocked.".into());
+                    return next.red_edit_wait("The step reported that it is blocked. ");
                 }
                 if let Some(t) = receipt
                     .and_then(|r| r.missing_tool.as_ref())
@@ -1393,11 +1402,19 @@ impl State {
                     (_, Outcome::NeedsRevision) => "needs_revision",
                     _ => "step_failed",
                 };
-                // A failed reply with the tests passing and the red tests still edited: the edit
-                // is what stands in the way, as at an attempt refused for it.
-                next.unreasoned_red_tests_sha256 = (code == "step_failed")
+                // A failed or revised reply with the tests passing and the red tests still edited:
+                // the edit is what stands in the way, as at an attempt refused for it, and what
+                // the reply did not deliver stays open after an approval.
+                next.unreasoned_red_tests_sha256 = matches!(code, "step_failed" | "needs_revision")
                     .then(|| next.standing_red_edit(&stage, receipt))
                     .flatten();
+                if next.unreasoned_red_tests_sha256.is_some() {
+                    next.red_edit_missing = Some(if code == "step_failed" {
+                        "The step reported that it failed.".into()
+                    } else {
+                        "The step reported that it needs a revision.".into()
+                    });
+                }
                 return match stage.as_str() {
                     GREEN => next.revise(GREEN, GREEN, None, true, code),
                     SESSION => {
@@ -1456,6 +1473,13 @@ impl State {
                 true,
             );
             if !gaps.is_empty() {
+                // With the red tests edited and no reason, the edit stands in the way too, and the
+                // evidence stays open after an approval.
+                if let Some(sha) = next.standing_red_edit(&stage, Some(receipt)) {
+                    next.red_edit_missing =
+                        Some(format!("The evidence is missing for: {}.", gaps.join(", ")));
+                    next.unreasoned_red_tests_sha256 = Some(sha);
+                }
                 return next.evidence_missing(&stage, gaps);
             }
         }
@@ -1820,6 +1844,18 @@ impl State {
                     next.red_tests_sha256 = Some(sha);
                 }
                 next.red_tests_changed = true;
+                // An approved edit came with a reply that did not deliver everything: the change
+                // to the tests is accepted, the reply is not, and the fixing stage runs again for
+                // the rest, held to the approved tests (tamma #876).
+                if let Some(open) = self.red_edit_missing.clone() {
+                    let mut back = next.go(fix_stage);
+                    back.is_revision = true;
+                    back.last_notes = Some(truncate(
+                        &format!("The change to the red tests was approved. Keep them as they are now. Still open: {open}"),
+                        MAX_NOTES_CHARS,
+                    ));
+                    return back;
+                }
                 next.after_green()
             }
             REFACTOR => {
@@ -2715,10 +2751,16 @@ impl State {
             (c, None) => c,
         };
         let measured = measured.filter(|_| code != TURN_STOPPED);
-        // Only an attempt refused for this very edit leaves something to approve, or a failed
-        // one that left it standing (`advance_inner` sets it for that).
-        if !matches!(code, RED_TESTS_EDITED | "step_failed") {
+        // Only an attempt refused for this very edit leaves something to approve, or a failed,
+        // revised or unevidenced one that left it standing (`advance_inner` sets it for those).
+        if !matches!(
+            code,
+            RED_TESTS_EDITED | "step_failed" | "needs_revision" | "evidence_missing"
+        ) {
             self.unreasoned_red_tests_sha256 = None;
+        }
+        if self.unreasoned_red_tests_sha256.is_none() {
+            self.red_edit_missing = None;
         }
         let used = self.attempts.get(&key).copied().unwrap_or(0) + 1;
         self.attempts.insert(key.clone(), used);
@@ -2938,9 +2980,10 @@ impl State {
         self.wait_seq += 1;
         self.stage = if self.single_session { SESSION } else { GREEN }.into();
         self.is_revision = true;
+        let failures = self.green_failures_text();
+        let sep = if failures.is_empty() { "" } else { " " };
         let question = format!(
-            "{prefix}{} The last attempt passed the tests but changed the failing tests written first, which are frozen, without saying why. Restore them and try again with a direction, or approve the change with its reason for the review of a test change to judge?",
-            self.green_failures_text()
+            "{prefix}{failures}{sep}The last attempt passed the tests but changed the failing tests written first, which are frozen, without saying why. Restore them and try again with a direction, or approve the change with its reason for the review of a test change to judge?"
         );
         self.pending = Some(PendingWait {
             wait_id: format!("wait-{GREEN}-{}", self.wait_seq),
@@ -3047,6 +3090,7 @@ impl State {
                 self.failures.remove(GREEN);
                 // The decision settles the refusals; the failing runs Tamma measured stand.
                 self.refusals.clear();
+                self.red_edit_missing = None;
                 self.stage = if self.single_session { SESSION } else { GREEN }.into();
                 self.is_revision = true;
                 self.rerun = Some(Rerun {
@@ -3099,11 +3143,9 @@ impl State {
     /// driver from its own runs.
     pub fn green_failures_text(&self) -> String {
         let codes = self.failures.get(GREEN).cloned().unwrap_or_default();
+        // Asked at once (a blocked step): no attempt to name.
         if codes.is_empty() {
-            return format!(
-                "The change did not get through {} attempts.",
-                self.max_green_attempts
-            );
+            return String::new();
         }
         if codes
             .iter()
@@ -6830,6 +6872,106 @@ mod tests {
         assert!(s.measured_failures.is_empty() && s.refusals.is_empty());
         assert!(!s.attempts.contains_key(GREEN));
         assert!(s.blocked_asked);
+    }
+
+    fn red_review_approves() -> StepReceipt {
+        StepReceipt {
+            review_approved: Some(true),
+            ..ok(RED_REVIEW, CodingReceipt::default())
+        }
+    }
+
+    /// The engine's rule (tamma #876): blocked green with the red tests edited and no reason is
+    /// asked at once (no count spent), and approving accepts only the change to the tests: the
+    /// blocked reply is not accepted, so green runs again for it, held to the approved tests.
+    #[test]
+    fn approving_a_blocked_green_s_edit_accepts_the_tests_only_and_green_runs_again() {
+        let mut blocked = green(true, SHA2);
+        blocked.status = Status::Blocked;
+        let s = at_green().advance(Some(&blocked), 0);
+        let w = s.pending.as_ref().expect("asked at once");
+        assert_eq!(w.reason_code, RED_TESTS_EDITED);
+        let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                CHOICE_RESTORE_RED_TESTS,
+                CHOICE_APPROVE_RED_EDIT,
+                CHOICE_ABORT
+            ]
+        );
+        assert!(s.refusals.is_empty() && !s.attempts.contains_key(GREEN));
+        assert!(
+            w.question
+                .starts_with("The step reported that it is blocked. The last attempt passed"),
+            "{}",
+            w.question
+        );
+        let approved = decide(
+            &s,
+            BY_PERSON,
+            CHOICE_APPROVE_RED_EDIT,
+            Some("AC2 renames it."),
+        );
+        assert_eq!(approved.stage, RED_REVIEW);
+        let reviewed = approved.advance(Some(&red_review_approves()), 0);
+        assert_eq!(
+            (
+                reviewed.stage.as_str(),
+                reviewed.red_tests_sha256.as_deref()
+            ),
+            (GREEN, Some(SHA2)),
+            "green again, held to the approved tests"
+        );
+        assert!(reviewed.is_revision);
+        let notes = reviewed.last_notes.clone().unwrap_or_default();
+        assert!(
+            notes.contains("Still open: The step reported that it is blocked."),
+            "{notes}"
+        );
+        // Green delivering with the approved tests goes on.
+        let on = reviewed.advance(Some(&green(true, SHA2)), 0);
+        assert_eq!(on.stage, REFACTOR);
+    }
+
+    /// Approving the edit of a reply refused only for it accepts the reply with it; a reply that
+    /// lacked evidence is not accepted, and green runs again for the evidence.
+    #[test]
+    fn approving_an_edit_accepts_the_reply_only_when_nothing_else_was_open() {
+        let s = edited_three_times();
+        let a = decide(
+            &s,
+            BY_PERSON,
+            CHOICE_APPROVE_RED_EDIT,
+            Some("AC2 renames it."),
+        );
+        let reviewed = a.advance(Some(&red_review_approves()), 0);
+        assert_eq!(reviewed.stage, REFACTOR, "nothing was open");
+
+        let mut bare = green(true, SHA2);
+        bare.coding.as_mut().unwrap().checks = None;
+        let mut s = at_green();
+        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
+            s = s.advance(Some(&bare), 0);
+        }
+        assert_eq!(
+            s.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(RED_TESTS_EDITED)
+        );
+        assert_eq!(s.refusals, ["evidence_missing"; 3]);
+        let a = decide(
+            &s,
+            BY_PERSON,
+            CHOICE_APPROVE_RED_EDIT,
+            Some("AC2 renames it."),
+        );
+        let reviewed = a.advance(Some(&red_review_approves()), 0);
+        assert_eq!(reviewed.stage, GREEN);
+        let notes = reviewed.last_notes.clone().unwrap_or_default();
+        assert!(
+            notes.contains("Still open: The evidence is missing for:"),
+            "{notes}"
+        );
     }
 
     #[test]

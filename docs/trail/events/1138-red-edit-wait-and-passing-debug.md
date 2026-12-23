@@ -41,6 +41,10 @@ The server's list for tamma #873 settled what counts toward debugging and what d
 - `lint_failed`: verify failed only on lint. It goes back to green to be fixed.
 - A decision on the red-test edit (approve or restore) clears the refusals and leaves the
   measured failures, as tamma #876 does.
+- Approving accepts the change to the tests, not the reply. If the reply was blocked, failed,
+  asked for a revision or lacked evidence, green runs again after the review, held to the
+  approved tests and told what is still open. A blocked green with the edit standing is asked
+  at once.
 - Blocked is asked at once and spends no count.
 - `tests_measured` is now kept in the saved receipt. A resumed advance had read measured
   failures as refusals.
