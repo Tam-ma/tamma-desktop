@@ -101,7 +101,7 @@ fn load_sample(doc: &Value) -> shared_flows::SharedFlow {
 
 #[test]
 fn engine_3_model_flow_passes_schema_and_flow_check_and_enforces_engine_and_floors() {
-    assert_eq!(ENGINE_API_VERSION, 3);
+    assert_eq!(ENGINE_API_VERSION, 4);
     let doc = sample_coding_flow("2.0.0");
     let flow = load_sample(&doc);
     assert!(flow.has_model_stages());

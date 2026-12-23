@@ -1066,6 +1066,17 @@ pub(crate) fn keep(conn: &Connection, scope: &str, key: &str, value: &Value) -> 
 
 /// What [`keep`] kept under `(scope, key)`.
 pub(crate) fn kept(conn: &Connection, scope: &str, key: &str) -> Result<Option<Value>> {
+    Ok(kept_strict(conn, scope, key)?.and_then(std::result::Result::ok))
+}
+
+/// What [`keep`] kept under `(scope, key)`, telling a kept value that is not JSON (`Some(Err)`)
+/// from nothing kept (`None`), for a reader that must fail closed rather than read it as
+/// nothing.
+pub(crate) fn kept_strict(
+    conn: &Connection,
+    scope: &str,
+    key: &str,
+) -> Result<Option<std::result::Result<Value, serde_json::Error>>> {
     let raw: Option<String> = conn
         .query_row(
             "SELECT response FROM receipts WHERE scope = ?1 AND command_id = ?2",
@@ -1073,7 +1084,7 @@ pub(crate) fn kept(conn: &Connection, scope: &str, key: &str) -> Result<Option<V
             |r| r.get(0),
         )
         .optional()?;
-    Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    Ok(raw.map(|s| serde_json::from_str(&s)))
 }
 
 /// Everything kept under `scope`, as `(key, value)` pairs.

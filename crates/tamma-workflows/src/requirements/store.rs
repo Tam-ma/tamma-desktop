@@ -361,7 +361,15 @@ pub(crate) struct LocalData {
     pub assumption_reason: Option<String>,
     /// A chat message held while the person says whether it answers the questions.
     pub held_message: Option<Value>,
+    /// Who asked for `change_request`: `person` or Tamma's side (`orchestrator`, …); `None`
+    /// (not kept) is not known to be the person's.
+    pub change_by: Option<String>,
+    /// Tamma's assumptions, with who made each (see [`super::assumed`]).
+    pub assumed: Vec<super::assumed::Assumed>,
 }
+
+/// Where who asked for a run's current change is kept.
+const CHANGE_BY_SCOPE: &str = "requirements.change_by";
 
 /// How long after an earlier run stopped a follow-up in the same thread still inherits it.
 pub(crate) const FOLLOW_UP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
@@ -474,6 +482,28 @@ pub(crate) fn release_trouble(conn: &Connection, workflow_id: &str) -> Result<us
 }
 
 pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
+    let mut d = local_data(conn, run_id)?;
+    d.change_by = change_author(crate::inputs::kept_strict(conn, CHANGE_BY_SCOPE, run_id)?);
+    d.assumed = super::assumed::read_kept(crate::inputs::kept_strict(
+        conn,
+        super::assumed::SCOPE,
+        run_id,
+    )?);
+    Ok(d)
+}
+
+/// Who asked for the run's change, as kept: `None` when nothing is kept (not known to be the
+/// person's). Kept but not a name is an author this build cannot read, never the person.
+fn change_author<E>(kept: Option<std::result::Result<Value, E>>) -> Option<String> {
+    kept.map(|v| {
+        v.ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| super::assumed::UNREADABLE.to_owned())
+    })
+}
+
+/// The run's row of `requirements_data` (without what [`data`] adds from kept inputs).
+fn local_data(conn: &Connection, run_id: &str) -> Result<LocalData> {
     fn parse<T: serde::de::DeserializeOwned + Default>(s: String) -> T {
         serde_json::from_str(&s).unwrap_or_default()
     }
@@ -495,6 +525,8 @@ pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
                     .get::<_, Option<String>>(8)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
                 assumption_reason: r.get(9)?,
+                change_by: None,
+                assumed: Vec::new(),
             })
         },
     )
@@ -519,6 +551,24 @@ pub(crate) fn save_data(conn: &Connection, run_id: &str, d: &LocalData) -> Resul
             d.assumption_reason,
         ],
     )?;
+    match d
+        .change_by
+        .as_deref()
+        .filter(|_| d.change_request.is_some())
+    {
+        Some(by) => crate::inputs::keep(conn, CHANGE_BY_SCOPE, run_id, &Value::from(by))?,
+        None => crate::inputs::forget(conn, CHANGE_BY_SCOPE, run_id)?,
+    }
+    if d.assumed.is_empty() {
+        crate::inputs::forget(conn, super::assumed::SCOPE, run_id)?;
+    } else {
+        crate::inputs::keep(
+            conn,
+            super::assumed::SCOPE,
+            run_id,
+            &serde_json::to_value(&d.assumed)?,
+        )?;
+    }
     Ok(())
 }
 
@@ -565,4 +615,30 @@ pub(crate) fn save(conn: &Connection, r: &RequirementsRunRow) -> Result<()> {
         crate::inputs::forget(conn, crate::inputs::REQUIREMENTS_ANSWER_UNDO, &r.run_id)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_change_author_that_is_not_a_name_is_never_the_person() {
+        assert_eq!(change_author::<()>(None), None);
+        assert_eq!(
+            change_author::<()>(Some(Ok(json!("orchestrator")))).as_deref(),
+            Some("orchestrator")
+        );
+        for unreadable in [json!(42), json!(null), json!({"by": "person"})] {
+            assert_eq!(
+                change_author::<()>(Some(Ok(unreadable))).as_deref(),
+                Some(super::super::assumed::UNREADABLE)
+            );
+        }
+        // Kept text that is not JSON at all.
+        assert_eq!(
+            change_author(Some(serde_json::from_str::<Value>("not json"))).as_deref(),
+            Some(super::super::assumed::UNREADABLE)
+        );
+    }
 }

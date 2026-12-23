@@ -184,6 +184,8 @@ struct State {
     /// An engine-20 cell for `desktop-debug` and `desktop-coding` (see
     /// [`MockBrain::marks_only_dev_cell`]).
     dev_marks_only: bool,
+    /// A Lite cell (see [`MockBrain::lite_cell`]).
+    lite: bool,
     routes: HashMap<String, PlaybookRoutes>,
     v1_only: bool,
     gh: GhMock,
@@ -426,6 +428,13 @@ impl MockBrain {
     /// `400 approval_requires_user`, and the wait stays open.
     pub fn marks_only_dev_cell(&self) {
         self.state.lock().expect("mock state").dev_marks_only = true;
+    }
+
+    /// A Lite cell for `desktop-requirements`: it sends no marks, whatever the client
+    /// declared, and refuses an answer that is not the person's to approve, decline, fall
+    /// back, abort or reset with `400 approval_requires_user`, the wait staying open.
+    pub fn lite_cell(&self) {
+        self.state.lock().expect("mock state").lite = true;
     }
 
     /// Approvals from now on come from flow versions without routes, in runs the client
@@ -2904,6 +2913,7 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
     let Some(run_id) = req_run_of(st, body) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
+    let lite = st.lite;
     let Some(r) = st.req_runs.get_mut(&run_id) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
@@ -2914,10 +2924,14 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
         return err(409, ErrorCode::StaleStep, "stale wait");
     }
     let choice = req.choice.unwrap_or_default();
+    let automatic = req.answered_by != Some(crate::protocol::AnsweredBy::User);
     // The engine-20 rule: only a marked option takes an answer that is not the person's.
-    if r.marked
-        && req.answered_by != Some(crate::protocol::AnsweredBy::User)
-        && !r.wait_marks.contains(&choice)
+    // The Lite rule: no answer but the person's approves, declines, falls back, aborts or
+    // resets.
+    if automatic
+        && ((r.marked && !r.wait_marks.contains(&choice))
+            || (lite
+                && ["approve", "decline", "fallback", "abort", "reset"].contains(&choice.as_str())))
     {
         return err(
             400,

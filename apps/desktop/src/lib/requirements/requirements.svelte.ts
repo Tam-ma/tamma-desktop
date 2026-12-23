@@ -77,12 +77,28 @@ export interface HeldMessage {
   tammaAsked: boolean;
 }
 
+/** A choice Tamma made on the person's behalf: never the person's answer. */
+export interface RequirementsAssumption {
+  /** The question or rule it is about; empty for a change at approval. */
+  about: string;
+  chose: string;
+  /** `false` when it changes existing behaviour; `null` when Tamma did not say. */
+  keepsExisting: boolean | null;
+  changes: string | null;
+  why: string | null;
+  /** `assumptions`, `document`, `note`, `change` or `unreadable` (a kept list that could not be read). */
+  from: string;
+}
+
 export interface RequirementsDetail extends RequirementsRun {
   /** Every question asked, in this computer's wording. */
   questions: RequirementsQuestion[];
-  answers: { round: number; answers: { questionId: string; answer: string }[]; note: string | null }[];
+  /** `byPerson` is false for a round Tamma gave on the person's behalf. */
+  answers: { round: number; answers: { questionId: string; answer: string }[]; note: string | null; byPerson: boolean }[];
   document: string | null;
   assumptionReason: string | null;
+  /** Tamma's assumptions, listed apart from the person's answers. */
+  assumptions: RequirementsAssumption[];
   heldMessages: HeldMessage[];
 }
 
@@ -170,10 +186,27 @@ export function normalizeDetail(v: unknown): RequirementsDetail | null {
         round: n(round["round"]),
         answers: arr(round["answers"]).map((a) => ({ questionId: s(obj(a)["question_id"]), answer: s(obj(a)["answer"]) })),
         note: sOrNull(round["note"]),
+        byPerson: round["by"] === "person",
       };
     }),
     document: sOrNull(o["document"]),
     assumptionReason: sOrNull(o["assumption_reason"]),
+    assumptions: arr(o["assumptions"])
+      .map((x) => {
+        const a = obj(x);
+        const keeps = a["keeps_existing"];
+        return {
+          about: s(a["about"]).slice(0, 2000),
+          chose: s(a["chose"]).slice(0, 2000),
+          keepsExisting: typeof keeps === "boolean" ? keeps : null,
+          changes: sOrNull(a["changes"]),
+          why: sOrNull(a["why"]),
+          from: s(a["from"]),
+        };
+      })
+      // An unreadable kept list is one entry with no text: still listed, so the person sees why.
+      .filter((a) => a.chose.trim().length > 0 || a.from === "unreadable")
+      .slice(0, 64),
     heldMessages: uniqueBy(
       arr(o["held_messages"])
         .map((m) => ({
