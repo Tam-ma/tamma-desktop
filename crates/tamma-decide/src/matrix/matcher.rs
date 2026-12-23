@@ -15684,9 +15684,28 @@ fn classify_bash_segment_inner(
     // A shell running a script file (`bash scripts/x.sh`) is read the same way: the
     // part-by-part pass opens a script whose body it reads whole, so one left here is a program
     // the rules cannot read, as `./x.sh` is (owner's rule for #1100).
+    // A program the project built in this run (`target/debug/app`, `./a.out`) is the app
+    // running, as `cargo run` runs it: a local run, not a path the rules cannot read
+    // ([`super::built`]).
+    let built_program = !raw_argv0_full.is_empty()
+        && !is_trusted_command_path(raw_argv0_full)
+        && match (
+            eff_ctx.cwd.as_deref().or(eff_ctx.run_root.as_deref()),
+            eff_ctx.run_root.as_deref(),
+        ) {
+            (Some(cwd), Some(root)) => super::built::built_in_this_run(
+                raw_argv0_full,
+                cwd,
+                root,
+                eff_ctx.scratch_root.as_deref(),
+                &eff_ctx.inherited_env,
+            ),
+            _ => false,
+        };
     let untrusted_command_path = ((!raw_argv0_full.is_empty()
         && !is_trusted_command_path(raw_argv0_full)
-        && !CommandMap::builtin_ref().is_project_wrapper(raw_argv0_full))
+        && !CommandMap::builtin_ref().is_project_wrapper(raw_argv0_full)
+        && !built_program)
         || shell_runs_script_file(&stripped.argv))
         && !is_confirmed_project_command;
 
@@ -16190,6 +16209,22 @@ fn classify_bash_segment_inner(
             let mut cls =
                 build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false);
             cls.matched_form_id = Some("project.test_command".to_owned());
+            cls
+        } else {
+            bash_fallback(matrix, eff_ctx, resolver, false, false, 0, 1)
+        }
+    } else if built_program {
+        if let Some(act) = matrix.action_by_id("shell.run.local") {
+            matched_in_phase_a = true;
+            let mut cls =
+                build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false);
+            // H6, as for any local run: outside a verified sandbox it asks like a script.
+            if !eff_ctx.sandbox_verified {
+                if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
+                    cls.level = cls.level.max(floor);
+                }
+            }
+            cls.matched_form_id = Some("project.built_program".to_owned());
             cls
         } else {
             bash_fallback(matrix, eff_ctx, resolver, false, false, 0, 1)
@@ -25008,6 +25043,56 @@ mod tests {
         for command in ["npx evil-pkg", "npx -y evil-pkg", "npx --no evil-pkg@1.0"] {
             assert_eq!(level(command), 101, "{command}");
         }
+    }
+
+    /// A program the project built in this run, run by its path, is a local run (the app
+    /// running, as `cargo run` runs it); an untracked binary that is not in a build folder, one
+    /// git tracks, or a script there, is a path the rules cannot read.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_program_built_in_this_run_is_a_local_run() {
+        let root = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(root.path()).unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let scratch = tempfile::tempdir().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::write(root.join("target/debug/app"), b"\x7fELF....").unwrap();
+        std::fs::write(root.join("tool"), b"\x7fELF....").unwrap();
+        let classify = |command: &str| {
+            let ctx = MatchContext::for_run(&root)
+                .with_scratch_root(scratch.path())
+                .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+                .with_sandbox_verified(true)
+                .with_log_fallbacks(false);
+            let call = ToolCall::Bash {
+                command: command.into(),
+            };
+            classify_call_with_map(
+                shipped_matrix(),
+                &ctx,
+                &call,
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            )
+        };
+        for (i, command) in ["target/debug/app", "./target/debug/app --port 8080"]
+            .into_iter()
+            .enumerate()
+        {
+            let cls = classify(command);
+            assert_eq!(cls.action_id, "shell.run.local", "case {i}");
+            assert!(cls.level < 75, "case {i}: {}", cls.level);
+        }
+        let cls = classify("./tool");
+        assert_ne!(cls.action_id, "shell.run.local");
+        assert!(cls.level >= 85, "{}", cls.level);
     }
 
     /// A local build and a plain local `docker compose up` run the way they did in v0.1.70,

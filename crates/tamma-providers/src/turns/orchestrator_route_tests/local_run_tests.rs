@@ -428,6 +428,74 @@ fn a_script_run_by_its_path_or_by_a_shell_is_decided_by_its_body() {
     }
 }
 
+/// A script of another language run by its path is judged by its `#!` line: as the program it
+/// is, when that program only runs code (`node_modules/.bin/vitest run` is `vitest run`), or as
+/// its interpreter running it (`scripts/build.py` is `python3 scripts/build.py`). Such a run
+/// does not ask at the default dial; a use of the program its forms do not list still asks, a
+/// reader's name gives no read, and a script linked out of the run is not read at all.
+#[test]
+fn a_script_run_by_its_path_is_judged_by_its_interpreter_line() {
+    let files: &[(&str, &str)] = &[
+        (
+            "node_modules/.bin/vitest",
+            "#!/usr/bin/env node\nimport('../vitest/vitest.mjs')\n",
+        ),
+        (
+            "bin/rails",
+            "#!/usr/bin/env ruby\nrequire_relative '../config/boot'\n",
+        ),
+        (
+            ".venv/bin/pytest",
+            "#!/usr/bin/env python3\nimport pytest\n",
+        ),
+        ("scripts/build.py", "#!/usr/bin/env python3\nprint(1)\n"),
+        ("scripts/git", "#!/usr/bin/env node\nconsole.log(1)\n"),
+        ("scripts/odd", "#!/tmp/interp\n1\n"),
+    ];
+    for (i, (command, runs, action)) in [
+        (
+            "node_modules/.bin/vitest run",
+            true,
+            Some("shell.run.local"),
+        ),
+        ("bin/rails s", true, Some("process.server")),
+        (".venv/bin/pytest -q", true, Some("shell.run.local")),
+        ("scripts/build.py --out dist", true, Some("shell.run.local")),
+        ("./scripts/build.py", true, Some("shell.run.local")),
+        // A reader's name with another interpreter: the interpreter runs it, never a read.
+        ("scripts/git status", true, Some("shell.run.local")),
+        // A use the program's forms do not list asks, as typed by its name.
+        ("bin/rails s -e production", false, None),
+        // An interpreter the rules do not read: the person answers.
+        ("scripts/odd", false, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = Run::new();
+        let judge = FakeJudge::new(LOCAL_RUN);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        for (path, body) in files {
+            let full = run.root_path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, body).unwrap();
+        }
+        let id = format!("interp-{i}");
+        let req = bash(&id, command);
+        let (turn, decision, a) = ask_in(&run, &format!("wf-{id}"), "implement", true, &req);
+        assert_eq!(
+            decision == ApprovalDecision::AllowOnce && !carded(&turn, &id),
+            runs,
+            "case {i}: {a}"
+        );
+        if let Some(action) = action {
+            assert_eq!(a["action_id"], action, "case {i}: {a}");
+        }
+        assert_ne!(a["routing"]["rule"], "unclear", "case {i}: {a}");
+        assert_eq!(judge.calls(), 0, "case {i}: the model was asked");
+    }
+}
+
 /// A script linked out of the run folder is not read as one of the run's: run by a shell or by
 /// its path, it stays a path the rules cannot read, and the person answers.
 #[cfg(unix)]

@@ -3,6 +3,7 @@
 //!
 //! Embedded from `action-matrix-v2.toml` (schema `tamma.action-matrix/2`).
 
+mod built;
 pub mod command_map;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod command_map_fixtures;

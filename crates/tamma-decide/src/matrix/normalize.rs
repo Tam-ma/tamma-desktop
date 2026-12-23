@@ -4949,6 +4949,59 @@ impl State {
         read.then_some(body)
     }
 
+    /// The command a script of another language run by its path stands for, read from its
+    /// `#!` line ([`interpreter_of`]): a file in the folder the call runs in (a relative path,
+    /// never through `..`), at most [`MAX_SCRIPT_BYTES`], text. Named as a program that only runs
+    /// code (every form of it a local run, a server or a test: `vitest`, `pytest`, `rails`), it
+    /// is that program with the same words; otherwise its interpreter runs the file (`node`,
+    /// `python3`). `None` for anything else: the call stays as written and asks.
+    fn interpreted(&self, program: &str, args: &[&str]) -> Option<String> {
+        if !program.contains('/')
+            || program.starts_with(['/', '-', '+', '~', '\\'])
+            || program.split('/').any(|seg| seg == "..")
+            || super::CommandMap::builtin_ref().is_project_wrapper(program)
+        {
+            return None;
+        }
+        let cwd = self.cwd.as_deref()?;
+        let path = file_within(Path::new(cwd), program)?;
+        let meta = super::host_disk::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_SCRIPT_BYTES {
+            return None;
+        }
+        let body = super::host_disk::read_to_string(&path).ok()?;
+        if body.contains('\0') {
+            return None;
+        }
+        let interpreter = interpreter_of(body.lines().next().unwrap_or(""), Path::new(cwd))?;
+        let args = args
+            .iter()
+            .map(|w| literal(w))
+            .collect::<Option<Vec<_>>>()?;
+        let map = super::CommandMap::builtin_ref();
+        let name = program.rsplit('/').next().unwrap_or(program);
+        let runs_code_only = |cmd: &str| {
+            // Every form runs code (or prints the version), and one does: never a reader
+            // (`which`, `cat`) that a script of the same name would pass for.
+            let runs = |a: &str| matches!(a, "shell.run.local" | "process.server" | "test.run");
+            map.forms_for(cmd).is_some_and(|forms| {
+                forms
+                    .iter()
+                    .all(|f| runs(&f.action_id) || f.action_id == "fs.read.toolchain")
+                    && forms.iter().any(|f| runs(&f.action_id))
+            })
+        };
+        let mut words = if runs_code_only(name) {
+            vec![name.to_owned()]
+        } else if map.forms_for(&interpreter).is_some() {
+            vec![interpreter, program.to_owned()]
+        } else {
+            return None;
+        };
+        words.extend(args);
+        Some(words.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" "))
+    }
+
     fn inner(&mut self, script: &str, depth: usize, parts: &mut Vec<Part>) -> Option<()> {
         let script = join_continuations(script);
         let toks = match lex_checked(&script) {
@@ -5370,6 +5423,15 @@ impl State {
             if let Some(body) = self.script_body(&program, is_shell, &words[1..], depth) {
                 self.nested_shell = true;
                 return self.inner(&body, depth, parts);
+            }
+            // A script of another language run by its path, with a `#!` line the rules read: the
+            // program it is (`node_modules/.bin/vitest run` is `vitest run`), or its
+            // interpreter running it (`scripts/build.py` is `python3 scripts/build.py`).
+            if !is_shell && depth < MAX_DEPTH {
+                if let Some(command) = self.interpreted(&program, &words[1..]) {
+                    self.nested_shell = true;
+                    return self.inner(&command, depth, parts);
+                }
             }
         }
         // `eval` of literal words runs those words joined by spaces, like `bash -c`.
@@ -6207,6 +6269,47 @@ fn file_within(cwd: &Path, rel: &str) -> Option<std::path::PathBuf> {
     let base = super::host_disk::canonicalize(cwd).ok()?;
     let target = super::host_disk::canonicalize(cwd.join(rel)).ok()?;
     target.starts_with(&base).then_some(target)
+}
+
+/// The program a `#!` line runs, when the rules read it: `/usr/bin/env NAME`, or a program
+/// in a system folder (`/usr/bin/python3`) or in the run folder `cwd` (a project's virtual
+/// environment, `.venv/bin/python3`), with no option after it. A versioned Python
+/// (`python3.12`) is `python3`. Shells are read by [`shell_shebang`], not here.
+fn interpreter_of(line: &str, cwd: &Path) -> Option<String> {
+    const SYSTEM: &[&str] = &[
+        "/bin/",
+        "/usr/bin/",
+        "/usr/local/bin/",
+        "/opt/homebrew/bin/",
+    ];
+    let mut words = line.strip_prefix("#!")?.split_whitespace();
+    let first = words.next()?;
+    let name = if first == "/usr/bin/env" {
+        words.next()?.to_owned()
+    } else if let Some(name) = SYSTEM.iter().find_map(|dir| first.strip_prefix(dir)) {
+        name.to_owned()
+    } else {
+        let path = Path::new(first);
+        if !path.is_absolute() || !path.starts_with(cwd) || first.split('/').any(|seg| seg == "..")
+        {
+            return None;
+        }
+        path.file_name()?.to_str()?.to_owned()
+    };
+    if words.next().is_some() || name.contains('/') || name.starts_with('-') {
+        return None;
+    }
+    let name = match name.as_str() {
+        n if n.starts_with("python3.") && n[8..].bytes().all(|b| b.is_ascii_digit()) => {
+            "python3".to_owned()
+        }
+        "python" => "python3".to_owned(),
+        _ => name,
+    };
+    if matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash") {
+        return None;
+    }
+    Some(name)
 }
 
 fn literal_c_script(args: &[&str]) -> Option<String> {
