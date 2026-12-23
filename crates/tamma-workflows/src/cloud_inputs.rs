@@ -1430,7 +1430,7 @@ mod plan_binding_tests {
 
     #[test]
     fn a_for_each_childs_link_keeps_its_target_and_reads_as_any_step_does() {
-        let (_dir, w, wf) = test_workflows();
+        let (_dir, w, wf) = stored_workflows();
         let item = ChildItem {
             index: 1,
             total: 2,
