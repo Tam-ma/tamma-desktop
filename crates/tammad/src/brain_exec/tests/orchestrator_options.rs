@@ -219,7 +219,7 @@ async fn a_brain_wait_with_a_flagged_option_asks_the_orchestrator_first() {
             run_id: Some(run_id.clone()),
         })
         .unwrap();
-    assert_eq!(pending["count"], 0, "{pending}");
+    assert_eq!(pending["count"], 0, "the held wait is on the person's list");
     assert!(events
         .lock()
         .unwrap()
@@ -235,7 +235,10 @@ async fn a_brain_wait_with_a_flagged_option_asks_the_orchestrator_first() {
             .await
             .unwrap()
             .unwrap_err();
-    assert!(refused.message.contains("only the person"), "{refused:?}");
+    assert!(
+        refused.message.contains("only the person"),
+        "the unflagged answer was not refused as the person's"
+    );
     let sent_auto = |mock: &MockBrain| {
         mock.request_bodies()
             .into_iter()
@@ -258,7 +261,7 @@ async fn a_brain_wait_with_a_flagged_option_asks_the_orchestrator_first() {
     .unwrap()
     .unwrap();
     let sent = sent_auto(&mock);
-    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent.len(), 1, "not exactly one answer was sent");
     assert_eq!(sent[0]["choice"], "approve");
     let _ = tokio::time::timeout(Duration::from_secs(15), drive)
         .await
