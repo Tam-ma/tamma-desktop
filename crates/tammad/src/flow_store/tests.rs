@@ -1317,8 +1317,10 @@ async fn one_prompt_comes_with_its_text_and_one_too_large_to_send_is_refused_by_
 async fn the_store_key_sets_and_every_page_fit_the_frame_with_the_largest_index() {
     let dir = tempfile::tempdir().unwrap();
     let roles = tamma_threads::config::role_prompts::KNOWN_WIRE_ROLES;
-    // Saved prompts with names as long as a name may be, so the pages are as large as can be.
-    let saved: Vec<(&str, String, String)> = (0..400)
+    // Saved prompts with names as long as a name may be: about 420 bytes each as list entries,
+    // so 1000 of them are more than one page however much of it the key sets leave. Nothing
+    // here depends on the platform: no path, folder or line ending is in a key or a text.
+    let saved: Vec<(&str, String, String)> = (0..1000)
         .map(|i| {
             let role = roles[i % roles.len()];
             (
@@ -1389,7 +1391,7 @@ async fn the_store_key_sets_and_every_page_fit_the_frame_with_the_largest_index(
     let (daemon, mut client) = start_daemon(root, config, None).await;
 
     let mut seen = std::collections::BTreeSet::new();
-    let (mut after, mut pages) = (None::<String>, 0);
+    let (mut after, mut pages, mut entry_bytes) = (None::<String>, 0, 0);
     loop {
         let params = match &after {
             Some(a) => json!({"after": a}),
@@ -1397,6 +1399,7 @@ async fn the_store_key_sets_and_every_page_fit_the_frame_with_the_largest_index(
         };
         let page = client.call("config.prompts", params).await.unwrap();
         pages += 1;
+        entry_bytes += page["prompts"].to_string().len();
         let bytes = reply_bytes(&page);
         assert!(
             bytes < tamma_core::MAX_FRAME_BYTES,
@@ -1429,6 +1432,11 @@ async fn the_store_key_sets_and_every_page_fit_the_frame_with_the_largest_index(
         assert!(pages < 100, "paging ends");
     }
     assert!(seen.len() >= saved.len(), "{} listed", seen.len());
+    // The entries alone are more than any one page may carry, so they must be paged.
+    assert!(
+        entry_bytes > tamma_core::MAX_FRAME_BYTES / 4,
+        "{entry_bytes} bytes of entries"
+    );
     assert!(pages > 1, "{pages} pages");
     daemon.shutdown().await;
 }
