@@ -1424,6 +1424,22 @@ fn gate_cargo_test_until(
     tool: (&str, tamma_providers::tool_actions::ToolSet),
     deadline: std::time::Instant,
 ) -> Option<(String, u8)> {
+    gate_cargo_test_timed(repo_root, pin, tool, deadline).0
+}
+
+/// [`gate_cargo_test_until`], with how long the classification and the gate's own decision
+/// took: where the gate's time goes when it is more than a walk of the checkout.
+fn gate_cargo_test_timed(
+    repo_root: &Path,
+    pin: &tamma_providers::project_checks::ProjectChecks,
+    tool: (&str, tamma_providers::tool_actions::ToolSet),
+    deadline: std::time::Instant,
+) -> (
+    Option<(String, u8)>,
+    std::time::Duration,
+    std::time::Duration,
+) {
+    use std::time::{Duration, Instant};
     let policy = tamma_providers::approvals::ReadPolicy {
         dial: 75,
         worktree_edits: false,
@@ -1439,11 +1455,17 @@ fn gate_cargo_test_until(
         suggestions: None,
         tool_set: Some(tool.1),
     };
-    let classified =
-        bounded_classification_with_preclassified(&policy, Some(repo_root), &request, None)?;
+    let started = Instant::now();
+    let Some(classified) =
+        bounded_classification_with_preclassified(&policy, Some(repo_root), &request, None)
+    else {
+        return (None, started.elapsed(), Duration::ZERO);
+    };
+    let classify = started.elapsed();
     let winning =
         tamma_decide::decision::DecisionModule::with_rules(policy.dial).preview(&classified);
-    shell_gate_from_classified(
+    let started = Instant::now();
+    let gated = shell_gate_from_classified(
         &policy,
         Some(repo_root),
         &request,
@@ -1451,7 +1473,8 @@ fn gate_cargo_test_until(
         &classified,
         winning,
         Some(deadline),
-    )
+    );
+    (gated, classify, started.elapsed())
 }
 
 /// R3-4, both sides of the deadline, with the deadline given rather than raced: on the clean
@@ -1493,6 +1516,7 @@ fn a_pinned_check_on_a_15k_checkout_fails_closed_past_its_deadline_and_holds_wit
     const MAX_WALKS: u32 = 4;
     let mut walk = Duration::MAX;
     let mut took = Duration::MAX;
+    let (mut classify, mut gate) = (Duration::MAX, Duration::MAX);
     for _ in 0..3 {
         let started = Instant::now();
         let live =
@@ -1500,9 +1524,11 @@ fn a_pinned_check_on_a_15k_checkout_fails_closed_past_its_deadline_and_holds_wit
         walk = walk.min(started.elapsed());
         assert!(live.is_some(), "the checkout walk finished");
         let started = Instant::now();
-        let generous =
-            gate_cargo_test_until(&repo_root, &pin, bash, started + Duration::from_secs(120));
+        let (generous, c, g) =
+            gate_cargo_test_timed(&repo_root, &pin, bash, started + Duration::from_secs(120));
         took = took.min(started.elapsed());
+        classify = classify.min(c);
+        gate = gate.min(g);
         assert_eq!(
             generous.as_ref().map(|(id, _)| id.as_str()),
             Some(TEST_RUN),
@@ -1511,7 +1537,8 @@ fn a_pinned_check_on_a_15k_checkout_fails_closed_past_its_deadline_and_holds_wit
     }
     assert!(
         took <= walk * MAX_WALKS,
-        "the gate on the 15k checkout took {took:?}, more than {MAX_WALKS} walks of it ({walk:?} each)"
+        "the gate on the 15k checkout took {took:?}, more than {MAX_WALKS} walks of it ({walk:?} \
+         each): classification {classify:?}, the gate's decision {gate:?}"
     );
 }
 
