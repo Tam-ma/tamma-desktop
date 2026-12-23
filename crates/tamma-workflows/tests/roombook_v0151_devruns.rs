@@ -1079,6 +1079,37 @@ fn work_run_escalates_when_its_debug_run_escalated() {
     );
 }
 
+/// The debug hand-off that found no root cause answers the coding run's `needs_debug` wait
+/// with `abort` itself (`answered_by: debug_handoff`), but that does not decide the work: the
+/// coding run stops escalated, and the person gets the stopped run's card, with nothing held
+/// for anyone else and the work not done.
+#[test]
+fn a_debug_hand_off_without_a_root_cause_leaves_the_decision_to_the_person() {
+    let f = fx();
+    let wf = f.open();
+    script_design_red(&f);
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        failing_green(&f);
+    }
+    script_debug_that_escalates(&f);
+    let work = f.start_work(&wf);
+    let child = debug_runs(&wf).pop().unwrap();
+    let child_id = child["run_id"].as_str().unwrap().to_owned();
+    respond(
+        &wf,
+        &child_id,
+        "more_info",
+        Some("Read the server log first."),
+    );
+    let _ = wf.drive(&work);
+    let coding_run = coding_runs(&wf).pop().unwrap();
+    assert_eq!(coding_run["answered_by"], "debug_handoff", "{coding_run}");
+    let task = assert_work_escalated(&wf, &work, coding::DEBUG_ESCALATED);
+    let escalated = f.h.events_of("WORKFLOW.LIFECYCLE.ESCALATED");
+    let last = escalated.last().expect("the escalation was recorded");
+    assert!(last["held_for"].is_null(), "the card went to the person: {last}");
+}
+
 #[test]
 fn work_run_escalates_on_a_repeating_debug_hand_off_and_reject_stops_it() {
     let f = fx();

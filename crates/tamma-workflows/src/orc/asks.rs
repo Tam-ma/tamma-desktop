@@ -1278,7 +1278,8 @@ impl Workflows {
 
     /// `workflow.answer`: the Orchestrator answers a question one of its runs asks (see the
     /// module notes), as the Orchestrator. Args: `workflow_id`; optional `run_id`; `choice`
-    /// (one of the wait's choices; `request_revision` or `reject` for a stopped run's card);
+    /// (one of the wait's choices; `request_revision` for a stopped run's card, whose `reject`
+    /// is the person's);
     /// `answers` `[{question_id, answer}]`; `note` or `feedback` (guidance in its own words).
     /// `written`: what the person could see when they wrote the queued message this turn reads;
     /// it answers nothing put to them later ([`written_before`]).
@@ -1414,7 +1415,7 @@ impl Workflows {
     }
 
     /// The Orchestrator's decision on a stopped coding or debugging run's card: run it again
-    /// with its guidance (`request_revision`), or stop the work (`reject`).
+    /// with its guidance (`request_revision`). Stopping the work (`reject`) is the person's.
     fn answer_escalation(
         &self,
         workflow_id: &str,
@@ -1423,15 +1424,23 @@ impl Workflows {
         feedback: Option<String>,
         principal: &str,
     ) -> Result<Value> {
-        let choice =
-            match choice {
-                "request_revision" | "retry" | "revise" => "request_revision",
-                "reject" | "stop" | "abort" => "reject",
-                _ => return Err(WorkflowError::invalid(
-                    "For a stopped run, choose request_revision (with your guidance) or reject.",
-                )),
-            };
-        if choice == "request_revision" && feedback.is_none() {
+        match choice {
+            "request_revision" | "retry" | "revise" => {}
+            // Stopping the work ends the run: only the person does that, whatever the dial
+            // says (the same floor as `requirements::ENDS_RUN` on a run's own waits).
+            "reject" | "stop" | "abort" => {
+                return Err(WorkflowError::invalid(
+                    "Only the person can stop this run: give it to them with workflow.ask_person.",
+                ))
+            }
+            _ => {
+                return Err(WorkflowError::invalid(
+                    "For a stopped run, choose request_revision (with your guidance), or give it to the person with workflow.ask_person.",
+                ))
+            }
+        }
+        let choice = "request_revision";
+        if feedback.is_none() {
             return Err(WorkflowError::invalid(
                 "Say what the run should change (note) to run it again.",
             ));

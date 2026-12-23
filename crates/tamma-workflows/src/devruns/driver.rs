@@ -8555,6 +8555,8 @@ impl Workflows {
             {
                 return Err(WorkflowError::invalid(if choice == crate::requirements::ENDS_RUN {
                     "Only the person can cancel the run: give it to them with workflow.ask_person."
+                } else if wait.reason_code.as_deref() == Some(coding::ROUND_CAP_REACHED) {
+                    "Only the person can let the review go past its round cap: accept the work as it is (if you may) or give it to the person with workflow.ask_person."
                 } else {
                     "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator."
                 }));

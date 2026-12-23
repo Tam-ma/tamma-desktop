@@ -90,6 +90,7 @@ impl WaitChoice {
 ///   expiry path (or keeps waiting), it never has a non-person pick an option.
 /// - [`ENDS_RUN`] is never such an answer (a safety floor: the wire marks no option as the one
 ///   that ends the run, and Desktop stops a run on it as "stopped by the person").
+/// - Neither is going on past a cap ([`goes_past_a_cap`]), a safety floor too.
 /// - Otherwise the run's own gates decide (the dial's level, the person-only waits).
 ///
 /// These runs are never catalog flows: Tamma AI starts them only as `desktop-requirements`,
@@ -97,11 +98,23 @@ impl WaitChoice {
 /// wait takes the full answer rule on the run path instead (`HumanWaits::answer`).
 pub(crate) fn auto_answer_allowed(wait: &ReqWait, choice: &str) -> bool {
     choice != ENDS_RUN
+        && !goes_past_a_cap(wait, choice)
         && (!wait.options.iter().any(|o| o.orchestrator)
             || wait
                 .options
                 .iter()
                 .any(|o| o.id == choice && o.orchestrator))
+}
+
+/// Whether `choice` runs the self-review again on a wait that says it reached its round cap
+/// (the runaway guard): another round (`retry`, or a re-design, `replan`) goes past the cap,
+/// which only the person may do. Accepting the work as it is (`known_issue*`, `tech_debt*`)
+/// stays within the Orchestrator's limits. The reason code is the cell's and this computer's
+/// (`coding::ROUND_CAP_REACHED`); the wire marks no option as the one that goes past a cap.
+fn goes_past_a_cap(wait: &ReqWait, choice: &str) -> bool {
+    use crate::devruns::coding;
+    wait.reason_code.as_deref() == Some(coding::ROUND_CAP_REACHED)
+        && (choice == coding::CHOICE_RETRY || choice == coding::CHOICE_REPLAN)
 }
 
 /// The choice that stops a coding or debugging run (`coding::CHOICE_ABORT`,
@@ -466,6 +479,29 @@ mod answer_rule_tests {
             }
         }
         assert_eq!(ENDS_RUN, debug::CHOICE_ABORT);
+    }
+
+    /// Going past the review's round cap is never a non-person's answer, even marked, with or
+    /// without a deadline; accepting the work as it is stays open, and a stuck (not capped)
+    /// review keeps the Orchestrator's one direction.
+    #[test]
+    fn a_non_person_never_goes_past_the_round_cap() {
+        for deadline in [None, Some(SOON), Some(PAST)] {
+            for marked in [false, true] {
+                let options = [
+                    (coding::CHOICE_RETRY, marked),
+                    (coding::CHOICE_REPLAN, marked),
+                    (coding::CHOICE_TECH_DEBT, marked),
+                ];
+                let capped = wait(coding::ROUND_CAP_REACHED, deadline, &options);
+                for past in [coding::CHOICE_RETRY, coding::CHOICE_REPLAN] {
+                    assert!(!auto_answer_allowed(&capped, past), "{deadline:?} {marked} {past}");
+                }
+                assert!(auto_answer_allowed(&capped, coding::CHOICE_TECH_DEBT));
+                let stuck = wait(coding::REVIEW_STUCK, deadline, &options);
+                assert!(auto_answer_allowed(&stuck, coding::CHOICE_RETRY), "{deadline:?} {marked}");
+            }
+        }
     }
 
     /// A wait that marks nothing (the cell's own requirements, debug and coding flows, and

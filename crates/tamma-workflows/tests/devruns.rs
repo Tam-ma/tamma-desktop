@@ -7935,6 +7935,54 @@ fn the_orchestrator_cannot_rerun_a_stopped_run_below_its_built_in_level() {
     assert_eq!(open, 1, "the card is still the person's");
 }
 
+/// Stopping a run from its stopped card ends the run: the Orchestrator's `reject` (or `stop`,
+/// `abort`) is refused even at the top of the dial, and the card stays the person's.
+#[test]
+fn the_orchestrator_cannot_stop_a_stopped_run_from_its_card_at_any_level() {
+    let f = fx();
+    let wf = f.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let work = orchestrators_run(&f, &wf);
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO bookmarks(bookmark_id,workflow_id,generation,gate,subject_id,subject_revision,
+            attempt,request,response_schema,opened_at)
+         VALUES ('bm-stop',?1,1,'escalation','implement:devrun','dev-x',1,
+            '{\"devrun_id\":\"dev-x\"}','escalation-decision/v1','now')",
+        [&work],
+    )
+    .unwrap();
+    for choice in ["reject", "stop", "abort"] {
+        orc_says(
+            &f,
+            "Stopping it.",
+            vec![call(
+                "workflow.answer",
+                json!({"workflow_id": work, "choice": choice, "note": "not worth it"}),
+            )],
+        );
+        orc_says(&f, "Only you can stop it.", vec![]);
+        let out = wf
+            .orc_chat(json!({"text": "Stop it", "project_id": "proj"}), "local:test")
+            .unwrap();
+        let result = &out["tool_results"][0];
+        assert_eq!(result["status"], "failed", "{choice}: {out}");
+        assert!(
+            out.to_string().contains("Only the person can stop this run"),
+            "{choice}: {out}"
+        );
+        let open: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM bookmarks WHERE bookmark_id = 'bm-stop' AND closed_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(open, 1, "{choice}: the card is still the person's");
+    }
+}
+
 /// A held wait keeps its run working on Desktop: the work run's stage sub-thread is not
 /// marked as waiting on the person until the question reaches them.
 #[test]

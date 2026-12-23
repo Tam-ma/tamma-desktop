@@ -2787,6 +2787,9 @@ impl State {
             CHOICE_RESTORE_RED_TESTS | CHOICE_APPROVE_RED_EDIT if note.is_none() => Err(
                 "Give your direction (restore) or the reason the change is right (approve) as the note.".into(),
             ),
+            // Restoring is open to the Orchestrator: it puts back the person's own red tests
+            // and keeps the checks strict. It is not the "undo" only a person may choose
+            // (undoing an effect the person or the world sees).
             CHOICE_RESTORE_RED_TESTS if self.red_edit_repeats() => Err(
                 "The tests were restored from this same change before, and the attempts made it again: approve the change (if it is right) or give it to the person with workflow.ask_person.".into(),
             ),
