@@ -1432,7 +1432,8 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
 }
 
 /// The writer's open points, and the ones that restate a question asked in this run with
-/// that question's id. A `restates` that names no question asked is ignored.
+/// that question's id. An object gives its point as `point`, or as `description` (what
+/// 0.1.70 reads); a `restates` that names no question asked is ignored.
 fn open_point_entries(v: &Value, asked: &[ReqQuestion]) -> (Vec<String>, Vec<(String, String)>) {
     let mut points = Vec::new();
     let mut links = Vec::new();
