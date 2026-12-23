@@ -31,6 +31,7 @@ A graceful stop cancelled every live Brain run (the driver read Tamma's own shut
 - A truncated event list cannot prove a wait still open, either: with `history_incomplete` and no closing event the driver asks the run itself (the open list on Full, `respond {resume_state}` on Lite) and escalates when it still cannot tell.
 - A try that finds another try driving the run, or that finds Tamma stopping, must say so and nothing else: "already driven" read as "went on" posts a chat line for a run this try never touched.
 - A restart test that drops "the change" must name every commit the run keeps for it: the commit step makes its own commit of the same tree, so deleting only the implement commit left the delivered one, and the checkout was made again holding it.
+- A guard that allows one try per drive must be re-armed once the try succeeds. The engine tried a resume once per run per drive, so a run that went on and was stopped again while the same drive still watched it fell through to the fresh-continuation arm during shutdown, and that start's `cancelled` failed the work. A second stop is a new stop.
 
 ## Keep doing
 - Test restarts through the real daemon with `MockBrain` holding a step, and mutation-check the guard (with the ledger check off, the push test never finishes).

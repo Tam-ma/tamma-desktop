@@ -8222,7 +8222,10 @@ impl Workflows {
         // The run this drive already tried to say is waiting (posted, found posted, or failed):
         // one attempt per run per drive, so a long wait never polls the store for it.
         let mut noted_waiting_for: Option<String> = None;
-        // The run this drive already tried to pick up again after a restart: once per run.
+        // The run this drive already tried to pick up again after a stop, and whose try had no
+        // answer that it went on: once per stop. A run that went on and that Tamma stops again
+        // while this drive still watches it is a new stop, picked up again the same way, never
+        // continued by a fresh run.
         let mut resume_tried_for: Option<String> = None;
         loop {
             let active = self.read(|c| {
@@ -8301,6 +8304,7 @@ impl Workflows {
                         // Its own ending (completed, escalated) is read next, as any run's.
                         Ok(crate::service::CloudResume::Finished) => {
                             self.cloud_resume_answered(wf, playbook)?;
+                            resume_tried_for = None;
                             None
                         }
                         Ok(crate::service::CloudResume::Escalated { reason }) => {
@@ -8327,6 +8331,7 @@ impl Workflows {
                     };
                     if said.is_some() {
                         self.cloud_resume_answered(wf, playbook)?;
+                        resume_tried_for = None;
                     }
                     if let Some(ended) = said {
                         if let Err(e) = self.note_cloud_resumed(wf, &id, ended.as_deref()) {

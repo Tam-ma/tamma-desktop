@@ -499,3 +499,90 @@ fn a_halt_found_at_the_resume_goes_on_as_the_same_halt_seen_live() {
     assert_eq!(continued[0][0]["run_id"], "server-run");
     assert_eq!(continued[0][0]["continuations"], 1);
 }
+
+/// The run goes on after a restart, and Tamma stops again while the same drive still watches
+/// it: what each status read says, in order.
+struct StopsAgain {
+    /// Status reads: `interrupted` until the first resume, `running` once, then `interrupted`.
+    phase: Mutex<u8>,
+    seen: Mutex<Vec<&'static str>>,
+    resumes: Mutex<u32>,
+}
+
+impl CloudPlanner for StopsAgain {
+    fn enabled(&self) -> Result<bool> {
+        Ok(true)
+    }
+    fn validate_request(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn start(&self, _: &WorkflowRow, _: &str) -> Result<String> {
+        panic!(
+            "started a fresh run in place of the stopped one (reads: {:?})",
+            self.seen.lock().unwrap()
+        )
+    }
+    fn status(&self, run_id: &str) -> Result<String> {
+        assert_eq!(run_id, "server-run");
+        let mut phase = self.phase.lock().unwrap();
+        let said = match *phase {
+            1 => {
+                *phase = 2;
+                "running"
+            }
+            _ => "interrupted",
+        };
+        self.seen.lock().unwrap().push(said);
+        Ok(said.into())
+    }
+    fn cancel(&self, _: &str) -> Result<()> {
+        panic!(
+            "cancelled the stopped run (reads: {:?})",
+            self.seen.lock().unwrap()
+        )
+    }
+    fn resume(&self, _: &WorkflowRow, run_id: &str) -> Result<CloudResume> {
+        assert_eq!(run_id, "server-run");
+        *self.resumes.lock().unwrap() += 1;
+        let mut phase = self.phase.lock().unwrap();
+        Ok(match *phase {
+            0 => {
+                *phase = 1;
+                CloudResume::Resumed
+            }
+            // Tamma is stopping again.
+            _ => CloudResume::Stopping,
+        })
+    }
+}
+
+/// A run that went on after a restart, and that Tamma stops again while the same drive still
+/// watches it, is a new stop: it is left for the next restart as the first one was, the work
+/// stays running with the same run, and nothing is started afresh or cancelled.
+#[test]
+fn a_second_stop_while_the_same_drive_watches_the_run_leaves_it_for_the_restart() {
+    let (h, id) = interrupted();
+    let planner = Arc::new(StopsAgain {
+        phase: Mutex::new(0),
+        seen: Mutex::new(Vec::new()),
+        resumes: Mutex::new(0),
+    });
+    let next = h.open();
+    next.set_cloud_planner(planner.clone());
+    let stopped = next.drive(&id).unwrap_err();
+    let seen = planner.seen.lock().unwrap().clone();
+    assert_eq!(
+        stopped.stable_code(),
+        Some(tamma_workflows::ports::DAEMON_STOPPING),
+        "reads: {seen:?}"
+    );
+    assert_eq!(seen, ["interrupted", "running", "interrupted"]);
+    assert_eq!(*planner.resumes.lock().unwrap(), 2, "reads: {seen:?}");
+    let saved = common::status(&h.open(), &id);
+    assert_eq!(saved["status"], "running", "reads: {seen:?}");
+    assert_eq!(saved["outputs"]["cloud_binding"]["run_id"], "server-run");
+    assert_eq!(
+        chat_lines(&h),
+        ["Tamma restarted, and this work went on from where it stopped."]
+    );
+}
