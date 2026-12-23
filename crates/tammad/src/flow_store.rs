@@ -522,7 +522,11 @@ impl Flows {
         }
         let refused = self.prompts_not_logged(chosen);
         if !refused.is_empty() {
-            log_refused_prompts(&refused, chosen.prompts.refused, chosen.prompts.listed);
+            log_refused_prompts(
+                &refused,
+                chosen.prompts.refused.len(),
+                chosen.prompts.listed,
+            );
         }
     }
 

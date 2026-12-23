@@ -14,7 +14,7 @@
 //!    downloaded (go online once), this app refused some of its prompt entries (an update may
 //!    be needed), some of its files are still downloading, or the store has no such prompt.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -83,6 +83,11 @@ pub fn wire_role(role: &str) -> Option<&'static str> {
         .filter(|to| KNOWN_WIRE_ROLES.contains(to))
 }
 
+/// The store index's key of a role+action prompt (`<role>/<action>`).
+fn key_of(role: &str, action: &str) -> String {
+    format!("{role}/{action}")
+}
+
 /// The `prompts` key of a role+action entry.
 pub fn key(role: &str, action: &str) -> String {
     format!("roles/{role}/{action}")
@@ -134,16 +139,17 @@ pub struct Layers {
 }
 
 /// What the R2 store's signed index gave this app, beside the prompts in [`Layers::builtin`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Keys are the index's, `<wire role>/<action>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoreStatus {
     /// A signed index is here.
     pub downloaded: bool,
     /// How many prompt entries the index lists.
     pub listed: usize,
-    /// How many of them this app refused.
-    pub refused: usize,
-    /// How many of them are listed but their files are not downloaded yet.
-    pub downloading: usize,
+    /// The entries this app refused.
+    pub refused: BTreeSet<String>,
+    /// The entries whose files are not downloaded yet.
+    pub downloading: BTreeSet<String>,
 }
 
 /// Why no layer answered, as the person is told it.
@@ -221,21 +227,26 @@ impl Layers {
         self
     }
 
-    /// Why the store layer may lack a prompt. Refused entries come first: they are why a store
-    /// that downloaded has nothing to answer with, and "go online" would send the person the
-    /// wrong way.
-    pub fn store_state(&self) -> StoreState {
-        let s = self.store;
-        if s.refused > 0 {
+    /// Why the store layer lacks the prompt of `wire` role (`None`: no such role) and `action`.
+    /// Only an entry this lookup needs, the action's or the role's `_system`, being refused or
+    /// still downloading is reported: an unrelated one would send the person the wrong way.
+    pub fn store_state(&self, wire: Option<&str>, action: &str) -> StoreState {
+        let s = &self.store;
+        if !s.downloaded {
+            return StoreState::NotDownloaded;
+        }
+        let Some(wire) = wire else {
+            return StoreState::Loaded;
+        };
+        let needed = [key_of(wire, action), key_of(wire, SYSTEM_ACTION)];
+        if needed.iter().any(|k| s.refused.contains(k)) {
             StoreState::Refused {
-                refused: s.refused,
+                refused: s.refused.len(),
                 listed: s.listed,
             }
-        } else if !s.downloaded && self.builtin.is_empty() {
-            StoreState::NotDownloaded
-        } else if s.downloading > 0 {
+        } else if needed.iter().any(|k| s.downloading.contains(k)) {
             StoreState::Downloading {
-                missing: s.downloading,
+                missing: s.downloading.len(),
             }
         } else {
             StoreState::Loaded
@@ -392,11 +403,10 @@ impl std::error::Error for PromptError {}
 
 /// Resolves a role+action prompt through the Tamma-owned layers. `role` may be a Desktop role.
 pub fn resolve(l: &Layers, role: &str, action: &str) -> Result<RolePrompt, PromptError> {
-    let store = l.store_state();
     let not_found = || PromptError::NotFound {
         role: role.to_owned(),
         action: action.to_owned(),
-        store,
+        store: l.store_state(wire_role(role), action),
     };
     let wire = wire_role(role).ok_or_else(not_found)?;
     if !valid_name(action) {

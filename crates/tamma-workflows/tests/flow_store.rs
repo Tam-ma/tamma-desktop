@@ -1094,7 +1094,10 @@ fn prompt_entries_in_the_live_hashed_form_and_the_flat_form_are_taken() {
         "{:?}",
         chosen.refused_prompts
     );
-    assert_eq!((chosen.prompts.listed, chosen.prompts.refused), (3, 0));
+    assert_eq!(
+        (chosen.prompts.listed, chosen.prompts.refused.len()),
+        (3, 0)
+    );
     let wanted: BTreeMap<_, _> = chosen
         .wanted_prompts
         .iter()
@@ -1197,6 +1200,14 @@ fn a_prompt_entry_whose_path_is_not_built_from_its_key_and_sha256_is_refused_wit
         "architect/sub/action": entry(format!("prompts/architect/sub/action/{good}.md")),
         "Architect/upper": entry(format!("prompts/Architect/upper/{good}.md")),
         "../escape": entry(format!("prompts/../escape/{good}.md")),
+        // Names Windows keeps for devices, as role or action.
+        "con/plan-work": entry(format!("prompts/con/plan-work/{good}.md")),
+        "architect/nul": entry(format!("prompts/architect/nul/{good}.md")),
+        "architect/com1": entry(format!("prompts/architect/com1/{good}.md")),
+        "lpt9/review": entry(format!("prompts/lpt9/review/{good}.md")),
+        // Only a single digit 1-9 makes a device name.
+        "architect/com10": entry(format!("prompts/architect/com10/{good}.md")),
+        "architect/lpt0": entry(format!("prompts/architect/lpt0/{good}.md")),
         // The other fields.
         "architect/upper-sha": {"path": format!("prompts/architect/upper-sha/{}.md",
                                 good.to_uppercase()), "sha256": good.to_uppercase(), "size": 10},
@@ -1216,26 +1227,36 @@ fn a_prompt_entry_whose_path_is_not_built_from_its_key_and_sha256_is_refused_wit
         ("../escape", R::Key),
         ("Architect/upper", R::Key),
         ("architect/absolute", R::Path),
+        ("architect/com1", R::Key),
         ("architect/action", R::Path),
         ("architect/dots", R::Path),
         ("architect/empty", R::Size),
         ("architect/extra", R::Path),
         ("architect/no-md", R::Path),
         ("architect/no-path", R::Path),
+        ("architect/nul", R::Key),
         ("architect/other-sha", R::Path),
         ("architect/role", R::Path),
         ("architect/sub/action", R::Key),
         ("architect/upper-sha", R::Sha256),
+        ("con/plan-work", R::Key),
+        ("lpt9/review", R::Key),
     ]);
     assert_eq!(refused, want);
-    assert_eq!((chosen.prompts.listed, chosen.prompts.refused), (14, 13));
+    assert_eq!(
+        (chosen.prompts.listed, chosen.prompts.refused.len()),
+        (20, 17)
+    );
     // Only the good one is wanted; a refused one is never downloaded or offered.
     let wanted: Vec<_> = chosen
         .wanted_prompts
         .iter()
         .map(|w| w.key.as_str())
         .collect();
-    assert_eq!(wanted, ["architect/ok"]);
+    assert_eq!(
+        wanted,
+        ["architect/com10", "architect/lpt0", "architect/ok"]
+    );
 }
 
 #[test]
@@ -1247,7 +1268,10 @@ fn prompts_that_are_not_an_object_are_one_refusal_and_a_missing_one_is_none() {
     store.take_index(&p.index(), None).unwrap();
     let chosen = store.choose();
     assert!(chosen.refused_prompts.is_empty());
-    assert_eq!((chosen.prompts.listed, chosen.prompts.refused), (0, 0));
+    assert_eq!(
+        (chosen.prompts.listed, chosen.prompts.refused.len()),
+        (0, 0)
+    );
 
     p.payload["prompts"] = json!([live_entry()]);
     p.payload["seq"] = json!(6);
@@ -1259,7 +1283,7 @@ fn prompts_that_are_not_an_object_are_one_refusal_and_a_missing_one_is_none() {
         .map(|r| (r.key.as_str(), r.reason))
         .collect();
     assert_eq!(refused, [("*", R::NotAnObject)]);
-    assert_eq!(chosen.prompts.refused, 1);
+    assert_eq!(chosen.prompts.refused, BTreeSet::from(["*".to_owned()]));
 }
 
 /// Each refused entry is logged by key and reason code, then one line with the count; never a
@@ -1295,7 +1319,10 @@ fn refused_prompt_entries_are_logged_by_name_and_reason_with_a_count() {
     let mut store = open(root.path(), &p);
     store.take_index(&p.index(), None).unwrap();
     let chosen = store.choose();
-    assert_eq!((chosen.prompts.listed, chosen.prompts.refused), (3, 2));
+    assert_eq!(
+        (chosen.prompts.listed, chosen.prompts.refused.len()),
+        (3, 2)
+    );
 
     let sink = Sink::default();
     let writer = sink.clone();
@@ -1305,7 +1332,7 @@ fn refused_prompt_entries_are_logged_by_name_and_reason_with_a_count() {
         .finish();
     tracing::subscriber::with_default(subscriber, || {
         let each: Vec<_> = chosen.refused_prompts.iter().collect();
-        log_refused_prompts(&each, chosen.prompts.refused, chosen.prompts.listed);
+        log_refused_prompts(&each, chosen.prompts.refused.len(), chosen.prompts.listed);
     });
     let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
     let lines: Vec<_> = logs.lines().collect();
@@ -1329,4 +1356,39 @@ fn refused_prompt_entries_are_logged_by_name_and_reason_with_a_count() {
     assert!(lines.iter().all(|l| l.contains("WARN")), "{logs}");
     assert!(!logs.contains("THE PROMPT TEXT"), "{logs}");
     assert!(!logs.contains(&sha(secret_text)), "{logs}");
+}
+
+/// A folder of the saved store that is a link is never followed by pruning, so nothing outside
+/// the store is deleted, also one level deeper for the hashed prompt form.
+#[cfg(unix)]
+#[test]
+fn pruning_never_follows_a_linked_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("action")).unwrap();
+    let kept = [
+        outside.path().join("1.0.0.json"),
+        outside.path().join("plan.md"),
+        outside
+            .path()
+            .join("action")
+            .join(format!("{}.md", sha(b"x"))),
+    ];
+    for file in &kept {
+        std::fs::write(file, b"not the store's").unwrap();
+    }
+    let p = Publisher::with(&[(ONE, "1.0.0")]);
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    let saved = saved(root.path());
+    std::fs::create_dir_all(saved.join("prompts")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), saved.join("prompts").join("linked")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), saved.join("flows").join("linked.flow")).unwrap();
+    store.prune(&chosen, &BTreeSet::new());
+    for file in &kept {
+        assert!(file.exists(), "{}", file.display());
+    }
+    // What the store uses is still there.
+    assert!(saved.join("flows").join(ONE).join("1.0.0.json").exists());
 }

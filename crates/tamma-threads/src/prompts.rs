@@ -82,7 +82,7 @@ fn known(layers: &role_prompts::Layers, role: &str, action: &str) -> Result<()> 
     if ok {
         return Ok(());
     }
-    let why = match layers.store_state() {
+    let why = match layers.store_state(role_prompts::wire_role(role), action) {
         role_prompts::StoreState::NotDownloaded => {
             " (prompts have not been downloaded yet; go online once)".to_owned()
         }
@@ -164,10 +164,10 @@ impl Threads {
         };
         let loaded = self.store_prompts();
         let store = role_prompts::StoreStatus {
-            downloaded: !loaded.no_index && loaded.seq.is_some(),
+            downloaded: loaded.seq.is_some(),
             listed: loaded.listed,
-            refused: loaded.refused,
-            downloading: loaded.downloading.len(),
+            refused: loaded.refused.clone(),
+            downloading: loaded.downloading.clone(),
         };
         Ok(role_prompts::Layers::load(
             self.cfg.global_dir.as_deref(),

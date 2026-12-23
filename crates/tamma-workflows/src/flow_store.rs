@@ -205,12 +205,17 @@ pub struct RefusedPrompt {
 /// The longest part of a refused key a log line shows.
 const MAX_LOGGED_KEY_CHARS: usize = 130;
 
+/// A name read from the index or the disk as a log line shows it: cut short and escaped.
+fn shown_name(name: &str) -> String {
+    let cut: String = name.chars().take(MAX_LOGGED_KEY_CHARS).collect();
+    cut.escape_debug().to_string()
+}
+
 /// Logs each prompt entry in `each`, by key and reason code, then one line with how many of the
 /// index's `listed` prompt entries were refused in all. Never the prompt text or a file's bytes.
 pub fn log_refused_prompts(each: &[&RefusedPrompt], refused: usize, listed: usize) {
     for r in each {
-        let key: String = r.key.chars().take(MAX_LOGGED_KEY_CHARS).collect();
-        tracing::warn!(prompt = %key.escape_debug(), reason = r.reason.code(), "a prompt entry of the flow index was refused");
+        tracing::warn!(prompt = %shown_name(&r.key), reason = r.reason.code(), "a prompt entry of the flow index was refused");
     }
     if refused > 0 {
         tracing::warn!(
@@ -234,8 +239,8 @@ pub struct LoadedPrompts {
     pub seq: Option<u64>,
     /// How many prompt entries the index lists, refused ones included.
     pub listed: usize,
-    /// How many of them this app refused ([`Chosen::refused_prompts`] says which and why).
-    pub refused: usize,
+    /// The keys of those this app refused ([`Chosen::refused_prompts`] says why).
+    pub refused: BTreeSet<String>,
 }
 
 impl LoadedPrompts {
@@ -415,6 +420,19 @@ fn is_valid_prompt_ident(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
         && !s.starts_with('-')
+        && !is_windows_reserved(s)
+}
+
+/// A name Windows keeps for a device (`con`, `prn`, `aux`, `nul`, `com1`-`com9`, `lpt1`-`lpt9`),
+/// in any case: a file or folder with it cannot be made there.
+fn is_windows_reserved(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let numbered = |prefix: &str| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+    };
+    matches!(lower.as_str(), "con" | "prn" | "aux" | "nul") || numbered("com") || numbered("lpt")
 }
 
 /// The running Desktop release version (`major.minor.patch`, ignoring any pre-release or build
@@ -580,7 +598,11 @@ impl FlowStore {
         };
         out.prompts.seq = Some(index.seq);
         out.prompts.listed = index.prompts.len() + index.refused_prompts.len();
-        out.prompts.refused = index.refused_prompts.len();
+        out.prompts.refused = index
+            .refused_prompts
+            .iter()
+            .map(|r| r.key.clone())
+            .collect();
         out.refused_prompts = index.refused_prompts.clone();
         for (id, entry) in &index.flows {
             match entry {
@@ -727,7 +749,8 @@ impl FlowStore {
     /// (`running`, as `(id, version)`) uses. One skipped because it does not load stays too, or
     /// each refresh would fetch it again.
     pub fn prune(&self, chosen: &Chosen, running: &BTreeSet<(String, String)>) {
-        for flow in entries(&self.dir.join("flows")) {
+        // A folder that is a link is never followed: only what this store made is deleted.
+        for flow in entries(&self.dir.join("flows")).filter(is_real_dir) {
             let id = flow.file_name().to_string_lossy().into_owned();
             for file in entries(&flow.path()) {
                 let name = file.file_name().to_string_lossy().into_owned();
@@ -737,34 +760,43 @@ impl FlowStore {
                     continue;
                 }
                 if let Err(e) = remove(&file.path()) {
-                    tracing::warn!(flow = %key.0, version = %key.1, error = %e.kind(), "an unused flow version was not deleted");
+                    tracing::warn!(flow = %shown_name(&key.0), version = %shown_name(&key.1), error = %e.kind(), "an unused flow version was not deleted");
                 }
             }
         }
         // `prompts/<role>/<action>.md` and `prompts/<role>/<action>/<sha256>.md`.
-        for role_dir in entries(&self.dir.join("prompts")) {
+        for role_dir in entries(&self.dir.join("prompts")).filter(is_real_dir) {
             let role = role_dir.file_name().to_string_lossy().into_owned();
             for file in entries(&role_dir.path()) {
                 let name = file.file_name().to_string_lossy().into_owned();
                 let rel = format!("prompts/{role}/{name}");
-                if file.file_type().is_ok_and(|t| t.is_dir()) {
+                if is_real_dir(&file) {
                     for text in entries(&file.path()) {
                         let text_name = text.file_name().to_string_lossy().into_owned();
-                        self.prune_prompt(chosen, &format!("{rel}/{text_name}"), &text.path());
+                        let rel = format!("{rel}/{text_name}");
+                        self.prune_prompt(
+                            chosen,
+                            &rel,
+                            &text.path(),
+                            (role.as_str(), name.as_str()),
+                        );
                     }
                 } else {
-                    self.prune_prompt(chosen, &rel, &file.path());
+                    let action = name.strip_suffix(".md").unwrap_or(&name);
+                    self.prune_prompt(chosen, &rel, &file.path(), (role.as_str(), action));
                 }
             }
         }
     }
 
-    fn prune_prompt(&self, chosen: &Chosen, rel: &str, path: &Path) {
+    /// Deletes the prompt file at `path` (`rel` in the store) unless the choice uses it. A log
+    /// line names only its `(role, action)`, as found on disk, escaped.
+    fn prune_prompt(&self, chosen: &Chosen, rel: &str, path: &Path, (role, action): (&str, &str)) {
         if chosen.used_prompts.contains(rel) {
             return;
         }
         if let Err(e) = remove(path) {
-            tracing::warn!(prompt = %rel, error = %e.kind(), "an unused prompt file was not deleted");
+            tracing::warn!(role = %shown_name(role), action = %shown_name(action), error = %e.kind(), "an unused prompt file was not deleted");
         }
     }
 
@@ -1005,7 +1037,8 @@ fn entry(id: &str, e: &Value) -> Option<Entry> {
 /// `sha256`, the hashed form STORE.md names or the flat form of older indexes.
 fn prompt_entry(key: &str, p: &Value) -> Result<ListedPrompt, PromptRefusal> {
     let (role, action) = key.split_once('/').ok_or(PromptRefusal::Key)?;
-    if action.contains('/') || !is_valid_prompt_ident(role) || !is_valid_prompt_ident(action) {
+    // An action with a `/` in it is not a valid name either.
+    if !is_valid_prompt_ident(role) || !is_valid_prompt_ident(action) {
         return Err(PromptRefusal::Key);
     }
     let sha256 = p["sha256"].as_str().ok_or(PromptRefusal::Sha256)?;
@@ -1121,6 +1154,11 @@ fn remove(path: &Path) -> std::io::Result<()> {
         act_own::record(OwnAct::state_removed(path, removed.is_ok()));
     }
     removed
+}
+
+/// Whether `entry` is a folder itself, not a link to one.
+fn is_real_dir(entry: &std::fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|t| t.is_dir())
 }
 
 fn entries(dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
