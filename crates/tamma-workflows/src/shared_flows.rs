@@ -77,7 +77,7 @@ pub const OWN_RUN: &str = "own_run";
 /// The engine API version: it rises whenever the engine adds or changes an action, a node
 /// kind, an event shape or the definition schema. A definition names the lowest it needs
 /// (`requires.engine`), and a newer one than this engine is refused.
-pub const ENGINE_API_VERSION: u32 = 3;
+pub const ENGINE_API_VERSION: u32 = 4;
 
 /// Prompt cell named by a `kind: "model"` stage in an engine >=3 local flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +313,10 @@ pub struct SharedFlow {
     /// Optional flow-level step/round bounds (engine >=3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<FlowBounds>,
+    /// The flow's runs are status checks, not work (engine >=4): see
+    /// [`WorkflowDefinition::status_check`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub status_check: bool,
     pub triggers: BTreeMap<String, TriggerRule>,
     pub stages: Vec<StageDef>,
     /// The sha256 of the file it was loaded from, kept with each run.
@@ -338,7 +342,7 @@ impl SharedFlow {
             description: self.description.clone(),
             stages: self.stages.clone(),
             deliverable_stage: self.deliverable.clone(),
-            status_check: false,
+            status_check: self.status_check,
         }
     }
 }

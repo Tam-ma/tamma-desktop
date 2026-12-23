@@ -16,7 +16,7 @@ The fix is in three parts:
 - Finished runs' results are cut to the background threads' 2,000 characters, with where to read everything (`workflow.status`).
 - An Overview check first runs the gather read with no run stored. If the read matches the newest stored check's `inputs_fingerprint`, that check's answer stands and nothing is stored.
 
-Every Orchestrator turn now emits `ORC.PROMPT.SIZED` (sizes only), and the run timing shows it on Orchestrator turns.
+The shared-flow format gained `status_check` (engine 4: the schema, the feature table and the catalog), so the store's `status.report` marks its runs the same way; flows gates that version with `>=4`. Every Orchestrator turn now emits `ORC.PROMPT.SIZED` (sizes only), and the run timing shows it on Orchestrator turns.
 
 ## What we learned
 - The gather reads only Tamma's own database (tasks, runs, events, thread notes, local issue links). A fingerprint of the same read is therefore exact, with no second list of sources to keep in step. Use a constant run id for the unstored read, or the run's own id makes every read different.
@@ -24,8 +24,8 @@ Every Orchestrator turn now emits `ORC.PROMPT.SIZED` (sizes only), and the run t
 - The status checks' events all carry a `workflowId` tag, so a single tag join against the run's marker removes all 28.
 
 ## Keep doing
+- A new top-level key in a shared flow needs the schema (its top level refuses unknown keys), a feature with its engine, and the checked-in catalog, or every stored flow that uses it loads as broken.
 - Mark a flow's behaviour on its definition and carry it onto the run; don't match ids in code.
 
 ## Open
-- The stored shared flow `status.report` (Tam-ma/flows) does not read `status_check` yet. The key needs agreement with the flows thread first.
 - The Overview's re-ask loop (every 1.6 s) is fixed on the frontend in a separate change.

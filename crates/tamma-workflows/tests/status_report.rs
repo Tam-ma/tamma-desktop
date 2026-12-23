@@ -499,3 +499,41 @@ fn status_questions_still_run_the_built_in_flow_whatever_is_provided() {
     assert_eq!(run["definition_id"], DEFINITION_ID, "{run}");
     assert_eq!(run["status"], "completed", "{run}");
 }
+
+/// A shared flow marks its runs as status checks with `status_check` (engine >=4): it loads,
+/// each run's start says so, and an engine 3 definition may not use the key.
+#[test]
+fn a_shared_flow_with_status_check_loads_at_engine_4_and_its_runs_carry_the_mark() {
+    let marked = edited(|f| {
+        f["requires"]["engine"] = json!(">=4");
+        f["status_check"] = json!(true);
+    });
+    let loaded = load(&[(SAMPLE_ID, &marked)]);
+    assert!(loaded.broken.is_empty(), "{:?}", loaded.broken);
+    assert!(loaded.flow(SAMPLE_ID).unwrap().definition().status_check);
+    // The key is engine 4's: a definition that says >=3 and uses it is refused.
+    let too_low = edited(|f| {
+        f["requires"]["engine"] = json!(">=3");
+        f["status_check"] = json!(true);
+    });
+    assert!(refused(&too_low).contains(">=4"), "{}", refused(&too_low));
+
+    let h = Harness::new();
+    let wf = open(&h);
+    wf.set_shared_flows(loaded);
+    ask(&wf, "What is waiting?");
+    let unmarked = load(&[(SAMPLE_ID, SAMPLE)]);
+    wf.set_shared_flows(unmarked);
+    ask(&wf, "What is done now?");
+    let starts: Vec<Value> = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == "WORKFLOW.RUN.STARTED" && e.payload["definition_id"] == SAMPLE_ID)
+        .map(|e| e.payload.clone())
+        .collect();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert_eq!(starts[0]["status_check"], true, "{}", starts[0]);
+    assert_eq!(starts[1]["status_check"], false, "{}", starts[1]);
+}
