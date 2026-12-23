@@ -249,7 +249,7 @@ pub(crate) fn wait(a: &AwaitHumanDirective) -> ReqWait {
         options: a
             .options
             .iter()
-            .map(|o| WaitChoice::new(&o.id, &o.label))
+            .map(|o| WaitChoice::new(&o.id, &o.label).for_orchestrator(o.orchestrator))
             .collect(),
         questions: questions(&a.questions),
         action_key: a.action_key.clone(),
@@ -271,7 +271,7 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
         options: a
             .options
             .iter()
-            .map(|o| WaitChoice::new(&o.id, &o.label))
+            .map(|o| WaitChoice::new(&o.id, &o.label).for_orchestrator(o.orchestrator))
             .collect(),
         questions: questions(&a.questions),
         action_key: a.action_key.clone(),
@@ -589,7 +589,9 @@ mod tests {
         assert_eq!(w.expires_at_ms, Some(9));
         let d: Decision = serde_json::from_value(json!({"kind": "await_human", "body": {
             "wait_id": "w2", "step_seq": 4, "stage_id": "approve", "kind": "plan_decision",
-            "question": "Approve?", "options": [{"id": "approve", "label": "Approve"}],
+            "question": "Approve?",
+            "options": [{"id": "approve", "label": "Approve", "orchestrator": true},
+                        {"id": "change", "label": "Change"}],
             "action_key": "doc.accept.acceptance_criteria",
             "assumed": true, "assumption_reason": "round_cap",
             "expires_at_ms": 0}}))
@@ -597,6 +599,14 @@ mod tests {
         let ReqDecision::Await(w) = decision(d) else {
             panic!("await")
         };
+        // The cell's Orchestrator marks are kept, so the answer rule can read them.
+        let marks: Vec<(&str, bool)> = w
+            .options
+            .iter()
+            .map(|o| (o.id.as_str(), o.orchestrator))
+            .collect();
+        assert_eq!(marks, [("approve", true), ("change", false)]);
+        assert_eq!(w.expires_at_ms, None);
         assert_eq!(
             w.action_key.as_deref(),
             Some("doc.accept.acceptance_criteria")

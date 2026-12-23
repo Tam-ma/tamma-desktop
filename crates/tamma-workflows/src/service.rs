@@ -933,6 +933,25 @@ impl Workflows {
         self.devruns_answer(raw, "orchestrator:test", crate::orc::asks::BY)
     }
 
+    /// Test harnesses only: answer a requirements run's wait as the Orchestrator does through
+    /// `workflow.answer`, with its checks.
+    #[cfg(feature = "test-fixtures")]
+    pub fn requirements_answer_as_orchestrator_for_tests(
+        &self,
+        run_id: &str,
+        wait_id: &str,
+        choice: &str,
+    ) -> crate::error::Result<serde_json::Value> {
+        self.requirements_answer_by(
+            run_id,
+            wait_id,
+            choice,
+            &serde_json::json!({}),
+            None,
+            crate::orc::asks::BY,
+        )
+    }
+
     /// The policy's decision for `action_key` (a test harness may have blocked it).
     pub(crate) fn action_decision(
         &self,

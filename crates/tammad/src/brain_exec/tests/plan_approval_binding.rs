@@ -2,7 +2,7 @@
 //! [`DaemonExecutor`]:
 //! - `wait_plan_evidence` attaches the full untruncated local plan output (never truncated even
 //!   above 10,000 chars), redacts secrets via `PendingHuman::with_plan_evidence`, isolates across
-//!   `run_id`s, and skips non-approval waits unless `binds` or `evidence_stage_id` is explicit.
+//!   `run_id`s, and skips non-approval waits unless `binds` is explicit.
 //! - `on_wait_approved` + `tracker_action` bind single-use action grants to the exact SHA-256 of
 //!   the plan shown at approval time: unchanged plan honors ONE execution, a changed plan or
 //!   truncated/missing bound plan fails closed and re-asks.
@@ -22,7 +22,6 @@ fn make_wait(
     stage_id: &str,
     action_key: Option<&str>,
     binds: Option<&str>,
-    evidence_stage_id: Option<&str>,
 ) -> AwaitHumanDirective {
     AwaitHumanDirective {
         wait_id: "wait-plan-1".into(),
@@ -35,10 +34,12 @@ fn make_wait(
             WaitOption {
                 id: "approve".into(),
                 label: "Approve".into(),
+                orchestrator: false,
             },
             WaitOption {
                 id: "reject".into(),
                 label: "Reject".into(),
+                orchestrator: false,
             },
         ],
         action_key: action_key.map(str::to_owned),
@@ -46,9 +47,7 @@ fn make_wait(
         assumption_reason: None,
         expires_at_ms: 0,
         questions: Vec::new(),
-        timeout: None,
         binds: binds.map(|s| tamma_brain_client::protocol::WaitBinds::Legacy(s.to_owned())),
-        evidence_stage_id: evidence_stage_id.map(str::to_owned),
         question_fill: None,
         questions_from: None,
         reads_stages: Vec::new(),
@@ -74,13 +73,7 @@ async fn wait_plan_evidence_shows_full_plan_redacts_secrets_and_isolates_runs() 
         .unwrap();
 
     // PlanDecision in run-a gets the full untruncated plan + exact sha256.
-    let wait = make_wait(
-        HumanWaitKind::PlanDecision,
-        "plan",
-        None,
-        Some("plan"),
-        None,
-    );
+    let wait = make_wait(HumanWaitKind::PlanDecision, "plan", None, Some("plan"));
     let ev = exec
         .wait_plan_evidence("run-a", &wait)
         .expect("plan evidence attached for run-a");
@@ -101,18 +94,12 @@ async fn wait_plan_evidence_shows_full_plan_redacts_secrets_and_isolates_runs() 
     // Run-id isolation: run-b never sees run-a's plan.
     assert!(exec.wait_plan_evidence("run-b", &wait).is_none());
 
-    // Plain Question wait without binds/evidence_stage_id does not attach unrelated plan text.
-    let q_wait = make_wait(HumanWaitKind::Question, "clarify", None, None, None);
+    // Plain Question wait without binds does not attach unrelated plan text.
+    let q_wait = make_wait(HumanWaitKind::Question, "clarify", None, None);
     assert!(exec.wait_plan_evidence("run-a", &q_wait).is_none());
 
-    // Explicit evidence_stage_id attaches even on an Escalation wait.
-    let esc_wait = make_wait(
-        HumanWaitKind::Escalation,
-        "verify",
-        None,
-        None,
-        Some("plan"),
-    );
+    // An explicit bind attaches even on an Escalation wait.
+    let esc_wait = make_wait(HumanWaitKind::Escalation, "verify", None, Some("plan"));
     assert!(exec.wait_plan_evidence("run-a", &esc_wait).is_some());
 }
 
@@ -155,7 +142,6 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
         "bookkeep",
         Some("effect:git.issue.labels.set"),
         Some("plan"),
-        None,
     );
     let ev = exec
         .wait_plan_evidence("run-bind-1", &wait)
@@ -163,7 +149,6 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
     let binding = ApprovedWaitBinding {
         action_key: wait.action_key.clone(),
         binds: wait.binds.as_ref().map(|b| b.name().to_owned()),
-        evidence_stage_id: wait.evidence_stage_id.clone(),
         plan_stage_id: Some(ev.stage_id.clone()),
         plan_sha256: Some(ev.sha256.clone()),
         plan_truncated: ev.truncated,
@@ -215,7 +200,6 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
         &ApprovedWaitBinding {
             action_key: Some("effect:git.issue.labels.set".into()),
             binds: Some("plan".into()),
-            evidence_stage_id: None,
             plan_stage_id: Some(ev_huge.stage_id),
             plan_sha256: Some(ev_huge.sha256),
             plan_truncated: true,
@@ -234,7 +218,6 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
         &ApprovedWaitBinding {
             action_key: Some("effect:git.issue.labels.set".into()),
             binds: Some("missing".into()),
-            evidence_stage_id: None,
             plan_stage_id: None,
             plan_sha256: None,
             plan_truncated: false,
@@ -253,7 +236,7 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
     assert_eq!(denied_missing.action_outcome, Some(ActionOutcome::Denied));
 
     // 4. Even at governance dial 100 (fully automated), a changed bound plan, a truncated plan,
-    //    a missing explicit `evidence_stage_id`, tampered implicit evidence, or parameterized
+    //    a missing bound stage, tampered implicit evidence, or parameterized
     //    tracker calls following any of those MUST force a real human approval card instead of
     //    silently automating.
     wf.governance_dial_set(serde_json::json!({"value": 100}), "test")
@@ -268,7 +251,6 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
     let bind_a = ApprovedWaitBinding {
         action_key: Some("effect:git.issue.labels.set".into()),
         binds: Some("plan".into()),
-        evidence_stage_id: None,
         plan_stage_id: Some(ev_a.stage_id),
         plan_sha256: Some(ev_a.sha256),
         plan_truncated: false,
@@ -302,12 +284,11 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
         Some(ActionOutcome::Denied)
     );
 
-    // 4b. Explicit `evidence_stage_id` with `binds: None` and missing evidence must NOT record
+    // 4b. An explicit bind whose stage is missing must NOT record
     //     an unbound grant and must force human approval even at dial 100 (including with params).
     let missing_ev_binding = ApprovedWaitBinding {
         action_key: Some("effect:git.issue.labels.set".into()),
-        binds: None,
-        evidence_stage_id: Some("missing_stage".into()),
+        binds: Some("missing_stage".into()),
         plan_stage_id: None,
         plan_sha256: None,
         plan_truncated: false,
@@ -317,7 +298,7 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
     let (missing_ev_100, missing_ev_100_gated) = run_tracker("run-dial100");
     assert!(
         missing_ev_100_gated,
-        "missing explicit evidence_stage_id must force human approval even at dial 100"
+        "a missing bound stage must force human approval even at dial 100"
     );
     assert_eq!(
         missing_ev_100.note.as_deref(),
@@ -341,14 +322,13 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
         Some(ActionOutcome::Denied)
     );
 
-    // 4c. Implicit fallback wait (`binds: None, evidence_stage_id: None`) where the persisted
+    // 4c. Implicit fallback wait (`binds: None`) where the persisted
     //     step output has a mismatched sha256 marks `invalid: true` -> `PendingHuman.plan_invalid`
     //     -> `RequireHuman` (never downgrading to `Unbound`), forcing human approval at dial 100.
     let corrupted_wait = make_wait(
         HumanWaitKind::ActionApproval,
         "bookkeep",
         Some("effect:git.issue.labels.set"),
-        None,
         None,
     );
     wf.keep_cloud_output(
@@ -390,7 +370,6 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
         &ApprovedWaitBinding {
             action_key: pending_bad.action_key.clone(),
             binds: pending_bad.binds.clone(),
-            evidence_stage_id: None,
             plan_stage_id: pending_bad.plan_stage_id.clone(),
             plan_sha256: pending_bad.plan_sha256.clone(),
             plan_truncated: pending_bad.plan_truncated,
@@ -447,7 +426,6 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
         &ApprovedWaitBinding {
             action_key: pending_blank_bad.action_key.clone(),
             binds: pending_blank_bad.binds.clone(),
-            evidence_stage_id: None,
             plan_stage_id: pending_blank_bad.plan_stage_id.clone(),
             plan_sha256: pending_blank_bad.plan_sha256.clone(),
             plan_truncated: pending_blank_bad.plan_truncated,
@@ -489,7 +467,7 @@ async fn structured_binds_verifies_cell_sha256_and_for_each_targets_reads_untrun
     .unwrap();
 
     // 1. Structured `binds: {name, sha256}` matching live untruncated SHA-256 succeeds.
-    let mut matching_wait = make_wait(HumanWaitKind::PlanDecision, "confirm", None, None, None);
+    let mut matching_wait = make_wait(HumanWaitKind::PlanDecision, "confirm", None, None);
     matching_wait.binds = Some(tamma_brain_client::protocol::WaitBinds::Structured {
         name: "draft".into(),
         sha256: draft_sha.clone(),
