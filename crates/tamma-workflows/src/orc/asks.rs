@@ -601,13 +601,18 @@ pub(crate) fn record_wait_shown(
     crate::inputs::keep(tx, SHOWN_SCOPE, &key(kind, id), &entry)
 }
 
+/// The requirements thread's replies (`reply_kind`) that only say how to answer the approval:
+/// the generic-yes reply and the "where does this go?" card. [`not_first_reply`] reads them.
+pub(crate) const HOW_TO_ANSWER: [&str; 2] = ["not_exact", "ask"];
+
 /// Why the person's message at `msg_seq` is not their first reply to a decision shown at
 /// `shown_seq`, if it is not: a decision is taken only from the reply right after it.
 /// - Tamma asked another question in between: the message answers that later question.
 /// - The person wrote anything else in between: Tamma's reply to that may have asked them
-///   something in plain words. A message the requirements run answered itself does not count:
-///   its reply (how to approve, or the card asking where a held message goes) is the run's
-///   own, never a question the next message could answer.
+///   something in plain words. Only a message the requirements thread answered with how to
+///   answer the approval does not count: its reply ([`HOW_TO_ANSWER`]: how to approve, or the
+///   card asking where a held message goes) asks nothing the next message could answer. Any
+///   other reply, the run's own included (a change it took), leaves the message counting.
 pub(crate) fn not_first_reply(
     tx: &Connection,
     project_id: &str,
@@ -633,12 +638,20 @@ pub(crate) fn not_first_reply(
             "Tamma asked another question in chat after this one, so that chat message answers the later question, not this decision. Give the person the card with workflow.ask_person.",
         ));
     }
+    let how_to_answer = HOW_TO_ANSWER
+        .iter()
+        .map(|k| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
     if between(
         "inbound",
-        "m.kind = 'user' AND json_extract(m.body, '$.person') = 1
-         AND NOT EXISTS(SELECT 1 FROM orc_messages r
-             WHERE r.causation_id = m.message_id
-               AND json_extract(r.body, '$.run_id') IS NOT NULL)",
+        &format!(
+            "m.kind = 'user' AND json_extract(m.body, '$.person') = 1
+             AND NOT EXISTS(SELECT 1 FROM orc_messages r
+                 WHERE r.causation_id = m.message_id AND r.direction = 'outbound'
+                   AND json_extract(r.body, '$.run_id') IS NOT NULL
+                   AND json_extract(r.body, '$.reply_kind') IN ({how_to_answer}))"
+        ),
     )? {
         return Ok(Some(
             "That chat message is not the person's first reply to this question: they wrote something else in between, so it may answer something else. Give the person the card with workflow.ask_person.",
@@ -1736,6 +1749,79 @@ fn release_escalation(tx: &Connection, bookmark: &str, task: &Value, now: &str) 
         now,
     )?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod first_reply_tests {
+    use super::*;
+
+    /// The approval shown, the person's message `between` answered by `reply` (or nothing),
+    /// then the person's "approve": whether `not_first_reply` refuses it.
+    fn refused_after(reply: Option<Value>) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let add = |id: &str, direction: &str, kind: &str, body: Value, cause: Option<&str>| {
+            conn.execute(
+                "INSERT INTO orc_messages (message_id, channel, direction, project_id, kind, body,
+                     causation_id, state, created_at)
+                 VALUES (?1, 'chat', ?2, 'p', ?3, ?4, ?5, 'handled', '2026-01-01')",
+                params![id, direction, kind, body.to_string(), cause],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let shown = add(
+            "shown",
+            "outbound",
+            "requirements",
+            json!({"text": "The requirements", "run_id": "r"}),
+            None,
+        );
+        add(
+            "between",
+            "inbound",
+            "user",
+            json!({"text": "make it PDF, not CSV", "person": true}),
+            None,
+        );
+        if let Some(body) = reply {
+            add("reply", "outbound", "reply", body, Some("between"));
+        }
+        let approve = add(
+            "approve",
+            "inbound",
+            "user",
+            json!({"text": "approve", "person": true}),
+            None,
+        );
+        not_first_reply(&conn, "p", shown, approve)
+            .unwrap()
+            .is_some()
+    }
+
+    /// Shepherd ruling: only the thread's replies on how to answer the approval leave the
+    /// person's next message their first reply; any other reply, the run's own included, does not.
+    #[test]
+    fn only_a_reply_on_how_to_answer_the_approval_keeps_the_next_message_the_first_reply() {
+        for kind in HOW_TO_ANSWER {
+            assert!(
+                !refused_after(Some(
+                    json!({"text": "-", "run_id": "r", "reply_kind": kind})
+                )),
+                "{kind}"
+            );
+        }
+        for body in [
+            json!({"text": "-", "run_id": "r", "reply_kind": "change"}),
+            json!({"text": "-", "run_id": "r", "reply_kind": "answer"}),
+            json!({"text": "-", "run_id": "r"}),
+            json!({"text": "-", "reply_kind": "not_exact"}),
+            json!({"text": "-"}),
+        ] {
+            assert!(refused_after(Some(body.clone())), "{body}");
+        }
+        assert!(refused_after(None), "no reply at all");
+    }
 }
 
 #[cfg(test)]

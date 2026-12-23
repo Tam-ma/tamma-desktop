@@ -3604,7 +3604,11 @@ impl Workflows {
                     direction: "outbound",
                     project_id: project,
                     kind,
-                    body: json!({"text": reply, "run_id": row.run_id, "message_id": message_id}),
+                    // `reply_kind` names the reply: only how to answer the approval
+                    // (`not_exact`) and the card asking where a held message goes (`ask`) leave
+                    // the person's next message their first reply (`asks::not_first_reply`).
+                    body: json!({"text": reply, "run_id": row.run_id, "message_id": message_id,
+                        "reply_kind": route_name}),
                     correlation_id: command_id,
                     causation_id: Some(message_id),
                 },
