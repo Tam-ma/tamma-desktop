@@ -2451,13 +2451,21 @@ impl ExactCallExecutor for DaemonExecutor {
         parent_run_id: &str,
         stage_id: &str,
         step_seq: u32,
-        child_run_ids: &[String],
+        children: &[tamma_brain_client::protocol::ChildRunSummary],
     ) -> tamma_brain_client::BrainResult<()> {
         let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
             return Ok(());
         };
-        w.keep_cloud_child_result(wf, parent_run_id, stage_id, step_seq, child_run_ids)
-            .map(|_| ())
+        let children: Vec<(&str, bool)> = children
+            .iter()
+            .map(|c| {
+                (
+                    c.child_run_id.as_str(),
+                    c.outcome == tamma_brain_client::protocol::ChildOutcome::Completed,
+                )
+            })
+            .collect();
+        w.keep_cloud_child_result(wf, parent_run_id, stage_id, step_seq, &children)
             .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
     }
 
@@ -2525,8 +2533,15 @@ impl ExactCallExecutor for DaemonExecutor {
                 "cannot persist answer_stays_local without an attached workflow store".into(),
             ));
         };
-        w.keep_cloud_output(wf, run_id, "user", stage_id, 0, answer)
-            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
+        w.keep_cloud_output(
+            wf,
+            run_id,
+            tamma_workflows::cloud_inputs::LOCAL_ANSWER_ROLE,
+            stage_id,
+            0,
+            answer,
+        )
+        .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
     }
 
     fn preflight_for_each_calls(

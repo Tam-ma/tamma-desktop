@@ -477,16 +477,16 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         ))
     }
 
-    /// Keeps the final output of each completed child of `child_run_ids` as the result of the
-    /// caller's stage `stage_id` (step `step_seq`) in `parent_run_id`, for later stages and
-    /// later children that name it. An executor that keeps no step outputs keeps nothing: a
-    /// step that names the stage then finds it missing.
+    /// Keeps what `children` (every child the stage started, in spawn order, with how each
+    /// ended) left as the result of the caller's stage `stage_id` (step `step_seq`) in
+    /// `parent_run_id`, for later stages and later children that name it. An executor that
+    /// keeps no step outputs keeps nothing: a step that names the stage then finds it missing.
     fn keep_child_result(
         &self,
         _parent_run_id: &str,
         _stage_id: &str,
         _step_seq: u32,
-        _child_run_ids: &[String],
+        _children: &[ChildRunSummary],
     ) -> BrainResult<()> {
         Ok(())
     }
@@ -1817,15 +1817,8 @@ impl RemoteRunDriver {
                 summary_id: None,
             });
         }
-        let completed: Vec<String> = summaries
-            .iter()
-            .filter(|s| s.outcome == ChildOutcome::Completed)
-            .map(|s| s.child_run_id.clone())
-            .collect();
-        if !completed.is_empty() {
-            self.exec
-                .keep_child_result(parent_id, &spawn.stage_id, spawn.step_seq, &completed)?;
-        }
+        self.exec
+            .keep_child_result(parent_id, &spawn.stage_id, spawn.step_seq, &summaries)?;
         let status = if summaries
             .iter()
             .all(|s| s.outcome == ChildOutcome::Completed)

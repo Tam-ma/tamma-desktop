@@ -32,8 +32,14 @@ const MAX_LIVE: usize = 48 * 1024;
 /// Cap on evicted run/stage tombstones kept per workflow row.
 const MAX_EVICTED_RUNS: usize = 64;
 const MAX_EVICTED_STAGES_PER_RUN: usize = 64;
-/// The most child runs whose caller's stages are kept per work run (the newest).
-const MAX_CHILD_LINKS: usize = 64;
+/// The most child runs that read their caller's stages per work run. A full table refuses the
+/// next child rather than drop a link, which would let that child run without them.
+const MAX_CHILD_LINKS: usize = 256;
+/// The code of a child refused because [`MAX_CHILD_LINKS`] children of this work run already
+/// read their caller's stages.
+pub const CHILD_LINKS_FULL: &str = "INPUTS.CHILD_LINKS_FULL";
+/// The role a person's local answer is kept under (`answer_stays_local`).
+pub const LOCAL_ANSWER_ROLE: &str = "user";
 /// The role a child flow's result is kept under, in its caller's run.
 pub const CHILD_RESULT_ROLE: &str = "child_flow";
 
@@ -355,15 +361,23 @@ impl Workflows {
             let mut links: Vec<ChildLink> = inputs::kept(tx, CHILD_READS_SCOPE, &wf.workflow_id)?
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
-            links.retain(|l| l.child_run_id != child_run_id);
-            links.push(ChildLink {
+            let link = ChildLink {
                 child_run_id: child_run_id.to_owned(),
                 parent_run_id: parent_run_id.to_owned(),
                 stages: stages.to_vec(),
-            });
-            if links.len() > MAX_CHILD_LINKS {
-                let extra = links.len() - MAX_CHILD_LINKS;
-                links.drain(..extra);
+            };
+            match links.iter_mut().find(|l| l.child_run_id == child_run_id) {
+                Some(known) => *known = link,
+                None if links.len() >= MAX_CHILD_LINKS => {
+                    return Err(crate::error::WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        CHILD_LINKS_FULL,
+                        format!(
+                            "{MAX_CHILD_LINKS} child flows of this work run already read their caller's stages"
+                        ),
+                    ));
+                }
+                None => links.push(link),
             }
             inputs::keep(
                 tx,
@@ -383,41 +397,69 @@ impl Workflows {
         Ok(links.into_iter().find(|l| l.child_run_id == run_id))
     }
 
-    /// Keeps the final output of each child run of `child_run_ids` that has one as the result
-    /// of the caller's stage `stage_id` in `parent_run_id`, so a later stage of the caller, or
-    /// a later child, reads it under that stage id. With more than one child the outputs come
-    /// in order, each under its child's number. Returns false when no child saved an output,
-    /// so nothing is kept and a step that names the stage finds it missing.
+    /// Keeps the result of the caller's stage `stage_id` (step `step_seq`) in `parent_run_id`
+    /// from the children it started, in spawn order (`(child run id, completed)`), so a later
+    /// stage of the caller, or a later child, reads it under that stage id. It replaces what
+    /// an earlier attempt of the stage kept.
+    ///
+    /// A child's result is its latest step output, never a person's local answer. One child
+    /// without one leaves the stage missing. With several, each comes under its spawn number,
+    /// and one that did not complete or saved nothing is named as missing and makes the whole
+    /// result incomplete, as a cut output is, so a step that changes something stops on it.
     pub fn keep_cloud_child_result(
         &self,
         wf: &WorkflowRow,
         parent_run_id: &str,
         stage_id: &str,
         step_seq: u32,
-        child_run_ids: &[String],
-    ) -> Result<bool> {
+        children: &[(&str, bool)],
+    ) -> Result<()> {
         let kept = self.cloud_outputs(&wf.workflow_id)?;
-        let finals: Vec<&KeptStep> = child_run_ids
+        let evicted = self.cloud_evicted(&wf.workflow_id)?;
+        let results: Vec<std::result::Result<&KeptStep, String>> = children
             .iter()
-            .filter_map(|child| {
+            .map(|(child, completed)| {
+                if !completed {
+                    return Err("NOT AVAILABLE (this child did not complete).".to_owned());
+                }
                 kept.iter()
                     .rev()
-                    .find(|s| !s.run_id.is_empty() && s.run_id == *child)
+                    .find(|s| {
+                        !s.run_id.is_empty() && s.run_id == *child && s.role != LOCAL_ANSWER_ROLE
+                    })
+                    .ok_or_else(|| {
+                        if evicted.get(*child).is_some_and(|l| !l.is_empty()) {
+                            format!("NOT AVAILABLE (this child's output was evicted after more than {MAX_STEPS} later steps completed in this work run).")
+                        } else {
+                            "NOT AVAILABLE (this child saved no output).".to_owned()
+                        }
+                    })
             })
             .collect();
-        let (text, cut_before) = match finals.as_slice() {
-            [] => return Ok(false),
-            [one] => (one.text.clone(), one.is_truncated()),
+        let (text, cut_before) = match results.as_slice() {
+            [] | [Err(_)] => return self.forget_step(wf, parent_run_id, stage_id),
+            [Ok(one)] => (one.text.clone(), one.is_truncated()),
             many => {
+                let n = many.len();
                 let text = many
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| format!("Result of child {}:\n{}", i + 1, s.text))
+                    .map(|(i, r)| {
+                        let body = match r {
+                            Ok(s) => s.text.as_str(),
+                            Err(missing) => missing.as_str(),
+                        };
+                        format!("Result of child {} of {n}:\n{body}", i + 1)
+                    })
                     .collect::<Vec<_>>()
                     .join("\n\n");
-                (text, many.iter().any(|s| s.is_truncated()))
+                let incomplete = many
+                    .iter()
+                    .any(|r| r.as_ref().map_or(true, |s| s.is_truncated()));
+                (text, incomplete)
             }
         };
+        self.forget_step(wf, parent_run_id, stage_id)?;
         self.keep_step(
             wf,
             parent_run_id,
@@ -426,8 +468,22 @@ impl Workflows {
             step_seq,
             &text,
             cut_before,
-        )?;
-        Ok(true)
+        )
+    }
+
+    /// Drops every kept output of `stage_id` in `run_id`: a new attempt replaces them.
+    fn forget_step(&self, wf: &WorkflowRow, run_id: &str, stage_id: &str) -> Result<()> {
+        self.tx(|tx| {
+            let mut steps: Vec<KeptStep> = inputs::kept(tx, SCOPE, &wf.workflow_id)?
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let before = steps.len();
+            steps.retain(|s| !(s.run_id == run_id && s.stage_id == stage_id));
+            if steps.len() == before {
+                return Ok(());
+            }
+            inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::to_value(&steps)?)
+        })
     }
 
     /// Pre-checks explicit `reads_stages` before any approval prompt, worktree creation, or
