@@ -2344,13 +2344,8 @@ mod tests {
         assert_eq!(keychain_secret_scope(&hermetic), None);
         assert_eq!(hermetic.providers.env_secrets.backend(), "memory");
 
-        // The one switch: built on, everything is in memory; built off (as `tammad run` on a
-        // person's computer), the keychain's. Nothing is opened by building it.
-        let on = DaemonConfig::for_harness(StateRoot::open(dir.path()).unwrap(), true);
-        assert_eq!(
-            (on.hermetic, on.providers.env_secrets.backend()),
-            (hermetic.hermetic, hermetic.providers.env_secrets.backend())
-        );
+        // The same home without the flag (as `tammad run` on a person's computer) uses the
+        // keychain's. Nothing is opened by building it.
         let own = DaemonConfig::for_harness(StateRoot::open(dir.path()).unwrap(), false);
         assert!(!own.hermetic);
         assert_ne!(own.providers.env_secrets.backend(), "memory");

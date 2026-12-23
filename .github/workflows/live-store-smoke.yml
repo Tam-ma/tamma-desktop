@@ -95,8 +95,10 @@ jobs:
           python -I scripts/test-verify-update-signature.py
           python -I scripts/test-pick-release-tag.py
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: matrix.source == 'build'
+        with:
+          toolchain: stable
 
       - name: Build tammad
         if: matrix.source == 'build'
@@ -143,7 +145,13 @@ jobs:
             echo "::error::Picking the newest release failed; see the line above."
             exit 1
           fi
-          read -r verdict tag <<<"$picked"
+          # Exactly one line: a stray \r (or anything else) is no answer.
+          if [[ ! "$picked" =~ ^(run|skip)\ (v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::The release picker gave no answer."
+            exit 1
+          fi
+          verdict=${BASH_REMATCH[1]}
+          tag=${BASH_REMATCH[2]}
           case "$verdict" in
             run) ;;
             skip)
@@ -152,7 +160,6 @@ jobs:
               mkdir -p smoke-log
               echo "{\"platform\":\"$PLATFORM\",\"source\":\"$SOURCE\",\"status\":\"skipped\",\"release\":\"$tag\"}" > smoke-log/result.json
               exit 0 ;;
-            *) echo "::error::The release picker gave no answer."; exit 1 ;;
           esac
           gh release download "$tag" -R "$GITHUB_REPOSITORY" -D released -p "$BUNDLE" -p "$BUNDLE.sig"
           python -I scripts/verify-update-signature.py --expect-version "$tag" \

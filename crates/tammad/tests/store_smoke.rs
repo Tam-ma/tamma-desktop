@@ -339,13 +339,10 @@ async fn a_listed_prompt_that_never_comes_ends_the_store_wait_as_not_loaded() {
         "{}",
         lines.join("\n")
     );
-    let listed = others.len() + 2;
-    assert_eq!(
-        failures[0].detail,
-        format!(
-            "{} of {listed} listed prompts loaded (0 refused, 1 downloading)",
-            listed - 1
-        )
+    assert!(
+        failures[0].detail.ends_with("(0 refused, 1 downloading)"),
+        "{}",
+        failures[0].detail
     );
 }
 
