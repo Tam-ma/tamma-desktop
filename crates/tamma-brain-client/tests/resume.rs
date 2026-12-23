@@ -1159,7 +1159,11 @@ async fn a_waiting_run_whose_history_the_cell_lost_still_waits_when_the_run_says
         until("the run was asked", || asks() >= before + 2).await;
         let row = status(&svc, &run);
         assert_eq!(row["status"], "awaiting_human", "lite {lite}: {row}");
-        assert_eq!(pending(&svc, &run), std::slice::from_ref(&asked), "lite {lite}");
+        assert_eq!(
+            pending(&svc, &run),
+            std::slice::from_ref(&asked),
+            "lite {lite}"
+        );
         svc.run_respond(respond(&run, &asked, "reject", "user"))
             .await
             .unwrap();
