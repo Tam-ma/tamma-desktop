@@ -9787,6 +9787,45 @@ fn a_refused_orchestrator_change_takes_back_its_change_request() {
     assert_eq!(kept_of(&h, UNDO, &run), None);
 }
 
+/// A refused change beside one the person asked for earlier: only the refused one is taken
+/// out of the run's change list, and the person's stays (with nothing left, the list is gone,
+/// as before the answer).
+#[test]
+fn a_refused_orchestrator_change_leaves_the_persons_earlier_change() {
+    let (h, _model, b, wf, run) = refusing_approval(None);
+    let wait_id = get(&wf, &run)["wait"]["wait_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": wait_id, "choice": "change",
+               "change": "PERSON-CHANGE add a date filter"}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve");
+    let wait_id = r["wait"]["wait_id"].as_str().unwrap().to_owned();
+    let before = kept_of(&h, "requirements.changes", &run);
+    assert!(before
+        .as_ref()
+        .is_some_and(|c| c.to_string().contains("PERSON-CHANGE")));
+    b.offline.store(true, Ordering::SeqCst);
+    wf.requirements_answer_as_orchestrator_with_for_tests(
+        &run,
+        &wait_id,
+        policy::CHOICE_CHANGE,
+        &json!({}),
+        Some("ORC-CHANGE also export credit notes"),
+    )
+    .unwrap();
+    b.offline.store(false, Ordering::SeqCst);
+    wf.requirements_resume(json!({})).unwrap();
+    assert_eq!(get(&wf, &run)["wait"]["person_only"], true);
+    assert_eq!(kept_of(&h, "requirements.changes", &run), before);
+    assert_eq!(kept_of(&h, UNDO, &run), None);
+}
+
 /// H2: what the person did while the refused answer was on its way stays. Fails with an undo
 /// that puts back whole lists (the person's routed message is erased with the answer).
 #[test]

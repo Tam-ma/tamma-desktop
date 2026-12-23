@@ -870,7 +870,12 @@ fn undo_refused_answer(tx: &Connection, run_id: &str, wait_id: &str) -> Result<(
     if !undo.changes.is_empty() {
         let mut all = changes(tx, run_id)?;
         take_out(&mut all, &undo.changes);
-        crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
+        // Nothing left is nothing kept, as before the answer.
+        if all.is_empty() {
+            crate::inputs::forget(tx, CHANGES_SCOPE, run_id)?;
+        } else {
+            crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
+        }
     }
     Ok(())
 }
