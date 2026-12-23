@@ -331,11 +331,11 @@ function healthAccount(v: unknown): string | null {
   return formatAccountDisplayName(str(a, "provider"), str(a, "account")) || str(a, "accountId");
 }
 
-/** A role id in a provider notice, by its name in the person's language when it has one. */
+/** A role id in a provider notice, by its in-sentence name in the person's language when it has one. */
 function healthRole(v: Payload): string | null {
   const role = str(v, "role");
   if (!role) return null;
-  const key = `role.${role}`;
+  const key = `roleInline.${role}`;
   return key in en ? i18n.t(key as MessageKey) : role;
 }
 

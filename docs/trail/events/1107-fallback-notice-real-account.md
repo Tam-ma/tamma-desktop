@@ -32,7 +32,7 @@ In benchmark run s1 (orch-claude-opus), the chat said "kimi-code needs sign-in; 
 - A switch the person picked (`FAILOVER_SWITCHED` kind `manual`) is not news, even off an account with an issue.
 - A move ahead of a limit or after errors can stay on one account, at another model: `FAILOVER_SWITCHED` now carries `fromModel` and `chainId`, and the notice names both models.
 - A restart replays every notice told, oldest first, with each move's ranking and reset time. The last state per account alone loses the moves of every other ranking.
-- Role ids in the Desktop's text go through the `role.<id>` names, so Arabic reads "المراجع", not "reviewer".
+- Role ids in the Desktop's text go through `roleInline.<id>`, so Arabic reads "المراجع", not "reviewer". The `role.<id>` names are capitalised headings ("Planner"): inside a sentence they read wrong, and lowercasing in code would break other languages.
 
 ## Keep doing
 - Put an account in a chat message only when an event says work actually ran there, and take the model and role from that event.
