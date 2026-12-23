@@ -600,7 +600,7 @@ fn the_chat_of_a_project_outside_git_resumes_its_session_in_a_folder_of_its_own(
         "the second turn resumes the first one's session"
     );
     // Both ran in the same private folder of the chat's own, not one made per attempt.
-    let folder = tamma_core::paths::canonicalize(&state.join("orc-chat").join("proj")).unwrap();
+    let folder = tamma_core::paths::canonicalize(state.join("orc-chat").join("proj")).unwrap();
     assert!(turns.iter().all(|(_, cwd)| cwd.as_ref() == Some(&folder)));
     #[cfg(unix)]
     {
