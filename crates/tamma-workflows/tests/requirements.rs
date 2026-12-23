@@ -8027,8 +8027,31 @@ fn a_claim_written_with_a_failed_tool_call_never_reaches_the_chat() {
     // The Orchestrator learns that the person never saw it.
     let calls = h.chat.calls();
     assert!(
-        calls.last().unwrap().prompt.contains("was not shown to the person"),
+        calls
+            .last()
+            .unwrap()
+            .prompt
+            .contains("was not shown to the person"),
         "the next round is told the text was withheld"
+    );
+
+    // A last reply that says nothing still leaves the person words for what happened.
+    tamma_says(
+        &h,
+        "Approved.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "approve"}),
+        }],
+    );
+    tamma_says(&h, "", vec![]);
+    let res = person_says(&wf, "Approve it then");
+    assert_eq!(res["tool_results"][0]["status"], "failed", "{res}");
+    let texts = orc_chat_texts(&h);
+    assert!(!texts.iter().any(|t| t == "Approved."), "{texts:?}");
+    assert!(
+        texts.last().unwrap().contains("did not complete"),
+        "{texts:?}"
     );
 
     // Text with calls that all completed is shown, before the final answer.

@@ -4426,10 +4426,11 @@ impl Workflows {
         let mut answered: Option<tamma_providers::hub::ModelPin> = None;
         let mut tokens = 0_u64;
         let mut emitted_step_text = false;
+        let mut withheld = false;
         let mut rounds = 0;
         let mut actions = 0;
         let mut lookups = 0;
-        let (reply_text, failure, quota) = loop {
+        let (mut reply_text, failure, quota) = loop {
             let reply = match self.cfg.ports.chat.reply(&req) {
                 Ok(reply) => reply,
                 // Out of usage: the real reason and reset time, and the account the person
@@ -4616,6 +4617,7 @@ impl Workflows {
                     self.record_step_text(&project, &orc_id, &message_id, command_id, text)?;
                     emitted_step_text = true;
                 } else {
+                    withheld = true;
                     req.prompt.push_str("Your text above was not shown to the person, because a tool call in that reply did not complete. Tell them what really happened.\n");
                 }
             }
@@ -4630,6 +4632,12 @@ impl Workflows {
         };
         // Keys this turn used alone are dropped from the provider's routes now.
         drop(forget);
+        // Withheld text never leaves the person without words: when the last reply says
+        // nothing, the chat says that an action did not complete (each failed call also shows
+        // as its own "could not complete" row).
+        if withheld && failure.is_none() && reply_text.trim().is_empty() {
+            reply_text = WITHHELD_REPLY.to_owned();
+        }
         let not_started = NotStarted::of(&tool_results, work_request, &reply_text);
         let now = self.now();
         self.tx(|tx| {
@@ -4900,6 +4908,9 @@ impl Workflows {
         out
     }
 }
+
+/// The reply when text was withheld for a failed call and the last reply said nothing.
+const WITHHELD_REPLY: &str = "One of my actions did not complete, so it was not done.";
 
 /// Whether a turn asked the person something in chat (`chat.ask`) that is still open.
 fn asked_in_chat(out: &Value) -> bool {
