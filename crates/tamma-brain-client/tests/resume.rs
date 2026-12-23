@@ -976,3 +976,33 @@ async fn a_run_whose_history_the_cell_lost_is_not_redone_but_escalated() {
     assert_eq!(mock.count("/v1/workflows/start"), 1, "no fresh run");
     svc.shutdown(Duration::from_secs(1)).await;
 }
+
+/// The events of a run the cell refused cannot be read (the gateway's `502
+/// CELL.UPSTREAM_ERROR` for a cell's `events_unreadable`): that is no "not ended", which
+/// would start the work afresh. The run waits to be asked again, and then ends as the cell
+/// ended it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_events_at_the_restart_leave_the_run_to_try_again_never_afresh() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = stopped_at_question(dir.path(), &mock).await;
+    mock.expire_run(&run);
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    mock.inject("/v1/workflows/events", 502, ErrorCode::CellUpstreamError);
+    let tried = Arc::new(Counting::default());
+    assert_eq!(
+        svc.resume_run(&run, tried.clone()).await.unwrap(),
+        ResumeOutcome::Retry
+    );
+    assert_eq!(status(&svc, &run)["status"], "interrupted");
+    assert_eq!(tried.resumed.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.count("/v1/workflows/start"), 1, "no fresh run");
+    assert_eq!(
+        svc.resume_run(&run, Arc::new(Counting::default()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Ended(HaltCode::RunExpired),
+        "asked again, it ends as the cell ended it"
+    );
+    svc.shutdown(Duration::from_secs(1)).await;
+}
