@@ -64,6 +64,11 @@ impl Scripted {
         self.reads.lock().unwrap().get(stage).copied().unwrap_or(0)
     }
 
+    /// The stage of every turn, in order (never the briefs).
+    fn stages(&self) -> Vec<String> {
+        self.turns().into_iter().map(|(stage, _)| stage).collect()
+    }
+
     fn turns(&self) -> Vec<(String, String)> {
         self.turns.lock().unwrap().clone()
     }
@@ -235,8 +240,11 @@ async fn a_seats_for_each_or_local_step_with_engine_8_refuses_before_any_call() 
     for (case, extra) in cases {
         let exec = Scripted::replying(&[]);
         exec.save("find", "[\"a\", \"b\"]");
-        let (result, receipts) =
-            run(vec![CatalogStage::Step(Box::new(step("odd", extra)))], exec.clone()).await;
+        let (result, receipts) = run(
+            vec![CatalogStage::Step(Box::new(step("odd", extra)))],
+            exec.clone(),
+        )
+        .await;
         assert_eq!(*exec.calls.lock().unwrap(), 0, "{case}: no call ran");
         assert_eq!(receipts.len(), 1, "{case}: {receipts:?}");
         assert_eq!(receipts[0]["status"], "blocked", "{case}: {receipts:?}");
@@ -269,10 +277,21 @@ async fn a_match_step_fills_its_brief_from_the_exact_bytes_it_hashed() {
     let exec = Scripted::replying(&[json!({"kind": "bug"}), json!({"done": true})]);
     let (result, receipts) = run(fill_flow(), exec.clone()).await;
     assert_eq!(result["status"], "completed", "{result}");
-    assert_eq!(receipts[1]["hashes"], json!({"proposal": sha256(&approved)}));
+    assert_eq!(
+        receipts[1]["hashes"],
+        json!({"proposal": sha256(&approved)})
+    );
     let turns = exec.turns();
-    assert_eq!(turns[1], ("apply".into(), "Apply the bug change.".into()));
-    assert_eq!(exec.reads_of("draft"), 2, "one read for the lock, one for the match");
+    assert_eq!(turns[1].0, "apply");
+    assert!(
+        turns[1].1 == "Apply the bug change.",
+        "apply's brief is filled with the approved value"
+    );
+    assert_eq!(
+        exec.reads_of("draft"),
+        2,
+        "one read for the lock, one for the match"
+    );
 
     // The output changes between reads: the lock reads the approved text, the next read the
     // changed text, a later one the approved text again. `apply` must never run on the
@@ -284,9 +303,10 @@ async fn a_match_step_fills_its_brief_from_the_exact_bytes_it_hashed() {
     );
     let (result, receipts) = run(fill_flow(), exec.clone()).await;
     assert!(
-        exec.turns().iter().all(|(_, brief)| !brief.contains("feature")),
-        "the step never runs on values that were not approved: {:?}",
         exec.turns()
+            .iter()
+            .all(|(_, brief)| !brief.contains("feature")),
+        "the step never runs on values that were not approved"
     );
     assert_eq!(exec.turns().len(), 1, "apply never ran");
     assert_eq!(result["status"], "escalated", "{result}");
@@ -325,7 +345,7 @@ async fn a_repair_turn_on_a_match_step_rechecks_the_hash_first() {
         exec.turns().len(),
         2,
         "no repair turn on changed content: {:?}",
-        exec.turns()
+        exec.stages()
     );
     assert_ne!(
         receipts[1]["hashes"],
@@ -358,7 +378,12 @@ async fn a_step_gets_one_repair_turn_in_all_and_any_invalid_report_spoils_it() {
     // The first turn uses the step's one repair; the second turn's bad reply gets none.
     let exec = Scripted::replying(&[bad.clone(), good.clone(), bad.clone(), good.clone()]);
     let (result, receipts) = run(two_turns(), exec.clone()).await;
-    assert_eq!(exec.turns().len(), 3, "one repair for the step: {:?}", exec.turns());
+    assert_eq!(
+        exec.turns().len(),
+        3,
+        "one repair for the step: {:?}",
+        exec.stages()
+    );
     assert_eq!(result["status"], "escalated", "{result}");
     assert!(result.to_string().contains("output_invalid"), "{result}");
     assert!(receipts[0].get("report").is_none(), "{receipts:?}");

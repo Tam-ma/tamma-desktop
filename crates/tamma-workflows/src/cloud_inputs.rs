@@ -862,26 +862,40 @@ mod plan_binding_tests {
     #[test]
     fn a_hash_lock_is_kept_per_run_and_name_and_a_later_lock_replaces_it() {
         let (_dir, w, wf) = test_workflows();
-        assert_eq!(w.hash_lock(&wf.workflow_id, "run-1", "proposal").unwrap(), None);
+        assert_eq!(
+            w.hash_lock(&wf.workflow_id, "run-1", "proposal").unwrap(),
+            None
+        );
         w.keep_hash_lock(&wf, "run-1", "proposal", "draft").unwrap();
         w.keep_hash_lock(&wf, "run-2", "proposal", "other").unwrap();
-        w.keep_hash_lock(&wf, "run-1", "proposal", "redraft").unwrap();
+        w.keep_hash_lock(&wf, "run-1", "proposal", "redraft")
+            .unwrap();
         assert_eq!(
-            w.hash_lock(&wf.workflow_id, "run-1", "proposal").unwrap().as_deref(),
+            w.hash_lock(&wf.workflow_id, "run-1", "proposal")
+                .unwrap()
+                .as_deref(),
             Some("redraft")
         );
         assert_eq!(
-            w.hash_lock(&wf.workflow_id, "run-2", "proposal").unwrap().as_deref(),
+            w.hash_lock(&wf.workflow_id, "run-2", "proposal")
+                .unwrap()
+                .as_deref(),
             Some("other")
         );
         assert_eq!(w.hash_lock(&wf.workflow_id, "run-1", "plan").unwrap(), None);
         // The newest locks are kept.
         for n in 0..MAX_HASH_LOCKS {
-            w.keep_hash_lock(&wf, "run-3", &format!("h{n}"), "s").unwrap();
+            w.keep_hash_lock(&wf, "run-3", &format!("h{n}"), "s")
+                .unwrap();
         }
-        assert_eq!(w.hash_lock(&wf.workflow_id, "run-1", "proposal").unwrap(), None);
         assert_eq!(
-            w.hash_lock(&wf.workflow_id, "run-3", "h0").unwrap().as_deref(),
+            w.hash_lock(&wf.workflow_id, "run-1", "proposal").unwrap(),
+            None
+        );
+        assert_eq!(
+            w.hash_lock(&wf.workflow_id, "run-3", "h0")
+                .unwrap()
+                .as_deref(),
             Some("s")
         );
     }

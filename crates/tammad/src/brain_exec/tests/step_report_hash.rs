@@ -223,8 +223,14 @@ async fn a_step_reports_declared_values_locks_its_saved_output_and_the_gate_and_
     }
     // The repair turn names each problem.
     let repair = &turns[1].input;
-    assert!(repair.contains("\"files\" is missing"), "{repair}");
-    assert!(repair.contains("\"kind\" must be one of"), "{repair}");
+    assert!(
+        repair.contains("\"files\" is missing"),
+        "the repair turn names the missing field"
+    );
+    assert!(
+        repair.contains("\"kind\" must be one of"),
+        "the repair turn names the undeclared value"
+    );
     assert!(turns[2].input.contains("## apply"));
 }
 
@@ -308,13 +314,13 @@ async fn a_report_still_wrong_after_its_repair_turn_is_output_invalid() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gate_whose_evidence_already_differs_from_its_bound_hash_refuses_approval() {
     let w = world().await;
-    // `draft` locks, then `review` (no hash) runs; while it runs, `draft`'s saved output changes,
+    // `draft` locks, then `notes` (no hash) runs; while it runs, `draft`'s saved output changes,
     // so the gate opens on evidence that no longer hashes to `binds.sha256`.
     w.mock.set_catalog_flow(
         FLOW,
         vec![
             draft(),
-            CatalogStage::Step(Box::new(step("review", Role::Reviewer, None, None))),
+            CatalogStage::Step(Box::new(step("notes", Role::Planner, None, None))),
             confirm(),
             apply(),
         ],
@@ -328,9 +334,16 @@ async fn a_gate_whose_evidence_already_differs_from_its_bound_hash_refuses_appro
     let rewrite = row.clone();
     w.account.next_turn_from(move |req| {
         let run_id = req.workflow_id.strip_prefix("brain-").unwrap();
-        wf.keep_cloud_output(&rewrite, run_id, "planner", "draft", 1, "changed before the gate")
-            .unwrap();
-        reply("Looks fine.".into())
+        wf.keep_cloud_output(
+            &rewrite,
+            run_id,
+            "planner",
+            "draft",
+            1,
+            "changed before the gate",
+        )
+        .unwrap();
+        reply("Noted the plan.".into())
     });
 
     let run = w.svc.run_from_chat(start_params(), exec);
@@ -351,14 +364,17 @@ async fn a_gate_whose_evidence_already_differs_from_its_bound_hash_refuses_appro
                 .unwrap(),
             )
             .await;
-        assert!(refused.is_err(), "approval of mismatched evidence: {refused:?}");
+        assert!(
+            refused.is_err(),
+            "approval of mismatched evidence: {refused:?}"
+        );
     };
     let (result, ()) = tokio::join!(run, gate);
     let result = result.unwrap();
     assert_ne!(result["status"], "completed", "{result}");
     let receipts = w.mock.receipts();
     assert_eq!(receipts.len(), 2, "apply never ran: {receipts:?}");
-    assert_eq!(w.account.requests().len(), 2, "draft and review only");
+    assert_eq!(w.account.requests().len(), 2, "draft and notes only");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -368,7 +384,7 @@ async fn a_gate_whose_evidence_already_differs_takes_a_change_request() {
         FLOW,
         vec![
             draft(),
-            CatalogStage::Step(Box::new(step("review", Role::Reviewer, None, None))),
+            CatalogStage::Step(Box::new(step("notes", Role::Planner, None, None))),
             confirm(),
             apply(),
         ],
@@ -380,9 +396,16 @@ async fn a_gate_whose_evidence_already_differs_takes_a_change_request() {
     let wf = w.wf.clone();
     w.account.next_turn_from(move |req| {
         let run_id = req.workflow_id.strip_prefix("brain-").unwrap();
-        wf.keep_cloud_output(&row, run_id, "planner", "draft", 1, "changed before the gate")
-            .unwrap();
-        reply("Looks fine.".into())
+        wf.keep_cloud_output(
+            &row,
+            run_id,
+            "planner",
+            "draft",
+            1,
+            "changed before the gate",
+        )
+        .unwrap();
+        reply("Noted the plan.".into())
     });
     let run = w.svc.run_from_chat(start_params(), exec);
     let gate = async {
@@ -443,7 +466,8 @@ async fn approve_after_a_restart(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lock_outlives_its_driver_and_a_new_driver_runs_the_matching_step() {
     let w = world().await;
-    let (outcome, receipts, drafted) = approve_after_a_restart(&w, "acme/ledger#26", |_, _| {}).await;
+    let (outcome, receipts, drafted) =
+        approve_after_a_restart(&w, "acme/ledger#26", |_, _| {}).await;
     assert_eq!(outcome.status(), "completed", "{outcome:?} {receipts:?}");
     assert_eq!(receipts.len(), 2, "{receipts:?}");
     assert_eq!(receipts[1]["status"], "succeeded", "{receipts:?}");
@@ -462,8 +486,15 @@ async fn a_lock_outlives_its_driver_and_changed_output_still_fires_hash_changed(
     let w = world().await;
     let wf = w.wf.clone();
     let (outcome, receipts, _) = approve_after_a_restart(&w, "acme/ledger#27", |run_id, row| {
-        wf.keep_cloud_output(row, run_id, "planner", "draft", 1, "changed while it waited")
-            .unwrap();
+        wf.keep_cloud_output(
+            row,
+            run_id,
+            "planner",
+            "draft",
+            1,
+            "changed while it waited",
+        )
+        .unwrap();
     })
     .await;
     assert_eq!(outcome.status(), "escalated", "{outcome:?} {receipts:?}");

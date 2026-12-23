@@ -52,7 +52,7 @@ use crate::triage::{
 };
 
 mod engine8;
-use engine8::{report_from_reply, Engine8, HashLocks};
+use engine8::Engine8;
 
 /// Everything an executor may read while running one step. Borrowed: it cannot outlive the
 /// step, so directive content cannot be retained by an executor through this view.
@@ -732,14 +732,18 @@ fn is_plan_rejection_choice(choice: &str) -> bool {
 /// Fills `directive.brief_fill` and every `ExactCall::TrackerAction { params: Some(_) }` in
 /// `calls` locally on-device before any call executes. Shared by `execute_step` and
 /// `execute_for_each_step`.
+///
+/// `snapshot` is a stage's saved output already read (an engine 8 `match` step's locked output,
+/// exactly as it was hashed): the fill uses those bytes and never reads that stage again.
 fn fill_step_brief_and_params(
     exec: &dyn ExactCallExecutor,
     run_id: &str,
     run_inputs: &BTreeMap<String, ReportValue>,
     directive: &mut StepDirective,
     calls: &mut [ExactCall],
+    snapshot: Option<(String, LocalStageOutput)>,
 ) -> Result<(), &'static str> {
-    let mut stage_cache: HashMap<String, LocalStageOutput> = HashMap::new();
+    let mut stage_cache: HashMap<String, LocalStageOutput> = snapshot.into_iter().collect();
     let mut lookup_stage = |stage: &str| -> LocalStageOutput {
         stage_cache
             .entry(stage.to_owned())
@@ -1311,9 +1315,6 @@ pub struct RemoteRunDriver {
     event_poll: Duration,
     /// Per-run start inputs kept in RAM for Engine 9 local `{input.<name>}` template filling.
     run_inputs: Arc<Mutex<HashMap<String, BTreeMap<String, ReportValue>>>>,
-    /// Engine 8: which stage locked each hash, by `(run_id, hash name)`. The hash itself is
-    /// recomputed from that stage's saved output whenever it is needed.
-    hash_locks: HashLocks,
 }
 
 impl std::fmt::Debug for RemoteRunDriver {
@@ -1340,7 +1341,6 @@ impl RemoteRunDriver {
             waits: HumanWaits::default(),
             event_poll: DEFAULT_EVENT_POLL,
             run_inputs: Arc::new(Mutex::new(HashMap::new())),
-            hash_locks: Arc::default(),
         }
     }
 
@@ -1843,6 +1843,9 @@ impl RemoteRunDriver {
         directive: StepDirective,
         for_each_history: &mut HashMap<String, ForEachStageHistory>,
     ) -> BrainResult<(StepReceipt, bool, bool)> {
+        if let Some(refused) = Engine8::unsupported(&directive) {
+            return Ok((refused, false, false));
+        }
         if !directive.seats.is_empty() || directive.pass.is_some() {
             return self
                 .execute_seats_step(run_id, depth, is_triage, directive)
@@ -1858,7 +1861,6 @@ impl RemoteRunDriver {
         let run_id = run_id.to_owned();
         let workflow_id = workflow_id.to_owned();
         let run_inputs = self.inputs_for(&run_id);
-        let hash_locks = self.hash_locks.clone();
         let task = tokio::task::spawn_blocking(move || {
             let mut directive = directive;
             let stage_id = directive.stage_id.clone();
@@ -1891,15 +1893,23 @@ impl RemoteRunDriver {
                     .collect()
             };
 
+            // Engine 8: the step's report contract and hash rule, from the directive. A `match`
+            // reads and hashes its locked output once, here, before anything fills from it.
+            let mut engine8 = match Engine8::before(exec.as_ref(), &run_id, &directive) {
+                Ok(e) => e,
+                Err(receipt) => return (*receipt, false, false, cancel.is_cancelled(), false),
+            };
+
             // Engine 9: fill `brief_fill` and any `tracker_action.params` `{"fill": ...}`
             // templates locally BEFORE executing any call. Filled text stays in RAM and never
-            // crosses back to Brain.
+            // crosses back to Brain. A `match` step fills from the exact bytes it hashed.
             if let Err(reason) = fill_step_brief_and_params(
                 exec.as_ref(),
                 &run_id,
                 &run_inputs,
                 &mut directive,
                 &mut calls,
+                engine8.take_snapshot(),
             ) {
                 return (
                     empty_failed_receipt(Some(reason.into()), None),
@@ -1910,15 +1920,9 @@ impl RemoteRunDriver {
                 );
             }
 
-            // Engine 8: the step's report contract and hash rule, from the directive.
-            let engine8 = match Engine8::before(exec.as_ref(), &run_id, &directive, &hash_locks) {
-                Ok(e) => e,
-                Err(receipt) => return (*receipt, false, false, cancel.is_cancelled(), false),
-            };
             if let Some(format) = engine8.reply_format(&directive) {
                 directive.compiled_brief.push_str(&format);
             }
-            let mut report_fits = None;
 
             let main_end = calls.len() - raw_after_calls;
             let ctx = StepContext {
@@ -1936,11 +1940,9 @@ impl RemoteRunDriver {
                     break;
                 }
                 let o = exec.execute(&ctx, call);
-                let o = match (&engine8.contract, call) {
-                    (Some(contract), ExactCall::ProviderTurn { .. }) => {
-                        let (o, fits) = report_from_reply(exec.as_ref(), &ctx, call, contract, o);
-                        report_fits = Some(fits);
-                        o
+                let o = match call {
+                    ExactCall::ProviderTurn { .. } => {
+                        engine8.report_from_reply(exec.as_ref(), &ctx, call, o)
                     }
                     _ => o,
                 };
@@ -2093,14 +2095,7 @@ impl RemoteRunDriver {
                     crate::protocol::ReportValue::Text("no-remote".to_owned()),
                 );
             }
-            engine8.after(
-                &mut receipt,
-                exec.as_ref(),
-                &run_id,
-                &stage_id,
-                report_fits,
-                &hash_locks,
-            );
+            engine8.after(&mut receipt, exec.as_ref(), &run_id, &stage_id);
             (
                 receipt,
                 unsupported,
@@ -2174,6 +2169,7 @@ impl RemoteRunDriver {
                 &run_inputs,
                 &mut directive,
                 &mut template_calls,
+                None,
             ) {
                 return (
                     empty_failed_receipt(Some(reason.into()), None),
@@ -2373,6 +2369,7 @@ impl RemoteRunDriver {
                 &run_inputs,
                 &mut directive,
                 &mut calls,
+                None,
             ) {
                 return (
                     empty_failed_receipt(Some(reason.into()), None),
@@ -2899,11 +2896,7 @@ impl RemoteRunDriver {
         // exactly what was hashed; the evidence is checked against `binds.sha256` below.
         if wait.evidence_stage_id.is_none() {
             if let Some(crate::protocol::WaitBinds::Structured { name, .. }) = &wait.binds {
-                wait.evidence_stage_id = self
-                    .hash_locks
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&(run_id.to_owned(), name.clone())).cloned());
+                wait.evidence_stage_id = self.exec.hash_lock(run_id, name);
             }
         }
         let evidence = self.exec.wait_plan_evidence(run_id, &wait);
