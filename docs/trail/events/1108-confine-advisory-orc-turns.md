@@ -54,7 +54,13 @@ folder. `ctx.cwd.is_some()` was standing in for "has a project folder" in pre-ap
 setting-source choices, so one flag (`DriverContext::own_folder`) now carries that meaning.
 "Names no folder" is not the same as "advisory": a delegated thread in `scratch` mode
 (`tamma-threads`, `tree.rs`) also sends `cwd: None`, and it is a conversation that resumes. Many
-hub tests also left `cwd` out of work turns that resume; those now name a folder.
+hub tests also left `cwd` out of work turns that resume; those now name a folder. A `scratch`
+thread now works in a folder of its own, `<threads root>/scratch/<thread>` (`0700`), the same one
+every turn: its folder and its scratch folder, so the hub confines it and it resumes there. Its
+teardown already removed that path. A folder that cannot be made fails the thread
+(`THREAD.WORKSPACE_UNAVAILABLE`). An `orch` thread with no worktree path never runs a turn
+(`tree.rs` waits for its worktree), so it needs no folder. Thread turns in other modes still name
+no scratch folder, so the hub doesn't confine them; that predates this change.
 
 ## Keep doing
 
@@ -67,9 +73,8 @@ it was handed.
 Write roots on Linux (bwrap / Landlock) are not implemented; until they are, a Linux run with
 TAMMA_SANDBOX_WRITE_ROOTS set refuses every Claude Code turn (TAM-144).
 
-A `scratch` delegated thread now runs each turn in a new folder and no longer resumes its
-session; the proposed fix is a stable per-thread folder (`<threads root>/scratch/<thread>`, which
-the thread's teardown already removes), passed as its `cwd`. Whether Claude Code's `~/.claude.json`
-gains a `projects` entry per turn folder is to be counted on a live run with a throwaway
-`CLAUDE_CONFIG_DIR`. The Agent SDK transport keeps its transcript (its bridge rejects unknown start
-fields, so it is not sent the no-persistence flag).
+Whether Claude Code's `~/.claude.json` gains a `projects` entry per turn folder is to be counted
+on a live run with a throwaway `CLAUDE_CONFIG_DIR`.
+
+The Agent SDK transport still keeps a transcript for folderless turns: its bridge rejects unknown
+start fields, so it isn't sent the no-persistence flag (TAM-150).

@@ -207,6 +207,95 @@ fn cancel_keeps_a_checkout_with_an_unverifiable_nested_repository_and_names_it()
     assert!(nested.join(".git").exists());
 }
 
+/// A `scratch` thread names no project folder, but it is a conversation, not an advisory turn:
+/// it works in a folder of its own, `<threads root>/scratch/<thread>` (`0700`), the same one
+/// every turn, so its second turn resumes the first one's session there. Ending the thread
+/// removes the folder.
+#[test]
+fn a_scratch_thread_resumes_in_its_own_folder_and_ending_it_removes_the_folder() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, false);
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "planner", "task": "Plan the migration"}),
+    );
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    assert_eq!(d["thread"]["workspace_mode"], "scratch");
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": child, "text": "Then estimate effort"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+
+    let account = fx.factory.account("claude-work");
+    let reqs = account.requests();
+    assert_eq!(reqs.len(), 2, "brief then the queued follow-up");
+    let folder =
+        tamma_core::paths::canonicalize(fx.home.join("threads").join("scratch").join(&child))
+            .expect("the thread's own folder is there");
+    assert_eq!(
+        account.cwd_seen(),
+        vec![Some(folder.clone()), Some(folder.clone())],
+        "both turns run in the thread's own folder"
+    );
+    assert_eq!(
+        reqs[0].native_thread_id, None,
+        "the first turn starts a session"
+    );
+    assert!(
+        reqs[1].native_thread_id.is_some(),
+        "the second turn resumes the first one's session"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+    assert_eq!(state(&t, &child), "completed");
+
+    let c = ok(&t, "thread.cancel", json!({"thread_id": child}));
+    assert_eq!(c["outcomes"][0]["outcome"], "removed", "{c}");
+    assert!(!folder.exists(), "ending the thread removes its folder");
+}
+
+/// A `scratch` thread whose folder cannot be made (here `scratch` is a link out of the threads
+/// folder) does not run the turn anywhere else: the thread fails with
+/// `THREAD.WORKSPACE_UNAVAILABLE`, no account is asked, and nothing is made behind the link.
+#[cfg(unix)]
+#[test]
+fn a_scratch_thread_whose_folder_cannot_be_made_runs_no_turn() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let elsewhere = fx.base.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, fx.home.join("threads").join("scratch")).unwrap();
+    let parent = root(&fx, &t, false);
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "planner", "task": "Plan the migration"}),
+    );
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    assert_eq!(d["thread"]["workspace_mode"], "scratch");
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+
+    assert!(
+        fx.factory.account("claude-work").requests().is_empty(),
+        "no turn ran"
+    );
+    let got = get(&t, &child);
+    assert_eq!(got["thread"]["work_state"], "failed", "{got}");
+    assert_eq!(
+        got["thread"]["last_error_code"], "THREAD.WORKSPACE_UNAVAILABLE",
+        "{got}"
+    );
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
 #[test]
 fn steer_mirrors_silently_and_queue_is_durable_fifo() {
     let fx = Fx::new();

@@ -22,6 +22,9 @@ pub struct TurnRequest {
     /// can run (an empty model means any of that account's). Never saved by the hub.
     pub start_at: Option<(String, String)>,
     pub cwd: Option<std::path::PathBuf>,
+    /// The turn's private temp folder, when it has one: a `scratch` thread's own folder, which
+    /// is also its `cwd`, so the hub confines the turn there like any other folder turn.
+    pub scratch_dir: Option<std::path::PathBuf>,
     pub role: String,
     /// The workflow run this thread belongs to, for usage totals.
     pub run_id: Option<String>,
@@ -215,6 +218,7 @@ impl ProviderPort for HubProviders {
         // Built only from values of the fields' own types; omitted fields have defaults.
         .expect("a turn spec built from typed fields deserializes");
         spec.cwd = req.cwd.clone();
+        spec.approval_policy.scratch_dir = req.scratch_dir.clone();
         spec.start_at =
             req.start_at
                 .as_ref()
