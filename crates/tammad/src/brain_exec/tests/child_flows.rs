@@ -683,7 +683,8 @@ async fn each_for_each_child_gets_its_entry_fenced_in_every_model_step() {
         ],
     );
 
-    let result = run(&w, w.plain_executor(w.work())).await;
+    let row = w.work();
+    let result = run(&w, w.plain_executor(row.clone())).await;
     assert_eq!(result["status"], "completed", "{result}");
     let briefs = briefs.lock().unwrap().clone();
     let order: Vec<&str> = briefs.iter().map(|(s, _)| s.as_str()).collect();
@@ -730,7 +731,7 @@ async fn each_for_each_child_gets_its_entry_fenced_in_every_model_step() {
     let children = w.mock.child_runs(parent);
     assert_eq!(children.len(), 4, "{children:?}");
     w.restart_brain().await;
-    let exec = w.plain_executor(w.work());
+    let exec = w.plain_executor(row);
     let seen: Briefs = Arc::default();
     script_answers(&w, &seen, &["again"]);
     let step = directive_for(2, "part2", Role::Researcher, &["read"], &["part1"]);
@@ -833,14 +834,19 @@ async fn a_child_whose_last_step_failed_makes_its_stage_fail() {
     w.mock.set_playbook_directives(
         PARENT,
         vec![
-            directive_for(1, "parts", Role::Researcher, &[], &[]),
-            directive_for(2, "report", Role::Researcher, &["read"], &["parts"]),
+            directive_for(1, "gather", Role::Researcher, &["read"], &[]),
+            directive_for(2, "parts", Role::Researcher, &[], &[]),
+            directive_for(3, "report", Role::Researcher, &["read"], &["parts"]),
         ],
     );
     w.mock.set_flow_child(PARENT, "parts", part("part1", false));
     let briefs: Briefs = Arc::default();
     let failed = json!({"status": "failed", "summary": "could not read the made-up file"});
-    script_answers(&w, &briefs, &[failed.to_string().as_str(), "done"]);
+    script_answers(
+        &w,
+        &briefs,
+        &["gathered", failed.to_string().as_str(), "done"],
+    );
 
     let _ = run(&w, w.plain_executor(w.work())).await;
     let fan_in: Vec<serde_json::Value> = w
