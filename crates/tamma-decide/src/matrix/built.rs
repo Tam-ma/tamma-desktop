@@ -60,7 +60,11 @@ pub(crate) fn built_in_this_run(
     let mut parts = path.components();
     let first = parts.next().and_then(|c| c.as_os_str().to_str());
     let in_build_dir = first.is_some_and(|f| BUILD_DIRS.contains(&f)) && parts.next().is_some();
-    if !in_build_dir && rel != "a.out" {
+    // A dependency's program installed during the run (`build/node_modules/esbuild/bin/esbuild`)
+    // is not one the project built.
+    if !in_build_dir && rel != "a.out"
+        || super::CommandMap::builtin_ref().in_dependency_folder(path)
+    {
         return false;
     }
     let full = cwd.join(path);

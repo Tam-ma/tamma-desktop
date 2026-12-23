@@ -403,6 +403,11 @@ pub struct CommandMapSpec {
     /// matched in any case: the launcher is the same program.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launcher_suffixes: Vec<String>,
+    /// Folders dependencies are installed into (`node_modules`, `vendor/bundle`), matched as
+    /// whole path segments anywhere in a path, in any case: a script in one is never read by
+    /// its body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_folders: Vec<String>,
     /// Programs run by a path that are the project's own wrapper of a listed tool, read by
     /// their own forms (`./gradlew`), never as a program file the rules cannot read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -505,6 +510,8 @@ struct RawCommandMapPayload {
     #[serde(default)]
     launcher_suffixes: Vec<String>,
     #[serde(default)]
+    dependency_folders: Vec<String>,
+    #[serde(default)]
     project_wrappers: Vec<String>,
     #[serde(default)]
     forms: Vec<serde_json::Value>,
@@ -570,6 +577,8 @@ pub struct CommandMap {
     launchers: Vec<LauncherSpec>,
     /// [`CommandMapSpec::launcher_suffixes`], in lower case.
     launcher_suffixes: Vec<String>,
+    /// [`CommandMapSpec::dependency_folders`], each split into its lower-case segments.
+    dependency_folders: Vec<Vec<String>>,
     /// [`CommandMapSpec::project_wrappers`].
     project_wrappers: Vec<String>,
     dropped_forms: Vec<DroppedForm>,
@@ -2413,6 +2422,7 @@ impl CommandMap {
             output_flags: Vec::new(),
             launchers: Vec::new(),
             launcher_suffixes: Vec::new(),
+            dependency_folders: Vec::new(),
             project_wrappers: Vec::new(),
             dropped_forms: Vec::new(),
         }
@@ -2584,6 +2594,16 @@ impl CommandMap {
                 .launcher_suffixes
                 .iter()
                 .map(|s| s.to_ascii_lowercase())
+                .collect(),
+            dependency_folders: raw
+                .dependency_folders
+                .iter()
+                .map(|f| {
+                    f.split('/')
+                        .filter(|seg| !seg.is_empty())
+                        .map(str::to_ascii_lowercase)
+                        .collect()
+                })
                 .collect(),
             project_wrappers: raw.project_wrappers,
             dropped_forms,
@@ -2790,6 +2810,23 @@ impl CommandMap {
     /// [`CommandMapSpec::project_wrappers`] (`./gradlew`).
     pub fn is_project_wrapper(&self, argv0: &str) -> bool {
         self.project_wrappers.iter().any(|w| w == argv0)
+    }
+
+    /// Whether `path` passes through one of the map's [`CommandMapSpec::dependency_folders`]
+    /// (`node_modules/.bin/vitest`, `packages/a/node_modules/x/run.sh`,
+    /// `vendor/bundle/ruby/bin/rake`), compared segment by segment in any case.
+    pub fn in_dependency_folder(&self, path: &std::path::Path) -> bool {
+        let segs: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(n) => Some(n.to_string_lossy().to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        self.dependency_folders
+            .iter()
+            .filter(|f| !f.is_empty())
+            .any(|f| segs.windows(f.len()).any(|w| w == f.as_slice()))
     }
 }
 

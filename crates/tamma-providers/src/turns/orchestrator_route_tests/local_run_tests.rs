@@ -406,7 +406,9 @@ fn everyday_runs_never_ask_at_the_default_dial() {
 #[test]
 fn a_wrapper_script_is_read_with_the_words_it_was_run_with() {
     let cases: [(&str, &str, bool); 8] = [
-        ("#!/bin/sh\nnode \"$@\"\n", "sh x.sh --version", true),
+        // A run of the project's file, never `node --version`: a read is summed at the turn's
+        // end and leaves no audit of its own to read here.
+        ("#!/bin/sh\nnode \"$@\"\n", "sh x.sh tools/build.js", true),
         (
             "#!/bin/sh\nnode \"$@\"\n",
             "sh x.sh -e 0 2>&1 | tail -1",
@@ -513,10 +515,12 @@ fn a_script_run_by_its_path_or_by_a_shell_is_decided_by_its_body() {
 }
 
 /// A script of another language run by its path is judged by its `#!` line: as the program it
-/// is, when that program only runs code (`node_modules/.bin/vitest run` is `vitest run`), or as
-/// its interpreter running it (`scripts/build.py` is `python3 scripts/build.py`). Such a run
-/// does not ask at the default dial; a use of the program its forms do not list still asks, a
-/// reader's name gives no read, and a script linked out of the run is not read at all.
+/// is, when that program only runs code (`bin/rails s` is `rails s`), or as its interpreter
+/// running it (`scripts/build.py` is `python3 scripts/build.py`). Such a run does not ask at the
+/// default dial; a use of the program its forms do not list still asks, a reader's name gives no
+/// read, and a script linked out of the run is not read at all. A dependency's program
+/// (`node_modules/.bin/vitest`, `.venv/bin/pytest`) is never read by its name: only a pin
+/// recorded at install lets it run without a question.
 #[test]
 fn a_script_run_by_its_path_is_judged_by_its_interpreter_line() {
     let files: &[(&str, &str)] = &[
@@ -537,13 +541,10 @@ fn a_script_run_by_its_path_is_judged_by_its_interpreter_line() {
         ("scripts/odd", "#!/tmp/interp\n1\n"),
     ];
     for (i, (command, runs, action)) in [
-        (
-            "node_modules/.bin/vitest run",
-            true,
-            Some("shell.run.local"),
-        ),
+        // A dependency's file, unpinned: whatever its name, the person answers.
+        ("node_modules/.bin/vitest run", false, None),
         ("bin/rails s", true, Some("process.server")),
-        (".venv/bin/pytest -q", true, Some("shell.run.local")),
+        (".venv/bin/pytest -q", false, None),
         ("scripts/build.py --out dist", true, Some("shell.run.local")),
         ("./scripts/build.py", true, Some("shell.run.local")),
         // A reader's name with another interpreter: the interpreter runs it, never a read.
@@ -621,6 +622,68 @@ fn a_script_with_no_command_in_it_is_not_read() {
         let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), "implement", true, &req);
         assert!(!decision.is_allow(), "case {i}: {a}");
         assert_eq!(a["routing"]["to"], "person", "case {i}: {a}");
+    }
+}
+
+/// A dependency's program is never read by its body or its name. A dependency can change outside
+/// the run (an install script, a tampered package), so a harmless body or a test runner's name
+/// says nothing of what runs next: unpinned, the person answers. Each case is a body a read or a
+/// test run would pass for, in a dependency folder however the call reaches it: by its path,
+/// through a shell, deep in a workspace, in another case, through a link, or after a `cd`.
+#[cfg(unix)]
+#[test]
+fn a_dependency_s_program_is_never_read_by_its_body_or_its_name() {
+    let files: &[(&str, &str)] = &[
+        ("node_modules/.bin/echoer", "#!/bin/sh\necho ok\n"),
+        (
+            "node_modules/.bin/vitest",
+            "#!/usr/bin/env node\nimport('../vitest/vitest.mjs')\n",
+        ),
+        (
+            ".venv/bin/pytest",
+            "#!/usr/bin/env python3\nimport pytest\n",
+        ),
+        ("vendor/bundle/ruby/bin/rake", "#!/bin/sh\necho ok\n"),
+        (".yarn/unplugged/x/bin/run.sh", "#!/bin/sh\necho ok\n"),
+        ("packages/a/node_modules/.bin/tool", "#!/bin/sh\necho ok\n"),
+        ("Node_Modules/.bin/tool", "#!/bin/sh\necho ok\n"),
+    ];
+    for (i, command) in [
+        "./node_modules/.bin/echoer",
+        "sh node_modules/.bin/echoer",
+        "bash -e ./node_modules/.bin/echoer",
+        "node_modules/.bin/vitest run",
+        ".venv/bin/pytest -q",
+        "vendor/bundle/ruby/bin/rake",
+        "sh .yarn/unplugged/x/bin/run.sh",
+        "packages/a/node_modules/.bin/tool",
+        "./Node_Modules/.bin/tool",
+        "./tools/echoer",
+        "cd node_modules/.bin && ./echoer",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = Run::new();
+        let judge = FakeJudge::new(LOCAL_RUN);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        for (path, body) in files {
+            let full = run.root_path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, body).unwrap();
+        }
+        std::fs::create_dir_all(run.root_path().join("tools")).unwrap();
+        std::os::unix::fs::symlink(
+            run.root_path().join("node_modules/.bin/echoer"),
+            run.root_path().join("tools/echoer"),
+        )
+        .unwrap();
+        let id = format!("dep-{i}");
+        let req = bash(&id, command);
+        let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), "implement", true, &req);
+        assert!(!decision.is_allow(), "case {i}: {a}");
+        assert_eq!(a["routing"]["to"], "person", "case {i}: {a}");
+        assert_eq!(judge.calls(), 0, "case {i}: the model was asked");
     }
 }
 

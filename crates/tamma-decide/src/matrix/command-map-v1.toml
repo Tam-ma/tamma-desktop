@@ -24,6 +24,11 @@ project_wrappers = ["./gradlew"]
 # A launcher's program file on Windows (`npx.cmd`, `bunx.exe`, `pnpm.ps1`), in any case, is
 # the same launcher.
 launcher_suffixes = [".cmd", ".exe", ".ps1", ".bat"]
+# Folders a package manager installs dependencies into, anywhere in a path, in any case. A
+# script file in one is the dependency's, not the run's own work: it can change outside the
+# run, so its body is never read to decide the call (`./node_modules/.bin/vitest`). Only a
+# pin recorded when the dependency was installed lets it run without a question.
+dependency_folders = ["node_modules", ".venv", "vendor/bundle", ".yarn/cache", ".yarn/unplugged"]
 
 # The flags a build or package tool takes before its subcommand that change only what it
 # prints (`cargo -q test`, `npm --silent test`, `pnpm -s exec vitest run`). None of them

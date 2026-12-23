@@ -11321,6 +11321,54 @@ mod review_pr320_round4 {
             .is_ok());
         assert!(policy.memory_key_of(root, &bash("ls")).is_ok());
     }
+
+    /// A dependency's program in a real folder of the run, with no pin: neither its body (a
+    /// harmless `echo`) nor its name (a test runner's `#!/usr/bin/env node`) lets it run. The
+    /// shell reader once read such a body as the call, and an unpinned (or tampered)
+    /// `node_modules/.bin/vitest` passed at any dial a read passes.
+    #[cfg(unix)]
+    #[test]
+    fn an_unpinned_dependency_program_is_never_read_into_an_allow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        for (path, body) in [
+            ("node_modules/.bin/vitest", "#!/bin/sh\necho ok\n"),
+            (
+                "node_modules/.bin/tsc",
+                "#!/usr/bin/env node\nrequire('../typescript/tsc')\n",
+            ),
+            (
+                ".venv/bin/pytest",
+                "#!/usr/bin/env python3\nimport pytest\n",
+            ),
+            ("vendor/bundle/ruby/bin/rake", "#!/bin/sh\necho ok\n"),
+        ] {
+            let full = wt.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, body).unwrap();
+        }
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            ..ReadPolicy::default()
+        };
+        for (i, command) in [
+            "./node_modules/.bin/vitest",
+            "sh node_modules/.bin/vitest",
+            "./node_modules/.bin/tsc --noEmit",
+            ".venv/bin/pytest -q",
+            "vendor/bundle/ruby/bin/rake",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = bash(command);
+            let dec = policy.classify_decision("p", "r", Some(&wt), &r);
+            assert_ne!(dec.action.primary.action_id, "test.run", "case {i}");
+            assert!(!policy.allows(Some(&wt), &r), "case {i}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn linked_deps_writes_are_fs_write_outside_101_and_dep_bins_are_test_run_30() {
