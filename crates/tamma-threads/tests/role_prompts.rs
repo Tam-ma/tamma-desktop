@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 
 use common::{err_code, ok, Fx};
 use serde_json::{json, Value};
-use tamma_threads::config::role_prompts::{Layers, PromptError, Source};
+use tamma_threads::config::role_prompts::{
+    FallbackReason, Layers, PromptError, Source, StoreState, StoreStatus,
+};
 use tamma_threads::config::{self, role_prompts, Inputs};
 use tamma_workflows::flow_store::{LoadedPrompts, StoredPrompt};
 use tamma_workflows::role_prompts::{stage_prompt, STAGE_PROMPTS};
@@ -117,6 +119,8 @@ fn sample_loaded_prompts() -> LoadedPrompts {
         downloading: Default::default(),
         no_index: false,
         seq: Some(42),
+        listed: SAMPLE_STORE_PROMPTS.len(),
+        refused: Default::default(),
     }
 }
 
@@ -124,8 +128,17 @@ fn store_map() -> BTreeMap<String, String> {
     sample_loaded_prompts().to_role_map()
 }
 
+/// What a downloaded index with the sample prompts gives.
+fn downloaded() -> StoreStatus {
+    StoreStatus {
+        downloaded: true,
+        listed: SAMPLE_STORE_PROMPTS.len(),
+        ..StoreStatus::default()
+    }
+}
+
 fn builtin() -> Layers {
-    Layers::load(None, &[], store_map())
+    Layers::load(None, &[], store_map()).with_store(downloaded())
 }
 
 fn threads_with_store(fx: &Fx) -> tamma_threads::Threads {
@@ -152,7 +165,7 @@ fn empty_offline_store_fails_loudly_without_vendored_fallback() {
     assert!(matches!(
         err,
         PromptError::NotFound {
-            store_empty: true,
+            store: StoreState::NotDownloaded,
             ..
         }
     ));
@@ -168,6 +181,286 @@ fn empty_offline_store_fails_loudly_without_vendored_fallback() {
         .unwrap_err();
     assert_eq!(rpc_err.stable_code(), Some("PROMPT.NOT_FOUND"));
     assert!(rpc_err.message.contains("go online once"));
+}
+
+/// Index keys like the live store's: `architect/_system`, `architect/plan-work` and `n` more.
+fn live_keys(n: usize) -> std::collections::BTreeSet<String> {
+    let mut keys: std::collections::BTreeSet<String> =
+        (0..n).map(|i| format!("developer/action-{i}")).collect();
+    keys.extend([
+        "architect/_system".to_owned(),
+        "architect/plan-work".to_owned(),
+    ]);
+    keys
+}
+
+/// The 0.1.70 failure: the signed index downloaded, this app refused all its prompt entries,
+/// and the person was told to go online. Only a failed download says that.
+#[test]
+fn a_downloaded_store_whose_prompts_were_refused_says_so_and_not_go_online() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    t.set_store_prompts(LoadedPrompts {
+        seq: Some(96),
+        listed: 403,
+        refused: live_keys(401),
+        ..LoadedPrompts::default()
+    });
+    let err = t.role_prompt(None, "architect", "plan-work").unwrap_err();
+    assert_eq!(err.stable_code(), Some("PROMPT.NOT_FOUND"));
+    assert!(!err.message.contains("go online"), "{}", err.message);
+    assert!(
+        err.message.contains("could not use 403 of its 403 prompts"),
+        "{}",
+        err.message
+    );
+    // A role that does not exist gets no update advice, though entries were refused.
+    let err = t.role_prompt(None, "nobody", "plan-work").unwrap_err();
+    assert!(!err.message.contains("could not use"), "{}", err.message);
+}
+
+/// A refusal says "update" only for the prompt that was refused, and "still downloading" only
+/// for one still downloading: with both in one index, each lookup gets its own reason.
+#[test]
+fn refused_and_downloading_entries_each_explain_only_their_own_prompt() {
+    let status = StoreStatus {
+        downloaded: true,
+        listed: 5,
+        refused: ["architect/plan-work".to_owned()].into(),
+        downloading: ["tester/_system".to_owned(), "tester/write-tests".to_owned()].into(),
+    };
+    let layers = Layers::load(None, &[], BTreeMap::new()).with_store(status);
+    // The action's own entry was refused.
+    assert_eq!(
+        layers.store_state(Some("architect"), "plan-work"),
+        StoreState::Refused {
+            refused: 1,
+            listed: 5
+        }
+    );
+    // Another action of a role whose `_system` is fine: the refused entry is not its reason.
+    assert_eq!(
+        layers.store_state(Some("architect"), "review"),
+        StoreState::Loaded
+    );
+    // Still downloading: its action, or its role's `_system` it would fall back to.
+    for action in ["write-tests", "plan-tests"] {
+        assert_eq!(
+            layers.store_state(Some("tester"), action),
+            StoreState::Downloading { missing: 2 },
+            "{action}"
+        );
+    }
+    // A role that does not exist gets no update or download advice.
+    assert_eq!(layers.store_state(None, "plan-work"), StoreState::Loaded);
+
+    let err = role_prompts::resolve(&layers, "tester", "write-tests").unwrap_err();
+    assert!(
+        err.to_string().contains("not been downloaded yet")
+            && !err.to_string().contains("could not use"),
+        "{err}"
+    );
+    let err = role_prompts::resolve(&layers, "nobody", "plan-work").unwrap_err();
+    let text = err.to_string();
+    assert!(
+        !text.contains("could not use") && !text.contains("not been downloaded"),
+        "{text}"
+    );
+}
+
+/// Shepherd ruling on #1105: an action whose store entry was refused, or has not downloaded,
+/// does not stop the work. The stage uses its role's general (`_system`) prompt, and that is
+/// never quiet: the daemon logs it once per action and reason, and Settings shows the action as
+/// using the general prompt with the reason, where the person can give it their own edit.
+#[test]
+fn a_refused_or_downloading_action_uses_the_general_prompt_and_says_why() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const ARCHITECT: &str = "You are the architect. General rules for every action.";
+    const TESTER: &str = "You are the tester. General rules for every action.";
+    let stored = |key: &str, raw: &str| {
+        let (role, action) = key.split_once('/').unwrap();
+        StoredPrompt {
+            key: key.to_owned(),
+            role: role.to_owned(),
+            action: action.to_owned(),
+            sha256: config::sha256_hex(raw.as_bytes()),
+            version: Some(1),
+            variables: Vec::new(),
+            raw: raw.to_owned(),
+        }
+    };
+    let fx = Fx::new();
+    let t = fx.threads();
+    t.set_store_prompts(LoadedPrompts {
+        prompts: BTreeMap::from([
+            (
+                "architect/_system".to_owned(),
+                stored("architect/_system", ARCHITECT),
+            ),
+            (
+                "tester/_system".to_owned(),
+                stored("tester/_system", TESTER),
+            ),
+        ]),
+        downloading: ["tester/write-tests".to_owned()].into(),
+        seq: Some(96),
+        listed: 4,
+        refused: ["architect/plan-work".to_owned()].into(),
+        ..LoadedPrompts::default()
+    });
+
+    // The work goes on with the general prompt; the resolved prompt says why.
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let (plan, again, tests) = tracing::subscriber::with_default(subscriber, || {
+        (
+            t.role_prompt(None, "architect", "plan-work").unwrap(),
+            t.role_prompt(None, "architect", "plan-work").unwrap(),
+            t.role_prompt(None, "tester", "write-tests").unwrap(),
+        )
+    });
+    assert_eq!(plan, ARCHITECT);
+    assert_eq!(again, ARCHITECT);
+    assert_eq!(tests, TESTER);
+    let layers = Layers::load(None, &[], t.store_prompts().to_role_map()).with_store(StoreStatus {
+        downloaded: true,
+        listed: 4,
+        refused: ["architect/plan-work".to_owned()].into(),
+        downloading: ["tester/write-tests".to_owned()].into(),
+    });
+    let p = role_prompts::resolve(&layers, "architect", "plan-work").unwrap();
+    assert!(p.system_fallback);
+    assert_eq!(p.fallback, Some(FallbackReason::Refused));
+    let p = role_prompts::resolve(&layers, "tester", "write-tests").unwrap();
+    assert_eq!(p.fallback, Some(FallbackReason::Downloading));
+    // An action the store does not list falls back as before, with no reason to report.
+    let p = role_prompts::resolve(&layers, "architect", "not-listed").unwrap();
+    assert!(p.system_fallback);
+    assert_eq!(p.fallback, None);
+
+    // Logged once per action and reason, by name and code only.
+    let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<_> = logs
+        .lines()
+        .filter(|l| l.contains("general prompt"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{logs}");
+    assert!(
+        lines.iter().any(|l| l.contains("role=architect")
+            && l.contains("action=plan-work")
+            && l.contains("reason=\"refused\"")),
+        "{logs}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("role=tester")
+            && l.contains("action=write-tests")
+            && l.contains("reason=\"downloading\"")),
+        "{logs}"
+    );
+    assert!(!logs.contains("General rules"), "{logs}");
+
+    // Settings lists each action as using the general prompt, with its reason, and the prompt
+    // status names the refused entry beside the downloading one.
+    let list = ok(&t, "config.prompts", json!({}));
+    let listed = |key: &str| {
+        list["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["key"] == key)
+            .cloned()
+    };
+    let plan = listed("roles/architect/plan-work").expect("the refused action is listed");
+    assert_eq!(plan["fallback"], "refused");
+    assert_eq!(plan["body"], ARCHITECT);
+    assert_eq!(plan["builtin_body"], "");
+    let tests = listed("roles/tester/write-tests").expect("the downloading action is listed");
+    assert_eq!(tests["fallback"], "downloading");
+    assert!(listed("roles/architect/_system")
+        .unwrap()
+        .get("fallback")
+        .is_none());
+    assert_eq!(list["refused"], json!(["architect/plan-work"]));
+    assert_eq!(list["downloading"], json!(["tester/write-tests"]));
+
+    // The person can give the action its own prompt; then it is theirs, with no fallback.
+    let edited = ok(
+        &t,
+        "config.prompt_set",
+        json!({"role": "architect", "action": "plan-work", "body": "My own plan prompt."}),
+    );
+    assert_eq!(edited["source"], "user");
+    assert!(edited.get("fallback").is_none(), "{edited}");
+    assert!(t
+        .role_prompt(None, "architect", "plan-work")
+        .unwrap()
+        .contains("My own plan prompt."));
+    // Reset: back to the general prompt, and Settings says so again.
+    let reset = ok(
+        &t,
+        "config.prompt_reset",
+        json!({"role": "architect", "action": "plan-work"}),
+    );
+    assert_eq!(reset["fallback"], "refused");
+}
+
+#[test]
+fn only_a_failed_download_says_go_online() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    // No index downloaded: go online.
+    t.set_store_prompts(LoadedPrompts {
+        no_index: true,
+        ..LoadedPrompts::default()
+    });
+    let err = t.role_prompt(None, "architect", "plan-work").unwrap_err();
+    assert!(err.message.contains("go online once"), "{}", err.message);
+
+    // The index is here; its prompt files did not download: says how many, still needs online.
+    t.set_store_prompts(LoadedPrompts {
+        seq: Some(96),
+        listed: 2,
+        downloading: [
+            "architect/plan-work".to_owned(),
+            "architect/_system".to_owned(),
+        ]
+        .into(),
+        ..LoadedPrompts::default()
+    });
+    let err = t.role_prompt(None, "architect", "plan-work").unwrap_err();
+    assert!(
+        err.message
+            .contains("2 of the prompt store's prompts have not been downloaded yet"),
+        "{}",
+        err.message
+    );
+    assert!(!err.message.contains("could not use"), "{}", err.message);
+
+    // Everything here; the store has no such prompt: neither hint.
+    t.set_store_prompts(sample_loaded_prompts());
+    let err = t.role_prompt(None, "nobody", "plan").unwrap_err();
+    assert!(
+        !err.message.contains("go online") && !err.message.contains("could not use"),
+        "{}",
+        err.message
+    );
 }
 
 #[test]
@@ -205,7 +498,7 @@ fn resolution_order_is_project_then_user_then_store() {
     let fx = Fx::new();
     let at = |runtime: &[(String, Value)]| {
         role_prompts::resolve(
-            &Layers::load(Some(&fx.home), runtime, store_map()),
+            &Layers::load(Some(&fx.home), runtime, store_map()).with_store(downloaded()),
             "developer",
             "implement-feature",
         )
@@ -230,7 +523,7 @@ fn resolution_order_is_project_then_user_then_store() {
     assert_eq!((p.source, p.raw.as_str()), (Source::Project, PROJECT));
 
     // A Desktop role name resolves to the same wire role.
-    let l = Layers::load(Some(&fx.home), &rows, store_map());
+    let l = Layers::load(Some(&fx.home), &rows, store_map()).with_store(downloaded());
     let via_alias = role_prompts::resolve(&l, "implementer", "implement-feature").unwrap();
     assert_eq!(
         (via_alias.role.as_str(), via_alias.source),
@@ -331,7 +624,7 @@ fn a_prompt_that_does_not_render_fails_loud_instead_of_leaking_raw_text() {
             .join("templates/prompts/roles/tester/write-tests.md"),
         "You are a {{role}} with a {{ broken placeholder\n",
     );
-    let l = Layers::load(Some(&fx.home), &[], store_map());
+    let l = Layers::load(Some(&fx.home), &[], store_map()).with_store(downloaded());
     assert!(matches!(
         role_prompts::render(&l, "tester", "write-tests"),
         Err(PromptError::Template { .. })
@@ -349,7 +642,7 @@ fn the_system_prompt_is_rendered_like_the_action() {
         &fx.home.join("templates/prompts/roles/developer/_system.md"),
         "---\nversion: 2\n---\nYou are a careful {{ role }}. {{conventions}}\n",
     );
-    let l = Layers::load(Some(&fx.home), &[], store_map());
+    let l = Layers::load(Some(&fx.home), &[], store_map()).with_store(downloaded());
     let text = role_prompts::render(&l, "developer", "implement-fix").unwrap();
     assert!(
         text.starts_with("You are a careful developer. Follow the repository's own conventions")

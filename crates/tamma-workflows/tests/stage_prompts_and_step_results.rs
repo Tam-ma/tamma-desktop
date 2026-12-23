@@ -81,9 +81,21 @@ fn flow_store_downloads_verifies_and_prunes_r2_prompts() {
     );
     store.take_index(&signed, None).unwrap();
 
-    // First choose reports the prompt as wanted (and silently drops the invalid path entry).
+    // First choose reports the prompt as wanted, and refuses the invalid path entry by name.
     let chosen = store.choose();
     assert_eq!(chosen.wanted_prompts.len(), 1);
+    let refused: Vec<_> = chosen
+        .refused_prompts
+        .iter()
+        .map(|r| (r.key.as_str(), r.reason))
+        .collect();
+    assert_eq!(
+        refused,
+        [(
+            "developer/bad-path",
+            tamma_workflows::flow_store::PromptRefusal::Path
+        )]
+    );
     let wanted = &chosen.wanted_prompts[0];
     assert_eq!(wanted.key, "developer/implement-feature");
     assert!(chosen

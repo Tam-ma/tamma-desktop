@@ -6795,7 +6795,7 @@ fn held_message_routed_during_orchestrator_held_approval_blocks_approve() {
                 .join("workflows.sqlite"),
         )
         .unwrap();
-        let held = json!([{"message_id": "late-msg-1", "text": LATE, "tamma_asked": false}]);
+        let held = json!([{"message_id": "late-msg-1", "text": LATE, "person": true, "tamma_asked": false}]);
         db.execute(
             "UPDATE requirements_data SET held_message = ?2 WHERE run_id = ?1",
             rusqlite::params![&run, held.to_string()],
@@ -8476,9 +8476,16 @@ fn an_arabic_option_the_person_picked_in_chat_is_their_answer() {
     assert_eq!(results[1]["status"], "completed", "{out}");
     assert_eq!(results[1]["result"]["answered_by"], "person", "{out}");
 
-    let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
+    // One answer, the person's. (The clean document it leads to is then approved at this
+    // dial, a separate `approve` event.)
+    let answered: Vec<_> = h
+        .events_of("REQUIREMENTS.RUN.ANSWERED")
+        .into_iter()
+        .filter(|e| e["choice"] == "answer")
+        .collect();
     assert_eq!(answered.len(), 1, "{answered:?}");
     assert_eq!(answered[0]["answeredBy"], "person");
+    assert_eq!(answered[0]["answers"], 1);
     let incorporate = model.last_prompt("incorporate");
     assert!(incorporate.contains("Answer: الجميع"), "{incorporate}");
     assert!(!incorporate.contains("Tamma assumed"), "{incorporate}");
