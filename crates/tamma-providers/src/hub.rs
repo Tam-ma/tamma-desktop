@@ -4629,6 +4629,15 @@ impl std::fmt::Debug for ProviderHub {
     }
 }
 
+/// One settled turn, for its usage record.
+struct SettledTurn<'a> {
+    spec: &'a TurnSpec,
+    dispatch: &'a Dispatch,
+    inst: &'a ProviderInstance,
+    outcome: &'a TurnOutcome,
+    session_totals: SessionTotals,
+}
+
 /// A prepared turn dispatch (lock released while the driver runs).
 struct Dispatch {
     ctx: DriverContext,
@@ -10129,11 +10138,13 @@ impl ProviderHub {
         let effective_pricing = self.pricing_with_price_book(&inner.state.cost.price_book);
         let record = self.turn_usage_record_with_pricing(
             &effective_pricing,
-            spec,
-            d,
-            &inst,
-            &outcome,
-            session_totals,
+            SettledTurn {
+                spec,
+                dispatch: d,
+                inst: &inst,
+                outcome: &outcome,
+                session_totals,
+            },
             now,
         );
         let stored_cost = record.effective_cost_micros();
@@ -10419,17 +10430,20 @@ impl ProviderHub {
     fn turn_usage_record_with_pricing(
         &self,
         pricing: &crate::pricing::Pricing,
-        spec: &TurnSpec,
-        d: &Dispatch,
-        inst: &ProviderInstance,
-        outcome: &TurnOutcome,
-        session_totals: SessionTotals,
+        turn: SettledTurn<'_>,
         now: i64,
     ) -> crate::turn_usage::TurnUsageRecord {
         use crate::turn_usage::{
             price_turn, resolve_model, resolve_pricing_hint, ModelSource, TurnFacts, TurnTokens,
             UsageSource,
         };
+        let SettledTurn {
+            spec,
+            dispatch: d,
+            inst,
+            outcome,
+            session_totals,
+        } = turn;
         let reported = outcome
             .model
             .as_deref()
@@ -10746,11 +10760,13 @@ impl ProviderHub {
             let effective_pricing = self.pricing_with_price_book(&inner.state.cost.price_book);
             let mut record = self.turn_usage_record_with_pricing(
                 &effective_pricing,
-                spec,
-                d,
-                &inst,
-                &outcome,
-                session_totals,
+                SettledTurn {
+                    spec,
+                    dispatch: d,
+                    inst: &inst,
+                    outcome: &outcome,
+                    session_totals,
+                },
                 now,
             );
             record.trace.status = Some("failed".into());
