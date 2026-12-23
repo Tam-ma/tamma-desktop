@@ -9519,61 +9519,82 @@ fn the_persons_words_never_glue_on_the_card_or_passed_on() {
     }
 }
 
-/// The Orchestrator passes on the person's message with only its own assumptions: the
-/// message is still the person's, kept whole as their note that informs the document, and
-/// answers no question; Tamma's choice is its own.
+/// The Orchestrator passes on the person's message with only its own assumptions. Where the
+/// person's settings let it resolve the question (dial 100 with `orc.resolve.ambiguity`
+/// allowed), the message is still the person's, kept whole as their note that informs the
+/// document and answers no question; Tamma's choice is its own. At the dial the person's
+/// settings keep the question for them (75), their words do not make Tamma's choice theirs:
+/// it is refused, and nothing is kept.
 #[test]
 fn a_message_passed_on_with_only_assumptions_is_kept_as_the_persons_note() {
-    let h = Harness::new();
-    let model = Model::new();
-    let wf = open(&h, &model, None, 3);
-    let (work, run, ids) = asked_in_chat(
-        &model,
-        &wf,
-        json!([{"text": "Who can export invoices?", "options": ["Admins", "Everyone"]}]),
-    );
-    allow_resolve_ambiguity(&wf);
-    let said = "Whatever you think is best.";
-    let results = passed_on(&h, &wf, said, |msg| {
-        vec![ToolCall {
-            tool: "workflow.answer".into(),
-            args: json!({"workflow_id": work, "choice": "answer", "person_message_id": msg,
-                "assumptions": [{"about": "Who can export invoices?", "chose": "Admins",
-                    "keeps_existing": true, "why": "Only admins see invoices today",
-                    "ask_id": ids[0]}]}),
-        }]
-    });
-    assert_eq!(results[0]["status"], "completed", "{results:?}");
-    let r = get(&wf, &run);
-    let rounds = r["answers"].as_array().unwrap();
-    let theirs = rounds
-        .iter()
-        .find(|a| a["by"] == "person")
-        .unwrap_or_else(|| panic!("{r}"));
-    assert_eq!(theirs["note"], said, "{r}");
-    assert_eq!(theirs["informs_only"], true, "{r}");
-    assert!(theirs["answers"].as_array().unwrap().is_empty(), "{r}");
-    let tammas = rounds
-        .iter()
-        .find(|a| a["by"] == "orchestrator")
-        .unwrap_or_else(|| panic!("{r}"));
-    assert_eq!(tammas["answers"][0]["answer"], "Admins", "{r}");
-    let answered: Vec<_> = h
-        .events_of("REQUIREMENTS.RUN.ANSWERED")
-        .into_iter()
-        .filter(|e| e["choice"] == "answer")
-        .collect();
-    assert_eq!(answered.len(), 1, "{answered:?}");
-    assert_eq!(answered[0]["answeredBy"], "person", "{answered:?}");
-    let read = model.last_prompt("incorporate");
-    assert!(
-        read.contains(&format!("The person's message for round 1 (their own words; it answers only the questions answered above): {said}")),
-        "{read}"
-    );
-    assert!(
-        !read.contains(&format!("The person's reply to round 1: {said}")),
-        "{read}"
-    );
+    for allowed in [true, false] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        let (work, run, ids) = asked_in_chat(
+            &model,
+            &wf,
+            json!([{"text": "Who can export invoices?", "options": ["Admins", "Everyone"]}]),
+        );
+        allow_resolve_ambiguity(&wf);
+        if allowed {
+            set_dial(&wf, 100);
+        }
+        let said = "Whatever you think is best.";
+        let results = passed_on(&h, &wf, said, |msg| {
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({"workflow_id": work, "choice": "answer", "person_message_id": msg,
+                    "assumptions": [{"about": "Who can export invoices?", "chose": "Admins",
+                        "keeps_existing": true, "why": "Only admins see invoices today",
+                        "ask_id": ids[0]}]}),
+            }]
+        });
+        if !allowed {
+            assert_eq!(results[0]["status"], "failed", "{results:?}");
+            assert_eq!(
+                results[0]["reason"],
+                "Only the person can decide this: their settings keep it for them. Give them the question with workflow.ask_person.",
+                "{results:?}"
+            );
+            let r = get(&wf, &run);
+            assert!(r["answers"].as_array().unwrap().is_empty(), "{r}");
+            assert!(r["assumptions"].as_array().unwrap().is_empty(), "{r}");
+            assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
+            continue;
+        }
+        assert_eq!(results[0]["status"], "completed", "{results:?}");
+        let r = get(&wf, &run);
+        let rounds = r["answers"].as_array().unwrap();
+        let theirs = rounds
+            .iter()
+            .find(|a| a["by"] == "person")
+            .unwrap_or_else(|| panic!("{r}"));
+        assert_eq!(theirs["note"], said, "{r}");
+        assert_eq!(theirs["informs_only"], true, "{r}");
+        assert!(theirs["answers"].as_array().unwrap().is_empty(), "{r}");
+        let tammas = rounds
+            .iter()
+            .find(|a| a["by"] == "orchestrator")
+            .unwrap_or_else(|| panic!("{r}"));
+        assert_eq!(tammas["answers"][0]["answer"], "Admins", "{r}");
+        let answered: Vec<_> = h
+            .events_of("REQUIREMENTS.RUN.ANSWERED")
+            .into_iter()
+            .filter(|e| e["choice"] == "answer")
+            .collect();
+        assert_eq!(answered.len(), 1, "{answered:?}");
+        assert_eq!(answered[0]["answeredBy"], "person", "{answered:?}");
+        let read = model.last_prompt("incorporate");
+        assert!(
+            read.contains(&format!("The person's message for round 1 (their own words; it answers only the questions answered above): {said}")),
+            "{read}"
+        );
+        assert!(
+            !read.contains(&format!("The person's reply to round 1: {said}")),
+            "{read}"
+        );
+    }
 }
 
 /// The wait shows one question, but the round kept two: the person's note settles neither,
