@@ -28,6 +28,9 @@ A behaviour change from #1073, ruled by the supervisor and the shepherd for secu
 - A test that counts events from zero breaks when its setup gains a step that emits one: count from the setup's last value.
 - `question-judgments.jsonl` in the run folder shows which round question each answer settled. It showed op-2 restates r1q2.
 - Whether an answer leaves the choice to Tamma is the writer's judgment in the stored prompt. A substring list in code read "not up to you" as delegation.
+- Only the turn that made a showing may write after it: the turn that asked it in chat (its message's cause), or the turn whose tool call made a run's note show it. Each tool call stamps its turn on the showings it made, because a note has no cause of its own. Excusing "any turn that started before the showing" also excused a wake-up for another run. Even the showing turn's closing words refuse when they carry a question mark (`?`, `؟`). A question written without one is a known limit.
+- The requirements thread and a reply the Orchestrator passes on have to read one gate (`verify_person_reply`), or a gap in one copy reopens the hole: the thread missed "another run's question was open when they wrote".
+- #1113 decides whose words a passed-on chat reply is (the whole option they picked, or their whole message). The open-points rule stays on top of that: a round passed on from chat (`passed_on`) answers its question, but settles no open point.
 
 ## Keep doing
 Link a later question to an earlier one by id, written by whoever knows the link, never by matching text. When a rule tightens, grep for every other list that decides the same thing: a second copy keeps the old hole open.
