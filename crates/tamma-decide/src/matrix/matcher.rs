@@ -7608,6 +7608,26 @@ fn wget_effects(args: &[String], out: &mut NetEffects) {
     }
 }
 
+/// Whether `argv` is a shell running a script file: `sh`, `bash`, `zsh` or `dash`, option
+/// clusters that change no input (`-e`, `-eux`), then a file. `-c`, `-n`, `-s` and any other
+/// option is not a script file run, and neither is a shell with no file (it reads stdin).
+fn shell_runs_script_file(argv: &[String]) -> bool {
+    let Some(program) = argv.first() else {
+        return false;
+    };
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    if !matches!(base, "sh" | "bash" | "zsh" | "dash") {
+        return false;
+    }
+    for w in &argv[1..] {
+        if w.len() > 1 && w.starts_with('-') && w[1..].bytes().all(|b| b"euxv".contains(&b)) {
+            continue;
+        }
+        return !w.starts_with(['-', '+']);
+    }
+    false
+}
+
 /// One command of a flattened shell script (see [`shell_parts`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellPart {
@@ -7901,8 +7921,15 @@ fn collect_shell_git_writes(
 }
 
 /// Actions that run code the agent chose in the run folder. Without a verified sandbox they are
-/// raised to `shell.run` (H6); remove an id here to let it follow the dial again.
-pub(crate) const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];
+/// raised to `shell.run` (H6); remove an id here to let it follow the dial again. A build runs
+/// the project's own build phases and scripts (`xcode.build`), and a container runs the image
+/// and the compose file's commands (`container.run`), so both count.
+pub(crate) const UNSANDBOXED_CODE: &[&str] = &[
+    "shell.run.local",
+    "process.server",
+    "xcode.build",
+    "container.run",
+];
 
 /// Git map forms that may run a repository hook: anything that commits, moves `HEAD`,
 /// checks files out or updates a ref (`reference-transaction`). Plain reads run none.
@@ -15771,9 +15798,13 @@ fn classify_bash_segment_inner(
     // an explicitly confirmed project test/preview command.
     // `./gradlew` is the project's Gradle wrapper: a script of the run's, as `node x.js` runs
     // one, read by its own forms (`gradlew.tasks`).
-    let untrusted_command_path = !raw_argv0_full.is_empty()
+    // A shell running a script file (`bash scripts/x.sh`) is read the same way: the
+    // part-by-part pass opens a script whose body it reads whole, so one left here is a program
+    // the rules cannot read, as `./x.sh` is (owner's rule for #1100).
+    let untrusted_command_path = ((!raw_argv0_full.is_empty()
         && !is_trusted_command_path(raw_argv0_full)
-        && raw_argv0_full != "./gradlew"
+        && raw_argv0_full != "./gradlew")
+        || shell_runs_script_file(&stripped.argv))
         && !is_confirmed_project_command;
 
     let raw_cmd0 = stripped
@@ -21764,15 +21795,32 @@ fn infer_bash_facts(
             );
         }
     }
+    // `docker compose up` starts what the project's compose files say: read them, and the
+    // engine it talks to (owner's rule for #1100). Anything not read is the risky case.
     if matches!(cmd0, "docker" | "podman")
         && argv.get(1).map(String::as_str) == Some("compose")
         && argv.get(2).map(String::as_str) == Some("up")
     {
+        let read = cwd.map_or(super::compose::ComposeFacts::RISKY, |dir| {
+            super::compose::up_in(dir, ctx.home_dir.as_deref(), &ctx.inherited_env, |p| {
+                let resolved = resolve_logical_paths_ctx(p, Some(dir), ctx);
+                !resolved.is_empty()
+                    && resolved
+                        .iter()
+                        .all(|r| !r.unplaceable && infer_path_scope(r, ctx) == Some("run"))
+            })
+        });
         if !facts.contains_key("container.privileged") {
-            facts.set("container.privileged", "false");
+            facts.set(
+                "container.privileged",
+                if read.privileged { "true" } else { "false" },
+            );
         }
         if !facts.contains_key("mounts.outside_project") {
-            facts.set("mounts.outside_project", "false");
+            facts.set(
+                "mounts.outside_project",
+                if read.outside { "true" } else { "false" },
+            );
         }
     }
 
@@ -24958,6 +25006,47 @@ mod tests {
             ])
             .with_preview_commands(vec![vec!["npm".into(), "run".into(), "dev".into()]])
             .with_log_fallbacks(false)
+    }
+
+    /// A build and a container run the project's own code (build phases, the compose file's
+    /// commands): without a verified sandbox they ask like `node x.js` (H6); inside it they
+    /// follow the dial.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_build_and_a_container_ask_until_the_sandbox_is_verified() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("x.js"), "1\n").unwrap();
+        std::fs::write(
+            tmp.path().join("compose.yaml"),
+            "services:\n  web:\n    image: nginx\n",
+        )
+        .unwrap();
+        let level = |command: &str, verified: bool| {
+            let ctx = MatchContext::for_run(tmp.path())
+                .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+                .with_sandbox_verified(verified)
+                .with_log_fallbacks(false);
+            let call = ToolCall::Bash {
+                command: command.into(),
+            };
+            classify_call_with_map(
+                shipped_matrix(),
+                &ctx,
+                &call,
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            )
+            .level
+        };
+        let script = level("node x.js", false);
+        assert!(script >= 85, "node x.js: {script}");
+        for command in ["xcodebuild build", "docker compose up"] {
+            assert!(
+                level(command, false) >= script,
+                "{command} outside the sandbox"
+            );
+            assert!(level(command, true) < 85, "{command} inside the sandbox");
+        }
     }
 
     /// A name with a hidden direction mark (U+202E) is a plain name in the run, on every OS:

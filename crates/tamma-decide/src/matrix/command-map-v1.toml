@@ -11,6 +11,13 @@
 
 schema_version = 1
 allow_s1_git_commit_push_chain = false
+# Programs whose forms list only their local uses: any other use (`wrangler deploy`,
+# `xcodebuild archive`, `uvicorn app:app --host 0.0.0.0`, `rails s -e production`) is
+# ACTION.MISSING and asks, never a rejected form at 85.
+exact_programs = [
+  "dotnet", "flask", "gradlew", "heroku", "jest", "netlify", "rails", "swift", "uvicorn",
+  "vercel", "vite", "vitest", "wrangler", "xcodebuild",
+]
 
 [[form]]
 id = "ls.read"
@@ -2002,25 +2009,6 @@ options = [
 positionals = { any = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }] }
 examples = { match = ["sh -n scripts/check.sh"], not_match = ["sh -n /opt/x.sh", "sh -n", "sh scripts/check.sh -n", "sh -n +n"] }
 
-# A script file of the run's checkout, run by `sh` like `node scripts/x.mjs`: a local run, which
-# asks until it runs in a verified sandbox. Only a file already in the checkout: `-c`, stdin, a
-# heredoc, a script in the scratch folder and a file outside the run are not this form.
-[[form]]
-id = "sh.script"
-command = "sh"
-action_id = "shell.run.local"
-verb = ["execute"]
-where = ["in"]
-options_after_positionals = false
-double_dash = "forbidden"
-allow_short_clusters = true
-options = [
-  { names = ["-e", "-u", "-x", "-v"], arity = "flag" },
-]
-positionals = { any = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "text" }, repeat = { type = "zero_or_more" } }] }
-guards = ["requires_cwd_in_run"]
-examples = { match = ["sh scripts/check.sh", "sh -eu scripts/check.sh --fast ''"], not_match = ["sh -c 'ls'", "sh /opt/x.sh", "sh", "sh ../x.sh", "sh +e scripts/check.sh", "sh +x /opt/x.sh"] }
-
 # `bash -n FILE` only parses a script of the run's: it runs nothing.
 [[form]]
 id = "bash.syntax_check"
@@ -2039,25 +2027,6 @@ options = [
 ]
 positionals = { any = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }] }
 examples = { match = ["bash -n scripts/check.sh"], not_match = ["bash -n /opt/x.sh", "bash -n", "bash scripts/check.sh -n", "bash -n +n"] }
-
-# A script file of the run's checkout, run by `bash` like `node scripts/x.mjs`: a local run,
-# which asks until it runs in a verified sandbox. Only a file already in the checkout: `-c`,
-# stdin, a heredoc, a script in the scratch folder and a file outside the run are not this form.
-[[form]]
-id = "bash.script"
-command = "bash"
-action_id = "shell.run.local"
-verb = ["execute"]
-where = ["in"]
-options_after_positionals = false
-double_dash = "forbidden"
-allow_short_clusters = true
-options = [
-  { names = ["-e", "-u", "-x", "-v"], arity = "flag" },
-]
-positionals = { any = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "text" }, repeat = { type = "zero_or_more" } }] }
-guards = ["requires_cwd_in_run"]
-examples = { match = ["bash scripts/check.sh", "bash -eu scripts/check.sh --fast ''"], not_match = ["bash -c 'ls'", "bash /opt/x.sh", "bash", "bash ../x.sh", "bash +e scripts/check.sh", "bash +x /opt/x.sh"] }
 
 # `zsh -n FILE` only parses a script of the run's: it runs nothing.
 [[form]]
@@ -2078,25 +2047,6 @@ options = [
 positionals = { any = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }] }
 examples = { match = ["zsh -n scripts/check.sh"], not_match = ["zsh -n /opt/x.sh", "zsh -n", "zsh scripts/check.sh -n", "zsh -n +n"] }
 
-# A script file of the run's checkout, run by `zsh` like `node scripts/x.mjs`: a local run,
-# which asks until it runs in a verified sandbox. Only a file already in the checkout: `-c`,
-# stdin, a heredoc, a script in the scratch folder and a file outside the run are not this form.
-[[form]]
-id = "zsh.script"
-command = "zsh"
-action_id = "shell.run.local"
-verb = ["execute"]
-where = ["in"]
-options_after_positionals = false
-double_dash = "forbidden"
-allow_short_clusters = true
-options = [
-  { names = ["-e", "-u", "-x", "-v"], arity = "flag" },
-]
-positionals = { any = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "text" }, repeat = { type = "zero_or_more" } }] }
-guards = ["requires_cwd_in_run"]
-examples = { match = ["zsh scripts/check.sh", "zsh -eu scripts/check.sh --fast ''"], not_match = ["zsh -c 'ls'", "zsh /opt/x.sh", "zsh", "zsh ../x.sh", "zsh +e scripts/check.sh", "zsh +x /opt/x.sh"] }
-
 # `dash -n FILE` only parses a script of the run's: it runs nothing.
 [[form]]
 id = "dash.syntax_check"
@@ -2115,25 +2065,6 @@ options = [
 ]
 positionals = { any = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }] }
 examples = { match = ["dash -n scripts/check.sh"], not_match = ["dash -n /opt/x.sh", "dash -n", "dash scripts/check.sh -n", "dash -n +n"] }
-
-# A script file of the run's checkout, run by `dash` like `node scripts/x.mjs`: a local run,
-# which asks until it runs in a verified sandbox. Only a file already in the checkout: `-c`,
-# stdin, a heredoc, a script in the scratch folder and a file outside the run are not this form.
-[[form]]
-id = "dash.script"
-command = "dash"
-action_id = "shell.run.local"
-verb = ["execute"]
-where = ["in"]
-options_after_positionals = false
-double_dash = "forbidden"
-allow_short_clusters = true
-options = [
-  { names = ["-e", "-u", "-x", "-v"], arity = "flag" },
-]
-positionals = { any = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "text" }, repeat = { type = "zero_or_more" } }] }
-guards = ["requires_cwd_in_run"]
-examples = { match = ["dash scripts/check.sh", "dash -eu scripts/check.sh --fast ''"], not_match = ["dash -c 'ls'", "dash /opt/x.sh", "dash", "dash ../x.sh", "dash +e scripts/check.sh", "dash +x /opt/x.sh"] }
 
 # `export NAME=VALUE` of a setting only the run's own code reads (`export RUN_ID=…`): no
 # runtime, loader, shell, package manager or tool reads the name to pick what runs, where it
@@ -4066,6 +3997,8 @@ positionals = { post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type
 guards = ["requires_cwd_in_run"]
 examples = { match = ["bun preview", "bun preview -- --port 3001"] }
 
+# `bun build` is Bun's bundler, not a package script: it reads the entry files and writes the
+# bundle in the run (`--outdir`, `--outfile`), as `vite build` does.
 [[form]]
 id = "bun.build"
 command = "bun"
@@ -4073,12 +4006,16 @@ subcommand = ["build"]
 action_id = "shell.run.local"
 verb = ["execute"]
 where = ["in"]
+double_dash = "forbidden"
 options = [
-  { names = ["--silent"], arity = "flag" },
+  { names = ["--minify", "--sourcemap", "--splitting"], arity = "flag" },
+  { names = ["--outdir", "--outfile"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["--target"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["browser", "bun", "node"] } },
+  { names = ["--format"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["esm", "cjs", "iife"] } },
 ]
-positionals = { post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+positionals = { any = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "one_or_more" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["bun build"] }
+examples = { match = ["bun build ./src/index.ts --outdir ./dist", "bun build src/index.ts --outfile=dist/app.js --minify"], not_match = ["bun build", "bun build /tmp/x.ts --outdir dist", "bun build src/index.ts --outdir /tmp/out"] }
 
 [[form]]
 id = "vite"
@@ -4235,15 +4172,17 @@ action_id = "process.server"
 verb = ["execute"]
 where = ["in"]
 required_any_option = ["-m"]
+# With no `--bind` it listens on every interface: only a loopback address is local.
+required_all_options = ["-m", "--bind"]
 double_dash = "forbidden"
 options = [
   { names = ["-m"], arity = "separate_or_attached", value_kind = { kind = "literal", value = "http.server" } },
-  { names = ["--bind", "-b"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["127.0.0.1", "localhost", "::1"] } },
+  { names = ["--bind"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["127.0.0.1", "localhost", "::1"] } },
   { names = ["--directory", "-d"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
 ]
 positionals = { any = [{ kind = { kind = "positive_int" }, repeat = { type = "optional" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["python3 -m http.server 8000"], not_match = ["python3 -m pytest"] }
+examples = { match = ["python3 -m http.server 8000 --bind 127.0.0.1", "python3 -m http.server --bind localhost"], not_match = ["python3 -m pytest", "python3 -m http.server 8000", "python3 -m http.server --bind 0.0.0.0", "python3 -m http.server -b 127.0.0.1"] }
 
 [[form]]
 id = "python.m.http.server"
@@ -4252,15 +4191,17 @@ action_id = "process.server"
 verb = ["execute"]
 where = ["in"]
 required_any_option = ["-m"]
+# With no `--bind` it listens on every interface: only a loopback address is local.
+required_all_options = ["-m", "--bind"]
 double_dash = "forbidden"
 options = [
   { names = ["-m"], arity = "separate_or_attached", value_kind = { kind = "literal", value = "http.server" } },
-  { names = ["--bind", "-b"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["127.0.0.1", "localhost", "::1"] } },
+  { names = ["--bind"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["127.0.0.1", "localhost", "::1"] } },
   { names = ["--directory", "-d"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
 ]
 positionals = { any = [{ kind = { kind = "positive_int" }, repeat = { type = "optional" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["python -m http.server 8000"], not_match = ["python -m pytest"] }
+examples = { match = ["python -m http.server 8000 --bind 127.0.0.1", "python -m http.server --bind localhost"], not_match = ["python -m pytest", "python -m http.server 8000", "python -m http.server --bind 0.0.0.0", "python -m http.server -b 127.0.0.1"] }
 
 [[form]]
 id = "dotnet.run"

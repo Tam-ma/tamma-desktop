@@ -260,7 +260,8 @@ const EVERYDAY: &[&str] = &[
     "npx --offline vitest run",
     "vitest run",
     "jest --ci",
-    "python3 -m http.server 8000",
+    "python3 -m http.server 8000 --bind 127.0.0.1",
+    "bun build src/index.ts --outdir dist",
     "dotnet run",
     "dotnet test",
     "dotnet build",
@@ -289,6 +290,13 @@ fn everyday_runs_never_ask_at_the_default_dial() {
         run.judged_by(judge.clone(), Duration::from_secs(60));
         std::fs::write(run.root_path().join("server.js"), "export {}\n").unwrap();
         std::fs::write(run.root_path().join("gradlew"), "#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(run.root_path().join("src")).unwrap();
+        std::fs::write(run.root_path().join("src/index.ts"), "export {}\n").unwrap();
+        std::fs::write(
+            run.root_path().join("compose.yaml"),
+            "services:\n  web:\n    image: nginx\n    volumes:\n      - ./src:/app/src\n",
+        )
+        .unwrap();
         for edits in [false, true] {
             let id = format!("everyday-{i}-{edits}");
             let req = bash(&id, command);
@@ -307,6 +315,173 @@ fn everyday_runs_never_ask_at_the_default_dial() {
         assert_eq!(judge.calls(), 0, "the model was asked about {command}");
     }
     assert!(asked.is_empty(), "asked: {asked:#?}");
+}
+
+/// A project's own script is decided by the rules, the same run by its path or by a shell
+/// (owner's rule for #1100): its body is read as the command. A plain local one runs at the
+/// default dial; one that holds a deploy call asks; one the rules cannot read asks. None of
+/// them is put to the model to map.
+#[test]
+fn a_script_run_by_its_path_or_by_a_shell_is_decided_by_its_body() {
+    let bodies = [
+        ("plain", "#!/bin/sh\nset -e\nnode tools/build.js\n", true),
+        (
+            "deploy",
+            "#!/bin/sh\nset -e\nnode tools/build.js\nflyctl deploy\n",
+            false,
+        ),
+        (
+            "unread",
+            "#!/bin/bash\nshopt -s extglob\nls @(src|tools)\n",
+            false,
+        ),
+    ];
+    for (name, body, runs) in bodies {
+        let run = Run::new();
+        let judge = FakeJudge::new(LOCAL_RUN);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        std::fs::create_dir_all(run.root_path().join("tools")).unwrap();
+        std::fs::write(run.root_path().join("tools/build.js"), "export {}\n").unwrap();
+        std::fs::write(run.root_path().join("x.sh"), body).unwrap();
+        let mut outcomes = Vec::new();
+        for (i, command) in ["./x.sh", "bash ./x.sh", "sh x.sh"].iter().enumerate() {
+            let id = format!("script-{name}-{i}");
+            let req = bash(&id, command);
+            let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), "implement", true, &req);
+            assert_ne!(a["routing"]["rule"], "unclear", "{name} {command}: {a}");
+            assert_eq!(decision.is_allow(), runs, "{name} {command}: {a}");
+            outcomes.push((decision.is_allow(), a["action_id"].clone()));
+        }
+        assert!(
+            outcomes.windows(2).all(|w| w[0] == w[1]),
+            "{name}: {outcomes:?}"
+        );
+    }
+}
+
+/// A runner whose forms list only its local uses: any other use is a program use the map
+/// does not list, so it asks at every dial, even 100, never a rejected form at 85. A server
+/// that listens on every interface is not local either.
+#[test]
+fn a_runners_other_uses_ask_at_every_dial() {
+    for (i, command) in [
+        "xcodebuild archive",
+        "xcodebuild -exportArchive -archivePath App.xcarchive",
+        "xcodebuild -scheme App archive",
+        "uvicorn app:app --host 0.0.0.0",
+        "vite --host 0.0.0.0",
+        "vitest --frob",
+        "jest --watchAll --frob",
+        "gradlew publish",
+        "./gradlew publish",
+        "rails s -e production",
+        "wrangler dev --remote",
+        "wrangler deploy",
+        "vercel deploy --prod",
+        "netlify deploy --prod",
+        "flask db upgrade",
+        "dotnet nuget push x.nupkg",
+        "swift package publish",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let run = Run::new();
+        let judge = FakeJudge::new(LOCAL_RUN);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        std::fs::write(run.root_path().join("gradlew"), "#!/bin/sh\n").unwrap();
+        let id = format!("other-use-{i}");
+        let req = bash(&id, command);
+        let (_, decision, a) = ask_at(&run, &format!("wf-{id}"), "implement", true, &req, 100);
+        assert!(!decision.is_allow(), "{command}: {a}");
+        assert_eq!(a["routing"]["rule"], "always_ask", "{command}: {a}");
+    }
+    // Every interface: asks below the dial a server runs at.
+    let run = Run::new();
+    let judge = FakeJudge::new(LOCAL_RUN);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    for (i, command) in [
+        "python3 -m http.server 8000",
+        "python3 -m http.server 8000 --bind 0.0.0.0",
+        "python -m http.server",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = format!("every-interface-{i}");
+        let req = bash(&id, command);
+        let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), "implement", true, &req);
+        assert!(!decision.is_allow(), "{command}: {a}");
+    }
+}
+
+/// `docker compose up` starts what the project's compose files say: a plain local file runs
+/// at the default dial; a privileged service, a mount outside the run, a file it cannot read,
+/// no file, or settings that point compose elsewhere ask.
+#[test]
+fn docker_compose_up_runs_only_a_plain_local_compose_file() {
+    let plain = "services:\n  web:\n    image: nginx\n    volumes:\n      - ./src:/app/src\n";
+    for (i, (name, files, runs)) in [
+        ("plain", vec![("compose.yaml", plain)], true),
+        (
+            "privileged",
+            vec![(
+                "compose.yaml",
+                "services:\n  web:\n    image: x\n    privileged: true\n",
+            )],
+            false,
+        ),
+        (
+            "host mount",
+            vec![(
+                "docker-compose.yml",
+                "services:\n  web:\n    image: x\n    volumes: [\"/:/host\"]\n",
+            )],
+            false,
+        ),
+        (
+            "override",
+            vec![
+                ("compose.yaml", plain),
+                (
+                    "compose.override.yaml",
+                    "services:\n  web:\n    cap_add: [ALL]\n",
+                ),
+            ],
+            false,
+        ),
+        (
+            "unreadable",
+            vec![("compose.yaml", "services: [web\n")],
+            false,
+        ),
+        ("none", vec![], false),
+        (
+            "remote host",
+            vec![
+                ("compose.yaml", plain),
+                (".env", "DOCKER_HOST=ssh://prod\n"),
+            ],
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = Run::new();
+        let judge = FakeJudge::new(LOCAL_RUN);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        std::fs::create_dir_all(run.root_path().join("src")).unwrap();
+        for (file, text) in files {
+            std::fs::write(run.root_path().join(file), text).unwrap();
+        }
+        let id = format!("compose-{i}");
+        let req = bash(&id, "docker compose up -d");
+        let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), "implement", true, &req);
+        assert_eq!(decision.is_allow(), runs, "{name}: {a}");
+        // Never mapped by the model: an allow is the rules', a hold is the person's.
+        assert_ne!(a["routing"]["rule"], "unclear", "{name}: {a}");
+    }
 }
 
 #[test]
