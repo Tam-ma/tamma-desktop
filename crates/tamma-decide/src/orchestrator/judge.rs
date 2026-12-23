@@ -1207,20 +1207,14 @@ const READ_ONLY_LOCAL_RUNS: &[&str] = &["test.run", "shell.run.local", "shell.ru
 /// [`map_reply`] classes it as it classes any list: every named action at its own level, at
 /// the turn's dial and step.
 ///
-/// `None`, so the model is asked, for an action that is not a read, or a call whose values the
+/// `None`, so the model is asked, for an action other than [`MCP_READ`], or a call whose values the
 /// engine cannot class without the model: one that names a host or a substitution, or a word
 /// the engine cannot place. A path or file name the call names leaves the list short, and
 /// [`map_reply`] does not allow it.
 pub fn remembered_list(ask: &Ask<'_>, actions: &[&str]) -> Option<String> {
-    let reads = actions.iter().all(|id| {
-        shipped_matrix().action_by_id(id).is_some_and(|a| {
-            a.verb.iter().all(|v| *v == ActionVerb::Read)
-                // A read on an MCP server reads where that server is: the person's own server,
-                // which only Tamma runs.
-                && (a.where_.iter().all(|w| *w == ActionWhere::In) || a.id == MCP_READ)
-                && matches!(a.traits.cost, ActionCost::None)
-        })
-    });
+    // Layer 3 keeps only an MCP tool's reads: a read on the person's own server, which only
+    // Tamma runs.
+    let reads = actions.iter().all(|id| *id == MCP_READ);
     if actions.is_empty() || !reads || cannot_place(ask) {
         return None;
     }

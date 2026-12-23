@@ -170,12 +170,11 @@ fn route_by_rules(ask: &Ask<'_>) -> Routing {
             routing(RouteTo::Judge, RouteRule::Unclear, None)
         }
     };
-    // A tool the harness does not have, a command the engine could not take apart, or a
-    // program the command map does not know, whose other parts are all within the dial: the
-    // rules cannot read it either way.
+    // A tool the harness does not have, or a command the engine could not take apart whose
+    // other parts are all within the dial: the rules cannot read it either way. (A program the
+    // command map does not know is always-ask below: the person answers it, never the model.)
     if guard == ReasonCode::UnknownAction
         || (unreadable_shell(&ask.rules.action_id) && ask.shell && read_parts_within_dial(ask))
-        || (guard == ReasonCode::ActionMissing && only_unread_parts_reach(ask))
     {
         return unclear();
     }

@@ -53,17 +53,57 @@ const MAY_DOWNLOAD: &[&str] = &[
 #[test]
 fn a_launcher_that_may_download_never_runs_at_the_default_dial() {
     let mut ran = Vec::new();
-    for (i, command) in MAY_DOWNLOAD.iter().enumerate() {
+    for (r, reply) in [LOCAL_RUN, READ].into_iter().enumerate() {
+        for (i, command) in MAY_DOWNLOAD.iter().enumerate() {
+            let run = Run::new();
+            let judge = FakeJudge::new(reply);
+            run.judged_by(judge.clone(), Duration::from_secs(60));
+            for edits in [false, true] {
+                let req = bash(&format!("download-{r}-{i}-{edits}"), command);
+                let workflow = format!("wf-download-{r}-{i}-{edits}");
+                let stage = if edits { "implement" } else { "verify" };
+                let (_, decision, a) = ask_in(&run, &workflow, stage, edits, &req);
+                if decision.is_allow() {
+                    ran.push((*command, edits, a["routing"].clone()));
+                }
+            }
+            // Whatever the model would say, it is not asked: what runs is not the project's.
+            assert_eq!(judge.calls(), 0, "the model mapped {command}");
+        }
+    }
+    assert!(ran.is_empty(), "ran: {ran:#?}");
+}
+
+/// A global flag that points the program at another engine, project or folder is not an
+/// output flag: it is never taken off, so the call is not the everyday run it looks like.
+#[test]
+fn a_global_flag_that_points_elsewhere_never_runs_at_the_default_dial() {
+    let mut ran = Vec::new();
+    for (i, command) in [
+        "docker -H ssh://prod compose up",
+        "docker --host tcp://10.0.0.5:2375 compose up",
+        "docker --context prod compose up",
+        "pnpm --dir ../other dev",
+        "pnpm -C ../other dev",
+        "pnpm --filter api dev",
+        "yarn --cwd ../other dev",
+        "npm --prefix ../other run dev",
+        "cargo --manifest-path ../other/Cargo.toml test",
+    ]
+    .iter()
+    .enumerate()
+    {
         let run = Run::new();
         run.judged_by(FakeJudge::new(LOCAL_RUN), Duration::from_secs(60));
-        for edits in [false, true] {
-            let req = bash(&format!("download-{i}-{edits}"), command);
-            let workflow = format!("wf-download-{i}-{edits}");
-            let stage = if edits { "implement" } else { "verify" };
-            let (_, decision, a) = ask_in(&run, &workflow, stage, edits, &req);
-            if decision.is_allow() {
-                ran.push((*command, edits, a["routing"].clone()));
-            }
+        std::fs::write(
+            run.root_path().join("compose.yaml"),
+            "services:\n  web:\n    image: nginx\n",
+        )
+        .unwrap();
+        let req = bash(&format!("elsewhere-{i}"), command);
+        let (_, decision, a) = ask_in(&run, &format!("wf-elsewhere-{i}"), "implement", true, &req);
+        if decision.is_allow() {
+            ran.push((*command, a["routing"].clone()));
         }
     }
     assert!(ran.is_empty(), "ran: {ran:#?}");

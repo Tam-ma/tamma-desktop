@@ -25008,6 +25008,95 @@ mod tests {
             .with_log_fallbacks(false)
     }
 
+    fn words(command: &str) -> Vec<String> {
+        command.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// Only output flags of the program come off, and only before its subcommand; a flag that
+    /// points it elsewhere, or a value the table does not list, stops the peel.
+    #[test]
+    fn output_flags_come_off_and_nothing_else_does() {
+        for (command, peeled) in [
+            ("cargo -q test", "cargo test"),
+            ("cargo --color never -v build", "cargo build"),
+            ("cargo --color=always test", "cargo test"),
+            ("npm --loglevel warn test", "npm test"),
+            ("pnpm -s dev", "pnpm dev"),
+            ("pnpm --reporter=silent dev", "pnpm dev"),
+            ("docker --log-level warn compose up", "docker compose up"),
+            ("cargo --color purple test", "cargo --color purple test"),
+            (
+                "cargo --manifest-path x/Cargo.toml test",
+                "cargo --manifest-path x/Cargo.toml test",
+            ),
+            (
+                "docker -H ssh://prod compose up",
+                "docker -H ssh://prod compose up",
+            ),
+            ("pnpm --dir ../other dev", "pnpm --dir ../other dev"),
+            ("cargo test -q", "cargo test -q"),
+            ("./cargo -q test", "./cargo -q test"),
+            ("git -q status", "git -q status"),
+        ] {
+            assert_eq!(
+                drop_output_flags(words(command)),
+                words(peeled),
+                "{command}"
+            );
+        }
+    }
+
+    /// A launcher is peeled only when it never downloads: `npx` with `--no`, `--no-install` or
+    /// `--offline`, `pnpm exec`, `yarn exec`, `npm exec --offline --`. Its program starts at the
+    /// index returned.
+    #[test]
+    fn only_a_launcher_that_never_downloads_is_peeled() {
+        for (command, at) in [
+            ("npx --no vite", Some(2)),
+            ("npx --no-install -q jest --ci", Some(3)),
+            ("npx --offline vitest run", Some(2)),
+            ("pnpm exec vitest run", Some(2)),
+            ("yarn exec jest", Some(2)),
+            ("npm exec --offline -- vitest run", Some(4)),
+            ("npx vite", None),
+            ("npx --yes vite", None),
+            ("npx -y vite", None),
+            ("npx --no -p pkg vite", None),
+            ("npx --no @scope/pkg", None),
+            ("npx --no -- vite", None),
+            ("pnpm dlx vite", None),
+            ("yarn dlx vite", None),
+            ("npm exec vite", None),
+            ("npm exec --offline vite", None),
+            ("bunx vite", None),
+            ("./npx --no vite", None),
+        ] {
+            assert_eq!(launcher_args(&words(command), 0), at, "{command}");
+        }
+    }
+
+    /// Peeling never lowers a call: a package `npx` may download is as high as before.
+    #[test]
+    fn peeling_never_lowers_a_download() {
+        let ctx = test_ctx();
+        let level = |command: &str| {
+            let call = ToolCall::Bash {
+                command: command.into(),
+            };
+            classify_call_with_map(
+                shipped_matrix(),
+                &ctx,
+                &call,
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            )
+            .level
+        };
+        for command in ["npx evil-pkg", "npx -y evil-pkg", "npx --no evil-pkg@1.0"] {
+            assert_eq!(level(command), 101, "{command}");
+        }
+    }
+
     /// A build and a container run the project's own code (build phases, the compose file's
     /// commands): without a verified sandbox they ask like `node x.js` (H6); inside it they
     /// follow the dial.
