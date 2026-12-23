@@ -171,13 +171,16 @@ impl Fixture {
     }
 
     /// A turn in a folder: these turns resume their session, and a turn that names no folder
-    /// is advisory and never resumes.
+    /// is advisory and never resumes. The folder is set on the spec, not sent: only the owning
+    /// subsystem names a turn's folder, never an IPC caller (`TurnSpec::cwd` is not read).
     fn claude_turn_spec(workflow: &str) -> TurnSpec {
-        spec(json!({
-            "workflow_id": workflow, "role": "orc", "input": "go", "cwd": project_folder(),
+        let mut turn: TurnSpec = spec(json!({
+            "workflow_id": workflow, "role": "orc", "input": "go",
             "model": {"instance_id": "claude-work", "model": "claude-haiku-4-5"},
             "estimated_input_tokens": 10_000, "max_output_tokens": 100
-        }))
+        }));
+        turn.cwd = Some(project_folder());
+        turn
     }
 
     fn watermarks(&self) -> Value {

@@ -82,19 +82,25 @@ fn project_folder() -> std::path::PathBuf {
     tamma_core::paths::canonicalize(std::env::temp_dir()).unwrap()
 }
 
+/// `v` as a turn in [`project_folder`]. The folder is set on the spec, not sent: only the
+/// owning subsystem names a turn's folder, never an IPC caller (`TurnSpec::cwd` is not read).
+fn in_folder(v: Value) -> tamma_providers::hub::TurnSpec {
+    let mut s: tamma_providers::hub::TurnSpec = spec(v);
+    s.cwd = Some(project_folder());
+    s
+}
+
 fn turn(hub: &ProviderHub, wf: &str, role: &str) -> Value {
-    hub.run_turn(spec(json!({
-        "workflow_id": wf, "run_id": wf, "role": role, "task": "work", "input": "do it",
-        "cwd": project_folder()
+    hub.run_turn(in_folder(json!({
+        "workflow_id": wf, "run_id": wf, "role": role, "task": "work", "input": "do it"
     })))
     .unwrap()
 }
 
 fn review(hub: &ProviderHub, wf: &str, author: &str, model: &str) -> Value {
-    hub.run_turn(spec(json!({
+    hub.run_turn(in_folder(json!({
         "workflow_id": wf, "run_id": wf, "role": "reviewer", "task": "review",
-        "input": "review it", "review_authors": [author], "review_author_models": [model],
-        "cwd": project_folder()
+        "input": "review it", "review_authors": [author], "review_author_models": [model]
     })))
     .expect("a review never fails for want of a second provider")
 }
@@ -530,10 +536,9 @@ fn a_review_never_blocks_whatever_accounts_exist() {
 
 fn review_by(hub: &ProviderHub, wf: &str, authors: &[(&str, &str)]) -> Value {
     let (ids, models): (Vec<&str>, Vec<&str>) = authors.iter().copied().unzip();
-    hub.run_turn(spec(json!({
+    hub.run_turn(in_folder(json!({
         "workflow_id": wf, "run_id": wf, "role": "reviewer", "task": "review",
-        "input": "review it", "review_authors": ids, "review_author_models": models,
-        "cwd": project_folder()
+        "input": "review it", "review_authors": ids, "review_author_models": models
     })))
     .expect("a review never fails for want of a second provider")
 }
@@ -876,9 +881,9 @@ fn a_reviewer_turn_never_resumes_an_authors_session_even_unnamed() {
     let authored = turn(&hub, wf, "planner");
     let author_session = authored["native_thread_id"].as_str().unwrap().to_owned();
     let out = hub
-        .run_turn(spec(json!({
+        .run_turn(in_folder(json!({
             "workflow_id": wf, "run_id": wf, "role": "reviewer", "task": "review",
-            "input": "review it", "cwd": project_folder()
+            "input": "review it"
         })))
         .unwrap();
     assert_eq!(out["status"], "completed", "{out}");
@@ -1541,9 +1546,8 @@ fn a_turn_that_asks_for_a_fresh_session_never_resumes_the_routes_session() {
     .unwrap();
     let wf = "wf-steps";
     let fresh = |role: &str, input: &str| {
-        let mut s: tamma_providers::hub::TurnSpec = spec(json!({
-            "workflow_id": wf, "run_id": wf, "role": role, "task": "step", "input": input,
-            "cwd": project_folder()
+        let mut s = in_folder(json!({
+            "workflow_id": wf, "run_id": wf, "role": role, "task": "step", "input": input
         }));
         s.fresh_session = true;
         hub.run_turn(s).unwrap()
@@ -1562,9 +1566,9 @@ fn a_turn_that_asks_for_a_fresh_session_never_resumes_the_routes_session() {
     assert_ne!(built_session, planner_session);
 
     // The implementer's report follow-up names the session it made and resumes it.
-    let mut follow_up: tamma_providers::hub::TurnSpec = spec(json!({
+    let mut follow_up = in_folder(json!({
         "workflow_id": wf, "run_id": wf, "role": "implementer", "task": "report",
-        "input": "report", "cwd": project_folder()
+        "input": "report"
     }));
     follow_up.required_session = Some(("claude-1".into(), built_session.clone()));
     let out = hub.run_turn(follow_up).unwrap();
