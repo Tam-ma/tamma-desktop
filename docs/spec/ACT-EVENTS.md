@@ -512,11 +512,16 @@ neither.
 
 A fault in Tamma's own check, not an act: a coding step's guarded test files hashed differently
 from the red tests the run is held to, and when Tamma compared the files themselves with red's
-snapshot (and a file red's snapshot does not name with its blob before the run), no file
-differed (Tam-ma/tamma#875). Nothing was refused: the step was judged as unedited and spent no
-attempt. Written once per pair of hashes, in the transaction that advances the run, with the
-run's common `DEVRUN.*` fields. It never carries file content, and nothing is filed in the
-project's tracker.
+snapshot (and a file red's snapshot does not name with the file before the run), no file
+differed (Tam-ma/tamma#875). The files are compared as the hash reads them: a source file by
+its test code, line endings as LF (or whole bytes for a run hashed whole). Whenever the check
+cannot be sure, it records nothing and the refusal stands: no base commit, an incomplete start
+snapshot, a symlink where a guarded file is or was, a file that cannot be read, or a file whose
+state before the run is unknown. On the local engine the step is judged by the held hash and
+spends no attempt, and its receipt keeps its own hash with that fact; a remote engine gets the
+step's own hash, and its policy decides. Written once per pair of hashes, in the transaction
+that advances the run, with the run's common `DEVRUN.*` fields. It never carries file content,
+and nothing is filed in the project's tracker.
 
 | field | what |
 |---|---|
@@ -524,8 +529,8 @@ project's tracker.
 | `faultStage`, `faultStepSeq` | The step whose files were checked. |
 | `heldSha256` | The red-test hash the run is held to. |
 | `stepSha256` | The hash the step's files gave. |
-| `files` | The files compared (redacted names, at most 50). |
-| `fileCount` | How many files were compared. |
+| `files` | The guarded files red's record and the guarded list disagree on (redacted names, at most 50). |
+| `fileCount` | How many files the two lists disagree on. |
 
 Tags: `projectId`, `runId`, `workflowId`, as every `DEVRUN.*` event.
 

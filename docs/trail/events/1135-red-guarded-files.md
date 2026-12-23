@@ -24,6 +24,14 @@ no attempt, and `DEVRUN.REFUSAL.UNCONFIRMED` records Tamma's fault once, with na
 only. When files differ, the refusal names each one (added, removed or changed) and what
 settles it. Runs whose red record predates this PR now go through this way too.
 
+Review (Fable) then found the check too willing to clear a step. A symlink, a file whose
+state before the run nobody kept, an incomplete start snapshot, or a missing base commit
+each read as "unchanged". Each now means the check cannot run, and the refusal stands. Files
+are compared as the hash reads them (test part, LF), not as raw bytes. The policy is no longer
+handed a swapped hash: the receipt keeps the step's own hash with a `red_edit_unconfirmed`
+fact, and only the local policy uses it; a remote engine gets the real hash. The fault and its
+event name only the files the two lists disagree on.
+
 ## What we learned
 - Two lists that should be one drift apart quietly. The two-session red sites extended the list
   before hashing, and the one-session site extended it after. Give the hash and the comparison
@@ -32,3 +40,9 @@ settles it. Runs whose red record predates this PR now go through this way too.
   record it too.
 - A hash says that something differs, not what. Before refusing on a hash, read the files it
   covers: a disagreement only the hash shows is Tamma's fault, not the agent's.
+- A check that clears a refusal must be sure. Every "can't tell" (a symlink, an unknown prior
+  state, an unset base) has to keep the refusal, never read as "same".
+- Compare by the rule the hash uses. Raw bytes and the hash disagree on CRLF and on inline-test
+  files, and the check then refuses what the hash would pass.
+- Don't rewrite a policy's input to steer it. Give it the real value and a fact, and let the
+  policy decide; a remote policy then sees what happened.

@@ -4700,6 +4700,7 @@ impl Workflows {
             work.as_ref(),
             local_coding_state(row).is_some_and(|s| s.is_revision_run),
             true,
+            row.engine == "local",
             &row.run_id,
             row.step_seq,
             &stage,
@@ -5516,6 +5517,7 @@ impl Workflows {
                 work.as_ref(),
                 local_coding_state(row).is_some_and(|s| s.is_revision_run),
                 false,
+                row.engine == "local",
                 &row.run_id,
                 row.step_seq,
                 &stage,
@@ -5837,14 +5839,68 @@ impl Workflows {
         corpus
     }
 
+    /// Measures a coding step (`measure_coding_steps`). An edit of the red tests
+    /// the hashes show and the files do not (Tam-ma/tamma#875) is judged here by the hash the
+    /// run is held to, and its receipt carries the step's own hash with the fact, for the local
+    /// policy (`local_policy`) to decide; a remote policy gets the step's hash as it is.
     #[allow(clippy::too_many_arguments)]
     fn measure_coding(
+        &self,
+        work: Option<&crate::engine::WorkflowRow>,
+        revision: bool,
+        deterministic_verify: bool,
+        local_policy: bool,
+        run_id: &str,
+        step_seq: u32,
+        stage: &str,
+        root: &Path,
+        git: Option<&tamma_git::Git>,
+        facts: &mut Facts,
+        receipt: &mut StepReceipt,
+        docs: &mut Vec<(DocKind, String)>,
+        na_claims: &[coding::NaClaim],
+        assertion_decisions: &[tracked_guard::AssertionDecision],
+    ) -> Result<()> {
+        facts.unconfirmed_red_edit = None;
+        self.measure_coding_steps(
+            work,
+            revision,
+            deterministic_verify,
+            local_policy,
+            run_id,
+            step_seq,
+            stage,
+            root,
+            git,
+            facts,
+            receipt,
+            docs,
+            na_claims,
+            assertion_decisions,
+        )?;
+        if let Some(u) = facts.unconfirmed_red_edit.take() {
+            let c = receipt.coding.get_or_insert_with(Default::default);
+            // The one-session step's hash is its head's; any other step's, its own.
+            if stage == coding::SESSION && facts.direct_fix_reason.is_none() {
+                c.head_red_tests_sha256 = Some(u.step_sha256);
+            } else {
+                c.red_tests_sha256 = Some(u.step_sha256);
+            }
+            c.red_edit_unconfirmed = Some(u.fact);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn measure_coding_steps(
         &self,
         work: Option<&crate::engine::WorkflowRow>,
         // A revision run (see [`coding::revision_accepts`]).
         revision: bool,
         // Deterministic one-session VERIFY (no agent turn): populates build/tests/lint directly.
         deterministic_verify: bool,
+        // The run's policy is the local one (`coding::State`), not Tamma AI's.
+        local_policy: bool,
         run_id: &str,
         step_seq: u32,
         stage: &str,
@@ -6323,7 +6379,8 @@ impl Workflows {
                 let c = receipt.coding.get_or_insert_with(Default::default);
                 // Checked against the files before any refusal goes out (tamma#875).
                 let step = step_hash(facts);
-                c.red_tests_sha256 = checked_red_hash(git, root, facts, stage, step_seq, step);
+                c.red_tests_sha256 =
+                    checked_red_hash(git, root, facts, stage, step_seq, step, local_policy);
                 let checked_hash = c.red_tests_sha256.clone();
                 // Deterministically validate any edit to pre-existing tracked tests or tracked
                 // test helpers against `base_oid` BEFORE recording a proposal or forwarding
@@ -6431,7 +6488,13 @@ impl Workflows {
                                         facts.guarded_test_files = guarded;
                                         let step = step_hash(facts);
                                         c.red_tests_sha256 = checked_red_hash(
-                                            git, root, facts, stage, step_seq, step,
+                                            git,
+                                            root,
+                                            facts,
+                                            stage,
+                                            step_seq,
+                                            step,
+                                            local_policy,
                                         );
                                         checked_hash = c.red_tests_sha256.clone();
                                         hash_changed = checked_hash != held;
@@ -6578,7 +6641,14 @@ impl Workflows {
                 // What session's, green's, or verify's edit of the red tests changed, for both
                 // the escalation decision card and the next rerun attempt's feedback note so the
                 // developer knows the exact file(s) and lines that differed.
-                if matches!(stage, coding::SESSION | coding::GREEN | coding::VERIFY) {
+                if matches!(
+                    stage,
+                    coding::SESSION
+                        | coding::GREEN
+                        | coding::REFACTOR
+                        | coding::VERIFY
+                        | coding::SELF_REVIEW
+                ) {
                     let held = facts
                         .held_red_sha256
                         .clone()
@@ -7359,9 +7429,12 @@ impl Workflows {
             facts.proposed_red_change_reason = None;
             if let (Some(sha), Some(files)) = (inspected.red_tree_sha.clone(), inspected.snapshot) {
                 facts.red_snapshots.clear();
-                facts
-                    .red_snapshots
-                    .push(store::RedSnapshot { sha256: sha, files });
+                let symlinks = left_out(&facts.red_guarded_files, &files);
+                facts.red_snapshots.push(store::RedSnapshot {
+                    sha256: sha,
+                    files,
+                    symlinks: Some(symlinks),
+                });
             }
         }
         facts.tests_written = rc.tests_written();
@@ -7487,7 +7560,8 @@ impl Workflows {
             }
         };
         // Checked against the files before any refusal goes out (tamma#875).
-        let head_sha = checked_red_hash(git, root, facts, stage, step_seq, head_sha);
+        // A one-session run's policy is always the local one.
+        let head_sha = checked_red_hash(git, root, facts, stage, step_seq, head_sha, true);
         let c = receipt.coding.get_or_insert_with(Default::default);
         c.head_red_tests_sha256 = head_sha;
         let held = facts
@@ -7979,8 +8053,9 @@ impl Workflows {
             if let (Some(before), Some(after)) = (before, local_coding_state(&row)) {
                 review_loop_events(tx, &row, &before, &after)?;
                 red_edit_events(tx, &row, &before, &after, &mut data.facts)?;
-                refusal_fault_events(tx, &row, &mut data.facts)?;
             }
+            // Tamma's own faults, whichever policy runs the run.
+            refusal_fault_events(tx, &row, &mut data.facts)?;
             if let Some(id) = &advance.remote_run_id {
                 row.remote_run_id = Some(id.clone());
             }
@@ -9678,95 +9753,191 @@ fn keep_red_snapshot(git: Option<&tamma_git::Git>, root: &Path, facts: &mut Fact
         tracing::warn!("could not keep the red test files");
         return;
     };
-    facts
-        .red_snapshots
-        .push(store::RedSnapshot { sha256: sha, files });
+    let symlinks = left_out(&facts.guarded_test_files, &files);
+    facts.red_snapshots.push(store::RedSnapshot {
+        sha256: sha,
+        files,
+        symlinks: Some(symlinks),
+    });
     let held = facts.held_red_sha256.clone();
     prune_red_snapshots(&mut facts.red_snapshots, held.as_deref());
 }
 
+/// The paths of `listed` a snapshot's `files` left out (the symlinks it does not keep).
+fn left_out(listed: &[String], files: &[(String, Option<String>)]) -> Vec<String> {
+    let kept: std::collections::BTreeSet<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    let mut out: Vec<String> = listed
+        .iter()
+        .filter(|p| !kept.contains(p.as_str()))
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What Tamma's check of the files found ([`red_edit_differences`]).
+struct RedEditCheck {
+    /// The guarded files red's record and the guarded list disagree on.
+    disagree: Vec<String>,
+    /// The files that differ from red's record.
+    diffs: Vec<super::refusal_check::FileDifference>,
+}
+
 /// What the files themselves say of an edit of the red tests the hashes show (Tam-ma/tamma#875
-/// step 1): the files compared (red's snapshot `held` and the guarded ones, symlinks left out,
-/// as red's snapshot leaves them) and those that differ from red's record. A file red's
-/// snapshot does not name is compared with its blob before the run. `None` when Tamma cannot
-/// check: no git, no snapshot kept for `held`, or a file it cannot read.
+/// step 1): every file red's snapshot `held` names or the run guards now, compared by what the
+/// hash reads of it ([`trusted::red_hash_part`]) with red's snapshot of it, or, for a file the
+/// snapshot does not name, with the file before the run (as the run's start kept it when dirty
+/// then, else as at the base commit). Each file is read once. `None` whenever the check cannot
+/// be sure, so the refusal stands: no git or base commit, no snapshot for `held` or one that
+/// cannot say which symlinks it left out, a symlink where a guarded file is or was, a file that
+/// cannot be read, an incomplete start snapshot, or a file whose state before the run is unknown.
 fn red_edit_differences(
     git: Option<&tamma_git::Git>,
     root: &Path,
     facts: &Facts,
     held: &str,
-) -> Option<(Vec<String>, Vec<super::refusal_check::FileDifference>)> {
+) -> Option<RedEditCheck> {
+    use std::collections::{BTreeMap, BTreeSet};
     let git = git?;
+    let base_ref = facts.base_oid.as_deref()?;
+    if facts.base_tracked_snapshot_incomplete {
+        return None;
+    }
     let snap = facts.red_snapshots.iter().find(|s| s.sha256 == held)?;
-    let mut paths: Vec<String> = snap
+    let red_links: BTreeSet<&str> = snap.symlinks.as_ref()?.iter().map(String::as_str).collect();
+    let red: BTreeMap<&str, Option<&str>> = snap
         .files
         .iter()
-        .map(|(p, _)| p.clone())
-        .chain(facts.guarded_test_files.iter().cloned())
+        .map(|(p, o)| (p.as_str(), o.as_deref()))
         .collect();
-    paths.sort();
-    paths.dedup();
-    let mut now = Vec::new();
-    for path in paths {
-        let full = trusted::contained_file(root, &path)?;
-        if trusted::is_symlink(&full) {
-            continue;
-        }
-        let blob = if full.is_file() {
-            let bytes = std::fs::read(&full).ok()?;
-            let o = git
-                .cmd(root)
-                .args(["hash-object", "--no-filters", "--stdin"])
-                .stdin(bytes)
-                .run()
-                .ok()?;
-            Some(String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        } else {
-            None
-        };
-        now.push((path, blob));
+    let guarded: BTreeSet<&str> = facts
+        .guarded_test_files
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let red_names: BTreeSet<&str> = red
+        .keys()
+        .copied()
+        .chain(red_links.iter().copied())
+        .collect();
+    let disagree: Vec<String> = red_names
+        .symmetric_difference(&guarded)
+        .map(|p| (*p).to_owned())
+        .collect();
+    let paths: BTreeSet<&str> = red.keys().copied().chain(guarded.iter().copied()).collect();
+    // A symlink red left out stands where a file is compared: what it held cannot be told.
+    if paths.iter().any(|p| red_links.contains(p)) {
+        return None;
     }
-    // Before the run: a file dirty then as the run's start kept it, any other as at the base
-    // commit (missing there: missing then). A dirty file the start could not keep, or a
-    // symlink (guarded on its own), cannot be told.
-    let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
-    let tree = tracked_guard::ls_tree_base_entries(git, root, base_ref).ok()?;
-    let kept: std::collections::BTreeMap<&str, Option<&str>> = facts
+    let mut now = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let full = trusted::contained_file(root, path)?;
+        let bytes = match std::fs::symlink_metadata(&full) {
+            Ok(m) if m.is_file() => Some(std::fs::read(&full).ok()?),
+            // A symlink (or a folder) in a guarded file's place.
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+        now.push(((*path).to_owned(), bytes));
+    }
+    // What each file was before: red's blob, or the file before the run.
+    let kept: BTreeMap<&str, Option<&str>> = facts
         .base_tracked_snapshot
         .iter()
         .map(|(p, o)| (p.as_str(), o.as_deref()))
         .collect();
-    let dirty: std::collections::BTreeSet<&str> =
-        facts.dirty_before.iter().map(|(p, _)| p.as_str()).collect();
-    let mut base: std::collections::BTreeMap<String, Option<String>> = Default::default();
-    for (path, _) in &now {
-        let before = match kept.get(path.as_str()) {
-            Some(o) => o.map(str::to_owned),
-            None if dirty.contains(path.as_str()) => continue,
-            None => match tree.get(path) {
-                Some((mode, _)) if mode == "120000" => continue,
-                Some((_, oid)) => Some(oid.clone()),
-                None => None,
-            },
+    let dirty: BTreeSet<&str> = facts.dirty_before.iter().map(|(p, _)| p.as_str()).collect();
+    let mut tree = None;
+    let mut before: Vec<(&str, Option<String>)> = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let blob = match (red.get(path), kept.get(path)) {
+            (Some(o), _) => o.map(str::to_owned),
+            (None, Some(Some(o))) if o.starts_with(tracked_guard::SYMLINK_SNAPSHOT_PREFIX) => {
+                return None
+            }
+            (None, Some(o)) => o.map(str::to_owned),
+            (None, None) if dirty.contains(path) => return None,
+            (None, None) => {
+                if tree.is_none() {
+                    tree = Some(tracked_guard::ls_tree_base_entries(git, root, base_ref).ok()?);
+                }
+                match tree.as_ref().and_then(|t| t.get(*path)) {
+                    Some((mode, oid)) if mode == "100644" || mode == "100755" => Some(oid.clone()),
+                    // A symlink or a submodule at the base.
+                    Some(_) => return None,
+                    None => None,
+                }
+            }
         };
-        if before
-            .as_deref()
-            .is_some_and(|o| o.starts_with(tracked_guard::SYMLINK_SNAPSHOT_PREFIX))
-        {
-            continue;
-        }
-        base.insert(path.clone(), before);
+        before.push((*path, blob));
     }
-    let diffs = super::refusal_check::differences(&snap.files, &base, &now);
-    Some((now.into_iter().map(|(p, _)| p).collect(), diffs))
+    let oids: Vec<&str> = before.iter().filter_map(|(_, o)| o.as_deref()).collect();
+    let blobs = read_blobs(git, root, &oids)?;
+    let mut expected: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    for (path, oid) in &before {
+        let bytes = match oid {
+            Some(o) => Some(blobs.get(o.as_str())?.clone()),
+            None => None,
+        };
+        expected.insert((*path).to_owned(), bytes);
+    }
+    let whole = facts.whole_file_red_hash;
+    let diffs = super::refusal_check::differences(&expected, &now, |path, bytes| {
+        trusted::red_hash_part(path, bytes, whole)
+    })?;
+    Some(RedEditCheck { disagree, diffs })
 }
 
-/// The red-test hash step `step_seq` is judged by, once its hash `step` is checked against
-/// the files (Tam-ma/tamma#875 step 1). An edit the hash shows and no file does is no edit:
-/// the step is judged by the hash the run is held to, so it goes on and spends no attempt, and
-/// Tamma's fault is kept (names and hashes) for its `DEVRUN.REFUSAL.UNCONFIRMED` event. An edit
-/// the files show keeps its hash, and the files that differ are kept for the refusal's words
-/// (`Facts::red_edit_differences`). Unchecked (no snapshot, no git) the hash stands as today.
+/// The bytes of each git blob in `oids`, read in one `git cat-file --batch`. `None` when git
+/// cannot give one of them whole.
+fn read_blobs(
+    git: &tamma_git::Git,
+    root: &Path,
+    oids: &[&str],
+) -> Option<std::collections::BTreeMap<String, Vec<u8>>> {
+    let mut want: Vec<&str> = oids.to_vec();
+    want.sort_unstable();
+    want.dedup();
+    let mut blobs = std::collections::BTreeMap::new();
+    if want.is_empty() {
+        return Some(blobs);
+    }
+    let mut input = want.join("\n").into_bytes();
+    input.push(b'\n');
+    let out = git
+        .cmd(root)
+        .args(["cat-file", "--batch"])
+        .stdin(input)
+        .run()
+        .ok()
+        .filter(|o| o.code == Some(0))?;
+    let mut rest = out.stdout.as_slice();
+    for oid in want {
+        let end = rest.iter().position(|&b| b == b'\n')?;
+        let header = std::str::from_utf8(&rest[..end]).ok()?;
+        rest = &rest[end + 1..];
+        let mut parts = header.split(' ');
+        if parts.next() != Some(oid) || parts.next() != Some("blob") {
+            return None;
+        }
+        let size: usize = parts.next()?.parse().ok()?;
+        let body = rest.get(..size)?;
+        blobs.insert(oid.to_owned(), body.to_vec());
+        rest = rest.get(size + 1..)?;
+    }
+    Some(blobs)
+}
+
+/// The red-test hash step `step_seq`'s own decisions here go by, once its hash `step` is
+/// checked against the files (Tam-ma/tamma#875 step 1). An edit the hash shows and no file
+/// does is Tamma's fault, kept (names and hashes) for its `DEVRUN.REFUSAL.UNCONFIRMED` event,
+/// and the step's receipt keeps its own hash: with `local_policy`, it also says so
+/// (`Facts::unconfirmed_red_edit`), the local policy judges the step by the held hash, and so
+/// does what Tamma decides here; a remote policy gets the mismatch as it is. An edit the files
+/// show keeps its hash, and the files that differ are kept for the refusal's words
+/// (`Facts::red_edit_differences`). Unchecked, the hash stands as the step gave it.
 fn checked_red_hash(
     git: Option<&tamma_git::Git>,
     root: &Path,
@@ -9774,8 +9945,10 @@ fn checked_red_hash(
     stage: &str,
     step_seq: u32,
     step: Option<String>,
+    local_policy: bool,
 ) -> Option<String> {
     facts.red_edit_differences.clear();
+    facts.unconfirmed_red_edit = None;
     // A fault this step kept from an earlier hash of it is replaced by what this one shows.
     facts
         .refusal_faults
@@ -9790,33 +9963,50 @@ fn checked_red_hash(
     if sha == held || facts.approved_red_changes.iter().any(|a| a.sha256 == sha) {
         return step;
     }
-    let Some((files, diffs)) = red_edit_differences(git, root, facts, &held) else {
+    let Some(check) = red_edit_differences(git, root, facts, &held) else {
         return step;
     };
-    if !diffs.is_empty() {
-        facts.red_edit_differences = diffs;
+    if !check.diffs.is_empty() {
+        facts.red_edit_differences = check.diffs;
         return step;
     }
-    let fault = store::RefusalFault {
-        step_seq,
-        stage: stage.to_owned(),
-        check: coding::RED_TESTS_EDITED.to_owned(),
-        held_sha256: held.clone(),
+    keep_fault(
+        &mut facts.refusal_faults,
+        store::RefusalFault {
+            step_seq,
+            stage: stage.to_owned(),
+            check: coding::RED_TESTS_EDITED.to_owned(),
+            held_sha256: held.clone(),
+            step_sha256: sha.clone(),
+            files: check.disagree.clone(),
+            recorded: false,
+        },
+    );
+    if !local_policy {
+        return step;
+    }
+    facts.unconfirmed_red_edit = Some(store::UnconfirmedRedHash {
         step_sha256: sha,
-        files,
-        recorded: false,
-    };
-    let faults = &mut facts.refusal_faults;
-    // One fault per pair of hashes: a later step with the same files records no other.
-    if !faults
+        fact: super::receipt::UnconfirmedRedEdit {
+            held_sha256: held.clone(),
+            files: check.disagree,
+        },
+    });
+    Some(held)
+}
+
+/// Keeps `fault` unless one for the same two hashes is kept (a later step with the same files
+/// records no other); past [`store::RefusalFault::MAX_KEPT`], the oldest go.
+fn keep_fault(faults: &mut Vec<store::RefusalFault>, fault: store::RefusalFault) {
+    if faults
         .iter()
         .any(|f| f.held_sha256 == fault.held_sha256 && f.step_sha256 == fault.step_sha256)
     {
-        faults.push(fault);
-        let over = faults.len().saturating_sub(store::RefusalFault::MAX_KEPT);
-        faults.drain(..over);
+        return;
     }
-    Some(held)
+    faults.push(fault);
+    let over = faults.len().saturating_sub(store::RefusalFault::MAX_KEPT);
+    faults.drain(..over);
 }
 
 /// The kept snapshot `sha` of the red tests as text, file by file (a file missing from it is
@@ -11878,6 +12068,7 @@ mod tests {
             red_snapshots: vec![store::RedSnapshot {
                 sha256: orig_sha,
                 files: snap_files,
+                symlinks: None,
             }],
             ..Default::default()
         };
@@ -12134,6 +12325,7 @@ mod tests {
         let snap = |sha: String| store::RedSnapshot {
             sha256: sha,
             files: Vec::new(),
+            symlinks: None,
         };
         let max = store::RedSnapshot::MAX_KEPT;
         let fresh =
@@ -13282,6 +13474,7 @@ diff --git a/src/greet.rs b/src/greet.rs
             red_snapshots: vec![store::RedSnapshot {
                 sha256: red_sha,
                 files: snapshot,
+                symlinks: Some(Vec::new()),
             }],
             ..Default::default()
         };
@@ -13334,8 +13527,9 @@ diff --git a/src/greet.rs b/src/greet.rs
     }
 
     /// The recorded layout: the lists differ, every file is as red left it (the data file as
-    /// the base has it). The step is judged by red's hash, so it goes on and spends no attempt,
-    /// and Tamma's fault is recorded once, with names and hashes only.
+    /// the base has it). Tamma's own decisions go by red's hash, the step's receipt keeps its
+    /// own with the fact for the local policy, and Tamma's fault is recorded once, with the
+    /// names the two lists disagree on and the hashes only.
     #[test]
     fn the_benchmark_s_two_lists_with_unchanged_files_are_no_refusal_and_a_recorded_fault() {
         let mut b = benchmark_layout();
@@ -13347,8 +13541,20 @@ diff --git a/src/greet.rs b/src/greet.rs
             coding::SESSION,
             3,
             Some(b.step.clone()),
+            true,
         );
-        assert_eq!(judged, held, "judged as unedited: no red_tests_edited");
+        assert_eq!(judged, held, "Tamma's own decisions go by red's hash");
+        let u = b
+            .facts
+            .unconfirmed_red_edit
+            .clone()
+            .expect("the receipt's fact");
+        assert_eq!(
+            u.step_sha256, b.step,
+            "the receipt keeps the step's own hash"
+        );
+        assert_eq!(Some(&u.fact.held_sha256), held.as_ref());
+        assert_eq!(u.fact.files, [BENCH_DATA]);
         assert!(b.facts.red_edit_differences.is_empty());
         assert_eq!(b.facts.refusal_faults.len(), 1);
         let f = &b.facts.refusal_faults[0];
@@ -13356,8 +13562,11 @@ diff --git a/src/greet.rs b/src/greet.rs
         assert_eq!((f.stage.as_str(), f.step_seq), (coding::SESSION, 3));
         assert_eq!(Some(&f.held_sha256), held.as_ref());
         assert_eq!(f.step_sha256, b.step);
-        assert!(f.files.iter().any(|p| p == BENCH_DATA), "{:?}", f.files);
-        assert_eq!(f.files.len(), 9);
+        assert_eq!(
+            f.files,
+            [BENCH_DATA],
+            "only the names the lists disagree on"
+        );
         // The next step with the same files records no other fault.
         checked_red_hash(
             Some(&b.git),
@@ -13366,6 +13575,7 @@ diff --git a/src/greet.rs b/src/greet.rs
             coding::VERIFY,
             4,
             Some(b.step.clone()),
+            true,
         );
         assert_eq!(b.facts.refusal_faults.len(), 1);
 
@@ -13388,7 +13598,7 @@ diff --git a/src/greet.rs b/src/greet.rs
         assert_eq!(p["faultStage"], coding::SESSION);
         assert_eq!(p["heldSha256"].as_str(), held.as_deref());
         assert_eq!(p["stepSha256"], b.step.as_str());
-        assert_eq!(p["fileCount"], 9);
+        assert_eq!(p["fileCount"], 1);
         assert!(p["files"]
             .as_array()
             .unwrap()
@@ -13415,8 +13625,10 @@ diff --git a/src/greet.rs b/src/greet.rs
             coding::SESSION,
             3,
             Some(step.clone()),
+            true,
         );
         assert_eq!(judged.as_deref(), Some(step.as_str()), "the edit stands");
+        assert!(b.facts.unconfirmed_red_edit.is_none());
         assert!(
             b.facts.refusal_faults.is_empty(),
             "no fault: the files differ"
@@ -13443,6 +13655,7 @@ diff --git a/src/greet.rs b/src/greet.rs
             coding::SESSION,
             4,
             Some(step),
+            true,
         );
         let got: Vec<(&str, super::super::refusal_check::FileChange)> = b
             .facts
@@ -13458,6 +13671,101 @@ diff --git a/src/greet.rs b/src/greet.rs
                 ("test/extra.test.js", Added),
                 (BENCH_NEW, Removed),
             ]
+        );
+    }
+
+    /// A remote policy gets the mismatch as it is: the step's own hash, no fact; the fault is
+    /// still Tamma's and kept.
+    #[test]
+    fn a_remote_policy_gets_the_step_s_own_hash() {
+        let mut b = benchmark_layout();
+        let judged = checked_red_hash(
+            Some(&b.git),
+            &b.repo,
+            &mut b.facts,
+            coding::GREEN,
+            3,
+            Some(b.step.clone()),
+            false,
+        );
+        assert_eq!(judged.as_deref(), Some(b.step.as_str()));
+        assert!(b.facts.unconfirmed_red_edit.is_none());
+        assert_eq!(b.facts.refusal_faults.len(), 1);
+    }
+
+    /// Whenever the check cannot be sure, it says nothing and the refusal stands: no base
+    /// commit, an incomplete start snapshot, a snapshot that cannot say which symlinks it left
+    /// out, a symlink in a guarded file's place, and a file whose state before is unknown.
+    #[test]
+    fn a_check_that_cannot_be_sure_leaves_the_refusal_standing() {
+        let stands = |b: &mut Benchmark| {
+            let step = trusted::red_tests_sha256(&b.repo, &b.facts.guarded_test_files);
+            let judged = checked_red_hash(
+                Some(&b.git),
+                &b.repo,
+                &mut b.facts,
+                coding::GREEN,
+                3,
+                Some(step.clone()),
+                true,
+            );
+            assert_eq!(judged, Some(step));
+            assert!(b.facts.refusal_faults.is_empty());
+            assert!(b.facts.unconfirmed_red_edit.is_none());
+        };
+        let mut b = benchmark_layout();
+        b.facts.base_oid = None;
+        stands(&mut b);
+        let mut b = benchmark_layout();
+        b.facts.base_tracked_snapshot_incomplete = true;
+        stands(&mut b);
+        let mut b = benchmark_layout();
+        b.facts.red_snapshots[0].symlinks = None;
+        stands(&mut b);
+        #[cfg(unix)]
+        {
+            let mut b = benchmark_layout();
+            std::fs::write(b.repo.join("weak.js"), "test('x', () => {});\n").unwrap();
+            std::fs::remove_file(b.repo.join(BENCH_NEW)).unwrap();
+            std::os::unix::fs::symlink("../weak.js", b.repo.join(BENCH_NEW)).unwrap();
+            stands(&mut b);
+            let mut b = benchmark_layout();
+            b.facts.red_snapshots[0].symlinks = Some(vec![BENCH_NEW.into()]);
+            stands(&mut b);
+        }
+        // Dirty at the start with nothing kept of it, and gone now.
+        let mut b = benchmark_layout();
+        b.facts.guarded_test_files.push("test/dirty.test.js".into());
+        b.facts
+            .dirty_before
+            .push(("test/dirty.test.js".into(), "x".into()));
+        stands(&mut b);
+    }
+
+    /// Faults are kept once per pair of hashes, and past the cap the oldest go.
+    #[test]
+    fn faults_are_kept_once_and_the_oldest_go_past_the_cap() {
+        let fault = |i: usize| store::RefusalFault {
+            step_seq: u32::try_from(i).unwrap(),
+            stage: coding::GREEN.into(),
+            check: coding::RED_TESTS_EDITED.into(),
+            held_sha256: "h".into(),
+            step_sha256: format!("s{i}"),
+            files: Vec::new(),
+            recorded: true,
+        };
+        let mut faults = Vec::new();
+        keep_fault(&mut faults, fault(0));
+        keep_fault(&mut faults, fault(0));
+        assert_eq!(faults.len(), 1);
+        for i in 1..=store::RefusalFault::MAX_KEPT {
+            keep_fault(&mut faults, fault(i));
+        }
+        assert_eq!(faults.len(), store::RefusalFault::MAX_KEPT);
+        assert_eq!(faults[0].step_sha256, "s1", "the oldest went");
+        assert_eq!(
+            faults.last().unwrap().step_sha256,
+            format!("s{}", store::RefusalFault::MAX_KEPT)
         );
     }
 }

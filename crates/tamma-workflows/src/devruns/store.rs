@@ -662,6 +662,10 @@ pub struct Facts {
     /// hashes only, each recorded once as `DEVRUN.REFUSAL.UNCONFIRMED`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refusal_faults: Vec<RefusalFault>,
+    /// This step's edit the hashes show and the files do not (Tam-ma/tamma#875), for the step's
+    /// receipt: its own hash and what the local policy judges it by. Never kept.
+    #[serde(skip)]
+    pub unconfirmed_red_edit: Option<UnconfirmedRedHash>,
     /// Every test-contract change approved by `red_review` on this run, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved_red_changes: Vec<ApprovedRedChange>,
@@ -869,6 +873,15 @@ pub struct RedEditChanges {
     pub text: String,
 }
 
+/// A step's red-test hash the files did not confirm (see `Facts::unconfirmed_red_edit`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnconfirmedRedHash {
+    /// The hash the step's files gave.
+    pub step_sha256: String,
+    /// What the receipt says of it.
+    pub fact: super::receipt::UnconfirmedRedEdit,
+}
+
 /// A refusal Tamma's check of the files did not confirm (Tam-ma/tamma#875): the hash a step's
 /// files gave differed from the one the run is held to, and no file differed from red's record.
 /// Names and hashes only, never content.
@@ -882,7 +895,8 @@ pub struct RefusalFault {
     pub held_sha256: String,
     /// The hash the step's files gave.
     pub step_sha256: String,
-    /// The files compared.
+    /// The guarded files the two lists disagree on: in red's record and not guarded now, or
+    /// guarded now and not in red's record.
     pub files: Vec<String>,
     /// Whether its event was recorded.
     #[serde(default)]
@@ -890,7 +904,8 @@ pub struct RefusalFault {
 }
 
 impl RefusalFault {
-    /// Faults kept per run (the oldest go first; each was recorded when it went).
+    /// Faults kept per run (the oldest go first; each was recorded when it went). A storage
+    /// floor that bounds the stored facts, not a policy: what a fault leads to is the flow's.
     pub const MAX_KEPT: usize = 20;
 }
 
@@ -899,6 +914,10 @@ impl RefusalFault {
 pub struct RedSnapshot {
     pub sha256: String,
     pub files: Vec<(String, Option<String>)>,
+    /// The guarded paths left out of `files` because a symlink stood there (it is guarded on
+    /// its own). `None`: kept before Tamma recorded them, so which were left out is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlinks: Option<Vec<String>>,
 }
 
 impl RedSnapshot {
