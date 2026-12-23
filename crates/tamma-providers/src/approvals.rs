@@ -12328,7 +12328,14 @@ mod heredoc_data_353 {
             "cat > a.txt <<-'EOF'\n\tx\n\tEOF\nsh ./after.sh",
         ] {
             let programs = part_programs(&repo, cmd);
-            assert!(programs.iter().any(|p| p == "sh"), "{cmd}: {programs:?}");
+            // Read as a command: `sh` by name, or, since scripts are read by their body
+            // (#1100), the script path the rules cannot read (`./after.sh` is not there).
+            assert!(
+                programs
+                    .iter()
+                    .any(|p| p == "sh" || p == tamma_decide::matrix::command_map::UNTRUSTED_PATH),
+                "{cmd}: {programs:?}"
+            );
             for dial in [25, 75] {
                 assert!(!repo.runs(dial, cmd), "{cmd} at {dial}");
             }
