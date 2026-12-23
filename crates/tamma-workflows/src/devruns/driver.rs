@@ -5775,24 +5775,21 @@ impl Workflows {
                 // Guard every test file git tracks too. Only run the full base-revision
                 // test + transitive-helper discovery when a base-tracked file was actually
                 // touched during RED (lazy & cached once per run for speed).
-                let mut guarded = facts.red_files.clone();
-                guarded.extend(
-                    git.map(|g| trusted::tracked_test_files(g, root))
-                        .unwrap_or_default(),
-                );
-                guarded.sort();
-                guarded.dedup();
                 let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
                 let changed_since_start = trusted::changed_between(&facts.dirty_before, &dirty);
-                let red_touched_base = match ensure_base_discovery_if_needed(
+                let red_touched_base = match red_guarded_files(
                     git,
+                    root,
                     root,
                     &base_ref,
                     &changed_since_start,
-                    &guarded,
+                    facts.red_files.clone(),
                     facts,
                 ) {
-                    Ok(v) => v,
+                    Ok((guarded, touched)) => {
+                        facts.guarded_test_files = guarded;
+                        touched
+                    }
                     Err(why) => {
                         facts.cached_test_run = None;
                         facts.cached_lint_run = None;
@@ -5802,14 +5799,6 @@ impl Workflows {
                         return Ok(());
                     }
                 };
-                facts.guarded_test_files = guarded;
-                if facts.base_discovery_done {
-                    facts
-                        .guarded_test_files
-                        .extend(facts.tracked_test_files.iter().cloned());
-                    facts.guarded_test_files.sort();
-                    facts.guarded_test_files.dedup();
-                }
                 facts.changed_tracked_test_files.clear();
                 facts.changed_tracked_assertions.clear();
                 facts.red_new_tests.clear();
@@ -6868,37 +6857,26 @@ impl Workflows {
             } else {
                 with_tests
             };
-            let mut guarded = facts.red_files.clone();
-            guarded.extend(
-                git.map(|g| trusted::tracked_test_files(g, root))
-                    .unwrap_or_default(),
-            );
-            guarded.sort();
-            guarded.dedup();
             let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
             let red_files_snapshot = facts.red_files.clone();
-            if let Err(why) = ensure_base_discovery_if_needed(
+            match red_guarded_files(
                 git,
+                root,
                 root,
                 &base_ref,
                 &red_files_snapshot,
-                &guarded,
+                red_files_snapshot.clone(),
                 facts,
             ) {
-                facts.cached_test_run = None;
-                facts.cached_lint_run = None;
-                facts.base_verify_escalation = Some(format!(
-                    "Could not read baseline test data from git ({why})."
-                ));
-                return Ok(());
-            }
-            facts.guarded_test_files = guarded;
-            if facts.base_discovery_done {
-                facts
-                    .guarded_test_files
-                    .extend(facts.tracked_test_files.iter().cloned());
-                facts.guarded_test_files.sort();
-                facts.guarded_test_files.dedup();
+                Ok((guarded, _)) => facts.guarded_test_files = guarded,
+                Err(why) => {
+                    facts.cached_test_run = None;
+                    facts.cached_lint_run = None;
+                    facts.base_verify_escalation = Some(format!(
+                        "Could not read baseline test data from git ({why})."
+                    ));
+                    return Ok(());
+                }
             }
             if facts.held_red_sha256.is_none() {
                 facts.lint_red_hash = None;
@@ -6961,10 +6939,18 @@ impl Workflows {
             after_text: String,
             red_tree_sha: Option<String>,
             snapshot: Option<Vec<(String, Option<String>)>>,
+            /// Why base discovery could not read git, when it could not.
+            discovery_err: Option<String>,
         }
 
         let previously_guarded = facts.guarded_test_files.clone();
         let has_held_red = facts.held_red_sha256.is_some();
+        let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+        let dirty_now = git
+            .map(|g| trusted::dirty_files(g, root))
+            .unwrap_or_default();
+        let changed_since_start = trusted::changed_between(&facts.dirty_before, &dirty_now);
+        let test_command = facts.test_command.clone();
         let run_result = self.run_at(
             root,
             run_id,
@@ -6972,7 +6958,7 @@ impl Workflows {
             git,
             &rev,
             overlay_vec.as_deref(),
-            facts.test_command.as_ref(),
+            test_command.as_ref(),
             |scratch, overlaid| {
                 let red_files: Vec<String> = match &commit_a_files {
                     Some(changed) => {
@@ -6999,12 +6985,19 @@ impl Workflows {
                 if has_held_red {
                     guarded.extend(previously_guarded.iter().cloned());
                 }
-                guarded.extend(
-                    git.map(|g| trusted::tracked_test_files(g, scratch))
-                        .unwrap_or_default(),
-                );
-                guarded.sort();
-                guarded.dedup();
+                // One list for red's hash and snapshot and every later check of them.
+                let (guarded, discovery_err) = match red_guarded_files(
+                    git,
+                    root,
+                    scratch,
+                    &base_ref,
+                    &changed_since_start,
+                    guarded,
+                    facts,
+                ) {
+                    Ok((guarded, _)) => (guarded, None),
+                    Err(why) => (Vec::new(), Some(why)),
+                };
 
                 let mut added_markers = 0u32;
                 let mut added_text = String::new();
@@ -7056,6 +7049,7 @@ impl Workflows {
                     after_text,
                     red_tree_sha,
                     snapshot,
+                    discovery_err,
                 }
             },
         );
@@ -7081,19 +7075,7 @@ impl Workflows {
         };
 
         facts.red_files = inspected.red_files;
-        let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
-        let dirty_now = git
-            .map(|g| trusted::dirty_files(g, root))
-            .unwrap_or_default();
-        let changed_since_start = trusted::changed_between(&facts.dirty_before, &dirty_now);
-        if let Err(why) = ensure_base_discovery_if_needed(
-            git,
-            root,
-            &base_ref,
-            &changed_since_start,
-            &inspected.guarded,
-            facts,
-        ) {
+        if let Some(why) = inspected.discovery_err {
             facts.cached_test_run = None;
             facts.cached_lint_run = None;
             facts.base_verify_escalation = Some(format!(
@@ -7102,13 +7084,6 @@ impl Workflows {
             return Ok(());
         }
         facts.guarded_test_files = inspected.guarded;
-        if facts.base_discovery_done {
-            facts
-                .guarded_test_files
-                .extend(facts.tracked_test_files.iter().cloned());
-            facts.guarded_test_files.sort();
-            facts.guarded_test_files.dedup();
-        }
         if !has_held_red {
             facts.lint_red_hash = None;
         }
@@ -10574,6 +10549,38 @@ fn ensure_base_discovery_if_needed(
     facts.tracked_test_files = tracked;
     facts.base_discovery_done = true;
     Ok(true)
+}
+
+/// The guarded test files red records: `guarded` (the red files, and any it must keep), every
+/// test file git tracks or would track in `listed_in` (the worktree, or the scratch tree red ran
+/// in), and, once base discovery ran (here or before), the base-tracked tests and the helpers
+/// and data files they reach. Red's hash and snapshot are taken over this list and it becomes
+/// `Facts::guarded_test_files`, so every later [`red_hash`] covers the same files red did: a
+/// data file discovery adds is in both sides, never a file the step "added". Returns the list
+/// and whether a base-tracked file was touched since the run started.
+fn red_guarded_files(
+    git: Option<&tamma_git::Git>,
+    root: &Path,
+    listed_in: &Path,
+    base_ref: &str,
+    changed_since_start: &[String],
+    mut guarded: Vec<String>,
+    facts: &mut Facts,
+) -> std::result::Result<(Vec<String>, bool), String> {
+    guarded.extend(
+        git.map(|g| trusted::tracked_test_files(g, listed_in))
+            .unwrap_or_default(),
+    );
+    guarded.sort();
+    guarded.dedup();
+    let touched_base =
+        ensure_base_discovery_if_needed(git, root, base_ref, changed_since_start, &guarded, facts)?;
+    if facts.base_discovery_done {
+        guarded.extend(facts.tracked_test_files.iter().cloned());
+        guarded.sort();
+        guarded.dedup();
+    }
+    Ok((guarded, touched_base))
 }
 
 type JournalSnapshot = (
