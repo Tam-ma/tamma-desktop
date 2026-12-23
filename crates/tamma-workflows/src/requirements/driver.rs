@@ -997,7 +997,10 @@ pub(crate) fn approved_requirements(
         };
     // Only the person's own answer to a question, on the card, settles points: the question
     // itself, and any open point that restates it. Never the Orchestrator's answer, a chat
-    // reply it passed on, nor a reply to the whole round.
+    // reply it passed on, nor a reply to the whole round. A round with no `by` settles
+    // nothing. The person's round of a passed-on chat reply carries no per-question answers
+    // (only their whole message as its note), so it settles nothing either: the same rule as
+    // #1113's `informs_only` rounds.
     for round in data.answers.iter().filter(|r| r.by_person()) {
         for answer in &round.answers {
             let text = answer.answer.trim();

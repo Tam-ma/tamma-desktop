@@ -13276,6 +13276,124 @@ fn only_the_persons_approval_on_this_computer_files_a_resent_step() {
     assert_eq!(issues.creates().len(), 1);
 }
 
+/// #1109 review (Fable, MEDIUM 2): a filing on a run of the Orchestrator's is held for it
+/// first, but the person decides it on its card only. The wake-up offers no chat path, a
+/// `chat.ask` naming the wait is refused and posts nothing, and the card shows exactly once
+/// however often the Orchestrator gives it.
+#[test]
+fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
+    let f = fx();
+    let brains = FakeBrain::pair().0;
+    let wf = f.open_on_brain(&brains);
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Export crashes.",
+            "environment": "target_runtime", "verdict": "clarify",
+            "questions": [{"text": "Which export format crashes?", "options": ["CSV", "PDF"]}]}),
+    );
+    // The Orchestrator's own run: its debug run's waits go to the Orchestrator first.
+    let work = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-9",
+                "project_id": "proj",
+                "repo_path": f.repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "title": "Fix crash on export",
+                "brief": SECRET_TASK,
+                "input": {"labels": [tamma_workflows::devruns::CAUSE_UNKNOWN_LABEL, "tamma:backend-bug"]},
+            }),
+            "orc:proj:orc-test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = run_of(&wf, "debug")["run_id"].as_str().unwrap().to_owned();
+    drop(wf);
+    let wf = f.open_on_brain(&brains);
+    let _woken = recording_waker(&wf);
+    wf.governance_dial_set(json!({"value": 50}), "local:test")
+        .unwrap();
+    let brain = &brains[0];
+    brain.respond_with.lock().unwrap().push(file_issue_step(2));
+    *brain.inject.lock().unwrap() = Some(Inject::decide(file_issue_approval(2)));
+    let r = get(&wf, &id);
+    let answers = vec![json!({"question_id": r["wait"]["questions"][0]["id"], "answer": "CSV"})];
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["kind"], "action_approval", "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["waiting_for_you"], false, "{r}");
+    let wait = r["wait"]["wait_id"].as_str().unwrap().to_owned();
+    let (wake, body) = ask_wakes(&f).pop().expect("the filing's wake-up");
+    let text = body["text"].as_str().unwrap();
+    assert!(
+        text.contains("workflow.ask_person")
+            && !text.contains("chat.ask")
+            && !text.contains("person_message_id"),
+        "{text}"
+    );
+    let asked = |f: &Fx| {
+        f.h.events_of("ORC.MESSAGE.APPENDED")
+            .iter()
+            .filter(|e| e["asks"] == true)
+            .count()
+    };
+    let cards = |f: &Fx| {
+        f.h.events_of("DEVRUN.RUN.WAITING")
+            .iter()
+            .filter(|e| e["askedBy"] == "orchestrator")
+            .count()
+    };
+    let questions_before = asked(&f);
+    // The question in one round, the card in the next.
+    orc_says(
+        &f,
+        "",
+        vec![call(
+            "chat.ask",
+            json!({"question": "Shall I file the issue?", "options": ["File it", "Skip"],
+                "workflow_id": work, "wait_id": wait}),
+        )],
+    );
+    orc_says(
+        &f,
+        "",
+        vec![call("workflow.ask_person", json!({"workflow_id": work}))],
+    );
+    orc_says(&f, "It is on its card.", vec![]);
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    let refused = out["tool_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tool"] == "chat.ask")
+        .unwrap_or_else(|| panic!("the chat.ask result: {out}"));
+    assert_eq!(refused["status"], "failed", "{out}");
+    assert!(
+        refused["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("issue filing"),
+        "{out}"
+    );
+    assert_eq!(asked(&f), questions_before, "no question was posted");
+    assert_eq!(cards(&f), 1, "{out}");
+    assert_eq!(get(&wf, &id)["waiting_for_you"], true);
+    let again = wf
+        .workflow_ask_person(&json!({"workflow_id": work}))
+        .unwrap();
+    assert_eq!(again["already_with_person"], true, "{again}");
+    assert_eq!(cards(&f), 1, "the card shows once");
+}
+
 /// A credential and a home folder in the call never reach the card or the tracker: the card
 /// shows the scrubbed text, and that text is what is posted.
 #[test]
