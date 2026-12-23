@@ -222,31 +222,73 @@ impl Assumed {
 /// theirs: the whole option they picked, by its text or (only when no option's text is what
 /// they said) its number in ASCII or Arabic-Indic digits, or their whole message. `None` when
 /// it is neither: an excerpt can say the opposite of what they meant ("CSV" out of "not CSV").
+///
+/// An option is picked only by a spelling that cannot change its meaning ([`folded`]): "C#" is
+/// not "C++", "-5" is not "5", and a question ("PDF export?") picks nothing. Then only their
+/// whole message is theirs, kept as they wrote it.
 pub(crate) fn persons_answer(words: &str, answer: &str, options: &[String]) -> Option<String> {
     let said = words.trim();
     if plain(answer).is_empty() || plain(said).is_empty() {
         return None;
     }
-    let same = |a: &str, b: &str| a.trim() == b.trim() || plain(a) == plain(b);
-    // Their exact text first; in another spelling only when one option alone reads so
-    // ("-5" and "5" are one to `plain`).
-    let spelled: Vec<&String> = options.iter().filter(|o| plain(o) == plain(said)).collect();
-    let picked = options
-        .iter()
-        .find(|o| o.trim() == said)
-        .or_else(|| (spelled.len() == 1).then(|| spelled[0]))
-        .or_else(|| {
-            spelled
-                .is_empty()
-                .then(|| number(&plain(said)))
-                .flatten()
-                .and_then(|n| n.checked_sub(1))
-                .and_then(|i| options.get(i))
-        });
+    let asks = said.contains('?') || said.contains('\u{061F}');
+    let picked = if asks {
+        None
+    } else {
+        // Their exact text first; in another spelling only when one option alone reads so.
+        let spelled: Vec<&String> = options
+            .iter()
+            .filter(|o| folded(o) == folded(said))
+            .collect();
+        options
+            .iter()
+            .find(|o| o.trim() == said)
+            .or_else(|| (spelled.len() == 1).then(|| spelled[0]))
+            .or_else(|| {
+                spelled
+                    .is_empty()
+                    .then(|| by_number(said, options))
+                    .flatten()
+            })
+    };
     if let Some(option) = picked {
-        return same(option, answer).then(|| option.clone());
+        return (folded(option) == folded(answer)).then(|| option.clone());
     }
     whole_message(said, answer).then(|| said.to_owned())
+}
+
+/// The option the person picked by its number, when `said` is only a number (a trailing full
+/// stop aside) and that number is not also a word of another option ("2" is no pick between
+/// "2 weeks" and "1 week").
+fn by_number<'a>(said: &str, options: &'a [String]) -> Option<&'a String> {
+    let n = number(&folded(said))?;
+    let i = n.checked_sub(1)?;
+    let option = options.get(i)?;
+    let elsewhere = options
+        .iter()
+        .enumerate()
+        .any(|(k, o)| k != i && plain(o).split_whitespace().any(|w| number(w) == Some(n)));
+    (!elsewhere).then_some(option)
+}
+
+/// `s` with only what cannot change its meaning folded: NFKC, case, whitespace (around it, and
+/// runs of it as one space), combining marks such as Arabic harakat, the tatweel, quotes
+/// around it and one trailing full stop. Every other symbol counts.
+fn folded(s: &str) -> String {
+    use unicode_normalization::char::is_combining_mark;
+    use unicode_normalization::UnicodeNormalization;
+    const QUOTES: &[char] = &[
+        '"', '\'', '\u{201C}', '\u{201D}', '\u{2018}', '\u{2019}', '\u{00AB}', '\u{00BB}',
+    ];
+    let s: String = s
+        .nfkc()
+        .filter(|c| !is_combining_mark(*c) && *c != '\u{0640}')
+        .flat_map(char::to_lowercase)
+        .collect();
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let s = s.trim_matches(QUOTES).trim();
+    let s = s.strip_suffix('.').map_or(s, str::trim_end);
+    s.trim_matches(QUOTES).trim().to_owned()
 }
 
 /// Whether `text` is the person's whole message `words` (letters and digits compared as
@@ -260,7 +302,7 @@ pub(crate) fn whole_message(words: &str, text: &str) -> bool {
 
 /// `s` as a whole number written in ASCII or Arabic-Indic digits (`2`, `٢`, `۲`).
 fn number(s: &str) -> Option<usize> {
-    if s.is_empty() || s.chars().count() > 3 {
+    if s.chars().count() > 3 {
         return None;
     }
     s.chars().try_fold(0usize, |n, c| {
@@ -500,13 +542,64 @@ mod tests {
         // "1" is the option "1", not the first option.
         assert_eq!(persons_answer("1", "1", &options).as_deref(), Some("1"));
         assert_eq!(persons_answer("1", "2", &options), None);
-        // Signs are not letters or digits: the exact option wins, and an option another
-        // spelling could be is not guessed.
+        // Signs count: the option they picked is passed on as it reads, or not at all.
         let signed = vec!["-5".to_owned(), "5".to_owned()];
-        assert_eq!(persons_answer("-5", "5", &signed).as_deref(), Some("-5"));
-        assert_eq!(persons_answer("5", "-5", &signed).as_deref(), Some("5"));
+        assert_eq!(persons_answer("-5", "-5", &signed).as_deref(), Some("-5"));
+        assert_eq!(persons_answer("-5", "5", &signed), None);
+        assert_eq!(persons_answer("5", "-5", &signed), None);
         // Neither option exactly: their own words are kept, as they wrote them.
         assert_eq!(persons_answer("+5", "5", &signed).as_deref(), Some("+5"));
+        // A number that is also a word of another option picks nothing.
+        let weeks = vec!["2 weeks".to_owned(), "1 week".to_owned()];
+        assert_eq!(persons_answer("2", "1 week", &weeks), None);
+        assert_eq!(persons_answer("2", "2 weeks", &weeks), None);
+        assert_eq!(persons_answer("1", "2 weeks", &weeks), None);
+        // A number with a sign or a question is no pick either.
+        let formats = vec!["CSV".to_owned(), "PDF".to_owned()];
+        assert_eq!(persons_answer("2?", "PDF", &formats), None);
+        assert_eq!(persons_answer("-2", "PDF", &formats), None);
+        assert_eq!(
+            persons_answer("2.", "PDF", &formats).as_deref(),
+            Some("PDF")
+        );
+    }
+
+    #[test]
+    fn another_spelling_picks_an_option_only_when_no_symbol_differs() {
+        // Each is not the option: their own words are what is kept.
+        for (said, option, other) in [
+            ("PDF export?", "PDF export", "CSV export"),
+            ("C#", "C++", "Java"),
+            ("-5", "5", "10"),
+            ("1-5 hours", "1.5 hours", "3 hours"),
+            ("!admin", "admin", "user"),
+        ] {
+            let options = vec![option.to_owned(), other.to_owned()];
+            assert_eq!(
+                persons_answer(said, option, &options).as_deref(),
+                Some(said),
+                "{said} picked {option}"
+            );
+        }
+        // Case, spacing, harakat, tatweel, quotes and a trailing full stop are folded.
+        let options = vec!["PDF export".to_owned(), "CSV export".to_owned()];
+        for said in [
+            "pdf  export",
+            " \"PDF export\" ",
+            "PDF export.",
+            "\u{201C}PDF export.\u{201D}",
+        ] {
+            assert_eq!(
+                persons_answer(said, "PDF export", &options).as_deref(),
+                Some("PDF export"),
+                "{said}"
+            );
+        }
+        let arabic = vec!["المسؤولون".to_owned(), "الجميع".to_owned()];
+        assert_eq!(
+            persons_answer("المسـؤولُون", "المسؤولون", &arabic).as_deref(),
+            Some("المسؤولون")
+        );
     }
 
     #[test]

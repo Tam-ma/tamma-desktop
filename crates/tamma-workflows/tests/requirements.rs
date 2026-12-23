@@ -8595,6 +8595,9 @@ fn an_excerpted_change_is_tammas_not_the_persons() {
     );
 }
 
+/// The refusal of answers passed on that are not the person's own words.
+const NOT_THEIRS: &str = "`answers` carry only the person's own words, passed on with person_message_id. Give your own choices in `assumptions` ({about, chose, keeps_existing, why}, with ask_id set to the question id): Tamma shows them as its assumptions, never as the person's answers.";
+
 /// An Orchestrator-started run at dial 75 whose round `questions` are with the person in chat.
 /// The work run, the requirements run and the round's question ids.
 fn asked_in_chat(
@@ -8679,7 +8682,8 @@ fn an_excerpted_answer_is_not_the_persons() {
     });
     assert_eq!(results.len(), 3, "{results:?}");
     for r in &results {
-        assert_ne!(r["status"], "completed", "{results:?}");
+        assert_eq!(r["status"], "failed", "{results:?}");
+        assert_eq!(r["reason"], NOT_THEIRS, "{results:?}");
     }
     assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
     let r = get(&wf, &run);
@@ -8702,7 +8706,8 @@ fn an_excerpted_answer_is_not_the_persons() {
             .map(|a| forward_answers(&work, msg, json!([{"question_id": ids[0], "answer": a}])))
             .collect()
     });
-    assert_ne!(results[0]["status"], "completed", "{results:?}");
+    assert_eq!(results[0]["status"], "failed", "{results:?}");
+    assert_eq!(results[0]["reason"], NOT_THEIRS, "{results:?}");
     assert_eq!(results[1]["status"], "completed", "{results:?}");
     let r = get(&wf, &run);
     let round = &r["answers"][0];
@@ -8788,7 +8793,12 @@ fn the_orchestrators_assumptions_must_name_an_open_question_and_never_ride_an_ap
     );
     tamma_says(&h, "Answered.", vec![]);
     let out = wf.orc_wake("proj", &wake).unwrap();
-    assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["reason"],
+        "An assumption names an ask_id that is not one of the open questions.",
+        "{out}"
+    );
     assert_eq!(get(&wf, &run)["stage"], "ask");
 
     // A held clean approval: even an assumption that keeps existing behaviour is refused
@@ -8812,7 +8822,12 @@ fn the_orchestrators_assumptions_must_name_an_open_question_and_never_ride_an_ap
     );
     tamma_says(&h, "Done.", vec![]);
     let out = wf.orc_wake("proj", &wake).unwrap();
-    assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["reason"],
+        "An approval takes no assumptions: name them with an answer or a change, so the person sees them before approving.",
+        "{out}"
+    );
     assert_eq!(approvals_by_orchestrator(&h), 0);
     assert_eq!(get(&wf, &run)["stage"], "approve");
 }
@@ -9110,4 +9125,161 @@ fn an_unreadable_changes_list_is_not_written_over() {
         assert_eq!(kept, broken);
         assert_eq!(get(&wf, &run)["stage"], "approve");
     }
+}
+
+/// One message is one answer: passing "Yes, both may export." on as the answer to two
+/// questions is refused.
+#[test]
+fn one_message_answers_one_question() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, ids) = asked_in_chat(
+        &model,
+        &wf,
+        json!([{"text": "May admins export?", "options": ["Yes", "No"]},
+               {"text": "May accountants export?", "options": ["Yes", "No"]}]),
+    );
+    let results = passed_on(&h, &wf, "Yes, both may export.", |msg| {
+        vec![forward_answers(
+            &work,
+            msg,
+            json!([{"question_id": ids[0], "answer": "Yes"},
+                   {"question_id": ids[1], "answer": "Yes"}]),
+        )]
+    });
+    assert_eq!(results[0]["status"], "failed", "{results:?}");
+    assert_eq!(results[0]["reason"], NOT_THEIRS, "{results:?}");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert!(r["answers"].as_array().unwrap().is_empty(), "{r}");
+}
+
+/// A message passed on as the note to a round of several questions answers none of them: it
+/// informs the document only.
+#[test]
+fn a_note_to_a_round_of_several_questions_settles_none() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, _) = asked_in_chat(
+        &model,
+        &wf,
+        json!([{"text": "Who can export invoices?", "options": ["Admins", "Everyone"]},
+               {"text": "Which date range can be exported?", "options": ["This month", "Any"]}]),
+    );
+    let results = passed_on(&h, &wf, "2", |msg| {
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer", "note": "2",
+                "person_message_id": msg}),
+        }]
+    });
+    assert_eq!(results[0]["status"], "completed", "{results:?}");
+    let r = get(&wf, &run);
+    let round = &r["answers"][0];
+    assert_eq!(round["by"], "person", "{r}");
+    assert_eq!(round["note"], "2", "{r}");
+    assert_eq!(round["informs_only"], true, "{r}");
+    let incorporate = model.last_prompt("incorporate");
+    assert!(
+        incorporate.contains("The person's message for round 1")
+            && !incorporate.contains("The person's reply to round 1"),
+        "{incorporate}"
+    );
+}
+
+/// What is compared and kept is the person's exact recorded message, not the redacted, clipped
+/// copy the tool receipt shows: a path stays as written, and a long reply is kept whole.
+#[test]
+fn the_persons_exact_words_are_kept() {
+    let long = "Admins only, and only for their own region. ".repeat(60);
+    let long = long.trim().to_owned();
+    assert!(long.chars().count() > 1_200);
+    for said in [
+        "Export them to /srv/exports/invoices, please.".to_owned(),
+        long,
+    ] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        let (work, run, ids) = asked_in_chat(
+            &model,
+            &wf,
+            json!([{"text": "Where do exports go?", "options": []}]),
+        );
+        let results = passed_on(&h, &wf, &said, |msg| {
+            vec![forward_answers(
+                &work,
+                msg,
+                json!([{"question_id": ids[0], "answer": said}]),
+            )]
+        });
+        assert_eq!(results[0]["status"], "completed", "{results:?}");
+        let r = get(&wf, &run);
+        assert_eq!(r["answers"][0]["answers"][0]["answer"], said.as_str());
+    }
+}
+
+/// A held message the person did not write is never routed as their answer or change.
+#[test]
+fn a_held_message_that_is_not_the_persons_is_not_routed_as_an_answer() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    brain.offline.store(true, Ordering::SeqCst);
+    respond(&wf, &run, "proceed");
+    let thread = thread_of(&wf, &run);
+    let r = wf
+        .orc_project_chat_from(
+            json!({"text": LATE, "project_id": "proj", "thread_id": thread}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(r["requirements"]["route"], "ask", "held: {r}");
+    let message_id = held_of(&wf, &run)
+        .iter()
+        .find(|m| m["text"] == LATE)
+        .unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The held record says someone else wrote it.
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let held: String = db
+        .query_row(
+            "SELECT held_message FROM requirements_data WHERE run_id = ?1",
+            [&run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut held: Value = serde_json::from_str(&held).unwrap();
+    for m in held.as_array_mut().unwrap() {
+        m["person"] = json!(false);
+    }
+    db.execute(
+        "UPDATE requirements_data SET held_message = ?2 WHERE run_id = ?1",
+        rusqlite::params![run, held.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let err = wf
+        .requirements_route(
+            json!({"run_id": run, "message_id": message_id, "route": "answer"}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.message,
+        "That message is not the person's own, so it cannot answer their questions or change their requirements."
+    );
+    assert!(held_of(&wf, &run)
+        .iter()
+        .any(|m| m["message_id"] == message_id.as_str()));
 }

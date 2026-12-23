@@ -342,6 +342,10 @@ fn current_document_sha256(data: &store::LocalData) -> Option<String> {
 }
 
 /// Why an answer with words the person did not give is refused.
+/// Refusal for routing a held message the person did not write as an answer or a change.
+const HELD_NOT_THE_PERSONS: &str =
+    "That message is not the person's own, so it cannot answer their questions or change their requirements.";
+
 const NOT_THE_PERSONS_ANSWER: &str = "`answers` carry only the person's own words, passed on with person_message_id. Give your own choices in `assumptions` ({about, chose, keeps_existing, why}, with ask_id set to the question id): Tamma shows them as its assumptions, never as the person's answers.";
 
 /// What the Orchestrator's `workflow.answer` gives a requirements wait.
@@ -2844,6 +2848,7 @@ impl Workflows {
                 ));
             }
             let mut person_words = None;
+            let mut person_receipt = None;
             if let Some(msg_id) = person_message_id {
                 let (intent, required_doc_sha) =
                     if row.stage == APPROVE && choice == policy::CHOICE_APPROVE {
@@ -2856,7 +2861,7 @@ impl Workflows {
                     } else {
                         (crate::orc::asks::PersonReplyIntent::Answer, None)
                     };
-                let words = crate::orc::asks::verify_and_consume_person_reply(
+                let reply = crate::orc::asks::verify_and_consume_person_reply(
                     tx,
                     crate::orc::asks::REQUIREMENTS,
                     run_id,
@@ -2867,6 +2872,14 @@ impl Workflows {
                     intent,
                     required_doc_sha.as_deref(),
                 )?;
+                person_receipt = Some(reply.receipt);
+                // Their exact recorded words (requirements data stays on this computer), up to
+                // what an answer keeps.
+                let words = clip(&reply.words, MAX_ANSWER_CHARS);
+                // One message is one answer: it cannot settle several questions at once.
+                if answers.len() > 1 {
+                    return Err(WorkflowError::invalid(NOT_THE_PERSONS_ANSWER));
+                }
                 // What is passed on as the person's answer must be their words: the whole
                 // option they picked or their whole message, kept as they wrote it.
                 let options = |q: &str| {
@@ -2930,7 +2943,10 @@ impl Workflows {
             let (person_note, informs_only) = match (&tamma_by, &person_words) {
                 (Some(_), _) => (None, false),
                 (None, Some(words)) => {
-                    let reply = answers.is_empty() && note.as_deref().is_some_and(theirs);
+                    // A reply to a round of several questions answers none of them.
+                    let reply = answers.is_empty()
+                        && wait.questions.len() == 1
+                        && note.as_deref().is_some_and(theirs);
                     let kept = reply || note.is_some() || answers.iter().any(|a| !theirs(&a.answer));
                     (kept.then(|| words.clone()), !reply)
                 }
@@ -3079,7 +3095,7 @@ impl Workflows {
             if let Some((scope, cid, digest)) = receipt_entry {
                 receipt_store(tx, scope, cid, &digest, &response)?;
             }
-            Ok((response, false, person_words))
+            Ok((response, false, person_receipt))
         })
     }
 
@@ -3765,7 +3781,7 @@ impl Workflows {
         }
         // The held message stays held until it is applied (an answer consumes it in the same
         // transaction; a new request is dropped once its Tamma turn ran).
-        let (row, text) = self.read(|c| {
+        let (row, text, person) = self.read(|c| {
             let row = store::load(c, &p.run_id)?;
             let data = store::data(c, &p.run_id)?;
             let message = match &data.held_message {
@@ -3775,9 +3791,18 @@ impl Workflows {
                 _ => None,
             }
             .ok_or_else(held_gone)?;
-            Ok((row, message["text"].as_str().unwrap_or_default().to_owned()))
+            Ok((
+                row,
+                message["text"].as_str().unwrap_or_default().to_owned(),
+                message["person"] == true,
+            ))
         })?;
         match p.route.as_str() {
+            // Only the person's own message answers their questions or changes their
+            // requirements, at a wait or while the run works.
+            "answer" if !person => {
+                return Err(WorkflowError::invalid(HELD_NOT_THE_PERSONS));
+            }
             "answer" => self.route_held_answer(&row, &p.message_id, &text, principal)?,
             "dismiss" => self.requirements_drop_held(&row.run_id, &p.message_id, "dismiss")?,
             _ => {}

@@ -809,7 +809,7 @@ pub(crate) fn verify_and_consume_person_reply(
     message_id: &str,
     intent: PersonReplyIntent,
     required_document_sha256: Option<&str>,
-) -> Result<String> {
+) -> Result<PersonReply> {
     let msg_id = message_id.trim();
     if msg_id.is_empty() {
         return Err(WorkflowError::invalid(
@@ -929,10 +929,18 @@ pub(crate) fn verify_and_consume_person_reply(
             "person_words": person_text,
         }),
     )?;
-    Ok(tamma_core::redact::sanitize_history_text(
-        person_text,
-        MAX_TEXT,
-    ))
+    Ok(PersonReply {
+        words: person_text.to_owned(),
+        receipt: tamma_core::redact::sanitize_history_text(person_text, MAX_TEXT),
+    })
+}
+
+/// A person's chat message verified to answer a wait ([`verify_and_consume_person_reply`]).
+pub(crate) struct PersonReply {
+    /// Their exact words, as recorded: compared and kept on this computer.
+    pub words: String,
+    /// The sanitized, clipped copy for the outward tool receipt.
+    pub receipt: String,
 }
 
 /// Open requirements and devrun questions of `workflow_id` that are already with the person
