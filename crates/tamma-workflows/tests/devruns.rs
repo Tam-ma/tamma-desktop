@@ -2293,7 +2293,7 @@ fn a_dev_run_the_server_cannot_find_restarts_only_after_spaced_tries() {
     assert_eq!(answers(), 1);
     for n in 2..=tries {
         f.h.clock.advance(spacing);
-        assert_eq!(wf.backoff_tick().unwrap(), [id.clone()]);
+        assert_eq!(wf.backoff_tick().unwrap(), std::slice::from_ref(&id));
         assert_eq!(
             answers(),
             usize::try_from(n).unwrap(),
