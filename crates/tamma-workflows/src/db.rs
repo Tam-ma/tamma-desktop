@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 23;
+pub const SCHEMA_VERSION: i64 = 24;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -821,6 +821,25 @@ fn migrate_23(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Status checks stored before their flow marked them (`status_check`, #1111) are marked
+/// now: the runs of the built-in definition that declares it, under its id or its alias. A
+/// shared flow's runs keep what they were: a 0.1.70 flow could not declare it, and one with a
+/// status step may go on to do work the Orchestrator must still see.
+fn migrate_24(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE workflows SET params = json_set(params, '$.{}', json('true'))
+             WHERE definition_id IN (?1, ?2)",
+            crate::engine::STATUS_CHECK
+        ),
+        rusqlite::params![
+            crate::status_answer::DEFINITION_ID,
+            crate::status_answer::DEFINITION_ALIAS
+        ],
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -845,6 +864,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (21, migrate_21),
     (22, migrate_22),
     (23, migrate_23),
+    (24, migrate_24),
 ];
 
 /// Opens (creating if needed) and migrates the database.
@@ -986,6 +1006,107 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM alert_triage", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn schema_23_marks_the_status_checks_it_stored_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+        let row = |id: &str, def: &str, graph: &str| {
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                    project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                    graph, accepted, outputs, created_at, updated_at)
+                 VALUES (?1, ?2, 1, ?1, 'p', 'c', 'completed', 0, 1, 0, '{\"title\": \"t\"}',
+                    ?3, '{}', '{}', 'now', 'now')",
+                rusqlite::params![id, def, graph],
+            )
+            .unwrap();
+        };
+        row("wf-check", "status-answer", "[]");
+        row("wf-alias", "adl.status-answer", "[]");
+        row(
+            "wf-flow",
+            "some.flow",
+            r#"[{"stage_id": "s", "action": "status.gather"}]"#,
+        );
+        row("wf-work", "adl.issue-to-pr", "[]");
+        conn.execute(
+            "UPDATE meta SET value = '23' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        let marked = |id: &str| -> Option<i64> {
+            conn.query_row(
+                "SELECT json_extract(params, '$.status_check') FROM workflows WHERE workflow_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(marked("wf-check"), Some(1));
+        assert_eq!(marked("wf-alias"), Some(1));
+        // A shared flow with a status step is not a status check by that alone.
+        assert_eq!(marked("wf-flow"), None);
+        assert_eq!(marked("wf-work"), None);
+        let title: String = conn
+            .query_row(
+                "SELECT json_extract(params, '$.title') FROM workflows WHERE workflow_id = 'wf-check'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(title, "t", "the rest of the params stay");
+    }
+
+    /// A 0.1.70 store flow that reads the status first and then does model work, waiting when
+    /// the app upgrades, is still in the Orchestrator's prompt after migration 24.
+    #[test]
+    fn a_waiting_store_flow_that_starts_with_a_status_step_stays_in_the_orchestrators_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+        conn.execute(
+            "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                graph, accepted, outputs, created_at, updated_at)
+             VALUES ('wf-store', 'team.triage', 1, 'wf-store', 'p', 'c', 'waiting', 1, 1, 0,
+                '{\"title\": \"Triage the open bugs\"}',
+                '[{\"stage_id\": \"read\", \"action\": \"status.gather\"},
+                  {\"stage_id\": \"triage\", \"kind\": \"model\"}]',
+                '{}', NULL, 'now', 'now')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '23' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        let reading = crate::orc::subthreads::reading(
+            &conn,
+            "p",
+            crate::orc::subthreads::reading_budget(1_000_000),
+        )
+        .unwrap();
+        assert!(
+            reading
+                .text
+                .contains("- run wf-store (team.triage): active (waiting)"),
+            "{}",
+            reading.text
+        );
+        assert!(reading
+            .text
+            .contains("- run wf-store: Triage the open bugs"));
+        assert_eq!(reading.runs, vec!["wf-store".to_owned()]);
     }
 
     #[test]

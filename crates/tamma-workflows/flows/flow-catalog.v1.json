@@ -5478,6 +5478,7 @@
       "field:needs_project_folder": 2,
       "field:stage.on": 3,
       "field:stage.when": 3,
+      "field:status_check": 4,
       "kind:action": 1,
       "kind:model": 3,
       "trigger:chat-request": 2,

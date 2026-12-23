@@ -106,6 +106,13 @@ name = "live_failover_handoff"
 path = "tests/live_failover_handoff.rs"
 harness = false
 
+# One live Orchestrator turn with and without saved status checks: runs only with
+# TAMMA_E2E_ORC_PROMPT=1 (see the file).
+[[test]]
+name = "live_orc_prompt_turn"
+path = "tests/live_orc_prompt_turn.rs"
+harness = false
+
 # Only the audited `cfg(windows)` named-pipe peer-PID shim (`ipc::win_peer`) calls Win32 FFI
 # (`GetNamedPipeClientProcessId`, `CreateToolhelp32Snapshot`), `cfg(target_os = "macos")`
 # `ipc::macos_peer` calls Darwin `proc_pidinfo`, the storage walk's file identity

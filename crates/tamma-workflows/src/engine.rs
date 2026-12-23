@@ -544,7 +544,18 @@ pub struct WorkflowDefinition {
     /// deliverable verified by Tamma's completion check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliverable_stage: Option<String>,
+    /// The flow's runs read how the project stands; they are not work. Their runs, and the
+    /// events tagged with them, never go into the Orchestrator's prompt (its recent events,
+    /// sub-agents and their tasks, and its count of active runs), and Desktop leaves them out
+    /// of the Overview and the project's status. Carried onto each run's params and its
+    /// `WORKFLOW.RUN.STARTED` as [`STATUS_CHECK`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub status_check: bool,
 }
+
+/// The flow key, run param and `WORKFLOW.RUN.STARTED` field that marks a status check
+/// ([`WorkflowDefinition::status_check`]).
+pub const STATUS_CHECK: &str = "status_check";
 
 fn lc(
     stage: &str,
@@ -754,6 +765,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             .chain(delivery())
             .collect(),
             deliverable_stage: None,
+            status_check: false,
         },
         WorkflowDefinition {
             id: SPEC.into(),
@@ -770,6 +782,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             .chain(delivery())
             .collect(),
             deliverable_stage: None,
+            status_check: false,
         },
         WorkflowDefinition {
             id: "adl.plan".into(),
@@ -778,6 +791,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             description: "Research → ambiguity → reviewed plan (read-only).".into(),
             stages: vec![research, ambiguity, plan],
             deliverable_stage: Some("plan".into()),
+            status_check: false,
         },
         WorkflowDefinition {
             id: "adl.triage".into(),
@@ -786,6 +800,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             description: "Classify and route one issue (read-only).".into(),
             stages: vec![lc("triage", K::TriageDecision, "orchestrator", "triage-issue", "Classify the issue and decide its disposition.", &[], 0)],
             deliverable_stage: Some("triage".into()),
+            status_check: false,
         },
         crate::repo_hygiene::definition(),
         crate::git_commit_push::definition(),
@@ -880,6 +895,7 @@ pub fn definition(id: &str) -> Option<WorkflowDefinition> {
                 playbook: playbook.into(),
             }],
             deliverable_stage: None,
+            status_check: false,
         });
     }
     catalog().into_iter().find(|d| d.id == id)
@@ -2416,6 +2432,9 @@ pub(crate) fn wf_event(
         "project_id": wf.project_id,
         "generation": wf.generation,
         "origin": run_origin(wf),
+        // Every run event says it, from the run's own params, so Desktop trusts the mark over
+        // the flow id and a replay that starts mid-run still knows a status check.
+        STATUS_CHECK: wf.params[STATUS_CHECK].as_bool().unwrap_or(false),
     });
     if let (Some(o), Value::Object(e)) = (payload.as_object_mut(), extra) {
         o.extend(e);
@@ -2976,6 +2995,9 @@ impl Workflows {
             }
             if fast_path_active {
                 params["fast_path"] = json!(true);
+            }
+            if def.status_check {
+                params[STATUS_CHECK] = json!(true);
             }
             let initial_status = if requirements_run.is_some() { "waiting" } else { "running" };
             tx.execute(

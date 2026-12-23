@@ -36,6 +36,7 @@
     "title": { "type": "string", "minLength": 1 },
     "description": { "type": "string", "minLength": 1 },
     "deliverable": { "description": "The step whose output the run delivers. The loader checks it is one of the flow's steps.", "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+    "status_check": { "description": "The flow's runs read how the project stands; they are not work (engine >=4). Tamma keeps them, and the events tagged with them, out of the Orchestrator's prompt and its count of active runs, and Desktop keeps them out of the Overview, the project's status and its current task. Default false.", "type": "boolean" },
     "needs_project_folder": { "description": "Whether a start needs the project's folder (default true): a flow that reads only Tamma's own records says false.", "type": "boolean" },
     "bounds": {
       "description": "Flow-level step and round bounds (engine >=3). Code enforces its own ceilings; hitting any bound hands off to the Orchestrator with what is still open.",

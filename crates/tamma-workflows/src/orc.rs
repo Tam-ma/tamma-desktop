@@ -2470,7 +2470,11 @@ impl Workflows {
                 |r| r.get(0),
             )?;
             let running: i64 = c.query_row(
-                "SELECT COUNT(*) FROM workflows WHERE project_id = ?1 AND status IN ('running','waiting')",
+                &format!(
+                    "SELECT COUNT(*) FROM workflows WHERE project_id = ?1 AND status IN ('running','waiting')
+                       AND NOT COALESCE({}, 0)",
+                    subthreads::status_check_sql("workflows")
+                ),
                 [project],
                 |r| r.get(0),
             )?;
@@ -4360,6 +4364,16 @@ impl Workflows {
             .environment_facts_note(workdir.as_ref().and_then(|w| w.path.as_deref()));
         prompt.push_str("\n\n");
         prompt.push_str(&env_note);
+        // How big each section of this turn's prompt is (sizes only), for the run timing.
+        self.record_prompt_sizes(&subthreads::PromptSizes {
+            project: &project,
+            orc_id: &orc_id,
+            message_id: &message_id,
+            reading: &reading,
+            context_chars,
+            total_chars: prompt.chars().count(),
+            context_tokens,
+        })?;
         let mut req = ChatRequest {
             approval_policy,
             cwd: workdir.as_ref().and_then(|w| w.path.clone()),

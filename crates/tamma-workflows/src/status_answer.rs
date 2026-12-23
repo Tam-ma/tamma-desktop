@@ -26,9 +26,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::engine::{StageDef, Step, WorkflowDefinition, WorkflowRow};
 use crate::error::Result;
@@ -108,6 +109,10 @@ pub const MAX_GATHER_LOOPS: u32 = 3;
 pub const MAX_LOOP_BACKS: u32 = MAX_GATHER_LOOPS - 1;
 /// The broad question Tamma Desktop's Overview asks: every part of the answer, no subject.
 pub const OVERVIEW_QUESTION: &str = "What's the status?";
+/// The run id an Overview check's read is made as before any run is stored
+/// ([`Workflows::workflow_status_answer`]): the same for every check, so two reads of an
+/// unchanged project are the same.
+const UNSTORED_CHECK: &str = "status-overview-unstored";
 /// `workflow.status_answer` when its run did not finish: the answer would be empty, not "nothing
 /// recorded", so the caller keeps its last good answer and offers to check again.
 pub const STATUS_INCOMPLETE_CODE: &str = "STATUS_ANSWER.INCOMPLETE";
@@ -314,6 +319,7 @@ pub fn definition() -> WorkflowDefinition {
             step("fix-stale", LocalOp::StatusFixStale),
         ],
         deliverable_stage: Some("answer".into()),
+        status_check: true,
     }
 }
 
@@ -2083,6 +2089,15 @@ struct SourceRead {
     notes: Vec<String>,
 }
 
+/// Everything `status.gather` read ([`Workflows::gather_live`]).
+#[derive(Serialize)]
+struct LiveRead {
+    gathered: Vec<GatheredSource>,
+    checked: Vec<String>,
+    unread: Vec<String>,
+    notes: Vec<String>,
+}
+
 fn truncation_note(rows: usize, limit: usize, what: &str) -> Option<String> {
     (rows >= limit).then(|| format!("Searched the newest {limit} {what} only."))
 }
@@ -2339,10 +2354,12 @@ fn gather_events(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<Source
                 OR json_extract(o.payload, '$.project_id') = ?1)
            AND o.event_type NOT LIKE 'ORC.MESSAGE.%'
            AND o.event_type NOT LIKE 'STATUS.%'
+           AND o.event_type != '{}'
            AND COALESCE(json_extract(o.payload, '$.workflowId'),
                         json_extract(o.payload, '$.workflow_id'), '') NOT IN
                (SELECT workflow_id FROM workflows WHERE project_id = ?1 AND {})
          ORDER BY o.id DESC LIMIT ?2",
+        crate::orc::subthreads::PROMPT_SIZED,
         status_run_sql("workflows")
     ))?;
     let rows = stmt
@@ -2625,20 +2642,8 @@ impl Workflows {
             .unwrap_or(0) as u32
             + 1;
         let run_id = wf.workflow_id.clone();
-        let ctx = GatherCtx {
-            run_id: &run_id,
-            project_id: &wf.project_id,
-            tokens: &classification.subject_tokens,
-            rows,
-        };
-
-        let mut gathered: Vec<GatheredSource> = Vec::new();
-        // Labels of the sources actually read, and of those that could not be.
-        let mut checked: Vec<String> = Vec::new();
-        let mut unread: Vec<String> = Vec::new();
-        let mut notes: Vec<String> = Vec::new();
-        let mut superseded: BTreeSet<String> = BTreeSet::new();
-
+        #[allow(unused_mut)]
+        let mut injected: Vec<GatheredSource> = Vec::new();
         // Tests may inject snapshots of sources this build cannot read itself (a PR body, a
         // board snapshot). Never in a real build: a caller could pass its own claims as "live".
         #[cfg(test)]
@@ -2651,10 +2656,64 @@ impl Workflows {
                     if src.source_id.is_empty() {
                         src.source_id = format!("ext-{idx}");
                     }
-                    gathered.push(src);
+                    injected.push(src);
                 }
             }
         }
+        let LiveRead {
+            gathered,
+            checked,
+            unread,
+            notes,
+        } = self.gather_live(&run_id, &wf.project_id, &classification, rows, injected);
+
+        Ok(Step::Done {
+            capture: Some(json!({
+                "owner_role": "researcher",
+                "read_only": true,
+                "access_level": 0,
+                "loop": loop_count,
+                "sources_count": gathered.len(),
+            })),
+            document_id: None,
+            output: Some(json!({
+                "run_id": run_id,
+                "loop": loop_count,
+                "sources": gathered,
+                "sources_checked": checked,
+                "sources_unread": unread,
+                "notes": notes,
+                "focus": classification.focus,
+                "failed_only": classification.failed_only,
+            })),
+        })
+    }
+
+    /// What `status.gather` reads for `classification`, as run `run_id` of project
+    /// `project_id`: every live source the question needs, each on its own (one that fails is
+    /// unread, and the rest still count). Writes nothing, so it can also run with no stored
+    /// run ([`Workflows::workflow_status_answer`] uses it to tell an unchanged project).
+    fn gather_live(
+        &self,
+        run_id: &str,
+        project_id: &str,
+        classification: &StatusClassification,
+        rows: GatherParams,
+        injected: Vec<GatheredSource>,
+    ) -> LiveRead {
+        let ctx = GatherCtx {
+            run_id,
+            project_id,
+            tokens: &classification.subject_tokens,
+            rows,
+        };
+
+        let mut gathered = injected;
+        // Labels of the sources actually read, and of those that could not be.
+        let mut checked: Vec<String> = Vec::new();
+        let mut unread: Vec<String> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        let mut superseded: BTreeSet<String> = BTreeSet::new();
 
         let wants = |k: LiveSourceKind| classification.sources_to_read.contains(&k);
         // Each source is read on its own: one that fails is reported as unread, and the answer
@@ -2724,26 +2783,12 @@ impl Workflows {
         unread.sort();
         unread.dedup();
 
-        Ok(Step::Done {
-            capture: Some(json!({
-                "owner_role": "researcher",
-                "read_only": true,
-                "access_level": 0,
-                "loop": loop_count,
-                "sources_count": gathered.len(),
-            })),
-            document_id: None,
-            output: Some(json!({
-                "run_id": run_id,
-                "loop": loop_count,
-                "sources": gathered,
-                "sources_checked": checked,
-                "sources_unread": unread,
-                "notes": notes,
-                "focus": classification.focus,
-                "failed_only": classification.failed_only,
-            })),
-        })
+        LiveRead {
+            gathered,
+            checked,
+            unread,
+            notes,
+        }
     }
 
     pub(crate) fn status_reconcile(&self, wf: &WorkflowRow) -> Result<Step> {
@@ -2913,12 +2958,42 @@ impl Workflows {
     /// `status-answer` flow a chat status question runs, for a broad question ("what's the
     /// status?"), and returns its reconciled, sourced claims and stale items. Nothing is posted
     /// to the chat and no model is asked; every claim names the source read in this run.
+    ///
+    /// A check first reads what the flow's gather would read, storing nothing. When that is
+    /// exactly what the newest stored check read before it ran, nothing in the project changed:
+    /// that check's answer stands (`unchanged: true`, its own `workflow_id`), and no run or
+    /// event is stored. Otherwise a run starts, recording what was read as its
+    /// `inputs_fingerprint`.
     pub fn workflow_status_answer(&self, raw: Value, principal: &str) -> Result<Value> {
         let project_id = raw["project_id"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
             .ok_or_else(|| crate::error::WorkflowError::invalid("project_id is required"))?
             .to_owned();
+        let read = self.gather_live(
+            UNSTORED_CHECK,
+            &project_id,
+            &classify_question(OVERVIEW_QUESTION),
+            GatherParams::CEILINGS,
+            Vec::new(),
+        );
+        let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&read)?));
+        let last: Option<(String, Option<String>)> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT workflow_id, json_extract(params, '$.input.inputs_fingerprint') FROM workflows
+                 WHERE project_id = ?1 AND definition_id = ?2 AND issue_id LIKE 'status-overview-%'
+                   AND status = 'completed'
+                 ORDER BY created_at DESC, workflow_id DESC LIMIT 1",
+                params![project_id, DEFINITION_ID],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })?;
+        if let Some((last_id, _)) = last.filter(|(_, f)| f.as_deref() == Some(fingerprint.as_str()))
+        {
+            let wf = self.read(|c| crate::engine::load_workflow(c, &last_id))?;
+            return Ok(self.overview_answer(&project_id, &wf, true));
+        }
         // Starting drives the run to its end. Its issue id is ours, so a run that started but
         // failed on the way is still found and reported as unfinished (with its id).
         let issue_id = format!("status-overview-{}", uuid::Uuid::now_v7());
@@ -2927,7 +3002,7 @@ impl Workflows {
                 "definition_id": DEFINITION_ID,
                 "project_id": project_id,
                 "issue_id": issue_id,
-                "input": { "question": OVERVIEW_QUESTION },
+                "input": { "question": OVERVIEW_QUESTION, "inputs_fingerprint": fingerprint },
             }),
             principal,
         );
@@ -2965,16 +3040,24 @@ impl Workflows {
                 "status": wf.status,
             })));
         }
-        let answer = output_of(&wf, "status.answer")
+        Ok(self.overview_answer(&project_id, &wf, false))
+    }
+
+    /// The Overview's answer from finished check `wf`; `unchanged` when it is an earlier
+    /// check's answer, given again because nothing it read has changed.
+    fn overview_answer(&self, project_id: &str, wf: &WorkflowRow, unchanged: bool) -> Value {
+        let workflow_id = &wf.workflow_id;
+        let answer = output_of(wf, "status.answer")
             .cloned()
             .unwrap_or(Value::Null);
         let list = |key: &str| match &answer[key] {
             Value::Array(items) => Value::Array(items.clone()),
             _ => json!([]),
         };
-        Ok(json!({
+        json!({
             "project_id": project_id,
             "workflow_id": workflow_id,
+            "unchanged": unchanged,
             "status": wf.status,
             "answered_at": self.now(),
             "question": OVERVIEW_QUESTION,
@@ -2984,8 +3067,8 @@ impl Workflows {
             "sources_unread": list("sources_unread"),
             "notes": list("notes"),
             "computed_check_ok": answer["computed_check"]["ok"].as_bool().unwrap_or(false),
-            "link": desktop_link(Some(&workflow_id), None),
-        }))
+            "link": desktop_link(Some(workflow_id.as_str()), None),
+        })
     }
 
     /// Orchestrator chat entrypoint for status-shaped questions: starts and drives a real
@@ -4148,6 +4231,90 @@ mod tests {
             .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM orc_messages", [], |r| r.get(0))?))
             .unwrap();
         assert_eq!(chat, 0);
+    }
+
+    /// An Overview check of a project where nothing changed since the last check stores
+    /// nothing, no run and no event, and gives that check's answer again. A change in what the
+    /// check reads starts a new run.
+    #[test]
+    fn an_unchanged_overview_status_check_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = Workflows::open(
+            WorkflowsConfig::new(
+                dir.path().to_path_buf(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            null_sink(),
+        )
+        .unwrap();
+        let stage = |wf: &str| {
+            wfs.tx(|tx| {
+                ev(
+                    "WORKFLOW.STAGE.COMPLETED",
+                    json!({"projectId": "proj-1", "workflowId": wf, "state": "completed"}),
+                )
+                .tag("projectId", "proj-1")
+                .tag("workflowId", wf)
+                .emit(tx)?;
+                Ok(())
+            })
+            .unwrap();
+        };
+        let stored = || -> (i64, i64) {
+            wfs.read(|c| {
+                Ok((
+                    c.query_row("SELECT COUNT(*) FROM workflows", [], |r| r.get(0))?,
+                    c.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap()
+        };
+        let check = || {
+            wfs.workflow_status_answer(json!({"project_id": "proj-1"}), "local:desktop")
+                .unwrap()
+        };
+        stage("wf-real");
+        let first = check();
+        assert_eq!(first["unchanged"], false, "{first}");
+        let after_first = stored();
+
+        for _ in 0..3 {
+            let again = check();
+            assert_eq!(stored(), after_first, "an unchanged check stored something");
+            assert_eq!(again["unchanged"], true, "{again}");
+            assert_eq!(again["workflow_id"], first["workflow_id"]);
+            assert_eq!(again["claims"], first["claims"]);
+            assert_eq!(again["stale_items"], first["stale_items"]);
+        }
+
+        // An Orchestrator turn records its prompt's sizes: the check does not read them, so
+        // each turn would otherwise make the next check a new run.
+        wfs.tx(|tx| {
+            ev(
+                crate::orc::subthreads::PROMPT_SIZED,
+                json!({"projectId": "proj-1", "orcId": "orc-1", "totalChars": 10, "sections": []}),
+            )
+            .tag("projectId", "proj-1")
+            .tag("orcId", "orc-1")
+            .emit(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        let after_sizes = check();
+        assert_eq!(after_sizes["unchanged"], true, "{after_sizes}");
+        assert_eq!(stored(), (after_first.0, after_first.1 + 1));
+
+        // Something the check reads changed: a new run answers.
+        stage("wf-other");
+        let changed = check();
+        assert_eq!(changed["unchanged"], false, "{changed}");
+        assert_ne!(changed["workflow_id"], first["workflow_id"]);
+        assert_eq!(stored().0, after_first.0 + 1);
+        assert!(changed["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["entity_key"] == "run:wf-other"));
     }
 
     #[test]
