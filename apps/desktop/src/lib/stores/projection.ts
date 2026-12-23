@@ -331,6 +331,21 @@ function healthAccount(v: unknown): string | null {
   return formatAccountDisplayName(str(a, "provider"), str(a, "account")) || str(a, "accountId");
 }
 
+/** A role id in a provider notice, by its name in the person's language when it has one. */
+function healthRole(v: Payload): string | null {
+  const role = str(v, "role");
+  if (!role) return null;
+  const key = `role.${role}`;
+  return key in en ? i18n.t(key as MessageKey) : role;
+}
+
+/** Whether a notice's `to` account is its own account (by id). */
+function sameAccount(h: Payload): boolean {
+  const id = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? str(v as Payload, "accountId")?.toLowerCase() : null) ?? null;
+  const from = id(h["account"]);
+  return from !== null && from === id(h["to"]);
+}
+
 /**
  * The Orchestrator's provider notice (`ORC.MESSAGE.APPENDED.providerHealth`) in the person's
  * language and local time: what happened to the account and what Tamma does about it. `null`
@@ -346,6 +361,8 @@ export function providerHealthText(v: unknown): string | null {
   const movedModel = str(h, "toModel");
   const resetsAt = num(h, "resetsAt");
   const event = str(h, "event");
+  // An empty model is the account's default one.
+  const model = (m: string | null) => m ?? i18n.t("providerHealth.chat.defaultModel");
   const action = (issue: "out" | "sign_in" | "unreachable" | "cannot_run"): string | null => {
     // An account its own tool refused for billing says so, not just "can't run".
     const code = str(h, "code");
@@ -357,8 +374,8 @@ export function providerHealthText(v: unknown): string | null {
           : i18n.t(`providerHealth.chat.${issue}`, { account });
     if (movedTo) {
       const to = movedModel ? `${movedTo} (${movedModel})` : movedTo;
-      // Each role has its own ranking: the move is for that role's steps.
-      const role = str(h, "role");
+      // Each ranking orders one role's work: the move is for that role's steps.
+      const role = healthRole(h);
       if (!role) return null;
       const untilBack = issue === "out" && resetsAt === null;
       return i18n.t(untilBack ? "providerHealth.chat.useUntilBackRole" : "providerHealth.chat.useMeanwhileRole", { what, to, role });
@@ -385,22 +402,25 @@ export function providerHealthText(v: unknown): string | null {
       const to = healthAccount(h["to"]);
       if (!to) return null;
       const nearly = str(h, "reason") === "preemptive";
-      const role = str(h, "role");
+      const role = healthRole(h);
       // Notices stored before 0.1.71 name no role.
       if (!role) return i18n.t(nearly ? "providerHealth.chat.movedNearly" : "providerHealth.chat.movedErrors", { from: account, to });
-      return i18n.t(nearly ? "providerHealth.chat.movedNearlyRole" : "providerHealth.chat.movedErrorsRole", { from: account, to, role });
+      const toModel = str(h, "toModel");
+      if (sameAccount(h)) {
+        const models = { account, fromModel: model(str(h, "fromModel")), toModel: model(toModel), role };
+        return i18n.t(nearly ? "providerHealth.chat.movedNearlySame" : "providerHealth.chat.movedErrorsSame", models);
+      }
+      return i18n.t(nearly ? "providerHealth.chat.movedNearlyRole" : "providerHealth.chat.movedErrorsRole", { from: account, to: toModel ? `${to} (${toModel})` : to, role });
     }
     // One model of the account ran out; the account itself still runs.
     case "model_out": {
       const to = healthAccount(h["to"]);
       if (!to) return null;
-      const role = str(h, "role");
+      const role = healthRole(h);
       if (!role) return null;
-      // An empty model is the account's default one.
-      const model = (m: string | null) => m ?? i18n.t("providerHealth.chat.defaultModel");
       const fromModel = model(str(h, "fromModel"));
       const toModel = str(h, "toModel");
-      if (to === account) return i18n.t("providerHealth.chat.modelOutSame", { account, fromModel, toModel: model(toModel), role });
+      if (sameAccount(h)) return i18n.t("providerHealth.chat.modelOutSame", { account, fromModel, toModel: model(toModel), role });
       return i18n.t("providerHealth.chat.modelOut", { account, fromModel, to: toModel ? `${to} (${toModel})` : to, role });
     }
     case "restrictions_skipped": {
@@ -408,7 +428,7 @@ export function providerHealthText(v: unknown): string | null {
       if (!to) return null;
       const fromModel = str(h, "fromModel");
       const toModel = str(h, "toModel");
-      const role = str(h, "role");
+      const role = healthRole(h);
       const fromLabel = fromModel ? `${account} (${fromModel})` : account;
       const toLabel = toModel ? `${to} (${toModel})` : to;
       return role

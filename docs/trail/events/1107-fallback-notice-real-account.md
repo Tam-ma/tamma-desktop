@@ -9,7 +9,7 @@ agent: claude-code
 ---
 
 ## What happened
-In benchmark run s1 (orch-claude-opus), the chat said "kimi-code needs sign-in; I'll use claude-3 meanwhile", but the review ran on `claude` with Sonnet. `ProviderHub::account_health` named a fallback through `ready_fallback`: the first ready entry over all stored chains, Chat ranking first. It ignored the turn's role and ranking, and every chain started with `claude-3`. The issue notice was posted (event 31732) before the real `FAILOVER.SWITCHED` (31734). `decide()` then dropped the switch, because an issue notice was assumed to say where the work went. Now the hub reports only `other_ready`. The issue notice names no other account. A switch off an account with an issue posts `MovedOff`, with the switch's own account and model, as the state `<issue>:moved:<to>:<model>`.
+In benchmark run s1 (orch-claude-opus), the chat said "kimi-code needs sign-in; I'll use claude-3 meanwhile", but the review ran on `claude` with Sonnet. `ProviderHub::account_health` named a fallback through `ready_fallback`: the first ready entry over all stored chains, Chat ranking first. It ignored the turn's role and ranking, and every chain started with `claude-3`. The issue notice was posted (event 31732) before the real `FAILOVER.SWITCHED` (31734). `decide()` then dropped the switch, because an issue notice was assumed to say where the work went. Now the hub reports only `other_ready`. The issue notice names no other account. A switch off an account with an issue posts `MovedOff`, with the switch's own account and model, as the state `<issue>:moved:<role>:<to>:<model>` and the ranking (`chainId`) in its payload.
 
 ## What we learned
 - Account health is per account, but which account takes a turn depends on its role and ranking. Only a real switch event knows the answer, so any name chosen from account health alone is a guess.
@@ -17,7 +17,7 @@ In benchmark run s1 (orch-claude-opus), the chat said "kimi-code needs sign-in; 
 - Notices stored with the old `fallback` field are still rendered from the event log. The Desktop treats that field as "another account is ready" and never shows the name.
 
 - Running out of usage never sends `FAILOVER_SWITCHED`: the hub sends `QUOTA_EXHAUSTED` and `QUOTA_FELL_BACK`, and routing that passes over a used-up account sends only `QUOTA_FELL_BACK`. The notifier ignored it until review found that.
-- A move belongs to one role's ranking. Reviewer and developer turns can move to different accounts on every turn, so moves are deduped per account and role, against the last posted destination (A → B → A tells the return to A).
+- A move belongs to one ranking (`chainId`), not just one role: two projects can rank the same role differently. Moves are deduped per account and ranking, against the last posted destination (A → B → A tells the return to A).
 - A move queued before the first chat must be checked again before it is posted. The retries were posted before the batch looked at accounts again, so a recovered account still got "needs sign-in … meanwhile".
 - A Rust closure is not generic: one `spec` closure used for `RegisterSpec`, `ChainSetSpec` and `TurnSpec` does not compile.
 - CodeQL counts a test's assert message that prints notice text or payloads as cleartext logging.
@@ -27,7 +27,12 @@ In benchmark run s1 (orch-claude-opus), the chat said "kimi-code needs sign-in; 
 
 - One account can sit in a ranking twice, at two models. A per-model quota block leaves the account running, so the move is told as `ModelOut`, naming both models. It used to be dropped as an "exhausted" switch from an account with no issue.
 - An offered switch the person took (`QUOTA_FELL_BACK` `mode: accepted`) posts nothing: they chose it, and the turn's reply already says so.
-- A 30-minute debounce on moves repeated "nearly used up" lines on every routing pass. A move is now news only while it isn't where that role's work last went.
+- A 30-minute debounce on moves repeated "nearly used up" lines on every routing pass. A move is now news only while it isn't where that ranking's work last went.
+- A told move has to end, or the next week's identical move is never told. It ends when new work on that ranking runs its first choice again (`SELECT.SUCCEEDED` at position 0), or when the window it ran out in resets (`resetsAt`).
+- A switch the person picked (`FAILOVER_SWITCHED` kind `manual`) is not news, even off an account with an issue.
+- A move ahead of a limit or after errors can stay on one account, at another model: `FAILOVER_SWITCHED` now carries `fromModel` and `chainId`, and the notice names both models.
+- A restart replays every notice told, oldest first, with each move's ranking and reset time. The last state per account alone loses the moves of every other ranking.
+- Role ids in the Desktop's text go through the `role.<id>` names, so Arabic reads "المراجع", not "reviewer".
 
 ## Keep doing
 - Put an account in a chat message only when an event says work actually ran there, and take the model and role from that event.

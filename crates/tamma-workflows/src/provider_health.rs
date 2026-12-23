@@ -36,9 +36,9 @@ pub enum ProviderNotice {
         /// Another ranked account is ready to take its work ([`AccountHealth::other_ready`]).
         other_ready: bool,
     },
-    /// The account has an issue that stops work, and Tamma moved its `role` work to `to`,
-    /// running `model` (empty: that account's default model). Its state starts with the issue,
-    /// so a restart still knows it.
+    /// The account has an issue that stops work, and Tamma moved its `role` work (ranked by
+    /// `chain`) to `to`, running `model` (empty: that account's default model). Its state
+    /// starts with the issue, so a restart still knows it.
     MovedOff {
         account: NamedAccount,
         issue: WorkStop,
@@ -49,6 +49,7 @@ pub enum ProviderNotice {
         to: NamedAccount,
         model: String,
         role: String,
+        chain: String,
     },
     /// The account is back. `switched_back`: Tamma moved work back to it.
     Back {
@@ -58,23 +59,30 @@ pub enum ProviderNotice {
     /// Tamma's tools reach the account's model again, after it was reported hiding them
     /// ([`HealthIssue::ToolsHidden`]). Reported as the state `back`, like [`Self::Back`].
     ToolsVisible { account: NamedAccount },
-    /// The account's `from_model` ran out (the account itself still runs), so Tamma moved its
-    /// `role` work to `to` running `to_model`: another model of the same account, or another
-    /// account. An empty model is that account's default model.
+    /// The account's `from_model` ran out (the account itself still runs) until
+    /// `resets_at_ms` when known, so Tamma moved its `role` work (ranked by `chain`) to `to`
+    /// running `to_model`: another model of the same account, or another account. An empty
+    /// model is that account's default model.
     ModelOut {
         account: NamedAccount,
         from_model: String,
+        resets_at_ms: Option<i64>,
         to: NamedAccount,
         to_model: String,
         role: String,
+        chain: String,
     },
-    /// Tamma moved `role` work from one account to another (`reason`: `preemptive` or
-    /// `error`).
+    /// Tamma moved `role` work (ranked by `chain`) off `from` running `from_model` to `to`
+    /// running `to_model` (`reason`: `preemptive` or `error`): another model of the same
+    /// account, or another account. An empty model is that account's default model.
     Switched {
         from: NamedAccount,
+        from_model: String,
         to: NamedAccount,
+        to_model: String,
         reason: String,
         role: String,
+        chain: String,
     },
     /// A higher-ranked chosen account/model was skipped for a role because its driver cannot
     /// enforce the turn's required tool allowlist or turn limit; Tamma used another ranked
@@ -185,6 +193,16 @@ impl ProviderNotice {
         }
     }
 
+    /// The ranking whose work a move notice is about (`None` for the others).
+    pub fn chain(&self) -> Option<&str> {
+        match self {
+            ProviderNotice::MovedOff { chain, .. }
+            | ProviderNotice::ModelOut { chain, .. }
+            | ProviderNotice::Switched { chain, .. } => Some(chain),
+            _ => None,
+        }
+    }
+
     /// The account the notice is about.
     pub fn account(&self) -> &NamedAccount {
         match self {
@@ -231,11 +249,16 @@ impl ProviderNotice {
             ),
             ProviderNotice::Back { .. } | ProviderNotice::ToolsVisible { .. } => "back".to_owned(),
             ProviderNotice::Switched {
-                to, reason, role, ..
+                to,
+                to_model,
+                reason,
+                role,
+                ..
             } => format!(
-                "switched:{reason}:{}:{}",
+                "switched:{reason}:{}:{}:{}",
                 role.trim().to_ascii_lowercase(),
-                to.account_id.to_ascii_lowercase()
+                to.account_id.to_ascii_lowercase(),
+                to_model.trim().to_ascii_lowercase()
             ),
             ProviderNotice::RestrictionsSkipped {
                 from_model,
@@ -289,6 +312,7 @@ impl ProviderNotice {
                 to,
                 model,
                 role,
+                ..
             } => {
                 let what = issue_what(account, *issue, code.as_deref(), *resets_at_ms);
                 let to = account_with_model(to, model);
@@ -305,6 +329,7 @@ impl ProviderNotice {
                 to,
                 to_model,
                 role,
+                ..
             } => {
                 let name = account.display_name();
                 let from_model = model_or_default(from_model);
@@ -333,16 +358,32 @@ impl ProviderNotice {
             }
             ProviderNotice::Switched {
                 from,
+                from_model,
                 to,
+                to_model,
                 reason,
                 role,
+                ..
             } => {
-                let (from, to) = (from.display_name(), to.display_name());
-                let role = role.trim();
-                if reason == "preemptive" {
-                    format!("{from} is nearly used up, so I moved {role} steps to {to}.")
+                let what = if reason == "preemptive" {
+                    "is nearly used up"
                 } else {
-                    format!("{from} ran into errors, so I moved {role} steps to {to}.")
+                    "ran into errors"
+                };
+                let role = role.trim();
+                if to.account_id.eq_ignore_ascii_case(&from.account_id) {
+                    format!(
+                        "{}'s {} model {what}, so I moved {role} steps to its {} model.",
+                        from.display_name(),
+                        model_or_default(from_model),
+                        model_or_default(to_model)
+                    )
+                } else {
+                    format!(
+                        "{} {what}, so I moved {role} steps to {}.",
+                        from.display_name(),
+                        account_with_model(to, to_model)
+                    )
                 }
             }
             ProviderNotice::RestrictionsSkipped {
@@ -392,6 +433,7 @@ impl ProviderNotice {
                 to,
                 model,
                 role,
+                chain,
             } => json!({
                 "event": issue.as_str(),
                 "account": account,
@@ -400,20 +442,25 @@ impl ProviderNotice {
                 "to": to,
                 "toModel": model,
                 "role": role,
+                "chainId": chain,
             }),
             ProviderNotice::ModelOut {
                 account,
                 from_model,
+                resets_at_ms,
                 to,
                 to_model,
                 role,
+                chain,
             } => json!({
                 "event": "model_out",
                 "account": account,
                 "fromModel": from_model,
+                "resetsAt": resets_at_ms,
                 "to": to,
                 "toModel": to_model,
                 "role": role,
+                "chainId": chain,
             }),
             ProviderNotice::Back {
                 account,
@@ -424,12 +471,22 @@ impl ProviderNotice {
             }
             ProviderNotice::Switched {
                 from,
+                from_model,
                 to,
+                to_model,
                 reason,
                 role,
-            } => {
-                json!({"event": "switched", "account": from, "to": to, "reason": reason, "role": role})
-            }
+                chain,
+            } => json!({
+                "event": "switched",
+                "account": from,
+                "fromModel": from_model,
+                "to": to,
+                "toModel": to_model,
+                "reason": reason,
+                "role": role,
+                "chainId": chain,
+            }),
             ProviderNotice::RestrictionsSkipped {
                 from,
                 from_model,
@@ -449,6 +506,20 @@ impl ProviderNotice {
     }
 }
 
+/// A notice the Orchestrator posted, as a restart replays it
+/// ([`Workflows::provider_notice_states`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToldNotice {
+    /// The account it was about (lowercased).
+    pub account_id: String,
+    /// Its [`ProviderNotice::state`].
+    pub state: String,
+    /// The ranking a move notice was about ([`ProviderNotice::chain`]).
+    pub chain: Option<String>,
+    /// When the account (or its model) it reported out comes back, when known.
+    pub resets_at_ms: Option<i64>,
+}
+
 impl Workflows {
     /// The last state the Orchestrator reported for `account_id` ([`ProviderNotice::state`]),
     /// if it reported any.
@@ -456,29 +527,35 @@ impl Workflows {
         self.read(|conn| last_state(conn, account_id))
     }
 
-    /// The last state the Orchestrator reported for every account it reported on, so a
-    /// restart still knows which accounts were left with an issue (and says when they are
-    /// back).
-    pub fn provider_notice_states(&self) -> Result<Vec<(String, String)>> {
+    /// Every notice the Orchestrator posted, oldest first, so a restart replays what the
+    /// person was told: which accounts were left with an issue (to say when they are back)
+    /// and where each ranking's work last moved.
+    pub fn provider_notice_states(&self) -> Result<Vec<ToldNotice>> {
         self.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT correlation_id, body FROM orc_messages
-                 WHERE kind = ?1 AND seq IN (
-                     SELECT MAX(seq) FROM orc_messages WHERE kind = ?1 GROUP BY correlation_id
-                 )",
+                "SELECT correlation_id, body FROM orc_messages WHERE kind = ?1 ORDER BY seq",
             )?;
             let rows = stmt.query_map(rusqlite::params![KIND], |r| {
                 Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
             })?;
             let mut out = Vec::new();
             for row in rows {
-                let (Some(id), body) = row? else { continue };
-                let state = serde_json::from_str::<Value>(&body)
-                    .ok()
-                    .and_then(|b| b["state"].as_str().map(str::to_owned));
-                if let Some(state) = state {
-                    out.push((id, state));
-                }
+                let (Some(account_id), body) = row? else {
+                    continue;
+                };
+                let Ok(body) = serde_json::from_str::<Value>(&body) else {
+                    continue;
+                };
+                let Some(state) = body["state"].as_str() else {
+                    continue;
+                };
+                let health = &body["providerHealth"];
+                out.push(ToldNotice {
+                    account_id,
+                    state: state.to_owned(),
+                    chain: health["chainId"].as_str().map(str::to_owned),
+                    resets_at_ms: health["resetsAt"].as_i64(),
+                });
             }
             Ok(out)
         })
@@ -590,6 +667,7 @@ mod tests {
             to: named("claude-msd", "claude", "claude-msd"),
             model: model.into(),
             role: role.into(),
+            chain: format!("{role}-ranking"),
         }
     }
 
@@ -640,6 +718,7 @@ mod tests {
             to: named("claude-msd", "claude", "claude-msd"),
             model: "opus".into(),
             role: "planner".into(),
+            chain: "planner-ranking".into(),
         };
         assert_eq!(
             refused.text(),
@@ -655,23 +734,52 @@ mod tests {
             .text(),
             "kimi-code is back; switching back to it."
         );
+        // A move ahead of a limit or after errors names both models, like a model that ran out.
+        let switched = |to: NamedAccount, to_model: &str, reason: &str| ProviderNotice::Switched {
+            from: kimi.clone(),
+            from_model: "k2".into(),
+            to,
+            to_model: to_model.into(),
+            reason: reason.into(),
+            role: "developer".into(),
+            chain: "developer-ranking".into(),
+        };
+        let msd = named("claude-msd", "claude", "claude-msd");
+        let nearly = switched(msd.clone(), "sonnet", "preemptive");
         assert_eq!(
-            ProviderNotice::Switched {
-                from: kimi,
-                to: named("claude-msd", "claude", "claude-msd"),
-                reason: "preemptive".into(),
-                role: "developer".into(),
-            }
-            .text(),
-            "kimi-code is nearly used up, so I moved developer steps to claude-msd."
+            nearly.text(),
+            "kimi-code is nearly used up, so I moved developer steps to claude-msd (sonnet)."
+        );
+        assert_eq!(
+            nearly.state(),
+            "switched:preemptive:developer:claude-msd:sonnet"
+        );
+        let p = nearly.payload();
+        assert_eq!(
+            (&p["fromModel"], &p["toModel"], &p["chainId"]),
+            (&json!("k2"), &json!("sonnet"), &json!("developer-ranking"))
+        );
+        assert_eq!(
+            switched(msd, "", "error").text(),
+            "kimi-code ran into errors, so I moved developer steps to claude-msd."
+        );
+        assert_eq!(
+            switched(kimi.clone(), "k1", "preemptive").text(),
+            "kimi-code's k2 model is nearly used up, so I moved developer steps to its k1 model."
+        );
+        assert_eq!(
+            switched(kimi.clone(), "", "error").text(),
+            "kimi-code's k2 model ran into errors, so I moved developer steps to its default model."
         );
         // One model ran out, the account still runs: both models are named.
         let model_out = |to: NamedAccount, to_model: &str| ProviderNotice::ModelOut {
             account: named("claude", "claude", "claude"),
             from_model: "sonnet".into(),
+            resets_at_ms: Some(at),
             to,
             to_model: to_model.into(),
             role: "reviewer".into(),
+            chain: "reviewer-ranking".into(),
         };
         let claude = named("claude", "claude", "claude");
         assert_eq!(
@@ -693,6 +801,8 @@ mod tests {
         assert_eq!(p["fromModel"], "sonnet");
         assert_eq!(p["toModel"], "sonnet");
         assert_eq!(p["role"], "reviewer");
+        assert_eq!(p["resetsAt"], at);
+        assert_eq!(p["chainId"], "reviewer-ranking");
     }
 
     #[test]
@@ -729,6 +839,7 @@ mod tests {
         assert_eq!(p["to"]["accountId"], "claude-msd");
         assert_eq!(p["toModel"], "Sonnet");
         assert_eq!(p["role"], "Reviewer");
+        assert_eq!(p["chainId"], "Reviewer-ranking");
         // Still the issue, with which role's work went where.
         assert_eq!(n.state(), "out:moved:reviewer:claude-msd:sonnet");
         assert_eq!(n.account().account_id, "kimi");

@@ -11,10 +11,13 @@
 //! What is news ([`Tracker`]): an account gets an issue it was not reported with (out of
 //! usage, needs sign-in, not responding, can't run), or an announced issue ends ("back");
 //! Tamma moved work off an account with an issue (naming the account and model that took it:
-//! only a move knows them), or off one with no issue of its own (nearly used up, errors). The
-//! same notice is not repeated for an account within [`DEBOUNCE_MS`], so a flapping account
-//! or repeated health checks never fill the chat, and the Orchestrator's store keeps the last
-//! state it reported per account, so a restart does not repeat it either.
+//! only a move knows them), off one model that ran out, or off an account or model with no
+//! issue of its own (nearly used up, errors). A move the person picked is not told: they know.
+//! Each ranking's move is told once, until that ranking runs its first choice again or the
+//! window it ran out in resets. The same issue is not repeated for an account within
+//! [`DEBOUNCE_MS`], so a flapping account or repeated health checks never fill the chat, and
+//! the Orchestrator's store keeps every notice it posted, so a restart does not repeat them
+//! either.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -24,7 +27,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tamma_providers::health::{AccountHealth, NamedAccount};
 use tamma_providers::{ProviderEvent, ProviderHub};
-use tamma_workflows::provider_health::{ProviderNotice, WorkStop, MOVED};
+use tamma_workflows::provider_health::{ProviderNotice, ToldNotice, WorkStop, MOVED};
 use tamma_workflows::Workflows;
 
 /// The same notice about the same account is not posted again within this time.
@@ -38,26 +41,33 @@ const RECHECK: Duration = Duration::from_secs(60);
 pub(crate) enum Signal {
     /// How is this account now? `switched_back`: Tamma just moved work back to it.
     Account { id: String, switched_back: bool },
-    /// Tamma moved `role` work from one account to another, running `model` there (empty:
-    /// its default model).
+    /// Tamma moved `role` work ranked by `chain` off `from` running `from_model` to `to`
+    /// running `to_model` (empty: that account's default model), on its own (`reason`).
     Switched {
         from: String,
+        from_model: String,
         to: String,
-        model: String,
+        to_model: String,
         role: String,
+        chain: String,
         reason: String,
     },
-    /// `role` work left `from` running `from_model` for its limits, to `to` running
-    /// `to_model` (`QUOTA_FELL_BACK`, on its own: Tamma chose it). `out_of_usage`: the model
-    /// or account ran out; otherwise it is nearly used up.
+    /// `role` work ranked by `chain` left `from` running `from_model` for its limits, to `to`
+    /// running `to_model` (`QUOTA_FELL_BACK`, on its own: Tamma chose it). `out_of_usage`: the
+    /// model or account ran out, until `resets_at` when known; otherwise it is nearly used up.
     FellBack {
         from: String,
         from_model: String,
         to: String,
         to_model: String,
         role: String,
+        chain: String,
+        resets_at: Option<i64>,
         out_of_usage: bool,
     },
+    /// A new piece of work ranked by `chain` runs on its first choice: no move of that
+    /// ranking's work is current any more.
+    FirstChoice { chain: String },
     /// A higher-ranked chosen account/model was skipped because its driver cannot enforce
     /// required tool or turn restrictions.
     RestrictionsSkipped {
@@ -81,30 +91,47 @@ pub(crate) fn signals(e: &ProviderEvent) -> Vec<Signal> {
         switched_back,
     };
     match e.event_type {
-        ev::FAILOVER_SWITCHED => match (s("from"), s("to"), s("role")) {
-            (Some(from), Some(to), Some(role)) => vec![
+        // The person picked the account: they know where the work went.
+        ev::FAILOVER_SWITCHED if s("kind") == Some("manual") => Vec::new(),
+        ev::FAILOVER_SWITCHED => match (s("from"), s("to"), s("role"), s("chainId"), s("kind")) {
+            (Some(from), Some(to), Some(role), Some(chain), Some(kind)) => vec![
                 Signal::Switched {
                     from: from.to_owned(),
+                    from_model: s("fromModel").unwrap_or_default().to_owned(),
                     to: to.to_owned(),
-                    model: s("model").unwrap_or_default().to_owned(),
+                    to_model: s("model").unwrap_or_default().to_owned(),
                     role: role.to_owned(),
-                    reason: s("kind").or(s("reason")).unwrap_or("manual").to_lowercase(),
+                    chain: chain.to_owned(),
+                    reason: kind.to_owned(),
                 },
                 account(to, false),
             ],
+            _ => Vec::new(),
+        },
+        ev::ROUTING_SELECTED => match (p.get("position").and_then(Value::as_u64), s("chainId")) {
+            (Some(0), Some(chain)) => vec![Signal::FirstChoice {
+                chain: chain.to_owned(),
+            }],
             _ => Vec::new(),
         },
         // The person took an offered switch: they chose it, and the turn's reply says so.
         ev::QUOTA_FELL_BACK if s("mode") == Some("accepted") => Vec::new(),
         // Work left an account for its limits: it ran out (the hub then sends no
         // `FAILOVER_SWITCHED`), or routing passed over it, used up or nearly.
-        ev::QUOTA_FELL_BACK => match (s("fromAccountId"), s("toAccountId"), s("role")) {
-            (Some(from), Some(to), Some(role)) => vec![Signal::FellBack {
+        ev::QUOTA_FELL_BACK => match (
+            s("fromAccountId"),
+            s("toAccountId"),
+            s("role"),
+            s("chainId"),
+        ) {
+            (Some(from), Some(to), Some(role), Some(chain)) => vec![Signal::FellBack {
                 from: from.to_owned(),
                 from_model: s("fromModel").unwrap_or_default().to_owned(),
                 to: to.to_owned(),
                 to_model: s("toModel").unwrap_or_default().to_owned(),
                 role: role.to_owned(),
+                chain: chain.to_owned(),
+                resets_at: p.get("resetsAt").and_then(Value::as_i64),
                 out_of_usage: s("fromReason") == Some("out_of_usage"),
             }],
             _ => Vec::new(),
@@ -167,58 +194,92 @@ pub(crate) struct Tracker {
     /// to dedupe only consecutive identical fallback destinations while always reporting a real
     /// change (e.g. Opus → Sonnet → Opus).
     last_restrictions_skipped: HashMap<String, String>,
-    /// Last posted move (`MovedOff`, `ModelOut`, `Switched`) state per account and role
-    /// (lowercased): a move to where that role's work already went is not news, a move
-    /// anywhere else is (A → B → A tells the return to A). Each role has its own ranking.
-    last_moved: HashMap<(String, String), String>,
+    /// Last posted move (`MovedOff`, `ModelOut`, `Switched`) per account (lowercased) and
+    /// ranking (chain id): a move to where that ranking's work already went is not news, a
+    /// move anywhere else is (A → B → A tells the return to A). Each ranking has its own
+    /// order, so two projects ranking one role differently each keep their own.
+    last_moved: HashMap<(String, String), Moved>,
+}
+
+/// A move told for one account and ranking ([`Tracker::last_moved`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Moved {
+    /// The notice's [`ProviderNotice::state`].
+    state: String,
+    /// When the account or model it moved off comes back (the window resets): from then on
+    /// the same move is news again.
+    until: Option<i64>,
+}
+
+/// Where Tamma moved `role` work ranked by `chain`: to `to`, running `to_model` (empty: that
+/// account's default model).
+#[derive(Debug, Clone)]
+pub(crate) struct Move {
+    pub(crate) to: NamedAccount,
+    pub(crate) to_model: String,
+    pub(crate) role: String,
+    pub(crate) chain: String,
 }
 
 fn key_of(notice: &ProviderNotice) -> String {
     notice.account().account_id.to_ascii_lowercase()
 }
 
-/// A role as the move dedupe keys it.
-fn role_key(role: &str) -> String {
-    role.trim().to_ascii_lowercase()
-}
-
-/// Whether `notice` is a queued `MovedOff` for this account and role (a [`role_key`]).
-fn queued_move(notice: &ProviderNotice, key: &str, role: &str) -> bool {
-    matches!(notice, ProviderNotice::MovedOff { role: r, .. } if role_key(r) == role)
+/// Whether `notice` is a queued `MovedOff` for this account and ranking.
+fn queued_move(notice: &ProviderNotice, key: &str, chain: &str) -> bool {
+    matches!(notice, ProviderNotice::MovedOff { chain: c, .. } if c == chain)
         && key_of(notice) == key
 }
 
-/// The role in a stored move state, `<issue>:moved:<role>:<to>:<model>` (`None` for any
-/// other state).
-fn moved_role(state: &str) -> Option<&str> {
-    let (_, moved) = state.split_once(MOVED)?;
-    Some(moved.split_once(':')?.0)
+/// When the account or model a move notice moved off comes back, when known.
+fn move_until(notice: &ProviderNotice) -> Option<i64> {
+    match notice {
+        ProviderNotice::MovedOff { resets_at_ms, .. }
+        | ProviderNotice::ModelOut { resets_at_ms, .. } => *resets_at_ms,
+        _ => None,
+    }
 }
 
 impl Tracker {
+    /// The last state reported for an account seen for the first time, read from the store
+    /// when it could not be read at start ([`Tracker::hydrate`]).
     fn seed(&mut self, key: &str, last: impl FnOnce() -> Option<String>) {
         if self.seeded.insert(key.to_owned()) {
             if let Some(state) = last() {
-                if let Some(issue) = announced_issue(&state) {
-                    self.announced.insert(key.to_owned(), issue.to_owned());
-                    // Where that role's work went: the same move stays quiet after a restart.
-                    if let Some(role) = moved_role(&state) {
-                        self.last_moved
-                            .insert((key.to_owned(), role.to_owned()), state.clone());
-                    }
-                } else if state.starts_with("restrictions_skipped:") {
-                    self.last_restrictions_skipped.insert(key.to_owned(), state);
-                }
+                self.replay(key, state, None, None);
             }
         }
     }
 
-    /// What the Orchestrator last reported for every account, read at start: an account
-    /// left with an issue before a restart is still told "back" when it recovers.
-    pub(crate) fn hydrate(&mut self, states: impl IntoIterator<Item = (String, String)>) {
-        for (id, state) in states {
-            let key = id.to_ascii_lowercase();
-            self.seed(&key, || Some(state));
+    /// What one posted notice told the person: its account's issue (or its end), or where a
+    /// ranking's work went (`chain`, until `until`).
+    fn replay(&mut self, key: &str, state: String, chain: Option<String>, until: Option<i64>) {
+        if state == "back" {
+            self.announced.remove(key);
+            self.last_moved.retain(|(k, _), _| k != key);
+            return;
+        }
+        if state.starts_with("restrictions_skipped:") {
+            self.last_restrictions_skipped.insert(key.to_owned(), state);
+            return;
+        }
+        if let Some(issue) = announced_issue(&state) {
+            self.announced.insert(key.to_owned(), issue.to_owned());
+        }
+        if let Some(chain) = chain {
+            self.last_moved
+                .insert((key.to_owned(), chain), Moved { state, until });
+        }
+    }
+
+    /// Every notice the Orchestrator posted, oldest first, read at start: an account left
+    /// with an issue before a restart is still told "back" when it recovers, and a move
+    /// already told for a ranking stays quiet.
+    pub(crate) fn hydrate(&mut self, told: impl IntoIterator<Item = ToldNotice>) {
+        for t in told {
+            let key = t.account_id.to_ascii_lowercase();
+            self.seeded.insert(key.clone());
+            self.replay(&key, t.state, t.chain, t.resets_at_ms);
         }
     }
 
@@ -288,82 +349,86 @@ impl Tracker {
         }
     }
 
-    /// Tamma moved `role` work off `from`, whose `issue` stops work, to `to` running `model`:
-    /// the issue, told with where that work really went. The issue's own notice could not
-    /// name it (each role has its own ranking), so this is news even after the issue was told,
-    /// and a move of that role's work anywhere else is news again.
+    /// Tamma moved work off `from`, whose `issue` stops work: the issue, told with where that
+    /// work really went (`mv`). The issue's own notice could not name it (each ranking has its
+    /// own order), so this is news even after the issue was told, and a move of that ranking's
+    /// work anywhere else is news again.
     pub(crate) fn moved_off(
         &mut self,
         from: &AccountHealth,
         issue: WorkStop,
-        to: NamedAccount,
-        model: String,
-        role: String,
+        mv: Move,
         last: impl FnOnce() -> Option<String>,
+        now: i64,
     ) -> Option<ProviderNotice> {
         let key = from.account.account_id.to_ascii_lowercase();
         self.seed(&key, last);
-        let role_k = role_key(&role);
+        let chain = mv.chain.clone();
         let notice = ProviderNotice::MovedOff {
             account: from.account.clone(),
             issue,
             code: from.code.clone(),
             resets_at_ms: from.resets_at_ms,
-            to,
-            model,
-            role,
+            to: mv.to,
+            model: mv.to_model,
+            role: mv.role,
+            chain: mv.chain,
         };
-        if self.told(&key, &role_k, &notice) {
+        if self.told(&key, &chain, &notice, now) {
             // The chat already says this: an older queued move would overwrite it.
             self.unposted_notices
-                .retain(|n| !queued_move(n, &key, &role_k));
+                .retain(|n| !queued_move(n, &key, &chain));
             return None;
         }
         Some(notice)
     }
 
-    /// Whether the chat already says where `role` work of `key` went last: `notice`.
-    fn told(&self, key: &str, role: &str, notice: &ProviderNotice) -> bool {
+    /// Whether the chat already says that the work `chain` ranks went off `key` as `notice`
+    /// says, and it is still true (the window it ran out in has not reset).
+    fn told(&self, key: &str, chain: &str, notice: &ProviderNotice, now: i64) -> bool {
         self.last_moved
-            .get(&(key.to_owned(), role.to_owned()))
-            .is_some_and(|last| *last == notice.state())
+            .get(&(key.to_owned(), chain.to_owned()))
+            .is_some_and(|m| m.state == notice.state() && m.until.is_none_or(|at| now < at))
     }
 
-    /// `from`'s `from_model` ran out but the account still runs (an account that is out is
-    /// told by [`Tracker::moved_off`]), so Tamma moved `role` work to `to` running
-    /// `to_model`. Not news while it is where that role's work last went.
+    /// `from`'s `from_model` ran out until `resets_at` (when known) but the account still
+    /// runs (an account that is out is told by [`Tracker::moved_off`]), so Tamma moved the
+    /// work (`mv`). Not news while it is where that ranking's work last went.
     pub(crate) fn model_out(
         &mut self,
         from: &AccountHealth,
         from_model: String,
-        to: NamedAccount,
-        to_model: String,
-        role: String,
+        resets_at: Option<i64>,
+        mv: Move,
         last: impl FnOnce() -> Option<String>,
+        now: i64,
     ) -> Option<ProviderNotice> {
         let key = from.account.account_id.to_ascii_lowercase();
         self.seed(&key, last);
-        let role_k = role_key(&role);
+        let chain = mv.chain.clone();
         let notice = ProviderNotice::ModelOut {
             account: from.account.clone(),
             from_model,
-            to,
-            to_model,
-            role,
+            resets_at_ms: resets_at,
+            to: mv.to,
+            to_model: mv.to_model,
+            role: mv.role,
+            chain: mv.chain,
         };
-        (!self.told(&key, &role_k, &notice)).then_some(notice)
+        (!self.told(&key, &chain, &notice, now)).then_some(notice)
     }
 
-    /// Tamma moved `role` work off `from` (whose health is given), an account whose issue, if
-    /// any, does not stop work ([`Tracker::moved_off`] tells the others). Only a move the
-    /// person would not otherwise hear about: ahead of a limit or after errors. Not news while
-    /// it is where that role's work last went.
+    /// Tamma moved work (`mv`) off `from` running `from_model` (whose health is given), an
+    /// account whose issue, if any, does not stop work ([`Tracker::moved_off`] tells the
+    /// others). Only a move the person would not otherwise hear about: ahead of a limit or
+    /// after errors. Not news while it is where that ranking's work last went.
     pub(crate) fn switched(
         &self,
         from: &AccountHealth,
-        to: NamedAccount,
+        from_model: String,
+        mv: Move,
         reason: &str,
-        role: String,
+        now: i64,
     ) -> Option<ProviderNotice> {
         // An account that only hides Tamma's tools still takes work: its notice never said
         // where work went, so a move away from it is told.
@@ -371,14 +436,24 @@ impl Tracker {
             return None;
         }
         let key = from.account.account_id.to_ascii_lowercase();
-        let role_k = role_key(&role);
+        let chain = mv.chain.clone();
         let notice = ProviderNotice::Switched {
             from: from.account.clone(),
-            to,
+            from_model,
+            to: mv.to,
+            to_model: mv.to_model,
             reason: reason.to_owned(),
-            role,
+            role: mv.role,
+            chain: mv.chain,
         };
-        (!self.told(&key, &role_k, &notice)).then_some(notice)
+        (!self.told(&key, &chain, &notice, now)).then_some(notice)
+    }
+
+    /// A new piece of work ranked by `chain` runs on its first choice: the moves told for that
+    /// ranking are over, so the next one is news, and a queued one is no longer true.
+    pub(crate) fn first_choice(&mut self, chain: &str) {
+        self.last_moved.retain(|(_, c), _| c != chain);
+        self.unposted_notices.retain(|n| n.chain() != Some(chain));
     }
 
     /// A higher-ranked chosen account/model was skipped because its driver cannot enforce
@@ -428,14 +503,13 @@ impl Tracker {
                     .insert(key.clone(), issue.as_str().to_owned());
                 self.posted.insert((key, state), now);
             }
-            ProviderNotice::MovedOff { issue, role, .. } => {
-                let role = role_key(role);
+            ProviderNotice::MovedOff { issue, chain, .. } => {
                 self.unposted.remove(&key);
                 self.unposted_notices
-                    .retain(|n| !queued_move(n, &key, &role));
+                    .retain(|n| !queued_move(n, &key, chain));
                 self.announced
                     .insert(key.clone(), issue.as_str().to_owned());
-                self.last_moved.insert((key, role), state);
+                self.remember_move(key, chain, notice);
             }
             ProviderNotice::Back { .. } | ProviderNotice::ToolsVisible { .. } => {
                 self.unposted.remove(&key);
@@ -444,8 +518,8 @@ impl Tracker {
                 self.last_moved.retain(|(k, _), _| *k != key);
                 self.posted.insert((key, state), now);
             }
-            ProviderNotice::Switched { role, .. } | ProviderNotice::ModelOut { role, .. } => {
-                self.last_moved.insert((key, role_key(role)), state);
+            ProviderNotice::Switched { chain, .. } | ProviderNotice::ModelOut { chain, .. } => {
+                self.remember_move(key, chain, notice);
             }
             ProviderNotice::RestrictionsSkipped { .. } => {
                 self.unposted_notices
@@ -455,6 +529,15 @@ impl Tracker {
         }
     }
 
+    /// Where the work `chain` ranks went off `key`, as the chat now says (`notice`).
+    fn remember_move(&mut self, key: String, chain: &str, notice: &ProviderNotice) {
+        let moved = Moved {
+            state: notice.state(),
+            until: move_until(notice),
+        };
+        self.last_moved.insert((key, chain.to_owned()), moved);
+    }
+
     /// `notice` could not be posted: an issue, moved-off or model-skipped notice is kept and
     /// retried once the person has a chat; nothing is recorded as told.
     pub(crate) fn not_posted(&mut self, notice: &ProviderNotice) {
@@ -462,12 +545,11 @@ impl Tracker {
             ProviderNotice::Issue { .. } => {
                 self.unposted.insert(key_of(notice));
             }
-            ProviderNotice::MovedOff { role, .. } => {
-                // Only where that role's work went last is still true.
+            ProviderNotice::MovedOff { chain, .. } => {
+                // Only where that ranking's work went last is still true.
                 let key = key_of(notice);
-                let role = role_key(role);
                 self.unposted_notices
-                    .retain(|n| !queued_move(n, &key, &role));
+                    .retain(|n| !queued_move(n, &key, chain));
                 if self.unposted_notices.len() < 64 {
                     self.unposted_notices.push(notice.clone());
                 }
@@ -731,24 +813,35 @@ fn decide(
             let h = hub.account_health(&id)?;
             tracker.observe(&h, switched_back, || last(&id), now)
         }
+        Signal::FirstChoice { chain } => {
+            tracker.first_choice(&chain);
+            None
+        }
         Signal::Switched {
             from,
+            from_model,
             to,
-            model,
+            to_model,
             role,
+            chain,
             reason,
         } => {
             let from = hub.account_health(&from)?;
-            let to = hub.account_health(&to)?.account;
+            let mv = Move {
+                to: hub.account_health(&to)?.account,
+                to_model,
+                role,
+                chain,
+            };
             let last_from = || last(&from.account.account_id);
             if let Some(issue) = from.issue.and_then(WorkStop::of).filter(|_| from.enabled) {
                 // Its issue is the news, with the account and model that really took the work.
-                return tracker.moved_off(&from, issue, to, model, role, last_from);
+                return tracker.moved_off(&from, issue, mv, last_from, now);
             }
             // An issue that does not stop work (hidden tools) is told first.
             tracker
                 .observe(&from, false, last_from, now)
-                .or_else(|| tracker.switched(&from, to, &reason, role))
+                .or_else(|| tracker.switched(&from, from_model, mv, &reason, now))
         }
         Signal::FellBack {
             from,
@@ -756,19 +849,26 @@ fn decide(
             to,
             to_model,
             role,
+            chain,
+            resets_at,
             out_of_usage,
         } => {
             let from = hub.account_health(&from)?;
-            let to = hub.account_health(&to)?.account;
+            let mv = Move {
+                to: hub.account_health(&to)?.account,
+                to_model,
+                role,
+                chain,
+            };
             let last_from = || last(&from.account.account_id);
             if let Some(issue) = from.issue.and_then(WorkStop::of).filter(|_| from.enabled) {
-                return tracker.moved_off(&from, issue, to, to_model, role, last_from);
+                return tracker.moved_off(&from, issue, mv, last_from, now);
             }
             if out_of_usage {
                 // Only that model ran out: the account itself still runs.
-                return tracker.model_out(&from, from_model, to, to_model, role, last_from);
+                return tracker.model_out(&from, from_model, resets_at, mv, last_from, now);
             }
-            tracker.switched(&from, to, "preemptive", role)
+            tracker.switched(&from, from_model, mv, "preemptive", now)
         }
         Signal::RestrictionsSkipped {
             from,
@@ -813,6 +913,26 @@ mod tests {
         None
     }
 
+    /// `role` work, ranked by the role's own ranking, moved to `to` running `model`.
+    fn mv(to: &str, model: &str, role: &str) -> Move {
+        Move {
+            to: named(to),
+            to_model: model.into(),
+            role: role.into(),
+            chain: format!("{role}-ranking"),
+        }
+    }
+
+    /// A notice told before a restart, as the store gives it back.
+    fn told_row(id: &str, state: &str, chain: Option<&str>, resets: Option<i64>) -> ToldNotice {
+        ToldNotice {
+            account_id: id.into(),
+            state: state.into(),
+            chain: chain.map(str::to_owned),
+            resets_at_ms: resets,
+        }
+    }
+
     /// Plans and, as when the post succeeds, records what was told.
     fn tell(
         t: &mut Tracker,
@@ -833,7 +953,13 @@ mod tests {
         reason: &str,
         now: i64,
     ) -> Option<ProviderNotice> {
-        let n = t.switched(from, to, reason, "developer".into())?;
+        let mv = Move {
+            to,
+            to_model: String::new(),
+            role: "developer".into(),
+            chain: "developer-ranking".into(),
+        };
+        let n = t.switched(from, String::new(), mv, reason, now)?;
         t.record_posted(&n, now);
         Some(n)
     }
@@ -884,8 +1010,9 @@ mod tests {
     fn an_issue_told_before_a_restart_is_still_told_back() {
         let mut t = Tracker::default();
         t.hydrate([
-            ("Gemini".to_owned(), "unreachable".to_owned()),
-            ("kimi-code".to_owned(), "back".to_owned()),
+            told_row("Gemini", "unreachable", None, None),
+            told_row("kimi-code", "out", None, Some(5)),
+            told_row("kimi-code", "back", None, None),
         ]);
         // The cooldown ended while Tamma was closed: the recheck finds it and says so.
         assert_eq!(t.to_recheck(), vec!["gemini".to_owned()]);
@@ -973,11 +1100,13 @@ mod tests {
         let out = health("kimi-code", Some(HealthIssue::Out));
         assert_eq!(tell(&mut t, &out, false, || Some("out".into()), 0), None);
         // An issue told with where its work moved is still that issue after a restart, and
-        // the same move stays quiet; a move of that role's work elsewhere is news.
+        // the same move stays quiet; a move of that ranking's work elsewhere is news.
         let mut t2 = Tracker::default();
-        t2.hydrate([(
-            "kimi-code".to_owned(),
-            "sign_in:moved:reviewer:claude:sonnet".to_owned(),
+        t2.hydrate([told_row(
+            "kimi-code",
+            "sign_in:moved:reviewer:claude:sonnet",
+            Some("reviewer-ranking"),
+            None,
         )]);
         let signed_out = health("kimi-code", Some(HealthIssue::SignIn));
         assert_eq!(tell(&mut t2, &signed_out, false, none, 0), None);
@@ -986,17 +1115,16 @@ mod tests {
             t.moved_off(
                 &signed_out,
                 WorkStop::SignIn,
-                named(to),
-                "sonnet".into(),
-                "Reviewer".into(),
+                mv(to, "sonnet", "reviewer"),
                 none,
+                0,
             )
         };
         assert_eq!(reviewer_to(&mut t2, "claude"), None);
         assert!(reviewer_to(&mut t2, "claude-2").is_some());
-        // A moved state without a role part still restores the issue, and no move.
+        // A moved state stored without its ranking still restores the issue, and no move.
         let mut t3 = Tracker::default();
-        t3.hydrate([("kimi-code".to_owned(), "sign_in:moved:claude".to_owned())]);
+        t3.hydrate([told_row("kimi-code", "sign_in:moved:claude", None, None)]);
         assert_eq!(tell(&mut t3, &signed_out, false, none, 0), None);
         assert!(t3.last_moved.is_empty());
         // …and its end is still told.
@@ -1042,7 +1170,7 @@ mod tests {
         assert!(t.to_recheck().is_empty());
         // Told before a restart: still known, and its end still told.
         let mut t = Tracker::default();
-        t.hydrate([("opencode-work".to_owned(), "tools_hidden".to_owned())]);
+        t.hydrate([told_row("opencode-work", "tools_hidden", None, None)]);
         assert_eq!(tell(&mut t, &hidden, false, none, 0), None);
         assert!(matches!(
             tell(&mut t, &health("opencode-work", None), false, none, 1),
@@ -1059,7 +1187,7 @@ mod tests {
             ..health("opencode-work", Some(HealthIssue::ToolsHidden))
         };
         assert!(matches!(
-            t.switched(&hidden, named("claude-msd"), "error", "developer".into()),
+            t.switched(&hidden, String::new(), mv("claude-msd", "", "developer"), "error", 0),
             Some(ProviderNotice::Switched { ref reason, .. }) if reason == "error"
         ));
     }
@@ -1095,11 +1223,17 @@ mod tests {
     }
 
     #[test]
-    fn a_nearly_used_up_account_is_told_once_per_role_and_not_again_later() {
+    fn a_nearly_used_up_account_is_told_once_per_ranking_and_not_again_later() {
         let mut t = Tracker::default();
         let kimi = health("kimi-code", None);
         let pass_over = |t: &mut Tracker, role: &str, now: i64| {
-            let n = t.switched(&kimi, named("claude"), "preemptive", role.into())?;
+            let n = t.switched(
+                &kimi,
+                String::new(),
+                mv("claude", "", role),
+                "preemptive",
+                now,
+            )?;
             t.record_posted(&n, now);
             Some(n)
         };
@@ -1126,10 +1260,10 @@ mod tests {
             let n = t.model_out(
                 &claude,
                 "sonnet".into(),
-                named(to),
-                to_model.into(),
-                "reviewer".into(),
+                None,
+                mv(to, to_model, "reviewer"),
                 none,
+                0,
             )?;
             t.record_posted(&n, 0);
             Some(n)
@@ -1155,7 +1289,7 @@ mod tests {
         assert!(switch(&mut t, &kimi, named("claude-2"), "preemptive", 1).is_some());
         // Back to `claude` well within the debounce: the chat says `claude-2`, so it is news.
         let n = switch(&mut t, &kimi, named("claude"), "preemptive", 2).expect("news");
-        assert!(n.text().ends_with("so I moved work to claude."));
+        assert!(n.text().ends_with("so I moved developer steps to claude."));
         assert_eq!(
             switch(&mut t, &kimi, named("claude"), "preemptive", 3),
             None
@@ -1171,13 +1305,13 @@ mod tests {
         role: &str,
     ) -> Option<ProviderNotice> {
         let issue = from.issue.and_then(WorkStop::of).unwrap();
-        let n = t.moved_off(from, issue, named(to), model.into(), role.into(), none)?;
+        let n = t.moved_off(from, issue, mv(to, model, role), none, 0)?;
         t.record_posted(&n, 0);
         Some(n)
     }
 
     #[test]
-    fn a_move_off_an_account_with_an_issue_is_told_once_per_role_and_destination() {
+    fn a_move_off_an_account_with_an_issue_is_told_once_per_ranking_and_destination() {
         let mut t = Tracker::default();
         let out = health("kimi-code", Some(HealthIssue::Out));
         // The issue was already told, without an account: where its work went is news.
@@ -1185,8 +1319,8 @@ mod tests {
         let n = move_off(&mut t, &out, "claude", "sonnet", "reviewer").expect("news");
         assert_eq!(n.state(), "out:moved:reviewer:claude:sonnet");
         assert_eq!(move_off(&mut t, &out, "claude", "sonnet", "reviewer"), None);
-        // Another role has its own ranking: where its work went is news too, and repeating
-        // turns of both roles stay quiet.
+        // Another ranking (here another role's): where its work went is news too, and
+        // repeating turns of both stay quiet.
         assert!(move_off(&mut t, &out, "claude-3", "opus", "developer").is_some());
         assert_eq!(move_off(&mut t, &out, "claude", "sonnet", "reviewer"), None);
         assert_eq!(
@@ -1212,15 +1346,8 @@ mod tests {
         let mut t = Tracker::default();
         let out = health("kimi-code", Some(HealthIssue::SignIn));
         let plan = |t: &mut Tracker, to: &str, role: &str| {
-            t.moved_off(
-                &out,
-                WorkStop::SignIn,
-                named(to),
-                "sonnet".into(),
-                role.into(),
-                none,
-            )
-            .unwrap()
+            t.moved_off(&out, WorkStop::SignIn, mv(to, "sonnet", role), none, 0)
+                .unwrap()
         };
         let first = plan(&mut t, "claude", "reviewer");
         t.not_posted(&first);
@@ -1249,10 +1376,9 @@ mod tests {
                 .moved_off(
                     &signed_out,
                     WorkStop::SignIn,
-                    named("claude"),
-                    "sonnet".into(),
-                    "reviewer".into(),
+                    mv("claude", "sonnet", "reviewer"),
                     none,
+                    0,
                 )
                 .unwrap();
             t.not_posted(&n);
@@ -1314,14 +1440,17 @@ mod tests {
         assert_eq!(
             signals(&e(
                 ev::FAILOVER_SWITCHED,
-                json!({"from": "a", "to": "b", "model": "sonnet", "role": "reviewer", "kind": "preemptive"})
+                json!({"from": "a", "to": "b", "fromModel": "opus", "model": "sonnet",
+                    "role": "reviewer", "chainId": "shop-reviewers", "kind": "preemptive"})
             )),
             vec![
                 Signal::Switched {
                     from: "a".into(),
+                    from_model: "opus".into(),
                     to: "b".into(),
-                    model: "sonnet".into(),
+                    to_model: "sonnet".into(),
                     role: "reviewer".into(),
+                    chain: "shop-reviewers".into(),
                     reason: "preemptive".into()
                 },
                 Signal::Account {
@@ -1337,7 +1466,7 @@ mod tests {
                     ev::QUOTA_FELL_BACK,
                     json!({"fromAccountId": "a", "fromModel": "sonnet", "toAccountId": "b",
                         "toModel": "opus", "fromReason": from_reason, "role": "developer",
-                        "mode": "automatic"})
+                        "mode": "automatic", "chainId": "coding", "resetsAt": 7})
                 )),
                 vec![Signal::FellBack {
                     from: "a".into(),
@@ -1345,6 +1474,8 @@ mod tests {
                     to: "b".into(),
                     to_model: "opus".into(),
                     role: "developer".into(),
+                    chain: "coding".into(),
+                    resets_at: Some(7),
                     out_of_usage,
                 }]
             );
@@ -1356,13 +1487,51 @@ mod tests {
                 "fromReason": "out_of_usage", "role": "developer", "mode": "accepted"})
         ))
         .is_empty());
-        // A move names its role, or it is no move to tell.
+        // A move names its role and ranking, or it is no move to tell.
         assert!(signals(&e(
             ev::QUOTA_FELL_BACK,
-            json!({"fromAccountId": "a", "toAccountId": "b", "fromReason": "out_of_usage"})
+            json!({"fromAccountId": "a", "toAccountId": "b", "fromReason": "out_of_usage",
+                "chainId": "coding"})
         ))
         .is_empty());
-        assert!(signals(&e(ev::FAILOVER_SWITCHED, json!({"from": "a", "to": "b"}))).is_empty());
+        assert!(signals(&e(
+            ev::QUOTA_FELL_BACK,
+            json!({"fromAccountId": "a", "toAccountId": "b", "fromReason": "out_of_usage",
+                "role": "developer"})
+        ))
+        .is_empty());
+        assert!(signals(&e(
+            ev::FAILOVER_SWITCHED,
+            json!({"from": "a", "to": "b", "role": "reviewer", "kind": "error"})
+        ))
+        .is_empty());
+        // The person picked the account: nothing to tell.
+        assert!(signals(&e(
+            ev::FAILOVER_SWITCHED,
+            json!({"from": "a", "to": "b", "role": "reviewer", "chainId": "shop-reviewers",
+                "kind": "manual"})
+        ))
+        .is_empty());
+        // New work on a ranking's first choice ends that ranking's moves; further down, not.
+        assert_eq!(
+            signals(&e(
+                ev::ROUTING_SELECTED,
+                json!({"instanceId": "a", "position": 0, "chainId": "coding"})
+            )),
+            vec![Signal::FirstChoice {
+                chain: "coding".into()
+            }]
+        );
+        assert!(signals(&e(
+            ev::ROUTING_SELECTED,
+            json!({"instanceId": "b", "position": 1, "chainId": "coding"})
+        ))
+        .is_empty());
+        assert!(signals(&e(
+            ev::ROUTING_SELECTED,
+            json!({"instanceId": "a", "resumed": true, "chainId": "coding"})
+        ))
+        .is_empty());
         assert_eq!(
             signals(&e(
                 ev::SWITCHBACK_COMPLETED,
@@ -1755,109 +1924,189 @@ mod tests {
         handle.join().unwrap();
     }
 
-    /// The recorded benchmark run's accounts: every chain starts with `claude-3` on Opus. A
-    /// reviewer turn, ranked by `reviewer`, fails on `fail_on` with `fail` and runs on
-    /// `claude`; `events` are what the hub sent.
+    /// Generic, unlike a closure: it builds a `RegisterSpec`, `ChainSetSpec`, `TurnSpec`,
+    /// `RouteSpec` and `AcceptSwitchSpec`.
+    fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
+        serde_json::from_value(v).unwrap()
+    }
+
+    const HOUR: i64 = 3_600_000;
+
+    /// The recorded benchmark run's accounts (`claude-3`, `kimi-code`, `claude`) in a real
+    /// hub: the chat and coding rankings start with `claude-3` on Opus. `events` are what the
+    /// hub sent for the turn a test recorded.
     struct Recorded {
         _dir: tempfile::TempDir,
         hub: Arc<ProviderHub>,
         wf: Workflows,
+        factory: Arc<tamma_providers::drivers::ScriptedFactory>,
+        clock: Arc<tamma_providers::clock::ManualClock>,
+        seen: Arc<Mutex<Vec<ProviderEvent>>>,
         events: Vec<ProviderEvent>,
     }
 
+    impl Recorded {
+        fn new() -> Recorded {
+            let dir = tempfile::tempdir().unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let sink: tamma_providers::EventSink = {
+                let seen = seen.clone();
+                Arc::new(move |e| seen.lock().unwrap().push(e))
+            };
+            let factory = tamma_providers::drivers::ScriptedFactory::new();
+            let clock = Arc::new(tamma_providers::clock::ManualClock::new(1_800_000_000_000));
+            let hub = Arc::new(
+                ProviderHub::open(
+                    tamma_providers::HubConfig {
+                        providers_dir: dir.path().join("providers"),
+                        factory: factory.clone(),
+                        clock: clock.clone(),
+                        ambient: tamma_providers::AmbientEnv::Fixed(vec![(
+                            "PATH".into(),
+                            "/usr/bin:/bin".into(),
+                        )]),
+                        default_mcp_servers: Vec::new(),
+                        secrets: None,
+                        env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
+                        sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+                    },
+                    sink,
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                )
+                .unwrap(),
+            );
+            for id in ["claude-3", "kimi-code", "claude"] {
+                hub.register(spec(json!({
+                    "instance_id": id, "driver": "claude", "account": id,
+                    "account_home": "isolated", "display_name": id, "models": ["opus", "sonnet"],
+                })))
+                .unwrap();
+            }
+            let wf = Workflows::open(
+                tamma_workflows::WorkflowsConfig::new(
+                    dir.path().join("workflows"),
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                ),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap();
+            let r = Recorded {
+                _dir: dir,
+                hub,
+                wf,
+                factory,
+                clock,
+                seen,
+                events: Vec::new(),
+            };
+            let first = json!({"instance_id": "claude-3", "model": "opus"});
+            for (id, role) in [("chat", "orchestrator"), ("coding", "coder")] {
+                r.rank(
+                    id,
+                    role,
+                    None,
+                    &json!([
+                        first,
+                        {"instance_id": "kimi-code", "model": ""},
+                        {"instance_id": "claude", "model": "sonnet"},
+                    ]),
+                );
+            }
+            r
+        }
+
+        /// Ranks `role` work (in `project`, when given) as `entries`, as ranking `id`.
+        fn rank(&self, id: &str, role: &str, project: Option<&str>, entries: &Value) {
+            self.hub
+                .set_chain(spec(json!({"chain": {
+                    "id": id, "scope": {"role": role, "project": project}, "entries": entries,
+                }})))
+                .unwrap();
+        }
+
+        /// What the hub sent since the last look.
+        fn take_events(&self) -> Vec<ProviderEvent> {
+            std::mem::take(&mut *self.seen.lock().unwrap())
+        }
+
+        /// Runs `turn`: its result, and what the hub sent for it.
+        fn turn(&self, turn: Value) -> (Value, Vec<ProviderEvent>) {
+            self.take_events();
+            let ran = self.hub.run_turn(spec(turn)).unwrap();
+            (ran, self.take_events())
+        }
+
+        /// A reviewer turn of workflow `wf`.
+        fn review(&self, wf: &str) -> (Value, Vec<ProviderEvent>) {
+            self.turn(json!({"workflow_id": wf, "role": "reviewer", "input": "review"}))
+        }
+
+        fn now(&self) -> i64 {
+            tamma_providers::clock::Clock::now_ms(&*self.clock)
+        }
+    }
+
     /// The recorded reviewer ranking: `kimi-code` first, then `claude` and `claude-3` on
-    /// Sonnet, then `claude-3` on Opus; the turn fails on `kimi-code`.
-    fn recorded(fail: tamma_providers::driver::ProviderError) -> Recorded {
-        let reviewer = json!([
+    /// Sonnet, then `claude-3` on Opus.
+    fn recorded_ranking() -> Value {
+        json!([
             {"instance_id": "kimi-code", "model": ""},
             {"instance_id": "claude", "model": "sonnet"},
             {"instance_id": "claude-3", "model": "sonnet"},
             {"instance_id": "claude-3", "model": "opus"},
-        ]);
-        rig(&reviewer, "kimi-code", fail)
+        ])
     }
 
+    /// The recorded run: the reviewer turn fails on `kimi-code` with `fail` and runs on
+    /// `claude`.
+    fn recorded(fail: tamma_providers::driver::ProviderError) -> Recorded {
+        rig(&recorded_ranking(), "kimi-code", fail)
+    }
+
+    /// One reviewer turn, ranked by `reviewer` (ranking `desktop-reviewer`), that fails on
+    /// `fail_on` with `fail` and runs on `claude`.
     fn rig(
         reviewer: &Value,
         fail_on: &str,
         fail: tamma_providers::driver::ProviderError,
     ) -> Recorded {
-        // Generic, unlike a closure: it builds a `RegisterSpec`, `ChainSetSpec` and `TurnSpec`.
-        fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
-            serde_json::from_value(v).unwrap()
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink: tamma_providers::EventSink = {
-            let seen = seen.clone();
-            Arc::new(move |e| seen.lock().unwrap().push(e))
-        };
-        let factory = tamma_providers::drivers::ScriptedFactory::new();
-        let hub = Arc::new(
-            ProviderHub::open(
-                tamma_providers::HubConfig {
-                    providers_dir: dir.path().join("providers"),
-                    factory: factory.clone(),
-                    clock: Arc::new(tamma_providers::clock::ManualClock::new(1_800_000_000_000)),
-                    ambient: tamma_providers::AmbientEnv::Fixed(vec![(
-                        "PATH".into(),
-                        "/usr/bin:/bin".into(),
-                    )]),
-                    default_mcp_servers: Vec::new(),
-                    secrets: None,
-                    env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
-                    sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
-                },
-                sink,
-                tamma_core::agent_pids::AgentPidRegistry::new(),
-            )
-            .unwrap(),
-        );
-        for id in ["claude-3", "kimi-code", "claude"] {
-            hub.register(spec(json!({
-                "instance_id": id, "driver": "claude", "account": id,
-                "account_home": "isolated", "display_name": id, "models": ["opus", "sonnet"],
-            })))
-            .unwrap();
-        }
-        let first = json!({"instance_id": "claude-3", "model": "opus"});
-        for (id, role) in [("chat", "orchestrator"), ("coding", "coder")] {
-            hub.set_chain(spec(
-                json!({"chain": {"id": id, "scope": {"role": role}, "entries": [
-                    first,
-                    {"instance_id": "kimi-code", "model": ""},
-                    {"instance_id": "claude", "model": "sonnet"},
-                ]}}),
-            ))
-            .unwrap();
-        }
-        hub.set_chain(spec(json!({"chain": {
-            "id": "desktop-reviewer", "scope": {"role": "reviewer"}, "entries": reviewer,
-        }})))
-        .unwrap();
-        seen.lock().unwrap().clear();
-        factory.account(fail_on).fail_next_turn(fail);
-        let ran = hub
-            .run_turn(spec(
-                json!({"workflow_id": "wf", "role": "reviewer", "input": "review"}),
-            ))
-            .unwrap();
+        let mut r = Recorded::new();
+        r.rank("desktop-reviewer", "reviewer", None, reviewer);
+        r.factory.account(fail_on).fail_next_turn(fail);
+        let (ran, events) = r.review("wf");
         assert_eq!(ran["selected"]["instance_id"], "claude");
-        let events = std::mem::take(&mut *seen.lock().unwrap());
-        let wf = Workflows::open(
-            tamma_workflows::WorkflowsConfig::new(
-                dir.path().join("workflows"),
-                tamma_core::agent_pids::AgentPidRegistry::new(),
-            ),
-            Arc::new(|_| Ok(())),
-        )
-        .unwrap();
-        Recorded {
-            _dir: dir,
-            hub,
-            wf,
-            events,
-        }
+        r.events = events;
+        r
+    }
+
+    /// `id`'s usage read with only its `model` window `pct` used.
+    fn reads(r: &Recorded, id: &str, model: &str, pct: f64) {
+        use tamma_providers::usage::{Provenance, UsageSnapshot, UsageWindow, WindowKind};
+        let mut s = UsageSnapshot::new(r.now());
+        s.windows = vec![UsageWindow {
+            id: format!("weekly-{model}"),
+            kind: WindowKind::Weekly,
+            label: "Weekly".into(),
+            used_percent: pct,
+            resets_at_ms: Some(r.now() + 72 * HOUR),
+            window_duration_mins: Some(7 * 24 * 60),
+            model_scope: Some(model.into()),
+            group: None,
+            provenance: Provenance::UpstreamProbe,
+        }];
+        r.factory.account(id).set_probe(Ok(s));
+        r.hub.probe(id).unwrap();
+    }
+
+    /// `model`'s weekly usage ran out, until `resets`.
+    fn model_out_until(model: &str, resets: i64) -> tamma_providers::driver::ProviderError {
+        let mut out = tamma_providers::driver::ProviderError::quota(
+            "weekly",
+            tamma_providers::usage::WindowKind::Weekly,
+            Some(resets),
+        );
+        out.model = Some(model.into());
+        out
     }
 
     fn signed_out() -> Recorded {
@@ -1865,19 +2114,30 @@ mod tests {
         recorded(ProviderError::new(ErrorKind::AuthExpired, "not signed in"))
     }
 
-    /// Every notice the hub's own events lead to, in order, through one tracker, each told.
+    /// Every notice the recorded turn's events lead to, in order, through one tracker.
     fn told(r: &Recorded) -> Vec<ProviderNotice> {
-        let mut t = Tracker::default();
+        told_with(&mut Tracker::default(), r, &r.events)
+    }
+
+    /// Every notice `events` lead to through `t`, in order, each told (as a posted one is).
+    fn told_with(t: &mut Tracker, r: &Recorded, events: &[ProviderEvent]) -> Vec<ProviderNotice> {
         let mut out = Vec::new();
-        for e in &r.events {
+        for e in events {
             for s in signals(e) {
-                if let Some(n) = decide(&mut t, &r.hub, &r.wf, s) {
-                    t.record_posted(&n, 0);
+                if let Some(n) = decide(t, &r.hub, &r.wf, s) {
+                    t.record_posted(&n, r.now());
                     out.push(n);
                 }
             }
         }
         out
+    }
+
+    /// The hub's one event of type `ty` in `events`.
+    fn only<'a>(events: &'a [ProviderEvent], ty: &str) -> &'a Value {
+        let found: Vec<&ProviderEvent> = events.iter().filter(|e| e.event_type == ty).collect();
+        assert_eq!(found.len(), 1, "one {ty}");
+        &found[0].payload
     }
 
     /// The notices about `kimi-code` end with one move naming `to`, after at most the plain
@@ -1930,13 +2190,14 @@ mod tests {
     #[test]
     fn the_recorded_switch_names_the_account_and_model_that_ran() {
         let r = signed_out();
-        // Event 31734 of the benchmark run, in the hub's current form (with the role).
+        // Event 31734 of the benchmark run, in the hub's current form (with the role, the
+        // model it left and the ranking).
         let recorded = ProviderEvent::new(
             tamma_providers::events::FAILOVER_SWITCHED,
             json!({"from": "kimi-code", "kind": "error", "model": "sonnet",
                 "provider_instance_id": "claude", "reason": "error", "status": "active",
                 "task": "review-diff review (attempt 0)", "to": "claude", "workflowId": "wf",
-                "role": "reviewer"}),
+                "role": "reviewer", "fromModel": "", "chainId": "desktop-reviewer"}),
         );
         let mut t = Tracker::default();
         let notices: Vec<ProviderNotice> = signals(&recorded)
@@ -2009,13 +2270,11 @@ mod tests {
             {"instance_id": "claude", "model": "opus"},
             {"instance_id": "claude-3", "model": "sonnet"},
         ]);
-        let mut out = tamma_providers::driver::ProviderError::quota(
-            "weekly",
-            tamma_providers::usage::WindowKind::Weekly,
-            Some(1_800_000_000_000 + 3_600_000),
+        let r = rig(
+            &reviewer,
+            "claude",
+            model_out_until("sonnet", 1_800_000_000_000 + HOUR),
         );
-        out.model = Some("sonnet".into());
-        let r = rig(&reviewer, "claude", out);
         // The account itself still runs.
         assert_eq!(r.hub.account_health("claude").unwrap().issue, None);
         let fell_back = r
@@ -2047,6 +2306,7 @@ mod tests {
             to: named("claude-3"),
             model: "sonnet".into(),
             role: "reviewer".into(),
+            chain: "desktop-reviewer".into(),
         };
         // `claude` is signed in: its queued move is no longer true and is dropped. Nobody has
         // chatted yet, so a move that is posted waits again for the chat.
@@ -2057,5 +2317,353 @@ mod tests {
             vec![queued("claude"), queued("kimi-code")],
         );
         assert_eq!(t.take_unposted_notices(), vec![queued("kimi-code")]);
+    }
+
+    #[test]
+    fn a_move_is_news_again_once_the_window_it_ran_out_in_resets() {
+        let mut t = Tracker::default();
+        let claude = health("claude", None);
+        let out = |t: &mut Tracker, now: i64| {
+            let n = t.model_out(
+                &claude,
+                "sonnet".into(),
+                Some(1_000),
+                mv("claude", "opus", "reviewer"),
+                none,
+                now,
+            )?;
+            t.record_posted(&n, now);
+            Some(n)
+        };
+        assert!(out(&mut t, 0).is_some());
+        assert_eq!(out(&mut t, 999), None);
+        // Next window: Sonnet ran out again, and that is news.
+        assert!(out(&mut t, 1_000).is_some());
+        assert_eq!(out(&mut t, 1_001), None);
+    }
+
+    #[test]
+    fn a_ranking_back_on_its_first_choice_makes_its_next_move_news() {
+        let mut t = Tracker::default();
+        let kimi = health("kimi-code", None);
+        let nearly = |t: &mut Tracker, role: &str| {
+            let n = t.switched(
+                &kimi,
+                String::new(),
+                mv("claude", "", role),
+                "preemptive",
+                0,
+            )?;
+            t.record_posted(&n, 0);
+            Some(n)
+        };
+        assert!(nearly(&mut t, "reviewer").is_some());
+        assert!(nearly(&mut t, "developer").is_some());
+        t.first_choice("reviewer-ranking");
+        assert!(nearly(&mut t, "reviewer").is_some());
+        // Another ranking's move is still the one the chat says.
+        assert_eq!(nearly(&mut t, "developer"), None);
+        // A queued move of that ranking is no longer where its work goes.
+        let signed_out = health("kimi-code", Some(HealthIssue::SignIn));
+        let queued = t
+            .moved_off(
+                &signed_out,
+                WorkStop::SignIn,
+                mv("claude", "sonnet", "tester"),
+                none,
+                0,
+            )
+            .unwrap();
+        t.not_posted(&queued);
+        t.first_choice("tester-ranking");
+        assert!(t.take_unposted_notices().is_empty());
+    }
+
+    #[test]
+    fn a_restart_restores_every_rankings_move_in_the_order_told() {
+        let mut t = Tracker::default();
+        t.hydrate([
+            told_row(
+                "kimi-code",
+                "switched:preemptive:developer:claude:",
+                Some("developer-ranking"),
+                None,
+            ),
+            told_row(
+                "claude",
+                "model_out:sonnet:reviewer:claude:opus",
+                Some("reviewer-ranking"),
+                Some(1_000),
+            ),
+            told_row(
+                "kimi-code",
+                "sign_in:moved:tester:claude:sonnet",
+                Some("tester-ranking"),
+                None,
+            ),
+            // Later notices about another account leave these as they were.
+            told_row("claude-3", "unreachable", None, None),
+        ]);
+        let kimi = health("kimi-code", None);
+        assert_eq!(
+            t.switched(
+                &kimi,
+                String::new(),
+                mv("claude", "", "developer"),
+                "preemptive",
+                0
+            ),
+            None
+        );
+        let claude = health("claude", None);
+        let out = |t: &mut Tracker, now: i64| {
+            t.model_out(
+                &claude,
+                "sonnet".into(),
+                Some(1_000),
+                mv("claude", "opus", "reviewer"),
+                none,
+                now,
+            )
+        };
+        assert_eq!(out(&mut t, 0), None);
+        assert!(out(&mut t, 1_000).is_some());
+        let signed_out = health("kimi-code", Some(HealthIssue::SignIn));
+        assert_eq!(
+            t.moved_off(
+                &signed_out,
+                WorkStop::SignIn,
+                mv("claude", "sonnet", "tester"),
+                none,
+                0
+            ),
+            None
+        );
+        // The issue told with the move is still known, and its end still told.
+        assert!(matches!(
+            tell(&mut t, &kimi, false, none, 1),
+            Some(ProviderNotice::Back { .. })
+        ));
+        // A "back" told later ends them: the next move is news.
+        let mut t = Tracker::default();
+        t.hydrate([
+            told_row(
+                "kimi-code",
+                "sign_in:moved:tester:claude:sonnet",
+                Some("tester-ranking"),
+                None,
+            ),
+            told_row("kimi-code", "back", None, None),
+        ]);
+        assert!(t.to_recheck().is_empty());
+        assert!(t
+            .moved_off(
+                &signed_out,
+                WorkStop::SignIn,
+                mv("claude", "sonnet", "tester"),
+                none,
+                0
+            )
+            .is_some());
+    }
+
+    #[test]
+    fn two_projects_ranking_a_role_differently_each_get_one_line() {
+        let r = Recorded::new();
+        r.rank(
+            "shop-reviewers",
+            "reviewer",
+            Some("shop"),
+            &json!([
+                {"instance_id": "kimi-code", "model": ""},
+                {"instance_id": "claude", "model": "sonnet"},
+            ]),
+        );
+        r.rank(
+            "blog-reviewers",
+            "reviewer",
+            Some("blog"),
+            &json!([
+                {"instance_id": "kimi-code", "model": ""},
+                {"instance_id": "claude-3", "model": "opus"},
+            ]),
+        );
+        r.factory.account("kimi-code").fail_next_turn(
+            tamma_providers::driver::ProviderError::quota(
+                "weekly",
+                tamma_providers::usage::WindowKind::Weekly,
+                Some(r.now() + 24 * HOUR),
+            ),
+        );
+        let mut t = Tracker::default();
+        let mut moves = Vec::new();
+        for (wf, project) in [
+            ("shop-1", "shop"),
+            ("blog-1", "blog"),
+            ("shop-2", "shop"),
+            ("blog-2", "blog"),
+        ] {
+            let (_, events) = r.turn(json!({
+                "workflow_id": wf, "project_id": project, "role": "reviewer", "input": "review",
+            }));
+            let fell_back = only(&events, tamma_providers::events::QUOTA_FELL_BACK);
+            assert_eq!(fell_back["chainId"], format!("{project}-reviewers"));
+            moves.extend(
+                told_with(&mut t, &r, &events)
+                    .into_iter()
+                    .filter(|n| n.chain().is_some()),
+            );
+        }
+        // One line per ranking, never repeated as the projects take turns.
+        assert_eq!(moves.len(), 2, "{moves:?}");
+        assert!(moves[0]
+            .text()
+            .ends_with("I'll use claude (sonnet) for reviewer steps meanwhile."));
+        assert!(moves[1]
+            .text()
+            .ends_with("I'll use claude-3 (opus) for reviewer steps meanwhile."));
+    }
+
+    #[test]
+    fn a_model_that_ran_out_again_next_window_is_told_again() {
+        let r = Recorded::new();
+        r.rank(
+            "desktop-reviewer",
+            "reviewer",
+            None,
+            &json!([
+                {"instance_id": "claude", "model": "sonnet"},
+                {"instance_id": "claude", "model": "opus"},
+            ]),
+        );
+        let mut t = Tracker::default();
+        let mut week = |wf: &str| {
+            let (_, events) = r.review(wf);
+            told_with(&mut t, &r, &events)
+                .iter()
+                .map(ProviderNotice::text)
+                .collect::<Vec<_>>()
+        };
+        let moved =
+            "claude's sonnet model is out of usage, so I moved reviewer steps to its opus model.";
+        r.factory
+            .account("claude")
+            .fail_next_turn(model_out_until("sonnet", r.now() + HOUR));
+        assert_eq!(week("wf-1"), vec![moved]);
+        // The window resets: the next review runs on Sonnet again, with nothing to tell.
+        r.clock.advance(2 * HOUR);
+        assert!(week("wf-2").is_empty());
+        r.factory
+            .account("claude")
+            .fail_next_turn(model_out_until("sonnet", r.now() + HOUR));
+        assert_eq!(week("wf-3"), vec![moved]);
+    }
+
+    #[test]
+    fn a_nearly_used_up_model_names_both_models_from_the_hubs_events() {
+        let r = Recorded::new();
+        r.rank(
+            "desktop-reviewer",
+            "reviewer",
+            None,
+            &json!([
+                {"instance_id": "claude", "model": "sonnet"},
+                {"instance_id": "claude", "model": "opus"},
+                {"instance_id": "claude-3", "model": "sonnet"},
+            ]),
+        );
+        // Only `claude`'s Sonnet is past the switching threshold.
+        reads(&r, "claude", "sonnet", 95.0);
+        let (ran, events) = r.turn(json!({
+            "workflow_id": "wf", "role": "reviewer", "input": "review", "long_task": true,
+        }));
+        assert_eq!(ran["selected"]["instance_id"], "claude");
+        let fell_back = only(&events, tamma_providers::events::QUOTA_FELL_BACK);
+        assert_eq!(fell_back["fromReason"], "nearly_used_up");
+        assert_eq!(
+            (&fell_back["fromModel"], &fell_back["toModel"]),
+            (&json!("sonnet"), &json!("opus"))
+        );
+        let notices = told_with(&mut Tracker::default(), &r, &events);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(
+            notices[0].text(),
+            "claude's sonnet model is nearly used up, so I moved reviewer steps to its opus model."
+        );
+        assert_eq!(notices[0].payload()["chainId"], "desktop-reviewer");
+    }
+
+    #[test]
+    fn a_move_the_person_picked_is_not_told() {
+        use tamma_providers::driver::{ErrorKind, ProviderError};
+        let r = Recorded::new();
+        r.rank("desktop-reviewer", "reviewer", None, &recorded_ranking());
+        let (ran, _) = r.review("wf-a");
+        assert_eq!(ran["selected"]["instance_id"], "kimi-code");
+        // Another review finds `kimi-code` signed out and moves on: that is told.
+        r.factory
+            .account("kimi-code")
+            .fail_next_turn(ProviderError::new(ErrorKind::AuthExpired, "not signed in"));
+        let (ran, events) = r.review("wf-b");
+        assert_eq!(ran["selected"]["instance_id"], "claude");
+        let mut t = Tracker::default();
+        assert!(told_with(&mut t, &r, &events)
+            .iter()
+            .any(|n| matches!(n, ProviderNotice::MovedOff { .. })));
+        // The person moves the first review off it by hand, somewhere else.
+        r.take_events();
+        r.hub
+            .select(spec(json!({
+                "workflow_id": "wf-a", "role": "reviewer",
+                "target_instance_id": "claude-3", "target_model": "sonnet",
+            })))
+            .unwrap();
+        let events = r.take_events();
+        let switched = only(&events, tamma_providers::events::FAILOVER_SWITCHED);
+        assert_eq!(
+            (&switched["from"], &switched["kind"]),
+            (&json!("kimi-code"), &json!("manual"))
+        );
+        assert_eq!(told_with(&mut t, &r, &events), Vec::new());
+    }
+
+    #[test]
+    fn an_offered_switch_the_person_took_is_not_told() {
+        let r = Recorded::new();
+        let chat = || {
+            r.turn(json!({
+                "workflow_id": "orc-shop", "role": "orchestrator", "input": "hello",
+                "quota_switch": "offer",
+            }))
+            .0
+        };
+        assert_eq!(chat()["selected"]["instance_id"], "claude-3");
+        r.factory.account("claude-3").fail_next_turn(
+            tamma_providers::driver::ProviderError::quota(
+                "weekly",
+                tamma_providers::usage::WindowKind::Weekly,
+                Some(r.now() + 24 * HOUR),
+            ),
+        );
+        let offered = chat();
+        assert_eq!(offered["suspension"]["reason"], "switch_offered");
+        let to = &offered["quota"]["switch_to"];
+        r.take_events();
+        r.hub
+            .accept_switch(spec(json!({
+                "workflow_id": "orc-shop", "offer_id": to["offer_id"],
+                "instance_id": to["instance_id"], "model": to["model"],
+            })))
+            .unwrap();
+        let events = r.take_events();
+        let fell_back = events
+            .iter()
+            .find(|e| e.event_type == tamma_providers::events::QUOTA_FELL_BACK)
+            .expect("the hub recorded the move");
+        assert_eq!(fell_back.payload["mode"], "accepted");
+        assert!(signals(fell_back).is_empty());
+        // Only the account's own issue can be news: the person chose where the work went.
+        let notices = told_with(&mut Tracker::default(), &r, &events);
+        assert!(notices.iter().all(|n| n.chain().is_none()), "{notices:?}");
     }
 }

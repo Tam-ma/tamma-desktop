@@ -10,7 +10,7 @@ use common::Harness;
 use serde_json::json;
 use tamma_providers::health::{AccountHealth, HealthIssue, NamedAccount};
 use tamma_workflows::ports::ChatReply;
-use tamma_workflows::provider_health::{ProviderNotice, WorkStop};
+use tamma_workflows::provider_health::{ProviderNotice, ToldNotice, WorkStop};
 use tamma_workflows::Workflows;
 
 fn named(id: &str) -> NamedAccount {
@@ -82,6 +82,7 @@ fn the_notice_goes_to_the_chat_the_person_last_used_and_names_where_work_moved()
             to: named("claude-msd"),
             model: "sonnet".into(),
             role: "reviewer".into(),
+            chain: "reviewer-ranking".into(),
         })
         .unwrap()
         .expect("posted");
@@ -153,7 +154,7 @@ fn the_dedupe_survives_a_restart() {
 }
 
 #[test]
-fn the_last_state_of_every_account_is_kept_for_a_restart() {
+fn every_notice_told_is_kept_for_a_restart_in_order_with_its_ranking() {
     let h = Harness::new();
     let wf = h.open();
     assert!(wf.provider_notice_states().unwrap().is_empty());
@@ -176,14 +177,35 @@ fn the_last_state_of_every_account_is_kept_for_a_restart() {
         HealthIssue::Unreachable,
     );
     assert!(wf.post_provider_notice(&gemini).unwrap().is_some());
+    let model_out = ProviderNotice::ModelOut {
+        account: named("claude"),
+        from_model: "sonnet".into(),
+        resets_at_ms: Some(1_797_620_400_000),
+        to: named("claude"),
+        to_model: "opus".into(),
+        role: "reviewer".into(),
+        chain: "shop-reviewers".into(),
+    };
+    assert!(wf.post_provider_notice(&model_out).unwrap().is_some());
     let wf = h.open();
-    let mut states = wf.provider_notice_states().unwrap();
-    states.sort();
+    let told = |id: &str, state: &str, chain: Option<&str>, resets: Option<i64>| ToldNotice {
+        account_id: id.into(),
+        state: state.into(),
+        chain: chain.map(str::to_owned),
+        resets_at_ms: resets,
+    };
     assert_eq!(
-        states,
+        wf.provider_notice_states().unwrap(),
         vec![
-            ("gemini-ultra".into(), "unreachable".into()),
-            ("kimi-code".into(), "back".into()),
+            told("kimi-code", "out", None, Some(1_797_620_400_000)),
+            told("kimi-code", "back", None, None),
+            told("gemini-ultra", "unreachable", None, None),
+            told(
+                "claude",
+                "model_out:sonnet:reviewer:claude:opus",
+                Some("shop-reviewers"),
+                Some(1_797_620_400_000)
+            ),
         ]
     );
 }

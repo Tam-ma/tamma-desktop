@@ -574,6 +574,8 @@ export const en = {
   "providerHealth.chat.movedErrors": "{from} ran into errors, so I moved work to {to}.",
   "providerHealth.chat.movedNearlyRole": "{from} is nearly used up, so I moved {role} steps to {to}.",
   "providerHealth.chat.movedErrorsRole": "{from} ran into errors, so I moved {role} steps to {to}.",
+  "providerHealth.chat.movedNearlySame": "{account}'s {fromModel} model is nearly used up, so I moved {role} steps to its {toModel} model.",
+  "providerHealth.chat.movedErrorsSame": "{account}'s {fromModel} model ran into errors, so I moved {role} steps to its {toModel} model.",
   "providerHealth.chat.modelOutSame": "{account}'s {fromModel} model is out of usage, so I moved {role} steps to its {toModel} model.",
   "providerHealth.chat.modelOut": "{account}'s {fromModel} model is out of usage, so I moved {role} steps to {to}.",
   "providerHealth.chat.defaultModel": "default",
