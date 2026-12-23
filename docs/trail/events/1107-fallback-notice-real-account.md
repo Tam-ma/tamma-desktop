@@ -25,6 +25,10 @@ In benchmark run s1 (orch-claude-opus), the chat said "kimi-code needs sign-in; 
 - `display_name` and the Desktop's `formatAccountDisplayName` joined provider and label ("claude kimi-code"), which reads as two names. A label that doesn't already start with the provider is now "<provider> account <label>" (Desktop: the `account.named` key, en/ar). The Providers dashboard, the account switcher and welcome discovery each built their own joined name; all three now use the formatter.
 - An issue notice now carries a plain `HealthIssue` instead of an `AccountHealth` whose issue might be `None`, so no branch handles an issue notice without an issue.
 
+- One account can sit in a ranking twice, at two models. A per-model quota block leaves the account running, so the move is told as `ModelOut`, naming both models. It used to be dropped as an "exhausted" switch from an account with no issue.
+- An offered switch the person took (`QUOTA_FELL_BACK` `mode: accepted`) posts nothing: they chose it, and the turn's reply already says so.
+- A 30-minute debounce on moves repeated "nearly used up" lines on every routing pass. A move is now news only while it isn't where that role's work last went.
+
 ## Keep doing
 - Put an account in a chat message only when an event says work actually ran there, and take the model and role from that event.
 - Feed the hub's real events through `signals()` and `decide()` in component tests. A hand-built `Signal` hid the missing `QUOTA_FELL_BACK` mapping.

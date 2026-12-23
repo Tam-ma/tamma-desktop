@@ -58,6 +58,16 @@ pub enum ProviderNotice {
     /// Tamma's tools reach the account's model again, after it was reported hiding them
     /// ([`HealthIssue::ToolsHidden`]). Reported as the state `back`, like [`Self::Back`].
     ToolsVisible { account: NamedAccount },
+    /// The account's `from_model` ran out (the account itself still runs), so Tamma moved its
+    /// `role` work to `to` running `to_model`: another model of the same account, or another
+    /// account. An empty model is that account's default model.
+    ModelOut {
+        account: NamedAccount,
+        from_model: String,
+        to: NamedAccount,
+        to_model: String,
+        role: String,
+    },
     /// Tamma moved `role` work from one account to another (`reason`: `preemptive` or
     /// `error`).
     Switched {
@@ -76,6 +86,14 @@ pub enum ProviderNotice {
         to_model: String,
         role: String,
     },
+}
+
+/// A model's name in a sentence: the account's `default` model when none is named.
+fn model_or_default(model: &str) -> &str {
+    match model.trim() {
+        "" => "default",
+        m => m,
+    }
 }
 
 fn account_with_model(account: &NamedAccount, model: &str) -> String {
@@ -172,6 +190,7 @@ impl ProviderNotice {
         match self {
             ProviderNotice::Issue { account, .. }
             | ProviderNotice::MovedOff { account, .. }
+            | ProviderNotice::ModelOut { account, .. }
             | ProviderNotice::Back { account, .. }
             | ProviderNotice::ToolsVisible { account } => account,
             ProviderNotice::Switched { from, .. }
@@ -196,6 +215,19 @@ impl ProviderNotice {
                 role.trim().to_ascii_lowercase(),
                 to.account_id.to_ascii_lowercase(),
                 model.trim().to_ascii_lowercase()
+            ),
+            ProviderNotice::ModelOut {
+                from_model,
+                to,
+                to_model,
+                role,
+                ..
+            } => format!(
+                "model_out:{}:{}:{}:{}",
+                from_model.trim().to_ascii_lowercase(),
+                role.trim().to_ascii_lowercase(),
+                to.account_id.to_ascii_lowercase(),
+                to_model.trim().to_ascii_lowercase()
             ),
             ProviderNotice::Back { .. } | ProviderNotice::ToolsVisible { .. } => "back".to_owned(),
             ProviderNotice::Switched {
@@ -261,15 +293,32 @@ impl ProviderNotice {
                 let what = issue_what(account, *issue, code.as_deref(), *resets_at_ms);
                 let to = account_with_model(to, model);
                 let role = role.trim();
-                let steps = if role.is_empty() {
-                    String::new()
-                } else {
-                    format!(" for {role} steps")
-                };
                 if *issue == WorkStop::Out && resets_at_ms.is_none() {
-                    format!("{what}; I'll use {to}{steps} until it's back.")
+                    format!("{what}; I'll use {to} for {role} steps until it's back.")
                 } else {
-                    format!("{what}; I'll use {to}{steps} meanwhile.")
+                    format!("{what}; I'll use {to} for {role} steps meanwhile.")
+                }
+            }
+            ProviderNotice::ModelOut {
+                account,
+                from_model,
+                to,
+                to_model,
+                role,
+            } => {
+                let name = account.display_name();
+                let from_model = model_or_default(from_model);
+                let role = role.trim();
+                if to.account_id.eq_ignore_ascii_case(&account.account_id) {
+                    format!(
+                        "{name}'s {from_model} model is out of usage, so I moved {role} steps to its {} model.",
+                        model_or_default(to_model)
+                    )
+                } else {
+                    format!(
+                        "{name}'s {from_model} model is out of usage, so I moved {role} steps to {}.",
+                        account_with_model(to, to_model)
+                    )
                 }
             }
             ProviderNotice::Back {
@@ -283,13 +332,17 @@ impl ProviderNotice {
                 format!("Tamma's tools reach {} again.", account.display_name())
             }
             ProviderNotice::Switched {
-                from, to, reason, ..
+                from,
+                to,
+                reason,
+                role,
             } => {
                 let (from, to) = (from.display_name(), to.display_name());
+                let role = role.trim();
                 if reason == "preemptive" {
-                    format!("{from} is nearly used up, so I moved work to {to}.")
+                    format!("{from} is nearly used up, so I moved {role} steps to {to}.")
                 } else {
-                    format!("{from} ran into errors, so I moved work to {to}.")
+                    format!("{from} ran into errors, so I moved {role} steps to {to}.")
                 }
             }
             ProviderNotice::RestrictionsSkipped {
@@ -346,6 +399,20 @@ impl ProviderNotice {
                 "resetsAt": resets_at_ms,
                 "to": to,
                 "toModel": model,
+                "role": role,
+            }),
+            ProviderNotice::ModelOut {
+                account,
+                from_model,
+                to,
+                to_model,
+                role,
+            } => json!({
+                "event": "model_out",
+                "account": account,
+                "fromModel": from_model,
+                "to": to,
+                "toModel": to_model,
                 "role": role,
             }),
             ProviderNotice::Back {
@@ -553,10 +620,10 @@ mod tests {
             moved(WorkStop::SignIn, None, "sonnet", "developer").text(),
             "kimi-code needs sign-in; I'll use claude-msd (sonnet) for developer steps meanwhile."
         );
-        // A move with no role or model says only the account.
+        // The account's default model: the account alone.
         assert_eq!(
-            moved(WorkStop::Unreachable, None, "", "").text(),
-            "kimi-code isn't responding; I'll use claude-msd meanwhile."
+            moved(WorkStop::Unreachable, None, "", "tester").text(),
+            "kimi-code isn't responding; I'll use claude-msd for tester steps meanwhile."
         );
         assert!(issue(HealthIssue::Out, Some(at), false)
             .text()
@@ -572,11 +639,11 @@ mod tests {
             resets_at_ms: None,
             to: named("claude-msd", "claude", "claude-msd"),
             model: "opus".into(),
-            role: String::new(),
+            role: "planner".into(),
         };
         assert_eq!(
             refused.text(),
-            "kimi-code can't run: a payment is past due; I'll use claude-msd (opus) meanwhile."
+            "kimi-code can't run: a payment is past due; I'll use claude-msd (opus) for planner steps meanwhile."
         );
         assert_eq!(refused.payload()["code"], "billing_past_due");
         let kimi = named("kimi", "kimi", "kimi-code");
@@ -596,8 +663,36 @@ mod tests {
                 role: "developer".into(),
             }
             .text(),
-            "kimi-code is nearly used up, so I moved work to claude-msd."
+            "kimi-code is nearly used up, so I moved developer steps to claude-msd."
         );
+        // One model ran out, the account still runs: both models are named.
+        let model_out = |to: NamedAccount, to_model: &str| ProviderNotice::ModelOut {
+            account: named("claude", "claude", "claude"),
+            from_model: "sonnet".into(),
+            to,
+            to_model: to_model.into(),
+            role: "reviewer".into(),
+        };
+        let claude = named("claude", "claude", "claude");
+        assert_eq!(
+            model_out(claude.clone(), "").text(),
+            "claude's sonnet model is out of usage, so I moved reviewer steps to its default model."
+        );
+        assert_eq!(
+            model_out(claude, "opus").text(),
+            "claude's sonnet model is out of usage, so I moved reviewer steps to its opus model."
+        );
+        let other = model_out(named("claude-2", "claude", "claude-2"), "sonnet");
+        assert_eq!(
+            other.text(),
+            "claude's sonnet model is out of usage, so I moved reviewer steps to claude-2 (sonnet)."
+        );
+        assert_eq!(other.state(), "model_out:sonnet:reviewer:claude-2:sonnet");
+        let p = other.payload();
+        assert_eq!(p["event"], "model_out");
+        assert_eq!(p["fromModel"], "sonnet");
+        assert_eq!(p["toModel"], "sonnet");
+        assert_eq!(p["role"], "reviewer");
     }
 
     #[test]

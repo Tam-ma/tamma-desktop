@@ -346,7 +346,7 @@ export function providerHealthText(v: unknown): string | null {
   const movedModel = str(h, "toModel");
   const resetsAt = num(h, "resetsAt");
   const event = str(h, "event");
-  const action = (issue: "out" | "sign_in" | "unreachable" | "cannot_run"): string => {
+  const action = (issue: "out" | "sign_in" | "unreachable" | "cannot_run"): string | null => {
     // An account its own tool refused for billing says so, not just "can't run".
     const code = str(h, "code");
     const what =
@@ -359,11 +359,9 @@ export function providerHealthText(v: unknown): string | null {
       const to = movedModel ? `${movedTo} (${movedModel})` : movedTo;
       // Each role has its own ranking: the move is for that role's steps.
       const role = str(h, "role");
+      if (!role) return null;
       const untilBack = issue === "out" && resetsAt === null;
-      if (role) {
-        return i18n.t(untilBack ? "providerHealth.chat.useUntilBackRole" : "providerHealth.chat.useMeanwhileRole", { what, to, role });
-      }
-      return i18n.t(untilBack ? "providerHealth.chat.useUntilBack" : "providerHealth.chat.useMeanwhile", { what, to });
+      return i18n.t(untilBack ? "providerHealth.chat.useUntilBackRole" : "providerHealth.chat.useMeanwhileRole", { what, to, role });
     }
     // Notices stored before 0.1.71 carry a guessed `fallback` account: it is not named.
     const otherReady = h["otherReady"] === true || healthAccount(h["fallback"]) !== null;
@@ -386,7 +384,24 @@ export function providerHealthText(v: unknown): string | null {
     case "switched": {
       const to = healthAccount(h["to"]);
       if (!to) return null;
-      return i18n.t(str(h, "reason") === "preemptive" ? "providerHealth.chat.movedNearly" : "providerHealth.chat.movedErrors", { from: account, to });
+      const nearly = str(h, "reason") === "preemptive";
+      const role = str(h, "role");
+      // Notices stored before 0.1.71 name no role.
+      if (!role) return i18n.t(nearly ? "providerHealth.chat.movedNearly" : "providerHealth.chat.movedErrors", { from: account, to });
+      return i18n.t(nearly ? "providerHealth.chat.movedNearlyRole" : "providerHealth.chat.movedErrorsRole", { from: account, to, role });
+    }
+    // One model of the account ran out; the account itself still runs.
+    case "model_out": {
+      const to = healthAccount(h["to"]);
+      if (!to) return null;
+      const role = str(h, "role");
+      if (!role) return null;
+      // An empty model is the account's default one.
+      const model = (m: string | null) => m ?? i18n.t("providerHealth.chat.defaultModel");
+      const fromModel = model(str(h, "fromModel"));
+      const toModel = str(h, "toModel");
+      if (to === account) return i18n.t("providerHealth.chat.modelOutSame", { account, fromModel, toModel: model(toModel), role });
+      return i18n.t("providerHealth.chat.modelOut", { account, fromModel, to: toModel ? `${to} (${toModel})` : to, role });
     }
     case "restrictions_skipped": {
       const to = healthAccount(h["to"]);

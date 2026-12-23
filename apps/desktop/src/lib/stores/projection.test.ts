@@ -795,7 +795,25 @@ describe("live projection", () => {
       "Plain text from the daemon.",
     ]);
     expect(fx.filter((e) => e.type === "notice")).toEqual([]);
-    expect(providerHealthText({ event: "out", account: kimi, resetsAt: null, to: claude, toModel: "" })).toBe("kimi-code is out of usage; I'll use claude-msd until it's back.");
+    expect(providerHealthText({ event: "out", account: kimi, resetsAt: null, to: claude, toModel: "", role: "developer" })).toBe(
+      "kimi-code is out of usage; I'll use claude-msd for developer steps until it's back.",
+    );
+    // A move names its role; without one the daemon's own text is shown.
+    expect(providerHealthText({ event: "out", account: kimi, resetsAt: null, to: claude, toModel: "" })).toBeNull();
+    expect(providerHealthText({ event: "switched", account: kimi, to: claude, reason: "error", role: "reviewer" })).toBe(
+      "kimi-code ran into errors, so I moved reviewer steps to claude-msd.",
+    );
+    expect(providerHealthText({ event: "switched", account: kimi, to: claude, reason: "preemptive", role: "reviewer" })).toBe(
+      "kimi-code is nearly used up, so I moved reviewer steps to claude-msd.",
+    );
+    // One model ran out; the account still runs.
+    expect(providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: claude, toModel: "", role: "reviewer" })).toBe(
+      "claude-msd's sonnet model is out of usage, so I moved reviewer steps to its default model.",
+    );
+    expect(providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: kimi, toModel: "k2", role: "reviewer" })).toBe(
+      "claude-msd's sonnet model is out of usage, so I moved reviewer steps to kimi-code (k2).",
+    );
+    expect(providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: kimi })).toBeNull();
     expect(providerHealthText({ event: "sign_in", account: kimi, otherReady: false })).toMatch(/work waits until you sign in again/);
     // An older notice's `fallback` was a guess, not where work went: it is never named.
     expect(providerHealthText({ event: "sign_in", account: kimi, fallback: { accountId: "claude-3", provider: "claude", account: "claude-3" } })).toBe(
