@@ -5210,3 +5210,207 @@ where = ["out"]
 double_dash = "forbidden"
 examples = { match = ["zig version"] }
 
+# `jq` and `yq` read their input files, and `yq -i` rewrites one: a filter that names the
+# environment or another file (`env`, `$ENV`, `import`, `load`) matches no form.
+
+[[form]]
+id = "jq.read"
+command = "jq"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+allow_short_clusters = true
+options = [
+  { names = ["-r", "--raw-output", "-c", "--compact-output", "-s", "--slurp", "-e", "--exit-status", "-n", "--null-input", "-j", "--join-output", "-S", "--sort-keys", "-a", "--ascii-output", "--tab", "-M", "-C"], arity = "flag" },
+  { names = ["--indent"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "jq_filter" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["jq . package.json", "jq -r '.scripts.test' package.json", "jq -c '.[] | select(.ok)' out/results.json", "jq -n '1 + 1'"], not_match = ["jq env", "jq -n '$ENV.HOME'", "jq 'import \"x\" as x; .'", "jq . /etc/x.json", "jq -f prog.jq data.json", "jq -L /opt . x.json"] }
+
+[[form]]
+id = "yq.read"
+command = "yq"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-r", "--unwrapExpressions", "-P", "--prettyPrint", "-e", "--exit-status", "-N", "--no-doc", "-M", "-C"], arity = "flag" },
+  { names = ["-o", "--output-format", "-p", "--input-format"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["yaml", "y", "json", "j", "props", "p", "xml", "x", "toml", "t", "csv", "c", "tsv"] } },
+]
+positionals = { any = [{ kind = { kind = "literal_one_of", values = ["e", "eval"] }, repeat = { type = "optional" } }, { kind = { kind = "jq_filter" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["yq '.services' compose.yaml", "yq e '.version' chart/Chart.yaml", "yq -o json '.' config.yaml"], not_match = ["yq -i '.a = 1' x.yaml", "yq 'strenv(HOME)' x.yaml", "yq 'load(\"/etc/x\")' x.yaml", "yq . /etc/x.yaml"] }
+
+[[form]]
+id = "yq.inplace"
+command = "yq"
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+double_dash = "forbidden"
+required_any_option = ["-i", "--inplace"]
+options = [
+  { names = ["-i", "--inplace", "-P", "--prettyPrint"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "literal_one_of", values = ["e", "eval"] }, repeat = { type = "optional" } }, { kind = { kind = "jq_filter" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["yq -i '.version = \"1.2.0\"' chart/Chart.yaml"], not_match = ["yq -i '.a = strenv(TOKEN)' x.yaml", "yq -i '.a = 1' /etc/x.yaml"] }
+
+# Local database clients. Where they connect and what the SQL does are facts read from the
+# words (`db.env`, `sql.class`): an explicit loopback host or a file in the run folder, and SQL
+# that touches no file, program or other database. Anything else is the worst case, and asks.
+
+[[form]]
+id = "sqlite3.read"
+command = "sqlite3"
+action_id = "db.read.local"
+verb = ["read"]
+where = ["out"]
+double_dash = "forbidden"
+options = [
+  { names = ["-readonly", "-header", "-noheader", "-csv", "-json", "-line", "-column", "-box", "-markdown", "-table", "-batch", "-bail", "-list"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }] }
+examples = { match = ["sqlite3 app.db 'SELECT count(*) FROM users'", "sqlite3 -json db/dev.sqlite3 'SELECT 1'"], not_match = ["sqlite3 /etc/x.db 'SELECT 1'", "sqlite3 -cmd '.shell id' app.db 'SELECT 1'"] }
+
+[[form]]
+id = "sqlite3.write"
+command = "sqlite3"
+action_id = "db.write.local"
+verb = ["write"]
+where = ["out"]
+double_dash = "forbidden"
+options = [
+  { names = ["-header", "-noheader", "-csv", "-json", "-line", "-column", "-box", "-markdown", "-table", "-batch", "-bail", "-list"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }] }
+examples = { match = ["sqlite3 app.db \"INSERT INTO users (name) VALUES ('a')\""], not_match = ["sqlite3 /tmp/x.db 'DELETE FROM t WHERE id = 1'"] }
+
+[[form]]
+id = "psql.read"
+command = "psql"
+action_id = "db.read.local"
+verb = ["read"]
+where = ["out"]
+double_dash = "forbidden"
+required_any_option = ["-c", "--command"]
+options = [
+  { names = ["-X", "--no-psqlrc", "-A", "--no-align", "-t", "--tuples-only", "-q", "--quiet", "-w", "--no-password", "--csv", "-x", "--expanded"], arity = "flag" },
+  { names = ["-h", "--host"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["localhost", "127.0.0.1", "::1"] } },
+  { names = ["-p", "--port"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["-U", "--username", "-d", "--dbname"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+  { names = ["-c", "--command"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+examples = { match = ["psql -h localhost -U postgres -d app -c 'SELECT 1'", "psql -X -h 127.0.0.1 -p 5432 -d app_dev -c 'select count(*) from users'"], not_match = ["psql -h db.example.com -c 'SELECT 1'", "psql -h localhost -f /etc/x.sql", "psql -h localhost -d app"] }
+
+[[form]]
+id = "psql.write"
+command = "psql"
+action_id = "db.write.local"
+verb = ["write"]
+where = ["out"]
+double_dash = "forbidden"
+required_any_option = ["-c", "--command"]
+options = [
+  { names = ["-X", "--no-psqlrc", "-A", "--no-align", "-t", "--tuples-only", "-q", "--quiet", "-w", "--no-password", "--csv"], arity = "flag" },
+  { names = ["-h", "--host"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["localhost", "127.0.0.1", "::1"] } },
+  { names = ["-p", "--port"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["-U", "--username", "-d", "--dbname"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+  { names = ["-c", "--command"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+examples = { match = ["psql -h localhost -d app -c \"INSERT INTO t VALUES (1)\""], not_match = ["psql -h 10.0.0.5 -c 'DELETE FROM t WHERE id = 1'"] }
+
+[[form]]
+id = "redis-cli.read"
+command = "redis-cli"
+action_id = "db.read.local"
+verb = ["read"]
+where = ["out"]
+double_dash = "forbidden"
+options = [
+  { names = ["--raw", "--no-raw", "--no-auth-warning"], arity = "flag" },
+  { names = ["-h"], arity = "separate_only", value_kind = { kind = "literal_one_of", values = ["localhost", "127.0.0.1", "::1"] } },
+  { names = ["-p", "-n"], arity = "separate_only", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["redis-cli -h 127.0.0.1 GET session:1", "redis-cli -h localhost -p 6379 KEYS 'user:*'"], not_match = ["redis-cli -h cache.example.com GET k", "redis-cli -u redis://x GET k"] }
+
+[[form]]
+id = "redis-cli.write"
+command = "redis-cli"
+action_id = "db.write.local"
+verb = ["write"]
+where = ["out"]
+double_dash = "forbidden"
+options = [
+  { names = ["--raw", "--no-raw", "--no-auth-warning"], arity = "flag" },
+  { names = ["-h"], arity = "separate_only", value_kind = { kind = "literal_one_of", values = ["localhost", "127.0.0.1", "::1"] } },
+  { names = ["-p", "-n"], arity = "separate_only", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["redis-cli -h localhost SET k v"], not_match = ["redis-cli -h 10.0.0.5 SET k v"] }
+
+[[form]]
+id = "jq.version"
+command = "jq"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version"], arity = "flag" },
+]
+examples = { match = ["jq --version"] }
+
+[[form]]
+id = "yq.version"
+command = "yq"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version"], arity = "flag" },
+]
+examples = { match = ["yq --version"] }
+
+[[form]]
+id = "psql.version"
+command = "psql"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version"], arity = "flag" },
+]
+examples = { match = ["psql --version"] }
+
+[[form]]
+id = "sqlite3.version"
+command = "sqlite3"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["-version"]
+double_dash = "forbidden"
+options = [
+  { names = ["-version"], arity = "flag" },
+]
+examples = { match = ["sqlite3 -version"] }
+
+[[form]]
+id = "redis-cli.version"
+command = "redis-cli"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version"], arity = "flag" },
+]
+examples = { match = ["redis-cli --version"] }

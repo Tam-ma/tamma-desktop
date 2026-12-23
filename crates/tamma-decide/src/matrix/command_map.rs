@@ -171,6 +171,10 @@ pub enum ArgKind {
     /// built-in special variable or keyword) and a value with no control chars/expansions and,
     /// when path-like, inside the project and non-sensitive.
     AwkVarAssign,
+    /// A `jq` or `yq` filter that reads only its input: no environment (`env`, `$ENV`,
+    /// `strenv`, `envsubst`), no other file (`import`, `include`, `load`, `input_filename`).
+    /// See [`jq_filter_is_safe`].
+    JqFilter,
     /// A plain name with no `/` (a program or file-name template), never `.` or `..`.
     BareName,
     /// A registry package (`left-pad`, `@scope/name`, `wrangler@4`), never a URL, git, file,
@@ -1128,6 +1132,7 @@ impl FormValidationHost for LexicalHost {
             ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
             ArgKind::SedScript => sed_script_is_safe(value),
             ArgKind::AwkProgram => awk_program_is_safe(value),
+            ArgKind::JqFilter => jq_filter_is_safe(value),
             ArgKind::AwkVarAssign => awk_var_assign_lexical_ok(value),
             ArgKind::BareName => bare_name_ok(value),
             ArgKind::NpmPackageSpec => npm_package_spec_ok(value),
@@ -2105,6 +2110,37 @@ impl AwkParser {
             rules += 1;
         }
     }
+}
+
+/// Whether a `jq` or `yq` filter reads only its input: none of its words names the
+/// environment (`env`, `$ENV`, `strenv`, `envsubst`, `$__prog_args`), another file (`import`,
+/// `include`, `load`/`load_str`/`load_xml`/`load_props`/`load_base64`, `input_filename`,
+/// `$__loc__`), or a module path. A word is a run of letters, digits, `_` and `$`, wherever it
+/// sits, strings included: a filter that only mentions such a word in a string asks too.
+pub fn jq_filter_is_safe(filter: &str) -> bool {
+    const REFUSED: &[&str] = &[
+        "env",
+        "$ENV",
+        "strenv",
+        "envsubst",
+        "$__prog_args",
+        "import",
+        "include",
+        "load",
+        "load_str",
+        "load_xml",
+        "load_props",
+        "load_base64",
+        "input_filename",
+        "$__loc__",
+        "modulemeta",
+        "get_search_list",
+    ];
+    !filter.trim().is_empty()
+        && !filter.starts_with('-')
+        && filter
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .all(|word| !REFUSED.contains(&word))
 }
 
 /// Whether an `awk` program is strictly read-only: patterns (`NR<=2`, `length($0)>100`,

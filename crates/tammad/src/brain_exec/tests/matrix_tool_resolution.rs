@@ -1148,6 +1148,8 @@ async fn b6_every_supported_matrix_action_is_actually_allowed_at_high_dial() {
             "net.request.local.service" => bash_req("s", "curl -s http://127.0.0.1:5432/health"),
             "net.request.local.write" => bash_req("s", "curl -s -X POST http://127.0.0.1:3000/api"),
             "container.run" => bash_req("s", "docker compose up"),
+            "db.read.local" => bash_req("s", "sqlite3 app.db 'SELECT 1'"),
+            "db.write.local" => bash_req("s", "sqlite3 app.db \"INSERT INTO t VALUES (1)\""),
             "process.server" => bash_req("s", "npm start"),
             "process.stop.own" => bash_req("s", "kill 4242"),
             "shell.run.local" => bash_req("s", "make build"),

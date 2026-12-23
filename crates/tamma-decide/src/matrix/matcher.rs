@@ -15267,6 +15267,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::Text => true,
             ArgKind::SedScript => super::command_map::sed_script_is_safe(value),
             ArgKind::AwkProgram => super::command_map::awk_program_is_safe(value),
+            ArgKind::JqFilter => super::command_map::jq_filter_is_safe(value),
             ArgKind::AwkVarAssign => {
                 let Some((_, val)) = super::command_map::awk_var_assign_name_ok(value) else {
                     return false;
@@ -21709,6 +21710,23 @@ fn infer_bash_facts(
                     "false"
                 },
             );
+        }
+    }
+
+    // A local database client: where it connects and what its SQL or command does, from its
+    // words and the environment it inherits ([`super::db_clients`]). Unsettled facts stay
+    // unknown, so the matrix's worst case asks.
+    if super::db_clients::CLIENTS.contains(&cmd0) {
+        let (db_env, class) = super::db_clients::facts(cmd0, argv, &ctx.inherited_env, cmd_env);
+        if let Some(db_env) = db_env {
+            if !facts.contains_key("db.env") {
+                facts.set("db.env", db_env);
+            }
+        }
+        if let Some(class) = class {
+            if !facts.contains_key("sql.class") {
+                facts.set("sql.class", class);
+            }
         }
     }
 
