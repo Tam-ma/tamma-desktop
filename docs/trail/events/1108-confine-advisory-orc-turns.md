@@ -1,0 +1,42 @@
+---
+schema: 1
+kind: pr
+pr: 1108
+title: Confine the Orchestrator's advisory turns (no folder) to the write roots
+date: 2026-12-23
+session: 9566f74e-a0a9-41cb-9c59-1b1a52afc1ac
+agent: claude-code
+---
+
+## What happened
+
+In a benchmark run with TAMMA_SANDBOX_WRITE_ROOTS set, seven Orchestrator turns failed as
+`unsupported` on Claude Code: five approval-judge turns (each ask then ended as a deny, one of
+them a plain `git ls-files`) and the visual check's two flow-planner turns (the page flow was
+never tested). These turns send `cwd: None` and a default approval policy. The hub prepares a
+sandbox only for a turn with both a folder and a scratch folder, so it prepared none, and the
+Claude driver correctly refused a turn with write roots and no launcher. The hub now gives a
+streaming turn that names no folder an empty private folder of its own for the attempt, under
+the sandbox's state root (`turn-scratch/`), as both folder and scratch, and removes it after. A
+failed judge turn's record now carries the cause.
+
+## What we learned
+
+The fail-closed check was right; the gap was upstream. "No folder" meant "no sandbox", so these
+turns ran unconfined in normal runs too, and the write-roots refusal only made that visible. A
+per-caller fix would have meant five callers, each of which could forget, so the fix lives in the
+hub. `allowed_tools: Some([])` is not free: drivers that can't enforce a tool list (Codex, ACP)
+drop out of routing, and an advisory check then reports "not done" more often. The flow planner
+and fix sizing keep `None`, and the sandbox is what keeps them safe. The judge's deny reason used
+to drop the turn's error, so an unattended deny gave no cause.
+
+## Keep doing
+
+Look for the place that decides confinement before patching each caller. Replay the exact
+recorded request (key shape, `cwd`, policy, tools) in a hub test with a driver that records what
+it was handed.
+
+## Open
+
+A crash mid-turn can leave a `turn-scratch/turn-*` folder behind; nothing sweeps it at startup
+yet.
