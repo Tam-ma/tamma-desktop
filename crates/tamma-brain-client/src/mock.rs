@@ -139,9 +139,20 @@ struct RunState {
     /// Optional `not_delivered` reason_code to emit on terminal `Complete` (Engine 9 test hook).
     not_delivered_reason: Option<String>,
     /// The `sub_flow` stages of a made-up flow, by stage id (see [`MockBrain::set_flow_child`]).
-    flow_children: HashMap<String, MockChildFlow>,
+    flow_children: HashMap<String, MockSubFlowStage>,
     /// The child runs the open `sub_flow` stage started, with their stage id.
     open_flow_children: Option<(String, Vec<String>)>,
+    /// A child that ends `escalate` instead of `complete` once its steps are done.
+    escalates_at_end: bool,
+}
+
+/// A `sub_flow` stage of a made-up flow: the children it starts in one answer (more than one
+/// is a `for_each` stage, each with its `target`), and whether the run goes on when one of
+/// them did not complete (`on_error: continue` with a route for `escalated`).
+#[derive(Debug, Clone)]
+pub struct MockSubFlowStage {
+    pub children: Vec<MockChildFlow>,
+    pub continue_on_error: bool,
 }
 
 /// A `sub_flow` stage of a made-up flow: the child the stage starts, its fixed inputs, the
@@ -152,6 +163,8 @@ pub struct MockChildFlow {
     pub inputs: Option<std::collections::BTreeMap<String, Value>>,
     pub reads_stages: Vec<String>,
     pub steps: Vec<StepDirective>,
+    /// The child ends `escalate` once its steps are done.
+    pub escalates: bool,
 }
 
 impl RunState {
@@ -192,7 +205,7 @@ struct State {
     /// (`Role::Reviewer`) after `fan-in`.
     coding_child_workflows: HashSet<String>,
     /// The `sub_flow` stages of made-up flows: workflow id -> stage id -> child.
-    flow_children: HashMap<String, HashMap<String, MockChildFlow>>,
+    flow_children: HashMap<String, HashMap<String, MockSubFlowStage>>,
     /// Optional explicit playbook catalog served by `GET /v1/lite/workflows/catalog` and
     /// `GET /v1/workflows/catalog`. `None` uses the default built-in test catalog.
     catalog_entries: Option<Vec<WorkflowCatalogEntry>>,
@@ -408,13 +421,26 @@ impl MockBrain {
     /// it with `spawn_sub_workflows` for one `child`, which runs the child's steps and
     /// completes; the parent goes on with its next step once the report names that child.
     pub fn set_flow_child(&self, workflow_id: &str, stage_id: &str, child: MockChildFlow) {
+        self.set_flow_children(
+            workflow_id,
+            stage_id,
+            MockSubFlowStage {
+                children: vec![child],
+                continue_on_error: false,
+            },
+        );
+    }
+
+    /// [`Self::set_flow_child`] for a stage that starts several children in one answer, as a
+    /// `for_each` stage does (`target-0`, `target-1`, …).
+    pub fn set_flow_children(&self, workflow_id: &str, stage_id: &str, stage: MockSubFlowStage) {
         self.state
             .lock()
             .expect("mock state")
             .flow_children
             .entry(workflow_id.into())
             .or_default()
-            .insert(stage_id.into(), child);
+            .insert(stage_id.into(), stage);
     }
 
     /// Mark a workflow id (such as `"issue-to-pr"`) as spawning a `desktop-coding` child after
@@ -1552,24 +1578,33 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
     (200, out)
 }
 
-/// The report on an open `sub_flow` stage: it must name each child the stage started, as
-/// completed with the child's last token; anything else escalates `child_not_completed`.
-/// `None` when the run has no open `sub_flow` stage.
+/// The report on an open `sub_flow` stage: it must name each child the stage started, with
+/// the child's last token. A child that did not complete escalates `child_not_completed`,
+/// unless the stage goes on past it. `None` when the run has no open `sub_flow` stage.
 fn flow_child_report(st: &mut State, run_id: &str, req: &NextStepRequest) -> Option<(u16, Value)> {
     let (stage, children) = st.runs.get_mut(run_id)?.open_flow_children.take()?;
     if req.stage_id != stage {
         return Some(err(409, ErrorCode::StaleStep, "stale step"));
     }
-    let completed = req.receipt.child_summaries.len() == children.len()
+    let goes_on = st
+        .runs
+        .get(run_id)
+        .and_then(|r| r.flow_children.get(&stage))
+        .is_some_and(|s| s.continue_on_error);
+    let reported = req.receipt.child_summaries.len() == children.len()
         && req.receipt.child_summaries.iter().all(|s| {
-            s.outcome == ChildOutcome::Completed
-                && children.contains(&s.child_run_id)
+            children.contains(&s.child_run_id)
                 && st
                     .runs
                     .get(&s.child_run_id)
                     .is_some_and(|c| c.token == s.completion_proof && c.ended.is_some())
         });
-    if completed {
+    let all_completed = req
+        .receipt
+        .child_summaries
+        .iter()
+        .all(|s| s.outcome == ChildOutcome::Completed);
+    if reported && (all_completed || goes_on) {
         st.fan_in_verified = true;
         return None;
     }
@@ -1593,33 +1628,28 @@ fn flow_child_report(st: &mut State, run_id: &str, req: &NextStepRequest) -> Opt
 fn flow_child_spawn(st: &mut State, run_id: &str) -> Option<(u16, Value)> {
     let r = st.runs.get_mut(run_id)?;
     let stage = r.steps.front()?.clone();
-    let child = r.flow_children.get(&stage.stage_id)?.clone();
+    let sub = r.flow_children.get(&stage.stage_id)?.clone();
     r.steps.pop_front();
     let (parent_v2, depth) = (r.protocol_v2, 1 + st.depth_of(run_id));
-    st.next_run += 1;
-    let child_id = format!("run-{}-{}", st.next_run, stage.stage_id);
-    let mut steps: VecDeque<StepDirective> = child.steps.into();
-    let first = steps.pop_front()?;
-    st.runs.insert(
-        child_id.clone(),
-        RunState {
-            parent: Some(run_id.to_owned()),
-            protocol_v2: parent_v2,
-            steps,
-            ..Default::default()
-        },
-    );
-    let child_token = mint(st, &child_id);
-    if let Some(r) = st.runs.get_mut(run_id) {
-        r.children.push(child_id.clone());
-        r.open_flow_children = Some((stage.stage_id.clone(), vec![child_id.clone()]));
-    }
-    let token = mint(st, run_id);
-    let d = Decision::SpawnSubWorkflows(SpawnSubWorkflows {
-        step_seq: stage.step_seq,
-        stage_id: stage.stage_id,
-        await_all: true,
-        children: vec![SubWorkflowSpawn {
+    let many = sub.children.len() > 1;
+    let mut spawns = Vec::new();
+    for (i, child) in sub.children.into_iter().enumerate() {
+        st.next_run += 1;
+        let child_id = format!("run-{}-{}", st.next_run, stage.stage_id);
+        let mut steps: VecDeque<StepDirective> = child.steps.into();
+        let first = steps.pop_front()?;
+        st.runs.insert(
+            child_id.clone(),
+            RunState {
+                parent: Some(run_id.to_owned()),
+                protocol_v2: parent_v2,
+                steps,
+                escalates_at_end: child.escalates,
+                ..Default::default()
+            },
+        );
+        let child_token = mint(st, &child_id);
+        spawns.push(SubWorkflowSpawn {
             child_run_id: child_id,
             child_run_token: child_token,
             workflow_id: child.workflow_id,
@@ -1628,8 +1658,20 @@ fn flow_child_spawn(st: &mut State, run_id: &str) -> Option<(u16, Value)> {
             directive: first,
             inputs: child.inputs,
             reads_stages: child.reads_stages,
-            target: None,
-        }],
+            target: many.then(|| format!("target-{i}")),
+        });
+    }
+    let ids: Vec<String> = spawns.iter().map(|c| c.child_run_id.clone()).collect();
+    if let Some(r) = st.runs.get_mut(run_id) {
+        r.children.extend(ids.iter().cloned());
+        r.open_flow_children = Some((stage.stage_id.clone(), ids));
+    }
+    let token = mint(st, run_id);
+    let d = Decision::SpawnSubWorkflows(SpawnSubWorkflows {
+        step_seq: stage.step_seq,
+        stage_id: stage.stage_id,
+        await_all: true,
+        children: spawns,
         child_states: Vec::new(),
         for_each: None,
         output: None,
@@ -2011,6 +2053,21 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         return (
             200,
             json!({"protocol_version":PROTOCOL_VERSION,"run_token":token,"decision":d}),
+        );
+    }
+    if st.runs.get(&run_id).is_some_and(|r| r.escalates_at_end) {
+        let token = mint(st, &run_id);
+        let d = Decision::Escalate(EscalationDirective {
+            stage_id: req.stage_id.clone(),
+            reason_code: "stage_exhausted".into(),
+            message: "The made-up child escalates.".into(),
+        });
+        if let Some(r) = st.runs.get_mut(&run_id) {
+            r.ended = serde_json::to_value(&d).ok();
+        }
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
         );
     }
     if parent.is_some() || !full {

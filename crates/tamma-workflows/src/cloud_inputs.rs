@@ -1097,7 +1097,7 @@ mod plan_binding_tests {
     }
 
     #[test]
-    fn link_cloud_child_refuses_bad_lists_and_keeps_the_newest_links() {
+    fn link_cloud_child_refuses_bad_lists_and_a_full_table() {
         let (_dir, w, wf) = test_workflows();
         let code = |r: Result<()>| r.unwrap_err().stable_code().map(str::to_owned);
         let bad = code(w.link_cloud_child(&wf, "p", "c", &["no spaces".into()]));
@@ -1111,69 +1111,143 @@ mod plan_binding_tests {
         w.link_cloud_child(&wf, "p", "c", &[]).unwrap();
         assert!(w.cloud_child_link(&wf.workflow_id, "c").unwrap().is_none());
 
-        // A child linked again reads the newer list; only the newest links stay.
+        // A child linked again reads the newer list, in the same entry.
         w.link_cloud_child(&wf, "p", "c-0", &["a".into()]).unwrap();
         w.link_cloud_child(&wf, "p", "c-0", &["b".into()]).unwrap();
         let link = w.cloud_child_link(&wf.workflow_id, "c-0").unwrap().unwrap();
         assert_eq!(link.stages, ["b"]);
-        for i in 1..=MAX_CHILD_LINKS {
+        for i in 1..MAX_CHILD_LINKS {
             w.link_cloud_child(&wf, "p", &format!("c-{i}"), &["a".into()])
                 .unwrap();
         }
+        // A full table drops no link (a dropped one would let its child run without the
+        // caller's stages): the next child is refused, so it never starts.
+        let full = code(w.link_cloud_child(&wf, "p", "c-new", &["a".into()]));
+        assert_eq!(full.as_deref(), Some(CHILD_LINKS_FULL));
         assert!(w
             .cloud_child_link(&wf.workflow_id, "c-0")
             .unwrap()
-            .is_none());
-        assert!(w
-            .cloud_child_link(&wf.workflow_id, &format!("c-{MAX_CHILD_LINKS}"))
-            .unwrap()
             .is_some());
+        assert!(w
+            .cloud_child_link(&wf.workflow_id, "c-new")
+            .unwrap()
+            .is_none());
+        // A child already linked may still be linked again.
+        w.link_cloud_child(&wf, "p", "c-0", &["a".into()]).unwrap();
     }
 
     #[test]
     fn keep_cloud_child_result_keeps_each_childs_final_output_under_the_callers_stage() {
         let (_dir, w, wf) = test_workflows();
+        let kept = |stage: &str| {
+            w.cloud_step_output_by_stage(&wf.workflow_id, "p", stage)
+                .unwrap()
+        };
         // No child saved anything: nothing is kept, and the stage stays missing.
-        assert!(!w
-            .keep_cloud_child_result(&wf, "p", "understand", 2, &["c1".into()])
-            .unwrap());
-        assert!(w
-            .cloud_step_output_by_stage(&wf.workflow_id, "p", "understand")
-            .unwrap()
-            .is_none());
+        w.keep_cloud_child_result(&wf, "p", "understand", 2, &[("c1", true)])
+            .unwrap();
+        assert!(kept("understand").is_none());
 
         w.keep_cloud_output(&wf, "c1", "researcher", "look", 1, "first look")
             .unwrap();
         w.keep_cloud_output(&wf, "c1", "researcher", "sum", 2, "c1 final")
             .unwrap();
-        assert!(w
-            .keep_cloud_child_result(&wf, "p", "understand", 2, &["c1".into()])
-            .unwrap());
-        let one = w
-            .cloud_step_output_by_stage(&wf.workflow_id, "p", "understand")
-            .unwrap()
+        // A person's local answer in the child is never its result.
+        w.keep_cloud_output(&wf, "c1", "user", "confirm", 0, "PERSON'S ANSWER")
             .unwrap();
+        w.keep_cloud_child_result(&wf, "p", "understand", 2, &[("c1", true)])
+            .unwrap();
+        let one = kept("understand").unwrap();
         assert_eq!(
             (one.text.as_str(), one.role.as_str()),
             ("c1 final", CHILD_RESULT_ROLE)
         );
         assert!(!one.is_truncated());
 
-        // Several children: each final output in order; one cut output marks the whole cut.
-        let huge = "x".repeat(MAX_TEXT + 10);
-        w.keep_cloud_output(&wf, "c2", "researcher", "sum", 1, &huge)
+        // A later attempt of the stage whose child did not complete leaves no stale result.
+        w.keep_cloud_child_result(&wf, "p", "understand", 5, &[("c1", false)])
             .unwrap();
-        assert!(w
-            .keep_cloud_child_result(&wf, "p", "parts", 3, &["c1".into(), "c2".into()])
-            .unwrap());
-        let both = w
+        assert!(
+            kept("understand").is_none(),
+            "the earlier attempt's result is gone"
+        );
+
+        // Several children: each under its spawn number. A child that did not complete, or
+        // saved nothing, is named as missing and makes the whole result incomplete.
+        w.keep_cloud_output(&wf, "c3", "researcher", "sum", 1, "c3 final")
+            .unwrap();
+        w.keep_cloud_child_result(
+            &wf,
+            "p",
+            "parts",
+            3,
+            &[("c1", true), ("c2", false), ("c3", true), ("c4", true)],
+        )
+        .unwrap();
+        let parts = kept("parts").unwrap();
+        assert_eq!(
+            parts.text,
+            "Result of child 1 of 4:\nc1 final\n\n\
+             Result of child 2 of 4:\nNOT AVAILABLE (this child did not complete).\n\n\
+             Result of child 3 of 4:\nc3 final\n\n\
+             Result of child 4 of 4:\nNOT AVAILABLE (this child saved no output)."
+        );
+        assert!(
+            parts.is_truncated(),
+            "an incomplete result stops editing steps"
+        );
+
+        // All complete and whole: the joined result is whole.
+        w.keep_cloud_child_result(&wf, "p", "parts", 4, &[("c1", true), ("c3", true)])
+            .unwrap();
+        let whole = kept("parts").unwrap();
+        assert_eq!(
+            whole.text,
+            "Result of child 1 of 2:\nc1 final\n\nResult of child 2 of 2:\nc3 final"
+        );
+        assert!(!whole.is_truncated());
+
+        // One cut output marks the whole cut.
+        w.keep_cloud_output(
+            &wf,
+            "c2",
+            "researcher",
+            "sum",
+            1,
+            &"x".repeat(MAX_TEXT + 10),
+        )
+        .unwrap();
+        w.keep_cloud_child_result(&wf, "p", "parts", 6, &[("c1", true), ("c2", true)])
+            .unwrap();
+        assert!(kept("parts").unwrap().is_truncated());
+        w.keep_cloud_child_result(&wf, "p", "solo", 7, &[("c2", true)])
+            .unwrap();
+        assert!(kept("solo").unwrap().is_truncated());
+    }
+
+    #[test]
+    fn a_childs_evicted_output_is_named_as_evicted() {
+        let (_dir, w, wf) = test_workflows();
+        w.keep_cloud_output(&wf, "c1", "researcher", "sum", 1, "c1 final")
+            .unwrap();
+        for i in 1..=MAX_STEPS {
+            w.keep_cloud_output(&wf, "c2", "researcher", &format!("s{i}"), 1, "later")
+                .unwrap();
+        }
+        w.keep_cloud_child_result(&wf, "p", "parts", 3, &[("c1", true), ("c2", true)])
+            .unwrap();
+        let parts = w
             .cloud_step_output_by_stage(&wf.workflow_id, "p", "parts")
             .unwrap()
             .unwrap();
-        assert!(both
-            .text
-            .starts_with("Result of child 1:\nc1 final\n\nResult of child 2:\nxxx"));
-        assert!(both.is_truncated());
+        assert!(
+            parts.text.starts_with(
+                "Result of child 1 of 2:\nNOT AVAILABLE (this child's output was evicted"
+            ),
+            "{}",
+            parts.text
+        );
+        assert!(parts.is_truncated());
     }
 
     #[test]

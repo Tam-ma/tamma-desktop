@@ -2767,6 +2767,7 @@ fn install_reading_child(mock: &MockBrain, workflow: &str) {
             workflow_id: "made-up-child".into(),
             inputs: None,
             reads_stages: vec!["gather".into()],
+            escalates: false,
             steps: vec![step(1, "look")],
         },
     );
@@ -2803,7 +2804,12 @@ async fn a_child_that_reads_its_callers_stages_never_starts_where_they_cannot_be
 /// A child link: caller run, child run, the caller's stages.
 type Link = (String, String, Vec<String>);
 /// A kept child result: caller run, caller's stage, its step, the children.
-type ChildResult = (String, String, u32, Vec<String>);
+type ChildResult = (
+    String,
+    String,
+    u32,
+    Vec<(String, tamma_brain_client::protocol::ChildOutcome)>,
+);
 
 /// Keeps what the driver hands it about child flows.
 #[derive(Default)]
@@ -2837,13 +2843,16 @@ impl ExactCallExecutor for ChildLinks {
         parent_run_id: &str,
         stage_id: &str,
         step_seq: u32,
-        child_run_ids: &[String],
+        children: &[tamma_brain_client::protocol::ChildRunSummary],
     ) -> tamma_brain_client::BrainResult<()> {
         self.results.lock().unwrap().push((
             parent_run_id.into(),
             stage_id.into(),
             step_seq,
-            child_run_ids.to_vec(),
+            children
+                .iter()
+                .map(|c| (c.child_run_id.clone(), c.outcome))
+                .collect(),
         ));
         Ok(())
     }
@@ -2874,7 +2883,12 @@ async fn the_driver_links_a_child_before_it_runs_and_keeps_its_result_under_the_
     let child = links[0].1.clone();
     assert_eq!(
         *exec.results.lock().unwrap(),
-        [(parent, "understand".to_owned(), 2, vec![child])]
+        [(
+            parent,
+            "understand".to_owned(),
+            2,
+            vec![(child, tamma_brain_client::protocol::ChildOutcome::Completed)]
+        )]
     );
     assert_eq!(
         *exec.inner.calls.lock().unwrap(),
