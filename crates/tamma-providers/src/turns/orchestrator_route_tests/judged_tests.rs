@@ -21,6 +21,10 @@ const UNKNOWN_PROGRAM: &str = "frobnicate --all";
 /// The model's list for a one-part ask: it reads `out.txt`, within the dial.
 const ALLOW: &str = r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["out.txt","src/a.txt","test"]}]}]}"#;
 
+/// How long a test waits for the judge to be asked before it fails: a hang-stop only, as
+/// [`ANSWERED_ASK_BOUND`] is. A test goes on once the judge's call is recorded.
+const JUDGE_ASKED_BOUND: Duration = Duration::from_secs(30);
+
 /// A judge port that records each turn and answers `reply`, once `hold` (when set) lets it.
 pub(super) struct FakeJudge {
     pub(super) seen: Mutex<Vec<JudgeRequest>>,
@@ -54,10 +58,16 @@ impl FakeJudge {
 
     /// Blocks until `n` turns were recorded. The judge runs on a thread of its own, which a
     /// slow machine may start only after the asking turn stopped waiting for it: waiting on
-    /// the call itself, not on the clock, makes the count certain.
+    /// the call itself, not on the clock, makes the count certain. [`JUDGE_ASKED_BOUND`] only
+    /// stops a hang: a judge never asked fails the test instead of running to the job's limit.
     pub(super) fn wait_for_calls(&self, n: usize) {
         let seen = self.seen.lock().unwrap();
-        drop(self.called.wait_while(seen, |seen| seen.len() < n).unwrap());
+        let (seen, waited) = self
+            .called
+            .wait_timeout_while(seen, JUDGE_ASKED_BOUND, |seen| seen.len() < n)
+            .unwrap();
+        assert!(!waited.timed_out(), "the judge was never asked");
+        drop(seen);
     }
 }
 
@@ -378,16 +388,17 @@ fn a_judge_past_its_deadline_sends_the_ask_to_the_person_in_the_main_chat() {
     run.judged_by(judge.clone(), Duration::from_millis(200));
     let req = bash("slow", DISQUALIFIED);
     let (turn, decision, a) = ask_in(&run, "wf-slow", "implement", true, &req);
-    // Held, the judge cannot answer before the deadline, however soon its thread starts.
-    judge.wait_for_calls(1);
-    drop(release);
-    assert_eq!(judge.calls(), 1);
     assert!(!decision.is_allow(), "the person said no");
     assert_eq!(a["decider"], "rules", "{a}");
     assert_eq!(a["escalate"], true, "{a}");
     assert_eq!(a["routing"]["to"], "person", "{a}");
     assert_eq!(a["routing"]["rule"], "unclear", "{a}");
     assert_eq!(a["routing"]["judge"]["outcome"], "timed_out", "{a}");
+    // Held, the judge cannot answer before the deadline, however soon its thread starts: its
+    // call is counted once it is recorded.
+    judge.wait_for_calls(1);
+    drop(release);
+    assert_eq!(judge.calls(), 1);
     assert!(
         a["routing"]["judge"]["delayMs"].as_u64().unwrap() >= 200,
         "{a}"
@@ -470,14 +481,7 @@ fn only_the_asking_turn_waits_on_the_judge() {
     let (other, exec) = run.step("wf-wait-2", "verify", false);
     std::thread::scope(|s| {
         let judged = s.spawn(|| waiting.decide(&bash("held", DISQUALIFIED)));
-        let until = std::time::Instant::now() + Duration::from_secs(30);
-        while judge.calls() == 0 {
-            assert!(
-                std::time::Instant::now() < until,
-                "the judge was never asked"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        judge.wait_for_calls(1);
         assert_eq!(
             exec.decide(&bash("lint", "npm run lint 2>&1 | tail -3")),
             ApprovalDecision::AllowOnce
