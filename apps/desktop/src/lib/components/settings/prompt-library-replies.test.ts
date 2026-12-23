@@ -189,6 +189,29 @@ describe("prompt library replies", () => {
     expect(screen.getByTestId("prompt-row")).toHaveAttribute("data-prompt", "release_engineer/project-action");
   });
 
+  it("finishes the last scope picked when an earlier listing never answers and a later one answers late", async () => {
+    let finishProject!: (value: unknown) => void;
+    const projectReply = new Promise((resolve) => { finishProject = resolve; });
+    let unscoped = 0;
+    vi.spyOn(daemon, "call").mockImplementation(async (op) => {
+      if (op.op !== "config_prompts") return null;
+      if (op.repo_path) return projectReply;
+      // The first listing never answers; the one after the switch back does.
+      return unscoped++ === 0 ? new Promise(() => {}) : { prompts: [prompt] };
+    });
+    render(PromptsPanel);
+    expect(await screen.findByText("Loading prompts…")).toBeInTheDocument();
+    await fireEvent.change(screen.getByTestId("prompts-project"), { target: { value: "/work/example" } });
+    await fireEvent.change(screen.getByTestId("prompts-project"), { target: { value: "" } });
+    expect((await screen.findAllByTestId("prompt-row")).map((r) => r.getAttribute("data-prompt"))).toEqual(["release_engineer/review-release"]);
+    finishProject({ prompts: [{ ...prompt, action: "project-action" }] });
+    await projectReply;
+    await tick();
+    await tick();
+    expect(screen.queryByText("Loading prompts…")).toBeNull();
+    expect(screen.getAllByTestId("prompt-row").map((r) => r.getAttribute("data-prompt"))).toEqual(["release_engineer/review-release"]);
+  });
+
   it("retains the draft if a save returns no usable prompt", async () => {
     daemonReplies({ config_prompts: { prompts: [prompt] }, config_prompt: detail, config_prompt_set: null });
     render(PromptsPanel);

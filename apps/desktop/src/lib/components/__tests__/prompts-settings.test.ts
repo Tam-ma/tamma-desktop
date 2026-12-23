@@ -22,6 +22,23 @@ async function openPrompts() {
   return panel;
 }
 
+const STEP_KEYS = [
+  "product_owner/triage-intake",
+  "architect/plan-system-design",
+  "tester/write-tests",
+  "developer/implement-feature",
+  "developer/implement-fix",
+  "senior_developer/code-review",
+  "tech_writer/write-user-docs",
+  "product_owner/review-acceptance",
+];
+
+/** Waits until every page of the list is in (it takes several replies) and returns the rows' keys. */
+async function loadedKeys(panel: HTMLElement): Promise<(string | null)[]> {
+  await waitFor(() => expect(within(panel).queryByText("Loading prompts…")).toBeNull());
+  return (await within(panel).findAllByTestId("prompt-row")).map((r) => r.getAttribute("data-prompt"));
+}
+
 const row = (panel: HTMLElement, key: string) => {
   const found = within(panel)
     .getAllByTestId("prompt-row")
@@ -56,16 +73,7 @@ describe("Settings → Automation → Prompts", () => {
     const keys = within(panel)
       .getAllByTestId("prompt-row")
       .map((r) => r.getAttribute("data-prompt"));
-    expect(keys).toEqual([
-      "product_owner/triage-intake",
-      "architect/plan-system-design",
-      "tester/write-tests",
-      "developer/implement-feature",
-      "developer/implement-fix",
-      "senior_developer/code-review",
-      "tech_writer/write-user-docs",
-      "product_owner/review-acceptance",
-    ]);
+    expect(keys).toEqual(STEP_KEYS);
     const review = row(panel, "senior_developer/code-review");
     expect(review).toHaveTextContent("Senior developer");
     expect(review).toHaveTextContent("Review changes");
@@ -104,6 +112,8 @@ describe("Settings → Automation → Prompts", () => {
     await waitFor(() => expect([...select.options].map((o) => o.value)).toContain("/work/demo-repo"));
     await fireEvent.change(select, { target: { value: "/work/demo-repo" } });
     await waitFor(() => expect(within(panel).getByTestId("prompts-scope")).toHaveTextContent(`Edits and resets apply to ${project.name} only.`));
+    // The scope line shows at once; the project's list follows once all its pages are in.
+    expect(await loadedKeys(panel)).toEqual(STEP_KEYS);
     const call = vi.spyOn(daemon, "call");
 
     let r = row(panel, "tester/write-tests");
@@ -148,7 +158,8 @@ describe("Settings → Automation → Prompts", () => {
     expect(panel).not.toHaveTextContent("Saved your prompt");
 
     // Opening the editor again starts from the prompt in the new scope, not the old draft.
-    r = await waitFor(() => row(panel, "tester/write-tests"));
+    expect(await loadedKeys(panel)).toEqual(STEP_KEYS);
+    r = row(panel, "tester/write-tests");
     await fireEvent.click(within(r).getByTestId("prompt-edit"));
     expect(((await within(r).findByTestId("prompt-editor")) as HTMLTextAreaElement).value).not.toContain("Meant for you only");
     expect(call.mock.calls.map(([op]) => op.op)).not.toContain("config_prompt_set");
