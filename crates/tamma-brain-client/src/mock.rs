@@ -730,12 +730,16 @@ impl MockBrain {
         }
     }
 
-    /// `run_id` runs past its time limit now: the cell ends it (`run.finished` with outcome
-    /// `run_expired`) and lists it no more.
     /// Ends `run_id` as [`Self::expire_run`] does, and loses its history: its events read back
     /// empty with `history_incomplete`, so nothing says how it ended.
     pub fn expire_run_losing_history(&self, run_id: &str) {
         self.expire_run(run_id);
+        self.lose_history(run_id);
+    }
+
+    /// The cell loses `run_id`'s history, and nothing else: its events read back empty with
+    /// `history_incomplete`; the run goes on as it was.
+    pub fn lose_history(&self, run_id: &str) {
         if let Ok(mut s) = self.state.lock() {
             if let Some(r) = s.runs.get_mut(run_id) {
                 r.events.clear();
@@ -744,6 +748,8 @@ impl MockBrain {
         }
     }
 
+    /// `run_id` runs past its time limit now: the cell ends it (`run.finished` with outcome
+    /// `run_expired`) and lists it no more.
     pub fn expire_run(&self, run_id: &str) {
         if let Ok(mut s) = self.state.lock() {
             if let Some(r) = s.runs.get_mut(run_id) {

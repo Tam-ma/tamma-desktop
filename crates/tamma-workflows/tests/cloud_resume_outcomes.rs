@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used)]
 mod common;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tamma_workflows::{
@@ -229,4 +229,144 @@ fn a_run_the_cell_ended_for_another_reason_says_only_that_it_ended() {
         chat_lines(&h),
         ["Tamma restarted. This work had ended while Tamma was stopped."]
     );
+}
+
+/// Sets the run's `cloud_resume` flow params, as a flow that bounds its resumes does.
+fn set_cloud_resume(h: &common::Harness, id: &str, cloud_resume: Value) {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE workflows SET params = json_set(params, '$.cloud_resume', json(?2))
+             WHERE workflow_id = ?1",
+            rusqlite::params![id, cloud_resume.to_string()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+/// Drives `id` while the cell cannot answer its resume, each time once the wait is over, until
+/// the person is asked: how many tries that took.
+fn tries_until_asked(h: &common::Harness, next: &Workflows, id: &str) -> usize {
+    for tries in 1..=400 {
+        let driven = next.drive(id).unwrap();
+        if driven == "escalated" {
+            return tries;
+        }
+        assert_eq!(driven, "waiting", "try {tries}");
+        let due = common::status(next, id)["outputs"]["cloud_binding"]["retry_after_ms"]
+            .as_i64()
+            .unwrap();
+        h.clock.advance(due - h.clock_now());
+        assert!(next.resume_cloud_backoff(id).unwrap(), "try {tries}");
+    }
+    panic!("the person was never asked");
+}
+
+fn cell_unavailable(n: usize) -> Vec<CloudResume> {
+    vec![CloudResume::CellUnavailable; n]
+}
+
+fn escalation(next: &Workflows, id: &str) -> Value {
+    let saved = common::status(next, id);
+    assert_eq!(saved["status"], "escalated", "{saved}");
+    saved["escalation"].clone()
+}
+
+/// A cell that cannot answer the resume, as often in a row as the flow allows, asks the
+/// person: the run is neither started afresh nor left to try for ever.
+#[test]
+fn a_cell_that_cannot_answer_as_often_as_the_flow_allows_asks_the_person() {
+    let (h, id) = interrupted();
+    set_cloud_resume(&h, &id, json!({"max_tries": 5}));
+    let planner = Restarted::new(cell_unavailable(5));
+    let next = restarted(&h, &planner);
+    assert_eq!(tries_until_asked(&h, &next, &id), 5);
+    assert_eq!(planner.resumes(), 5);
+    let asked = escalation(&next, &id);
+    assert_eq!(
+        asked["reason_code"],
+        tamma_workflows::engine::RESUME_TRIES_SPENT,
+        "{asked}"
+    );
+    assert_eq!(asked["run_id"], "server-run", "{asked}");
+    let said = h.events_of("WORKFLOW.RUN.ESCALATED");
+    assert_eq!(
+        said.last().unwrap()["reason_code"],
+        tamma_workflows::engine::RESUME_TRIES_SPENT
+    );
+    assert!(chat_lines(&h).is_empty());
+}
+
+/// The flow bounds the tries within the code's floor and ceiling; with no number of its own
+/// (none, or not a whole number) the default holds.
+#[test]
+fn the_flows_resume_tries_are_kept_between_three_and_three_hundred() {
+    for (cloud_resume, tries) in [
+        (None, 12),
+        (Some(json!({"max_tries": "lots"})), 12),
+        (Some(json!({"max_tries": 1})), 3),
+        (Some(json!({"max_tries": 1000})), 300),
+    ] {
+        let (h, id) = interrupted();
+        if let Some(cloud_resume) = &cloud_resume {
+            set_cloud_resume(&h, &id, cloud_resume.clone());
+        }
+        let planner = Restarted::new(cell_unavailable(tries));
+        let next = restarted(&h, &planner);
+        assert_eq!(tries_until_asked(&h, &next, &id), tries, "{cloud_resume:?}");
+    }
+}
+
+/// What this computer cannot do now (signed out, a refused seat) never counts: the run waits
+/// for it however often, and goes on once it can.
+#[test]
+fn tries_this_computer_could_not_make_never_ask_the_person() {
+    let (h, id) = interrupted();
+    set_cloud_resume(&h, &id, json!({"max_tries": 3}));
+    let mut outcomes = vec![CloudResume::CellUnavailable, CloudResume::CellUnavailable];
+    outcomes.extend(vec![CloudResume::Retry; 6]);
+    outcomes.push(CloudResume::Resumed);
+    let planner = Restarted::new(outcomes);
+    let next = restarted(&h, &planner);
+    // Asked only once the run went on (the planner then escalates it itself, with no reason).
+    assert_eq!(tries_until_asked(&h, &next, &id), 9);
+    let asked = escalation(&next, &id);
+    assert!(asked.get("reason_code").is_none(), "{asked}");
+    assert_eq!(
+        chat_lines(&h),
+        ["Tamma restarted, and this work went on from where it stopped."]
+    );
+    // Once the cell answered, the tries are forgotten.
+    let binding = common::status(&next, &id)["outputs"]["cloud_binding"].clone();
+    assert!(binding.get("cell_resume_tries").is_none(), "{binding}");
+    assert!(binding.get("resume_retries").is_none(), "{binding}");
+}
+
+/// A run another try already drives is left to it: nothing is said, nothing starts afresh.
+#[test]
+fn a_run_another_try_drives_is_left_to_it() {
+    let (h, id) = interrupted();
+    let planner = Restarted::new([CloudResume::AlreadyDriven]);
+    let next = restarted(&h, &planner);
+    assert_eq!(next.drive(&id).unwrap(), "running");
+    assert_eq!(planner.resumes(), 1);
+    assert!(chat_lines(&h).is_empty());
+    assert!(h.events_of("WORKFLOW.RUN.ESCALATED").is_empty());
+}
+
+/// A run whose history the cell lost asks the person, saying why.
+#[test]
+fn a_run_nothing_tells_where_it_stopped_asks_the_person_saying_why() {
+    let (h, id) = interrupted();
+    let planner = Restarted::new([CloudResume::Escalated {
+        reason: "history_incomplete".into(),
+    }]);
+    let next = restarted(&h, &planner);
+    assert_eq!(next.drive(&id).unwrap(), "escalated");
+    assert_eq!(escalation(&next, &id)["reason_code"], "history_incomplete");
+    assert_eq!(
+        h.events_of("WORKFLOW.RUN.ESCALATED").last().unwrap()["reason_code"],
+        "history_incomplete"
+    );
+    assert!(chat_lines(&h).is_empty());
 }

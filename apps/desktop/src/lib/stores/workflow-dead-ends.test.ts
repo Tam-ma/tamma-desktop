@@ -2,6 +2,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/sv
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { StoredEvent } from "../ipc/types";
 import { tammaAi } from "../brain/brain.svelte";
+import { ar } from "../i18n/catalog.ar";
+import { en } from "../i18n/catalog.en";
 import { i18n } from "../i18n/i18n.svelte";
 import { DemoTransport } from "../../test/fixtures/demo-transport";
 import OrcRow from "../components/canvas/OrcRow.svelte";
@@ -192,6 +194,43 @@ describe("WORKFLOW.RUN.* and WORKFLOW.STAGE.* projection", () => {
     expect(stagesEl).toHaveTextContent("Needs your decision");
     expect(stagesEl).toHaveTextContent("Research · Done");
     expect(stagesEl).toHaveTextContent("Plan · Waiting");
+  });
+
+  it("words why Tamma AI escalated a run from its reason code, in the person's language", () => {
+    const escalated = (workflow: string, reasonCode: string) => [
+      ev("WORKFLOW.RUN.STARTED", { workflow_id: workflow, definition_id: "tamma-ai.issue-to-pr", status: "running", project_id: "proj-1" }),
+      ev("WORKFLOW.RUN.ESCALATED", {
+        workflow_id: workflow,
+        definition_id: "tamma-ai.issue-to-pr",
+        status: "escalated",
+        project_id: "proj-1",
+        stage_id: "issue-to-pr",
+        source: "tamma_ai",
+        run_id: `run-${workflow}`,
+        reason_code: reasonCode,
+      }),
+    ];
+    const reason = (workflow: string) => daemon.state.workflowRuns[workflow]?.reason;
+    for (const [code, key] of [
+      ["history_incomplete", "tammaAi.escalated.historyIncomplete"],
+      ["resume_tries_spent", "tammaAi.escalated.resumeTriesSpent"],
+    ] as const) {
+      try {
+        i18n.setLocale("en");
+        applyStoredEvents(daemon.state, escalated(`wf-en-${code}`, code), false, []);
+        i18n.setExperimental(["arabic"]);
+        i18n.setLocale("ar");
+        applyStoredEvents(daemon.state, escalated(`wf-ar-${code}`, code), false, []);
+      } finally {
+        i18n.setLocale("en");
+        i18n.setExperimental([]);
+      }
+      expect(reason(`wf-en-${code}`)).toBe(en[key]);
+      expect(reason(`wf-ar-${code}`)).toBe(ar[key]);
+    }
+    // A code with no words of its own is never shown as it is.
+    applyStoredEvents(daemon.state, escalated("wf-other", "some_new_code"), false, []);
+    expect(reason("wf-other")).toBeUndefined();
   });
 });
 

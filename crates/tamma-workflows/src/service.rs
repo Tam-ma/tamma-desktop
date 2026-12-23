@@ -355,14 +355,24 @@ pub trait CloudPlanner: Send + Sync {
 /// What [`CloudPlanner::resume`] did with an `interrupted` remote run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudResume {
-    /// The same run goes on (or was already going on).
+    /// The same run goes on.
     Resumed,
+    /// Another try already drives it: nothing is said, and it is left to that try.
+    AlreadyDriven,
     /// It cannot go on: a fresh run continues the work.
     NotResumable,
     /// Tamma is stopping: the restart picks it up.
     Stopping,
-    /// The cell or the seat could not be asked now: tried again later, never started afresh.
+    /// This computer could not ask now (signed out, a refused seat, what the run had reached
+    /// could not be read): tried again later, never started afresh.
     Retry,
+    /// The cell could not answer now (unreachable, busy, failed on its side): tried again
+    /// later, as often in a row as the flow's `cloud_resume.max_tries` allows; then the
+    /// person is asked.
+    CellUnavailable,
+    /// Nothing tells where the run stopped, for `reason` (`history_incomplete`): it is neither
+    /// redone nor skipped, and the person is asked.
+    Escalated { reason: String },
     /// The run had ended on the cell while Tamma was stopped, for `reason` (`wait_expired`,
     /// `run_expired`): it ends here the same way.
     Ended { reason: String },

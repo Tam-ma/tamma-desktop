@@ -38,13 +38,14 @@ use crate::fill::{
     LocalStageOutput, MAX_FILLED_BRIEF_CHARS, MAX_FILLED_PARAM_CHARS, MAX_FILLED_QUESTION_CHARS,
 };
 use crate::protocol::{
-    event_kind, is_delivery_action, limits, ActionOutcome, AfterCallStatus, AnsweredBy,
-    AwaitHumanDirective, CallResult, ChildOutcome, ChildRunSummary, Decision, DocumentKind,
-    DocumentSummary, ErrorCode, ExactCall, ForEachOnError, ForEachSpec, HaltCode, HaltReason,
-    HumanWaitKind, ItemOutcome, ItemStatus, NextFlowOffer, NextStepRequest, NextStepResponse,
-    ReceiptStatus, ReportValue, RespondRequest, ReviewVotes, Role, RunEventsRequest,
-    SpawnSubWorkflows, StagePromptPart, StartRunRequest, StartRunResponse, StepDirective,
-    StepReceipt, SubWorkflowSpawn, TriageReceipt, WaitOption, MAX_SEATS, PROMPT_TEMPLATE_INVALID,
+    event_kind, is_delivery_action, limits, ActionOutcome, ActiveRunsRequest, AfterCallStatus,
+    AnsweredBy, AwaitHumanDirective, CallResult, ChildOutcome, ChildRunSummary, Decision,
+    DocumentKind, DocumentSummary, ErrorCode, ExactCall, ForEachOnError, ForEachSpec, HaltCode,
+    HaltReason, HumanWaitKind, ItemOutcome, ItemStatus, NextFlowOffer, NextStepRequest,
+    NextStepResponse, ReceiptStatus, ReportValue, RespondRequest, ReviewVotes, Role,
+    RunEventsRequest, SpawnSubWorkflows, StagePromptPart, StartRunRequest, StartRunResponse,
+    StepDirective, StepReceipt, SubWorkflowSpawn, TriageReceipt, WaitOption, MAX_SEATS,
+    PROMPT_TEMPLATE_INVALID,
 };
 use crate::store::{status, BrainStore, KeptHistory, NewRun, RunUpdate};
 use crate::triage::{
@@ -324,9 +325,13 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
 
     /// A run Tamma's stop left goes on with this executor: called once, by
     /// [`crate::BrainService::resume_run`] after it took the run (no other resume drives it)
-    /// and the cell gave where it is, before the run's first step. A try that does not go on
-    /// never calls it, so what it finds of the run's work is found once.
-    fn resuming(&self, _run_id: &str) {}
+    /// and the cell gave where it is, before the run's first step. A try that does not go on,
+    /// or a run the cell ended, never calls it, so what it finds of the run's work is found
+    /// once. An `Err` (what the run had reached cannot be read) leaves the run to be tried
+    /// again: it never goes on without it.
+    fn resuming(&self, _run_id: &str) -> BrainResult<()> {
+        Ok(())
+    }
 
     /// Executes one seat of an Engine 10 multi-seat review step (`StepDirective.seats`) with
     /// strict cross-provider author exclusion: no seat may use a provider that produced the
@@ -1397,6 +1402,17 @@ impl HumanWaits {
             }
         }
     }
+}
+
+/// What the cell says of a wait the driver holds open.
+enum CellWait {
+    Open,
+    /// The cell closed it (its timer expired it, or the run finished).
+    Closed,
+    /// The run went on past it: the driver goes on with this.
+    Moved(NextStepResponse),
+    /// Its history is incomplete and the run cannot say whether it still waits.
+    CannotTell,
 }
 
 /// Removes a run's wait when the driver stops waiting, however it stops.
@@ -3151,8 +3167,25 @@ impl RemoteRunDriver {
                     return res.map(Some);
                 }
                 _ = tokio::time::sleep(tick) => {
-                    if self.wait_closed_by_cell(run_token, &wait_id, no_timeout, &mut after_seq).await? {
-                        return Ok(None);
+                    match self
+                        .wait_closed_by_cell(run_id, run_token, &wait_id, no_timeout, &mut after_seq)
+                        .await?
+                    {
+                        CellWait::Open => {}
+                        CellWait::Closed => return Ok(None),
+                        CellWait::Moved(resp) => return Ok(Some(resp)),
+                        // Neither ended nor left waiting on a guess: the person is asked.
+                        CellWait::CannotTell => {
+                            return Ok(Some(NextStepResponse {
+                                protocol_version: crate::protocol::PROTOCOL_VERSION.to_owned(),
+                                run_token: run_token.to_owned(),
+                                decision: Decision::Escalate(crate::protocol::EscalationDirective {
+                                    stage_id: wait_stage_id.clone(),
+                                    reason_code: crate::service::HISTORY_INCOMPLETE.to_owned(),
+                                    message: String::new(),
+                                }),
+                            }));
+                        }
                     }
                 }
             }
@@ -3209,17 +3242,23 @@ impl RemoteRunDriver {
         res
     }
 
-    /// Reads the run's new events; `Ok(true)` once the cell closed this wait itself (its timer
-    /// expired it, or the run finished). Propagates `unknown_instance` (HTTP 404 retention
-    /// pruning) so callers can restart cleanly from local state; transient read failures wait
-    /// for the next tick.
+    /// Reads the run's new events: [`CellWait::Closed`] once the cell closed this wait itself
+    /// (its timer expired it, or the run finished). Propagates `unknown_instance` (HTTP 404
+    /// retention pruning) so callers can restart cleanly from local state; transient read
+    /// failures wait for the next tick.
+    ///
+    /// A page whose history is incomplete (engine 20 `history_incomplete`) and that shows no
+    /// closing may have lost it: it is never read as "still open". The run itself is asked
+    /// ([`Self::wait_still_open`]); while that cannot be asked the page is read again at the
+    /// next tick.
     async fn wait_closed_by_cell(
         &self,
+        run_id: &str,
         run_token: &str,
         wait_id: &str,
         no_timeout: bool,
         after_seq: &mut u32,
-    ) -> BrainResult<bool> {
+    ) -> BrainResult<CellWait> {
         let req = RunEventsRequest {
             run_token: run_token.to_owned(),
             after_seq: *after_seq,
@@ -3227,11 +3266,12 @@ impl RemoteRunDriver {
         let resp = match self.cancellable(self.brain.run_events(&req)).await {
             Ok(resp) => resp,
             Err(err) if err.code() == Some(ErrorCode::UnknownInstance) => return Err(err),
-            Err(_) => return Ok(false),
+            Err(_) => return Ok(CellWait::Open),
         };
+        let mut seen = *after_seq;
         let mut closed = false;
         for e in resp.events.iter().take(limits::MAX_RUN_EVENTS) {
-            *after_seq = (*after_seq).max(e.seq);
+            seen = seen.max(e.seq);
             let this_wait = e.wait_id.as_deref().is_none_or(|w| w == wait_id);
             if (!no_timeout && e.kind == event_kind::RUN_HUMAN_WAIT_EXPIRED && this_wait)
                 || e.kind == event_kind::RUN_FINISHED
@@ -3239,7 +3279,74 @@ impl RemoteRunDriver {
                 closed = true;
             }
         }
-        Ok(closed)
+        if closed {
+            *after_seq = seen;
+            return Ok(CellWait::Closed);
+        }
+        if !resp.history_incomplete {
+            *after_seq = seen;
+            return Ok(CellWait::Open);
+        }
+        match self.wait_still_open(run_id, run_token, wait_id).await {
+            // Asked again at the next tick, from the same page.
+            None => Ok(CellWait::Open),
+            Some(asked) => {
+                *after_seq = seen;
+                Ok(asked)
+            }
+        }
+    }
+
+    /// Whether the run still waits on `wait_id`, asked of the cell itself: its open list
+    /// (Full), or the wait it gives again (`respond {resume_state}`, Lite, where there is no
+    /// list). `None`: the cell could not answer now. Any other answer that does not show this
+    /// wait open is [`CellWait::CannotTell`].
+    async fn wait_still_open(
+        &self,
+        run_id: &str,
+        run_token: &str,
+        wait_id: &str,
+    ) -> Option<CellWait> {
+        let later = |e: &BrainClientError| {
+            e.is_transient()
+                || matches!(e, BrainClientError::Transport(_))
+                || matches!(e.http_status(), Some(429 | 500..=599))
+        };
+        let listed = self.cancellable(self.brain.active_runs(&ActiveRunsRequest::default()));
+        match listed.await {
+            Ok(list) => {
+                let waits = list.runs.iter().any(|r| {
+                    r.run_id == run_id && r.wait.as_ref().is_some_and(|w| w.wait_id == wait_id)
+                });
+                return Some(if waits {
+                    CellWait::Open
+                } else {
+                    CellWait::CannotTell
+                });
+            }
+            Err(e) if e.http_status() == Some(404) => {}
+            Err(e) if later(&e) => return None,
+            Err(_) => return Some(CellWait::CannotTell),
+        }
+        let req = RespondRequest {
+            run_token: run_token.to_owned(),
+            wait_id: None,
+            choice: None,
+            answer: None,
+            answered_by: None,
+            reason_code: None,
+            resume_state: Some(crate::protocol::ResumeState::Interrupted),
+            client_request_id: None,
+        };
+        match self.cancellable(self.brain.respond(&req)).await {
+            Ok(resp) => Some(match &resp.decision {
+                Decision::AwaitHuman(w) if w.wait_id == wait_id => CellWait::Open,
+                // The run went on past it: the driver goes on with what the cell gave.
+                _ => CellWait::Moved(resp),
+            }),
+            Err(e) if later(&e) => None,
+            Err(_) => Some(CellWait::CannotTell),
+        }
     }
 
     async fn cancellable<T, F>(&self, fut: F) -> BrainResult<T>

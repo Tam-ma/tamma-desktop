@@ -552,20 +552,24 @@ impl DaemonExecutor {
     /// Gives a run that goes on after a restart the delivery state it had reached (see
     /// [`KeptDelivery`]). Only `run_id`'s own state is taken; with a recorded change the
     /// checkout must still hold it, or its verification and approvals are dropped (the change
-    /// is checked and approved again).
-    pub(crate) fn restore_delivery(&self, run_id: &str) {
+    /// is checked and approved again). A kept state that cannot be read, or read back, is an
+    /// `Err`: the run never goes on without it (its approvals and the authors its review must
+    /// exclude would be gone).
+    pub(crate) fn restore_delivery(&self, run_id: &str) -> tamma_brain_client::BrainResult<()> {
         let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
-            return;
+            return Ok(());
         };
+        let unreadable = || tamma_brain_client::BrainClientError::Local(String::new());
         let Some(kept) = w
             .cloud_delivery(&wf.workflow_id)
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_value::<KeptDelivery>(v).ok())
-            .filter(|k| k.run_id == run_id)
+            .map_err(|_| unreadable())?
         else {
-            return;
+            return Ok(());
         };
+        let kept = serde_json::from_value::<KeptDelivery>(kept).map_err(|_| unreadable())?;
+        if kept.run_id != run_id {
+            return Ok(());
+        }
         // The checkout still holding the kept change is the one the run goes on in: a review
         // after the restart reads the change from it, and nothing asks to create it again.
         let held_in = kept
@@ -643,10 +647,11 @@ impl DaemonExecutor {
         if holds_change {
             *self.kept_delivery.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept);
         }
-        // What this restore found is kept at once, before the run goes on: a resume tried
-        // again later restores from it, and never reads a checkout this one made again as
+        // What this restore found is kept at once, before the run goes on: the restore after
+        // a later restart starts from it, and never reads a checkout this one made again as
         // one a person changed (that would drop a lost change and check the base instead).
         self.keep_delivery(run_id);
+        Ok(())
     }
 
     /// Clears the run's notice once its change is checked again.
@@ -2707,8 +2712,8 @@ fn resolve_tracker_matrix_id(action: &str) -> Option<&'static str> {
 
 impl ExactCallExecutor for DaemonExecutor {
     /// What its delivery had reached: the change, its checks and approvals, its authors.
-    fn resuming(&self, run_id: &str) {
-        self.restore_delivery(run_id);
+    fn resuming(&self, run_id: &str) -> tamma_brain_client::BrainResult<()> {
+        self.restore_delivery(run_id)
     }
 
     /// Under the Brain's `done_checks_failed` question (it follows a delivery whose done
@@ -5053,10 +5058,15 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             .block_on(self.service.resume_run(run_id, exec))
             .map_err(workflow_error)?;
         Ok(match outcome {
-            ResumeOutcome::Resumed | ResumeOutcome::AlreadyDriven => CloudResume::Resumed,
+            ResumeOutcome::Resumed => CloudResume::Resumed,
+            ResumeOutcome::AlreadyDriven => CloudResume::AlreadyDriven,
             ResumeOutcome::NotResumable => CloudResume::NotResumable,
             ResumeOutcome::Stopping => CloudResume::Stopping,
             ResumeOutcome::Retry => CloudResume::Retry,
+            ResumeOutcome::CellUnavailable => CloudResume::CellUnavailable,
+            ResumeOutcome::Escalated(reason) => CloudResume::Escalated {
+                reason: reason.to_owned(),
+            },
             ResumeOutcome::Ended(code) => CloudResume::Ended {
                 reason: code.as_str().to_owned(),
             },

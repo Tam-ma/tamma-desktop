@@ -814,6 +814,50 @@ pub struct BrainWorkflowStart<'a> {
 /// Prefix for server-side Tamma AI playbooks (`tamma-ai.<playbook>`).
 pub const CLOUD_PREFIX: &str = "tamma-ai.";
 
+/// Escalation `reason_code` of a Tamma AI run the cell could not answer about after a restart,
+/// as often in a row as its flow allows (`cloud_resume.max_tries`).
+pub const RESUME_TRIES_SPENT: &str = "resume_tries_spent";
+/// How often in a row a resume the cell could not answer is tried when the flow does not say
+/// (`cloud_resume.max_tries`): with [`cloud_backoff_ms`], about 25 minutes.
+const CLOUD_RESUME_TRIES: u64 = 12;
+/// The fewest a flow can set: one blip never asks the person.
+const CLOUD_RESUME_TRIES_FLOOR: u64 = 3;
+/// The most: at the backoff's cap, about a day.
+const CLOUD_RESUME_TRIES_CEILING: u64 = 300;
+/// The first wait before a Tamma AI run is asked about again; each try doubles it.
+const CLOUD_BACKOFF_BASE_MS: i64 = 1_000;
+/// The longest wait between two tries.
+const CLOUD_BACKOFF_CAP_MS: i64 = 300_000;
+
+/// The wait before the try after `tries` tries: [`CLOUD_BACKOFF_BASE_MS`], doubling, at most
+/// [`CLOUD_BACKOFF_CAP_MS`].
+pub(crate) fn cloud_backoff_ms(tries: u64) -> i64 {
+    // 2^9 s is past the cap already; a smaller shift keeps the shift in range.
+    let shift = u32::try_from(tries.min(9)).unwrap_or(9);
+    (CLOUD_BACKOFF_BASE_MS << shift).min(CLOUD_BACKOFF_CAP_MS)
+}
+
+/// How often in a row a run's resume may find the cell unable to answer: its flow's
+/// `cloud_resume.max_tries`, kept within [`CLOUD_RESUME_TRIES_FLOOR`] and
+/// [`CLOUD_RESUME_TRIES_CEILING`], or [`CLOUD_RESUME_TRIES`] when the key is missing or is not a
+/// whole number (said in the log, naming the key: the run goes on with the default rather than
+/// failing on it).
+pub(crate) fn cloud_resume_max_tries(params: &Value) -> u64 {
+    let Some(value) = params.get("cloud_resume").and_then(|c| c.get("max_tries")) else {
+        return CLOUD_RESUME_TRIES;
+    };
+    match value.as_u64() {
+        Some(n) => n.clamp(CLOUD_RESUME_TRIES_FLOOR, CLOUD_RESUME_TRIES_CEILING),
+        None => {
+            tracing::warn!(
+                key = "cloud_resume.max_tries",
+                "not a whole number: the default is used"
+            );
+            CLOUD_RESUME_TRIES
+        }
+    }
+}
+
 /// Internal keys stored at the top level of `workflows.outputs`; a dynamic playbook id matching
 /// one of these must never overwrite them (bindings live under `outputs.cloud_binding` and
 /// per-run evidence under `outputs.cloud_runs[run_id]`).
@@ -1189,6 +1233,9 @@ pub(crate) enum Step {
     },
     CloudEscalated {
         run_id: String,
+        /// Why, when the engine knows (`history_incomplete`, `resume_tries_spent`): kept as the
+        /// escalation's `reason_code`, which the app words in the person's language.
+        reason: Option<String>,
     },
     Rejected {
         reason: String,
@@ -6306,33 +6353,23 @@ impl Workflows {
                 }
                 Ok(Some("waiting".into()))
             }
-            Step::CloudEscalated { run_id } => {
+            Step::CloudEscalated { run_id, reason } => {
+                let mut said = json!({
+                    "stage_id": stage.id(),
+                    "source": "tamma_ai",
+                    "run_id": run_id,
+                });
+                if let Some(reason) = &reason {
+                    said["reason_code"] = json!(reason);
+                }
                 self.tx(|tx| {
                     let changed = tx.execute(
                         "UPDATE workflows SET status = 'escalated', escalation = ?2, updated_at = ?3
                          WHERE workflow_id = ?1 AND status IN ('running', 'waiting')",
-                        params![
-                            wf.workflow_id,
-                            serde_json::to_string(&json!({
-                                "source": "tamma_ai",
-                                "run_id": run_id,
-                                "stage_id": stage.id(),
-                            }))?,
-                            now
-                        ],
+                        params![wf.workflow_id, serde_json::to_string(&said)?, now],
                     )?;
                     if changed == 1 {
-                        wf_event(
-                            tx,
-                            "WORKFLOW.RUN.ESCALATED",
-                            wf,
-                            "escalated",
-                            json!({
-                                "stage_id": stage.id(),
-                                "source": "tamma_ai",
-                                "run_id": run_id,
-                            }),
-                        )?;
+                        wf_event(tx, "WORKFLOW.RUN.ESCALATED", wf, "escalated", said.clone())?;
                         sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
                     }
                     Ok(())
@@ -7811,9 +7848,18 @@ impl Workflows {
         })
     }
 
-    /// Waits before asking again to resume `run_id` (1 s, doubling to 5 minutes): the run stays
-    /// bound, so the next drive tries the resume again instead of starting a fresh run.
-    fn cloud_resume_later(&self, wf: &WorkflowRow, playbook: &str, run_id: &str) -> Result<Step> {
+    /// Waits before asking again to resume `run_id` ([`cloud_backoff_ms`]): the run stays
+    /// bound, so the next drive tries the resume again instead of starting a fresh run. A try
+    /// the cell could not answer (`cell`) counts: past the flow's
+    /// [`cloud_resume_max_tries`] in a row the person is asked instead
+    /// ([`RESUME_TRIES_SPENT`]), and the run stays bound for them.
+    fn cloud_resume_later(
+        &self,
+        wf: &WorkflowRow,
+        playbook: &str,
+        run_id: &str,
+        cell: bool,
+    ) -> Result<Step> {
         let latest = self.read(|c| load_workflow(c, &wf.workflow_id))?;
         let field = |name: &str| {
             latest
@@ -7824,7 +7870,7 @@ impl Workflows {
                 .unwrap_or(0)
         };
         let tries = field("resume_retries");
-        let backoff_ms = (1_000_i64 << tries.min(9)).min(300_000);
+        let cell_tries = field("cell_resume_tries") + u64::from(cell);
         self.save_cloud_binding_state(
             &wf.workflow_id,
             playbook,
@@ -7834,14 +7880,39 @@ impl Workflows {
                 "continuations": field("continuations"),
                 "consecutive_restarts": field("consecutive_restarts"),
                 "resume_retries": tries + 1,
-                "retry_after_ms": self.now_ms().saturating_add(backoff_ms),
+                "cell_resume_tries": cell_tries,
+                "retry_after_ms": self.now_ms().saturating_add(cloud_backoff_ms(tries)),
             }),
             None,
         )?;
+        if cell && cell_tries >= cloud_resume_max_tries(&latest.params) {
+            return Ok(Step::CloudEscalated {
+                run_id: run_id.to_owned(),
+                reason: Some(RESUME_TRIES_SPENT.to_owned()),
+            });
+        }
         Ok(Step::Waiting {
             bookmark_id: run_id.to_owned(),
             kind: "cloud_backoff".into(),
         })
+    }
+
+    /// Forgets the tries to resume `run_id` once the cell answered: the next stop counts
+    /// afresh.
+    fn cloud_resume_answered(&self, wf: &WorkflowRow, playbook: &str) -> Result<()> {
+        let latest = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+        let Some(mut binding) = latest.outputs.get("cloud_binding").cloned() else {
+            return Ok(());
+        };
+        let Some(fields) = binding.as_object_mut() else {
+            return Ok(());
+        };
+        let retried = fields.remove("resume_retries").is_some();
+        let cell_retried = fields.remove("cell_resume_tries").is_some();
+        if retried || cell_retried {
+            self.save_cloud_binding_state(&wf.workflow_id, playbook, &binding, None)?;
+        }
+        Ok(())
     }
 
     /// Says in the project's chat, in one line, that Tamma restarted and what became of the
@@ -8205,7 +8276,12 @@ impl Workflows {
                         output: None,
                     });
                 }
-                "escalated" => return Ok(Step::CloudEscalated { run_id: id }),
+                "escalated" => {
+                    return Ok(Step::CloudEscalated {
+                        run_id: id,
+                        reason: None,
+                    })
+                }
                 status @ ("running" | "awaiting_children" | "awaiting_human") => {
                     // The question lives with the Tamma AI run (memory only), not in this
                     // run's tasks: say once in the chat that the work waits for the person,
@@ -8236,20 +8312,34 @@ impl Workflows {
                         Ok(crate::service::CloudResume::Stopping) => {
                             return Err(crate::machine::shutting_down())
                         }
+                        // The try that drives it says what became of it.
+                        Ok(crate::service::CloudResume::AlreadyDriven) => return Ok(Step::Stale),
                         Ok(crate::service::CloudResume::NotResumable) => None,
-                        // The cell or the seat could not be asked now: wait and ask again,
+                        Ok(crate::service::CloudResume::Escalated { reason }) => {
+                            return Ok(Step::CloudEscalated {
+                                run_id: id,
+                                reason: Some(reason),
+                            });
+                        }
+                        // This computer or the cell could not ask now: wait and ask again,
                         // never start a fresh run that would repeat the finished steps.
                         Ok(crate::service::CloudResume::Retry) => {
-                            return self.cloud_resume_later(wf, playbook, &id);
+                            return self.cloud_resume_later(wf, playbook, &id, false);
+                        }
+                        Ok(crate::service::CloudResume::CellUnavailable) => {
+                            return self.cloud_resume_later(wf, playbook, &id, true);
                         }
                         Err(e) => {
                             tracing::warn!(
                                 code = e.stable_code().unwrap_or("unknown"),
                                 "could not resume the Tamma AI run"
                             );
-                            return self.cloud_resume_later(wf, playbook, &id);
+                            return self.cloud_resume_later(wf, playbook, &id, false);
                         }
                     };
+                    if said.is_some() {
+                        self.cloud_resume_answered(wf, playbook)?;
+                    }
                     if let Some(ended) = said {
                         if let Err(e) = self.note_cloud_resumed(wf, &id, ended.as_deref()) {
                             tracing::warn!(
@@ -8269,8 +8359,8 @@ impl Workflows {
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
                     if restarts_this_drive >= 1 {
-                        let shift = consecutive_restarts.saturating_sub(2).min(8);
-                        let backoff_ms = (1_000_i64 << shift).min(300_000);
+                        let backoff_ms =
+                            cloud_backoff_ms(u64::from(consecutive_restarts.saturating_sub(2)));
                         let retry_after_ms = self.now_ms().saturating_add(backoff_ms);
                         self.save_cloud_binding_state(
                             &wf.workflow_id,

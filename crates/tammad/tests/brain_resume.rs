@@ -618,6 +618,53 @@ async fn a_run_the_cell_escalates_after_a_restart_escalates_the_work() {
     .await;
 }
 
+/// A run stopped at its question whose history the cell lost while Tamma was stopped: nothing
+/// tells where it stopped, so it is neither done again by a fresh run nor ended. The work is
+/// escalated, saying why, and the person is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_whose_history_the_cell_lost_while_tamma_was_stopped_asks_the_person() {
+    bounded(async {
+        let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+        let home = Home::new();
+        mock.set_start_delivers_changes("await-human.v1", Some(false));
+        let repo = project(&home);
+        let rules =
+            json!([{"match": "## plan", "reply": {"summary": "planned", "tasks": ["One"]}}]);
+        let (d, mut c, id) = first_boot(&home, &mock, &repo, rules).await;
+        let workflow = start(&mut c, &id, "await-human.v1").await;
+        let run = until_bound(&mut c, &workflow).await;
+        until_pending(&mut c, &workflow, &run).await;
+        d.shutdown().await;
+        mock.expire_run_losing_history(&run);
+        let (d, mut c) = boot(&home, &mock).await;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ended = loop {
+            let wf = status(&mut c, &workflow).await;
+            if !matches!(wf["status"].as_str(), Some("running" | "waiting")) {
+                break wf;
+            }
+            assert!(Instant::now() < deadline, "never ended: {wf}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(ended["status"], "escalated", "{ended}");
+        assert_eq!(ended["escalation"]["source"], "tamma_ai", "{ended}");
+        assert_eq!(ended["escalation"]["run_id"], run.as_str(), "{ended}");
+        assert_eq!(
+            ended["escalation"]["reason_code"], "history_incomplete",
+            "{ended}"
+        );
+        let brain = call(&mut c, "brain.run.status", json!({"run_id": run})).await;
+        assert_eq!(brain["status"], "escalated", "{brain}");
+        assert_eq!(brain["escalation_code"], "history_incomplete", "{brain}");
+        assert!(brain["last_error_code"].is_null(), "{brain}");
+        assert_eq!(mock.count("/v1/workflows/start"), 1, "no fresh run");
+        assert_eq!(turns_for(&home, "plan"), 1, "nothing done again");
+        assert!(chat_lines(&mut c, RESUMED, &run).await.is_empty());
+        d.shutdown().await;
+    })
+    .await;
+}
+
 /// A question that expired while Tamma was stopped ends the run as the cell ended it, and the
 /// chat says that, not that the work went on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -840,8 +887,9 @@ async fn notice_of(c: &mut Client, workflow_id: &str) -> String {
 /// reports `git_action.unverified_change` (never an approval ask that cannot help), and
 /// nothing is pushed until the change is checked and reviewed again. A removed checkout is
 /// made again from the run's branch without asking; with nothing left to make it from, the
-/// checks send the work back to be done again.
-async fn stopped_before_push_and_checkout_lost(lost: Lost) {
+/// checks send the work back to be done again. `again`: Tamma stops once more after the
+/// checkout was made again, before the change is checked.
+async fn stopped_before_push_and_checkout_lost(lost: Lost, again: bool) {
     let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
     mock.set_playbook("resume-review.v1", push_playbook(), MARKER);
     mock.hold_next_step("review");
@@ -959,14 +1007,33 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
     let branches_before = run_branches();
     set_rules(&home, json!([implement, repair, approve]));
     let since = mock.requests().len();
-    // The cell cannot be asked at the first try: the run is restored twice, and the second
-    // restore must find what the first one did (a checkout it made again is no person's).
-    mock.inject(
-        "/v1/workflows/active",
-        503,
-        tamma_brain_client::protocol::ErrorCode::Unavailable,
-    );
+    // The cell cannot be asked at the first two tries. A try that does not go on finds
+    // nothing of the run's work: only the try that drives the run restores it, once.
+    for _ in 0..2 {
+        mock.inject(
+            "/v1/workflows/active",
+            503,
+            tamma_brain_client::protocol::ErrorCode::Unavailable,
+        );
+    }
+    let asked_before = mock.count("/v1/workflows/active");
+    if again {
+        // The review after the restart is where Tamma stops again.
+        mock.hold_next_step("review");
+    }
+    let held_before = mock.held_hits();
     let (d, mut c) = boot(&home, &mock).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while mock.count("/v1/workflows/active") == asked_before {
+        assert!(Instant::now() < deadline, "the cell was never asked");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The next try is a second away.
+    let tried = status(&mut c, &workflow).await;
+    assert!(tried["notice"].is_null(), "{tried}");
+    if lost != Lost::Changed {
+        assert!(!checkout.exists(), "nothing was made again");
+    }
     // The person is told what happened, before anything runs again.
     let notice = notice_of(&mut c, &workflow).await;
     let (said, not_said) = match lost {
@@ -990,6 +1057,24 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
         assert_eq!(worktrees(&repo), before, "the checkout is back");
         assert!(checkout.join("change.txt").exists(), "with the change");
     }
+    let (d, mut c) = if again {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while mock.held_hits() == held_before {
+            assert!(Instant::now() < deadline, "never reached the review");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        d.shutdown().await;
+        // The restore after this restart starts from what the last one found: the checkout
+        // it made again is no person's change, and is said no differently.
+        let (d, mut c) = boot(&home, &mock).await;
+        let shown = status(&mut c, &workflow).await;
+        assert_eq!(shown["notice_code"], code, "{shown}");
+        assert_eq!(worktrees(&repo), before, "the same checkout");
+        assert!(checkout.join("change.txt").exists(), "with the change");
+        (d, c)
+    } else {
+        (d, c)
+    };
     if lost == Lost::Gone {
         // Made again from the run's branch, which is kept, at the same path.
         assert!(
@@ -1077,15 +1162,20 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_after_the_checkout_changed_checks_and_reviews_it_again_before_pushing() {
-    bounded(stopped_before_push_and_checkout_lost(Lost::Changed)).await;
+    bounded(stopped_before_push_and_checkout_lost(Lost::Changed, false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_after_the_checkout_was_removed_makes_it_again_and_checks_it_before_pushing() {
-    bounded(stopped_before_push_and_checkout_lost(Lost::Removed)).await;
+    bounded(stopped_before_push_and_checkout_lost(Lost::Removed, false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_restart_after_the_checkout_was_made_again_keeps_it_as_made_again() {
+    bounded(stopped_before_push_and_checkout_lost(Lost::Removed, true)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_after_the_change_is_gone_does_the_work_again_before_pushing() {
-    bounded(stopped_before_push_and_checkout_lost(Lost::Gone)).await;
+    bounded(stopped_before_push_and_checkout_lost(Lost::Gone, false)).await;
 }

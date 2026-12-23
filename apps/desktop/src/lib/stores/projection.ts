@@ -275,6 +275,18 @@ const WAKE_REASON: Record<string, string> = {
 
 type Payload = Record<string, unknown>;
 const str = (p: Payload, k: string): string | null => (typeof p[k] === "string" && (p[k] as string).length > 0 ? (p[k] as string) : null);
+
+/** Why Tamma AI escalated a run, from the `reason_code` the engine keeps: `null` for a code with no words of its own. */
+function tammaAiEscalationText(code: string | null): string | null {
+  switch (code) {
+    case "history_incomplete":
+      return i18n.t("tammaAi.escalated.historyIncomplete");
+    case "resume_tries_spent":
+      return i18n.t("tammaAi.escalated.resumeTriesSpent");
+    default:
+      return null;
+  }
+}
 const num = (p: Payload, k: string): number | null => (typeof p[k] === "number" && Number.isFinite(p[k]) ? (p[k] as number) : null);
 const bool = (p: Payload, k: string): boolean | null => (typeof p[k] === "boolean" ? (p[k] as boolean) : null);
 const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
@@ -2582,7 +2594,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!run) return;
       run.status = isEscalated ? "escalated" : "waiting";
       const stageId = str(p, "stage_id") ?? run.currentStageId;
-      const reason = str(p, "reason");
+      // A Tamma AI escalation names why with a code, worded here in the person's language.
+      const reason = str(p, "reason") ?? tammaAiEscalationText(str(p, "reason_code"));
       if (reason) run.reason = reason;
       if (p["gate"] === "limits") {
         const accounts = Array.isArray(p["accounts"]) ? p["accounts"].filter((a): a is string => typeof a === "string") : [];

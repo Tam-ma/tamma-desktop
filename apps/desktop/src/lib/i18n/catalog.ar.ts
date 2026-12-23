@@ -1409,6 +1409,8 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.run.status.unchecked": "لم يُتحقق منه بعد",
   "tammaAi.run.status.escalated": "يحتاج إلى قرارك",
   "tammaAi.run.escalatedNotice": "يحتاج هذا الطلب إلى ردّك. حدّث الصفحة للاطّلاع على تقدّمه.",
+  "tammaAi.escalated.historyIncomplete": "فقد Tamma AI جزءًا من سجلّ هذا العمل، لذا لا يعرف Tamma أين توقّف. لم يُكرَّر شيء ولم يُتخطَّ شيء. ابدأه من جديد إن كنت ما زلت تريده.",
+  "tammaAi.escalated.resumeTriesSpent": "لم يردّ Tamma AI، لذا لم يتمكّن هذا العمل من الاستمرار بعد إعادة تشغيل Tamma. لم يُكرَّر شيء. ابدأه من جديد عندما يعود Tamma AI.",
   "tammaAi.run.status.halted": "متوقف مؤقتًا",
   "tammaAi.run.status.retired": "يحتاج إلى الإصدار الحالي من مسار العمل",
   "tammaAi.run.status.failed": "يحتاج إلى متابعة",

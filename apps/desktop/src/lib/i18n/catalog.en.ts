@@ -1354,6 +1354,8 @@ export const en = {
   "tammaAi.run.status.unchecked": "Not checked yet",
   "tammaAi.run.status.escalated": "Needs your decision",
   "tammaAi.run.escalatedNotice": "This request needs your input. Refresh to check its progress.",
+  "tammaAi.escalated.historyIncomplete": "Tamma AI lost part of this work's history, so Tamma cannot tell where it stopped. Nothing was done twice or skipped. Start it again if you still want it.",
+  "tammaAi.escalated.resumeTriesSpent": "Tamma AI did not answer, so this work could not go on after Tamma restarted. Nothing was done twice. Start it again when Tamma AI is back.",
   "tammaAi.run.status.halted": "Paused",
   "tammaAi.run.status.retired": "Needs the current workflow version",
   "tammaAi.run.status.failed": "Needs attention",

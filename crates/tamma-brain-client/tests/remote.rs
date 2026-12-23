@@ -1764,6 +1764,7 @@ async fn await_human_pauses_the_run_and_the_answer_resumes_it() {
             "run.finished"
         ]
     );
+    assert_eq!(events["history_incomplete"], false, "{events}");
     let resumed = &events["events"][2];
     assert_eq!(resumed["wait_id"], "wait-1");
     assert_eq!(resumed["choice"], "approve");
