@@ -9410,7 +9410,7 @@ impl ProviderHub {
                 // folder, and a turn with write roots set still refuses to start (fail closed).
                 let own_folder = match (&cwd, &scratch_dir, exec, self.sandbox()) {
                     (None, None, Some(_), Some(sb)) if caps.supports_command_sandbox => {
-                        own_turn_folder(&sb)
+                        own_turn_folder(sb.state_root())
                     }
                     _ => None,
                 };
@@ -12486,13 +12486,8 @@ const OWN_TURN_FOLDERS: &str = "turn-scratch";
 /// the command sandbox can confine it. Removed, with whatever the turn left in it, when the
 /// returned guard drops. `None` (logged) when it cannot be made: the turn then runs without a
 /// sandbox, exactly as before, and with write roots set the driver refuses it.
-fn own_turn_folder(
-    sandbox: &crate::sandbox::CommandSandbox,
-) -> Option<tamma_core::private_dir::PrivateDirGuard> {
-    let made = tamma_core::private_dir::ensure_private_dir(
-        sandbox.state_root(),
-        &[OWN_TURN_FOLDERS],
-    )
+fn own_turn_folder(state_root: &std::path::Path) -> Option<tamma_core::private_dir::PrivateDirGuard> {
+    let made = tamma_core::private_dir::ensure_private_dir(state_root, &[OWN_TURN_FOLDERS])
     .and_then(|parent| {
         tamma_core::private_dir::PrivateDirGuard::create_new(
             &parent,
@@ -12508,6 +12503,59 @@ fn own_turn_folder(
     }
 }
 
+/// Whether `name` is one [`own_turn_folder`] makes: `turn-` and a UUIDv7 in its usual form.
+fn is_own_turn_folder_name(name: &str) -> bool {
+    name.strip_prefix("turn-").is_some_and(|id| {
+        uuid::Uuid::parse_str(id).is_ok_and(|u| u.get_version_num() == 7 && u.to_string() == id)
+    })
+}
+
+/// Clears what turns left in `<state_root>/turn-scratch/` ([`own_turn_folder`]) when the
+/// daemon stopped mid-turn. Call it once at startup, after the single-instance lock is taken
+/// and before the hub can dispatch a turn: a folder a live attempt holds would otherwise go.
+/// Only entries named `turn-<uuid7>` directly inside it are touched: a folder is removed with
+/// what is in it, never following a link at any level; a link is removed as a link, its target
+/// left alone; anything else stays. Returns how many entries were removed (logged as a count,
+/// never a path).
+pub fn sweep_own_turn_folders(state_root: &std::path::Path) -> usize {
+    let Ok(root) = tamma_core::paths::canonicalize(state_root) else {
+        return 0;
+    };
+    let names = match tamma_core::private_dir::list_real_child_names(&root, &[OWN_TURN_FOLDERS])
+    {
+        Ok(names) => names,
+        Err(_) => {
+            tracing::warn!("could not read the folder of turns that name none; left as it is");
+            return 0;
+        }
+    };
+    let (mut removed, mut kept) = (0usize, 0usize);
+    for name in names.iter().filter(|n| is_own_turn_folder_name(n)) {
+        // A real folder of ours: removed through open folders, refusing links at every level.
+        let gone = tamma_core::private_dir::remove_private_dir(&root, &[OWN_TURN_FOLDERS, name])
+            .is_ok()
+            || {
+                // A link with that name: unlink the link itself (never its target).
+                let path = root.join(OWN_TURN_FOLDERS).join(name);
+                std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+                    && std::fs::remove_file(&path).is_ok()
+            };
+        if gone {
+            removed += 1;
+        } else {
+            kept += 1;
+        }
+    }
+    if removed + kept > 0 {
+        tracing::info!(
+            removed,
+            kept,
+            "cleared the folders turns left behind when Tamma last stopped"
+        );
+    }
+    removed
+}
+
 fn validated_turn_root(root: &std::path::Path) -> Result<PathBuf, HubError> {
     let path = tamma_core::paths::canonicalize(root)
         .map_err(|e| HubError::invalid(format!("invalid turn directory: {e}")))?;
@@ -12517,6 +12565,88 @@ fn validated_turn_root(root: &std::path::Path) -> Result<PathBuf, HubError> {
         ));
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod own_turn_folder_tests {
+    use super::*;
+
+    fn turn_name() -> String {
+        format!("turn-{}", uuid::Uuid::now_v7())
+    }
+
+    #[test]
+    fn names_are_turn_and_a_uuid7_in_its_usual_form() {
+        let id = uuid::Uuid::now_v7();
+        assert!(is_own_turn_folder_name(&format!("turn-{id}")));
+        assert!(!is_own_turn_folder_name(&format!("turn-{}", uuid::Uuid::new_v4())));
+        assert!(!is_own_turn_folder_name(&format!("turn-{}", id.simple())));
+        assert!(!is_own_turn_folder_name(&format!(
+            "turn-{}",
+            id.to_string().to_uppercase()
+        )));
+        assert!(!is_own_turn_folder_name(&format!("x-{id}")));
+        assert!(!is_own_turn_folder_name("turn-"));
+    }
+
+    /// A folder a turn left (with a file in it) goes at startup; other entries stay.
+    #[test]
+    fn a_leftover_turn_folder_is_removed_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let parent = tamma_core::private_dir::ensure_private_dir(&state, &[OWN_TURN_FOLDERS])
+            .unwrap();
+        let left = parent.join(turn_name());
+        std::fs::create_dir_all(left.join("nested")).unwrap();
+        std::fs::write(left.join("nested").join("file"), b"x").unwrap();
+        let other = parent.join("keep-me");
+        std::fs::create_dir(&other).unwrap();
+        let a_file = parent.join(turn_name());
+        std::fs::write(&a_file, b"not a folder").unwrap();
+
+        assert_eq!(sweep_own_turn_folders(&state), 1);
+        assert!(!left.exists());
+        assert!(other.is_dir(), "only turn-<uuid7> entries are touched");
+        assert!(a_file.is_file(), "only folders and links are removed");
+        assert_eq!(sweep_own_turn_folders(&state), 0);
+        // No folder at all: nothing to do.
+        assert_eq!(sweep_own_turn_folders(&state.join("missing")), 0);
+    }
+
+    /// A link with a turn folder's name is removed as a link: what it points at stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_removed_and_its_target_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let state = base.join("state");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"x").unwrap();
+        let parent = tamma_core::private_dir::ensure_private_dir(&state, &[OWN_TURN_FOLDERS])
+            .unwrap();
+        let link = parent.join(turn_name());
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        assert_eq!(sweep_own_turn_folders(&state), 1);
+        assert!(std::fs::symlink_metadata(&link).is_err(), "the link is gone");
+        assert!(outside.join("keep").is_file(), "its target is untouched");
+    }
+
+    /// The folder a dispatch makes is one the sweep would clear: the sweep only runs before
+    /// any turn can start (`tammad` `open_sandbox`, before the hub opens).
+    #[test]
+    fn own_turn_folders_are_what_the_sweep_clears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let made = own_turn_folder(&state).unwrap();
+        let parent = state.join(OWN_TURN_FOLDERS);
+        let name = made.path().file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(is_own_turn_folder_name(&name));
+        std::mem::forget(made); // as a daemon that stopped mid-turn leaves it
+        assert_eq!(sweep_own_turn_folders(&state), 1);
+        assert!(!parent.join(name).exists());
+    }
 }
 
 #[cfg(test)]

@@ -18,7 +18,10 @@ sandbox only for a turn with both a folder and a scratch folder, so it prepared 
 Claude driver correctly refused a turn with write roots and no launcher. The hub now gives a
 streaming turn that names no folder an empty private folder of its own for the attempt, under
 the sandbox's state root (`turn-scratch/`), as both folder and scratch, and removes it after. A
-failed judge turn's record now carries the cause.
+failed judge turn's record now carries the cause. At startup, under the single-instance lock and
+before the hub opens, `tammad` clears the `turn-<uuid7>` entries a daemon that stopped mid-turn
+left behind. Folders are removed without following links, and links are unlinked with their
+targets left alone.
 
 ## What we learned
 
@@ -35,8 +38,3 @@ to drop the turn's error, so an unattended deny gave no cause.
 Look for the place that decides confinement before patching each caller. Replay the exact
 recorded request (key shape, `cwd`, policy, tools) in a hub test with a driver that records what
 it was handed.
-
-## Open
-
-A crash mid-turn can leave a `turn-scratch/turn-*` folder behind; nothing sweeps it at startup
-yet.
