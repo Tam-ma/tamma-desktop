@@ -1632,14 +1632,7 @@ impl Workflows {
     /// asked about itself; one whose call met the "not found" makes that call again. Returns
     /// their run ids.
     pub(crate) fn requirements_unknown_tick(&self) -> Result<Vec<String>> {
-        let spacing_ms = i64::try_from(
-            self.cfg
-                .requirements
-                .unknown_spacing_secs
-                .saturating_mul(1000),
-        )
-        .unwrap_or(i64::MAX);
-        let before_ms = self.now_ms().saturating_sub(spacing_ms);
+        let before_ms = self.now_ms().saturating_sub(self.unknown_spacing_ms());
         let due = self.read(|c| store::unknown_due(c, before_ms))?;
         if due.is_empty() {
             return Ok(Vec::new());
@@ -1703,22 +1696,10 @@ impl Workflows {
     /// [`RequirementsConfig::unknown_spacing_secs`] after the last one. `true` once it said so
     /// [`RequirementsConfig::unknown_tries`] times: the run continues here.
     fn requirements_unknown(&self, row: &RequirementsRunRow) -> Result<bool> {
-        let now_ms = self.now_ms();
-        let spacing_ms = i64::try_from(
-            self.cfg
-                .requirements
-                .unknown_spacing_secs
-                .saturating_mul(1000),
-        )
-        .unwrap_or(i64::MAX);
-        let enough = self.cfg.requirements.unknown_tries;
-        let tries = self.tx(|tx| {
+        let enough = self.tx(|tx| {
             let mut t = store::unknown_tries(tx, &row.run_id)?;
-            if t.at_ms
-                .is_none_or(|at| now_ms.saturating_sub(at) >= spacing_ms)
-            {
-                t.tries = t.tries.saturating_add(1);
-                t.at_ms = Some(now_ms);
+            let (counted, enough) = self.count_unknown(&mut t);
+            if counted {
                 store::set_unknown_tries(tx, &row.run_id, t)?;
                 let now = store::load(tx, &row.run_id)?;
                 event(
@@ -1728,13 +1709,40 @@ impl Workflows {
                     json!({"tries": t.tries}),
                 )?;
             }
-            Ok(t.tries)
+            Ok(enough)
         })?;
-        if tries >= enough {
+        if enough {
             return Ok(true);
         }
         self.requirements_unasked(row, UNKNOWN_CHECKING, "unknown_instance")?;
         Ok(false)
+    }
+
+    /// One more "not found" from the server for a run that had `t` so far (a requirements or
+    /// a dev run): counted only when it comes at least
+    /// [`RequirementsConfig::unknown_spacing_secs`] after the last one. Whether it was counted,
+    /// and whether the server has now said it [`RequirementsConfig::unknown_tries`] times.
+    pub(crate) fn count_unknown(&self, t: &mut store::UnknownTries) -> (bool, bool) {
+        let now_ms = self.now_ms();
+        let counted = t
+            .at_ms
+            .is_none_or(|at| now_ms.saturating_sub(at) >= self.unknown_spacing_ms());
+        if counted {
+            t.tries = t.tries.saturating_add(1);
+            t.at_ms = Some(now_ms);
+        }
+        (counted, t.tries >= self.cfg.requirements.unknown_tries)
+    }
+
+    /// [`RequirementsConfig::unknown_spacing_secs`], in milliseconds.
+    pub(crate) fn unknown_spacing_ms(&self) -> i64 {
+        i64::try_from(
+            self.cfg
+                .requirements
+                .unknown_spacing_secs
+                .saturating_mul(1000),
+        )
+        .unwrap_or(i64::MAX)
     }
 
     fn requirements_error(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
