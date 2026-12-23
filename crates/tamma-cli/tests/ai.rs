@@ -552,11 +552,23 @@ async fn tamma_ai_free_and_paid_flows() {
     )
     .await
     .unwrap_err();
+    // Automation may not approve a plan, and `reject` is not the cell's `decline`: both are
+    // refused before any request.
+    for choice in ["approve", "reject"] {
+        c.call(
+            "brain.run.respond",
+            json!({"run_id": paused_id, "wait_id": "wait-1", "choice": choice,
+                   "answer": ANSWER, "answered_by": "auto"}),
+        )
+        .await
+        .unwrap_err();
+    }
+    assert_eq!(mock.count("/v1/workflows/respond"), 0);
     let v = c
         .call(
             "brain.run.respond",
-            json!({"run_id": paused_id, "wait_id": "wait-1", "choice": "approve",
-                   "answer": ANSWER, "answered_by": "auto"}),
+            json!({"run_id": paused_id, "wait_id": "wait-1", "choice": "reject",
+                   "answer": ANSWER, "answered_by": "user"}),
         )
         .await
         .unwrap();
@@ -579,7 +591,7 @@ async fn tamma_ai_free_and_paid_flows() {
         .collect();
     assert_eq!(responds.len(), 1);
     assert_eq!(responds[0]["answer"], ANSWER);
-    assert_eq!(responds[0]["answered_by"], "auto");
+    assert_eq!(responds[0]["answered_by"], "user");
     let v = ok(&tamma_async(p, &["ai", "run", "events", &paused_id, "--json"]).await);
     assert_eq!(v["command"], "ai.run.events");
     let kinds: Vec<&str> = v["events"]
