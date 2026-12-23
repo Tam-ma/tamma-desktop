@@ -98,8 +98,9 @@ const MAX_GUIDANCE_CHARS: usize = 2000;
 
 /// The reason code of the wait a stage stops at after the same result in a row.
 pub const REPEATING: &str = "repeating";
-/// Stop the run (at a [`REPEATING`] wait).
-pub const CHOICE_ABORT: &str = "abort";
+/// Stop the run (at a [`REPEATING`] wait): the one end-run option id of every wait, coding's
+/// and debugging's alike, which only the person may pick (`requirements::ENDS_RUN`).
+pub use super::coding::CHOICE_ABORT;
 /// A run a coding run handed its failure to, at any of its waits: end it and send the work back
 /// to coding with a direction (no root cause). The Orchestrator may pick it, as the person may.
 pub const CHOICE_BACK_TO_CODING: &str = "back_to_coding";

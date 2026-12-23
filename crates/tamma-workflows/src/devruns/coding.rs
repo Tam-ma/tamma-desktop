@@ -213,6 +213,9 @@ pub const MAX_NOTES_CHARS: usize = 2_000;
 pub const CHOICE_RETRY: &str = "retry";
 /// Try again with the person's guidance (at a [`super::debug::REPEATING`] wait).
 pub const CHOICE_MORE_INFO: &str = "more_info";
+/// Stop the run: the option id every wait that can end a coding or debugging run uses for it
+/// (`debug::CHOICE_ABORT` is this same constant). Only the person picks it
+/// (`requirements::ENDS_RUN`); `requirements::answer_rule_tests` checks every wait builder.
 pub const CHOICE_ABORT: &str = "abort";
 pub const NEEDS_DEBUG: &str = "needs_debug";
 /// The debug run a hand-off started ended without a confirmed root cause (escalated, halted,

@@ -117,8 +117,8 @@ fn goes_past_a_cap(wait: &ReqWait, choice: &str) -> bool {
         && (choice == coding::CHOICE_RETRY || choice == coding::CHOICE_REPLAN)
 }
 
-/// The choice that stops a coding or debugging run (`coding::CHOICE_ABORT`,
-/// `debug::CHOICE_ABORT`): only the person ends a run.
+/// The choice that stops a coding or debugging run (`coding::CHOICE_ABORT`, which
+/// `debug::CHOICE_ABORT` re-exports): only the person ends a run.
 pub(crate) const ENDS_RUN: &str = crate::devruns::coding::CHOICE_ABORT;
 
 /// What a run waits on from the person.
@@ -478,7 +478,6 @@ mod answer_rule_tests {
                 assert!(!auto_answer_allowed(&w, ENDS_RUN), "{deadline:?} {marked}");
             }
         }
-        assert_eq!(ENDS_RUN, debug::CHOICE_ABORT);
     }
 
     /// Going past the review's round cap is never a non-person's answer, even marked, with or
@@ -502,6 +501,78 @@ mod answer_rule_tests {
                 assert!(auto_answer_allowed(&stuck, coding::CHOICE_RETRY), "{deadline:?} {marked}");
             }
         }
+    }
+
+    /// Every wait builder that offers to end the run offers it as [`ENDS_RUN`], so a new wait
+    /// with another id for "stop" cannot get past the floor. Reads every source file of this
+    /// crate (outside its test modules): each `WaitChoice::new(id, "label")` whose label stops,
+    /// cancels or ends the run must name `CHOICE_ABORT` (one constant, `coding`'s), and every
+    /// label must be a literal this check can read.
+    #[test]
+    fn every_wait_option_that_ends_a_run_is_the_floors_constant() {
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    rust_files(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        /// The call's arguments, up to its closing parenthesis.
+        fn args(rest: &str) -> &str {
+            let (mut depth, mut in_str, mut esc) = (0_i32, false, false);
+            for (i, c) in rest.char_indices() {
+                match c {
+                    _ if esc => esc = false,
+                    '\\' if in_str => esc = true,
+                    '"' => in_str = !in_str,
+                    '(' if !in_str => depth += 1,
+                    ')' if !in_str && depth == 0 => return &rest[..i],
+                    ')' if !in_str => depth -= 1,
+                    _ => {}
+                }
+            }
+            panic!("an unclosed WaitChoice::new(");
+        }
+        let mut files = Vec::new();
+        rust_files(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let (mut builders, mut end_run) = (0, 0);
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            // Up to the file's test module: test-only waits end no real run.
+            let code = text
+                .lines()
+                .take_while(|l| !(l.starts_with("mod ") && l.trim_end().ends_with("tests {")))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for (at, _) in code.match_indices("WaitChoice::new(") {
+                let call = args(&code[at + "WaitChoice::new(".len()..]);
+                let (id, label) = call.split_once(',').expect("WaitChoice::new(id, label)");
+                let label = label
+                    .split('"')
+                    .nth(1)
+                    .unwrap_or_else(|| panic!("{}: a label this check cannot read: {call}", file.display()));
+                builders += 1;
+                let l = label.to_lowercase();
+                if ["stop", "cancel", "abort", "end the run"].iter().any(|w| l.contains(w)) {
+                    end_run += 1;
+                    assert!(
+                        id.trim().ends_with("CHOICE_ABORT"),
+                        "{}: `{label}` ends the run but its id is `{}`, not CHOICE_ABORT",
+                        file.display(),
+                        id.trim()
+                    );
+                }
+            }
+        }
+        assert!(builders > 30, "the scan found the builders: {builders}");
+        assert!(end_run >= 9, "the scan found the end-run options: {end_run}");
+        assert_eq!(ENDS_RUN, debug::CHOICE_ABORT);
     }
 
     /// A wait that marks nothing (the cell's own requirements, debug and coding flows, and
