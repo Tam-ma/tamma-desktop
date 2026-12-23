@@ -130,6 +130,9 @@ pub struct DevChild {
     pub brain_role: Option<String>,
 }
 
+/// How often a cycle's coding child that waits is looked at again.
+const CHILD_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 fn child_stopped() -> WorkflowError {
     WorkflowError::coded(
         tamma_core::ErrorCode::Conflict,
@@ -1324,8 +1327,9 @@ impl Workflows {
     /// A `desktop-coding` child that an issue cycle on Tamma AI spawned: Desktop drives it
     /// here, through the Tamma AI backend, like a coding run of its own (the values the flow
     /// trusts are measured here), from the step the spawn carried to its end. Returns how it
-    /// ended and its final token (the parent's completion proof). A child never waits for a
-    /// person: the cell escalates instead.
+    /// ended and its final token (the parent's completion proof). A child that waits (engine
+    /// 15: a debug hand-off, or a wait the Orchestrator or the person answers) keeps the cycle's
+    /// step waiting until it goes on.
     pub fn devrun_run_child(
         &self,
         child: DevChild,
@@ -1383,6 +1387,20 @@ impl Workflows {
         } else {
             // A spawn retried after this child stopped short goes on from where it is.
             self.recorded_drive(&id, || self.devrun_drive(&id))?;
+            // Engine 15: a child may wait (a debug hand-off, or a wait held for the Orchestrator
+            // or given to the person). The cycle's step waits with it until it is answered and
+            // driven on (the answer drives it), or the cycle stops.
+            while !stopped() {
+                let row = self.read(|c| store::load(c, &id))?;
+                if row.status != status::ACTIVE || row.phase != phase::HUMAN {
+                    break;
+                }
+                std::thread::sleep(CHILD_WAIT_POLL);
+                let row = self.read(|c| store::load(c, &id))?;
+                if row.status == status::ACTIVE && row.phase != phase::HUMAN {
+                    self.recorded_drive(&id, || self.devrun_drive(&id))?;
+                }
+            }
         }
         let row = self.read(|c| store::load(c, &id))?;
         if row.status == status::ACTIVE {

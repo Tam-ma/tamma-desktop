@@ -4059,7 +4059,7 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
         } else {
             self.runtime.block_on(respond)
         };
-        sent.map_err(workflow_error)
+        sent.map(|_| ()).map_err(workflow_error)
     }
 
     fn cancel(&self, run_id: &str) -> tamma_workflows::Result<()> {

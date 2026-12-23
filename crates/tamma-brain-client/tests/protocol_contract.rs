@@ -12,9 +12,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tamma_brain_client::driver::{format_escalation_message, PendingHuman};
 use tamma_brain_client::protocol::{
-    is_valid_receipt_result, ActiveRun, AwaitHumanDirective, Decision, ErrorCode,
-    EscalationDirective, ExactCall, RespondRequest, RunContext, StartRunRequest, StartRunResponse,
-    StepDirective, StepReceipt, WorkflowCatalogResponse,
+    is_valid_receipt_result, ActiveRun, ActiveWait, AnsweredBy, AwaitHumanDirective, Decision,
+    ErrorCode, EscalationDirective, ExactCall, RespondRequest, RunContext, StartRunRequest,
+    StartRunResponse, StepDirective, StepReceipt, WorkflowCatalogResponse,
 };
 
 const CONTRACT_JSON: &str = include_str!("fixtures/brain-protocol-contract.v1.json");
@@ -522,4 +522,72 @@ fn full_catalog_and_cell_start_response_match_contract() {
     let step: StepDirective =
         serde_json::from_value(projected.clone()).expect("parse projected cell start step");
     assert_eq!(serde_json::to_value(&step).unwrap(), projected);
+}
+
+/// Engine 15's contract, copied verbatim from `Tam-ma/tamma-brain` commit
+/// `a475184aa02ed0fa27f3eac7de01e5d90746ea0a` (tamma-brain #107),
+/// `schemas/contract/brain-protocol-contract.v1.json`. The main pin above stays on its own
+/// commit until engine 13 lands. The copy is checked against the sha256 of that commit's file,
+/// so it cannot drift. Delete it when the main pin moves to that commit or later.
+const ENGINE_15_CONTRACT_JSON: &str =
+    include_str!("fixtures/brain-protocol-contract.v1.a475184.json");
+const ENGINE_15_CONTRACT_SHA256: &str =
+    "41ee54d42b515a72b515fe67e4323bb3316a89f358a901a7a509d6a651629635";
+
+/// Engine 15: an option the flow lets the Orchestrator pick says `orchestrator: true`; every
+/// other option leaves it out (person-only). The flag reaches the local wait from a step's wait
+/// and from `/v1/workflows/active`, and the Orchestrator's answer names its option as a person's
+/// does, with `answered_by: auto`.
+#[test]
+fn an_orchestrator_flag_on_a_wait_option_round_trips_and_marks_only_that_option() {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(ENGINE_15_CONTRACT_JSON.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, ENGINE_15_CONTRACT_SHA256, "the a475184 copy changed");
+    let contract: Value = serde_json::from_str(ENGINE_15_CONTRACT_JSON).unwrap();
+    let raw = contract["waits"]["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| {
+            w["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o.get("orchestrator").is_some())
+        })
+        .expect("an engine 15 wait with a flagged option")
+        .clone();
+    let mut projected = raw.clone();
+    projected["step_seq"] = json!(1);
+    let wait: AwaitHumanDirective = serde_json::from_value(projected.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&wait).unwrap(), projected);
+    let flagged: Vec<&str> = wait
+        .options
+        .iter()
+        .filter(|o| o.orchestrator)
+        .map(|o| o.id.as_str())
+        .collect();
+    assert_eq!(flagged, ["try_again"]);
+    let pending = PendingHuman::from_directive("run-sample", wait);
+    assert_eq!(pending.orchestrator_options(), ["try_again"]);
+
+    // The same wait on an active run.
+    let active: ActiveWait = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&active).unwrap(), raw);
+    assert!(active
+        .options
+        .iter()
+        .any(|o| o.id == "try_again" && o.orchestrator));
+    assert!(active
+        .options
+        .iter()
+        .any(|o| o.id == "stop" && !o.orchestrator));
+
+    let mut answer = contract["waits"]["answer_by_orchestrator"].clone();
+    answer["run_token"] = json!("v1.sample-token");
+    let parsed: RespondRequest = serde_json::from_value(answer.clone()).unwrap();
+    assert_eq!(parsed.answered_by, Some(AnsweredBy::Auto));
+    assert_eq!(parsed.choice.as_deref(), Some("try_again"));
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), answer);
 }

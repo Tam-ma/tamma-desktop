@@ -986,7 +986,6 @@ fn route(
     claims: &DpopClaims,
     register_key: Option<VerifyingKey>,
 ) -> (u16, Value) {
-    let mut st = st;
     let body = body.clone();
     match req.path.as_str() {
         "/v1/devices/register" | "/v1/lite/devices/register" => {
@@ -1024,33 +1023,29 @@ fn route(
                 .headers
                 .get(PROTOCOL_VERSION_HEADER)
                 .is_some_and(|v| v == PROTOCOL_VERSION_V2);
-            start(ctx, &mut st, &body, asked_v2)
+            start(ctx, st, &body, asked_v2)
         }
-        "/v1/workflows/next-step" if req_run_of(&st, &body).is_some() => {
-            requirements_next(ctx, &mut st, &body)
+        "/v1/workflows/next-step" if req_run_of(st, &body).is_some() => {
+            requirements_next(ctx, st, &body)
         }
-        "/v1/workflows/respond" if req_run_of(&st, &body).is_some() => {
-            requirements_respond(ctx, &mut st, &body)
+        "/v1/workflows/respond" if req_run_of(st, &body).is_some() => {
+            requirements_respond(ctx, st, &body)
         }
-        "/v1/workflows/next-step" if dev_run_of(&st, &body).is_some() => {
-            dev_next(ctx, &mut st, &body)
+        "/v1/workflows/next-step" if dev_run_of(st, &body).is_some() => dev_next(ctx, st, &body),
+        "/v1/workflows/respond" if dev_run_of(st, &body).is_some() => dev_respond(ctx, st, &body),
+        "/v1/workflows/cancel" if dev_cancel_target(st, &body).is_some() => {
+            let id = dev_cancel_target(st, &body).unwrap_or_default();
+            dev_cancel(st, &id)
         }
-        "/v1/workflows/respond" if dev_run_of(&st, &body).is_some() => {
-            dev_respond(ctx, &mut st, &body)
+        "/v1/workflows/cancel" if cycle_run_of(st, &body).is_some() => {
+            let id = cycle_run_of(st, &body).unwrap_or_default();
+            cycle_cancel(st, &id)
         }
-        "/v1/workflows/cancel" if dev_cancel_target(&st, &body).is_some() => {
-            let id = dev_cancel_target(&st, &body).unwrap_or_default();
-            dev_cancel(&mut st, &id)
-        }
-        "/v1/workflows/cancel" if cycle_run_of(&st, &body).is_some() => {
-            let id = cycle_run_of(&st, &body).unwrap_or_default();
-            cycle_cancel(&mut st, &id)
-        }
-        "/v1/workflows/next-step" => next_step(ctx, &mut st, &body),
-        "/v1/workflows/respond" => respond(ctx, &mut st, &body),
-        "/v1/workflows/active" => requirements_active(&st, &body),
-        "/v1/workflows/cancel" => requirements_cancel(&mut st, &body),
-        "/v1/workflows/events" => run_events(&mut st, &body),
+        "/v1/workflows/next-step" => next_step(ctx, st, &body),
+        "/v1/workflows/respond" => respond(ctx, st, &body),
+        "/v1/workflows/active" => requirements_active(st, &body),
+        "/v1/workflows/cancel" => requirements_cancel(st, &body),
+        "/v1/workflows/events" => run_events(st, &body),
         "/v1/workflows/evaluate" => {
             // Mirrors `BrainCellBridgeService.EvaluateAsync`: any kind other than `ambiguity`
             // requires a receipt before the cell looks up the instance.

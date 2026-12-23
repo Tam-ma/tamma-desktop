@@ -1,0 +1,2257 @@
+{
+  "format": "tamma.brain-protocol-contract.v1",
+  "description": "Shared contract fixture: what an Elsa cell may send the gateway and the gateway passes to the client unchanged. Every example is made up. The gateway, Elsa and Desktop each read this file and check that every value round-trips exactly; a field one side drops fails its CI. Receipts go client -> gateway -> cell; waits go cell -> gateway -> client and the answer back. Every enum value a cell can send appears at least once. A for_each step's receipt sends an empty items list as [], never leaves it out. Tamma #803 (engine 9): a step's brief_fill and after_calls, a tracker_action's params, a receipt's calls and reason_code, a wait's question_fill, questions_from and reads_stages, a respond with reason_code instead of choice, and not_delivered with body.reason_code undo_failed only when the undo after a refusal failed (without one there is no body). Templates go out unfilled; only the client fills them. Tamma #805 (engine 10): a review_vote step's seats (1 to 6 different canonical roles) and pass (majority or all), a receipt's votes {approved, rejected, undecided} sent with result, the start capability seats, and complete's body.next_flow {workflow_id, version}: a flow the client may offer next, which the cell never starts. Tamma #806 (engine 11): a sub_flow stage with for_each starts one child flow per target (at most 8): the spawn body's for_each (mode sequential or parallel, on_error stop or continue; a step's for_each stays sequential and stop) and output (local only), each child's and child_states entry's target (target-0 up; a sequential round names one, a round that starts again only those left, such as target-1 and target-4), child_states state ended (only there; a child at a step is running), the cell's index and count inputs when the child declares them, count_targets on a step or on the ordinary child flow that makes the list (never on a flow per target) with targets in that step's or that child's fan-in receipt (0 to 1000000), the fan-in receipt's items with one per child of the answer and reason merge_conflict only for a child that completed, the start capability for_each_flows, the failure reason too_many_items, and the cell's 409 codes, which reach the client with status 409. The Full gateway's workflow catalog (GET /v1/workflows/catalog, tier full) asks the cell a start would go to (POST /internal/brain/v1/workflows/catalog, signed as every internal call, with the start's caller, protocol_version and capabilities); a cell that answers 404 lists nothing. A cell's start answer may say delivers_changes, which reaches the client's start answer; left out, the client's is left out too. Tamma engine 13: a step's prompt {parts}, on the step body next to stage_id and brief and left out when the stage names none, holds 1 to 8 parts in their final order, each with source role (with role), action (with role and action) or step (with neither) and a text with {{name}} placeholders unfilled; names are 1 to 64 of a-z, 0-9, - and _, each text 1 to 65536 bytes of UTF-8 (never empty) and all together at most 131072; the cell and the gateway pass the parts on unchanged, never reordered, filled or trimmed, and brief stays as it is. A failed receipt's reason_code prompt.template_invalid says the client could not use the prompt, and the start capability stage_prompts says the client runs prompts. Tamma engine 14: a tracker_action's param may be {\"from\": \"stage.field\"} instead of a literal or a fill: the list at that field of an earlier stage's reply, which only the client has and the cell never sees; the stage is a stage id (it may hold dots, split at the last one) the step reads, and the field a result name. The gateway passes it on unchanged and refuses any other key next to from, a from that is not such a text, and a from inside a list. The start capability data_calls says the client makes such calls; it reaches the cell on a start and on the catalog request. Tamma engine 15: a wait's option may say orchestrator true: the Orchestrator may pick it with answered_by auto. It is left out when false, and left out means only the person may pick it; it is always a JSON boolean. The gateway passes it on unchanged, on the wait, on /v1/workflows/active and on a replayed answer, and forwards an answered_by auto answer to the cell, which decides: an option without the flag gets the cell's 400 approval_requires_user, which reaches the client unchanged.",
+  "exact_calls": [
+    {
+      "type": "provider_turn",
+      "role": "implementer",
+      "tier": "balanced",
+      "allowed_tools": [
+        "read",
+        "edit"
+      ],
+      "max_turns": 40,
+      "timeout_ms": 600000,
+      "skill": "sample-skill"
+    },
+    {
+      "type": "provider_turn",
+      "role": "planner",
+      "tier": "fast",
+      "allowed_tools": []
+    },
+    {
+      "type": "verify_gate",
+      "gate_id": "sample-gate",
+      "required_checks": [
+        "tests",
+        "lint"
+      ],
+      "checks": [
+        {
+          "check_id": "tests",
+          "source": "confirmed",
+          "required": true,
+          "timeout_ms": 900000
+        },
+        {
+          "check_id": "lint",
+          "source": "manifest_discovered",
+          "required": true
+        },
+        {
+          "check_id": "docs",
+          "source": "declared",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "verify_gate",
+      "gate_id": "plain-gate",
+      "required_checks": []
+    },
+    {
+      "type": "git_action",
+      "action_key": "open_pull_request",
+      "base_ref": "main",
+      "allow_detached": false
+    },
+    {
+      "type": "git_action",
+      "action_key": "commit"
+    },
+    {
+      "type": "mcp_tool",
+      "server": "sample-server",
+      "tool": "sample_tool",
+      "args_schema_ref": "sample-args.v1"
+    },
+    {
+      "type": "file_issue",
+      "kind": "tech-debt",
+      "title": "Sample: tidy the widget loader",
+      "body": "Found during review.\n\n- the loader reads the file twice",
+      "labels": [
+        "tech-debt",
+        "sample"
+      ],
+      "doc_location_hint": "docs/KNOWN-ISSUES.md",
+      "code_comment": {
+        "prefix": "TODO(tech-debt)",
+        "sites": [
+          "src/widget.rs:42"
+        ]
+      },
+      "when": "backlog",
+      "finding_ids": [
+        "f-1",
+        "f-2"
+      ]
+    },
+    {
+      "type": "project_probe",
+      "probes": [
+        "git_status",
+        "git_remote",
+        "project_type",
+        "agent_instructions",
+        "check_discovery",
+        "hygiene_scan"
+      ]
+    },
+    {
+      "type": "hygiene_action",
+      "action": "scan"
+    },
+    {
+      "type": "hygiene_action",
+      "action": "propose"
+    },
+    {
+      "type": "hygiene_action",
+      "action": "apply"
+    },
+    {
+      "type": "done_facts",
+      "checks": [
+        "tests",
+        "lint"
+      ]
+    },
+    {
+      "type": "tracker_action",
+      "action": "close_issue"
+    },
+    {
+      "type": "tracker_action",
+      "action": "labels.write",
+      "params": {
+        "labels": [
+          "tamma:docs",
+          {
+            "fill": "{input.label}"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tracker_action",
+      "action": "file_issue",
+      "params": {
+        "title": "Sample known issue",
+        "body": "First line of a made-up issue.\n\nSteps:\n1. Open the sample.\n2. See the made-up error.",
+        "labels": [
+          "known-issue"
+        ]
+      }
+    }
+  ],
+  "steps": [
+    {
+      "stage_id": "build",
+      "role": "implementer",
+      "recommended_tier": "balanced",
+      "brief": "Build the sample widget.",
+      "brief_fill": {
+        "fill": "Build the sample widget in {plan.files} files for {input.size}."
+      },
+      "acceptance_checks": [
+        "widget builds"
+      ],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "implementer",
+          "tier": "balanced",
+          "allowed_tools": [
+            "read",
+            "edit"
+          ],
+          "skill": "sample-skill"
+        },
+        {
+          "type": "tracker_action",
+          "action": "close_issue"
+        }
+      ],
+      "max_retries": 2,
+      "output_schema": "review_vote",
+      "review_vote": true,
+      "labels": [
+        "sample"
+      ],
+      "reads_stages": [
+        "outline",
+        "look"
+      ],
+      "step_kind": "provider_turn",
+      "narration": {
+        "label": "Building",
+        "message": "Building the sample widget.",
+        "why": "The plan was approved.",
+        "importance": "important"
+      },
+      "timeout_ms": 1200000,
+      "poll_interval_ms": 5000,
+      "retry_policy": {
+        "max_retries": 3,
+        "backoff_base_ms": 1000,
+        "backoff_max_ms": 30000,
+        "max_turn_resumes": 2
+      },
+      "approval_policy": {
+        "mode": "always_ask",
+        "action_id": "sample-action",
+        "action_level": 2
+      },
+      "for_each": {
+        "from_stage": "find",
+        "max": 10,
+        "mode": "sequential",
+        "on_error": "stop"
+      },
+      "output": {
+        "report": {
+          "verdict": {
+            "enum": [
+              "good",
+              "poor"
+            ]
+          },
+          "met": {
+            "count": true
+          },
+          "total": {
+            "count": true
+          },
+          "tested": {
+            "bool": true
+          },
+          "digest": {
+            "sha256": true
+          }
+        },
+        "result_from": "verdict",
+        "rules": [
+          {
+            "if": {
+              "ne": [
+                "met",
+                "total"
+              ]
+            },
+            "result": "poor"
+          },
+          {
+            "if": {
+              "gt": [
+                "met",
+                3
+              ]
+            },
+            "result": "good"
+          },
+          {
+            "if": {
+              "is": [
+                "tested",
+                false
+              ]
+            },
+            "result": "failed"
+          },
+          {
+            "if": {
+              "in": [
+                "verdict",
+                [
+                  "poor"
+                ]
+              ]
+            },
+            "result": "poor"
+          }
+        ],
+        "local": {
+          "summary": {
+            "max_items": 5,
+            "max_chars": 2000
+          },
+          "sections": [
+            "intro",
+            "plan"
+          ],
+          "documents": [
+            "plan"
+          ]
+        }
+      },
+      "hash": {
+        "match": "draft",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "stage_id": "plain",
+      "role": "planner",
+      "recommended_tier": "fast",
+      "brief": "A step with no optional fields.",
+      "acceptance_checks": [],
+      "exact_calls": [],
+      "max_retries": 0
+    },
+    {
+      "stage_id": "narrated",
+      "role": "planner",
+      "recommended_tier": "fast",
+      "brief": "Narration with the default importance and auto approval.",
+      "acceptance_checks": [],
+      "exact_calls": [],
+      "max_retries": 0,
+      "step_kind": "compose_instructions",
+      "narration": {
+        "label": "Planning",
+        "message": "Writing the plan.",
+        "importance": "normal"
+      },
+      "approval_policy": {
+        "mode": "auto"
+      }
+    },
+    {
+      "stage_id": "kind-provider-turn",
+      "role": "orchestrator",
+      "recommended_tier": "balanced",
+      "brief": "Sample step of kind provider_turn.",
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "tech_writer",
+          "tier": "fast",
+          "allowed_tools": []
+        }
+      ],
+      "max_retries": 0,
+      "step_kind": "provider_turn",
+      "narration": {
+        "label": "Sample",
+        "message": "Sample narration.",
+        "importance": "normal"
+      },
+      "approval_policy": {
+        "mode": "auto"
+      }
+    },
+    {
+      "stage_id": "kind-verify-gate",
+      "role": "product_owner",
+      "recommended_tier": "frontier",
+      "brief": "Sample step of kind verify_gate.",
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "ux_designer",
+          "tier": "balanced",
+          "allowed_tools": []
+        }
+      ],
+      "max_retries": 0,
+      "step_kind": "verify_gate",
+      "narration": {
+        "label": "Sample",
+        "message": "Sample narration.",
+        "importance": "important"
+      },
+      "approval_policy": {
+        "mode": "always_ask"
+      }
+    },
+    {
+      "stage_id": "kind-git-action",
+      "role": "developer",
+      "recommended_tier": "fast",
+      "brief": "Sample step of kind git_action.",
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "researcher",
+          "tier": "frontier",
+          "allowed_tools": []
+        }
+      ],
+      "max_retries": 0,
+      "step_kind": "git_action",
+      "narration": {
+        "label": "Sample",
+        "message": "Sample narration.",
+        "importance": "critical"
+      },
+      "approval_policy": {
+        "mode": "auto"
+      }
+    },
+    {
+      "stage_id": "kind-mcp-tool",
+      "role": "devops",
+      "recommended_tier": "balanced",
+      "brief": "Sample step of kind mcp_tool.",
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "dba",
+          "tier": "fast",
+          "allowed_tools": []
+        }
+      ],
+      "max_retries": 0,
+      "step_kind": "mcp_tool",
+      "narration": {
+        "label": "Sample",
+        "message": "Sample narration.",
+        "importance": "normal"
+      },
+      "approval_policy": {
+        "mode": "always_ask"
+      }
+    },
+    {
+      "stage_id": "kind-project-probe",
+      "role": "sre",
+      "recommended_tier": "frontier",
+      "brief": "Sample step of kind project_probe.",
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "scrum_master",
+          "tier": "balanced",
+          "allowed_tools": []
+        }
+      ],
+      "max_retries": 0,
+      "step_kind": "project_probe",
+      "narration": {
+        "label": "Sample",
+        "message": "Sample narration.",
+        "importance": "important"
+      },
+      "approval_policy": {
+        "mode": "auto"
+      }
+    },
+    {
+      "stage_id": "kind-hygiene-action",
+      "role": "tester",
+      "recommended_tier": "fast",
+      "brief": "Sample step of kind hygiene_action.",
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "support",
+          "tier": "frontier",
+          "allowed_tools": []
+        }
+      ],
+      "max_retries": 0,
+      "step_kind": "hygiene_action",
+      "narration": {
+        "label": "Sample",
+        "message": "Sample narration.",
+        "importance": "critical"
+      },
+      "approval_policy": {
+        "mode": "always_ask"
+      }
+    },
+    {
+      "stage_id": "kind-done-facts",
+      "role": "architect",
+      "recommended_tier": "balanced",
+      "brief": "Sample step of kind done_facts.",
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "planner",
+          "tier": "fast",
+          "allowed_tools": []
+        }
+      ],
+      "max_retries": 0,
+      "step_kind": "done_facts",
+      "narration": {
+        "label": "Sample",
+        "message": "Sample narration.",
+        "importance": "normal"
+      },
+      "approval_policy": {
+        "mode": "auto"
+      }
+    },
+    {
+      "stage_id": "kind-tracker-action",
+      "role": "reviewer",
+      "recommended_tier": "frontier",
+      "brief": "Sample step of kind tracker_action.",
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "implementer",
+          "tier": "balanced",
+          "allowed_tools": []
+        }
+      ],
+      "max_retries": 0,
+      "step_kind": "tracker_action",
+      "narration": {
+        "label": "Sample",
+        "message": "Sample narration.",
+        "importance": "important"
+      },
+      "approval_policy": {
+        "mode": "always_ask"
+      }
+    },
+    {
+      "stage_id": "kind-compose-instructions",
+      "role": "pentester",
+      "recommended_tier": "fast",
+      "brief": "Sample step of kind compose_instructions.",
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "repairer",
+          "tier": "frontier",
+          "allowed_tools": []
+        }
+      ],
+      "max_retries": 0,
+      "step_kind": "compose_instructions",
+      "narration": {
+        "label": "Sample",
+        "message": "Sample narration.",
+        "importance": "critical"
+      },
+      "approval_policy": {
+        "mode": "auto"
+      }
+    },
+    {
+      "stage_id": "draft",
+      "role": "planner",
+      "recommended_tier": "fast",
+      "brief": "A step with no optional fields.",
+      "acceptance_checks": [],
+      "exact_calls": [],
+      "max_retries": 0,
+      "hash": {
+        "lock": "draft"
+      }
+    },
+    {
+      "stage_id": "ship",
+      "role": "implementer",
+      "recommended_tier": "balanced",
+      "brief": "Ship the sample widget.",
+      "brief_fill": {
+        "fill": "Ship the sample widget in {plan.files} files."
+      },
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "implementer",
+          "tier": "balanced",
+          "allowed_tools": [
+            "read",
+            "edit"
+          ]
+        },
+        {
+          "type": "git_action",
+          "action_key": "commit"
+        },
+        {
+          "type": "tracker_action",
+          "action": "labels.write",
+          "params": {
+            "labels": [
+              "tamma:docs",
+              {
+                "fill": "{input.label}"
+              }
+            ]
+          }
+        }
+      ],
+      "max_retries": 0,
+      "reads_stages": [
+        "plan"
+      ],
+      "after_calls": 2
+    },
+    {
+      "stage_id": "review_trio",
+      "role": "reviewer",
+      "recommended_tier": "balanced",
+      "brief": "Review the sample widget.",
+      "acceptance_checks": [],
+      "exact_calls": [],
+      "max_retries": 0,
+      "review_vote": true,
+      "seats": [
+        "reviewer",
+        "tester",
+        "architect"
+      ],
+      "pass": "majority"
+    },
+    {
+      "stage_id": "panel",
+      "role": "reviewer",
+      "recommended_tier": "balanced",
+      "brief": "Review the sample widget as a panel.",
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "reviewer",
+          "tier": "balanced",
+          "allowed_tools": [
+            "read"
+          ]
+        }
+      ],
+      "max_retries": 1,
+      "output_schema": "review_vote",
+      "review_vote": true,
+      "seats": [
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "dba",
+        "support"
+      ],
+      "pass": "all"
+    },
+    {
+      "stage_id": "find",
+      "role": "planner",
+      "recommended_tier": "fast",
+      "brief": "List the sample parts.",
+      "acceptance_checks": [],
+      "exact_calls": [],
+      "max_retries": 0,
+      "count_targets": true
+    },
+    {
+      "stage_id": "threat-model",
+      "role": "architect",
+      "recommended_tier": "balanced",
+      "brief": "Model the threats to the sample change.",
+      "acceptance_checks": [],
+      "exact_calls": [],
+      "max_retries": 0,
+      "prompt": {
+        "parts": [
+          {
+            "source": "role",
+            "role": "security",
+            "text": "You review sample changes for security."
+          },
+          {
+            "source": "action",
+            "role": "security",
+            "action": "threat-model",
+            "text": "List the threats to {{component}} and how each is met."
+          },
+          {
+            "source": "step",
+            "text": "Model the threats to the sample change."
+          }
+        ]
+      }
+    },
+    {
+      "stage_id": "file_issues",
+      "role": "implementer",
+      "recommended_tier": "balanced",
+      "brief": "File the drafted sample issues.",
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "implementer",
+          "tier": "balanced",
+          "allowed_tools": [
+            "read"
+          ]
+        },
+        {
+          "type": "tracker_action",
+          "action": "tracker.issue.create",
+          "params": {
+            "items": {
+              "from": "draft_issues.issues"
+            }
+          }
+        }
+      ],
+      "max_retries": 0,
+      "reads_stages": [
+        "draft_issues"
+      ],
+      "after_calls": 1
+    }
+  ],
+  "escalations": [
+    {
+      "stage_id": "deliver",
+      "reason_code": "failed_and_undone",
+      "message": "The change failed and was undone."
+    },
+    {
+      "stage_id": "deliver",
+      "reason_code": "undo_failed",
+      "message": "The change failed and could not be undone."
+    },
+    {
+      "stage_id": "tidy",
+      "reason_code": "targets_failed",
+      "message": "Stage 'tidy' did not finish all its targets: 1 succeeded, 1 failed, 0 skipped, 0 unknown."
+    },
+    {
+      "stage_id": "tidy",
+      "reason_code": "targets_unknown",
+      "message": "Stage 'tidy' did not finish all its targets: 1 succeeded, 0 failed, 0 skipped, 1 unknown."
+    },
+    {
+      "stage_id": "tidy",
+      "reason_code": "items_missing",
+      "message": "Stage 'tidy' did not report its targets."
+    },
+    {
+      "stage_id": "tidy",
+      "reason_code": "no_targets",
+      "message": "Stage 'tidy' did not finish all its targets: 0 succeeded, 0 failed, 0 skipped, 0 unknown."
+    },
+    {
+      "stage_id": "tidy",
+      "reason_code": "plan_changed",
+      "message": "Stage 'tidy' reported another number of targets than before for the same list."
+    },
+    {
+      "stage_id": "build",
+      "reason_code": "calls_missing",
+      "message": "Stage 'build' did not report its calls."
+    },
+    {
+      "stage_id": "build",
+      "reason_code": "calls_incomplete",
+      "message": "Stage 'build' did not finish all its calls."
+    },
+    {
+      "stage_id": "panel",
+      "reason_code": "votes_invalid",
+      "message": "Stage 'panel' failed proof validation (votes_invalid)."
+    },
+    {
+      "stage_id": "each_part",
+      "reason_code": "too_many_items",
+      "message": "Stage 'each_part' started no flow: the number of targets is missing, zero or above its max."
+    }
+  ],
+  "unknown_exact_call": {
+    "call": {
+      "type": "sample_future_call",
+      "anything": 1
+    },
+    "error_code": "CELL.UNKNOWN_CALL_TYPE"
+  },
+  "receipts": [
+    {
+      "status": "succeeded",
+      "documents": [
+        {
+          "kind": "plan",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "byte_len": 1200,
+          "summary": "Sample plan."
+        }
+      ],
+      "tests_passed": true,
+      "lint_passed": true,
+      "review_approved": false,
+      "notes": "sample note",
+      "action_outcome": "done",
+      "action_key": "push",
+      "changed": true,
+      "coding": {
+        "checks": [
+          {
+            "id": "acceptance",
+            "status": "done",
+            "evidence": "sha256:abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "tests_written": 2
+      },
+      "review_issues": [
+        {
+          "id": "r-1",
+          "severity": "major",
+          "category": "sample"
+        }
+      ],
+      "acceptance": {
+        "criteria": 3,
+        "met": 2,
+        "unmet": 1,
+        "untested": 0
+      },
+      "executed_role": "reviewer",
+      "result": "needs_changes"
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "result": "timed-out_2"
+    },
+    {
+      "status": "succeeded",
+      "documents": []
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "child_summaries": [
+        {
+          "child_run_id": "child-run-1",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof",
+          "summary_id": "sum-1"
+        }
+      ]
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "items": [
+        {
+          "id": "target-0",
+          "status": "succeeded"
+        },
+        {
+          "id": "target-1",
+          "status": "failed",
+          "reason_code": "failed"
+        },
+        {
+          "id": "target-2",
+          "status": "skipped",
+          "reason_code": "skipped_after_failure"
+        },
+        {
+          "id": "target-3",
+          "status": "unknown",
+          "reason_code": "approval_denied"
+        },
+        {
+          "id": "target-4",
+          "status": "failed",
+          "reason_code": "plan_changed"
+        },
+        {
+          "id": "target-5",
+          "status": "skipped",
+          "reason_code": "missing_stage_output"
+        },
+        {
+          "id": "target-6",
+          "status": "unknown",
+          "reason_code": "truncated_stage_output"
+        },
+        {
+          "id": "target-7",
+          "status": "failed",
+          "reason_code": "cancelled"
+        },
+        {
+          "id": "target-8",
+          "status": "skipped",
+          "reason_code": "interrupted"
+        },
+        {
+          "id": "target-9",
+          "status": "unknown",
+          "reason_code": "timed_out"
+        },
+        {
+          "id": "target-10",
+          "status": "failed",
+          "reason_code": "unreachable"
+        },
+        {
+          "id": "target-11",
+          "status": "skipped",
+          "reason_code": "governance_denied"
+        },
+        {
+          "id": "target-12",
+          "status": "unknown",
+          "reason_code": "unknown_state"
+        },
+        {
+          "id": "target-13",
+          "status": "failed",
+          "reason_code": "too_many_items"
+        }
+      ]
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "items": []
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "result": "poor",
+      "report": {
+        "verdict": "poor",
+        "met": 2,
+        "total": 3,
+        "tested": true,
+        "digest": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+      },
+      "hashes": {
+        "draft": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "calls": [
+        {
+          "id": "call-0",
+          "status": "done"
+        },
+        {
+          "id": "call-1",
+          "status": "done"
+        }
+      ]
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "calls": [
+        {
+          "id": "call-0",
+          "status": "done"
+        },
+        {
+          "id": "call-1",
+          "status": "needs_approval"
+        },
+        {
+          "id": "call-2",
+          "status": "skipped"
+        },
+        {
+          "id": "call-3",
+          "status": "skipped"
+        }
+      ]
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "calls": [
+        {
+          "id": "call-0",
+          "status": "denied"
+        },
+        {
+          "id": "call-1",
+          "status": "skipped"
+        }
+      ]
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "calls": [
+        {
+          "id": "call-0",
+          "status": "failed"
+        },
+        {
+          "id": "call-1",
+          "status": "unknown"
+        }
+      ]
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "reason_code": "fill_too_long"
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "reason_code": "missing_stage_output"
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "result": "approved",
+      "votes": {
+        "approved": 2,
+        "rejected": 1,
+        "undecided": 0
+      }
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "result": "rejected",
+      "votes": {
+        "approved": 0,
+        "rejected": 0,
+        "undecided": 0
+      }
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "targets": 3
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "child_summaries": [
+        {
+          "child_run_id": "child-run-part-0",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof-part-0"
+        },
+        {
+          "child_run_id": "child-run-part-1",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof-part-1"
+        },
+        {
+          "child_run_id": "child-run-part-2",
+          "outcome": "halted",
+          "completion_proof": "v1.sample-proof-part-2"
+        }
+      ],
+      "items": [
+        {
+          "id": "target-0",
+          "status": "succeeded"
+        },
+        {
+          "id": "target-1",
+          "status": "failed",
+          "reason_code": "merge_conflict"
+        },
+        {
+          "id": "target-2",
+          "status": "unknown",
+          "reason_code": "interrupted"
+        }
+      ]
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "child_summaries": [
+        {
+          "child_run_id": "child-run-list-1",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof-list"
+        }
+      ],
+      "targets": 2
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "child_summaries": [
+        {
+          "child_run_id": "child-run-again-1",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof-1"
+        },
+        {
+          "child_run_id": "child-run-again-4",
+          "outcome": "escalated",
+          "completion_proof": "v1.sample-proof-4"
+        }
+      ],
+      "items": [
+        {
+          "id": "target-1",
+          "status": "succeeded"
+        },
+        {
+          "id": "target-4",
+          "status": "failed",
+          "reason_code": "failed"
+        }
+      ]
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "child_summaries": [
+        {
+          "child_run_id": "child-run-part-3",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof-part-3"
+        }
+      ],
+      "items": [
+        {
+          "id": "target-3",
+          "status": "failed",
+          "reason_code": "merge_conflict"
+        }
+      ]
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "reason_code": "prompt.template_invalid"
+    }
+  ],
+  "malformed_receipt_results": [
+    "",
+    "Needs",
+    "1st",
+    "has space",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "x.y"
+  ],
+  "waits": {
+    "await_human": {
+      "wait_id": "wait-sample-1",
+      "stage_id": "choose",
+      "kind": "plan_decision",
+      "reason_code": "sample_choice",
+      "question": "Which way should the sample go?",
+      "options": [
+        {
+          "id": "keep_going",
+          "label": "Keep going"
+        },
+        {
+          "id": "option-a",
+          "label": "Option A"
+        },
+        {
+          "id": "option-b",
+          "label": "Option B"
+        },
+        {
+          "id": "split_it",
+          "label": "Split it into two smaller changes first"
+        },
+        {
+          "id": "ask-later",
+          "label": "Ask me later"
+        },
+        {
+          "id": "stop",
+          "label": "Stop here"
+        }
+      ],
+      "expires_at_ms": 1800000000000
+    },
+    "answer": {
+      "wait_id": "wait-sample-1",
+      "choice": "option-a",
+      "answered_by": "user"
+    },
+    "answer_without_answered_by": {
+      "wait_id": "wait-sample-1",
+      "choice": "keep_going"
+    },
+    "kinds": [
+      {
+        "wait_id": "wait-question",
+        "stage_id": "sample",
+        "kind": "question",
+        "question": "Sample question?",
+        "options": [
+          {
+            "id": "go",
+            "label": "Go"
+          }
+        ]
+      },
+      {
+        "wait_id": "wait-plan-decision",
+        "stage_id": "sample",
+        "kind": "plan_decision",
+        "question": "Sample question?",
+        "options": [
+          {
+            "id": "go",
+            "label": "Go"
+          }
+        ]
+      },
+      {
+        "wait_id": "wait-action-approval",
+        "stage_id": "sample",
+        "kind": "action_approval",
+        "question": "Sample question?",
+        "options": [
+          {
+            "id": "go",
+            "label": "Go"
+          }
+        ]
+      },
+      {
+        "wait_id": "wait-escalation",
+        "stage_id": "sample",
+        "kind": "escalation",
+        "question": "Sample question?",
+        "options": [
+          {
+            "id": "go",
+            "label": "Go"
+          }
+        ]
+      },
+      {
+        "wait_id": "wait-bound",
+        "stage_id": "confirm",
+        "kind": "plan_decision",
+        "question": "Go ahead with the draft?",
+        "options": [
+          {
+            "id": "yes",
+            "label": "Go ahead"
+          },
+          {
+            "id": "edit",
+            "label": "Change it"
+          }
+        ],
+        "expires_at_ms": 0,
+        "binds": {
+          "name": "draft",
+          "sha256": "abababababababababababababababababababababababababababababababab"
+        }
+      },
+      {
+        "wait_id": "wait-filled",
+        "stage_id": "ask_tidy",
+        "kind": "plan_decision",
+        "question": "Tidy the files?",
+        "question_fill": {
+          "fill": "Tidy {plan.files} files?"
+        },
+        "questions_from": {
+          "stage": "plan",
+          "field": "questions",
+          "dedupe": true
+        },
+        "reads_stages": [
+          "plan"
+        ],
+        "options": [
+          {
+            "id": "yes",
+            "label": "Tidy them"
+          },
+          {
+            "id": "no",
+            "label": "Leave them"
+          }
+        ],
+        "answer_stays_local": true
+      },
+      {
+        "wait_id": "wait-orchestrator",
+        "stage_id": "check",
+        "kind": "escalation",
+        "reason_code": "sample_check_failed",
+        "question": "The sample check failed. Try it again?",
+        "options": [
+          {
+            "id": "try_again",
+            "label": "Try again",
+            "orchestrator": true
+          },
+          {
+            "id": "stop",
+            "label": "Stop here"
+          }
+        ],
+        "expires_at_ms": 0
+      }
+    ],
+    "answer_not_shown": {
+      "wait_id": "wait-filled",
+      "reason_code": "missing_stage_output",
+      "answered_by": "auto"
+    },
+    "answer_by_orchestrator": {
+      "wait_id": "wait-orchestrator",
+      "choice": "try_again",
+      "answered_by": "auto"
+    }
+  },
+  "decisions": [
+    {
+      "kind": "execute",
+      "body": {
+        "stage_id": "plain",
+        "role": "planner",
+        "recommended_tier": "fast",
+        "brief": "A step with no optional fields.",
+        "acceptance_checks": [],
+        "exact_calls": [],
+        "max_retries": 0
+      }
+    },
+    {
+      "kind": "complete",
+      "body": {
+        "stage_id": "done",
+        "document": {
+          "kind": "plan",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "byte_len": 100,
+          "summary": "Sample plan."
+        },
+        "assumed": false,
+        "fix": {
+          "kind": "patch",
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "byte_len": 100,
+          "summary": "Sample patch."
+        },
+        "regression_test": {
+          "kind": "test_report",
+          "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "byte_len": 100,
+          "summary": "Sample test_report."
+        }
+      }
+    },
+    {
+      "kind": "complete",
+      "body": {
+        "stage_id": "done",
+        "document": {
+          "kind": "review",
+          "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "byte_len": 100,
+          "summary": "Sample review."
+        },
+        "assumed": true
+      }
+    },
+    {
+      "kind": "complete",
+      "body": {
+        "stage_id": "summarize",
+        "document": {
+          "kind": "summary",
+          "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "byte_len": 100,
+          "summary": "Sample summary."
+        },
+        "assumed": false,
+        "fix": {
+          "kind": "other",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "byte_len": 10,
+          "summary": "Sample other."
+        }
+      }
+    },
+    {
+      "kind": "not_delivered"
+    },
+    {
+      "kind": "not_delivered",
+      "body": {
+        "reason_code": "undo_failed"
+      }
+    },
+    {
+      "kind": "escalate",
+      "body": {
+        "stage_id": "deliver",
+        "reason_code": "failed_and_undone",
+        "message": "Sample escalation."
+      }
+    },
+    {
+      "kind": "halt",
+      "body": {
+        "code": "step_budget_exhausted",
+        "message": "Sample halt."
+      }
+    },
+    {
+      "kind": "halt",
+      "body": {
+        "code": "run_expired",
+        "message": "Sample halt."
+      }
+    },
+    {
+      "kind": "halt",
+      "body": {
+        "code": "policy_violation",
+        "message": "Sample halt."
+      }
+    },
+    {
+      "kind": "halt",
+      "body": {
+        "code": "wait_expired",
+        "message": "Sample halt."
+      }
+    },
+    {
+      "kind": "halt",
+      "body": {
+        "code": "cancelled",
+        "message": "Sample halt."
+      }
+    },
+    {
+      "kind": "spawn_sub_workflows",
+      "body": {
+        "stage_id": "fan_out",
+        "await_all": true,
+        "children": [
+          {
+            "elsa_instance_id": "inst-child-1",
+            "bookmark_token": "bm-child-1",
+            "workflow_id": "sample-child",
+            "role": "researcher",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "spawn_sub_workflows",
+      "body": {
+        "stage_id": "run_child",
+        "await_all": true,
+        "children": [
+          {
+            "elsa_instance_id": "inst-child-2",
+            "bookmark_token": "bm-child-2",
+            "workflow_id": "sample-child",
+            "role": "developer",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            },
+            "inputs": {
+              "target": "docs"
+            },
+            "reads_stages": [
+              "outline"
+            ]
+          }
+        ],
+        "child_states": [
+          {
+            "child_run_id": "inst-child-2",
+            "state": "running"
+          },
+          {
+            "child_run_id": "inst-child-3",
+            "state": "waiting_for_person"
+          }
+        ]
+      }
+    },
+    {
+      "kind": "await_human",
+      "body": {
+        "wait_id": "wait-sample-1",
+        "stage_id": "choose",
+        "kind": "plan_decision",
+        "reason_code": "sample_choice",
+        "question": "Which way should the sample go?",
+        "options": [
+          {
+            "id": "keep_going",
+            "label": "Keep going"
+          },
+          {
+            "id": "option-a",
+            "label": "Option A"
+          },
+          {
+            "id": "option-b",
+            "label": "Option B"
+          },
+          {
+            "id": "split_it",
+            "label": "Split it into two smaller changes first"
+          },
+          {
+            "id": "ask-later",
+            "label": "Ask me later"
+          },
+          {
+            "id": "stop",
+            "label": "Stop here"
+          }
+        ],
+        "expires_at_ms": 1800000000000
+      }
+    },
+    {
+      "kind": "complete",
+      "body": {
+        "stage_id": "a",
+        "assumed": false,
+        "next_flow": {
+          "workflow_id": "sample-release",
+          "version": "1.0.0"
+        }
+      }
+    },
+    {
+      "kind": "spawn_sub_workflows",
+      "body": {
+        "stage_id": "each_part",
+        "await_all": true,
+        "children": [
+          {
+            "elsa_instance_id": "inst-part-0",
+            "bookmark_token": "bm-part-0",
+            "workflow_id": "sample-part",
+            "role": "developer",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            },
+            "inputs": {
+              "area": "docs",
+              "count": "4",
+              "index": "0"
+            },
+            "reads_stages": [
+              "find"
+            ],
+            "target": "target-0"
+          },
+          {
+            "elsa_instance_id": "inst-part-2",
+            "bookmark_token": "bm-part-2",
+            "workflow_id": "sample-part",
+            "role": "developer",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            },
+            "inputs": {
+              "area": "docs",
+              "count": "4",
+              "index": "2"
+            },
+            "reads_stages": [
+              "find"
+            ],
+            "target": "target-2"
+          }
+        ],
+        "child_states": [
+          {
+            "child_run_id": "inst-part-0",
+            "state": "running",
+            "target": "target-0"
+          },
+          {
+            "child_run_id": "inst-part-1",
+            "state": "ended",
+            "target": "target-1"
+          },
+          {
+            "child_run_id": "inst-part-2",
+            "state": "running",
+            "target": "target-2"
+          },
+          {
+            "child_run_id": "inst-part-3",
+            "state": "waiting_for_person",
+            "target": "target-3"
+          }
+        ],
+        "for_each": {
+          "from_stage": "find",
+          "max": 4,
+          "mode": "parallel",
+          "on_error": "continue"
+        },
+        "output": {
+          "local": {
+            "summary": {
+              "max_items": 5,
+              "max_chars": 2000
+            }
+          }
+        }
+      }
+    },
+    {
+      "kind": "spawn_sub_workflows",
+      "body": {
+        "stage_id": "each_step",
+        "await_all": true,
+        "children": [
+          {
+            "elsa_instance_id": "inst-step-1",
+            "bookmark_token": "bm-step-1",
+            "workflow_id": "sample-part",
+            "role": "developer",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            },
+            "target": "target-1"
+          }
+        ],
+        "child_states": [
+          {
+            "child_run_id": "inst-step-1",
+            "state": "running",
+            "target": "target-1"
+          }
+        ],
+        "for_each": {
+          "from_stage": "find",
+          "max": 8,
+          "mode": "sequential",
+          "on_error": "stop"
+        }
+      }
+    },
+    {
+      "kind": "spawn_sub_workflows",
+      "body": {
+        "stage_id": "list",
+        "await_all": true,
+        "children": [
+          {
+            "elsa_instance_id": "inst-list-1",
+            "bookmark_token": "bm-list-1",
+            "workflow_id": "sample-lister",
+            "role": "researcher",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            }
+          }
+        ],
+        "child_states": [
+          {
+            "child_run_id": "inst-list-1",
+            "state": "running"
+          }
+        ],
+        "count_targets": true
+      }
+    },
+    {
+      "kind": "spawn_sub_workflows",
+      "body": {
+        "stage_id": "each_part",
+        "await_all": true,
+        "children": [
+          {
+            "elsa_instance_id": "inst-again-1",
+            "bookmark_token": "bm-again-1",
+            "workflow_id": "sample-part",
+            "role": "developer",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            },
+            "inputs": {
+              "count": "5",
+              "index": "1"
+            },
+            "target": "target-1"
+          },
+          {
+            "elsa_instance_id": "inst-again-4",
+            "bookmark_token": "bm-again-4",
+            "workflow_id": "sample-part",
+            "role": "developer",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            },
+            "inputs": {
+              "count": "5",
+              "index": "4"
+            },
+            "target": "target-4"
+          }
+        ],
+        "child_states": [
+          {
+            "child_run_id": "inst-again-1",
+            "state": "running",
+            "target": "target-1"
+          },
+          {
+            "child_run_id": "inst-again-4",
+            "state": "running",
+            "target": "target-4"
+          }
+        ],
+        "for_each": {
+          "from_stage": "find",
+          "max": 5,
+          "mode": "parallel",
+          "on_error": "continue"
+        }
+      }
+    },
+    {
+      "kind": "execute",
+      "body": {
+        "stage_id": "threat-model",
+        "role": "architect",
+        "recommended_tier": "balanced",
+        "brief": "Model the threats to the sample change.",
+        "acceptance_checks": [],
+        "exact_calls": [],
+        "max_retries": 0,
+        "prompt": {
+          "parts": [
+            {
+              "source": "role",
+              "role": "security",
+              "text": "You review sample changes for security."
+            },
+            {
+              "source": "action",
+              "role": "security",
+              "action": "threat-model",
+              "text": "List the threats to {{component}} and how each is met."
+            },
+            {
+              "source": "step",
+              "text": "Model the threats to the sample change."
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "run_contexts": [
+    {
+      "device_id": "dev-sample",
+      "thread_id": "thread-sample",
+      "project_id": "proj-sample",
+      "request_id": "req-sample",
+      "origin": "chat"
+    },
+    {
+      "device_id": "dev-sample",
+      "thread_id": "thread-sample",
+      "project_id": "proj-sample",
+      "request_id": "req-sample",
+      "origin": "issue"
+    },
+    {
+      "device_id": "dev-sample",
+      "thread_id": "thread-sample",
+      "project_id": "proj-sample",
+      "request_id": "req-sample",
+      "origin": "connector"
+    }
+  ],
+  "active_runs": [
+    {
+      "run_id": "run-1",
+      "elsa_instance_id": "inst-parent-1",
+      "workflow_id": "sample-parent",
+      "workflow_version": "1.0.0",
+      "stage_id": "run_child",
+      "stage_label": "Sample step run_child",
+      "waiting_for": "children",
+      "child_instance_ids": [
+        "inst-child-2"
+      ],
+      "child_states": [
+        {
+          "child_run_id": "inst-child-2",
+          "state": "waiting_for_person"
+        }
+      ],
+      "round": 0,
+      "bookmark_token": "bm-parent-1",
+      "started_at_ms": 1800000000000,
+      "updated_at_ms": 1800000060000
+    },
+    {
+      "run_id": "run-2",
+      "elsa_instance_id": "inst-parent-2",
+      "workflow_id": "sample-parent",
+      "workflow_version": "1.0.0",
+      "stage_id": "each_part",
+      "stage_label": "Sample step each_part",
+      "waiting_for": "children",
+      "child_instance_ids": [
+        "inst-part-0",
+        "inst-part-1",
+        "inst-part-2"
+      ],
+      "child_states": [
+        {
+          "child_run_id": "inst-part-0",
+          "state": "waiting_for_person",
+          "target": "target-0"
+        },
+        {
+          "child_run_id": "inst-part-1",
+          "state": "ended",
+          "target": "target-1"
+        },
+        {
+          "child_run_id": "inst-part-2",
+          "state": "running",
+          "target": "target-2"
+        }
+      ],
+      "round": 0,
+      "bookmark_token": "bm-parent-2",
+      "started_at_ms": 1800000000000,
+      "updated_at_ms": 1800000060000
+    }
+  ],
+  "cell_errors": [
+    {
+      "status": 400,
+      "error": "invalid_items"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_items"
+    },
+    {
+      "status": 422,
+      "error": "client_update_required"
+    },
+    {
+      "status": 400,
+      "error": "missing_inputs"
+    },
+    {
+      "status": 400,
+      "error": "invalid_inputs"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_inputs"
+    },
+    {
+      "status": 400,
+      "error": "invalid_report"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_report"
+    },
+    {
+      "status": 400,
+      "error": "invalid_hashes"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_hashes"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_calls"
+    },
+    {
+      "status": 400,
+      "error": "invalid_calls"
+    },
+    {
+      "status": 400,
+      "error": "invalid_reason_code"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_reason_code"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_votes"
+    },
+    {
+      "status": 400,
+      "error": "invalid_votes"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_targets"
+    },
+    {
+      "status": 400,
+      "error": "invalid_targets"
+    },
+    {
+      "status": 409,
+      "error": "WORKFLOW.NOT_AVAILABLE"
+    },
+    {
+      "status": 409,
+      "error": "awaiting_children"
+    },
+    {
+      "status": 409,
+      "error": "awaiting_human"
+    },
+    {
+      "status": 409,
+      "error": "bookmark_claimed"
+    },
+    {
+      "status": 409,
+      "error": "child_not_finished"
+    },
+    {
+      "status": 409,
+      "error": "child_outcome_mismatch"
+    },
+    {
+      "status": 409,
+      "error": "fan_in_mismatch"
+    },
+    {
+      "status": 409,
+      "error": "instance_finished"
+    },
+    {
+      "status": 409,
+      "error": "instance_state_not_ready"
+    },
+    {
+      "status": 409,
+      "error": "needs_newer_cell"
+    },
+    {
+      "status": 409,
+      "error": "no_pending_step"
+    },
+    {
+      "status": 409,
+      "error": "not_awaiting_human"
+    },
+    {
+      "status": 409,
+      "error": "not_resumable"
+    },
+    {
+      "status": 409,
+      "error": "run_id_conflict"
+    },
+    {
+      "status": 409,
+      "error": "stage_mismatch"
+    },
+    {
+      "status": 409,
+      "error": "stale_bookmark"
+    },
+    {
+      "status": 409,
+      "error": "wait_id_mismatch"
+    }
+  ],
+  "start_requests": [
+    {
+      "workflow_id": "sample-flow",
+      "issue": {
+        "title": "Sample issue",
+        "summary": "A made-up issue.",
+        "labels": [
+          "sample"
+        ]
+      },
+      "protocol_version": "v2",
+      "capabilities": [
+        "for_each",
+        "calls_and_fill"
+      ],
+      "inputs": {
+        "size": "large",
+        "mode": "fast-path"
+      }
+    },
+    {
+      "workflow_id": "sample-flow",
+      "issue": {
+        "title": "Sample issue",
+        "summary": "A made-up issue.",
+        "labels": [
+          "sample"
+        ]
+      },
+      "protocol_version": "v2",
+      "capabilities": [
+        "for_each",
+        "calls_and_fill",
+        "seats",
+        "for_each_flows"
+      ],
+      "inputs": {
+        "size": "large",
+        "mode": "fast-path"
+      }
+    },
+    {
+      "workflow_id": "sample-flow",
+      "issue": {
+        "title": "Sample issue",
+        "summary": "A made-up issue.",
+        "labels": [
+          "sample"
+        ]
+      },
+      "protocol_version": "v2",
+      "capabilities": [
+        "for_each",
+        "calls_and_fill",
+        "seats",
+        "for_each_flows",
+        "stage_prompts",
+        "data_calls"
+      ],
+      "inputs": {
+        "size": "large",
+        "mode": "fast-path"
+      }
+    }
+  ],
+  "lite": {
+    "description": "Tamma AI Lite answers: the workflow catalog (GET /v1/lite/workflows/catalog) and a start that says whether the flow delivers the change.",
+    "workflow_catalog": {
+      "protocol_version": "v2",
+      "pack_version": "sample@1.1.0",
+      "workflows": [
+        {
+          "id": "sample-check",
+          "title": "Sample flow sample-check",
+          "workflow_version": "1.1.0",
+          "tier": "lite",
+          "delivers_changes": false,
+          "roles": [
+            "implementer",
+            "tester"
+          ],
+          "available": true
+        },
+        {
+          "id": "sample-main",
+          "title": "Sample flow sample-main",
+          "workflow_version": "1.1.0",
+          "tier": "lite",
+          "delivers_changes": true,
+          "roles": [
+            "planner",
+            "implementer",
+            "tester",
+            "reviewer"
+          ],
+          "available": false,
+          "unavailable_reason": "This workflow is not available right now."
+        }
+      ]
+    },
+    "start_run_response": {
+      "protocol_version": "v2",
+      "run_id": "00000000-0000-4000-8000-000000000001",
+      "pack_version": "sample@1.1.0",
+      "workflow_version": "1.1.0",
+      "run_token": "v1.sample-token",
+      "directive": {
+        "step_id": "step-1",
+        "step_seq": 1,
+        "stage_id": "outline",
+        "pack_version": "sample@1.1.0",
+        "workflow_version": "1.1.0",
+        "role": "planner",
+        "recommended_tier": "balanced",
+        "compiled_brief": "Sample brief.",
+        "acceptance_checks": [
+          "Sample check"
+        ],
+        "exact_calls": [],
+        "max_retries": 2,
+        "directive_hash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "expires_at_ms": 1800005400000,
+        "watermark_id": "wm-1"
+      },
+      "delivers_changes": true
+    }
+  },
+  "full": {
+    "description": "The Full gateway: its workflow catalog (GET /v1/workflows/catalog, same shape as Lite's with tier full), the cell's signed catalog endpoint (POST /internal/brain/v1/workflows/catalog) request and answer, and a cell start answer that says delivers_changes. In the cell's answer pack_version and each entry's workflow_version are required strings. The gateway refuses the answer whole as CELL.UPSTREAM_ERROR when it is over 4 MiB, does not decode, lists more than 512 workflows, names an id twice, or has a pack_version missing, null or not 1 to 64 printable ASCII characters. An entry out of bounds is left out and the rest listed: a shape that does not decode (a field missing or null, an unknown role), an id not [A-Za-z0-9._:-]{1,128}, a title empty, over 256 characters or with a control character, a workflow_version not 1 to 64 printable ASCII characters, or a role twice. The gateway sorts the rest by id, adds tier and the neutral unavailable_reason, and names pack_version only when something is listed. A cell that answers 404 (an older image) lists nothing; any other failure, such as 503 {\"error\":\"flow_unavailable\"} from a cell with no flows, maps as on a start (503 CELL.UNAVAILABLE).",
+    "cell_catalog_request": {
+      "caller": {
+        "tenant_id": "tenant-1",
+        "seat_id": "seat-1",
+        "seat_tier": "pro",
+        "pool": "desktop"
+      },
+      "protocol_version": "v2",
+      "capabilities": [
+        "for_each",
+        "calls_and_fill"
+      ]
+    },
+    "cell_catalog_response": {
+      "pack_version": "tamma-elsa@1.0.0",
+      "workflows": [
+        {
+          "id": "sample-tidy",
+          "title": "Tidy up",
+          "workflow_version": "sample-tidy@3",
+          "delivers_changes": true,
+          "roles": [
+            "architect",
+            "developer"
+          ],
+          "available": true
+        },
+        {
+          "id": "sample-review",
+          "title": "Review the change",
+          "workflow_version": "sample-review@2",
+          "delivers_changes": false,
+          "roles": [
+            "reviewer"
+          ],
+          "available": false
+        }
+      ]
+    },
+    "workflow_catalog": {
+      "protocol_version": "v2",
+      "pack_version": "tamma-elsa@1.0.0",
+      "workflows": [
+        {
+          "id": "sample-review",
+          "title": "Review the change",
+          "workflow_version": "sample-review@2",
+          "tier": "full",
+          "delivers_changes": false,
+          "roles": [
+            "reviewer"
+          ],
+          "available": false,
+          "unavailable_reason": "This workflow is not available right now."
+        },
+        {
+          "id": "sample-tidy",
+          "title": "Tidy up",
+          "workflow_version": "sample-tidy@3",
+          "tier": "full",
+          "delivers_changes": true,
+          "roles": [
+            "architect",
+            "developer"
+          ],
+          "available": true
+        }
+      ]
+    },
+    "cell_start_response": {
+      "elsa_instance_id": "inst-sample",
+      "bookmark_token": "bm-sample",
+      "workflow_version": "sample-tidy@3",
+      "pack_version": "tamma-elsa@1.0.0",
+      "decision": {
+        "kind": "execute",
+        "body": {
+          "stage_id": "plain",
+          "role": "planner",
+          "recommended_tier": "fast",
+          "brief": "A step with no optional fields.",
+          "acceptance_checks": [],
+          "exact_calls": [],
+          "max_retries": 0
+        }
+      },
+      "delivers_changes": true
+    }
+  }
+}

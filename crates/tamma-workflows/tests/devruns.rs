@@ -1538,6 +1538,9 @@ struct FakeBrain {
     active: Mutex<Active>,
     /// The thread each `/workflows/active` call asked for.
     active_calls: Mutex<Vec<Option<String>>>,
+    /// Engine 15: the options (with the flow's `orchestrator` flags) the server sends on a
+    /// `needs_debug` wait instead of the local policy's.
+    needs_debug_options: Mutex<Option<Vec<tamma_workflows::requirements::WaitChoice>>>,
 }
 
 /// What the fake `/workflows/active` answers.
@@ -1625,9 +1628,25 @@ impl FakeBrain {
                 cancel_hold: Mutex::new(None),
                 active: Mutex::new(Active::Unsupported),
                 active_calls: Mutex::new(Vec::new()),
+                needs_debug_options: Mutex::new(None),
             })
         };
         (vec![make(Kind::Debug), make(Kind::Coding)], sent)
+    }
+
+    /// The server's own options on a `needs_debug` wait ([`FakeBrain::needs_debug_options`]).
+    fn flag(
+        &self,
+        mut a: tamma_workflows::devruns::DevAdvance,
+    ) -> tamma_workflows::devruns::DevAdvance {
+        if let tamma_workflows::devruns::DevDecision::Await(w) = &mut a.decision {
+            if w.reason_code.as_deref() == Some(coding::NEEDS_DEBUG) {
+                if let Some(options) = self.needs_debug_options.lock().unwrap().clone() {
+                    w.options = options;
+                }
+            }
+        }
+        a
     }
 
     fn mark(a: tamma_workflows::devruns::DevAdvance) -> tamma_workflows::devruns::DevAdvance {
@@ -1723,6 +1742,7 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
         self.local
             .next_step(token, step_seq, stage_id, receipt, now_ms)
             .map(Self::mark)
+            .map(|a| self.flag(a))
     }
     fn respond(
         &self,
@@ -15409,4 +15429,298 @@ fn interrupted_and_malformed_coding_turns_clear_round_session_before_retry() {
         greens[2].continue_session.is_none(),
         "retry after malformed non-JSON reply must start a fresh session"
     );
+}
+
+// --- Engine 15 (coding 2.1.0): a hand-off that found no root cause asks the Orchestrator ---
+
+/// The server's `needs_debug` wait: `retry` and `redesign` the Orchestrator may pick, `abort`
+/// (it ends the run) the person's only.
+fn flagged_needs_debug(brain: &FakeBrain) {
+    use tamma_workflows::requirements::WaitChoice;
+    *brain.needs_debug_options.lock().unwrap() = Some(vec![
+        WaitChoice::flagged("retry", "Retry with the root cause", true),
+        WaitChoice::flagged("redesign", "Design it again", true),
+        WaitChoice::flagged("abort", "Stop", false),
+    ]);
+}
+
+/// A person's own work run (it failed at once: only that it exists matters).
+fn persons_run(f: &Fx, wf: &Workflows) -> String {
+    wf.workflow_start(
+        json!({
+            "definition_id": "adl.issue-to-pr",
+            "project_id": "proj",
+            "repo_path": f.repo.to_string_lossy(),
+            "base_ref": "refs/heads/does-not-exist",
+        }),
+        "local:test",
+    )
+    .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// What the coding run sent the server after its hand-off started (answers only).
+fn answers_sent(sent: &Mutex<Vec<String>>) -> Vec<Value> {
+    sent.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.get("choice").is_some() && v.get("answered_by").is_some())
+        .collect()
+}
+
+/// The coding run `id` reached `needs_debug` and its hand-off's debug run ended without a root
+/// cause (the server halted it at once): nothing was answered, and its wait was held for the
+/// Orchestrator with only the flagged options. Returns the wake-up's message id.
+fn no_root_cause_asks_the_orchestrator(
+    f: &Fx,
+    wf: &Workflows,
+    sent: &Mutex<Vec<String>>,
+    woken: &Woken,
+    id: &str,
+) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let r = get(wf, id);
+        if r["wait"]["reason_code"] == coding::NEEDS_DEBUG && !woken.lock().unwrap().is_empty() {
+            break;
+        }
+        if let Some(child) = devruns(wf)
+            .into_iter()
+            .find(|c| c["parent_run_id"] == id && c["status"] == "active")
+        {
+            let _ = wf.devrun_drive(child["run_id"].as_str().unwrap());
+        } else if r["phase"] == "human" {
+            let _ = wf.devrun_drive(id);
+        }
+        assert!(std::time::Instant::now() < deadline, "never held: {r}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let child = devruns(wf)
+        .into_iter()
+        .find(|c| c["parent_run_id"] == id)
+        .unwrap();
+    assert_eq!(child["status"], "halted", "{child}");
+    assert!(
+        answers_sent(sent).is_empty(),
+        "nothing answered: {:?}",
+        answers_sent(sent)
+    );
+    let r = get(wf, id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(
+        r["waiting_for_you"], false,
+        "held, not the person's card: {r}"
+    );
+    let (message_id, body) = ask_wakes(f).pop().unwrap();
+    assert_eq!(woken.lock().unwrap().last().unwrap().1, message_id);
+    assert_eq!(body["ask"]["kind"], "devrun");
+    assert_eq!(
+        body["ask"]["options"],
+        json!(["retry", "redesign", "ask_person"])
+    );
+    let question = body["ask"]["question"].as_str().unwrap();
+    assert!(
+        question.contains(child["run_id"].as_str().unwrap())
+            && question.contains("without a confirmed root cause"),
+        "{question}"
+    );
+    message_id
+}
+
+/// The Orchestrator may not stop the run (the person's option), and picks `redesign`: the run
+/// goes on, answered as the Orchestrator's (sent as `auto`, never as the person's).
+fn orchestrator_redesigns(
+    f: &Fx,
+    wf: &Workflows,
+    sent: &Mutex<Vec<String>>,
+    work: &str,
+    message_id: &str,
+) {
+    orc_says(
+        f,
+        "Stopping it.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "abort"}),
+        )],
+    );
+    orc_says(
+        f,
+        "Designing it again.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "redesign", "note": "Keep the greeting in one module."}),
+        )],
+    );
+    orc_says(f, "Done.", vec![]);
+    let out = wf.orc_wake("proj", message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert!(
+        out["tool_results"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Only the person can choose `abort`"),
+        "{out}"
+    );
+    assert_eq!(out["tool_results"][1]["status"], "completed", "{out}");
+    let answers = answers_sent(sent);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0]["choice"], "redesign");
+    assert_eq!(answers[0]["answered_by"], "orchestrator");
+}
+
+#[test]
+fn a_hand_off_without_a_root_cause_asks_the_orchestrator_and_sends_nothing() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let woken = recording_waker(&wf);
+    flagged_needs_debug(&brains[1]);
+    script_coding_to_handoff(&f);
+    // The server halts the debug run at its first step: no root cause.
+    *brains[0].inject.lock().unwrap() = Some(Inject::decide(
+        tamma_workflows::devruns::DevDecision::Halt {
+            code: "step_failed".into(),
+            message: "The hunt failed.".into(),
+        },
+    ));
+    let work = persons_run(&f, &wf);
+    let mut spec = coding_spec(&f);
+    spec.work_workflow_id = work.clone();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    no_root_cause_asks_the_orchestrator(&f, &wf, &sent, &woken, &id);
+}
+
+#[test]
+fn the_orchestrator_picks_redesign_after_a_hand_off_without_a_root_cause_and_the_run_goes_on() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let woken = recording_waker(&wf);
+    flagged_needs_debug(&brains[1]);
+    script_coding_to_handoff(&f);
+    *brains[0].inject.lock().unwrap() = Some(Inject::decide(
+        tamma_workflows::devruns::DevDecision::Halt {
+            code: "step_failed".into(),
+            message: "The hunt failed.".into(),
+        },
+    ));
+    brains[1]
+        .respond_with
+        .lock()
+        .unwrap()
+        .push(tamma_workflows::devruns::DevDecision::Complete { body: json!({}) });
+    let work = persons_run(&f, &wf);
+    let mut spec = coding_spec(&f);
+    spec.work_workflow_id = work.clone();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let message_id = no_root_cause_asks_the_orchestrator(&f, &wf, &sent, &woken, &id);
+    orchestrator_redesigns(&f, &wf, &sent, &work, &message_id);
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["answered_by"], "orchestrator", "{r}");
+}
+
+/// The same, for a coding run an issue cycle on Tamma AI spawned (`run_child`): the cycle's
+/// step waits with the child until the Orchestrator answers, and then the child goes on.
+fn issue_cycle_child_hand_off(redesign: bool) {
+    use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = Arc::new(f.open_on_brain(&brains));
+    let woken = recording_waker(&wf);
+    flagged_needs_debug(&brains[1]);
+    script_coding_to_handoff(&f);
+    *brains[0].inject.lock().unwrap() = Some(Inject::decide(DevDecision::Halt {
+        code: "step_failed".into(),
+        message: "The hunt failed.".into(),
+    }));
+    brains[1]
+        .respond_with
+        .lock()
+        .unwrap()
+        .push(DevDecision::Complete { body: json!({}) });
+    let work = persons_run(&f, &wf);
+    let ctx = tamma_workflows::requirements::RunContext {
+        device_id: "d-1".into(),
+        thread_id: "t-1".into(),
+        project_id: None,
+        request_id: None,
+        origin: "issue".into(),
+    };
+    let spawned = brains[1]
+        .start(
+            "srv",
+            &ctx,
+            &tamma_workflows::devruns::StartSpec::default(),
+            0,
+        )
+        .unwrap();
+    let DevDecision::Execute {
+        stage_id,
+        step_seq,
+        brief,
+        ..
+    } = spawned.decision
+    else {
+        panic!("not a step");
+    };
+    let mut start = coding_spec(&f);
+    start.work_workflow_id = work.clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (wf_bg, stop_bg) = (wf.clone(), stop.clone());
+    let child = std::thread::spawn(move || {
+        wf_bg.devrun_run_child(
+            DevChild {
+                start,
+                remote_run_id: "run-1-coding-2".into(),
+                token: spawned.token,
+                stage_id,
+                step_seq,
+                brief,
+                brain_role: None,
+            },
+            &|| stop_bg.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let id = loop {
+        if let Some(r) = devruns(&wf)
+            .into_iter()
+            .find(|r| r["remote_run_id"] == "run-1-coding-2")
+        {
+            break r["run_id"].as_str().unwrap().to_owned();
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let message_id = no_root_cause_asks_the_orchestrator(&f, &wf, &sent, &woken, &id);
+    assert!(
+        !child.is_finished(),
+        "the cycle's step waits with its child"
+    );
+    if redesign {
+        orchestrator_redesigns(&f, &wf, &sent, &work, &message_id);
+        let (status, _) = child.join().unwrap().unwrap();
+        assert_eq!(status, "completed");
+    } else {
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = child.join().unwrap();
+        assert!(answers_sent(&sent).is_empty());
+    }
+}
+
+#[test]
+fn an_issue_cycle_childs_hand_off_without_a_root_cause_asks_the_orchestrator_and_sends_nothing() {
+    issue_cycle_child_hand_off(false);
+}
+
+#[test]
+fn an_issue_cycle_child_goes_on_when_the_orchestrator_picks_redesign() {
+    issue_cycle_child_hand_off(true);
 }

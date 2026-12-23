@@ -20,6 +20,9 @@ const RUN: &str = "server-run";
 const CHILD: &str = "server-child";
 const WAIT: &str = "wait-checks-7";
 
+/// An answer the host sent: run, wait, choice and note.
+type Answer = (String, String, String, Option<String>);
+
 /// A Brain host whose run (`RUN`) waits at `verify` in its child (`CHILD`). Its statuses run
 /// out after a few polls (the daemon is stopping), so the drive ends and leaves the wait open.
 struct Brain {
@@ -27,7 +30,7 @@ struct Brain {
     wait: Mutex<Option<CloudWait>>,
     started: Mutex<Option<WorkflowRow>>,
     holds: Mutex<Vec<(String, String, bool)>>,
-    answers: Mutex<Vec<(String, String, String, Option<String>)>>,
+    answers: Mutex<Vec<Answer>>,
 }
 
 impl Brain {
