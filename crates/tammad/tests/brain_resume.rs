@@ -979,18 +979,24 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
         assert!(turns_for(&home, "repair") >= 1, "the work was done again");
     }
     if lost == Lost::Changed {
-        // What was reviewed again, and pushed, is the checkout as it is now.
-        let review = fake_provider::calls(home.dir.path())
-            .into_iter()
-            .rfind(|c| {
-                c["prompt"]
-                    .as_str()
-                    .is_some_and(|p| p.contains("## review"))
-            })
-            .unwrap();
+        // What was checked and reviewed again, and pushed, is the checkout as it is now. No
+        // change is recorded for it (the old one went), so, as on a run whose implement step
+        // never commits, the review reads the checkout itself and the delivery commits only
+        // the tree the new checks ran on.
+        let origin = home.dir.path().join("origin.git");
+        let pushed: Vec<String> = git(
+            &origin,
+            &["for-each-ref", "refs/heads", "--format=%(refname)"],
+        )
+        .lines()
+        .map(str::to_owned)
+        .filter(|r| r != "refs/heads/main")
+        .collect();
+        assert_eq!(pushed.len(), 1, "{pushed:?}");
+        let files = git(&origin, &["ls-tree", "-r", "--name-only", &pushed[0]]);
         assert!(
-            review["prompt"].as_str().unwrap().contains("other.txt"),
-            "the changed checkout was reviewed"
+            files.lines().any(|f| f == "other.txt") && files.lines().any(|f| f == "change.txt"),
+            "the checkout as it is now was pushed: {files}"
         );
     }
     d.shutdown().await;
