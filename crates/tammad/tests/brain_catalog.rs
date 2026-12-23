@@ -1618,6 +1618,38 @@ async fn confirmation_retry_avoids_cancelled_replay_structured_digest_and_reserv
                 .any(|id| id.starts_with("tamma-gate-") && id.ends_with("-g1")),
         "retry must use reserved remote client_request_id `tamma-gate-…-g1`: {sent_cids:?}"
     );
+    // A start with a workflow row names that row's thread: the gate retry of the same work
+    // sends the same context as the attempt it retries, and other work another thread.
+    let start_context_of = |pick: &dyn Fn(&str) -> bool| -> Vec<Value> {
+        mock.requests()
+            .into_iter()
+            .filter(|(p, _)| p.ends_with("/workflows/start"))
+            .filter(|(_, b)| b["client_request_id"].as_str().is_some_and(pick))
+            .map(|(_, b)| b["run_context"].clone())
+            .collect()
+    };
+    let first = start_context_of(&|id| id == "req-gate-replay");
+    let retry = start_context_of(&|id| id.starts_with("tamma-gate-") && id.ends_with("-g1"));
+    let other = start_context_of(&|id| id == "req-gate-replay:g1");
+    assert!(
+        !first.is_empty() && !retry.is_empty() && !other.is_empty(),
+        "expected the first attempt, its gate retry and the unrelated start"
+    );
+    assert!(
+        first.iter().chain(&retry).all(|ctx| ctx == &first[0]),
+        "the gate retry must send the run context of the work it retries"
+    );
+    assert!(
+        first[0]["origin"] == "issue"
+            && first[0]["thread_id"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("t-")),
+        "a brain.run.start sends its workflow row's salted thread, origin issue"
+    );
+    assert!(
+        other[0]["thread_id"] != first[0]["thread_id"],
+        "other work must name another thread"
+    );
 
     // --- 3: Cancelling a reserved-name playbook (`tamma-ai.completion_check`) still cancels remote run. ---
     factory

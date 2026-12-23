@@ -382,8 +382,6 @@ impl RemoteWorkflowBrain {
         req: &StartRunRequest,
     ) -> BrainResult<StartRunResponse> {
         let path = route.start_path();
-        // `validate_start` (below) refuses a start without capabilities.
-        let start_caps = req.capabilities.as_deref().unwrap_or_default().join(",");
         if req.workflow_id == crate::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
             let safe = StartRunRequest {
                 workflow_id: req.workflow_id.clone(),
@@ -396,12 +394,12 @@ impl RemoteWorkflowBrain {
                 client_facts: req.client_facts.clone(),
                 inputs: std::collections::BTreeMap::new(),
             };
-            validate_start(&safe)?;
+            let start_caps = validate_start(&safe)?.join(",");
             return self
                 .post_with_caps(path, &safe, None, Some(&start_caps))
                 .await;
         }
-        validate_start(req)?;
+        let start_caps = validate_start(req)?.join(",");
         self.post_with_caps(path, req, None, Some(&start_caps))
             .await
     }
@@ -963,8 +961,8 @@ pub fn validate_respond(req: &RespondRequest) -> BrainResult<()> {
 }
 
 /// Every start is v2 with a bounded `run_context` and its capability list, and its fields
-/// pass [`validate_start_fields`].
-pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
+/// pass [`validate_start_fields`]. Returns that list.
+pub fn validate_start(req: &StartRunRequest) -> BrainResult<&[String]> {
     validate_start_fields(req)?;
     let Some(ctx) = &req.run_context else {
         return Err(BrainClientError::Invalid(
@@ -982,12 +980,9 @@ pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
             "a start needs protocol_version v2".into(),
         ));
     }
-    if req.capabilities.is_none() {
-        return Err(BrainClientError::Invalid(
-            "a start needs its capabilities".into(),
-        ));
-    }
-    Ok(())
+    req.capabilities
+        .as_deref()
+        .ok_or_else(|| BrainClientError::Invalid("a start needs its capabilities".into()))
 }
 
 /// The start's own fields (workflow id, follow-up, inputs, issue, `client_request_id`), as

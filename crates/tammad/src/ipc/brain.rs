@@ -157,13 +157,18 @@ pub(crate) async fn dispatch(
                 }
             };
             let p: tamma_brain_client::RunStartParams = params(Some(raw.clone()))?;
+            // A run starts only as a workflow row: without the workflow store its steps would
+            // have no row to read stages from, no git actions and no coding children.
+            let workflows = state.workflows.clone().ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::Internal,
+                    "Tamma AI runs are unavailable: workflow state failed to open at daemon start",
+                )
+                .with_data(json!({"code": "BRAIN.UNAVAILABLE"}))
+            })?;
             // Until the automation tutorial is finished, nothing is sent to Tamma AI and no run
             // starts: its steps could only be refused one by one. Say so up front instead.
-            if !state
-                .workflows
-                .as_ref()
-                .is_some_and(|w| w.unprompted_work_allowed().unwrap_or(false))
-            {
+            if !workflows.unprompted_work_allowed().unwrap_or(false) {
                 return Err(RpcError::new(
                     ErrorCode::Conflict,
                     tamma_workflows::tutorial::REQUIRED_MESSAGE,
@@ -191,6 +196,7 @@ pub(crate) async fn dispatch(
             let pinned_project = standalone_project(state);
             match start_brain_workflow_run(
                 state,
+                &workflows,
                 &brain,
                 p,
                 person,
@@ -215,6 +221,7 @@ pub(crate) async fn dispatch(
                     let retry_p: tamma_brain_client::RunStartParams = params(Some(raw))?;
                     start_brain_workflow_run(
                         state,
+                        &workflows,
                         &brain,
                         retry_p,
                         person,
@@ -419,6 +426,7 @@ async fn test_command_stage(
         let cached_dc = cached_delivers_changes(&brain, p.workflow_id.trim());
         if let Err(e) = start_brain_workflow_run(
             &deferred_state,
+            &deferred_workflows,
             &brain,
             p,
             person,
@@ -502,15 +510,13 @@ const RESERVED_GATE_RETRY_PREFIX: &str = "tamma-gate-";
 /// checks (no standalone workflow-less runs).
 async fn start_brain_workflow_run(
     state: &Arc<ServerState>,
+    workflows: &Arc<tamma_workflows::Workflows>,
     brain: &Arc<BrainService>,
     mut p: tamma_brain_client::RunStartParams,
     person: bool,
     cached_dc: Option<bool>,
     pinned_project: Option<(String, PathBuf)>,
 ) -> tamma_brain_client::BrainResult<Value> {
-    let Some(workflows) = state.workflows.clone() else {
-        return brain.run_start(p).await;
-    };
     let playbook = p.workflow_id.trim().to_owned();
     if !tamma_workflows::engine::is_valid_cloud_playbook_id(&playbook) {
         return Err(BrainClientError::Invalid(
@@ -629,8 +635,19 @@ async fn start_brain_workflow_run(
                 wf_for_finish.record_cloud_verification_error(&wf_id_finish, run_id, &e.message);
         }
     });
+    // The row's thread: every start of this work (a gate retry included) names the same one.
+    let context = workflows
+        .cloud_run_context(&wf)
+        .and_then(|ctx| crate::brain_requirements::start_context(brain, &ctx));
+    let context = match context {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = workflows.fail_unbound_cloud_workflow(&wf_id, &playbook);
+            return Err(BrainClientError::Local(e.message));
+        }
+    };
     let mut out = match brain
-        .run_in_workflow(p, exec, Some(on_started), Some(on_finish))
+        .run_in_workflow(p, context, exec, Some(on_started), Some(on_finish))
         .await
     {
         Ok(v) => v,
@@ -725,6 +742,46 @@ fn apply_brain_completion_verdict(run: &mut Value, check: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without the workflow store a run has no row to run in: `brain.run.start` is refused
+    /// before anything is sent, not started on a context and executor of its own (#1099).
+    #[tokio::test]
+    async fn a_run_start_without_the_workflow_store_is_unavailable() {
+        let dir = tempfile::Builder::new().prefix("bw").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let mut state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            Duration::from_secs(5),
+        );
+        let brain = BrainService::open(
+            tamma_brain_client::BrainConfig::new(dir.path().join("brain")),
+            Arc::new(tamma_brain_client::service::RefusingExecutor),
+        )
+        .unwrap();
+        state.brain = Some(Arc::new(brain));
+        let peer = Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: None,
+            consent_surface: false,
+            user_session: super::super::UserSessionKind::None,
+        };
+        let e = dispatch(
+            &Arc::new(state),
+            &peer,
+            "brain.run.start",
+            Some(json!({"workflow_id": "feature.v1", "issue": {"title": "t"}})),
+        )
+        .await
+        .unwrap_err();
+        let code = e
+            .data
+            .as_ref()
+            .and_then(|d| d["code"].as_str().map(str::to_owned));
+        assert_eq!(code.as_deref(), Some("BRAIN.UNAVAILABLE"));
+    }
 
     #[test]
     fn brain_completion_verdict_treats_done_with_outside_checks_as_completed() {

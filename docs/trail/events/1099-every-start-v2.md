@@ -23,7 +23,8 @@ After review:
 - A cloud start takes its origin from the work's requirements source, else from how the work was started.
 - A run context that can't be made fails the start.
 - A start refused with `409` for a reused `client_request_id` starts once more under a derived id. Playbook, devrun and requirements starts share this (`service::start_once_more_if_reused`), since all three bodies changed.
-- `validate_start` refuses a start without v2, a run context or capabilities.
+- `validate_start` refuses a start without v2, a run context or capabilities, and returns the list the header repeats.
+- Second review: a `brain.run.start` sends its workflow row's thread (`cloud_run_context`), so a gate retry of the same work names the same thread. Without the workflow store the start is refused with `BRAIN.UNAVAILABLE`; the daemon has no start without a row. The `409` re-send logs only the derived id and has a dated removal note, tied to the server's 15-minute idempotency window.
 
 ## What we learned
 
@@ -33,6 +34,7 @@ After review:
 - Read a capability list as a promise about the runtime that runs the steps. The devrun and requirements runtimes don't run `for_each`, fills, seats or stage prompts, but declaring them is safe only because tamma-brain's flows for those cells don't send them. Settle that with a run on the real cells, not by reading either side alone.
 - No start may declare `read_only_steps`, `pr_delivery`, `preview_teardown` or `local_flows` until next-step, respond and resume send the capabilities header too (tamma-brain #119). A unit test guards it.
 - A change to the start body breaks the server's idempotency for a start that an older version sent and that crashed before its binding was saved. Plan the `409` path whenever a start body gains a field.
+- "Own context" is right only for a start that has no work behind it. A start with a workflow row must name the row's thread, or every retry of the same work looks like new work to the cell.
 - A conversion that returns `Option` on a start path silently changes what the start is: an unpinned hand-off, or a different context than its retry. Make it `Result`.
 
 ## Keep doing

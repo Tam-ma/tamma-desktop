@@ -552,6 +552,7 @@ async fn devrun_and_requirements_starts_refused_for_a_reused_request_id_start_un
 async fn a_start_refused_for_a_reused_request_id_starts_once_under_a_derived_id() {
     use tamma_brain_client::protocol::ErrorCode;
     let s = seat("pro", Engine::Full).await;
+    s.mock.enable_idempotent_start_replay();
     s.mock
         .inject("/v1/workflows/start", 409, ErrorCode::Conflict);
     let v = s
@@ -580,20 +581,38 @@ async fn a_start_refused_for_a_reused_request_id_starts_once_under_a_derived_id(
     );
     assert_v2_start(&bodies[0], &[]);
 
-    // The same start again derives the same id.
+    // The same start again derives the same id, and the server replays its one run: it is
+    // not driven a second time.
+    let steps = || {
+        s.mock
+            .requests()
+            .iter()
+            .filter(|(p, _)| p.ends_with("/workflows/next-step"))
+            .count()
+    };
+    let steps_before = steps();
     s.mock
         .inject("/v1/workflows/start", 409, ErrorCode::Conflict);
     let mut again = start("simple.v1", true);
     again.client_request_id = Some("cid-simple.v1".into());
-    s.svc
+    let replayed = match s
+        .svc
         .run_from_chat_gated(again, Some(thread()), Arc::new(Stages::default()), None)
         .await
-        .unwrap();
+    {
+        Ok(v) => v,
+        Err(e) => panic!("the repeat was not recovered: {}", e.stable_code()),
+    };
     let bodies = start_bodies(&s.mock);
     assert!(
         bodies.last().unwrap()["client_request_id"] == cid,
         "a repeat derived another id"
     );
+    assert!(
+        replayed["run_id"] == v["run_id"],
+        "the repeat started another server run"
+    );
+    assert!(steps() == steps_before, "the replayed run was driven again");
 
     // Refused twice: the start fails.
     s.mock

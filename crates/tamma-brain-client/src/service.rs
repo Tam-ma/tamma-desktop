@@ -368,6 +368,11 @@ async fn start_on_route(
 /// here), that run cannot be driven by this body: sends it once more under an id derived from
 /// the old one (the same id every time, so a repeat of this start replays). A second refusal
 /// fails the start.
+///
+/// Removal (dated 2026-12-23): the full Brain and Lite keep a request id for 15 minutes
+/// (tamma-brain `IDEMPOTENCY_TTL_MS`), so only a start an older version sent in the 15
+/// minutes before an upgrade can be refused this way. Delete this re-send after 2027-03-31
+/// if no release after 0.1.71 has changed a start body again.
 pub(crate) async fn start_once_more_if_reused<T, F, Fut>(
     req: &StartRunRequest,
     mut send: F,
@@ -379,8 +384,14 @@ where
     let attempt = send(req.clone()).await;
     match (&attempt, &req.client_request_id) {
         (Err(e), Some(cid)) if is_reused_request_id(e) => {
+            let derived = upgraded_request_id(cid);
+            // Only the derived id: the old one may be a caller's.
+            tracing::info!(
+                client_request_id = %derived,
+                "start re-sent under a derived request id after 409 conflict"
+            );
             let mut again = req.clone();
-            again.client_request_id = Some(upgraded_request_id(cid));
+            again.client_request_id = Some(derived);
             send(again).await
         }
         _ => attempt,
@@ -1498,7 +1509,8 @@ impl BrainService {
         Ok(json!({"device_id": target, "revoked": resp.revoked, "this_device": own}))
     }
 
-    /// `brain.run.start` without a workflow row. Free mode fails here with
+    /// A run with the service's own executor and no workflow row (the daemon's `brain.run.start`
+    /// always has a row: [`Self::run_in_workflow`]). Free mode fails here with
     /// `ENTITLEMENT.TAMMA_AI_REQUIRED` before any request is built (zero network I/O). It has
     /// no thread, so it starts with a run context of its own ([`Self::own_run_context`]).
     pub async fn run_start(&self, p: RunStartParams) -> BrainResult<Value> {
@@ -1515,17 +1527,24 @@ impl BrainService {
     /// Starts a run with a workflow-backed executor and lifecycle callbacks (`on_started` runs
     /// before the driver spawns with `(run_id, delivers_changes)`; `on_finish` runs when the
     /// driver ends with `(run_id, outcome_status)`). Used when `brain.run.start` executes
-    /// through a real `WorkflowRow`. `brain.run.start` names no thread, so the run starts with
-    /// a run context of its own ([`Self::own_run_context`]).
+    /// through a real `WorkflowRow`: `context` is that row's, so every start of the same work
+    /// (a gate retry included) names the same thread.
     pub async fn run_in_workflow(
         &self,
         p: RunStartParams,
+        context: crate::protocol::RunContext,
         exec: Arc<dyn ExactCallExecutor>,
         on_started: Option<RunStartedObserver>,
         on_finish: Option<LocalRunObserver>,
     ) -> BrainResult<Value> {
-        self.run_with_executor(p, exec, on_started, on_finish, StartContext::Own)
-            .await
+        self.run_with_executor(
+            p,
+            exec,
+            on_started,
+            on_finish,
+            StartContext::Thread(context),
+        )
+        .await
     }
 
     fn catalog_cache_key(&self, engine: Engine) -> BrainResult<String> {
