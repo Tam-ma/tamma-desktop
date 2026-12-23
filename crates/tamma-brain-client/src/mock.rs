@@ -48,11 +48,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device::{access_hash, b64d, now_ms, sha256_hex, DpopClaims};
 use crate::protocol::{
-    limits, ActionOutcome, AwaitHumanDirective, ChildOutcome, ChildRunSummary, Decision, ErrorCode,
-    EscalationDirective, ExactCall, HumanWaitKind, ModelTier, NextStepRequest, ReceiptStatus,
-    RespondRequest, Role, RunSummary, SpawnSubWorkflows, StepDirective, SubWorkflowSpawn,
-    WaitOption, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowCatalogTier, DPOP_HEADER,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    limits, ActionOutcome, AnsweredBy, AwaitHumanDirective, ChildOutcome, ChildRunSummary,
+    Decision, ErrorCode, EscalationDirective, ExactCall, HumanWaitKind, ModelTier, NextStepRequest,
+    ReceiptStatus, RespondRequest, Role, RunSummary, SpawnSubWorkflows, StepDirective,
+    SubWorkflowSpawn, WaitOption, WorkflowCatalogEntry, WorkflowCatalogResponse,
+    WorkflowCatalogTier, DPOP_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
+    PROTOCOL_VERSION_V2,
 };
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -138,6 +139,11 @@ struct RunState {
     spent: Vec<String>,
     /// Optional `not_delivered` reason_code to emit on terminal `Complete` (Engine 9 test hook).
     not_delivered_reason: Option<String>,
+    /// Waits the test scripted (see [`MockBrain::set_playbook_waits`]): `(after stage, wait)`.
+    scripted_waits: VecDeque<(String, AwaitHumanDirective)>,
+    /// The open wait is a scripted one: `respond` takes any choice and goes on with the
+    /// playbook.
+    scripted_open: bool,
 }
 
 impl RunState {
@@ -164,6 +170,8 @@ struct State {
     request_paths: Vec<String>,
     request_headers: Vec<HashMap<String, String>>,
     playbooks: HashMap<String, VecDeque<StepDirective>>,
+    /// Scripted waits per playbook (see [`MockBrain::set_playbook_waits`]).
+    playbook_waits: HashMap<String, Vec<(String, AwaitHumanDirective)>>,
     routes: HashMap<String, PlaybookRoutes>,
     v1_only: bool,
     gh: GhMock,
@@ -367,6 +375,25 @@ impl MockBrain {
             .expect("mock state")
             .playbooks
             .insert(id.into(), steps.into());
+    }
+
+    /// Script waits for a playbook: after the receipt of stage `after`, the run asks `wait`
+    /// as given (its `expires_at_ms`, `timeout`, `question_fill`, `questions_from` and
+    /// `reads_stages` untouched; `expires_at_ms: 0` never expires). `/respond` takes any choice,
+    /// or an Engine 9 `answer_not_shown` (`answered_by: auto` with a `reason_code` and no
+    /// choice), and goes on with the playbook's next step, or completes the run.
+    pub fn set_playbook_waits(&self, id: &str, waits: Vec<(&str, AwaitHumanDirective)>) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .playbook_waits
+            .insert(
+                id.into(),
+                waits
+                    .into_iter()
+                    .map(|(after, w)| (after.to_owned(), w))
+                    .collect(),
+            );
     }
 
     /// Install where a playbook's verify stages send a failure (`verify` → `repair` in
@@ -1349,6 +1376,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             "run_context",
             "capabilities",
             "follow_up_of",
+            "inputs",
         ]
     };
     if body
@@ -1401,6 +1429,12 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
     let mut steps = st.playbooks.get(workflow).cloned().unwrap_or_default();
     let playbook: Vec<StepDirective> = steps.iter().cloned().collect();
     let routes = st.routes.get(workflow).cloned().unwrap_or_default();
+    let scripted_waits: VecDeque<(String, AwaitHumanDirective)> = st
+        .playbook_waits
+        .get(workflow)
+        .cloned()
+        .unwrap_or_default()
+        .into();
     let first = steps.pop_front();
     let last_verify = first.as_ref().filter(|s| s.stage_id == "verify").cloned();
     let last_sync = first.as_ref().filter(|s| s.stage_id == "sync").cloned();
@@ -1430,6 +1464,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             review_after_fan_in: coding_child_with_review,
             not_delivered_reason: (workflow == "not-delivered-undo-failed.v2")
                 .then(|| "undo_failed".to_owned()),
+            scripted_waits,
             ..Default::default()
         },
     );
@@ -1546,6 +1581,23 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     if let Some(r) = st.runs.get_mut(&run_id) {
         if r.waiting.is_some() {
             return err(409, ErrorCode::Conflict, "run is waiting for an answer");
+        }
+        if r.scripted_waits
+            .front()
+            .is_some_and(|(after, _)| *after == req.stage_id)
+        {
+            if let Some((_, w)) = r.scripted_waits.pop_front() {
+                r.waiting = Some((w.wait_id.clone(), w.expires_at_ms));
+                r.scripted_open = true;
+                r.event(json!({"kind": "run.awaiting_human", "stage_id": w.stage_id,
+                               "wait_id": w.wait_id}));
+                let token = mint(st, &run_id);
+                let d = Decision::AwaitHuman(w);
+                return (
+                    200,
+                    json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+                );
+            }
         }
         if let (Some(key), Some(out)) = (&req.receipt.action_key, req.receipt.action_outcome) {
             let e = json!({"kind": "action.outcome", "stage_id": req.stage_id,
@@ -1743,46 +1795,6 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             );
         }
     }
-    let complete = |st: &mut State, run_id: &str| {
-        let token = mint(st, run_id);
-        let parent = st.runs.get(run_id).and_then(|r| r.parent.clone());
-        if let Some(r) = st.runs.get_mut(run_id) {
-            r.event(json!({"kind": "run.finished", "outcome": "succeeded"}));
-        }
-        let (outcome, reason_code) = match st
-            .runs
-            .get(run_id)
-            .and_then(|r| r.not_delivered_reason.clone())
-        {
-            Some(code) => (Some(crate::protocol::RunOutcome::NotDelivered), Some(code)),
-            None => (None, None),
-        };
-        let d = Decision::Complete(RunSummary {
-            child_deferrals: Vec::new(),
-            deferral: None,
-            run_id: run_id.to_owned(),
-            parent_run_id: parent,
-            steps_executed: 2,
-            receipt_chain_hash: "c".repeat(64),
-            outcome,
-            reason_code,
-            document: None,
-            assumed: None,
-            next_workflow_id: None,
-            stage_id: None,
-            fix: None,
-            regression_test: None,
-            coding: None,
-            next_flow: None,
-        });
-        if let Some(r) = st.runs.get_mut(run_id) {
-            r.ended = serde_json::to_value(&d).ok();
-        }
-        (
-            200,
-            json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
-        )
-    };
     if req.stage_id == "verify" && req.receipt.status == ReceiptStatus::NeedsRevision {
         if let Some(r) = st.runs.get_mut(&run_id) {
             if r.repair_loops < 1 {
@@ -1879,7 +1891,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         if let Some(r) = st.runs.get_mut(&run_id) {
             r.phase += 1;
         }
-        return complete(st, &run_id);
+        return complete_run(st, &run_id);
     }
     let coding_child = st.runs.get(&run_id).and_then(|r| r.coding_child.clone());
     if let (0, Some(labels)) = (phase, coding_child) {
@@ -2097,16 +2109,59 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                     json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
                 );
             }
-            complete(st, &run_id)
+            complete_run(st, &run_id)
         }
         2 if st.runs.get(&run_id).is_some_and(|r| r.review_after_fan_in) => {
             if let Some(r) = st.runs.get_mut(&run_id) {
                 r.phase = 3;
             }
-            complete(st, &run_id)
+            complete_run(st, &run_id)
         }
         _ => err(409, ErrorCode::Conflict, "run already complete"),
     }
+}
+
+/// Completes a playbook run: `run.finished`, and a `complete` decision it keeps for a later
+/// cancel.
+fn complete_run(st: &mut State, run_id: &str) -> (u16, Value) {
+    let token = mint(st, run_id);
+    let parent = st.runs.get(run_id).and_then(|r| r.parent.clone());
+    if let Some(r) = st.runs.get_mut(run_id) {
+        r.event(json!({"kind": "run.finished", "outcome": "succeeded"}));
+    }
+    let (outcome, reason_code) = match st
+        .runs
+        .get(run_id)
+        .and_then(|r| r.not_delivered_reason.clone())
+    {
+        Some(code) => (Some(crate::protocol::RunOutcome::NotDelivered), Some(code)),
+        None => (None, None),
+    };
+    let d = Decision::Complete(RunSummary {
+        child_deferrals: Vec::new(),
+        deferral: None,
+        run_id: run_id.to_owned(),
+        parent_run_id: parent,
+        steps_executed: 2,
+        receipt_chain_hash: "c".repeat(64),
+        outcome,
+        reason_code,
+        document: None,
+        assumed: None,
+        next_workflow_id: None,
+        stage_id: None,
+        fix: None,
+        regression_test: None,
+        coding: None,
+        next_flow: None,
+    });
+    if let Some(r) = st.runs.get_mut(run_id) {
+        r.ended = serde_json::to_value(&d).ok();
+    }
+    (
+        200,
+        json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+    )
 }
 
 /// `POST /v1/workflows/respond`: answers the open wait of the run named by the token.
@@ -2138,6 +2193,29 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     };
     if req.wait_id.as_deref() != Some(wait_id.as_str()) {
         return err(409, ErrorCode::StaleStep, "stale wait");
+    }
+    if r.scripted_open {
+        let not_shown = req.choice.is_none()
+            && req.answered_by == Some(AnsweredBy::Auto)
+            && req.reason_code.is_some();
+        if req.choice.is_none() && !not_shown {
+            return err(400, ErrorCode::BadRequest, "choice");
+        }
+        r.waiting = None;
+        r.scripted_open = false;
+        r.event(
+            json!({"kind": "run.resumed", "wait_id": wait_id, "choice": req.choice,
+                       "reason_code": req.reason_code, "answered_by": req.answered_by}),
+        );
+        let Some(step) = r.steps.pop_front() else {
+            return complete_run(st, &run_id);
+        };
+        let token = mint(st, &run_id);
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION, "run_token": token,
+                   "decision": Decision::Execute(step)}),
+        );
     }
     let choice = req.choice.clone().unwrap_or_default();
     if !matches!(choice.as_str(), "approve" | "reject") {
@@ -2178,7 +2256,8 @@ fn run_events(st: &mut State, body: &Value) -> (u16, Value) {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
     if let Some((wait_id, expires)) = r.waiting.clone() {
-        if now_ms() >= expires {
+        // `expires_at_ms: 0` is a wait with no deadline: the cell never closes it.
+        if expires > 0 && now_ms() >= expires {
             r.waiting = None;
             r.event(json!({"kind": "run.human_wait_expired", "wait_id": wait_id}));
             r.event(json!({"kind": "run.finished", "outcome": "wait_expired"}));

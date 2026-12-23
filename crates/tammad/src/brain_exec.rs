@@ -8541,6 +8541,7 @@ mod tests {
     }
 
     mod check_results;
+    mod engine9_fill_open_wait;
     mod file_issue_run;
     mod full_cycle_tools;
     mod held_inherited_env;
