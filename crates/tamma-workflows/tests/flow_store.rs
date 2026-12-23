@@ -865,7 +865,7 @@ fn a_start_says_why_there_is_no_flow_and_a_run_keeps_its_version_and_hash() {
     assert!(runs_of(TWO).is_empty());
     // Kept starts are made once: the next flows start nothing more.
     wf.set_shared_flows(fetch(&store, &p).loaded);
-    assert_eq!(runs_of(ONE), [id.clone()]);
+    assert_eq!(runs_of(ONE), std::slice::from_ref(&id));
 
     let row = |sql: &str| db.query_row(sql, [&id], |r| r.get::<_, String>(0)).unwrap();
     let params: Value =
