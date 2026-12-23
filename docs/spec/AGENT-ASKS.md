@@ -484,11 +484,18 @@ held ask) and a turn with a project memory. Such a command is put to the person 
   project's Tamma gets a `HeldCommandAsk` with the command and folder masked
   (`tamma_core::redact::redact_command`).
 - Tamma posts the question in the main chat (`ORC.MESSAGE.APPENDED`, `kind: "step_command"`) and
-  wakes the Orchestrator (`run.asks`, held ask kind `step_command`). The Orchestrator never answers
-  it. Its `workflow.answer` (choice `allow` or `deny`) works only with the `person_message_id` of
-  the person's own reply. That reply must be an inbound person message, written after the
-  question was shown, that clearly allows or refuses, and is used once. A message the
-  Orchestrator wrote, or one relayed from an agent, is refused.
+  wakes the Orchestrator (`run.asks`, held ask kind `step_command`, `orchestrator_may: ["deny"]`).
+  Only the person may allow it. The Orchestrator's `workflow.answer` with choice `allow` works only
+  with the `person_message_id` of the person's own reply. That reply must be an inbound person
+  message, written after the question was shown, that clearly allows or refuses, and is used once.
+  A message the Orchestrator wrote, or one relayed from an agent, is refused.
+- The deny-only mark: the Orchestrator may refuse the command itself (choice `deny`, without
+  `person_message_id`), for example when it is outside what the run should do. The waiting call
+  is refused with `MAIN_CHAT_ORCHESTRATOR_REFUSAL` (`HeldCommandAnswer::OrchestratorRefuses`,
+  decided by `orchestrator`), and `ORC.STEP_COMMAND.REFUSED` is recorded. Nothing is remembered.
+  The question stays with the person: a new try of the same command waits on it again without a
+  second question, and the person's later reply is still remembered as theirs. No answer type
+  lets the Orchestrator allow a command (`HeldCommandAnswer` has no such case).
 - The answer is remembered as the person's decision (`source: person`) for exactly that key, then
   resumes the parked call (`ActiveTurnRegistry::answer_in_main_chat`). Yes runs exactly that
   call. No refuses it (`MAIN_CHAT_REFUSAL`), and the agent goes on: that is not a step failure.

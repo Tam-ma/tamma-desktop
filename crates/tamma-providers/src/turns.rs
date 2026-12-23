@@ -134,6 +134,31 @@ pub trait AgentChannel: Send + Sync {
     }
 }
 
+/// The answer to a workflow step's held command that waits in the main chat
+/// ([`ActiveTurnRegistry::answer_in_main_chat`]). Only the person may allow it: the
+/// Orchestrator's own answer can only refuse (the deny-only mark), so no answer type lets it
+/// run the command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldCommandAnswer {
+    /// The person's yes: exactly the parked call runs.
+    PersonAllows,
+    /// The person's no ([`tamma_decide::decision::MAIN_CHAT_REFUSAL`]).
+    PersonRefuses,
+    /// The Orchestrator's refusal: the call is refused, the question stays with the person
+    /// ([`tamma_decide::decision::MAIN_CHAT_ORCHESTRATOR_REFUSAL`]).
+    OrchestratorRefuses,
+}
+
+impl HeldCommandAnswer {
+    /// Who answered, as the delivered decision records it.
+    pub fn decided_by(self) -> &'static str {
+        match self {
+            Self::PersonAllows | Self::PersonRefuses => "person",
+            Self::OrchestratorRefuses => "orchestrator",
+        }
+    }
+}
+
 /// A workflow step's shell command the rules held and the Orchestrator puts to the person in
 /// the main chat ([`Routing::in_main_chat`]), never with a card in the agent's chat. Carries
 /// the command's remembered-decision key, so the person's answer is kept for exactly this
@@ -4050,18 +4075,18 @@ impl ActiveTurnRegistry {
         result
     }
 
-    /// The person's answer from the main chat to a workflow step's held command
-    /// ([`Routing::in_main_chat`]): `allow` runs exactly the parked call, otherwise it is
-    /// refused with the person's no ([`tamma_decide::decision::MAIN_CHAT_REFUSAL`]), and the
-    /// step goes on. The answer is remembered by whoever verified it was the person's (the
-    /// project's Tamma), never here. Not found when the call no longer waits (it waited its
-    /// bound, or the turn ended): the remembered answer then answers the next try.
+    /// The answer from the main chat to a workflow step's held command
+    /// ([`Routing::in_main_chat`]): the person's yes runs exactly the parked call; the person's
+    /// no, or the Orchestrator's refusal, refuses it with what the agent should do instead
+    /// ([`HeldCommandAnswer`]), and the step goes on. The answer is remembered by whoever
+    /// verified it was the person's (the project's Tamma), never here. Not found when the call
+    /// no longer waits (it waited its bound, or the turn ended): the remembered answer then
+    /// answers the next try.
     pub fn answer_in_main_chat(
         &self,
         turn_id: &str,
         request_id: &str,
-        allow: bool,
-        decided_by: &str,
+        answer: HeldCommandAnswer,
     ) -> Result<Value, HubError> {
         let turn = self.get(turn_id)?;
         let _answering = turn.answering.lock().unwrap_or_else(|p| p.into_inner());
@@ -4075,16 +4100,27 @@ impl ActiveTurnRegistry {
                 "no held command waits with that request_id",
             ));
         }
-        let (choice, decision) = if allow {
-            (ApprovalChoice::AllowOnce, ApprovalDecision::AllowOnce)
-        } else {
-            (
+        let (choice, decision) = match answer {
+            HeldCommandAnswer::PersonAllows => {
+                (ApprovalChoice::AllowOnce, ApprovalDecision::AllowOnce)
+            }
+            HeldCommandAnswer::PersonRefuses => (
                 ApprovalChoice::Deny,
                 ApprovalDecision::deny(tamma_decide::decision::MAIN_CHAT_REFUSAL),
-            )
+            ),
+            HeldCommandAnswer::OrchestratorRefuses => (
+                ApprovalChoice::Deny,
+                ApprovalDecision::deny(tamma_decide::decision::MAIN_CHAT_ORCHESTRATOR_REFUSAL),
+            ),
         };
         Self::deliver(
-            &turn, turn_id, request_id, choice, decision, None, decided_by,
+            &turn,
+            turn_id,
+            request_id,
+            choice,
+            decision,
+            None,
+            answer.decided_by(),
         )
     }
 

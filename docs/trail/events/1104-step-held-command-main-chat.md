@@ -15,12 +15,14 @@ agent: claude
   - Only the person's own reply answers it: `workflow.answer` with a verified `person_message_id`. The Orchestrator's own answer is refused.
   - The answer is written to approval memory as the person's decision, then resumes exactly the parked call.
   - A no refuses the call, and the step goes on.
+  - The Orchestrator may refuse a command itself, but never allow one (the deny-only mark, taken from #1100's c34ebd621). Its refusal remembers nothing, and the question stays with the person.
 - The wait is bounded by spec data (default 1 h, never longer than the approval maximum), and that time is the person's, not the step's. The question itself never expires: a later answer answers the next try.
 - The question survives a restart and re-binds to the same step's retry. An answer that comes after the step moved on keeps nothing.
 
 ## What we learned
 - The turn already had what was needed: parked approvals, `memory_key` on the pending entry, and the answer path (`deliver`). The new path is a flag on routing plus a channel hand-off, not a new wait loop.
 - The driver's own approval bound (`with_approval_timeout`) caps every approval wait. A wait longer than a card's needs that bound raised too, but only on turns that can actually hold a command, so other tests and steps keep their short bound.
+- #1100 built its own version of the ask in parallel (c34ebd621, later reverted there). Its deny-only mark was the piece this PR lacked. Here it is a type (`HeldCommandAnswer`) with no Orchestrator-allow case, rather than a flag on a choice.
 - #1100's key moved while this was being built (it now refuses compound unlisted commands). Merging its branch in, rather than copying its rules, kept a single key.
 
 ## Keep doing

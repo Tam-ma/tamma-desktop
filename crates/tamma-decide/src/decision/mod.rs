@@ -1407,6 +1407,15 @@ pub const MAIN_CHAT_REFUSAL: &str = "the person refused this command in the main
      stays within this step's scope, or, if the step cannot be finished without it, stop and \
      report the blocker back to the Orchestrator in your final message";
 
+/// What a workflow step's agent reads when the Orchestrator refused its held command while the
+/// question waits for the person in the main chat: the Orchestrator may refuse a step's
+/// command, never allow it. Nothing is remembered, and the question stays with the person.
+pub const MAIN_CHAT_ORCHESTRATOR_REFUSAL: &str = "the Orchestrator refused this command for \
+     now; it was not run, and nothing is remembered for it. The question stays with the person \
+     in the main chat. Do the work another way that stays within this step's scope, or, if the \
+     step cannot be finished without it, stop and report the blocker back to the Orchestrator \
+     in your final message";
+
 /// What a workflow step's agent reads when its held command waited in the main chat for as
 /// long as the step's bound allows and the person has not answered yet. The question stays
 /// with the person; their answer is kept and answers the next try of this exact command.

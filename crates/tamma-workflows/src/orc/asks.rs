@@ -61,8 +61,8 @@ const REASON: &str = "This run is still open and waits on a question held for yo
 /// Why the woken turn cannot start another run for the same work, while a step's command
 /// waits for the person.
 const STEP_COMMAND_REASON: &str = "This run is still open: one of its steps waits on the person's answer to a command, in the main chat.";
-/// Why the Orchestrator's own answer to a step's command is refused.
-const STEP_COMMAND_PERSON_ONLY: &str = "Only the person can allow or refuse this command: it is already in the main chat. When they reply, pass their reply on with workflow.answer and person_message_id.";
+/// Why the Orchestrator's own allow of a step's command is refused: it may only refuse.
+const STEP_COMMAND_PERSON_ONLY: &str = "Only the person can allow this command: it is already in the main chat. When they reply, pass their reply on with workflow.answer and person_message_id. You may refuse it yourself (choice deny, without person_message_id): nothing is remembered, and the question stays with the person.";
 /// Why an answer to a step's command whose step moved on is refused.
 const STEP_COMMAND_MOVED_ON: &str = "The step that asked has moved on since, so this answer is not kept: nothing was remembered, and the command is asked again if a step needs it.";
 /// The most of one question's text a wake-up carries.
@@ -297,7 +297,7 @@ pub(crate) fn hold_step_command(
     .emit(tx)?;
     record_wait_shown(tx, STEP_COMMAND, &id, &id, &wf.project_id, &shown, None)?;
     let text = format!(
-        "Run {wf_id} is not done: one of its steps waits on a command only the person may allow, and the question is already in the main chat:\n`{command}`{folder}\nThis is the person's decision: never answer it yourself, and never tell them to answer a card. When the person replies to it, pass their reply on with workflow.answer (workflow_id {wf_id}, choice allow or deny, person_message_id the message id of their reply). Their answer is remembered for exactly this command.",
+        "Run {wf_id} is not done: one of its steps waits on a command only the person may allow, and the question is already in the main chat:\n`{command}`{folder}\nOnly the person may allow it: never allow it yourself, and never tell them to answer a card. When the person replies to it, pass their reply on with workflow.answer (workflow_id {wf_id}, choice allow or deny, person_message_id the message id of their reply). Their answer is remembered for exactly this command. You may refuse it yourself, if it is outside what the run should do (choice deny, without person_message_id): the step is told, nothing is remembered, and the question stays with the person.",
         wf_id = wf.workflow_id
     );
     let context = json!({
@@ -307,6 +307,7 @@ pub(crate) fn hold_step_command(
         "command": command,
         "folder": ask.folder,
         "options": ["allow", "deny"],
+        "orchestrator_may": ["deny"],
     });
     let message_id =
         crate::orc::run_wake_with(tx, wf, WAKE_KIND, text, STEP_COMMAND_REASON, context, now)?;
@@ -1658,8 +1659,12 @@ impl Workflows {
         written: Option<&super::queue::Written>,
     ) -> Result<Value> {
         use tamma_decide::approval_memory::{MemoryDecision, MemorySource, NewMemory, ShapeKey};
+        use tamma_providers::turns::HeldCommandAnswer;
         let Some(msg_id) = person_message_id else {
-            return Err(WorkflowError::invalid(STEP_COMMAND_PERSON_ONLY));
+            if allow {
+                return Err(WorkflowError::invalid(STEP_COMMAND_PERSON_ONLY));
+            }
+            return self.orchestrator_refuses_step_command(workflow_id, ask_id);
         };
         let choice = if allow { "allow" } else { "deny" };
         let now = self.now();
@@ -1732,8 +1737,11 @@ impl Workflows {
         let resumed = self.cfg.ports.agent.answer_held_command(
             e["turn_id"].as_str().unwrap_or_default(),
             e["request_id"].as_str().unwrap_or_default(),
-            allow,
-            PERSON,
+            if allow {
+                HeldCommandAnswer::PersonAllows
+            } else {
+                HeldCommandAnswer::PersonRefuses
+            },
         );
         Ok(json!({
             "answered": STEP_COMMAND,
@@ -1744,6 +1752,56 @@ impl Workflows {
             "message_id": msg_id,
             "person_words": person_words,
             "remembered_as": entry_id,
+            "resumed": resumed,
+        }))
+    }
+
+    /// The Orchestrator's own refusal of a step's held command (the deny-only mark: it may
+    /// refuse, never allow). The waiting call is refused and the step is told
+    /// ([`HeldCommandAnswer::OrchestratorRefuses`]); nothing is remembered, and the question
+    /// stays with the person in the main chat: their later reply is still remembered, and a
+    /// new try of the command waits on it again.
+    fn orchestrator_refuses_step_command(&self, workflow_id: &str, ask_id: &str) -> Result<Value> {
+        use tamma_providers::turns::HeldCommandAnswer;
+        let refused = self.tx(|tx| {
+            let Some(e) = crate::inputs::kept(tx, SCOPE, &key(STEP_COMMAND, ask_id))? else {
+                return Err(WorkflowError::conflict("This was already answered."));
+            };
+            let wf = crate::engine::load_workflow(tx, workflow_id)?;
+            if !step_command_current(tx, &e)? {
+                settled(tx, STEP_COMMAND, ask_id)?;
+                return Ok(None);
+            }
+            ev(
+                "ORC.STEP_COMMAND.REFUSED",
+                json!({
+                    "workflowId": workflow_id,
+                    "askId": ask_id,
+                    "decision": "deny",
+                    "answeredBy": HeldCommandAnswer::OrchestratorRefuses.decided_by(),
+                }),
+            )
+            .tag("workflowId", workflow_id)
+            .tag("projectId", &wf.project_id)
+            .emit(tx)?;
+            Ok(Some(e))
+        })?;
+        let Some(e) = refused else {
+            return Err(WorkflowError::invalid(STEP_COMMAND_MOVED_ON));
+        };
+        let resumed = self.cfg.ports.agent.answer_held_command(
+            e["turn_id"].as_str().unwrap_or_default(),
+            e["request_id"].as_str().unwrap_or_default(),
+            HeldCommandAnswer::OrchestratorRefuses,
+        );
+        Ok(json!({
+            "answered": STEP_COMMAND,
+            "workflow_id": workflow_id,
+            "ask_id": ask_id,
+            "decision": "deny",
+            "answered_by": HeldCommandAnswer::OrchestratorRefuses.decided_by(),
+            "remembered_as": null,
+            "still_with_the_person": true,
             "resumed": resumed,
         }))
     }
