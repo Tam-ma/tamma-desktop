@@ -292,7 +292,8 @@ cases! {
     ConfigValidate "config_validate" => "config.validate", r#"{"content":"autonomy = 80","json":true}"#
         => r#"{"content":"autonomy = 80","format":"json"}"#;
     ConfigProvenance "config_provenance" => "config.provenance", r#"{"path":"routing.default"}"#;
-    ConfigPrompts "config_prompts" => "config.prompts", "{}";
+    ConfigPrompts "config_prompts" => "config.prompts", r#"{"after":"roles/tester/write-tests"}"#;
+    ConfigPrompt "config_prompt" => "config.prompt", r#"{"role":"tester","action":"write-tests"}"#;
     ConfigPromptSet "config_prompt_set" => "config.prompt_set", r#"{"role":"senior_developer","action":"code-review","body":"Review it."}"#;
     ConfigPromptReset "config_prompt_reset" => "config.prompt_reset", r#"{"role":"tester","action":"_system"}"#;
     ConfigSetLocal "config_set_local" => "config.set_local", r#"{"path":"agents.messaging.enabled","value":false}"#;
