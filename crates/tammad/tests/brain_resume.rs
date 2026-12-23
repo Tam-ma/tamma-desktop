@@ -861,12 +861,19 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
     let run = until_bound(&mut c, &workflow).await;
     drive_cards(&mut c, &mock, &workflow, || mock.held_hits() == 1).await;
     assert_eq!(receipts_for(&mock, "verify"), 1, "verified before the stop");
+    // The change is its own commit, off the run branch (which stays at the base): the
+    // checkout's HEAD is the base, so the change is named by what the run recorded.
+    let change = status(&mut c, &workflow).await["outputs"]["implement"]["head"]
+        .as_str()
+        .expect("the recorded change")
+        .to_owned();
     d.shutdown().await;
 
     let before = worktrees(&repo);
     assert_eq!(before.len(), 1, "{before:?}");
     let checkout = before[0].clone();
-    let head = git(&checkout, &["rev-parse", "HEAD"]).trim().to_owned();
+    let base = git(&repo, &["rev-parse", "main"]).trim().to_owned();
+    assert_ne!(change, base, "the change is not the base");
     match lost {
         Lost::Changed => {
             std::fs::write(checkout.join("other.txt"), "another change").unwrap();
@@ -882,7 +889,7 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
         // Every ref that still reaches the change, then the objects themselves.
         let refs = git(
             &repo,
-            &["for-each-ref", "--contains", &head, "--format=%(refname)"],
+            &["for-each-ref", "--contains", &change, "--format=%(refname)"],
         );
         for r in refs.lines().filter(|r| !r.trim().is_empty()) {
             git(&repo, &["update-ref", "-d", r.trim()]);
@@ -891,10 +898,15 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
         git(&repo, &["gc", "--prune=now", "--quiet"]);
         let left = Command::new("git")
             .current_dir(&repo)
-            .args(["cat-file", "-e", &format!("{head}^{{commit}}")])
+            .args(["cat-file", "-e", &format!("{change}^{{commit}}")])
             .status()
             .unwrap();
         assert!(!left.success(), "the change's commit is gone");
+        assert_eq!(
+            git(&repo, &["rev-parse", "main"]).trim(),
+            base,
+            "and only the change: the base is kept"
+        );
     }
 
     set_rules(&home, json!([implement, repair, approve]));
@@ -980,18 +992,17 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
         // What was checked and reviewed again, and pushed, is the checkout as it is now. No
         // change is recorded for it (the old one went), so, as on a run whose implement step
         // never commits, the review reads the checkout itself and the delivery commits only
-        // the tree the new checks ran on.
-        let origin = home.dir.path().join("origin.git");
-        let pushed: Vec<String> = git(
-            &origin,
-            &["for-each-ref", "refs/heads", "--format=%(refname)"],
+        // the tree the new checks ran on. A remote that is no GitHub repository is pushed to
+        // here: the push moves the run's branch in the project (`mode: local`).
+        let branches: Vec<String> = git(
+            &repo,
+            &["for-each-ref", "refs/heads/tamma/", "--format=%(refname)"],
         )
         .lines()
         .map(str::to_owned)
-        .filter(|r| r != "refs/heads/main")
         .collect();
-        assert_eq!(pushed.len(), 1, "{pushed:?}");
-        let files = git(&origin, &["ls-tree", "-r", "--name-only", &pushed[0]]);
+        assert_eq!(branches.len(), 1, "{branches:?}");
+        let files = git(&repo, &["ls-tree", "-r", "--name-only", &branches[0]]);
         assert!(
             files.lines().any(|f| f == "other.txt") && files.lines().any(|f| f == "change.txt"),
             "the checkout as it is now was pushed: {files}"
