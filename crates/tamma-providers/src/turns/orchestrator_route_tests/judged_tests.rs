@@ -66,8 +66,10 @@ impl FakeJudge {
             .called
             .wait_timeout_while(seen, JUDGE_ASKED_BOUND, |seen| seen.len() < n)
             .unwrap();
-        assert!(!waited.timed_out(), "the judge was never asked");
+        let timed_out = waited.timed_out();
+        // Let go of the lock first: a failing assert must not poison it for the judge's thread.
         drop(seen);
+        assert!(!timed_out, "the judge was never asked");
     }
 }
 
