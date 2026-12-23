@@ -718,3 +718,58 @@ fn a_local_server_runs_at_the_default_dial_in_a_step_without_edit_tools() {
     assert_eq!(a["routing"]["rule"], "above_dial", "{a}");
     assert_eq!(judge.calls(), 0);
 }
+
+/// Copies `from` into `to`, folders and files (links are skipped).
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// The merge test's replay (#1117): each shell command a saved run recorded, decided by these
+/// rules at the default dial in a step of its stage, in a copy of the run's checkout, with no
+/// model call (a call the rules would send to the model is counted, and answered by a fake).
+/// Reads `TAMMA_REPLAY_INPUT` (a JSON list of `{command, stage}`) and `TAMMA_REPLAY_CHECKOUT`,
+/// and writes one JSON line per command, by index, to `TAMMA_REPLAY_OUTPUT`. Run by hand.
+#[test]
+#[ignore = "replays saved runs; run by hand with TAMMA_REPLAY_* set"]
+fn replay_saved_runs() {
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    let input: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(var("TAMMA_REPLAY_INPUT")).unwrap()).unwrap();
+    let checkout = PathBuf::from(var("TAMMA_REPLAY_CHECKOUT"));
+    let mut out = String::new();
+    for (i, case) in input.iter().enumerate() {
+        let command = case["command"].as_str().unwrap_or_default();
+        let stage = case["stage"].as_str().unwrap_or("implement");
+        let edits = stage == "implement";
+        let run = Run::new();
+        copy_tree(&checkout, &run.root_path());
+        let judge = FakeJudge::new(LOCAL_RUN);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        let id = format!("replay-{i}");
+        let req = bash(&id, command);
+        let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), stage, edits, &req);
+        let line = json!({
+            "index": i,
+            "allowed": decision.is_allow(),
+            "to": a["routing"]["to"],
+            "rule": a["routing"]["rule"],
+            "action": a["actionId"],
+            "level": a["level"],
+            "decider": a["decider"],
+            "model_calls": judge.calls(),
+        });
+        out.push_str(&line.to_string());
+        out.push('\n');
+    }
+    std::fs::write(var("TAMMA_REPLAY_OUTPUT"), out).unwrap();
+}
