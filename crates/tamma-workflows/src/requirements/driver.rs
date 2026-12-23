@@ -331,6 +331,13 @@ fn thread_note(
     Ok(Some(id))
 }
 
+/// The digest of run `run_id`'s current document, when it has one.
+pub(crate) fn document_sha256(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    Ok(store::data(conn, run_id)
+        .ok()
+        .and_then(|d| current_document_sha256(&d)))
+}
+
 fn current_document_sha256(data: &store::LocalData) -> Option<String> {
     data.document
         .as_deref()
@@ -942,6 +949,9 @@ fn settled_in_chat(work: Option<&WorkflowRow>) -> Vec<stages::ChatSettled> {
         .collect()
 }
 
+/// Where a run's open points that restate its questions are kept (by run id).
+const OPEN_POINT_LINKS_SCOPE: &str = "requirements.open_point_links";
+
 /// See [`approved_document`].
 pub(crate) fn approved_requirements(
     conn: &Connection,
@@ -973,6 +983,12 @@ pub(crate) fn approved_requirements(
             answer: qa.answer,
         });
     }
+    // An open point that restates a question of the run (`restates`) is settled by the
+    // person's answer to that question, also one that left it to Tamma.
+    let links: Vec<(String, String)> =
+        crate::inputs::kept(conn, OPEN_POINT_LINKS_SCOPE, run_id)?
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
     for round in &data.answers {
         for question in data.questions.iter().filter(|q| {
             q.id.starts_with(&format!("r{}q", round.round))
@@ -989,6 +1005,12 @@ pub(crate) fn approved_requirements(
                 .map(str::trim)
                 .filter(|t| !t.is_empty());
             if let Some(answer) = answer {
+                for (point, _) in links.iter().filter(|(_, id)| *id == question.id) {
+                    settled.push(crate::open_points::Settled {
+                        point: point.clone(),
+                        answer: answer.to_owned(),
+                    });
+                }
                 settled.push(crate::open_points::Settled {
                     point: question.text.clone(),
                     answer: answer.to_owned(),
@@ -1776,6 +1798,12 @@ impl Workflows {
             }
             if let Some(doc) = &out.document {
                 d.document = Some(doc.clone());
+                crate::inputs::keep(
+                    tx,
+                    OPEN_POINT_LINKS_SCOPE,
+                    &row.run_id,
+                    &json!(out.open_point_links),
+                )?;
                 // The work run keeps the asked items its requirements were checked against,
                 // with any the person must keep or drop.
                 if let Some(work_id) = row.work_workflow_id.as_deref() {

@@ -249,6 +249,9 @@ pub struct StageOutput {
     /// Asked items the document still leaves out after a repair round, with what it says
     /// instead: the person is asked to keep or drop each one before planning.
     pub asked_proposals: Vec<(String, String)>,
+    /// Each open point of the document that restates a question already asked, with that
+    /// question's id (`restates`): the person's answer to it settles the point.
+    pub open_point_links: Vec<(String, String)>,
 }
 
 impl StageOutput {
@@ -262,6 +265,7 @@ impl StageOutput {
             retry_note: None,
             retry_code: None,
             asked_proposals: Vec::new(),
+            open_point_links: Vec::new(),
         }
     }
 
@@ -336,6 +340,9 @@ pub fn qa_text(asked: &[ReqQuestion], answers: &[AnswerRound]) -> String {
         for round in answers {
             if let Some(a) = round.answers.iter().find(|a| a.question_id == q.id) {
                 out.push_str(&format!("Answer: {}\n", a.answer));
+                if delegates(&a.answer) {
+                    out.push_str(LEFT_TO_TAMMA_NOTE);
+                }
             }
         }
     }
@@ -552,6 +559,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 findings.push_str("Rewrite the document with the change applied; keep everything the change does not touch.\n");
                 change_context(&mut findings);
             }
+            findings.push_str("A question the person left to Tamma (marked so in the answers) is Tamma's to decide: state the decision under assumptions, never under openPoints. A point that the request's own words or the repository's data settle (a value in a data or config file, an existing rule in the code) is not open either: state it under assumptions and say where it comes from (for example: \"the request calls the London room a 24-hour desk\", \"data/rooms.json opens it 00:00–24:00\").\n");
             if let Some(items) = inp.asked_items.brief() {
                 findings.push_str(&items);
                 findings.push('\n');
@@ -563,7 +571,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 ));
             }
             contract.push_str("Give every criterion \"asks\": the ids (ASK-n) of the asked items it delivers (an empty list when the work item gives no asked items). Every asked item that is not dropped is listed by at least one criterion or by \"personChecks\". Group related ASK-n items into cohesive, non-overlapping criteria (one criterion per distinct behaviour listing all ASK-n ids it covers, typically 5–8 criteria unless the work genuinely has more distinct behaviours) rather than splitting into one criterion per sentence. Never put an asked item, or part of one, in outOfScope: only the person drops an asked item.\n");
-            contract.push_str("Reply with one JSON object: \"issueId\" (the issue identity given in the work item, or \"local\" when none is given) and \"criteria\": a list of at least one criterion, each with a unique \"id\" (\"AC-1\", \"AC-2\", …), \"form\" (\"given-when-then\" or \"checklist\"), and \"verifiable\": true; a given-when-then criterion has non-empty \"given\", \"when\" and \"then\", and a checklist criterion has a non-empty \"statement\" (a criterion missing them is dropped). Add \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include — NEVER put any feature, requirement, or deliverable explicitly requested in the user's request or brief into outOfScope), \"assumptions\" (a list of every assumption made, each a concrete decision of what the system does; never one left to the implementer, to be decided later or to existing patterns; empty when none), \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none) and optional \"personChecks\" (a list of purely external checks that cannot be automated or verified in this repo — for example, how a third-party calendar app, physical device, or external service behaves after refresh — each {\"statement\": \"...\", \"dependency\": \"...\", \"limitation\": \"not_installed\" | \"no_account_or_credentials\" | \"no_physical_device\" | \"no_network_access\" | \"production_only\", \"reason\": \"...\", \"asks\": [\"ASK-n\"]}; NEVER put repo-implementable work or mixed repo+external asks exclusively in \"personChecks\" — keep all repo-side behaviour such as stable UIDs, endpoints, or feed output in \"criteria\").\n");
+            contract.push_str("Reply with one JSON object: \"issueId\" (the issue identity given in the work item, or \"local\" when none is given) and \"criteria\": a list of at least one criterion, each with a unique \"id\" (\"AC-1\", \"AC-2\", …), \"form\" (\"given-when-then\" or \"checklist\"), and \"verifiable\": true; a given-when-then criterion has non-empty \"given\", \"when\" and \"then\", and a checklist criterion has a non-empty \"statement\" (a criterion missing them is dropped). Add \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include — NEVER put any feature, requirement, or deliverable explicitly requested in the user's request or brief into outOfScope), \"assumptions\" (a list of every assumption made, each a concrete decision of what the system does; never one left to the implementer, to be decided later or to existing patterns; empty when none), \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none; an entry that restates a question already asked is {\"point\": \"the point\", \"restates\": \"the question's id, for example r1q5\"}, any other entry is the point as a string) and optional \"personChecks\" (a list of purely external checks that cannot be automated or verified in this repo — for example, how a third-party calendar app, physical device, or external service behaves after refresh — each {\"statement\": \"...\", \"dependency\": \"...\", \"limitation\": \"not_installed\" | \"no_account_or_credentials\" | \"no_physical_device\" | \"no_network_access\" | \"production_only\", \"reason\": \"...\", \"asks\": [\"ASK-n\"]}; NEVER put repo-implementable work or mixed repo+external asks exclusively in \"personChecks\" — keep all repo-side behaviour such as stable UIDs, endpoints, or feed output in \"criteria\").\n");
             contract.push_str(&format!(
                 "Use the compact \"checklist\" form (a single concise 1-sentence \"statement\" per criterion — do not emit multi-field given-when-then blocks) and write 5–8 cohesive criteria covering all ASK-n ids unless the work genuinely has more distinct behaviours. Keep the whole document under {} KiB: one short statement per criterion and no repetition. Every later stage reads it whole, so a longer one is sent back to be written shorter.\n",
                 MAX_DOCUMENT_BYTES / 1024
@@ -992,6 +1000,36 @@ pub fn defers(assumption: &str) -> bool {
             .any(|w| matches!(w, "tbd" | "tbc"))
 }
 
+/// What [`qa_text`] adds after an answer that leaves the question to Tamma.
+const LEFT_TO_TAMMA_NOTE: &str = "(The person left this to Tamma: decide it, in line with the request, and state the decision under assumptions. It is not an open point.)\n";
+
+/// Whether the person's answer leaves the question to Tamma ("no preference", "use your
+/// judgment", "up to you") instead of answering it. Such a question is Tamma's to decide, as
+/// when the person skips the questions; an answer that only says they do not know yet is not.
+pub fn delegates(answer: &str) -> bool {
+    let a = answer.to_lowercase().replace('\u{2019}', "'");
+    const LEAVES_IT: &[&str] = &[
+        "no preference",
+        "use your judgment",
+        "use your judgement",
+        "your judgment",
+        "your judgement",
+        "your call",
+        "up to you",
+        "you decide",
+        "you choose",
+        "your choice",
+        "whatever you think",
+        "whichever you think",
+        "i don't mind",
+        "either is fine",
+        "either way is fine",
+        "doesn't matter to me",
+        "no strong opinion",
+    ];
+    LEAVES_IT.iter().any(|p| a.contains(p))
+}
+
 /// The heading of the points only the person can settle (see [`open_points`]).
 pub const OPEN_POINTS_HEADING: &str = "## Open points";
 
@@ -1285,7 +1323,7 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     }
     // A writer can rephrase open points. If it returns a partial list, request a
     // complete rewrite before dropping any unsettled seeds.
-    let mut open = strings(&body["openPoints"]);
+    let (mut open, open_point_links) = open_point_entries(&body["openPoints"], &inp.asked);
     let skipped = decides_open_points(inp.assumption_reason.as_deref());
     let point_keys = |points: &[String]| {
         points
@@ -1374,7 +1412,35 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     });
     out.document = Some(document);
     out.asked_proposals = asked_proposals;
+    out.open_point_links = open_point_links;
     out
+}
+
+/// The writer's open points, and the ones that restate a question asked in this run with
+/// that question's id. A `restates` that names no question asked is ignored.
+fn open_point_entries(v: &Value, asked: &[ReqQuestion]) -> (Vec<String>, Vec<(String, String)>) {
+    let mut points = Vec::new();
+    let mut links = Vec::new();
+    for entry in v.as_array().into_iter().flatten() {
+        let Some(text) = entry
+            .as_str()
+            .or_else(|| entry["point"].as_str())
+            .or_else(|| entry["description"].as_str())
+            .map(|s| clip(s, 1000))
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if let Some(id) = entry["restates"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| asked.iter().any(|q| q.id == *id))
+        {
+            links.push((text.clone(), id.to_owned()));
+        }
+        points.push(text);
+    }
+    (points, links)
 }
 
 /// The requirements document (Markdown). Its sha256 is the only part that leaves.
@@ -1415,6 +1481,59 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_that_leaves_the_question_to_tamma_is_marked_for_the_writer() {
+        assert!(delegates(
+            "No preference; the ticket doesn't specify that. Use your judgment and keep to the original request."
+        ));
+        assert!(delegates("Up to you."));
+        assert!(!delegates("I don't know yet."));
+        assert!(!delegates("Admins only, CSV"));
+        let asked = vec![ReqQuestion {
+            id: "r1q5".into(),
+            text: "What happens to a moved meeting later?".into(),
+            options: vec![],
+        }];
+        let answers = vec![AnswerRound {
+            round: 1,
+            answers: vec![Answer {
+                question_id: "r1q5".into(),
+                answer: "No preference.".into(),
+            }],
+            ..AnswerRound::default()
+        }];
+        assert!(qa_text(&asked, &answers).contains("The person left this to Tamma"));
+    }
+
+    #[test]
+    fn an_open_point_names_the_asked_question_it_restates() {
+        let asked = vec![ReqQuestion {
+            id: "r1q2".into(),
+            text: "Which bookings that cross midnight should London allow?".into(),
+            options: vec![],
+        }];
+        let (points, links) = open_point_entries(
+            &json!([
+                {"point": "Is London open all 24 hours?", "restates": "r1q2"},
+                {"point": "Which calendar client?", "restates": "r9q9"},
+                "Which time zone?"
+            ]),
+            &asked,
+        );
+        assert_eq!(
+            points,
+            [
+                "Is London open all 24 hours?",
+                "Which calendar client?",
+                "Which time zone?"
+            ]
+        );
+        assert_eq!(
+            links,
+            [("Is London open all 24 hours?".to_owned(), "r1q2".to_owned())]
+        );
+    }
 
     fn inputs() -> StageInputs {
         StageInputs {

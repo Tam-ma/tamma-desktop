@@ -210,6 +210,48 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
     Ok(message_id)
 }
 
+/// A held ask the Orchestrator put to the person with `chat.ask` is shown to them by its
+/// latest question after the wake-up: their reply after it answers the ask, and the
+/// Orchestrator passes it on with `workflow.answer` (`person_message_id`) instead of giving
+/// them the card as well. An approval is bound to the document as it was when asked.
+fn shown_in_chat(tx: &Connection, held: &Value) -> Result<()> {
+    let (Some(kind), Some(id), Some(wait_id), Some(project), Some(wake)) = (
+        held["kind"].as_str(),
+        held["id"].as_str(),
+        held["wait_id"].as_str(),
+        held["project_id"].as_str(),
+        held["message_id"].as_str(),
+    ) else {
+        return Ok(());
+    };
+    let asked: Option<String> = tx
+        .query_row(
+            "SELECT message_id FROM orc_messages
+             WHERE project_id = ?1 AND channel = 'chat' AND direction = 'outbound'
+               AND kind = 'orc' AND json_extract(body, '$.asks') = 1
+               AND seq > (SELECT seq FROM orc_messages WHERE message_id = ?2)
+             ORDER BY seq DESC LIMIT 1",
+            params![project, wake],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(asked) = asked else { return Ok(()) };
+    let document_sha256 = if kind == REQUIREMENTS {
+        crate::requirements::driver::document_sha256(tx, id)?
+    } else {
+        None
+    };
+    record_wait_shown(
+        tx,
+        kind,
+        id,
+        wait_id,
+        project,
+        &asked,
+        document_sha256.as_deref(),
+    )
+}
+
 /// Whether the wait `wait_id` of `(kind, id)` is held for the Orchestrator.
 pub(crate) fn held(conn: &Connection, kind: &str, id: &str, wait_id: &str) -> Result<bool> {
     Ok(crate::inputs::kept(conn, SCOPE, &key(kind, id))?
@@ -514,6 +556,8 @@ fn matches_requirements_approve(norm: &str) -> bool {
         "approve this",
         "approve the requirements",
         "approve these requirements",
+        "approve as described",
+        "approve as written",
         "approve the plan",
         "yes approve",
         "yes, approve",
@@ -1239,6 +1283,7 @@ impl Workflows {
                     let already = e["awaiting_chat"] == true;
                     e["awaiting_chat"] = json!(true);
                     crate::inputs::keep(tx, SCOPE, &k, &e)?;
+                    shown_in_chat(tx, &e)?;
                     if !already {
                         crate::engine::set_stage_waiting_on_person(
                             tx,

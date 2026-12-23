@@ -7956,3 +7956,148 @@ fn a_requirements_step_reads_the_results_of_the_earlier_stages_it_names() {
         "{write}"
     );
 }
+
+/// Bench run s1 (orch-claude-opus-5) at 13:24:41: the Orchestrator asked about a held approval
+/// with `chat.ask`, the person replied "Approve as described" (one of the options it offered),
+/// and passing that reply on failed with "This question has not been shown to the person in
+/// main chat yet". A `chat.ask` for a held wait shows that wait to the person, so their reply
+/// after it answers it, and the approval is asked once.
+#[test]
+fn a_held_approval_asked_in_chat_takes_the_persons_reply() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    // Below the approval's level (55): the approval is the person's; the clean draft is held
+    // for the Orchestrator first.
+    set_dial(&wf, 50);
+    let (work, run) = held_approval(&h, &model, &wf, &[]);
+    let wakes = ask_wakes(&h);
+    let (wake, _) = &wakes[0];
+    tamma_says(
+        &h,
+        "",
+        vec![ToolCall {
+            tool: "chat.ask".into(),
+            args: json!({"questions": [{"id": "approve",
+                "text": "Approve the requirements for the invoice export?",
+                "options": ["Approve as described", "I want changes (I'll explain)"]}]}),
+        }],
+    );
+    wf.orc_wake("proj", wake).unwrap();
+    assert_eq!(get(&wf, &run)["waiting_for_you"], false);
+
+    // The turn for their reply passes it on, naming the reply.
+    tamma_says(
+        &h,
+        "",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "approve",
+                "person_message_id": tamma_workflows::ports::TURN_MESSAGE_ID}),
+        }],
+    );
+    tamma_says(&h, "Approved; planning starts.", vec![]);
+    let out = person_says(&wf, "Approve as described");
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
+    assert_eq!(answered[0]["answeredBy"], "person", "{answered:?}");
+}
+
+/// The person's answer that hands a question to Tamma, word for word from bench run s1.
+const LEFT_TO_TAMMA: &str =
+    "No preference; the ticket doesn't specify that. Use your judgment and keep to the original request.";
+
+/// Bench run s1 (orch-claude-opus-5): the person answered round question r1q5 (and r1q2) with
+/// "No preference … Use your judgment", the draft turned both into open points, the person
+/// approved the requirements, and an "Open points in the requirements" card asked both again
+/// (13:25:08). An open point that restates a round question names its id (`restates`); a
+/// question the person answered, or left to Tamma, is settled, so approving never opens a
+/// second card for it.
+#[test]
+fn open_points_that_restate_answered_or_delegated_questions_are_never_asked_again() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 75);
+    wf.set_waker(Arc::new(|_, _| {}));
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [
+            {"text": "When someone moves one meeting in a series, which meetings should move?", "options": ["Only this one", "Let the user pick"]},
+            {"text": "Which bookings that cross midnight should London allow?", "options": ["Only ones ending at midnight", "Any that cross into the next day"]},
+            {"text": "If a move crosses a clock change, how should the meeting's length be measured?", "options": ["Same real elapsed time"]},
+            {"text": "How should the room feed show a moved meeting?", "options": ["Same UID, higher SEQUENCE"]},
+            {"text": "What should happen to a moved meeting when the series is moved or edited later?", "options": ["It keeps its moved time", "It follows the series again"]},
+        ]}),
+    );
+    let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
+    model.push(
+        "write",
+        json!({
+            "issueId": "local",
+            "summary": "Move a room booking or a recurring series.",
+            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A booking or a series can be moved.", "asks": asks}],
+            "outOfScope": [],
+            "assumptions": [],
+            "openPoints": [
+                {"point": "When a later 'this and following' move covers an occurrence that was moved on its own earlier, does that occurrence shift by the same amount from its moved time, or stay where it is?", "restates": "r1q5"},
+                {"point": "Is the London room open all 24 hours, so that any booking that crosses midnight is within opening hours?", "restates": "r1q2"}
+            ]
+        }),
+    );
+    let (work, run) = start(
+        &wf,
+        "Let people move a booking instead of cancelling and re-booking, recurring meetings included. Fix the London room, our 24-hour night desk: bookings that cross midnight are refused.",
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    let answers: Vec<Value> = r["wait"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| {
+            let id = q["id"].as_str().unwrap();
+            let answer = match id {
+                "r1q2" | "r1q5" => LEFT_TO_TAMMA,
+                _ => "Let the user pick; same elapsed time; same UID with a higher SEQUENCE.",
+            };
+            json!({"question_id": id, "answer": answer})
+        })
+        .collect();
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    // The person sees the points as written, without the link.
+    let doc = r["document"].as_str().unwrap();
+    assert!(
+        doc.contains("Is the London room open all 24 hours"),
+        "{doc}"
+    );
+    assert!(!doc.contains("r1q2"), "{doc}");
+    // The writer is told that a question left to Tamma is Tamma's to decide.
+    let write = model.last_prompt("write");
+    assert!(write.contains("left this to Tamma"), "{write}");
+    assert!(write.contains("\"restates\""), "{write}");
+
+    // The person approves on the card.
+    respond(&wf, &run, "approve");
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    wf.drive(&work).unwrap();
+    assert_eq!(
+        open_points_task(&wf, &work),
+        Value::Null,
+        "points that restate answered or delegated questions are not asked again"
+    );
+    assert!(
+        !h.events_of("TASK.GATE.OPENED")
+            .iter()
+            .any(|e| e["title"] == "Open points in the requirements"),
+        "no open-points card opened"
+    );
+}
