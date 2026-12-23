@@ -2330,6 +2330,23 @@ async fn a_blocked_merge_step_fails_and_names_the_branch_instead_of_reporting_do
         })),
         "the blocked merge must name the branch and why: {chat:?}"
     );
+    // The branch the message names exists and holds the work.
+    let notice = chat
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|s| s.starts_with("Not merged."))
+        .unwrap();
+    let branch = notice
+        .split("Your work is on branch ")
+        .nth(1)
+        .and_then(|rest| rest.split_once(". "))
+        .map(|(branch, _)| branch)
+        .unwrap_or_else(|| panic!("no branch in {notice}"));
+    assert_eq!(
+        git(&repo, &["show", &format!("{branch}:change.txt")]),
+        "LITE-DELIVERY-MARKER",
+        "the named branch {branch} holds the work"
+    );
     assert_eq!(
         git(&repo, &["show", "main:change.txt"]),
         "before",

@@ -285,6 +285,16 @@ impl GitHub {
         }
     }
 
+    pub(super) fn set_pr_head(&mut self, repo: &str, number: u64, sha: &str) {
+        if let Some(p) = self
+            .repos
+            .get_mut(repo)
+            .and_then(|r| r.prs.get_mut(&number))
+        {
+            sha.clone_into(&mut p.head_sha);
+        }
+    }
+
     pub(super) fn set_pr_merge_sha(&mut self, repo: &str, number: u64, sha: &str) {
         if let Some(r) = self.repos.get_mut(repo) {
             if let Some(p) = r.prs.get_mut(&number) {
