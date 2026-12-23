@@ -287,6 +287,20 @@ options = [
 required_any_option = ["-e", "-u", "-x", "-E", "-o"]
 examples = { match = ["set -e", "set -eu", "set -euo pipefail", "set -o pipefail", "set -x"], not_match = ["set -- a b", "set -a", "set -f", "set -o posix", "set x", "set"] }
 
+# `set -- WORDS` (`set -- "$@" --verbose` in a wrapper): it replaces only the script's own
+# words, `$1` on. It runs nothing and reads nothing; the script reader stops filling `$@`
+# for the rest of a body that does it, so what the words run later is read as not known.
+# `set WORDS` with no `--` (it also takes options) is not read.
+[[form]]
+id = "set.positionals"
+command = "set"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "required"
+positionals = { post_dd = [{ kind = { kind = "text" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["set --", "set -- a b", "set -- --verbose"], not_match = ["set a b", "set -x -- a"] }
+
 [[form]]
 id = "false.noop"
 command = "false"
