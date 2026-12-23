@@ -25021,6 +25021,12 @@ mod tests {
             ("npm exec --offline vite", None),
             ("bunx vite", None),
             ("./npx --no vite", None),
+            // Windows program files are the same launchers (`launcher_suffixes`).
+            ("npx.cmd --no vite", Some(2)),
+            ("NPX.EXE --no-install vite", Some(2)),
+            ("pnpm.cmd exec vitest run", Some(2)),
+            ("npx.cmd vite", None),
+            ("bunx.exe vite", None),
         ] {
             assert_eq!(launcher_args(&words(command), 0), at, "{command}");
         }

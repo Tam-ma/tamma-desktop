@@ -48,6 +48,14 @@ const MAY_DOWNLOAD: &[&str] = &[
     "bun x vite",
     "pnpm dlx vite",
     "yarn dlx vite",
+    // The same launchers by their Windows program files, on every OS (the map's
+    // `launcher_suffixes`): a name in any case, a quoted drive path, a Git Bash path.
+    "npx.cmd vite",
+    "NPX.CMD --yes vite",
+    r"'C:\nodejs\npx.cmd' vite",
+    "/c/nodejs/npx.exe vite",
+    "bunx.exe vite",
+    "pnpm.cmd dlx vite",
 ];
 
 #[test]

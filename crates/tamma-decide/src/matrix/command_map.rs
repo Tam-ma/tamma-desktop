@@ -399,6 +399,10 @@ pub struct CommandMapSpec {
     /// [`LauncherSpec`]: the package managers' launchers, and when each may fetch a package.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launchers: Vec<LauncherSpec>,
+    /// The endings a launcher's program file may have on Windows (`npx.cmd`, `bunx.exe`),
+    /// matched in any case: the launcher is the same program.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launcher_suffixes: Vec<String>,
     /// Programs run by a path that are the project's own wrapper of a listed tool, read by
     /// their own forms (`./gradlew`), never as a program file the rules cannot read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -499,6 +503,8 @@ struct RawCommandMapPayload {
     #[serde(default)]
     launchers: Vec<LauncherSpec>,
     #[serde(default)]
+    launcher_suffixes: Vec<String>,
+    #[serde(default)]
     project_wrappers: Vec<String>,
     #[serde(default)]
     forms: Vec<serde_json::Value>,
@@ -562,6 +568,8 @@ pub struct CommandMap {
     output_flags: Vec<OutputFlagsSpec>,
     /// [`CommandMapSpec::launchers`].
     launchers: Vec<LauncherSpec>,
+    /// [`CommandMapSpec::launcher_suffixes`], in lower case.
+    launcher_suffixes: Vec<String>,
     /// [`CommandMapSpec::project_wrappers`].
     project_wrappers: Vec<String>,
     dropped_forms: Vec<DroppedForm>,
@@ -2404,6 +2412,7 @@ impl CommandMap {
             exact_programs: HashSet::new(),
             output_flags: Vec::new(),
             launchers: Vec::new(),
+            launcher_suffixes: Vec::new(),
             project_wrappers: Vec::new(),
             dropped_forms: Vec::new(),
         }
@@ -2571,6 +2580,11 @@ impl CommandMap {
             exact_programs: raw.exact_programs.into_iter().collect(),
             output_flags: raw.output_flags,
             launchers: raw.launchers,
+            launcher_suffixes: raw
+                .launcher_suffixes
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect(),
             project_wrappers: raw.project_wrappers,
             dropped_forms,
         })
@@ -2719,7 +2733,20 @@ impl CommandMap {
         let Some(word) = words.get(at).map(AsRef::as_ref) else {
             return Launched::NotLauncher;
         };
-        let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        // The program's name: its file name, out of any quotes a caller wrote it back in
+        // (`'C:\nodejs\npx.cmd'`), in lower case and without a Windows ending the map lists.
+        let file = word
+            .trim_matches(['\'', '"'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(word)
+            .trim_matches(['\'', '"'])
+            .to_ascii_lowercase();
+        let base = self
+            .launcher_suffixes
+            .iter()
+            .find_map(|s| file.strip_suffix(s.as_str()))
+            .unwrap_or(file.as_str());
         let mut j = self.output_flags_end(words, at);
         let next = words.get(j).map(AsRef::as_ref);
         let Some(spec) = self.launchers.iter().find(|l| {
