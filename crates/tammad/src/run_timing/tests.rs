@@ -2775,3 +2775,76 @@ fn unmatched_earlier_attempt_does_not_steal_later_cli_and_cost_reflects_reported
         t.notes
     );
 }
+
+/// Each Orchestrator turn shows the sections of the prompt it started from (the newest its
+/// project sized before the turn began), sizes only; a run's own turns show none, and the
+/// sizing changes no bucket.
+#[test]
+fn an_orchestrator_turn_shows_the_size_of_each_prompt_section() {
+    use tamma_workflows::orc::subthreads::PROMPT_SIZED;
+    assert!(TYPES.contains(&PROMPT_SIZED));
+    let chat = &[("projectId", "p1")];
+    let sized = |seq, ms, history: u64| {
+        at(
+            seq,
+            PROMPT_SIZED,
+            ms,
+            json!({"projectId": "p1", "totalChars": 100 + history,
+                   "sections": [{"item": "context", "entries": 1, "chars": 100},
+                                {"item": "history", "entries": 2, "chars": history}]}),
+            chat,
+        )
+    };
+    let events = vec![
+        at(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"}), WFX),
+        sized(2, 5_000, 40),
+        turn_at(3, 20_000, 10_000, "orc-default", chat),
+        sized(4, 25_000, 70),
+        // Another project's sizing is not this run's.
+        at(
+            5,
+            PROMPT_SIZED,
+            29_000,
+            json!({"projectId": "p2", "sections": []}),
+            &[("projectId", "p2")],
+        ),
+        turn_at(6, 40_000, 10_000, "orc-default", chat),
+        turn_at(7, 50_000, 5_000, "wf-x", WFX),
+        at(
+            8,
+            "WORKFLOW.RUN.COMPLETED",
+            60_000,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+            WFX,
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    let history = |i: usize| {
+        t.turns[i]
+            .prompt_sections
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|s| s.item == "history")
+            .unwrap()
+            .chars
+    };
+    assert_eq!(t.turns.len(), 3);
+    assert_eq!((history(0), history(1)), (40, 70));
+    assert_eq!(
+        t.turns[0].prompt_sections.as_ref().unwrap()[0],
+        PromptSection {
+            item: "context".into(),
+            entries: 1,
+            chars: 100
+        }
+    );
+    assert!(t.turns[2].prompt_sections.is_none());
+    let without: Vec<StoredEvent> = events
+        .iter()
+        .filter(|e| e.event_type.as_str() != PROMPT_SIZED)
+        .cloned()
+        .collect();
+    assert_eq!(build("wf-x", &without).unwrap().buckets, t.buckets);
+    assert_adds_up(&t);
+}
