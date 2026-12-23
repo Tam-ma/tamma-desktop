@@ -11,7 +11,7 @@ use tamma_providers::driver::{TokenUsage, TurnOutcome, TurnRequest};
 use tamma_providers::drivers::{ScriptedAccount, ScriptedFactory};
 use tamma_workflows::issues::{Issue, IssueRef, RecordingIssues, Tracker, TRIAGING_LABEL};
 
-const SEAT: &str = "h.e30.s";
+pub(super) const SEAT: &str = "h.e30.s";
 const MARKER: &str = "SENTINEL-desktop-triage-189";
 const PROJECT: &str = "billing";
 const TITLE_CANARY: &str = "CANARY-TRIAGE-TITLE-189-4f2a";
@@ -80,17 +80,18 @@ pub(super) fn reply(output: String) -> TurnOutcome {
 }
 
 pub(super) struct World {
-    _dir: tempfile::TempDir,
+    pub(super) _dir: tempfile::TempDir,
     /// The run store's database, for reading what a gate recorded.
     pub(super) workflows_db: PathBuf,
     pub(super) wf: Arc<Workflows>,
     pub(super) hub: Arc<ProviderHub>,
     pub(super) account: Arc<ScriptedAccount>,
-    issues: Arc<RecordingIssues>,
+    pub(super) issues: Arc<RecordingIssues>,
     pub(super) mock: MockBrain,
     pub(super) svc: BrainService,
-    /// The Brain client's own folder, for opening the service again as after a restart.
-    brain_dir: PathBuf,
+    /// What the Brain client opened with, for opening it again as after a restart.
+    brain_root: PathBuf,
+    event_poll: Option<std::time::Duration>,
     checkout: PathBuf,
     worktree: PathBuf,
     pids: tamma_core::agent_pids::AgentPidRegistry,
@@ -102,16 +103,39 @@ pub(super) async fn world() -> World {
 
 /// [`world`] with a workspace for the runs' managed checkouts.
 pub(super) async fn world_with_checkouts() -> World {
-    world_built(None, true).await
+    world_built(None, true, None).await
+}
+
+/// [`world`] whose paused runs read their events every `poll`.
+pub(super) async fn world_with_event_poll(poll: std::time::Duration) -> World {
+    world_built(None, false, Some(poll)).await
 }
 
 async fn world_with(decisions: Option<Arc<dyn tamma_decide::DecisionEngine>>) -> World {
-    world_built(decisions, false).await
+    world_built(decisions, false, None).await
+}
+
+/// The Brain config the test world's service opens with (a restart opens it again).
+pub(super) fn brain_config(
+    dir: &std::path::Path,
+    poll: Option<std::time::Duration>,
+) -> BrainConfig {
+    let mut bcfg = BrainConfig::new(dir.join("brain"));
+    bcfg.retry = RetryPolicy {
+        attempts: 2,
+        base: std::time::Duration::from_millis(5),
+        max: std::time::Duration::from_millis(10),
+    };
+    if let Some(poll) = poll {
+        bcfg.event_poll = poll;
+    }
+    bcfg
 }
 
 async fn world_built(
     decisions: Option<Arc<dyn tamma_decide::DecisionEngine>>,
     checkouts: bool,
+    event_poll: Option<std::time::Duration>,
 ) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
@@ -189,7 +213,7 @@ async fn world_built(
         ],
         MARKER,
     );
-    let svc = open_brain(&dir.path().join("brain"), &mock, &pids).await;
+    let svc = open_brain(brain_config(dir.path(), event_poll), &mock, &pids).await;
 
     // The person's checkout and the run's own worktree are different folders.
     let checkout = dir.path().join("checkout");
@@ -197,7 +221,7 @@ async fn world_built(
     std::fs::create_dir_all(&checkout).unwrap();
     std::fs::create_dir_all(&worktree).unwrap();
     std::fs::write(checkout.join("README.md"), "person's file\n").unwrap();
-    let brain_dir = dir.path().join("brain");
+    let brain_root = dir.path().to_path_buf();
     World {
         _dir: dir,
         workflows_db,
@@ -207,25 +231,20 @@ async fn world_built(
         issues,
         mock,
         svc,
-        brain_dir,
+        brain_root,
+        event_poll,
         checkout: tamma_core::paths::canonicalize(checkout).unwrap(),
         worktree: tamma_core::paths::canonicalize(worktree).unwrap(),
         pids,
     }
 }
 
-/// The Brain client on `dir`, signed in to `mock` with this computer registered.
+/// The Brain client opened with `bcfg`, signed in to `mock` with this computer registered.
 async fn open_brain(
-    dir: &std::path::Path,
+    bcfg: BrainConfig,
     mock: &MockBrain,
     pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> BrainService {
-    let mut bcfg = BrainConfig::new(dir.to_path_buf());
-    bcfg.retry = RetryPolicy {
-        attempts: 2,
-        base: std::time::Duration::from_millis(5),
-        max: std::time::Duration::from_millis(10),
-    };
     let idle = Arc::new(DaemonExecutor::new(
         None,
         None,
@@ -255,7 +274,12 @@ impl World {
     /// folder, as the next daemon does.
     pub(super) async fn restart_brain(&mut self) {
         self.svc.shutdown(std::time::Duration::from_secs(10)).await;
-        self.svc = open_brain(&self.brain_dir, &self.mock, &self.pids).await;
+        self.svc = open_brain(
+            brain_config(&self.brain_root, self.event_poll),
+            &self.mock,
+            &self.pids,
+        )
+        .await;
     }
 
     /// [`Self::executor_for`] without the triage issue: an executor for any run of `row`.
