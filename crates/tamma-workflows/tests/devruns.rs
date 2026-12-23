@@ -15944,6 +15944,76 @@ fn restarting_work_while_coding_is_still_off_waits_again_on_the_same_request() {
     assert_past_implement(&wf, &work);
 }
 
+/// Work started while coding is off: it waits on `flow_off`, said once.
+fn waiting_on_coding_off(f: &Fx, wf: &Workflows) -> String {
+    wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let work = f.start(wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    assert_eq!(work_status(wf, &work), "waiting");
+    assert_eq!(flow_off_said(&f.h, &work), (1, 1));
+    work
+}
+
+#[test]
+fn work_waiting_while_coding_is_off_can_be_cancelled_and_stays_cancelled() {
+    let f = fx();
+    let wf = f.open();
+    let work = waiting_on_coding_off(&f, &wf);
+    wf.workflow_cancel(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    assert_eq!(work_status(&wf, &work), "cancelled");
+    // Coding on again releases nothing: the wait ended with the cancel.
+    wf.set_shared_flows(Default::default());
+    assert!(wf.resume_flow_off_waits().unwrap().is_empty());
+    wf.drive(&work).unwrap();
+    assert_eq!(work_status(&wf, &work), "cancelled");
+    assert!(devruns(&wf).is_empty());
+    assert!(f.agent.calls().is_empty());
+    assert!(f
+        .h
+        .events_of("WORKFLOW.RUN.RESUMED")
+        .iter()
+        .all(|e| e["workflow_id"] != work.as_str()));
+}
+
+#[test]
+fn a_store_that_drops_or_breaks_the_coding_entry_releases_the_work_onto_the_built_in_path() {
+    let broken = || tamma_workflows::shared_flows::load(&[(coding::LOCAL_WORKFLOW_ID, "{")]);
+    for (case, flows) in [("removed", Default::default()), ("broken", broken())] {
+        let f = fx();
+        let wf = f.open();
+        let work = waiting_on_coding_off(&f, &wf);
+        wf.set_shared_flows(flows);
+        assert_ne!(work_status(&wf, &work), "waiting", "{case}");
+        wf.drive(&work).unwrap();
+        assert_past_implement(&wf, &work);
+        assert_eq!(devruns(&wf).len(), 1, "{case}");
+        assert_eq!(flow_off_said(&f.h, &work), (1, 1), "{case}");
+    }
+}
+
+#[test]
+fn a_daemon_restart_while_coding_is_off_says_nothing_new() {
+    let f = fx();
+    let wf = f.open();
+    let work = waiting_on_coding_off(&f, &wf);
+    let before = status(&wf, &work);
+    drop(wf);
+    // As the daemon does: the saved store index is published before recovery drives runs.
+    let wf = f.open();
+    wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
+    wf.recover().unwrap();
+    let after = status(&wf, &work);
+    assert_eq!(after["status"], "waiting", "{after}");
+    assert_eq!(after["escalation"], before["escalation"]);
+    assert_eq!(flow_off_said(&f.h, &work), (1, 1));
+    assert!(devruns(&wf).is_empty());
+    assert!(f.agent.calls().is_empty());
+}
+
 #[test]
 fn an_answered_escalation_is_kept_while_coding_is_off_and_never_asked_again() {
     let f = fx();

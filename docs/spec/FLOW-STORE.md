@@ -112,7 +112,9 @@ its place.
 - The request lives in that work run, also across a restart. When a later load of the flows
   shows the flow on again (the next store check, or the daemon's start), the run goes on by
   itself (`WORKFLOW.RUN.RESUMED`, `resumed_by: "flow_on"`) and starts its coding or debug
-  run then. The person can also cancel it.
+  run then. A load where the entry is gone or broken releases it the same way, onto the
+  built-in path. The person can also cancel it: a cancelled run stays cancelled when the flow
+  comes back on.
 - A continuation that a person's escalation answer asked for keeps that answer with the
   stage (`<key>_continuation`) before it waits. When it goes on, it uses the answer and asks
   nothing again.
