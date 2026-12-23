@@ -1521,8 +1521,8 @@ fn mutating_verify_gate_and_added_tests_without_test_command_both_fail_closed() 
         r4_row["wait"]["question"]
             .as_str()
             .unwrap_or_default()
-            .contains("existing_tests_edited"),
-        "deleting all inline tests from tracked source file must trigger existing_tests_edited: {r4_row}"
+            .contains("red_tests_edited"),
+        "deleting all inline tests from tracked source file must refuse with tamma#873's red_tests_edited: {r4_row}"
     );
 }
 

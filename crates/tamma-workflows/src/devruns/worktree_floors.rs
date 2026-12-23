@@ -250,6 +250,10 @@ pub struct FloorCheck<'a> {
     pub tracked_test_files: &'a [String],
     pub base_tracked_snapshot: &'a [(String, Option<String>)],
     pub base_tracked_snapshot_incomplete: bool,
+    /// The files the run changed from its base commit to the worktree, committed edits
+    /// included, less what the person had changed before the run and the run left alone. The
+    /// new-test proof covers all of them, not only what this turn left uncommitted.
+    pub run_changes: &'a [String],
 }
 
 /// Enforces the shared worktree safety floors after any model turn (local engine-3 OR Brain).
@@ -316,8 +320,13 @@ where
     // Floor 3: Unconditional new-tests-fail-on-base proof whenever new tests were added.
     // A change with zero new tests (docs, pure refactor) passes this proof; review judges
     // whether tests were needed.
-    let new_test_files =
-        files_with_added_tests(check.git, check.root, check.base_ref, &changed_since_start);
+    let mut proved = changed_since_start.clone();
+    for p in check.run_changes {
+        if !proved.contains(p) {
+            proved.push(p.clone());
+        }
+    }
+    let new_test_files = files_with_added_tests(check.git, check.root, check.base_ref, &proved);
     if !new_test_files.is_empty() {
         if let Some(prove) = verify_new_tests_fail_on_base {
             match prove(&new_test_files) {
@@ -462,6 +471,7 @@ mod tests {
                 read_only: true,
                 tracked_test_files: &[],
                 base_tracked_snapshot: &[],
+                run_changes: &[],
                 base_tracked_snapshot_incomplete: false,
             },
             None::<fn(&[String]) -> std::result::Result<bool, String>>,
@@ -506,6 +516,7 @@ mod tests {
                 read_only: false,
                 tracked_test_files: &[],
                 base_tracked_snapshot: &[],
+                run_changes: &[],
                 base_tracked_snapshot_incomplete: false,
             },
             Some(|_: &[String]| {
@@ -543,6 +554,7 @@ mod tests {
                 read_only: false,
                 tracked_test_files: &[],
                 base_tracked_snapshot: &[],
+                run_changes: &[],
                 base_tracked_snapshot_incomplete: false,
             },
             Some(|files: &[String]| {

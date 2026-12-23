@@ -1,5 +1,5 @@
 //! #1153: on the declarative (`adl.coding` flow) path, an edit to an existing tracked test
-//! that Tamma refused (`existing_tests_edited`) stayed in the worktree. A retry that changed
+//! that Tamma refused (`red_tests_edited`) stayed in the worktree. A retry that changed
 //! nothing passed the floors (they ran only on a changed worktree) and the run completed with
 //! the edited test: a false "done". These tests hold the flow path to the native one: every
 //! editing turn and `verify_gate` compare the tracked tests with the base, a refused edit is
