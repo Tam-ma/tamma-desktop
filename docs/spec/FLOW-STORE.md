@@ -116,8 +116,9 @@ its place.
 - A continuation that a person's escalation answer asked for keeps that answer with the
   stage (`<key>_continuation`) before it waits. When it goes on, it uses the answer and asks
   nothing again.
-- A person who restarts the work while the flow is still off is refused again. The work waits
-  on the same request, with no second wait event or note.
+- A person who restarts the work while the flow is still off, or a recovery drive after a
+  daemon restart, leaves it waiting: no step runs. Only the flow coming back on releases it.
+  The work waits on the same request, with no second wait event or note.
 - A run already going finishes, and a debug hand-off inside a coding run already going is
   part of that run.
 - With no entry for these ids, or a broken one, the built-in path runs as before. Only an

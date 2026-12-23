@@ -21,6 +21,7 @@ The flows repository asked Desktop to read `enabled`, the on/off switch the flow
 - `startable()` is shared by the catalog and the stop sweep. Putting the refusal there gave both the off rule at once. The devrun driver needs its own check in `devrun_start`, because there `startable() == None` used to mean the built-in path.
 
 - A parked step must save what it decided before parking, or the resume decides it again. Here that meant a person's escalation answer: the supervisor ruled that asking it twice is the repeated-question defect.
+- `drive_step` sets every waiting run back to running before it runs the stage. A new kind of wait needs its own early return there, or every resume or recovery drive runs the stage again. Here that refused the start again and posted a second `WORKFLOW.RUN.WAITING` event and a second `run.paused` note (caught by CI as `(2, 2)` instead of `(1, 1)`).
 
 ## Keep doing
 

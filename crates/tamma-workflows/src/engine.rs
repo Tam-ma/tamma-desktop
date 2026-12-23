@@ -5753,6 +5753,18 @@ impl Workflows {
         // Waiting for an account's usage to reset: it stays parked until the hub says one of
         // its accounts can run (after Try again, a re-check or a reset). `workflow.resume`
         // and every drive re-ask, so a successful Try again releases it here too.
+        // Waiting because its flow is turned off in the store: only turning the flow on again
+        // releases it (`resume_flow_off_waits`, from every `set_shared_flows`). A restart or
+        // recovery drive leaves it waiting on the same kept request; setting it running here
+        // would refuse it again and say "paused" a second time.
+        if wf.status == "waiting"
+            && wf
+                .escalation
+                .as_ref()
+                .is_some_and(|e| e.get("flow_off").is_some())
+        {
+            return Ok(Some("waiting".into()));
+        }
         if let Some(limits) = wf
             .escalation
             .as_ref()
