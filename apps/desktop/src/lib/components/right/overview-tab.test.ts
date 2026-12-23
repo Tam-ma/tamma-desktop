@@ -1192,15 +1192,52 @@ describe("Overview: a run waiting on its own coding run (benchmark s1, run wf-01
     expect(shown(model())).toEqual(waitingOnYou);
   });
 
-  it("a timed cloud retry (gate cloud_backoff) works on: tammad says its stage is running", () => {
+  /** The project's own status line (`syncProjectWorkflowStatus`). */
+  const projectStatus = () => daemon.state.projects.find((p) => p.id === "default")?.status;
+  /** What tammad's stage-failure park (`pause_for_retry`) sends: no bookmark, a reason code. */
+  const STAGE_FAILURES_PARK = {
+    gate: "cloud_backoff", reason: "stage_failures", retry_after_ms: 1_766_500_000_000,
+    message: "The step failed three times, so Tamma paused it. It tries again by itself in 10 minutes.",
+  };
+
+  it("a stage-failure park waits on the machine: in progress, no reason code, the project running", () => {
     replay([
       RUN_STARTED_1175,
       STAGE_STARTED_IMPLEMENT_8116,
-      runWaiting({ gate: "cloud_backoff", bookmark_id: "bm-cloud-backoff" }),
-      stageSub({ status: "running" }),
+      runWaiting({ ...STAGE_FAILURES_PARK, waiting_on: "machine" }),
+      stageSub({ status: "running", waitingOn: "machine" }),
     ]);
     expect(daemon.state.workflowRuns[WF]?.status).toBe("waiting");
     expect(shown(model())).toEqual(working);
+    expect(projectStatus()).toBe("running");
+    expect(JSON.stringify(model())).not.toContain("stage_failures");
+
+    // Not filed under a tracker task, the run is its own story, with no reason either.
+    replay([RUN_STARTED_1175, STAGE_STARTED_IMPLEMENT_8116, runWaiting({ ...STAGE_FAILURES_PARK, waiting_on: "machine" })], false);
+    const run = findNode(model().tree, `run:${WF}`) as (Node & { reason?: string }) | undefined;
+    expect(run?.status).toBe("in_progress");
+    expect(run?.reason).toBeUndefined();
+    expect(projectStatus()).toBe("running");
+  });
+
+  it("a timed cloud retry (bookmarked cloud_backoff) waits on the machine too", () => {
+    replay([
+      RUN_STARTED_1175,
+      STAGE_STARTED_IMPLEMENT_8116,
+      runWaiting({ gate: "cloud_backoff", bookmark_id: "bm-cloud-backoff", retry_after_ms: 1_766_500_000_000, waiting_on: "machine" }),
+      stageSub({ status: "running", waitingOn: "machine" }),
+    ]);
+    expect(shown(model())).toEqual(working);
+    expect(projectStatus()).toBe("running");
+  });
+
+  it("an older daemon's park (no waiting_on, stage waiting) still waits on you", () => {
+    replay([RUN_STARTED_1175, STAGE_STARTED_IMPLEMENT_8116, runWaiting(STAGE_FAILURES_PARK), stageSub({ status: "waiting" })]);
+    const m = shown(model());
+    expect({ stage: m.stage, station: m.station, story: m.story, epic: m.epic }).toEqual({
+      stage: "waiting_on_person", station: "waiting_on_person", story: "waiting_on_person", epic: "waiting_on_person",
+    });
+    expect(projectStatus()).toBe("waiting_decision");
   });
 
   it("a real wait on the person still shows waiting on you (seqs 6636, 6637)", () => {

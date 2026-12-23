@@ -25,6 +25,7 @@ import { canonicalRoleOf, roleNameKey, type RoleId } from "../settings/roles";
 import type { DaemonState } from "../stores/reducer";
 import type { PendingApproval } from "../usage/provider-setup";
 import type { ParsedLink } from "./status-answer";
+import { waitingRunWorksOn } from "../stores/projection";
 import { isStatusAnswerRun } from "../workflows/status-answer-run";
 
 export { isStatusAnswerRun, STATUS_ANSWER_DEFINITIONS } from "../workflows/status-answer-run";
@@ -353,7 +354,7 @@ function stageStatusToWorkStatus(status: "running" | "waiting" | "error" | "done
  * Whether a waiting run's current stage waits on you, as tammad decided it: its stage
  * sub-thread says `waiting` only when the person is needed (a question, a tool approval,
  * the Orchestrator asking them), and `running` while the run waits on its own coding run, the
- * Orchestrator or a timed cloud retry (`sub_thread_wait_status`). Live tool approvals are in
+ * Orchestrator or the machine (`waiting_on: "machine"`, a timed retry; `sub_thread_wait_status`). Live tool approvals are in
  * `subs` too (`daemon.projectSubThreads`). `null` when the run has no such sub-thread.
  */
 function stageWaitsOnPerson(run: WorkflowRunState, subs: readonly SubThread[]): boolean | null {
@@ -370,9 +371,9 @@ function runStatusToWorkStatus(run: WorkflowRunState, subs: readonly SubThread[]
     return "blocked";
   }
   if (run.status === "escalated") return "waiting_on_person";
-  const waits = stageWaitsOnPerson(run, subs);
-  // Without a stage sub-thread (older events), the run's own flags say it.
-  if (waits ?? (run.codingAsks || (run.status === "waiting" && !run.codingWait && !run.heldForOrchestrator))) {
+  // When the current stage has no live sub-thread (the run names no stage, or the stage's
+  // sub-thread ended), the run's own flags say it: a waiting run waits on you unless it works on.
+  if (stageWaitsOnPerson(run, subs) ?? (run.status === "waiting" && !waitingRunWorksOn(run))) {
     return "waiting_on_person";
   }
   const currentStage = run.currentStageId ? run.stages[run.currentStageId] : undefined;
@@ -421,10 +422,8 @@ function runWaitingReason(run: WorkflowRunState, subs: readonly SubThread[], t: 
   // A run that waits on no one (tammad's word, `stageWaitsOnPerson`) needs no reason.
   if (runStatusToWorkStatus(run, subs) !== "waiting_on_person") return undefined;
   if (run.codingAsks) return t("overview.reason.needsAnswer", { stage: run.codingAsks.step ?? run.codingAsks.kind });
-  if (run.waitingForLimits) return t("overview.reason.waitingApproval");
-  if (run.status === "waiting") return t("overview.reason.waitingApproval");
-  if (run.status === "escalated") return t("overview.reason.escalated");
-  return undefined;
+  // Only a waiting or an escalated run waits on you.
+  return t(run.status === "escalated" ? "overview.reason.escalated" : "overview.reason.waitingApproval");
 }
 
 export function formatDocumentBody(body: Record<string, unknown> | null | undefined): string | null {

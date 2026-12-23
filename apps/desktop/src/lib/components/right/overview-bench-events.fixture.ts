@@ -1,9 +1,9 @@
-// Recorded events from benchmark run s1__orch-claude-opus-5-87b53600 (work/events.json), copied
-// exactly. Only the home folder in `sandbox_write_roots` is built at run time: the CI instance
-// guard refuses a literal home path in the repository.
+// Recorded events from benchmark run s1__orch-claude-opus-5-87b53600 (work/events.json). The
+// home folder in `sandbox_write_roots` is a placeholder (`/home/user`), not the recorded one;
+// the Overview never reads that field. Everything else is as recorded.
 import type { StoredEvent } from "../../ipc/types";
 
-const HOME = ["", "Users", "mahmouddarwish"].join("/");
+const HOME = "/home/user";
 
 export const RUN_STARTED_1175: StoredEvent = {
   "command_id": "01a2a30f-78e3-774b-8722-d6d1554e5854",

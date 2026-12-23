@@ -299,8 +299,8 @@ fn recovery_rearms_a_cloud_backoff_then_resumes_the_same_stage_once() {
     // A timed retry waits on no one: its stage works on, the same as a stage-failure park's
     // (requirements_stage_failures.rs), and Desktop does not say "Waiting on you".
     assert_eq!(
-        h.cloud_backoff_sub_thread(id),
-        (json!("running"), Value::Null)
+        h.cloud_backoff_wait(id),
+        (json!("machine"), json!("running"), json!("machine"))
     );
     drop(wf);
 
