@@ -263,6 +263,10 @@ pub enum CloudDelivered {
     /// local merge gate, but automatic landing into the base branch was blocked (work waits on
     /// its local branch; not merged and no pull request was opened).
     DeliveredLocalReady,
+    /// A merge stage ran but nothing merged: the local landing was blocked (for example the
+    /// person's checkout has uncommitted changes). Holds what the person is told, naming the
+    /// branch the work waits on. Not delivered.
+    MergeBlocked(String),
     /// The person (or governance) declined an effect gate (push, pull request, or merge).
     /// Never falls back to a local merge.
     Denied,
@@ -10730,6 +10734,27 @@ impl Workflows {
                                 CloudDelivered::DeliveredLocalReady
                             });
                         }
+                        // A merge is done only when the forge or the local merge says it
+                        // merged. A local landing that was blocked leaves the work waiting on
+                        // its branch; any other unmerged result delivered nothing.
+                        // A merge step has no "branch ready" ending: a blocked landing failed,
+                        // and the person is told which branch holds the work and why.
+                        if action == "effect:forge.pr.merge" && result["merged"] != true {
+                            if result["mode"] == "local" {
+                                let why = result["message"]
+                                    .as_str()
+                                    .filter(|m| !m.is_empty())
+                                    .unwrap_or("The work stays on its run branch.");
+                                let text = format!("Not merged. {why}");
+                                if self.note_cloud_merge_blocked(&wf, head, &text).is_err() {
+                                    tracing::warn!(
+                                        "could not tell the person the merge was blocked"
+                                    );
+                                }
+                                return Ok(CloudDelivered::MergeBlocked(text));
+                            }
+                            return Ok(CloudDelivered::NotDelivered);
+                        }
                         previous = Some(result);
                         break;
                     }
@@ -10741,26 +10766,19 @@ impl Workflows {
         Ok(CloudDelivered::Delivered)
     }
 
+    /// Posts, once per `(workflow_id, head)`, the chat notice that a merge stage merged nothing.
+    fn note_cloud_merge_blocked(&self, wf: &WorkflowRow, head: &str, text: &str) -> Result<()> {
+        self.post_cloud_notice(
+            wf,
+            head,
+            "tamma_ai.merge_blocked",
+            json!({"text": text, "workflow_id": wf.workflow_id, "mode": "local", "merged": false}),
+        )
+    }
+
     /// Posts, once per `(workflow_id, head)`, an honest chat notice when a pull-request delivery
     /// landed via local merge because the project has no bound GitHub remote.
     fn note_cloud_local_merge(&self, wf: &WorkflowRow, head: &str, result: &Value) -> Result<()> {
-        const KIND: &str = "tamma_ai.delivered_local_merge";
-        let project = if wf.project_id.is_empty() {
-            crate::orc::DEFAULT_PROJECT
-        } else {
-            wf.project_id.as_str()
-        };
-        let corr = format!("{}:{head}", wf.workflow_id);
-        let posted = |c: &Connection| -> Result<bool> {
-            Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM orc_messages WHERE kind = ?1 AND correlation_id = ?2)",
-                params![KIND, corr],
-                |r| r.get(0),
-            )?)
-        };
-        if self.read(posted)? {
-            return Ok(());
-        }
         let text = if result["merged"] == true {
             match result["base"].as_str().filter(|b| !b.is_empty()) {
                 Some(base) => format!(
@@ -10774,6 +10792,45 @@ impl Workflows {
         } else {
             "Work is ready on its local branch (not merged into base); no pull request was opened (no bound GitHub remote).".to_owned()
         };
+        self.post_cloud_notice(
+            wf,
+            head,
+            "tamma_ai.delivered_local_merge",
+            json!({
+                "text": text,
+                "workflow_id": wf.workflow_id,
+                "mode": "local",
+                "merged": result["merged"],
+                "base": result["base"],
+            }),
+        )
+    }
+
+    /// Posts one outbound chat message of `kind` for `(workflow_id, head)`, once.
+    fn post_cloud_notice(
+        &self,
+        wf: &WorkflowRow,
+        head: &str,
+        kind: &str,
+        body: Value,
+    ) -> Result<()> {
+        let project = if wf.project_id.is_empty() {
+            crate::orc::DEFAULT_PROJECT
+        } else {
+            wf.project_id.as_str()
+        };
+        let corr = format!("{}:{head}", wf.workflow_id);
+        let posted = |c: &Connection| -> Result<bool> {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orc_messages WHERE kind = ?1 AND correlation_id = ?2)",
+                params![kind, corr],
+                |r| r.get(0),
+            )?)
+        };
+        if self.read(posted)? {
+            return Ok(());
+        }
+        let text = body["text"].as_str().unwrap_or_default().to_owned();
         let now = self.now();
         self.tx(|tx| {
             if posted(tx)? {
@@ -10786,14 +10843,8 @@ impl Workflows {
                     channel: "chat",
                     direction: "outbound",
                     project_id: project,
-                    kind: KIND,
-                    body: json!({
-                        "text": text,
-                        "workflow_id": wf.workflow_id,
-                        "mode": "local",
-                        "merged": result["merged"],
-                        "base": result["base"],
-                    }),
+                    kind,
+                    body: body.clone(),
                     correlation_id: Some(&corr),
                     causation_id: None,
                 },
@@ -10806,7 +10857,7 @@ impl Workflows {
                     "text": text,
                     "author": "orc",
                     "messageId": id,
-                    "kind": KIND,
+                    "kind": kind,
                     "workflowId": wf.workflow_id,
                 }),
             )
