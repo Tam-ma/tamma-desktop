@@ -389,8 +389,19 @@ fn a_refused_or_downloading_action_uses_the_general_prompt_and_says_why() {
     };
     let plan = listed("roles/architect/plan-work").expect("the refused action is listed");
     assert_eq!(plan["fallback"], "refused");
-    assert_eq!(plan["body"], ARCHITECT);
-    assert_eq!(plan["builtin_body"], "");
+    assert!(plan.get("body").is_none(), "the list has no text");
+    // The editor gets the general prompt that answers for it, under the action's key.
+    let one = ok(
+        &t,
+        "config.prompt",
+        json!({"role": "architect", "action": "plan-work"}),
+    );
+    assert_eq!(
+        (one["key"].as_str(), one["fallback"].as_str()),
+        (Some("roles/architect/plan-work"), Some("refused"))
+    );
+    assert!(one["body"] == ARCHITECT, "the general prompt's text");
+    assert!(one.get("builtin_body").is_none(), "one text only");
     let tests = listed("roles/tester/write-tests").expect("the downloading action is listed");
     assert_eq!(tests["fallback"], "downloading");
     assert!(listed("roles/architect/_system")
@@ -1036,12 +1047,349 @@ fn render_fills_placeholders_with_any_inner_whitespace() {
 fn every_store_prompt_has_an_entry_and_user_path_is_stable() {
     let layers = builtin();
     for (role, action, _) in SAMPLE_STORE_PROMPTS {
-        let entry = role_prompts::entry(&layers, role, action)
+        let entry = role_prompts::summary(&layers, role, action)
             .unwrap_or_else(|| panic!("{role}/{action} has no store entry"));
         assert_eq!(entry["source"], json!("builtin"), "{role}/{action}");
     }
     assert_eq!(
         role_prompts::user_dir_rel("tester").join(role_prompts::user_file_name("write-tests")),
         std::path::Path::new("templates/prompts/roles/tester/write-tests.md")
+    );
+}
+
+fn stored(role: &str, action: &str, raw: String) -> StoredPrompt {
+    StoredPrompt {
+        key: format!("{role}/{action}"),
+        role: role.to_owned(),
+        action: action.to_owned(),
+        sha256: config::sha256_hex(raw.as_bytes()),
+        version: Some(1),
+        variables: Vec::new(),
+        raw,
+    }
+}
+
+#[test]
+fn the_list_carries_no_prompt_text_and_one_prompt_comes_with_its_text() {
+    let fx = Fx::new();
+    let t = threads_with_store(&fx);
+    let list = ok(&t, "config.prompts", json!({}));
+    assert!(list["next_after"].is_null(), "one page");
+    for p in list["prompts"].as_array().unwrap() {
+        assert!(
+            p.get("body").is_none() && p.get("builtin_body").is_none(),
+            "{} carries text",
+            p["key"]
+        );
+        assert_eq!(p["front_matter"]["variables"], json!([]), "{}", p["key"]);
+    }
+    let (_, _, raw) = SAMPLE_STORE_PROMPTS
+        .iter()
+        .find(|(r, a, _)| *r == "developer" && *a == "implement-fix")
+        .unwrap();
+    let listed = find(&list, "developer", "implement-fix");
+    assert_eq!(listed["size"], raw.len());
+    assert_eq!(listed["digest"], config::sha256_hex(raw.as_bytes()));
+    assert_eq!(listed["front_matter"]["version"], 3);
+
+    ok(
+        &t,
+        "config.prompt_set",
+        json!({"role": "developer", "action": "implement-fix", "body": USER}),
+    );
+    let one = ok(
+        &t,
+        "config.prompt",
+        json!({"role": "developer", "action": "implement-fix"}),
+    );
+    assert!(one["body"] == USER, "the text is your edit");
+    assert!(one.get("builtin_body").is_none(), "one text only");
+    assert_eq!(one["digest"], config::sha256_hex(USER.as_bytes()));
+    assert_eq!(one["source"], "user");
+    assert_eq!(one["size"], USER.len());
+    let store_one = ok(
+        &t,
+        "config.prompt",
+        json!({"role": "developer", "action": "implement-feature"}),
+    );
+    assert_eq!(store_one["front_matter"]["maxTokens"], 16384);
+    // Edits and resets answer with the list entry: the editor asks for the text again.
+    let reset = ok(
+        &t,
+        "config.prompt_reset",
+        json!({"role": "developer", "action": "implement-fix"}),
+    );
+    assert!(reset.get("body").is_none(), "a reset sends no text");
+
+    for bad in [
+        json!({"role": "developer", "action": "made-up"}),
+        json!({"role": "../x", "action": "implement-fix"}),
+    ] {
+        assert_eq!(
+            err_code(&t, "config.prompt", bad),
+            "PROMPT.UNKNOWN_ROLE_ACTION"
+        );
+    }
+}
+
+#[test]
+fn a_store_prompt_for_a_role_tamma_does_not_know_is_neither_listed_nor_sent() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let mut loaded = sample_loaded_prompts();
+    let odd = stored("release_engineer", "ship", "Ship it.\n".to_owned());
+    loaded.prompts.insert(odd.key.clone(), odd);
+    t.set_store_prompts(loaded);
+    let list = ok(&t, "config.prompts", json!({}));
+    assert!(list["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["role"] != "release_engineer"));
+    assert_eq!(
+        err_code(
+            &t,
+            "config.prompt",
+            json!({"role": "release_engineer", "action": "ship"})
+        ),
+        "PROMPT.UNKNOWN_ROLE_ACTION"
+    );
+}
+
+#[test]
+fn a_prompt_too_large_to_send_is_refused_by_name() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let mut loaded = sample_loaded_prompts();
+    // Six bytes each as JSON: 1.2 MB, more than one frame.
+    let huge = stored("tester", "huge", "\u{1}".repeat(200_000));
+    loaded.prompts.insert(huge.key.clone(), huge);
+    t.set_store_prompts(loaded);
+    let err = t
+        .call(
+            "config.prompt",
+            "test",
+            json!({"role": "tester", "action": "huge"}),
+        )
+        .unwrap_err();
+    assert_eq!(err.stable_code(), Some("PROMPT.TOO_LARGE"));
+    assert_eq!(err.code, tamma_core::ErrorCode::FrameTooLarge);
+    assert!(err.message.contains("tester/huge"), "names the prompt");
+    let list = ok(&t, "config.prompts", json!({}));
+    assert_eq!(find(&list, "tester", "huge")["size"], 200_000);
+}
+
+#[test]
+fn thousands_of_prompts_list_in_pages_under_a_quarter_frame_each() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let roles = role_prompts::KNOWN_WIRE_ROLES;
+    let mut loaded = LoadedPrompts::default();
+    for i in 0..3000 {
+        // Actions of the longest length a name may have (64 bytes), so the entries are as
+        // large as the store can make them.
+        let role = roles[i % roles.len()];
+        let action = format!("{i:04}-{}", "a".repeat(59));
+        let p = stored(role, &action, format!("Prompt {i}.\n"));
+        loaded.prompts.insert(p.key.clone(), p);
+    }
+    t.set_store_prompts(loaded);
+    let mut keys = Vec::new();
+    let (mut after, mut pages) = (None::<String>, 0);
+    loop {
+        let params = match &after {
+            Some(a) => json!({"after": a}),
+            None => json!({}),
+        };
+        let page = ok(&t, "config.prompts", params);
+        pages += 1;
+        let entries = page["prompts"].to_string().len();
+        assert!(
+            entries <= tamma_core::MAX_FRAME_BYTES / 4,
+            "page {pages}: {entries} bytes"
+        );
+        assert!(
+            page.to_string().len() < tamma_core::MAX_FRAME_BYTES / 2,
+            "page {pages}"
+        );
+        keys.extend(
+            page["prompts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["key"].as_str().unwrap().to_owned()),
+        );
+        match page["next_after"].as_str() {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    let unique: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!((keys.len(), unique.len()), (3000, 3000), "{pages} pages");
+    assert!(pages > 2, "{pages} pages");
+}
+
+fn store_layers(keys: &[&str]) -> Layers {
+    Layers {
+        builtin: keys
+            .iter()
+            .map(|k| (format!("roles/{k}"), format!("Prompt {k}.\n")))
+            .collect(),
+        ..Layers::default()
+    }
+}
+
+fn page_keys(l: &Layers, after: Option<&str>, budget: usize) -> (Vec<String>, Option<String>) {
+    let (page, next) = role_prompts::list_page(l, after, budget);
+    let keys = page
+        .iter()
+        .map(|e| e["key"].as_str().unwrap().to_owned())
+        .collect();
+    (keys, next)
+}
+
+#[test]
+fn a_page_holds_at_least_one_entry_and_names_the_next_page_by_its_last_key() {
+    let l = store_layers(&["tester/a", "tester/b", "tester/c"]);
+    // A budget below one entry still gives one entry a page.
+    let (keys, next) = page_keys(&l, None, 1);
+    assert_eq!(keys, ["roles/tester/a"]);
+    assert_eq!(next.as_deref(), Some("roles/tester/a"));
+    let (keys, next) = page_keys(&l, next.as_deref(), 1);
+    assert_eq!(keys, ["roles/tester/b"]);
+    let (keys, next) = page_keys(&l, next.as_deref(), 1);
+    assert_eq!((keys, next), (vec!["roles/tester/c".to_owned()], None));
+    // A budget that fits everything is one page.
+    let (keys, next) = page_keys(&l, None, usize::MAX);
+    assert_eq!((keys.len(), next), (3, None));
+}
+
+#[test]
+fn an_empty_store_or_a_cursor_past_the_last_key_is_an_empty_last_page() {
+    assert_eq!(page_keys(&Layers::default(), None, 1024), (vec![], None));
+    let l = store_layers(&["tester/a"]);
+    assert_eq!(page_keys(&l, Some("roles/tester/a"), 1024), (vec![], None));
+    assert_eq!(page_keys(&l, Some("zzz"), 1024), (vec![], None));
+}
+
+#[test]
+fn a_cursor_that_is_not_a_key_starts_after_where_it_would_sort() {
+    let l = store_layers(&["developer/a", "tester/a", "tester/c"]);
+    let (keys, next) = page_keys(&l, Some("roles/tester/b"), 1024);
+    assert_eq!((keys, next), (vec!["roles/tester/c".to_owned()], None));
+    let (keys, _) = page_keys(&l, Some("not a key"), 1024);
+    assert_eq!(keys.len(), 3, "it sorts before every key");
+}
+
+#[test]
+fn a_store_that_changes_between_pages_goes_on_after_the_cursor() {
+    let before = store_layers(&["tester/a", "tester/b", "tester/d"]);
+    let (keys, next) = page_keys(&before, None, 1);
+    assert_eq!(keys, ["roles/tester/a"]);
+    // The next page comes from a newer store: one key before the cursor and the cursor itself
+    // gone, one added after it.
+    let after = store_layers(&["developer/a", "tester/b", "tester/c", "tester/d"]);
+    let (keys, next) = page_keys(&after, next.as_deref(), usize::MAX);
+    assert_eq!(keys, ["roles/tester/b", "roles/tester/c", "roles/tester/d"]);
+    assert_eq!(next, None);
+}
+
+#[test]
+fn a_prompt_for_an_alias_role_answered_by_its_system_prompt_is_neither_listed_nor_sent() {
+    let fx = Fx::new();
+    let t = threads_with_store(&fx);
+    // `reviewer` is a Desktop name for `senior_developer`, which has no `write-notes`: the role's
+    // `_system` prompt would answer, which is not this file's text.
+    write(
+        &fx.home
+            .join("templates/prompts/roles/reviewer/write-notes.md"),
+        "Write the notes.\n",
+    );
+    // The file is in your layer (so the key is known) and resolving it falls back.
+    let mut l = builtin();
+    l.user.insert(
+        "roles/reviewer/write-notes".into(),
+        "Write the notes.\n".into(),
+    );
+    assert!(
+        role_prompts::resolve(&l, "reviewer", "write-notes")
+            .unwrap()
+            .system_fallback
+    );
+    assert!(role_prompts::detail(&l, "reviewer", "write-notes").is_none());
+    let list = ok(&t, "config.prompts", json!({}));
+    assert!(list["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["action"] != "write-notes"));
+    assert_eq!(
+        err_code(
+            &t,
+            "config.prompt",
+            json!({"role": "reviewer", "action": "write-notes"})
+        ),
+        "PROMPT.UNKNOWN_ROLE_ACTION"
+    );
+}
+
+/// The first page carries the store's refused and downloading keys, which a signed index can
+/// make most of a frame: that page's entries get only what they leave, so the whole reply still
+/// fits. Without the cut the page would be the keys plus a full quarter frame of entries.
+#[test]
+fn the_first_page_gives_its_entries_only_what_the_store_keys_leave() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let roles = role_prompts::KNOWN_WIRE_ROLES;
+    let mut loaded = LoadedPrompts {
+        seq: Some(7),
+        ..LoadedPrompts::default()
+    };
+    // About 420 KB of entries: more than a quarter frame.
+    for i in 0..1000 {
+        let role = roles[i % roles.len()];
+        let p = stored(
+            role,
+            &format!("{i:04}-{}", "a".repeat(59)),
+            format!("Prompt {i}.\n"),
+        );
+        loaded.prompts.insert(p.key.clone(), p);
+    }
+    // About 900 KB of refused keys.
+    for i in 0..3600 {
+        loaded
+            .refused
+            .insert(format!("refused-{i:06}-{}", "r".repeat(240)));
+    }
+    loaded.listed = loaded.prompts.len() + loaded.refused.len();
+    t.set_store_prompts(loaded);
+
+    let first = ok(&t, "config.prompts", json!({}));
+    let keys = first["refused"].to_string().len();
+    assert!(keys > 880_000, "{keys} bytes of refused keys");
+    let entries = first["prompts"].to_string().len();
+    // The reply with its envelope, as the router frames it.
+    let bytes = json!({"jsonrpc": "2.0", "id": 1, "result": first})
+        .to_string()
+        .len()
+        + 1;
+    assert!(
+        bytes < tamma_core::MAX_FRAME_BYTES,
+        "page 1 is {bytes} bytes"
+    );
+    assert!(
+        entries < tamma_core::MAX_FRAME_BYTES / 4,
+        "page 1 has {entries} bytes of entries"
+    );
+    assert!(
+        entries > 0 && first["next_after"].is_string(),
+        "page 1 goes on"
+    );
+    // The next page is a full one: no keys, a quarter frame of entries.
+    let next = ok(&t, "config.prompts", json!({"after": first["next_after"]}));
+    assert!(next.get("refused").is_none());
+    assert!(
+        next["prompts"].to_string().len() > entries,
+        "page 2 carries more entries"
     );
 }
