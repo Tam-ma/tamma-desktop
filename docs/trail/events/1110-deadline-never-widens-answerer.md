@@ -1,0 +1,21 @@
+---
+schema: 1
+kind: pr
+pr: 1110
+title: A deadline never widens who may answer a wait
+date: 2026-12-23
+session: c946723b-3de7-4b0b-baca-8378583daea4
+agent: claude-code
+---
+
+## What happened
+`requirements::auto_answer_allowed` (#1096) let any non-person answer through once a wait had a deadline. `PendingHuman::takes_auto` also let an automatic `decline` through on an approval that had one. Both now take only options the wait marked for the Orchestrator, deadline or not. A deadline that passes leads only to the wait's own expiry path: the cell's, or the local policy's, which keeps waiting. A small named floor, `ENDS_RUN` (`abort`), is never a non-person's answer. On main the Orchestrator could stop its own coding or debugging run at `repeating`, `missing_tool`, `needs_debug` and the declarative flow wait, because only the review and red-edit waits refused it. The two `abort` arms in `orchestrator_may_decide(_red_edit)` became unreachable behind the floor and were removed. The dial asks nothing new at any level: the cell's own requirements, debug and coding flows mark nothing, so the dropped clause never fired there.
+
+## What we learned
+#1096's deadline clause was looser than the cell it mirrored. The cell's `CatalogAnswerRules` uses the Orchestrator rule whenever an option is marked, deadline or not, so the cell would have refused what Desktop let through. Check a local copy of a server rule against the server's own branch order, not against the test names that came with it. The wire carries no option metadata for "ends the run", so that one class needs a code floor. Everything else comes from the `orchestrator` marks.
+
+## Keep doing
+List every call site of a gate and say, for each one, who can reach it (the Orchestrator's own mediated runs, the dial, a local `--answered-by auto` caller) and what other gate covers the unmarked waits. That's how the unprotected `abort` showed up.
+
+## Open
+Going past the review round cap (`retry` at `round_cap_reached`) and undoing a red-test edit (`restore_red_tests`) are still open to the Orchestrator once per run, under its existing authority. The rule lists them as person-only, so they need a ruling.
