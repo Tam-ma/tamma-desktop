@@ -2528,7 +2528,9 @@ fn handed(r: &Value) -> String {
 
 /// Five steps of one coder workflow: steps 1–2 on `a`, a weekly stop on `a` at step 3 moves it
 /// to `b` (steps 3–4), and once a quiet usage read after the stop shows `a` has room again
-/// (verified recovery) step 5 is back on `a`. Each step is made by `turn`; the results come
+/// (verified recovery) step 5 is back on `a`. `b` must be billed per request
+/// (`Rig::with("anthropicApi")`): while a sibling subscription of the same company runs with
+/// quota left, work never moves back to `a`. Each step is made by `turn`; the results come
 /// back in order.
 fn five_steps_with_a_switch_back(
     rig: &Rig,
@@ -2568,7 +2570,7 @@ fn five_steps_with_a_switch_back(
 
 #[test]
 fn in_its_folder_a_turn_resumes_its_session_and_is_handed_only_the_runs_it_missed() {
-    let rig = Rig::new();
+    let rig = Rig::with("anthropicApi");
     let (_dir, root) = checkout();
     let r = five_steps_with_a_switch_back(&rig, |input| coder_turn("wf-back", &root, input));
 
@@ -2605,7 +2607,7 @@ fn in_its_folder_a_turn_resumes_its_session_and_is_handed_only_the_runs_it_misse
 
 #[test]
 fn a_turn_with_no_folder_resumes_no_session_and_is_handed_every_run() {
-    let rig = Rig::new();
+    let rig = Rig::with("anthropicApi");
     let r = five_steps_with_a_switch_back(&rig, |input| {
         spec(json!({"workflow_id": "wf-back", "role": "coder", "input": input}))
     });

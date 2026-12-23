@@ -182,9 +182,13 @@ async fn composer_reaches_model_and_running_driver_receives_answers_and_input() 
         .collect();
     invoke(&client, json!({"op":"roles_set","roles":every_role})).await;
     let driver = factory.account("work");
+    // The chat of a project outside Git runs in a folder of its own and decides its asks
+    // against it, so a command in that folder runs at the dial; a change of user always
+    // reaches the person.
     driver.next_interactive_turn(InteractiveTurn {
         text_before: "Model reply".into(),
         approval_tool: Some("Bash".into()),
+        approval_input: Some(json!({"command": "sudo true"})),
         wait_for_steer: true,
         text_after: " done".into(),
         ..Default::default()

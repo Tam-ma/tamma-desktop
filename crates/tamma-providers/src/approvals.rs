@@ -12643,6 +12643,51 @@ mod ask_reasons {
         }
     }
 
+    /// The Orchestrator chat of a project outside Git runs in a folder of its own (its root)
+    /// with a per-turn temp folder as scratch. A command inside that folder runs at the dial; a
+    /// write anywhere else (the project's own folder, the home folder) still asks the person.
+    #[test]
+    fn the_chat_in_its_own_folder_still_asks_for_a_write_outside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let chat = base.join("orc-chat").join("proj");
+        let scratch = base.join("turn-temp");
+        let project = base.join("project");
+        let home = base.join("home");
+        for dir in [&chat, &scratch, &project, &home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let in_chat = ReadPolicy {
+            scratch_dir: Some(scratch),
+            ..policy(75, true)
+        };
+        let write =
+            |path: std::path::PathBuf| tool("Write", json!({"file_path": path, "content": "x"}));
+        assert_eq!(
+            in_chat.baseline(Some(&chat), &bash("echo scripted")),
+            Baseline::Run,
+            "a command in the chat's own folder runs"
+        );
+        for (outside, file) in [("the project", &project), ("the home folder", &home)] {
+            let b = in_chat.baseline(Some(&chat), &write(file.join("notes.md")));
+            assert!(
+                matches!(b, Baseline::Ask(_)),
+                "a write into {outside} must ask the person"
+            );
+            #[cfg(unix)]
+            {
+                let b = in_chat.baseline(
+                    Some(&chat),
+                    &bash(&format!("echo x > {}", file.join("notes.md").display())),
+                );
+                assert!(
+                    matches!(b, Baseline::Ask(_)),
+                    "a shell write into {outside} must ask the person"
+                );
+            }
+        }
+    }
+
     /// Every guard that asks names itself; each row fails if its branch stops naming it.
     #[test]
     fn every_ask_names_the_guard_or_floor_that_fired() {
