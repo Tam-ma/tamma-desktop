@@ -2856,13 +2856,22 @@ mod tests {
     fn a_switch_back_to_the_first_choice_ends_the_move_told() {
         use tamma_providers::usage::{Provenance, UsageSnapshot, UsageWindow, WindowKind};
         let r = Recorded::new();
+        // The rig's accounts are all Claude subscriptions, and a running subscription with
+        // quota left holds its company's other subscriptions out: work would never leave it
+        // for `kimi-code`. The fallback here is pay-per-use, as Kimi is another company.
+        r.hub
+            .register(spec(json!({
+                "instance_id": "claude-api", "driver": "claude", "account": "claude-api",
+                "account_home": "isolated", "billing": "api", "models": ["sonnet"],
+            })))
+            .unwrap();
         // A ranking that returns to an account once it recovers.
         r.hub
             .set_chain(spec(json!({"chain": {
                 "id": "desktop-reviewer", "scope": {"role": "reviewer"},
                 "entries": [
                     {"instance_id": "kimi-code", "model": ""},
-                    {"instance_id": "claude", "model": "sonnet"},
+                    {"instance_id": "claude-api", "model": "sonnet"},
                 ],
                 "policy": {"auto_return_on_recovery": true},
             }})))
@@ -2885,7 +2894,7 @@ mod tests {
         };
         r.factory.account("kimi-code").fail_next_turn(out());
         let (ran, events) = r.review("wf");
-        assert_eq!(ran["selected"]["instance_id"], "claude");
+        assert_eq!(ran["selected"]["instance_id"], "claude-api");
         tell(&mut t, &events);
         // `kimi-code` recovers while the review is idle: it switches back to its first choice.
         // Only a reading taken after the error can clear the block it caused.
@@ -2917,7 +2926,7 @@ mod tests {
         r.clock.advance(DEBOUNCE_MS + 1);
         r.factory.account("kimi-code").fail_next_turn(out());
         let (ran, events) = r.review("wf");
-        assert_eq!(ran["selected"]["instance_id"], "claude");
+        assert_eq!(ran["selected"]["instance_id"], "claude-api");
         tell(&mut t, &events);
         assert_eq!(moves, 2);
     }
