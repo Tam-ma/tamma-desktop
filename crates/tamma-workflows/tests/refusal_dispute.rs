@@ -266,11 +266,7 @@ fn refusal_routes_need_engine_4_and_a_real_stage() {
     // outcome that does not exist are the format's.
     for (key, target, code) in [
         ("design_change", "no_such_stage", "refusal_route"),
-        (
-            "design_change",
-            "flow:shared/requirement-question",
-            "schema",
-        ),
+        ("design_change", "flow:shared/ask-one-question", "schema"),
         ("made_up", "same_stage", "schema"),
     ] {
         let mut bad = good.clone();
