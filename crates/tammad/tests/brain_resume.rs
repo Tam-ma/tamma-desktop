@@ -862,18 +862,28 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
     drive_cards(&mut c, &mock, &workflow, || mock.held_hits() == 1).await;
     assert_eq!(receipts_for(&mock, "verify"), 1, "verified before the stop");
     // The change is its own commit, off the run branch (which stays at the base): the
-    // checkout's HEAD is the base, so the change is named by what the run recorded.
-    let change = status(&mut c, &workflow).await["outputs"]["implement"]["head"]
-        .as_str()
-        .expect("the recorded change")
-        .to_owned();
+    // checkout's HEAD is the base, so the change is named by what the run recorded. The
+    // delivery keeps its own commit of the change (the same tree, made again after the checks),
+    // so both are named.
+    let outputs = status(&mut c, &workflow).await["outputs"].clone();
+    let mut changes: Vec<String> = [
+        &outputs["implement"]["head"],
+        &outputs["cloud_delivery"]["change"]["head"],
+    ]
+    .into_iter()
+    .filter_map(|v| v.as_str().map(str::to_owned))
+    .collect();
+    changes.dedup();
+    assert!(!changes.is_empty(), "the recorded change: {outputs}");
     d.shutdown().await;
 
     let before = worktrees(&repo);
     assert_eq!(before.len(), 1, "{before:?}");
     let checkout = before[0].clone();
     let base = git(&repo, &["rev-parse", "main"]).trim().to_owned();
-    assert_ne!(change, base, "the change is not the base");
+    for change in &changes {
+        assert_ne!(change, &base, "the change is not the base");
+    }
     match lost {
         Lost::Changed => {
             std::fs::write(checkout.join("other.txt"), "another change").unwrap();
@@ -886,26 +896,56 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
         }
     }
     if lost == Lost::Gone {
-        // Every ref that still reaches the change, then the objects themselves.
-        let refs = git(
-            &repo,
-            &["for-each-ref", "--contains", &change, "--format=%(refname)"],
-        );
-        for r in refs.lines().filter(|r| !r.trim().is_empty()) {
-            git(&repo, &["update-ref", "-d", r.trim()]);
+        // Every ref that still reaches the change and not only the base, then the objects
+        // themselves. The base's own refs are never touched.
+        let main_reaches = |change: &str| {
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["merge-base", "--is-ancestor", change, "refs/heads/main"])
+                .status()
+                .unwrap()
+                .success()
+        };
+        for change in &changes {
+            assert!(!main_reaches(change), "main does not reach the change");
+        }
+        for change in &changes {
+            let refs = git(
+                &repo,
+                &["for-each-ref", "--contains", change, "--format=%(refname)"],
+            );
+            for r in refs.lines().map(str::trim).filter(|r| !r.is_empty()) {
+                assert_ne!(r, "refs/heads/main", "main never holds the change");
+                git(&repo, &["update-ref", "-d", r]);
+            }
         }
         git(&repo, &["reflog", "expire", "--expire=now", "--all"]);
         git(&repo, &["gc", "--prune=now", "--quiet"]);
-        let left = Command::new("git")
+        let has = |object: &str| {
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["cat-file", "-e", object])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        for change in &changes {
+            assert!(
+                !has(&format!("{change}^{{commit}}")),
+                "the change's commit is gone"
+            );
+        }
+        assert!(has(&format!("{base}^{{commit}}")), "the base is kept");
+        let main = Command::new("git")
             .current_dir(&repo)
-            .args(["cat-file", "-e", &format!("{change}^{{commit}}")])
-            .status()
+            .args(["rev-parse", "--verify", "--quiet", "refs/heads/main"])
+            .output()
             .unwrap();
-        assert!(!left.success(), "the change's commit is gone");
         assert_eq!(
-            git(&repo, &["rev-parse", "main"]).trim(),
+            String::from_utf8_lossy(&main.stdout).trim(),
             base,
-            "and only the change: the base is kept"
+            "and only the change: main is kept at the base"
         );
     }
 

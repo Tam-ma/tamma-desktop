@@ -10,7 +10,9 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use rusqlite::types::{ToSql, ToSqlOutput};
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::engine::{Engine, Route};
@@ -51,6 +53,7 @@ CREATE TABLE IF NOT EXISTS brain_runs (
     next_flow_id       TEXT,
     next_flow_version  TEXT,
     cancel_pending     INTEGER NOT NULL DEFAULT 0,
+    for_each_history   TEXT,
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL
 );
@@ -85,6 +88,28 @@ CREATE TABLE IF NOT EXISTS github_seat_bindings (
     PRIMARY KEY (seat_key, project_id)
 );
 ";
+
+/// A run's kept `for_each` history ([`BrainStore::for_each_history`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeptHistory<T> {
+    Kept(T),
+    /// The run started before Tamma kept its history.
+    NotKept,
+    /// This store holds no such run.
+    NoRun,
+}
+
+/// A value written as its JSON text: a value that cannot be written as JSON fails the write
+/// it is part of.
+struct AsJson<'a, T>(&'a T);
+
+impl<T: Serialize> ToSql for AsJson<'_, T> {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        serde_json::to_string(self.0)
+            .map(ToSqlOutput::from)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+    }
+}
 
 /// Run lifecycle states.
 pub mod status {
@@ -386,8 +411,8 @@ impl BrainStore {
         let inserted = self.lock()?.execute(
             "INSERT INTO brain_runs (run_id, parent_run_id, depth, workflow_id, pack_version,
                 workflow_version, status, stage_id, step_seq, run_token, delivers_changes,
-                created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+                for_each_history, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '{}', ?12, ?12)
              ON CONFLICT(run_id) DO NOTHING",
             params![
                 run.run_id,
@@ -483,7 +508,6 @@ impl BrainStore {
         Ok(rows)
     }
 
-    /// Marks runs that were live when the process stopped as `interrupted` (restart recovery).
     /// A person's cancel of `run_id`: the run is `cancelled` here at once, and the cancel stays
     /// to send until the cell confirms it ([`Self::cancel_sent`]).
     pub fn mark_cancel_pending(&self, run_id: &str) -> BrainResult<()> {
@@ -504,25 +528,39 @@ impl BrainStore {
         Ok(())
     }
 
-    /// The run's `for_each` target-list history (the driver's JSON: each list's ids and
-    /// digest, and what each target's earlier stages recorded), kept with the run so a resumed
-    /// run checks a chained `for_each` stage against the list it ran on.
-    pub fn for_each_history(&self, run_id: &str) -> BrainResult<Option<String>> {
-        Ok(self
+    /// The run's `for_each` target-list history (each list's ids and digest, and what each
+    /// target's earlier stages recorded), kept with the run so a resumed run checks a chained
+    /// `for_each` stage against the list it ran on. A run starts with an empty one:
+    /// [`KeptHistory::NotKept`] is a run started before Tamma kept it, [`KeptHistory::NoRun`]
+    /// a run this store does not hold. Refused when what is kept cannot be read.
+    pub fn for_each_history<T: DeserializeOwned>(
+        &self,
+        run_id: &str,
+    ) -> BrainResult<KeptHistory<T>> {
+        let kept: Option<Option<String>> = self
             .lock()?
             .query_row(
                 "SELECT for_each_history FROM brain_runs WHERE run_id = ?1",
                 [run_id],
                 |r| r.get(0),
             )
-            .optional()?
-            .flatten())
+            .optional()?;
+        match kept {
+            None => Ok(KeptHistory::NoRun),
+            Some(None) => Ok(KeptHistory::NotKept),
+            Some(Some(text)) => serde_json::from_str(&text)
+                .map(KeptHistory::Kept)
+                .map_err(|_| {
+                    BrainClientError::Local("the run's for_each history cannot be read".into())
+                }),
+        }
     }
 
-    pub fn set_for_each_history(&self, run_id: &str, history: &str) -> BrainResult<()> {
+    /// Keeps the run's `for_each` history ([`Self::for_each_history`]).
+    pub fn set_for_each_history<T: Serialize>(&self, run_id: &str, history: &T) -> BrainResult<()> {
         self.lock()?.execute(
             "UPDATE brain_runs SET for_each_history = ?2, updated_at = ?3 WHERE run_id = ?1",
-            params![run_id, history, now()],
+            params![run_id, AsJson(history), now()],
         )?;
         Ok(())
     }
@@ -537,6 +575,8 @@ impl BrainStore {
         Ok(ids)
     }
 
+    /// Marks runs that were live when the process stopped as `interrupted` (restart recovery);
+    /// a run whose cancel is still to send stays `cancelled`.
     pub fn interrupt_live_runs(&self) -> BrainResult<usize> {
         Ok(self.lock()?.execute(
             "UPDATE brain_runs
@@ -908,6 +948,122 @@ mod tests {
             .cached_catalog("https://brain.tamma.dev::lite")
             .unwrap()
             .is_none());
+    }
+
+    fn run_columns(s: &BrainStore) -> Vec<String> {
+        let c = s.lock().unwrap();
+        let mut st = c
+            .prepare("SELECT name FROM pragma_table_info('brain_runs')")
+            .unwrap();
+        let names = st
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<String>, _>>()
+            .unwrap();
+        names
+    }
+
+    fn history_run(run_id: &str) -> NewRun<'_> {
+        NewRun {
+            run_id,
+            parent_run_id: None,
+            depth: 0,
+            workflow_id: "sample-flow",
+            pack_version: "p@1",
+            workflow_version: "1.0.0",
+            stage_id: "start",
+            step_seq: 0,
+            run_token: "tok-0",
+            delivers_changes: None,
+        }
+    }
+
+    #[test]
+    fn a_new_runs_table_has_the_cancel_and_for_each_history_columns() {
+        let s = BrainStore::open_in_memory().unwrap();
+        let cols = run_columns(&s);
+        for col in ["cancel_pending", "for_each_history"] {
+            assert!(cols.iter().any(|c| c == col), "{col} in {cols:?}");
+        }
+    }
+
+    #[test]
+    fn an_older_runs_table_gains_the_cancel_and_for_each_history_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let c = Connection::open(dir.path().join("brain.sqlite")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE brain_runs (
+                    run_id TEXT PRIMARY KEY,
+                    parent_run_id TEXT,
+                    depth INTEGER NOT NULL DEFAULT 0,
+                    workflow_id TEXT NOT NULL,
+                    pack_version TEXT NOT NULL DEFAULT '',
+                    workflow_version TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    stage_id TEXT,
+                    step_seq INTEGER NOT NULL DEFAULT 0,
+                    run_token TEXT,
+                    receipt_chain_hash TEXT,
+                    escalation_code TEXT,
+                    escalation_message TEXT,
+                    last_error_code TEXT,
+                    delivers_changes INTEGER,
+                    next_flow_id TEXT,
+                    next_flow_version TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL);
+                 INSERT INTO brain_runs (run_id, workflow_id, status, created_at, updated_at)
+                    VALUES ('run-old', 'sample-flow', 'running', 'x', 'x');",
+            )
+            .unwrap();
+        }
+        let s = BrainStore::open(dir.path()).unwrap();
+        let cols = run_columns(&s);
+        for col in ["cancel_pending", "for_each_history"] {
+            assert!(cols.iter().any(|c| c == col), "{col} in {cols:?}");
+        }
+        type History = std::collections::BTreeMap<String, u32>;
+        // A run from before: no history kept. A run started now: an empty one.
+        assert_eq!(
+            s.for_each_history::<History>("run-old").unwrap(),
+            KeptHistory::NotKept
+        );
+        assert!(!s.run("run-old").unwrap().unwrap().cancel_pending);
+        assert!(s.insert_run(&history_run("run-new")).unwrap());
+        assert_eq!(
+            s.for_each_history::<History>("run-new").unwrap(),
+            KeptHistory::Kept(History::new())
+        );
+        assert_eq!(
+            s.for_each_history::<History>("run-none").unwrap(),
+            KeptHistory::NoRun
+        );
+    }
+
+    #[test]
+    fn a_for_each_history_is_kept_whole_or_not_at_all() {
+        let s = BrainStore::open_in_memory().unwrap();
+        assert!(s.insert_run(&history_run("run-1")).unwrap());
+        let kept = std::collections::BTreeMap::from([("find".to_owned(), 2u32)]);
+        s.set_for_each_history("run-1", &kept).unwrap();
+        assert_eq!(
+            s.for_each_history("run-1").unwrap(),
+            KeptHistory::Kept(kept.clone())
+        );
+        // A value that is not JSON (a map keyed by pairs) is refused, and what was kept stays.
+        let not_json = std::collections::BTreeMap::from([((1u8, 2u8), 3u8)]);
+        assert!(s.set_for_each_history("run-1", &not_json).is_err());
+        assert_eq!(
+            s.for_each_history("run-1").unwrap(),
+            KeptHistory::Kept(kept)
+        );
+        // What cannot be read back is an error, never an empty history.
+        s.set_for_each_history("run-1", &"not a map").unwrap();
+        assert!(matches!(
+            s.for_each_history::<std::collections::BTreeMap<String, u32>>("run-1"),
+            Err(BrainClientError::Local(_))
+        ));
     }
 
     #[test]

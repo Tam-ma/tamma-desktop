@@ -10645,9 +10645,15 @@ impl Workflows {
             Ok((path, true)) => Some(CheckoutRestored::MadeAgain(path)),
             Ok((path, false)) => Some(CheckoutRestored::BranchOnly(path)),
             Err(e) => {
-                tracing::warn!(error = %e, "could not make the run's checkout again");
+                tracing::warn!(
+                    code = e.stable_code().unwrap_or("unknown"),
+                    "could not make the run's checkout again"
+                );
                 if let Err(e) = ws.forget_missing(id) {
-                    tracing::warn!(error = %e, "could not forget the run's lost checkout");
+                    tracing::warn!(
+                        code = e.stable_code().unwrap_or("unknown"),
+                        "could not forget the run's lost checkout"
+                    );
                 }
                 Some(CheckoutRestored::Lost)
             }

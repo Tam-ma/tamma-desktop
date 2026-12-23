@@ -22,7 +22,8 @@ A graceful stop cancelled every live Brain run (the driver read Tamma's own shut
 - A Tamma AI change is a `commit-tree` commit the run branch does not have: a checkout made again from the branch alone does not hold it, so it is made from the saved commit's tree.
 - A stop that cuts off a turn is not a failed turn: it keeps the change's checks (the floors and the restart's checkout check judge any change), or a stop during review makes every restart verify again.
 - A checkout folder a person deleted leaves Git's entry, still under Tamma's `tamma-op:` lock, which `git worktree prune` skips: unlock, then prune, before making it again.
-- What a run keeps in memory across steps is lost on a restart unless it is stored with the run: a `for_each` stage chained to an earlier one read that stage's own output as its target list after a resume. The target-list history (ids, digest, each target's outcomes) is now kept in `brain_runs`.
+- What a run keeps in memory across steps is lost on a restart unless it is stored with the run: a `for_each` stage chained to an earlier one read that stage's own output as its target list after a resume. The target-list history (ids, digest, each target's outcomes) is now kept in `brain_runs`. A stage run again after a stop inside it replaces its own entries, and a run from before the column existed (`NULL`, where new runs start with `{}`) fails closed at a chained stage.
+- A restart test that drops "the change" must name every commit the run keeps for it: the commit step makes its own commit of the same tree, so deleting only the implement commit left the delivered one, and the checkout was made again holding it.
 
 ## Keep doing
 - Test restarts through the real daemon with `MockBrain` holding a step, and mutation-check the guard (with the ledger check off, the push test never finishes).

@@ -1825,6 +1825,22 @@ impl BrainService {
                 a.remove(run_id);
             }
         };
+        // Lists it cannot read would fail the run at its first step: it fails here instead,
+        // before anything says it went on.
+        if let Err(e) = crate::driver::ForEachLists::read(&self.store, run_id) {
+            let code = e.stable_code();
+            let failed = self.store.update_run(
+                run_id,
+                &RunUpdate {
+                    status: Some(status::FAILED),
+                    last_error_code: Some(&code),
+                    ..Default::default()
+                },
+            );
+            release();
+            failed?;
+            return Ok(ResumeOutcome::NotResumable);
+        }
         let picked = self.resume_decision(run_id).await;
         let (token, decision, listed) = match picked {
             _ if self.shutdown.is_cancelled() => {

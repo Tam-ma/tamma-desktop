@@ -862,3 +862,42 @@ async fn a_run_at_a_question_left_out_of_the_open_list_is_not_ended() {
     assert_eq!(mock.count("/v1/workflows/cancel"), 0);
     svc.shutdown(Duration::from_secs(1)).await;
 }
+
+/// A run whose kept `for_each` lists cannot be read fails at its resume with its code, before
+/// anything reports it as going on: the cell is not asked for it and no step runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_whose_lists_cannot_be_read_fails_at_its_resume_and_never_goes_on() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let stopped = Arc::new(Counting {
+        stop_first: 1,
+        ..Default::default()
+    });
+    let svc = paid(dir.path(), &mock, stopped).await;
+    let started = svc
+        .run_start(start_params("provider_turn.v1"))
+        .await
+        .unwrap();
+    let run = started["run_id"].as_str().unwrap().to_owned();
+    until("the stop left the run", || {
+        status(&svc, &run)["status"] == "interrupted"
+    })
+    .await;
+    svc.store()
+        .set_for_each_history(&run, &"not a map")
+        .unwrap();
+    let asked = mock.requests().len();
+
+    let exec = Arc::new(Counting::default());
+    assert_eq!(
+        svc.resume_run(&run, exec.clone()).await.unwrap(),
+        ResumeOutcome::NotResumable
+    );
+    let row = status(&svc, &run);
+    assert_eq!(row["status"], "failed", "{row}");
+    assert_eq!(row["last_error_code"], "BRAIN.LOCAL_STATE", "{row}");
+    assert_eq!(exec.ran.load(Ordering::SeqCst), 0, "no step ran");
+    assert_eq!(mock.requests().len(), asked, "the cell was not asked");
+    assert_eq!(mock.resumes(&run), 0);
+    svc.shutdown(Duration::from_secs(1)).await;
+}

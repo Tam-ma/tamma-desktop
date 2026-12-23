@@ -605,7 +605,10 @@ impl DaemonExecutor {
                 Some(CheckoutRestored::Lost) | None => lost = true,
             }
             if let Err(e) = w.keep_cloud_notice(wf, run_id, Some(notice)) {
-                tracing::warn!(error = %e, "could not save the run's notice");
+                tracing::warn!(
+                    code = e.stable_code().unwrap_or("unknown"),
+                    "could not save the run's notice"
+                );
             }
         }
         {
@@ -651,7 +654,10 @@ impl DaemonExecutor {
             return;
         }
         if let Err(e) = w.keep_cloud_notice(wf, run_id, None) {
-            tracing::warn!(error = %e, "could not clear the run's notice");
+            tracing::warn!(
+                code = e.stable_code().unwrap_or("unknown"),
+                "could not clear the run's notice"
+            );
         }
     }
 

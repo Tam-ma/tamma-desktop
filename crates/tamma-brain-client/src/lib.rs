@@ -79,7 +79,9 @@ pub use service::{
     RunIdParams, RunListParams, RunPendingParams, RunRespondParams, RunStartParams,
     SetSessionParams, BORROWED_SEAT_ENV, BRAIN_URL_ENV, MODE_FREE, MODE_PAID,
 };
-pub use store::{BrainSettings, BrainStore, CachedCatalog, RunRecord, DEFAULT_BRAIN_URL};
+pub use store::{
+    BrainSettings, BrainStore, CachedCatalog, KeptHistory, RunRecord, DEFAULT_BRAIN_URL,
+};
 pub use triage::{
     build_desktop_triage_receipt, is_desktop_triage_stage, sanitize_desktop_triage_issue,
     sanitize_desktop_triage_receipt, sanitize_desktop_triage_receipt_json, CellRunPresence,

@@ -46,7 +46,7 @@ use crate::protocol::{
     SpawnSubWorkflows, StagePromptPart, StartRunRequest, StartRunResponse, StepDirective,
     StepReceipt, SubWorkflowSpawn, TriageReceipt, WaitOption, MAX_SEATS, PROMPT_TEMPLATE_INVALID,
 };
-use crate::store::{status, BrainStore, NewRun, RunUpdate};
+use crate::store::{status, BrainStore, KeptHistory, NewRun, RunUpdate};
 use crate::triage::{
     build_desktop_triage_receipt, is_desktop_triage_stage, DESKTOP_TRIAGE_WORKFLOW_ID,
 };
@@ -705,11 +705,30 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
     }
 }
 
-/// Per-stage execution history kept in memory for the duration of a single driven run so
-/// later `for_each` stages (whether another forward stage or an undo stage whose `from_stage`
-/// is the listing stage or an earlier `for_each` stage itself) preserve original target order,
-/// detect `plan_changed` target-list mutations, and pass each target's prior recorded outcomes
-/// locally to the agent without inferring undo from stage names.
+/// A run's `for_each` lists by stage, as kept with it ([`BrainStore::for_each_history`]).
+/// `kept` is false for a run started before Tamma kept them.
+pub(crate) struct ForEachLists {
+    stages: HashMap<String, ForEachStageHistory>,
+    kept: bool,
+}
+
+impl ForEachLists {
+    /// The lists `run_id` keeps; refused when they cannot be read.
+    pub(crate) fn read(store: &BrainStore, run_id: &str) -> BrainResult<Self> {
+        let (stages, kept) = match store.for_each_history(run_id)? {
+            KeptHistory::Kept(stages) => (stages, true),
+            KeptHistory::NotKept => (HashMap::new(), false),
+            KeptHistory::NoRun => (HashMap::new(), true),
+        };
+        Ok(Self { stages, kept })
+    }
+}
+
+/// Per-stage execution history, kept with the run so later `for_each` stages (whether another
+/// forward stage or an undo stage whose `from_stage` is the listing stage or an earlier
+/// `for_each` stage itself) preserve original target order, detect `plan_changed` target-list
+/// mutations, and pass each target's prior recorded outcomes locally to the agent without
+/// inferring undo from stage names.
 #[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
 struct ForEachStageHistory {
     original_count: usize,
@@ -1606,13 +1625,7 @@ impl RemoteRunDriver {
         let is_triage = workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID;
         // Kept with the run: a run resumed after a restart checks a `for_each` stage chained to
         // an earlier one against the list that one ran on, as it would have without the restart.
-        let mut for_each_history: HashMap<String, ForEachStageHistory> =
-            match self.store.for_each_history(run_id)? {
-                Some(kept) => serde_json::from_str(&kept).map_err(|_| {
-                    BrainClientError::Local("the run's for_each history cannot be read".into())
-                })?,
-                None => HashMap::new(),
-            };
+        let mut for_each_lists = ForEachLists::read(&self.store, run_id)?;
         let mut decision = first;
         loop {
             if self.cancel.is_cancelled() {
@@ -1639,7 +1652,7 @@ impl RemoteRunDriver {
                             depth,
                             is_triage,
                             directive,
-                            &mut for_each_history,
+                            &mut for_each_lists,
                         )
                         .await?;
                     let resp = self
@@ -2018,7 +2031,7 @@ impl RemoteRunDriver {
         depth: u8,
         is_triage: bool,
         directive: StepDirective,
-        for_each_history: &mut HashMap<String, ForEachStageHistory>,
+        for_each_lists: &mut ForEachLists,
     ) -> BrainResult<(StepReceipt, bool, bool)> {
         if !directive.seats.is_empty() || directive.pass.is_some() {
             return self
@@ -2027,7 +2040,7 @@ impl RemoteRunDriver {
         }
         if let Some(spec) = directive.for_each.clone() {
             return self
-                .execute_for_each_step(run_id, depth, is_triage, directive, spec, for_each_history)
+                .execute_for_each_step(run_id, depth, is_triage, directive, spec, for_each_lists)
                 .await;
         }
         let exec = self.exec.clone();
@@ -2481,8 +2494,17 @@ impl RemoteRunDriver {
         is_triage: bool,
         directive: StepDirective,
         spec: ForEachSpec,
-        for_each_history: &mut HashMap<String, ForEachStageHistory>,
+        for_each_lists: &mut ForEachLists,
     ) -> BrainResult<(StepReceipt, bool, bool)> {
+        // A run started before Tamma kept its lists may have run a `for_each` stage this one
+        // is chained to: with no list kept for `from_stage`, it cannot tell which list is the
+        // right one, so it stops with an error rather than run on a wrong one.
+        if !for_each_lists.kept && !for_each_lists.stages.contains_key(&spec.from_stage) {
+            return Err(BrainClientError::Local(
+                "the run started before its for_each lists were kept".into(),
+            ));
+        }
+        let for_each_history = &mut for_each_lists.stages;
         let exec = self.exec.clone();
         let cancel = self.cancel.clone();
         let run_id = run_id.to_owned();
@@ -2722,6 +2744,12 @@ impl RemoteRunDriver {
                     .resize_with(total, Vec::new);
             }
 
+            // A rerun of this stage (after a stop inside it) replaces what it recorded before:
+            // its targets see only what earlier stages did to them.
+            for slot in &mut next_history.prior_outcomes_by_index {
+                slot.retain(|(stage, _)| stage != &stage_id);
+            }
+
             let mut items = Vec::with_capacity(total);
             let mut all_outcomes = Vec::new();
             let mut any_failed = false;
@@ -2851,10 +2879,8 @@ impl RemoteRunDriver {
                     for_each_history.insert(from_stage_key, prev_alias);
                 }
             }
-            let kept = serde_json::to_string(&*for_each_history).map_err(|_| {
-                BrainClientError::Local("the run's for_each history cannot be kept".into())
-            })?;
-            self.store.set_for_each_history(&history_run, &kept)?;
+            self.store
+                .set_for_each_history(&history_run, &*for_each_history)?;
         }
         if cancelled {
             return Err(BrainClientError::Cancelled);
