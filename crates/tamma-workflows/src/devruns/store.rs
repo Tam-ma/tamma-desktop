@@ -693,6 +693,11 @@ pub struct Facts {
     /// before its first model turn or verify (#1153).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pre_run_recorded: bool,
+    /// The person's answer at the card a run in flight at an upgrade stops at, before its
+    /// pre-run baseline is recorded: keep the tests that differ from the base as theirs, or
+    /// restore them. Acted on, then cleared, by the next step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_run_choice: Option<String>,
     /// Transient escalation reason when a changed existing tracked test cannot be verified
     /// against the base implementation (no runnable test command, or base fails to build).
     #[serde(skip)]
