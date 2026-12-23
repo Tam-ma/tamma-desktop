@@ -15,6 +15,7 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import type { AccountStatus, ProviderAccount } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
+  import { formatAccountDisplayName } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
   import { isDifferentCompanySwitch, normalizeHandoff, switchKind, timeline, type HandoffSummary } from "../../usage/handoff";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
@@ -28,7 +29,7 @@
   const accounts = $derived(daemon.state.accounts);
   const active = $derived(daemon.activeAccount);
   const trail = $derived(timeline(daemon.state.failover).slice(0, 8));
-  const label = (a: ProviderAccount) => `${providerLabel(a.provider)} ${a.account}`;
+  const label = (a: ProviderAccount) => formatAccountDisplayName(providerLabel(a.provider), a.account) || a.id;
   const nameOf = (id: string) => {
     const a = accounts.find((x) => x.id === id);
     return a ? label(a) : id;

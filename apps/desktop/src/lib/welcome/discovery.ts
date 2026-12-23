@@ -8,6 +8,7 @@
 import type { ConnectionState } from "../stores/daemon.svelte";
 import type { LiveConnectionState, Project, ProviderAccount } from "../ipc/types";
 import { redactSecrets } from "../redact";
+import { formatAccountDisplayName } from "../stores/projection";
 import { getProviderVersionLabel, type ProviderDetection } from "../components/settings/providers/providerStatus";
 
 export type DiscoveryState = "checking" | "ready" | "unavailable" | "missing";
@@ -81,7 +82,7 @@ export function cliItems(
   return PROVIDER_CLIS.map((cli) => {
     const item = (state: DiscoveryState, detail: string): DiscoveryItem => ({ id: `cli:${cli.id}`, label: cli.label, state, detail, driver: cli.driver });
     if (checking) return item("checking", "");
-    const names = accounts.filter((a) => matches(cli, a)).map((a) => `${a.provider} ${a.account}`).join(", ");
+    const names = accounts.filter((a) => matches(cli, a)).map(accountName).join(", ");
     const detection = detections?.[cli.driver];
     // Not checked (Tamma unreachable, or this tool's check failed): its account still counts.
     if (!detection) return names ? item("ready", names) : item("unavailable", "");
@@ -107,11 +108,16 @@ export function toolDetections(
   return Object.keys(out).length ? out : null;
 }
 
+/** An account's name: its label, or the provider's account with that label, never the two run together. */
+function accountName(a: ProviderAccount): string {
+  return formatAccountDisplayName(a.provider, a.account) || a.id;
+}
+
 /** Account health: active/standby → ready; exhausted/cooldown → unavailable with the reason. */
 export function accountItems(accounts: readonly ProviderAccount[]): DiscoveryItem[] {
   return accounts.map((a) => ({
     id: `acct:${a.id}`,
-    label: `${a.provider} ${a.account}`,
+    label: accountName(a),
     state: a.status === "active" || a.status === "standby" ? "ready" : "unavailable",
     detail: redactSecrets(`${a.plan} · ${a.status}`),
   }));
