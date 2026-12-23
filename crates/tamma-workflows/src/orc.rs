@@ -2481,7 +2481,7 @@ impl Workflows {
                 "You are Tamma. Speak in everyday language. Keep tool names and internal identifiers out of your replies. \
                  {flow_instruction} \
                  The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command for human confirmation, as the start tool describes. \
-                 Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal. \
+                 Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal. Words you write with a call that needs the person's OK show beside its card, so phrase them as a request (\"I'd like to start this; approve the card if it looks right\"), never as done. \
                  Only you involve the person: when one of your runs waits on a question (a coding or debugging run's question, the requirements questions or their approval, a stopped run's card), answer it yourself with workflow.answer whenever you can, and never tell the person to answer a card for you. \
                  When the person asks for something to be built or fixed, start the run without asking what to build first: the run's requirements step asks the person what is unclear. \
                  When you need an answer from the person (a confirmation, a choice, a missing fact), ask it with chat.ask, then end your turn: their next chat message comes back to you as the answer, also while a request's requirements are being gathered. A question asked only in your reply text may be taken as an answer to those requirements instead. \
@@ -2817,10 +2817,34 @@ impl Workflows {
         }
     }
 
+    /// Shows the text that came with a round of tool calls in the chat.
+    fn record_step_text(
+        &self,
+        project: &str,
+        orc_id: &str,
+        message_id: &str,
+        command_id: Option<&str>,
+        text: &str,
+    ) -> Result<()> {
+        self.tx(|tx| {
+            step_text_message(
+                tx,
+                &self.now(),
+                project,
+                orc_id,
+                message_id,
+                command_id,
+                text,
+            )
+        })
+    }
+
     /// `chat.ask`: posts Tamma's question in the project chat as a Tamma message marked
     /// `asks`, caused by the person message this turn answers. Carries optional suggested
     /// `options` and structured `questions` (`[{id, text, options}]`) so Desktop renders an
-    /// interactive question card with suggested answers plus open-text input.
+    /// interactive question card with suggested answers plus open-text input. `lead` is the
+    /// text that came with the round: it shows just before the question, and only when the
+    /// question itself is posted.
     fn orc_chat_ask(
         &self,
         orc_id: &str,
@@ -2828,6 +2852,7 @@ impl Workflows {
         message_id: &str,
         command_id: Option<&str>,
         call: &ToolCall,
+        lead: Option<&str>,
     ) -> Result<Value> {
         let options = parse_ask_options(&call.args["options"]);
         let questions = parse_ask_questions(&call.args["questions"]);
@@ -2876,6 +2901,18 @@ impl Workflows {
             payload["questions"] = json!(questions);
         }
         let id = self.tx(|tx| {
+            // The words leading to the question go in with it, or not at all.
+            if let Some(text) = lead {
+                step_text_message(
+                    tx,
+                    &self.now(),
+                    project,
+                    orc_id,
+                    message_id,
+                    command_id,
+                    text,
+                )?;
+            }
             let id = record_message(
                 tx,
                 &OrcMessage {
@@ -4393,10 +4430,11 @@ impl Workflows {
         let mut answered: Option<tamma_providers::hub::ModelPin> = None;
         let mut tokens = 0_u64;
         let mut emitted_step_text = false;
+        let mut withheld = false;
         let mut rounds = 0;
         let mut actions = 0;
         let mut lookups = 0;
-        let (reply_text, failure, quota) = loop {
+        let (mut reply_text, failure, quota) = loop {
             let reply = match self.cfg.ports.chat.reply(&req) {
                 Ok(reply) => reply,
                 // Out of usage: the real reason and reset time, and the account the person
@@ -4460,35 +4498,19 @@ impl Workflows {
                 );
             }
             rounds += 1;
-            let step_text = reply.text.trim();
-            if !step_text.is_empty() {
-                self.tx(|tx| {
-                    let step_id = record_message(
-                        tx,
-                        &OrcMessage {
-                            channel: "chat",
-                            direction: "outbound",
-                            project_id: &project,
-                            kind: "orc",
-                            body: json!({"text": step_text, "step": true}),
-                            correlation_id: command_id,
-                            causation_id: Some(&message_id),
-                        },
-                        &self.now(),
-                    )?;
-                    ev(
-                        "ORC.MESSAGE.APPENDED",
-                        json!({"projectId": project, "text": step_text, "author": "orc", "failure": Value::Null, "messageId": step_id, "inReplyTo": message_id}),
-                    )
-                    .tag("projectId", &project)
-                    .tag("orcId", &orc_id)
-                    .emit(tx)
-                })?;
-                emitted_step_text = true;
-            }
+            // Text that comes with tool calls is held until they ran: it often says what the calls
+            // do ("I've approved the requirements"), so it is shown only when every call in the
+            // round completed or waits for the person's OK. Questions run last, so the text a
+            // question shows with has already outlived every other call of the round.
+            let mut step_text = Some(reply.text.trim()).filter(|t| !t.is_empty());
+            let mut round_ok = true;
             req.prompt.push_str(&format!("\nTamma: {}\n", reply.text));
             let mut only_asked = true;
-            for call in &reply.tool_calls {
+            // A question posted this round puts words in front of the person.
+            let mut asked_this_round = false;
+            let (asks, others): (Vec<&ToolCall>, Vec<&ToolCall>) =
+                reply.tool_calls.iter().partition(|c| c.tool == CHAT_ASK);
+            for call in others.into_iter().chain(asks) {
                 // Lookups never use up the reply's actions: checking first must not leave the
                 // action that matters undone.
                 let (used, limit, what) = if lookup_tool(&call.tool) {
@@ -4519,9 +4541,20 @@ impl Workflows {
                 } else if starts_work(&call.tool) && tool_results.iter().any(started_or_proposed) {
                     json!({"tool":call.tool,"status":"denied","reason":"Work has already been started or proposed for this message."})
                 } else if call.tool == CHAT_ASK {
-                    let r = self.orc_chat_ask(&orc_id, &project, &message_id, command_id, call)?;
-                    // The question is already in the chat: an empty final reply adds nothing.
-                    emitted_step_text |= r["status"] == "completed";
+                    // A question shows after the words that lead to it.
+                    let lead = step_text.filter(|_| round_ok);
+                    let r =
+                        self.orc_chat_ask(&orc_id, &project, &message_id, command_id, call, lead)?;
+                    if r["status"] == "completed" {
+                        // The question is already in the chat: an empty final reply adds nothing,
+                        // and the person has words again after any withheld text.
+                        emitted_step_text = true;
+                        withheld = false;
+                        asked_this_round = true;
+                        if lead.is_some() {
+                            step_text = None;
+                        }
+                    }
                     r
                 } else if let (true, Some(run)) = (
                     subthreads::SIDE_QUEST_TOOLS.contains(&call.tool.as_str()),
@@ -4590,7 +4623,25 @@ impl Workflows {
                         .emit(tx)
                 })?;
                 }
+                // A call held for the person's OK shows its card in the chat: the words that
+                // ask for it go with it. Any other outcome (failed, denied, refused) withholds them.
+                round_ok &= matches!(
+                    r["status"].as_str(),
+                    Some("completed" | "approval_required")
+                );
                 tool_results.push(r);
+            }
+            if let Some(text) = step_text {
+                if round_ok {
+                    self.record_step_text(&project, &orc_id, &message_id, command_id, text)?;
+                    emitted_step_text = true;
+                    withheld = false;
+                } else {
+                    // Only when the person has no words in front of them: a question posted in
+                    // this round is enough, so no fallback sentence follows it.
+                    withheld |= !asked_this_round;
+                    req.prompt.push_str("Your text above was not shown to the person, because a tool call in that reply did not complete. Tell them what really happened.\n");
+                }
             }
             // A question put to the person ends the turn when it was the only completed call in
             // the round: it is already in the chat, and their next message comes back as the
@@ -4603,6 +4654,12 @@ impl Workflows {
         };
         // Keys this turn used alone are dropped from the provider's routes now.
         drop(forget);
+        // Withheld text never leaves the person without words: when the last reply says
+        // nothing, the chat says that an action did not complete (each failed call also shows
+        // as its own "could not complete" row).
+        if withheld && failure.is_none() && reply_text.trim().is_empty() {
+            reply_text = WITHHELD_REPLY.to_owned();
+        }
         let not_started = NotStarted::of(&tool_results, work_request, &reply_text);
         let now = self.now();
         self.tx(|tx| {
@@ -4872,6 +4929,41 @@ impl Workflows {
         }
         out
     }
+}
+
+/// The reply when text was withheld for a failed call and the last reply said nothing.
+const WITHHELD_REPLY: &str = "One of my actions did not complete, so it was not done.";
+
+/// Records the text that came with a round of tool calls as a chat message, in `tx`.
+fn step_text_message(
+    tx: &Connection,
+    now: &str,
+    project: &str,
+    orc_id: &str,
+    message_id: &str,
+    command_id: Option<&str>,
+    text: &str,
+) -> Result<()> {
+    let step_id = record_message(
+        tx,
+        &OrcMessage {
+            channel: "chat",
+            direction: "outbound",
+            project_id: project,
+            kind: "orc",
+            body: json!({"text": text, "step": true}),
+            correlation_id: command_id,
+            causation_id: Some(message_id),
+        },
+        now,
+    )?;
+    ev(
+        "ORC.MESSAGE.APPENDED",
+        json!({"projectId": project, "text": text, "author": "orc", "failure": Value::Null, "messageId": step_id, "inReplyTo": message_id}),
+    )
+    .tag("projectId", project)
+    .tag("orcId", orc_id)
+    .emit(tx)
 }
 
 /// Whether a turn asked the person something in chat (`chat.ask`) that is still open.
