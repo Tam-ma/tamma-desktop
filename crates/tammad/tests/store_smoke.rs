@@ -77,7 +77,7 @@ impl Store {
         let sig = URL_SAFE_NO_PAD.encode(store.key.sign(&covered).to_bytes());
         let index = serde_json::to_vec(&json!({
             "schema": "tamma.signed-flow-index.v1",
-            "payload": URL_SAFE_NO_PAD.encode(&payload),
+            "payload": URL_SAFE_NO_PAD.encode(payload),
             "signatures": [{"key_id": "test-a", "sig": sig}],
         }))
         .unwrap();
@@ -177,7 +177,7 @@ async fn the_gate_passes_when_every_prompt_is_taken_and_the_plan_turn_gets_the_s
     for secret_ish in [
         "Plan the design",
         "You design systems",
-        &home.path().to_string_lossy().into_owned(),
+        &home.path().to_string_lossy(),
     ] {
         assert!(!printed.contains(secret_ish), "{printed}");
     }

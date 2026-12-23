@@ -263,7 +263,7 @@ pub async fn run(cfg: SmokeConfig, say: &(dyn Fn(&str) + Sync)) -> Result<Passed
     let repo = make_repo(&cfg.home.join("smoke-repo")).map_err(|f| vec![f])?;
 
     let agent = ScriptedAgent::new();
-    let mut config = DaemonConfig::hermetic(root.clone());
+    let mut config = DaemonConfig::hermetic(root);
     config.flow_store = Some(cfg.store.clone());
     config.inject_tamma_mcp = false;
     config.workflows.ports = tamma_workflows::Ports {

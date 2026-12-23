@@ -594,7 +594,7 @@ mod tests {
         // `$TAMMA_HOME` names it the same way, and is refused the same way.
         assert!(refused(run_store_smoke(
             &args(None),
-            Some(OsString::from(&home))
+            Some(OsString::from(home))
         )));
         let names: Vec<_> = std::fs::read_dir(used.path()).unwrap().flatten().collect();
         assert_eq!(names.len(), 1, "a refused home is left as it was");
