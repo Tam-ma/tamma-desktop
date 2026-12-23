@@ -16020,3 +16020,196 @@ fn an_editing_step_naming_a_stage_with_no_result_does_not_run() {
         "{last_error}"
     );
 }
+
+/// #1158 H1: the card a flow run in flight at an upgrade stops at is the person's alone. The
+/// Orchestrator's `workflow.answer` finds nothing it may answer, and the card stays open.
+#[test]
+fn the_orchestrator_cannot_answer_the_upgrade_card_from_chat() {
+    let f = fx();
+    let wf = f.open();
+    let work = orchestrators_run(&f, &wf);
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local",
+            "verdict": "clarify", "questions": [{"text": "Should greet trim spaces?", "options": ["Yes", "No"]}]}),
+    );
+    let mut spec = start_spec(&f, Kind::Debug, Some(vec!["cargo".into(), "test".into()]));
+    spec.work_workflow_id = work.clone();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let options = json!([
+        {"id": "keep_as_mine", "label": "Keep them as mine"},
+        {"id": "restore_tests", "label": "Restore them"},
+        {"id": "abort", "label": "Stop the run"},
+    ]);
+    state_db(&f)
+        .execute(
+            "UPDATE dev_runs SET waiting_for = 'human', wait = json_set(wait,
+                '$.reason_code', 'unrecorded_test_changes', '$.kind', 'escalation',
+                '$.options', json(?2), '$.questions', json('[]')) WHERE run_id = ?1",
+            rusqlite::params![&id, options.to_string()],
+        )
+        .unwrap();
+    let before = get(&wf, &id);
+    assert_eq!(
+        before["wait"]["reason_code"], "unrecorded_test_changes",
+        "{before}"
+    );
+    orc_says(
+        &f,
+        "Keeping them.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "keep_as_mine"}),
+        )],
+    );
+    orc_says(&f, "Done.", vec![]);
+    let out = wf
+        .orc_project_chat_from(
+            json!({"text": "Keep the tests as they are", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["wait_id"], before["wait"]["wait_id"], "{r}");
+    assert_eq!(r["phase"], "human", "{r}");
+    assert!(r["answered_by"].is_null(), "{r}");
+}
+
+/// A `verify_gate` step on Tamma AI, at `step_seq`.
+fn verify_gate_step(step_seq: u32) -> tamma_workflows::devruns::DevDecision {
+    tamma_workflows::devruns::DevDecision::Execute {
+        stage_id: "verify".into(),
+        step_seq,
+        brief: "# Verify".into(),
+        round: 0,
+        brain_role: None,
+        file_issue: None,
+        reads_stages: Vec::new(),
+        step_meta: Some(tamma_workflows::devruns::StepMeta {
+            verify_checks: Some(vec!["test".into()]),
+            ..tamma_workflows::devruns::StepMeta::default()
+        }),
+    }
+}
+
+/// A coding child on Tamma AI from the run's base commit: Tamma AI's own policy runs design
+/// and red here (the native path), then sends a `verify_gate` step, then halts. Returns the
+/// child's status and the receipts sent.
+fn native_red_then_verify(f: &Fx, base_fails: bool) -> (String, Vec<Value>) {
+    use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    if base_fails {
+        // Verify runs red's new tests on the base: they fail there, as they must.
+        for _ in 0..4 {
+            f.runner.push(101, RED2);
+        }
+    }
+    let base = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&f.repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let ctx = tamma_workflows::requirements::RunContext {
+        device_id: "d-1".into(),
+        thread_id: "t-1".into(),
+        project_id: None,
+        request_id: None,
+        origin: "issue".into(),
+    };
+    let brain = &brains[1];
+    let spawned = brain
+        .start(
+            "srv",
+            &ctx,
+            &tamma_workflows::devruns::StartSpec::default(),
+            0,
+        )
+        .unwrap();
+    let DevDecision::Execute {
+        stage_id,
+        step_seq,
+        brief,
+        ..
+    } = spawned.decision
+    else {
+        panic!("not a step");
+    };
+    *brain.inject.lock().unwrap() = Some(Inject::Then(
+        Box::new(Inject::Policy),
+        Box::new(Inject::Then(
+            Box::new(Inject::decide(verify_gate_step(3))),
+            Box::new(Inject::decide(halt())),
+        )),
+    ));
+    let mut start = start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    start.base_oid = Some(base);
+    let (status, _) = wf
+        .devrun_run_child(
+            DevChild {
+                start,
+                remote_run_id: "run-1-coding-verify".into(),
+                token: spawned.token,
+                stage_id,
+                step_seq,
+                brief,
+                brain_role: None,
+            },
+            &|| false,
+        )
+        .unwrap();
+    let receipts = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.get("status").is_some())
+        .collect();
+    (status, receipts)
+}
+
+/// #1158 M6: a native red records the run's pre-run baseline, so a `verify_gate` step after it
+/// never records it again or puts the upgrade card over it.
+#[test]
+fn on_tamma_ai_a_verify_gate_after_a_native_red_raises_no_upgrade_card() {
+    let f = fx();
+    let (status, _) = native_red_then_verify(&f, true);
+    let cards: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.WAITING")
+            .into_iter()
+            .filter(|e| e["reasonCode"] == "unrecorded_test_changes")
+            .collect();
+    assert!(cards.is_empty(), "{cards:?}");
+    assert_eq!(status, "halted");
+}
+
+/// #1158 M5: a verify refusal is no measured failure. New tests that pass on the base go to
+/// Tamma AI as a revision with the refusal's code, with no `tests_passed: false`, so they never
+/// count toward debugging (tamma#873).
+#[test]
+fn on_tamma_ai_a_verify_refusal_is_sent_without_a_measured_failure() {
+    let f = fx();
+    let (status, receipts) = native_red_then_verify(&f, false);
+    assert_eq!(status, "halted");
+    let verify = receipts.last().expect("the verify receipt");
+    assert_eq!(verify["notes"], "new_tests_pass_on_base", "{verify}");
+    assert_eq!(verify["status"], "needs_revision", "{verify}");
+    assert!(
+        verify.get("tests_passed").is_none_or(Value::is_null),
+        "{verify}"
+    );
+}

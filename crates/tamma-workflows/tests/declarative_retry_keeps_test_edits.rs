@@ -44,15 +44,27 @@ impl CommandRunner for Passing {
 }
 
 /// Writes `first` over [`TEST_FILE`] on its first turn (when given), or on every turn when
-/// `every_turn`; `adds` is a new test file written on the first turn. Every other turn changes
-/// nothing. Each turn says it succeeded.
+/// `every_turn`; `adds` is a new test file written on the first turn, and with `commit` the
+/// first turn commits what it wrote. Every other turn changes nothing. Each turn says it
+/// succeeded.
 #[derive(Debug)]
 struct EditThenIdle {
     root: PathBuf,
     first: Option<&'static str>,
     every_turn: bool,
     adds: Option<(&'static str, &'static str)>,
+    commit: bool,
     turns: AtomicUsize,
+}
+
+/// Commits everything in `repo`, as an agent's `git commit` would.
+fn commit_all(repo: &Path, message: &str) {
+    let git = tamma_git::Git::system().unwrap();
+    git.cmd(repo).args(["add", "-A"]).run().unwrap();
+    git.cmd(repo)
+        .args(["commit", "-q", "--no-verify", "-m", message])
+        .run()
+        .unwrap();
 }
 
 impl DevAgent for EditThenIdle {
@@ -66,6 +78,9 @@ impl DevAgent for EditThenIdle {
         if n == 0 {
             if let Some((rel, text)) = self.adds {
                 std::fs::write(self.root.join(rel), text).unwrap();
+            }
+            if self.commit {
+                commit_all(&self.root, "the agent's change");
             }
         }
         Ok(DevReply {
@@ -104,6 +119,13 @@ struct Ran {
     test_now: String,
     /// The run as the Desktop shows it (`devruns_get`).
     view: Value,
+    /// The run at the upgrade card, before it was answered.
+    card: Option<Value>,
+    /// Why the Orchestrator's answer at the upgrade card was refused (`None`: it went through).
+    orc_refused: Option<String>,
+    repo: PathBuf,
+    h: Harness,
+    _dir: tempfile::TempDir,
 }
 
 /// What the agent does on its turns (see [`EditThenIdle`]).
@@ -112,6 +134,7 @@ struct Turns {
     first: Option<&'static str>,
     every_turn: bool,
     adds: Option<(&'static str, &'static str)>,
+    commit: bool,
 }
 
 fn first(text: &'static str) -> Turns {
@@ -130,12 +153,73 @@ fn run(stages: Value, before_run: Option<&str>, turns: Turns) -> Ran {
 
 /// An upgrade in the middle of a run. After the first drive stops at a wait, the run's facts are
 /// put back as a version before the pre-run baseline left them, `edit` (when given) is written
-/// over the test as such a version's refused edit stayed, and the wait is answered `retry`.
-/// The card the run then stops at is answered `answer`, when given.
-#[derive(Clone, Copy)]
+/// over the test as such a version's refused edit stayed (and committed with `commit_edit`),
+/// `adds` is a file of the person's the base does not have, and the wait is answered `retry`.
+/// At the card the run then stops at, the Orchestrator tries `orc` (when given), the test is
+/// made read-only with `read_only`, and the person answers `answer` (when given).
+///
+/// `base`: `None` keeps the run's base commit; `Some(None)` drops it, as a run that never
+/// pinned one; `Some(Some(oid))` replaces it. With `at_start` the facts are rewritten before
+/// the first drive instead, as a step 1 an earlier version stopped in the middle of its turn.
+#[derive(Clone, Copy, Default)]
 struct Upgrade {
     edit: Option<&'static str>,
+    commit_edit: bool,
+    adds: Option<(&'static str, &'static str)>,
+    base: Option<Option<&'static str>>,
+    at_start: bool,
+    orc: Option<&'static str>,
+    read_only: bool,
     answer: Option<&'static str>,
+}
+
+/// Rewrites the run's stored facts as a version before the pre-run baseline left them.
+fn rewind_facts(db_path: &Path, run_id: &str, up: &Upgrade) {
+    let db = rusqlite::Connection::open(db_path).unwrap();
+    let stored: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut facts: Value = serde_json::from_str(&stored).unwrap();
+    let facts_obj = facts.as_object_mut().unwrap();
+    for key in [
+        "pre_run_recorded",
+        "dirty_before",
+        "base_tracked_snapshot",
+        "base_tracked_snapshot_incomplete",
+    ] {
+        facts_obj.remove(key);
+    }
+    match up.base {
+        None => {}
+        Some(None) => {
+            facts_obj.remove("base_oid");
+        }
+        Some(Some(oid)) => {
+            facts_obj.insert("base_oid".into(), json!(oid));
+        }
+    }
+    if up.at_start {
+        // The earlier version's turn of step 1 was stopped before it finished.
+        facts_obj.insert("interrupted_step".into(), json!(1));
+        facts_obj.insert("interrupted_turns".into(), json!(1));
+    }
+    db.execute(
+        "UPDATE dev_run_data SET facts = ?1 WHERE run_id = ?2",
+        rusqlite::params![facts.to_string(), run_id],
+    )
+    .unwrap();
+}
+
+/// Sets or clears the read-only flag of `path`.
+fn set_read_only(path: &Path, read_only: bool) {
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(read_only);
+    std::fs::set_permissions(path, perms).unwrap();
 }
 
 /// Answers the run's open wait with `choice` and drives it on.
@@ -194,6 +278,7 @@ fn run_with(
         first: turns.first,
         every_turn: turns.every_turn,
         adds: turns.adds,
+        commit: turns.commit,
         turns: AtomicUsize::new(0),
     });
     let h = Harness::new();
@@ -204,7 +289,15 @@ fn run_with(
     cfg.ports.workspace = Some(Arc::new(
         tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(dir.path().join("ws"))).unwrap(),
     ));
-    let wf = common::open_after_tutorial(cfg, Arc::new(|_| Ok(()))).unwrap();
+    let events = h.events.clone();
+    let wf = common::open_after_tutorial(
+        cfg,
+        Arc::new(move |e: &tamma_workflows::events::WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
     wf.confirm_caller_test_commands_for_tests();
     let doc = json!({
         "id": "adl.coding",
@@ -240,37 +333,48 @@ fn run_with(
             direct_fix_reason: None,
         })
         .unwrap();
-    let mut status = wf.devrun_drive(&run_id).unwrap();
-    if let Some(up) = upgrade {
-        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
-        let stored: String = db
-            .query_row(
-                "SELECT facts FROM dev_run_data WHERE run_id = ?1",
-                [&run_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let mut facts: Value = serde_json::from_str(&stored).unwrap();
-        let facts_obj = facts.as_object_mut().unwrap();
-        for key in [
-            "pre_run_recorded",
-            "dirty_before",
-            "base_tracked_snapshot",
-            "base_tracked_snapshot_incomplete",
-        ] {
-            facts_obj.remove(key);
-        }
-        db.execute(
-            "UPDATE dev_run_data SET facts = ?1 WHERE run_id = ?2",
-            rusqlite::params![facts.to_string(), &run_id],
-        )
-        .unwrap();
+    let db_path = h.config().dir.join("workflows.sqlite");
+    let early = upgrade.filter(|up| up.at_start);
+    if let Some(up) = early {
+        rewind_facts(&db_path, &run_id, &up);
         if let Some(text) = up.edit {
             std::fs::write(repo.join(TEST_FILE), text).unwrap();
         }
-        answer(&wf, &run_id, "retry");
+    }
+    let mut status = wf.devrun_drive(&run_id).unwrap();
+    let (mut card, mut orc_refused) = (None, None);
+    if let Some(up) = upgrade {
+        if !up.at_start {
+            rewind_facts(&db_path, &run_id, &up);
+            if let Some(text) = up.edit {
+                std::fs::write(repo.join(TEST_FILE), text).unwrap();
+                if up.commit_edit {
+                    commit_all(&repo, "an earlier version's edit");
+                }
+            }
+            if let Some((rel, text)) = up.adds {
+                std::fs::write(repo.join(rel), text).unwrap();
+            }
+            answer(&wf, &run_id, "retry");
+        }
+        let at = wf.devruns_get(json!({"run_id": run_id})).unwrap();
+        if let Some(choice) = up.orc {
+            orc_refused = wf
+                .devruns_answer_as_orchestrator_for_tests(json!({
+                    "run_id": run_id, "wait_id": at["wait"]["wait_id"], "choice": choice,
+                }))
+                .err()
+                .map(|e| e.to_string());
+        }
+        card = Some(at);
+        if up.read_only {
+            set_read_only(&repo.join(TEST_FILE), true);
+        }
         if let Some(choice) = up.answer {
             answer(&wf, &run_id, choice);
+        }
+        if up.read_only {
+            set_read_only(&repo.join(TEST_FILE), false);
         }
         status = wf.devrun_status(&run_id).unwrap().unwrap().0;
     }
@@ -279,6 +383,11 @@ fn run_with(
         turns: agent.turns.load(Ordering::SeqCst),
         test_now: std::fs::read_to_string(repo.join(TEST_FILE)).unwrap(),
         view: wf.devruns_get(json!({"run_id": run_id})).unwrap(),
+        card,
+        orc_refused,
+        repo,
+        h,
+        _dir: dir,
     }
 }
 
@@ -324,6 +433,8 @@ fn verify_never_passes_with_an_existing_test_edited() {
         !(ran.status == "completed" && ran.test_now != ORIGINAL_TEST),
         "verify passed with the existing test still edited"
     );
+    assert_asks_the_person(&ran, "flow_escalated");
+    assert_eq!(ran.turns, 1);
 }
 
 /// (b) What the person had before the run is the base it is held to: their own uncommitted
@@ -480,13 +591,39 @@ fn build_then_ask() -> Value {
 }
 
 fn upgraded(edit: Option<&'static str>, answer: Option<&'static str>) -> Ran {
-    run_with(
-        build_then_ask(),
-        None,
-        Turns::default(),
-        true,
-        Some(Upgrade { edit, answer }),
-    )
+    upgraded_with(Upgrade {
+        edit,
+        answer,
+        ..Upgrade::default()
+    })
+}
+
+fn upgraded_with(up: Upgrade) -> Ran {
+    run_with(build_then_ask(), None, Turns::default(), true, Some(up))
+}
+
+/// The ids of the choices the run's open wait offers.
+fn choices(view: &Value) -> Vec<String> {
+    view["wait"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Asserts that `ran` stopped at the upgrade card before any further turn, offering `offered`.
+fn assert_at_the_upgrade_card(ran: &Ran, offered: &[&str], turns: usize) {
+    assert_eq!(ran.status, "active", "{}", ran.view);
+    assert_eq!(ran.view["phase"], "human", "{}", ran.view);
+    assert_eq!(
+        ran.view["wait"]["reason_code"], "unrecorded_test_changes",
+        "{}",
+        ran.view
+    );
+    assert_eq!(ran.view["waiting_for_you"], true, "{}", ran.view);
+    assert_eq!(choices(&ran.view), offered, "{}", ran.view);
+    assert_eq!(ran.turns, turns, "no turn before the person answers");
 }
 
 /// A run in flight when Tamma was upgraded has no pre-run baseline. An existing test that
@@ -503,20 +640,20 @@ fn an_in_flight_run_with_an_edited_test_asks_the_person_before_going_on() {
         ran.view
     );
     assert_eq!(ran.view["waiting_for_you"], true, "{}", ran.view);
-    let choices: Vec<&str> = ran.view["wait"]["options"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|o| o["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(choices, ["keep_as_mine", "restore_tests"], "{}", ran.view);
-    assert!(
-        ran.view["wait"]["question"]
-            .as_str()
-            .unwrap()
-            .contains(TEST_FILE),
-        "the card names the file: {}",
+    assert_eq!(
+        choices(&ran.view),
+        ["keep_as_mine", "restore_tests", "abort"],
+        "{}",
         ran.view
+    );
+    let question = ran.view["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains(TEST_FILE),
+        "the card names the file: {question}"
+    );
+    assert!(
+        question.contains("keeps a copy"),
+        "the card says a restore loses nothing: {question}"
     );
     assert_eq!(ran.turns, 1, "no turn before the person answers");
     assert_eq!(
@@ -563,4 +700,220 @@ fn an_in_flight_run_with_no_test_changed_goes_on_without_asking() {
         ran.view
     );
     assert_eq!(ran.test_now, ORIGINAL_TEST);
+}
+
+/// H1: the upgrade card is the person's alone. The Orchestrator's answer is refused and the card
+/// stays open, unanswered.
+#[test]
+fn the_orchestrator_cannot_answer_the_upgrade_card() {
+    let ran = upgraded_with(Upgrade {
+        edit: Some(WEAKENED_TEST),
+        orc: Some("keep_as_mine"),
+        ..Upgrade::default()
+    });
+    assert!(
+        ran.orc_refused.is_some(),
+        "the Orchestrator answered: {}",
+        ran.view
+    );
+    let card = ran.card.as_ref().unwrap();
+    assert_eq!(
+        ran.view["wait"]["wait_id"], card["wait"]["wait_id"],
+        "{}",
+        ran.view
+    );
+    assert_at_the_upgrade_card(&ran, &["keep_as_mine", "restore_tests", "abort"], 1);
+    assert!(ran.view["answered_by"].is_null(), "{}", ran.view);
+    assert_eq!(ran.test_now, WEAKENED_TEST);
+}
+
+/// H2: an edit committed in the same turn is no way past the floor: the existing test is
+/// compared from the base commit to the worktree, so the weakened test is refused and put back.
+#[test]
+fn an_edit_committed_in_the_same_turn_is_refused_and_put_back() {
+    let ran = run(
+        build_then_verify(),
+        None,
+        Turns {
+            first: Some(WEAKENED_TEST),
+            commit: true,
+            ..Turns::default()
+        },
+    );
+    assert!(
+        !(ran.status == "completed" && ran.test_now != ORIGINAL_TEST),
+        "the run completed (after {} turns) with the weakened test committed",
+        ran.turns
+    );
+    assert_eq!(ran.test_now, ORIGINAL_TEST, "the refused edit is put back");
+    assert_eq!(ran.turns, 2, "one refusal, one retry");
+}
+
+/// H2: new tests a step committed are still the run's: verify runs them on the base, and a
+/// test the base passes too never reaches done.
+#[test]
+fn new_tests_that_pass_on_base_are_caught_after_a_commit_step() {
+    let ran = run(
+        build_then_verify(),
+        None,
+        Turns {
+            adds: Some((NEW_TEST_FILE, NEW_TEST)),
+            commit: true,
+            ..Turns::default()
+        },
+    );
+    assert_ne!(
+        ran.status, "completed",
+        "the run completed (after {} turns) with committed new tests that pass on the base",
+        ran.turns
+    );
+    assert_asks_the_person(&ran, "max_rounds");
+    assert_eq!(ran.turns, 4);
+}
+
+const MY_TEST_FILE: &str = "test/mine.test.js";
+
+/// M3: "Restore them" never deletes. The weakened tracked test goes back to the base; a test
+/// file of the person's that the base does not have stays as it is (and is not adopted as
+/// theirs: verify still runs it on the base).
+#[test]
+fn restore_keeps_the_persons_new_test_file_and_puts_back_a_weakened_tracked_test() {
+    let ran = upgraded_with(Upgrade {
+        edit: Some(WEAKENED_TEST),
+        adds: Some((MY_TEST_FILE, NEW_TEST)),
+        answer: Some("restore_tests"),
+        ..Upgrade::default()
+    });
+    let card = ran.card.as_ref().unwrap();
+    let question = card["wait"]["question"].as_str().unwrap();
+    assert!(question.contains(MY_TEST_FILE), "{question}");
+    assert_eq!(ran.test_now, ORIGINAL_TEST, "the tracked test is put back");
+    assert_eq!(
+        std::fs::read_to_string(ran.repo.join(MY_TEST_FILE)).unwrap(),
+        NEW_TEST,
+        "the file the base does not have is kept"
+    );
+    assert_eq!(ran.turns, 2, "the run went on");
+    assert_eq!(
+        ran.view["wait"]["reason_code"], "flow_escalated",
+        "{}",
+        ran.view
+    );
+}
+
+/// M4: a run in flight never takes its base from HEAD (the run may have committed there): with
+/// no base commit recorded it asks, and only keeping or stopping is offered.
+#[test]
+fn an_in_flight_run_with_no_base_commit_asks_instead_of_using_head() {
+    let ran = upgraded_with(Upgrade {
+        base: Some(None),
+        ..Upgrade::default()
+    });
+    assert_at_the_upgrade_card(&ran, &["keep_as_mine", "abort"], 1);
+    let question = ran.view["wait"]["question"].as_str().unwrap();
+    assert!(question.contains("no base commit"), "{question}");
+}
+
+/// A step 1 an earlier version stopped in the middle of its turn counts as in flight: the edit
+/// its turn left is asked about, never adopted silently.
+#[test]
+fn an_interrupted_first_step_asks_before_adopting_its_edit() {
+    let ran = upgraded_with(Upgrade {
+        edit: Some(WEAKENED_TEST),
+        at_start: true,
+        ..Upgrade::default()
+    });
+    assert_at_the_upgrade_card(&ran, &["keep_as_mine", "restore_tests", "abort"], 0);
+    assert_eq!(ran.test_now, WEAKENED_TEST);
+}
+
+/// "Keep them as mine" keeps everything that differs from the base, an edit committed by an
+/// earlier version included: it is not refused or put back on the next turn.
+#[test]
+fn keeping_at_the_upgrade_card_keeps_committed_edits_too() {
+    let ran = upgraded_with(Upgrade {
+        edit: Some(WEAKENED_TEST),
+        commit_edit: true,
+        answer: Some("keep_as_mine"),
+        ..Upgrade::default()
+    });
+    assert_eq!(ran.test_now, WEAKENED_TEST);
+    assert_eq!(ran.turns, 2, "the run went on without a refusal");
+    assert_eq!(
+        ran.view["wait"]["reason_code"], "flow_escalated",
+        "{}",
+        ran.view
+    );
+}
+
+/// When the tests cannot be compared with the base, the card says so and offers keeping or
+/// stopping: a restore that cannot work is not offered, so the card cannot loop.
+#[test]
+fn a_comparison_that_fails_asks_with_keep_or_stop() {
+    let ran = upgraded_with(Upgrade {
+        edit: Some(WEAKENED_TEST),
+        base: Some(Some("0123456789abcdef0123456789abcdef01234567")),
+        ..Upgrade::default()
+    });
+    assert_at_the_upgrade_card(&ran, &["keep_as_mine", "abort"], 1);
+    let question = ran.view["wait"]["question"].as_str().unwrap();
+    assert!(question.contains("could not compare"), "{question}");
+}
+
+/// A test that could not be put back is asked about again; nothing is adopted.
+#[test]
+fn a_test_that_could_not_be_restored_is_asked_about_again() {
+    let ran = upgraded_with(Upgrade {
+        edit: Some(WEAKENED_TEST),
+        read_only: true,
+        answer: Some("restore_tests"),
+        ..Upgrade::default()
+    });
+    let card = ran.card.as_ref().unwrap();
+    assert_ne!(
+        ran.view["wait"]["wait_id"], card["wait"]["wait_id"],
+        "asked again"
+    );
+    assert_at_the_upgrade_card(&ran, &["keep_as_mine", "restore_tests", "abort"], 1);
+    assert_eq!(ran.test_now, WEAKENED_TEST);
+}
+
+/// verify_gate at the upgrade asks the same way, before it runs anything.
+#[test]
+fn the_upgrade_card_is_raised_from_verify_too() {
+    let stages = json!([{
+        "kind": "action",
+        "stage_id": "verify",
+        "action": "verify_gate",
+        "params": { "checks": ["test"] },
+        "on": { "passed": "escalate", "failed": "escalate" }
+    }]);
+    let ran = run_with(
+        stages,
+        None,
+        Turns::default(),
+        true,
+        Some(Upgrade {
+            edit: Some(WEAKENED_TEST),
+            ..Upgrade::default()
+        }),
+    );
+    assert_at_the_upgrade_card(&ran, &["keep_as_mine", "restore_tests", "abort"], 0);
+    assert_eq!(ran.view["stage"], "verify", "{}", ran.view);
+}
+
+/// The card's event carries ids and codes only: no file name, no file content.
+#[test]
+fn the_upgrade_cards_event_carries_codes_only() {
+    let ran = upgraded(Some(WEAKENED_TEST), None);
+    let waits: Vec<Value> = ran
+        .h
+        .events_of("DEVRUN.RUN.WAITING")
+        .into_iter()
+        .filter(|e| e["reasonCode"] == "unrecorded_test_changes")
+        .collect();
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    let text = waits[0].to_string();
+    assert!(!text.contains("app.test.js"), "{text}");
+    assert!(!text.contains("expect("), "{text}");
 }
