@@ -19,6 +19,7 @@ import {
   STAGE_STARTED_IMPLEMENT_8116,
   SUBTHREAD_CODING_8155,
   SUBTHREAD_WAITING_6637,
+  STATUS_CHECK_349_376,
 } from "./overview-bench-events.fixture";
 
 function setLawh(on: boolean): void {
@@ -1064,10 +1065,11 @@ describe("Overview: a run waiting on its own coding run (benchmark s1, run wf-01
     return buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
   }
 
-  function findNode(node: { id: string; children: unknown[] } | null, id: string): { id: string; status: string } | undefined {
+  type Node = { id: string; status: string; children: Node[] };
+  function findNode(node: Node | null, id: string): Node | undefined {
     if (!node) return undefined;
-    if (node.id === id) return node as { id: string; status: string };
-    for (const c of node.children as { id: string; children: unknown[] }[]) {
+    if (node.id === id) return node;
+    for (const c of node.children) {
       const hit = findNode(c, id);
       if (hit) return hit;
     }
@@ -1091,5 +1093,30 @@ describe("Overview: a run waiting on its own coding run (benchmark s1, run wf-01
     const station = model.subway.stations.find((s) => s.id === `st:${WF}:brief`)!;
     expect(station.status).toBe("waiting_on_person");
     expect(model.tree!.status).toBe("waiting_on_person");
+  });
+});
+
+describe("Overview: a finished status check never starts the next (benchmark s1, 1,322 checks in 36 minutes)", () => {
+  it("replaying one whole recorded status check (seqs 349-376), with nothing else changing, asks no more", async () => {
+    vi.useFakeTimers();
+    try {
+      daemon.state = initialDaemonState();
+      daemon.state.projects = [
+        { id: "default", name: "default", scratch: false, branch: null, pr: null, status: "idle", currentTask: "", activeSubThreads: 0, pendingDecisions: 0, completed: false },
+      ];
+      daemon.state.activeProjectId = "default";
+      const call = answerStatus(statusAnswer("default", []));
+      render(RightPane);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(call).toHaveBeenCalledTimes(1);
+
+      // The check this ask started lands in the event store: its run, its 5 sub-threads, every event.
+      applyStoredEvents(daemon.state, STATUS_CHECK_349_376, false, []);
+      expect(daemon.state.subThreads.filter((s) => s.workflowId === "wf-01a2a30e-e2e8-7265-b3c6-fe9a39a54df4")).toHaveLength(5);
+      await vi.advanceTimersByTimeAsync(STATUS_RECHECK_DELAY_MS * 20);
+      expect(call).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
