@@ -9283,3 +9283,49 @@ fn a_held_message_that_is_not_the_persons_is_not_routed_as_an_answer() {
         .iter()
         .any(|m| m["message_id"] == message_id.as_str()));
 }
+
+/// A change kept before changes named their author is not known to be the person's: it may
+/// change existing behaviour, so the Orchestrator cannot approve the requirements on the
+/// person's behalf. Without it, the same held approval is the Orchestrator's to give.
+#[test]
+fn a_kept_change_with_no_author_keeps_the_approval_with_the_person() {
+    for legacy in [false, true] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        set_dial(&wf, 50);
+        let (work, run) = held_approval(&h, &model, &wf, &[]);
+        if legacy {
+            let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+            db.execute(
+                "INSERT INTO receipts (scope, command_id, digest, response, created_at)
+                 VALUES ('inputs.kept.requirements.changes', ?1, 'kept', ?2, 'yesterday')",
+                rusqlite::params![run, json!(["Also export as PDF."]).to_string()],
+            )
+            .unwrap();
+        }
+        set_dial(&wf, 100);
+        let (wake, _) = ask_wakes(&h).pop().unwrap();
+        tamma_says(
+            &h,
+            "Approving.",
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({"workflow_id": work, "choice": "approve"}),
+            }],
+        );
+        tamma_says(&h, "Done.", vec![]);
+        let out = wf.orc_wake("proj", &wake).unwrap();
+        let result = &out["tool_results"][0];
+        if legacy {
+            assert_eq!(result["status"], "failed", "{out}");
+            assert_eq!(approvals_by_orchestrator(&h), 0);
+            let r = get(&wf, &run);
+            assert_eq!(r["stage"], "approve", "{r}");
+            assert_eq!(r["status"], "active", "{r}");
+        } else {
+            assert_eq!(result["status"], "completed", "{out}");
+            assert_eq!(get(&wf, &run)["status"], "completed");
+        }
+    }
+}

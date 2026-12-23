@@ -382,12 +382,13 @@ pub(crate) fn hold_for_person(assumed: &[Assumed], document_states_assumptions: 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum KeptChange {
-    /// Kept before the author was: the person's (only the person's changes were kept then
-    /// as theirs, and so they stay).
+    /// Kept before the author was: not known to be the person's, so taken as Tamma's (it may
+    /// change existing behaviour, and the approval stays with the person).
     Legacy(String),
     Authored {
         text: String,
-        /// `None` is the person; otherwise who made it (`orchestrator`, …).
+        /// `person`, or who on Tamma's side made it (`orchestrator`, …). `None` (kept before
+        /// changes named their author) is not known to be the person's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
     },
@@ -400,10 +401,11 @@ impl KeptChange {
         }
     }
 
+    /// Whether the person asked for it: only an explicit `person`.
     pub(crate) fn by_person(&self) -> bool {
         match self {
-            KeptChange::Legacy(_) => true,
-            KeptChange::Authored { by, .. } => by.is_none(),
+            KeptChange::Legacy(_) => false,
+            KeptChange::Authored { by, .. } => by.as_deref() == Some(crate::orc::asks::PERSON),
         }
     }
 }
@@ -702,17 +704,20 @@ mod tests {
     }
 
     #[test]
-    fn a_change_kept_before_its_author_was_is_the_persons() {
+    fn a_change_is_the_persons_only_when_it_says_so() {
+        // Kept before changes named their author: not known to be the person's.
         let old: Vec<KeptChange> = serde_json::from_value(json!(["Also export as PDF."])).unwrap();
         assert_eq!(old[0], KeptChange::Legacy("Also export as PDF.".into()));
-        assert!(old[0].by_person());
+        assert!(!old[0].by_person());
         assert_eq!(old[0].text(), "Also export as PDF.");
         let new: Vec<KeptChange> = serde_json::from_value(json!([
-            {"text": "Mine."}, {"text": "Tamma's.", "by": "orchestrator"}
+            {"text": "Mine.", "by": "person"}, {"text": "Tamma's.", "by": "orchestrator"},
+            {"text": "Nobody said."}
         ]))
         .unwrap();
         assert!(new[0].by_person());
         assert!(!new[1].by_person());
+        assert!(!new[2].by_person());
     }
 
     #[test]

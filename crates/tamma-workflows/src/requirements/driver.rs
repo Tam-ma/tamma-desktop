@@ -609,6 +609,7 @@ enum ApprovalBlock {
 /// Whether the document rests on assumptions (from local state, Brain's wait flag, or the
 /// document text) or leaves points open that only the person can settle.
 fn approval_on_assumptions(
+    conn: &Connection,
     row: &RequirementsRunRow,
     data: &store::LocalData,
     wait: &super::ReqWait,
@@ -634,6 +635,10 @@ fn approval_on_assumptions(
             &data.assumed,
             data.document.as_deref().is_some_and(stages::states_assumptions),
         )
+        // A change asked for at approval that is not known to be the person's (Tamma's, or
+        // one kept before changes named their author) may change what the system does today;
+        // a list that cannot be read is not known either.
+        || changes(conn, &row.run_id).map_or(true, |all| all.iter().any(|c| !c.by_person()))
 }
 
 /// Shared safety check used by both automated approval and orchestrator approval
@@ -642,6 +647,7 @@ fn approval_on_assumptions(
 /// automation level against `action_key`, or `Err(ApprovalBlock)` when only the person may
 /// approve.
 fn approval_safety_check<'a>(
+    conn: &Connection,
     row: &RequirementsRunRow,
     data: &store::LocalData,
     wait: &'a super::ReqWait,
@@ -649,7 +655,7 @@ fn approval_safety_check<'a>(
     if data.answers.iter().any(|r| r.unwritten) {
         return Err(ApprovalBlock::Unwritten);
     }
-    if approval_on_assumptions(row, data, wait) {
+    if approval_on_assumptions(conn, row, data, wait) {
         return Err(ApprovalBlock::AssumptionsOrOpenPoints);
     }
     wait.action_key
@@ -699,7 +705,7 @@ fn evaluate_approval_policy_with_warn(
     wait: &super::ReqWait,
     emit_mismatch: bool,
 ) -> Result<std::result::Result<crate::governance::ResolvedThreshold, ApprovalBlock>> {
-    let key = match approval_safety_check(row, data, wait) {
+    let key = match approval_safety_check(tx, row, data, wait) {
         Ok(k) => k,
         Err(block) => return Ok(Err(block)),
     };
@@ -2071,7 +2077,7 @@ impl Workflows {
                     // escalates to the person. Never auto-approve a document that settles
                     // anything by assumption, leaves points open, or has unwritten late
                     // messages: the person sees those (unless they chose to skip questions).
-                    let on_assumptions = approval_on_assumptions(&row, &data, &w);
+                    let on_assumptions = approval_on_assumptions(tx, &row, &data, &w);
                     // A message the person routed as an answer after the document was written:
                     // the document is written again with it, never shown without it.
                     // At most MAX_LATE_CHANGES times per run; after that the person sees the
@@ -3031,7 +3037,7 @@ impl Workflows {
                     if let Some(words) = &person_words {
                         all.push(KeptChange::Authored {
                             text: words.clone(),
-                            by: None,
+                            by: Some(crate::orc::asks::PERSON.to_owned()),
                         });
                     }
                     all.push(KeptChange::Authored {
@@ -3047,7 +3053,7 @@ impl Workflows {
                 } else {
                     all.push(KeptChange::Authored {
                         text: text.to_owned(),
-                        by: None,
+                        by: Some(crate::orc::asks::PERSON.to_owned()),
                     });
                     data.change_by = None;
                     // The person's own change settles what of Tamma's keeps existing
