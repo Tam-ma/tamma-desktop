@@ -114,6 +114,72 @@ pub(crate) fn outcome_of(filing: Filing) -> CallOutcome {
     }
 }
 
+/// Persists the local JSON stage output (`data.filed_issue` on success; real failure status
+/// without `filed_issue` on failure) and appends successful filings to the run's `filed_issues`
+/// list. Never writes `status: "done"` without a positive `number` or a non-`"none"` `doc_location`.
+pub(super) fn persist_local_filing(
+    w: &tamma_workflows::Workflows,
+    wf: &tamma_workflows::engine::WorkflowRow,
+    run_id: &str,
+    stage_id: &str,
+    step_seq: u32,
+    filing: &Filing,
+) {
+    let payload = match filing {
+        Filing::Done {
+            number,
+            url,
+            reused,
+            doc_location,
+        } if *number > 0 || *doc_location != "none" => {
+            let entry = serde_json::json!({
+                "number": number,
+                "url": url,
+                "reused": reused,
+                "doc_location": doc_location,
+            });
+            let _ = w.record_cloud_filed_issue(wf, run_id, entry.clone());
+            let summary = if *reused {
+                format!("Reused existing issue #{number}.")
+            } else {
+                format!("Filed issue #{number}.")
+            };
+            serde_json::json!({
+                "status": "done",
+                "summary": summary,
+                "data": { "filed_issue": entry },
+                "files": [],
+            })
+        }
+        Filing::Done { .. } => serde_json::json!({
+            "status": "failed",
+            "summary": "Issue filing returned neither an issue number nor a document location.",
+            "data": {},
+            "files": [],
+        }),
+        Filing::Unsupported => serde_json::json!({
+            "status": "blocked",
+            "summary": "Issue filing is not supported for this project tracker.",
+            "data": {},
+            "files": [],
+        }),
+        Filing::Failed { reason, .. } => serde_json::json!({
+            "status": "failed",
+            "summary": format!("Issue filing failed ({reason})."),
+            "data": {},
+            "files": [],
+        }),
+    };
+    let _ = w.keep_cloud_output(
+        wf,
+        run_id,
+        "tracker",
+        stage_id,
+        step_seq,
+        &payload.to_string(),
+    );
+}
+
 impl DaemonExecutor {
     pub(super) fn file_issue(&self, ctx: &StepContext<'_>, call: &FileIssueCall) -> CallOutcome {
         if !call.is_valid() {
@@ -125,17 +191,40 @@ impl DaemonExecutor {
         // The card shows the scrubbed call: what the person approves is what is posted.
         let issue = deferred_issue(call);
         if !self.allowed(ctx, file_issue::ACTION_KEY, &issue.approval_question()) {
+            let denied = serde_json::json!({
+                "status": "blocked",
+                "summary": "Issue filing was denied.",
+                "data": {},
+                "files": [],
+            });
+            let _ = w.keep_cloud_output(
+                wf,
+                ctx.run_id,
+                "tracker",
+                &ctx.directive.stage_id,
+                ctx.directive.step_seq,
+                &denied.to_string(),
+            );
             return CallOutcome {
                 action_outcome: Some(ActionOutcome::Denied),
                 ..CallOutcome::blocked("governance.denied")
             };
         }
-        outcome_of(w.file_deferred_issue(
+        let filing = w.file_deferred_issue(
             &wf.project_id,
             &issue,
             &command_id(ctx.run_id, &issue.title),
             true,
-        ))
+        );
+        persist_local_filing(
+            &w,
+            wf,
+            ctx.run_id,
+            &ctx.directive.stage_id,
+            ctx.directive.step_seq,
+            &filing,
+        );
+        outcome_of(filing)
     }
 }
 

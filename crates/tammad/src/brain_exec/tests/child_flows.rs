@@ -818,3 +818,35 @@ async fn a_for_each_work_steps_target_stays_inside_its_fence() {
     );
     assert_target(brief(&briefs.lock().unwrap(), "part1"), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_whose_last_step_failed_makes_its_stage_fail() {
+    let w = world().await;
+    enable_researcher_and_devops_roles(&w.hub);
+    w.mock.set_playbook_directives(
+        PARENT,
+        vec![
+            directive_for(1, "parts", Role::Researcher, &[], &[]),
+            directive_for(2, "report", Role::Researcher, &["read"], &["parts"]),
+        ],
+    );
+    w.mock.set_flow_child(PARENT, "parts", part("part1", false));
+    let briefs: Briefs = Arc::default();
+    let failed = json!({"status": "failed", "summary": "could not read the made-up file"});
+    script_answers(&w, &briefs, &[&failed.to_string(), "done"]);
+
+    let _ = run(&w, w.plain_executor(w.work())).await;
+    let fan_in: Vec<serde_json::Value> = w
+        .mock
+        .receipts()
+        .into_iter()
+        .filter(|r| {
+            r["child_summaries"]
+                .as_array()
+                .is_some_and(|c| !c.is_empty())
+        })
+        .collect();
+    assert_eq!(fan_in.len(), 1, "{fan_in:?}");
+    assert_eq!(fan_in[0]["status"], "failed", "{}", fan_in[0]);
+    assert_eq!(fan_in[0]["result"], "failed", "{}", fan_in[0]);
+}

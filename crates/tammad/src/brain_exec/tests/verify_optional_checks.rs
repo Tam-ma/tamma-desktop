@@ -77,6 +77,7 @@ async fn verify_in(
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        prompt: None,
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {

@@ -167,6 +167,12 @@ fn undelivered(
             note: Some("git_action.local_branch_ready".into()),
             ..CallOutcome::default()
         },
+        // Nothing merged: the merge step failed, and the person was told which branch holds
+        // the work. Never a `done` the flow would read as delivered.
+        Ok(CloudDelivered::MergeBlocked(why)) => CallOutcome {
+            local_detail: Some(why),
+            ..CallOutcome::failed("git_action.failed")
+        },
         Ok(CloudDelivered::Denied) => CallOutcome {
             action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
             ..CallOutcome::blocked("governance.denied")
@@ -542,8 +548,12 @@ impl DaemonExecutor {
                 }
             }
         }
-        let mut input = Zeroizing::new(String::with_capacity(d.compiled_brief.len() + 256));
-        input.push_str(&d.compiled_brief);
+        let assembled_brief = match self.assemble_step_brief(d, role) {
+            Ok(b) => b,
+            Err(reason) => return CallOutcome::failed(reason),
+        };
+        let mut input = Zeroizing::new(String::with_capacity(assembled_brief.len() + 256));
+        input.push_str(&assembled_brief);
         if let Some(extra) = extra_input {
             input.push_str("\n\n");
             input.push_str(extra);
@@ -723,7 +733,7 @@ Return a JSON object with:
                 workflow_step: true,
                 ..permissions.turn_policy(access.scratch_dir.clone())
             },
-            cwd: Some(cwd),
+            cwd: Some(cwd.clone()),
             workflow_id,
             input: input.to_string(),
             project_id: self.workflow.as_ref().map(|wf| wf.project_id.clone()),
@@ -1022,8 +1032,31 @@ Return a JSON object with:
                     let mut plan_unsaved = false;
                     if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref())
                     {
-                        let text = String::from_utf8_lossy(&output);
-                        if verdict != Some(None) {
+                        let raw_text = String::from_utf8_lossy(&output);
+                        let scratch_for_step = w
+                            .run_scratch_dir(&wf.workflow_id)
+                            .unwrap_or_else(|| cwd.clone());
+                        let text_to_keep = match self.maybe_materialize_step_result(
+                            &raw_text,
+                            !permissions.write && !matrix_mutates_tree,
+                            &scratch_for_step,
+                            Some(&cwd),
+                            &d.stage_id,
+                            d.step_seq,
+                        ) {
+                            Ok(Some(normalized)) => normalized,
+                            Ok(None) => raw_text.into_owned(),
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    stage = %d.stage_id,
+                                    "step result files or serialization failed validation"
+                                );
+                                output_unsaved = true;
+                                String::new()
+                            }
+                        };
+                        if !output_unsaved && verdict != Some(None) {
                             // Kept on this computer for later steps (the server gets a hash).
                             if let Err(e) = w.keep_cloud_output(
                                 wf,
@@ -1031,7 +1064,7 @@ Return a JSON object with:
                                 role.as_str(),
                                 &d.stage_id,
                                 d.step_seq,
-                                &text,
+                                &text_to_keep,
                             ) {
                                 tracing::warn!(
                                     error = %e,
@@ -1051,7 +1084,7 @@ Return a JSON object with:
                         } else if role == Role::Repairer {
                             // Items the repairer found already met, with why: the next pre-merge
                             // ask check reads them with the change.
-                            if let Err(e) = w.record_ask_replies(wf, &text) {
+                            if let Err(e) = w.record_ask_replies(wf, &text_to_keep) {
                                 tracing::warn!(error = %e, "could not keep the repair's replies to the ask check");
                             }
                         } else if plans {
@@ -2198,6 +2231,30 @@ impl DaemonExecutor {
     }
 }
 
+/// The local result of a check gate, kept for later steps' `reads_stages`: its outcome with
+/// Tamma's own check output. `None` for a call whose result is kept elsewhere (a provider
+/// turn keeps its reply, `file_issue` its filing) or has none to read.
+fn app_step_result(call: &ExactCall, outcome: &CallOutcome, check_output: &str) -> Option<String> {
+    let status = match outcome.status {
+        CallStatus::Succeeded => "succeeded",
+        CallStatus::NeedsRevision => "needs_revision",
+        CallStatus::Failed => "failed",
+        CallStatus::Blocked => "blocked",
+    };
+    let value = match call {
+        ExactCall::VerifyGate { .. } => serde_json::json!({
+            "status": status,
+            "note": outcome.note,
+            "tests_passed": outcome.tests_passed,
+            "lint_passed": outcome.lint_passed,
+            "checks": check_output,
+        }),
+        // `file_issue` keeps its own result (`persist_local_filing`).
+        _ => return None,
+    };
+    serde_json::to_string_pretty(&value).ok()
+}
+
 fn reads_stages_error_reason(e: &tamma_workflows::WorkflowError) -> &'static str {
     match e.stable_code() {
         Some(tamma_workflows::inputs::STAGE_OUTPUT_MISSING) => "inputs.stage_missing",
@@ -2289,11 +2346,7 @@ impl ExactCallExecutor for DaemonExecutor {
             .binds
             .as_ref()
             .and_then(tamma_brain_client::protocol::WaitBinds::expected_sha256);
-        let has_explicit = wait
-            .evidence_stage_id
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
-            || bind_name.is_some_and(|s| !s.is_empty());
+        let has_explicit = bind_name.is_some_and(|s| !s.is_empty());
         let allow_latest_fallback = matches!(
             wait.kind,
             tamma_brain_client::protocol::HumanWaitKind::PlanDecision
@@ -2309,7 +2362,6 @@ impl ExactCallExecutor for DaemonExecutor {
             .latest_cloud_step_for_wait(
                 &wf.workflow_id,
                 run_id,
-                wait.evidence_stage_id.as_deref(),
                 bind_name,
                 &wait.stage_id,
                 allow_latest_fallback,
@@ -2383,14 +2435,14 @@ impl ExactCallExecutor for DaemonExecutor {
     }
 
     fn on_wait_approved(&self, run_id: &str, binding: &tamma_brain_client::ApprovedWaitBinding) {
-        let requires_evidence = binding.binds.is_some() || binding.evidence_stage_id.is_some();
+        let requires_evidence = binding.binds.is_some();
         let has_plan_hash = binding.plan_stage_id.is_some()
             && binding
                 .plan_sha256
                 .as_deref()
                 .is_some_and(tamma_brain_client::protocol::is_valid_sha256_hex);
         // Fail closed when the plan shown was truncated, failed integrity verification, or
-        // explicit evidence (`binds` or `evidence_stage_id`) could not be satisfied: never
+        // explicit evidence (`binds`) could not be satisfied: never
         // record a bound plan hash, and if this wait targeted an action, force explicit human
         // approval at execution time even at high governance dials.
         if binding.plan_truncated || binding.plan_invalid || (requires_evidence && !has_plan_hash) {
@@ -2636,9 +2688,111 @@ impl ExactCallExecutor for DaemonExecutor {
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
         self.execute_inner(ctx, call, None)
     }
+
+    fn child_final_status(&self, child_run_id: &str) -> Option<String> {
+        let (w, wf) = (self.workflows.upgrade()?, self.workflow.as_ref()?);
+        let step = w
+            .latest_cloud_result_for_run(&wf.workflow_id, child_run_id)
+            .ok()??;
+        tamma_workflows::step_result::extract_json_object(&step.text)
+            .ok()?
+            .get("status")?
+            .as_str()
+            .map(str::to_owned)
+    }
 }
 
 impl DaemonExecutor {
+    /// Assembles the Engine 13 `stage_prompts` parts (when `d.prompt` is present) with project →
+    /// user → Brain overrides on `role`/`action` parts only, exact `## Standalone input and reply`
+    /// cuts, and template rendering on `role`/`action` only. Falls back to `d.compiled_brief`
+    /// when `d.prompt` is absent.
+    fn assemble_step_brief(
+        &self,
+        d: &tamma_brain_client::protocol::StepDirective,
+        role: Role,
+    ) -> Result<String, &'static str> {
+        let Some(prompt) = d.prompt.as_ref() else {
+            return Ok(d.compiled_brief.clone());
+        };
+        use tamma_brain_client::protocol::StagePromptPart;
+        use tamma_workflows::stage_prompts::{
+            assemble_stage_prompt, PromptOverrideLookup, PromptPartKind, PromptPartRef,
+        };
+        struct ThreadsOverrides {
+            threads: Option<Arc<tamma_threads::Threads>>,
+            repo: Option<PathBuf>,
+        }
+        impl PromptOverrideLookup for ThreadsOverrides {
+            fn lookup_override(
+                &self,
+                kind: PromptPartKind,
+                name: &str,
+                wire_role: &str,
+            ) -> Option<String> {
+                self.threads.as_ref()?.lookup_stage_prompt_override(
+                    self.repo.as_deref(),
+                    kind,
+                    name,
+                    wire_role,
+                )
+            }
+        }
+        let parts: Vec<PromptPartRef<'_>> = prompt
+            .parts
+            .iter()
+            .map(|p| match p {
+                StagePromptPart::Role { role, text } => PromptPartRef::Role { role, text },
+                StagePromptPart::Action { role, action, text } => {
+                    PromptPartRef::Action { role, action, text }
+                }
+                StagePromptPart::Step { text } => PromptPartRef::Step { text },
+            })
+            .collect();
+        let overrides = ThreadsOverrides {
+            threads: self.projects.as_ref().and_then(Weak::upgrade),
+            repo: self.root(),
+        };
+        assemble_stage_prompt(&parts, &d.compiled_brief, None, role.as_str(), &overrides)
+            .map_err(|e| e.receipt_reason())
+    }
+
+    /// If `raw_text` carries a unified JSON+files `StepResult` (`status` in
+    /// `done|needs_revision|blocked|failed` plus `summary`), validates and materializes `files[]`
+    /// under `<scratch_dir>/steps/<stage_id>/<attempt>/` (10 MiB loud cap; writable paths
+    /// confined to worktree/scratch) and preserves full JSON via `result.json` when > 64 KiB.
+    /// Returns `Ok(None)` for legacy non-envelope outputs so existing steps continue seamlessly.
+    fn maybe_materialize_step_result(
+        &self,
+        raw_text: &str,
+        read_only: bool,
+        scratch_dir: &Path,
+        worktree: Option<&Path>,
+        stage_id: &str,
+        attempt: u32,
+    ) -> Result<Option<String>, tamma_workflows::step_result::StepResultError> {
+        let Ok(obj_val) = tamma_workflows::step_result::extract_json_object(raw_text) else {
+            return Ok(None);
+        };
+        let is_envelope = obj_val
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "done" | "needs_revision" | "blocked" | "failed"))
+            && obj_val.get("summary").and_then(Value::as_str).is_some();
+        if !is_envelope {
+            return Ok(None);
+        }
+        let ctx = tamma_workflows::step_result::MaterializeContext {
+            read_only,
+            scratch_dir,
+            worktree,
+            stage_id,
+            attempt,
+        };
+        let mut res = tamma_workflows::step_result::parse_and_materialize(raw_text, &ctx)?;
+        let serialized = res.serialize_preserving_full(scratch_dir, stage_id, attempt)?;
+        Ok(Some(serialized))
+    }
     /// Runs one seat of an Engine 10 multi-seat review panel with strict cross-provider author
     /// exclusion. Never sets `delivery.approved = true` or overwrites the stage output until
     /// [`Self::finish_seat_review_inner`] evaluates the whole panel's pass rule.
@@ -2782,8 +2936,12 @@ impl DaemonExecutor {
 
         let seat_role_wire = Role::from(seat_role);
         let routed = seat_role.as_str();
-        let mut input = Zeroizing::new(String::with_capacity(d.compiled_brief.len() + 256));
-        input.push_str(&d.compiled_brief);
+        let assembled_brief = match self.assemble_step_brief(d, seat_role_wire) {
+            Ok(b) => b,
+            Err(reason) => return SeatReviewOutcome::Aborted(CallOutcome::failed(reason)),
+        };
+        let mut input = Zeroizing::new(String::with_capacity(assembled_brief.len() + 256));
+        input.push_str(&assembled_brief);
         input.push_str(&format!("\n\nReview seat role: {routed}."));
         let Ok(item) = self.child_item(ctx.run_id) else {
             return SeatReviewOutcome::Aborted(CallOutcome::failed("step.failed"));
@@ -3344,6 +3502,30 @@ Return a JSON object with:
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
             ExactCall::FileIssue(f) => self.file_issue(ctx, f),
         };
+        if let (Some(w), Some(wf), Some(text)) = (
+            self.workflows.upgrade(),
+            self.workflow.as_ref(),
+            app_step_result(call, &outcome, &delivery.check_output),
+        ) {
+            // An app-run step's result is kept like a turn's, so a later step that names its
+            // stage in `reads_stages` (a fix sent back by failed checks) reads why. It is kept
+            // under the app's own role: a step that reads by role never takes it for a model
+            // step's output.
+            if let Err(e) = w.keep_cloud_output(
+                wf,
+                ctx.run_id,
+                tamma_workflows::cloud_inputs::APP_ROLE,
+                &ctx.directive.stage_id,
+                ctx.directive.step_seq,
+                &text,
+            ) {
+                tracing::warn!(
+                    error = %e,
+                    stage = %ctx.directive.stage_id,
+                    "could not save the app-run step's local result"
+                );
+            }
+        }
         if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
             let status_str = match outcome.status {
                 CallStatus::Succeeded => "succeeded",
@@ -7438,6 +7620,7 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            prompt: None,
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -7530,6 +7713,7 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            prompt: None,
         }
     }
 
@@ -7559,9 +7743,7 @@ mod tests {
             assumption_reason: None,
             expires_at_ms: 0,
             questions: vec![],
-            timeout: None,
             binds: None,
-            evidence_stage_id: None,
             question_fill: None,
             questions_from: None,
             reads_stages: Vec::new(),
@@ -7814,6 +7996,7 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            prompt: None,
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -7939,6 +8122,23 @@ mod tests {
             local_ready_out.note.as_deref(),
             Some("git_action.local_branch_ready")
         );
+
+        let blocked_out = undelivered(
+            &wf,
+            &row,
+            &serde_json::json!({}),
+            &mut delivery,
+            Ok(tamma_workflows::engine::CloudDelivered::MergeBlocked(
+                "Not merged. Your work is on branch tamma/wf-1.".into(),
+            )),
+        );
+        assert_eq!(blocked_out.status, CallStatus::Failed);
+        assert_ne!(blocked_out.action_outcome, Some(ActionOutcome::Done));
+        assert_eq!(blocked_out.note.as_deref(), Some("git_action.failed"));
+        assert!(blocked_out
+            .local_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("tamma/wf-1")));
 
         let denied_out = undelivered(
             &wf,
