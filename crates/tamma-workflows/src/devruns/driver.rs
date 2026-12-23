@@ -4402,6 +4402,9 @@ impl Workflows {
         };
         if turn_mutated {
             facts.verify_cache = None;
+            // The last verification's failure is no longer the latest measurement of this code:
+            // `real_bug` needs a failure measured on the code as it is (tamma#873).
+            facts.verify_failed_checks.clear();
             facts.pending_worktree_changed = true;
             if turn_ui_changed {
                 facts.pending_ui_changed = true;
