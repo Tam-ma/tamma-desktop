@@ -356,6 +356,13 @@ pub struct TurnTrace {
     /// questions), when it waited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_wait_ms: Option<u64>,
+    /// How a turn that did not complete ended (`failed`, as the turn's result says); left out
+    /// for a completed turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// The error kind a turn that did not complete ended with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<crate::driver::ErrorKind>,
 }
 
 /// Facts about one finished turn, before pricing.

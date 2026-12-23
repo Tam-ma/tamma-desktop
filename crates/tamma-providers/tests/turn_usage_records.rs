@@ -705,6 +705,43 @@ fn a_resumed_claude_session_without_a_previous_total_has_no_cost_or_tokens() {
     assert_eq!(record.tokens.output.0, Some(590));
 }
 
+/// A failed resumed turn whose session numbers could not be split is still recorded: no cost,
+/// no tokens, the note, and how it ended. Its totals seed the session's next turn.
+#[test]
+fn a_failed_resumed_claude_turn_without_a_baseline_is_still_recorded() {
+    let fx = Fixture::with_billing(Billing::Api);
+    let partial = claude_result("dev", Some(4.045698), &[line(4.045698)]);
+    fx.factory.account("claude-work").fail_next_turn(
+        ProviderError::new(ErrorKind::Unknown, "Claude reported an error")
+            .with_partial_outcome(partial),
+    );
+    let mut turn = Fixture::claude_turn_spec("wf-run");
+    turn.fresh_session = true;
+    turn.resume_session_if_same = Some((
+        "claude-work".to_owned(),
+        "claude-haiku-4-5".to_owned(),
+        "dev".to_owned(),
+    ));
+    let exec = TurnExecutionContext::new(Arc::new(FnSink(|_| {})));
+    let result = fx.hub.run_turn_streaming(turn, &exec).unwrap();
+    assert_eq!(result["status"], "failed");
+    let records = fx.records();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(cost(record), (None, None));
+    assert!(!record.tokens.any_reported());
+    assert!(has_note(record, cost_note::SESSION_BASELINE_UNKNOWN));
+    assert_eq!(record.cost_basis, CostBasis::Estimated);
+    assert_eq!(record.trace.status.as_deref(), Some("failed"));
+    assert_eq!(record.trace.error_code, Some(ErrorKind::Unknown));
+    let summary = summarize(&records, &TotalsFilter::default(), &[]);
+    assert_eq!(summary.total.turns, 1);
+    assert_eq!(summary.total.estimated_turns, 1);
+    let next = fx.claude_step(claude_result("dev", Some(4.1), &[line(4.1)]), Some("dev"));
+    assert_eq!(cost(&next), reported(54_302));
+    assert_eq!(next.trace.status, None);
+}
+
 /// A resumed `result` with no `total_cost_usd` gives no share: the driver's sum of the
 /// per-model `costUSD` is the session's total, never the turn's.
 #[test]

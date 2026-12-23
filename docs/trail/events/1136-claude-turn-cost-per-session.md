@@ -28,7 +28,8 @@ Now each session keeps its cost total, its per-model tokens and the order in whi
 turn settled. The cap evicts the oldest session. A resumed turn records the deltas, with its
 cost on the turn and no per-model pricing. A resumed turn with no known baseline, or with no
 `total_cost_usd`, records no tokens and no cost, carries the `session_baseline_unknown` note,
-and counts as estimated.
+and counts as estimated. That includes a failed turn: every failed turn's record now carries
+`status` and `error_code`, so no turn drops out of the ledger.
 
 ## What we learned
 - Claude's `result` is session-wide on a resumed session: `total_cost_usd` and every
@@ -43,6 +44,6 @@ and counts as estimated.
 
 ## Open
 - Protecting the sessions of a still-active run from eviction needs a run-finished (or
-  run-active) signal from tamma-workflows to the hub. Today a session is evicted only after
-  256 other sessions on its account have settled a turn since its own last turn.
-- A failed resumed turn with an unknown baseline gets no usage record (no tokens and no cost).
+  run-active) signal from tamma-workflows to the hub (TAM-152, 0.1.72). Today a session is
+  evicted only after 256 other sessions on its account have settled a turn since its own last
+  turn.

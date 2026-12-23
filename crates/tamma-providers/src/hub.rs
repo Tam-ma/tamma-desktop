@@ -2563,6 +2563,8 @@ fn turn_trace(
         rank_position: (d.selection.position > 0).then_some(d.selection.position),
         fallback_reason: d.fallback_reason.clone(),
         person_wait_ms: (d.person_wait_ms > 0).then_some(d.person_wait_ms),
+        status: None,
+        error_code: None,
     }
 }
 
@@ -10742,7 +10744,7 @@ impl ProviderHub {
         };
         if let Some((outcome, session_totals)) = settled_outcome {
             let effective_pricing = self.pricing_with_price_book(&inner.state.cost.price_book);
-            let record = self.turn_usage_record_with_pricing(
+            let mut record = self.turn_usage_record_with_pricing(
                 &effective_pricing,
                 spec,
                 d,
@@ -10751,7 +10753,14 @@ impl ProviderHub {
                 session_totals,
                 now,
             );
-            if record.tokens.any_reported() || record.effective_cost_micros().is_some() {
+            record.trace.status = Some("failed".into());
+            record.trace.error_code = Some(err.kind);
+            // A resumed turn whose session numbers could not be split spent something unknown:
+            // it is recorded (no cost, no tokens) so turn counts and audit stay complete.
+            if session_totals == SessionTotals::BaselineUnknown
+                || record.tokens.any_reported()
+                || record.effective_cost_micros().is_some()
+            {
                 let cash = match inst.billing {
                     Billing::Api => record.effective_cost_micros().unwrap_or(0),
                     _ => 0,
