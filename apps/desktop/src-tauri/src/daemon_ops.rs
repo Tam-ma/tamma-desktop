@@ -2212,6 +2212,14 @@ const DEVRUNS_CHOICES: &[&str] = &[
     "back_to_coding",
     "approve",
     "skip",
+    "install",
+    "refusal_agreed",
+    "real_bug",
+    "tests_change",
+    "requirement_unclear",
+    "design_change",
+    "tool_missing",
+    "unsettled",
 ];
 
 fn bad(message: impl Into<String>) -> CommandError {
@@ -5832,6 +5840,14 @@ mod tests {
             "tech_debt_fix_next",
             "approve",
             "skip",
+            "install",
+            "refusal_agreed",
+            "real_bug",
+            "tests_change",
+            "requirement_unclear",
+            "design_change",
+            "tool_missing",
+            "unsettled",
         ] {
             let ok = op(
                 json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w", "choice": choice}),

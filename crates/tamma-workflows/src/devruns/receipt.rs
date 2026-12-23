@@ -345,6 +345,11 @@ pub struct StepReceipt {
     /// True when Tamma's own worktree inspection observed UI/frontend file changes (local only).
     #[serde(default, skip_serializing)]
     pub ui_changed: bool,
+    /// A dispute of a refusal Tamma checked at this step, for the flow to settle. Only a local
+    /// flow with `refusal_routes` sets it; kept in the receipt the run saves, so a step sent
+    /// again after a restart still carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<super::refusal::Settle>,
 }
 
 impl StepReceipt {
@@ -365,6 +370,7 @@ impl StepReceipt {
             missing_tool: None,
             worktree_changed: false,
             ui_changed: false,
+            refusal: None,
         }
     }
 

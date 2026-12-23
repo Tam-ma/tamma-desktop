@@ -117,6 +117,7 @@ flow names every worktree step. Those reasons name the step's id.
 | `flow_unused` | `requires.flows` lists a flow no step starts | |
 | `flow_range` | A `requires.flows` range matches no version, checked or published | |
 | `step_twice` | Two steps have one `stage_id` | |
+| `refusal_route` | A `refusal_routes` target is not `continue`, `same_stage`, `person` or a step of the flow (a route cannot start a flow on this engine) | |
 | `more` | The definition has more than the 50 problems listed | |
 | `unreadable` | It matches the format but holds a value the app cannot read, such as a version number over 32 bits or `2.0` for a whole number | |
 | `duplicate` | One flow id is in two checked folders | |
@@ -130,7 +131,7 @@ flow names every worktree step. Those reasons name the step's id.
 Output holds ids, versions, hashes, codes and pointers, never a definition's values. A schema
 error is a code and a pointer, because a validator's own message can quote the value. A pointer
 holds the names the format declares, indexes, and, once a definition matches the format, the
-names of known triggers and the flow ids in `requires.flows`. It stops before any other key,
+names of known triggers, the outcome names in `refusal_routes` and the flow ids in `requires.flows`. It stops before any other key,
 because an author can write anything there.
 
 ### Version rules

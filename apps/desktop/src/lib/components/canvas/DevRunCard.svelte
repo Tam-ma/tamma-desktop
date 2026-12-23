@@ -197,6 +197,14 @@
     back_to_coding: "devruns.choice.back_to_coding",
     approve: "devruns.choice.approve",
     skip: "devruns.choice.skip",
+    install: "devruns.choice.install",
+    refusal_agreed: "devruns.choice.refusal_agreed",
+    real_bug: "devruns.choice.real_bug",
+    tests_change: "devruns.choice.tests_change",
+    requirement_unclear: "devruns.choice.requirement_unclear",
+    design_change: "devruns.choice.design_change",
+    tool_missing: "devruns.choice.tool_missing",
+    unsettled: "devruns.choice.unsettled",
   };
   /** Choices that carry the person's words: guidance, the reason a test change is right, or a direction for coding. */
   const NEEDS_NOTE: ReadonlySet<DevChoice> = new Set(["more_info", "approve_red_edit", "back_to_coding"]);

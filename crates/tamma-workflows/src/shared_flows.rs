@@ -77,7 +77,7 @@ pub const OWN_RUN: &str = "own_run";
 /// The engine API version: it rises whenever the engine adds or changes an action, a node
 /// kind, an event shape or the definition schema. A definition names the lowest it needs
 /// (`requires.engine`), and a newer one than this engine is refused.
-pub const ENGINE_API_VERSION: u32 = 3;
+pub const ENGINE_API_VERSION: u32 = 4;
 
 /// Prompt cell named by a `kind: "model"` stage in an engine >=3 local flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +313,11 @@ pub struct SharedFlow {
     /// Optional flow-level step/round bounds (engine >=3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<FlowBounds>,
+    /// What each settled refusal starts (engine >=4): outcome → `continue`, `same_stage`,
+    /// `person` or a step of the flow ([`crate::devruns::refusal`]). Without it the agent cannot
+    /// dispute a refusal, and the run works as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_routes: Option<BTreeMap<String, String>>,
     pub triggers: BTreeMap<String, TriggerRule>,
     pub stages: Vec<StageDef>,
     /// The sha256 of the file it was loaded from, kept with each run.

@@ -69,6 +69,7 @@ const FEATURES: &[(&str, u32)] = &[
     ("field:deliverable", 2),
     ("field:needs_project_folder", 2),
     ("field:bounds", 3),
+    ("field:refusal_routes", 4),
     ("field:stage.when", 3),
     ("field:stage.on", 3),
     ("trigger_option:each_start_runs", 2),
@@ -656,6 +657,8 @@ pub fn min_engine_with(features: &BTreeMap<String, u32>, doc: &Value) -> u32 {
         doc.get("needs_project_folder")
             .map(|_| "field:needs_project_folder".to_owned()),
         doc.get("bounds").map(|_| "field:bounds".to_owned()),
+        doc.get("refusal_routes")
+            .map(|_| "field:refusal_routes".to_owned()),
     ];
     let trigger_opts = doc["triggers"]
         .as_object()
@@ -1282,6 +1285,7 @@ impl std::fmt::Display for Problem {
             "outcome" => "a trigger counts an outcome the last step never gives",
             "flow_undeclared" => "a step starts a flow that requires.flows does not list",
             "flow_unused" => "requires.flows lists a flow no step starts",
+            "refusal_route" => "a refusal route goes to no step of the flow",
             _ => "it holds a value the app cannot read",
         })?;
         match self.at.as_deref() {
@@ -1425,6 +1429,17 @@ pub fn read_definition_for_engine(
     if let Some(deliverable) = doc["deliverable"].as_str() {
         if !step_ids.contains(&Some(deliverable)) {
             out.push(problem("deliverable", Some("/deliverable".into()), None));
+        }
+    }
+    // A refusal route names an outcome and a target this engine can go to: the schema checks
+    // the keys, this the targets (a step of the flow, or `continue`, `same_stage`, `person`).
+    if let Some(routes) = doc["refusal_routes"].as_object() {
+        let ids: Vec<&str> = step_ids.iter().flatten().copied().collect();
+        for (outcome, target) in routes {
+            if !crate::devruns::refusal::route_reaches(target.as_str().unwrap_or_default(), &ids) {
+                let at = format!("/refusal_routes/{outcome}");
+                out.push(problem("refusal_route", Some(at), None));
+            }
         }
     }
     let need = min_engine_with(features, doc);
