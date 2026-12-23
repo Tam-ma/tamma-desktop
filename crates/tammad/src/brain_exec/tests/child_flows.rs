@@ -834,6 +834,7 @@ async fn a_child_whose_last_step_failed_makes_its_stage_fail() {
     w.mock.set_playbook_directives(
         PARENT,
         vec![
+            // A run's first step is always an `execute` (the gateway refuses any other start).
             directive_for(1, "gather", Role::Researcher, &["read"], &[]),
             directive_for(2, "parts", Role::Researcher, &[], &[]),
             directive_for(3, "report", Role::Researcher, &["read"], &["parts"]),
