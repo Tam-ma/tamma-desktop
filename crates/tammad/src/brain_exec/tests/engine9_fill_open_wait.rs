@@ -89,10 +89,12 @@ fn wait(wait_id: &str, stage: &str, question: &str) -> AwaitHumanDirective {
             WaitOption {
                 id: "yes".into(),
                 label: "Tidy them".into(),
+                orchestrator: false,
             },
             WaitOption {
                 id: "no".into(),
                 label: "Leave them".into(),
+                orchestrator: false,
             },
         ],
         action_key: None,
@@ -570,9 +572,16 @@ async fn an_open_wait_stays_open_across_many_event_reads_then_takes_the_answer()
         "the card is not the open wait"
     );
     assert!(card["expires_at_ms"] == 0, "the open wait has a deadline");
+    // No option is flagged for the Orchestrator (engine 15), so only the person answers it.
     assert!(
-        card["requires_user_answer"] == true,
-        "the open wait does not require a person's answer"
+        card["options"]
+            .as_array()
+            .is_some_and(|o| o.iter().all(|o| o.get("orchestrator").is_none())),
+        "the open wait lets the Orchestrator answer"
+    );
+    assert!(
+        card.get("held_for_orchestrator").is_none(),
+        "the open wait was held from the person"
     );
 
     // Many event reads later it is still open, never expired.
