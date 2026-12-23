@@ -2415,8 +2415,17 @@ fn a_waiting_yes_never_approves_a_question_the_orchestrator_asked_again_after_it
     set_dial(&wf, 50);
     let (work, run) = held_approval(&h, &model, &wf, &[]);
     set_dial(&wf, 100);
-    tamma_says(&h, "", vec![ask("Approve these requirements?")]);
-    let (wake, _) = ask_wakes(&h).remove(0);
+    // On the wake-up the question names the wait it holds.
+    let (wake, body) = ask_wakes(&h).remove(0);
+    tamma_says(
+        &h,
+        "",
+        vec![ToolCall {
+            tool: "chat.ask".into(),
+            args: json!({"question": "Approve these requirements?", "workflow_id": work,
+                "wait_id": body["ask"]["wait_id"]}),
+        }],
+    );
     wf.orc_wake("proj", &wake).unwrap();
     queue_message(&wf, "yes");
     tamma_says(
@@ -5622,12 +5631,16 @@ fn a_question_the_orchestrator_asks_in_chat_stays_held_until_it_passes_the_answe
     let question = body["ask"]["questions"][0].clone();
 
     // A product decision: the Orchestrator asks the person in the main chat.
+    // On the wake-up the question names the wait it holds.
     tamma_says(
         &h,
         "One question for you.",
-        vec![ask(
-            "Who should be able to export invoices: admins only, or everyone?",
-        )],
+        vec![ToolCall {
+            tool: "chat.ask".into(),
+            args: json!({
+                "question": "Who should be able to export invoices: admins only, or everyone?",
+                "workflow_id": work, "wait_id": body["ask"]["wait_id"]}),
+        }],
     );
     wf.orc_wake("proj", wake).unwrap();
     // No raw card follows the chat question.
@@ -8031,8 +8044,8 @@ fn an_approval_answered_after_a_later_question_in_chat_is_never_taken_from_chat(
     refused_because(&result, "asked another question in chat after this one");
     let r = get(&wf, &run);
     assert_eq!(r["status"], "active");
-    // Still held for the Orchestrator, which is told to give the card: never approved here.
-    assert_eq!(r["waiting_for_you"], false, "{r}");
+    // Never approved from chat: the turn asked nothing more, so the approval is on its card.
+    assert_eq!(r["waiting_for_you"], true, "{r}");
     assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
 }
 
@@ -8062,9 +8075,11 @@ fn an_approval_is_taken_only_from_the_persons_first_reply_to_it() {
     person_says(&wf, "هل يشمل ذلك المرتجعات؟");
     let result = person_reply_passed_on(&h, &wf, &work, "approve", "موافق");
     refused_because(&result, "not the person's first reply");
+    // The plain-text turn asked nothing in chat, so the card was given then. Showing it again
+    // keeps the first showing: «موافق» is still not the first reply after it.
     let r = get(&wf, &run);
     assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["waiting_for_you"], false, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
     assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
 }
 

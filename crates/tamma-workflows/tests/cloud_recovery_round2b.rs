@@ -122,7 +122,25 @@ fn a_resumed_planner_reads_legacy_question_ids_and_knows_which_decisions_are_set
     assert!(inputs.contains(document));
     assert!(inputs.contains("- Clarified requirement: Keep cent precision."));
     assert!(inputs.contains("Approved by the person's automation level"));
-    assert!(inputs.contains("The person already answered the points"));
+    // A legacy round does not say who gave it, so it settles nothing (#1109 ruling): the
+    // point is still open and the planner is told to ask.
+    assert!(
+        !inputs.contains("The person already answered the points"),
+        "{inputs}"
+    );
+    assert!(inputs.contains("if a point has no answer from the person, stop and ask"));
+    // The same answer recorded as the person's settles the point.
+    let by_person = json!([{"round":1,"answers":[{"question_id":"currency","answer":"Use euros."}],"by":"person"}]);
+    db.execute(
+        "UPDATE requirements_data SET answers=?1 WHERE run_id='req-old'",
+        [by_person.to_string()],
+    )
+    .unwrap();
+    let settled = wf.cloud_turn_inputs(&row, &step).unwrap();
+    assert!(
+        settled.contains("The person already answered the points"),
+        "{settled}"
+    );
     db.execute(
         "UPDATE requirements_data SET answers='[]' WHERE run_id='req-old'",
         [],

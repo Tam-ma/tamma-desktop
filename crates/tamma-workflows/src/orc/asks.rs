@@ -572,13 +572,24 @@ pub(crate) fn record_wait_shown(
     else {
         return Ok(());
     };
+    let document_sha256 = document_sha256.filter(|s| !s.is_empty());
+    // The same wait and document shown again (its card after a chat question) keeps the first
+    // showing: a decision from chat is the person's first reply after it, and showing it again
+    // must not make a later reply (after they wrote something else) look like the first.
+    if let Some(earlier) = crate::inputs::kept(tx, SHOWN_SCOPE, &key(kind, id))? {
+        if earlier["wait_id"].as_str() == Some(wait_id)
+            && earlier["document_sha256"].as_str() == document_sha256
+        {
+            return Ok(());
+        }
+    }
     let mut entry = json!({
         "wait_id": wait_id,
         "project_id": project_id,
         "shown_message_id": shown_message_id,
         "shown_seq": shown_seq,
     });
-    if let Some(sha) = document_sha256.filter(|s| !s.is_empty()) {
+    if let Some(sha) = document_sha256 {
         entry["document_sha256"] = json!(sha);
     }
     crate::inputs::keep(tx, SHOWN_SCOPE, &key(kind, id), &entry)
