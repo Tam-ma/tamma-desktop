@@ -413,7 +413,7 @@ fn a_coding_run_started_during_the_download_waits_then_goes_on_by_itself() {
     assert_eq!(common::prompt_lines(&h), downloading);
 
     store.arrive(&wf, &keys);
-    assert_eq!(common::drive_kicked(&wf, &kicks), [id.clone()]);
+    assert_eq!(common::drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
     let turns = agent.turns();
     assert_eq!(turns.len(), 1);
     assert!(

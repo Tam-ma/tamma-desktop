@@ -130,7 +130,7 @@ fn planning_started_during_the_download_waits_then_goes_on_by_itself() {
     // The last one comes: the run goes on by itself, on its own prompt.
     store.arrive(&wf, &PLAN_KEYS[..1]);
     assert_eq!(kicks.lock().unwrap().clone(), std::slice::from_ref(&id));
-    assert_eq!(drive_kicked(&wf, &kicks), [id.clone()]);
+    assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
     assert_went_on(&h, &wf, &id);
     // Nothing more is said when it goes on, nor when the store answers again.
     wf.set_prompt_store_link(PromptStoreLink::Offline);
@@ -147,13 +147,13 @@ fn an_offline_computer_is_told_how_to_get_the_prompts_and_the_run_still_goes_on(
         "prompts.offline".to_owned(),
         "I can't download Tamma's prompts right now. If this computer is offline, connect it to the internet. I'll go on by myself when they arrive.".to_owned(),
     );
-    assert_eq!(prompt_lines(&h), [offline.clone()]);
+    assert_eq!(prompt_lines(&h), std::slice::from_ref(&offline));
     // Back online, the prompts come and the run goes on.
     wf.set_prompt_store_link(PromptStoreLink::Downloading);
     let lines = [offline, line(PromptStoreLink::Downloading)];
     assert_eq!(prompt_lines(&h), lines);
     store.arrive(&wf, &PLAN_KEYS);
-    assert_eq!(drive_kicked(&wf, &kicks), [id.clone()]);
+    assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
     assert_went_on(&h, &wf, &id);
     assert_eq!(prompt_lines(&h), lines);
 }
@@ -238,7 +238,7 @@ fn a_run_that_waited_across_a_restart_waits_again_then_goes_on() {
     drive_kicked(&wf, &kicks);
     assert_waits(&h, &wf, &id);
     store.arrive(&wf, &PLAN_KEYS);
-    assert_eq!(drive_kicked(&wf, &kicks), [id.clone()]);
+    assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
     assert_went_on(&h, &wf, &id);
 }
 
@@ -258,7 +258,7 @@ fn planning_before_the_index_came_waits_for_it_then_for_its_prompts() {
     assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
     assert_waits(&h, &wf, &id);
     store.arrive(&wf, &PLAN_KEYS);
-    assert_eq!(drive_kicked(&wf, &kicks), [id.clone()]);
+    assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
     assert_went_on(&h, &wf, &id);
 }
 
@@ -266,7 +266,7 @@ fn planning_before_the_index_came_waits_for_it_then_for_its_prompts() {
 fn a_prompt_the_index_stops_listing_while_a_run_waits_fails_it_with_its_real_error() {
     let (h, wf, store, id, kicks) = waiting_plan();
     store.unlist(&wf, &PLAN_KEYS[..1]);
-    assert_eq!(drive_kicked(&wf, &kicks), [id.clone()]);
+    assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
     assert_eq!(status(&wf, &id), "failed");
     assert_eq!(plan_turns(&h), Vec::<Option<String>>::new());
     let failed = h.events_of("WORKFLOW.RUN.FAILED");
@@ -279,7 +279,7 @@ fn a_prompt_the_index_stops_listing_while_a_run_waits_fails_it_with_its_real_err
 fn a_run_waiting_when_no_store_answers_any_more_goes_on_with_what_answers() {
     let (h, wf, store, id, kicks) = waiting_plan();
     store.turn_off(&wf);
-    assert_eq!(drive_kicked(&wf, &kicks), [id.clone()]);
+    assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
     assert_eq!(status(&wf, &id), "failed");
     let failed = h.events_of("WORKFLOW.RUN.FAILED");
     assert_eq!(failed.len(), 1, "{failed:?}");
