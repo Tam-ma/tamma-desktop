@@ -125,6 +125,11 @@ fn first(text: &'static str) -> Turns {
 /// over it (uncommitted) before the run starts, and a run of the flow `stages` whose agent
 /// takes `turns`.
 fn run(stages: Value, before_run: Option<&str>, turns: Turns) -> Ran {
+    run_with(stages, before_run, turns, true)
+}
+
+/// [`run`], in a repo with no commit when `!committed` (the run then has no base commit).
+fn run_with(stages: Value, before_run: Option<&str>, turns: Turns, committed: bool) -> Ran {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(repo.join("test")).unwrap();
@@ -139,17 +144,19 @@ fn run(stages: Value, before_run: Option<&str>, turns: Turns) -> Ran {
     }
     std::fs::write(repo.join("app.js"), "exports.add = (a, b) => a + b;\n").unwrap();
     std::fs::write(repo.join(TEST_FILE), ORIGINAL_TEST).unwrap();
-    git.cmd(&repo).args(["add", "."]).run().unwrap();
-    git.cmd(&repo).args(["commit", "-m", "init"]).run().unwrap();
-    let base_oid = String::from_utf8_lossy(
-        &git.cmd(&repo)
-            .args(["rev-parse", "HEAD"])
-            .run()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_owned();
+    let base_oid = committed.then(|| {
+        git.cmd(&repo).args(["add", "."]).run().unwrap();
+        git.cmd(&repo).args(["commit", "-m", "init"]).run().unwrap();
+        String::from_utf8_lossy(
+            &git.cmd(&repo)
+                .args(["rev-parse", "HEAD"])
+                .run()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_owned()
+    });
     if let Some(text) = before_run {
         std::fs::write(repo.join(TEST_FILE), text).unwrap();
     }
@@ -198,7 +205,7 @@ fn run(stages: Value, before_run: Option<&str>, turns: Turns) -> Ran {
             origin: "chat".into(),
             test_command: Some(vec!["npm".into(), "test".into()]),
             lint_command: None,
-            base_oid: Some(base_oid),
+            base_oid,
             parent_run_id: None,
             request_id: None,
             single_session: false,
@@ -362,4 +369,39 @@ fn a_retry_that_changes_nothing_never_completes_with_new_tests_that_pass_on_base
         ran.turns, 4,
         "refused by the floor once, then by verify each round"
     );
+}
+
+/// A refused edit is put back to what the person had before the run, never to the commit: their
+/// own uncommitted change to the test survives the run's refused edit of it.
+#[test]
+fn a_refused_edit_is_put_back_to_the_persons_version_not_the_commit() {
+    let ran = run(
+        build_then_verify(),
+        Some(WEAKENED_TEST),
+        first(REINDENTED_TEST),
+    );
+    assert_eq!(ran.status, "completed", "{}", ran.view);
+    assert_eq!(ran.turns, 2, "refused once, then the run went on");
+    assert_eq!(
+        ran.test_now, WEAKENED_TEST,
+        "the person's change is what is put back"
+    );
+}
+
+/// With no base commit the tests as they were cannot be told, and HEAD is no stand-in: an
+/// editing step's floors cannot run, so the step fails (`floor_unavailable`) and the flow asks
+/// the person (`flow_escalated`). It never completes unchecked.
+#[test]
+fn with_no_base_commit_an_editing_step_cannot_be_checked_and_asks() {
+    let ran = run_with(build_then_verify(), None, first(WEAKENED_TEST), false);
+    assert_ne!(ran.status, "completed", "{}", ran.view);
+    assert_eq!(ran.status, "active", "{}", ran.view);
+    assert_eq!(ran.view["phase"], "human", "{}", ran.view);
+    assert_eq!(
+        ran.view["wait"]["reason_code"], "flow_escalated",
+        "{}",
+        ran.view
+    );
+    assert_eq!(ran.view["waiting_for_you"], true, "{}", ran.view);
+    assert_eq!(ran.turns, 1);
 }
