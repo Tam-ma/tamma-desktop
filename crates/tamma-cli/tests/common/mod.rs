@@ -46,6 +46,8 @@ impl Home {
         let root = StateRoot::open(dir.path()).unwrap();
         // Most tests are about what runs: start with the automation tutorial finished.
         tamma_workflows::tutorial::testing::seed_finished(&root.path().join("workflows")).unwrap();
+        // With no downloaded prompt store, the roles need prompts to run stages.
+        tamma_workflows::role_prompts::testing::seed_system_prompts(root.path()).unwrap();
         Home { dir, root }
     }
 

@@ -167,6 +167,12 @@ fn undelivered(
             note: Some("git_action.local_branch_ready".into()),
             ..CallOutcome::default()
         },
+        // Nothing merged: the merge step failed, and the person was told which branch holds
+        // the work. Never a `done` the flow would read as delivered.
+        Ok(CloudDelivered::MergeBlocked(why)) => CallOutcome {
+            local_detail: Some(why),
+            ..CallOutcome::failed("git_action.failed")
+        },
         Ok(CloudDelivered::Denied) => CallOutcome {
             action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
             ..CallOutcome::blocked("governance.denied")
@@ -542,8 +548,12 @@ impl DaemonExecutor {
                 }
             }
         }
-        let mut input = Zeroizing::new(String::with_capacity(d.compiled_brief.len() + 256));
-        input.push_str(&d.compiled_brief);
+        let assembled_brief = match self.assemble_step_brief(d, role) {
+            Ok(b) => b,
+            Err(reason) => return CallOutcome::failed(reason),
+        };
+        let mut input = Zeroizing::new(String::with_capacity(assembled_brief.len() + 256));
+        input.push_str(&assembled_brief);
         if let Some(extra) = extra_input {
             input.push_str("\n\n");
             input.push_str(extra);
@@ -723,7 +733,7 @@ Return a JSON object with:
                 workflow_step: true,
                 ..permissions.turn_policy(access.scratch_dir.clone())
             },
-            cwd: Some(cwd),
+            cwd: Some(cwd.clone()),
             workflow_id,
             input: input.to_string(),
             project_id: self.workflow.as_ref().map(|wf| wf.project_id.clone()),
@@ -1022,8 +1032,31 @@ Return a JSON object with:
                     let mut plan_unsaved = false;
                     if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref())
                     {
-                        let text = String::from_utf8_lossy(&output);
-                        if verdict != Some(None) {
+                        let raw_text = String::from_utf8_lossy(&output);
+                        let scratch_for_step = w
+                            .run_scratch_dir(&wf.workflow_id)
+                            .unwrap_or_else(|| cwd.clone());
+                        let text_to_keep = match self.maybe_materialize_step_result(
+                            &raw_text,
+                            !permissions.write && !matrix_mutates_tree,
+                            &scratch_for_step,
+                            Some(&cwd),
+                            &d.stage_id,
+                            d.step_seq,
+                        ) {
+                            Ok(Some(normalized)) => normalized,
+                            Ok(None) => raw_text.into_owned(),
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    stage = %d.stage_id,
+                                    "step result files or serialization failed validation"
+                                );
+                                output_unsaved = true;
+                                String::new()
+                            }
+                        };
+                        if !output_unsaved && verdict != Some(None) {
                             // Kept on this computer for later steps (the server gets a hash).
                             if let Err(e) = w.keep_cloud_output(
                                 wf,
@@ -1031,7 +1064,7 @@ Return a JSON object with:
                                 role.as_str(),
                                 &d.stage_id,
                                 d.step_seq,
-                                &text,
+                                &text_to_keep,
                             ) {
                                 tracing::warn!(
                                     error = %e,
@@ -1051,7 +1084,7 @@ Return a JSON object with:
                         } else if role == Role::Repairer {
                             // Items the repairer found already met, with why: the next pre-merge
                             // ask check reads them with the change.
-                            if let Err(e) = w.record_ask_replies(wf, &text) {
+                            if let Err(e) = w.record_ask_replies(wf, &text_to_keep) {
                                 tracing::warn!(error = %e, "could not keep the repair's replies to the ask check");
                             }
                         } else if plans {
@@ -2184,6 +2217,30 @@ impl DaemonExecutor {
     }
 }
 
+/// The local result of a check gate, kept for later steps' `reads_stages`: its outcome with
+/// Tamma's own check output. `None` for a call whose result is kept elsewhere (a provider
+/// turn keeps its reply, `file_issue` its filing) or has none to read.
+fn app_step_result(call: &ExactCall, outcome: &CallOutcome, check_output: &str) -> Option<String> {
+    let status = match outcome.status {
+        CallStatus::Succeeded => "succeeded",
+        CallStatus::NeedsRevision => "needs_revision",
+        CallStatus::Failed => "failed",
+        CallStatus::Blocked => "blocked",
+    };
+    let value = match call {
+        ExactCall::VerifyGate { .. } => serde_json::json!({
+            "status": status,
+            "note": outcome.note,
+            "tests_passed": outcome.tests_passed,
+            "lint_passed": outcome.lint_passed,
+            "checks": check_output,
+        }),
+        // `file_issue` keeps its own result (`persist_local_filing`).
+        _ => return None,
+    };
+    serde_json::to_string_pretty(&value).ok()
+}
+
 fn reads_stages_error_reason(e: &tamma_workflows::WorkflowError) -> &'static str {
     match e.stable_code() {
         Some(tamma_workflows::inputs::STAGE_OUTPUT_MISSING) => "inputs.stage_missing",
@@ -2546,9 +2603,251 @@ impl ExactCallExecutor for DaemonExecutor {
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
         self.execute_inner(ctx, call, None)
     }
+
+    fn prepare_child_inputs(
+        &self,
+        parent_run_id: &str,
+        child_run_id: &str,
+        reads_stages: &[String],
+        _parent_inputs: &std::collections::BTreeMap<String, tamma_brain_client::ReportValue>,
+    ) {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return;
+        };
+        for stage in reads_stages {
+            if let Ok(Some(parent_step)) =
+                w.cloud_step_output_by_stage(&wf.workflow_id, parent_run_id, stage)
+            {
+                let _ = w.keep_cloud_output(
+                    wf,
+                    child_run_id,
+                    &parent_step.role,
+                    stage,
+                    parent_step.step_seq,
+                    &parent_step.text,
+                );
+            }
+        }
+    }
+
+    fn child_final_result(
+        &self,
+        child_run_id: &str,
+    ) -> Option<tamma_brain_client::ChildStepResult> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return None;
+        };
+        let step = w
+            .latest_cloud_output_for_run(&wf.workflow_id, child_run_id)
+            .ok()??;
+        let parsed = tamma_workflows::step_result::extract_json_object(&step.text).ok();
+        let status = parsed
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let summary = parsed
+            .as_ref()
+            .and_then(|v| v.get("summary"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let open_questions = parsed
+            .as_ref()
+            .and_then(|v| v.pointer("/data/open_questions"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|q| {
+                        q.as_str()
+                            .or_else(|| q.get("question").and_then(Value::as_str))
+                            .or_else(|| q.get("text").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(tamma_brain_client::ChildStepResult {
+            child_run_id: child_run_id.to_owned(),
+            status,
+            summary,
+            raw_output: step.text,
+            open_questions,
+        })
+    }
+
+    fn record_child_fan_in(
+        &self,
+        parent_run_id: &str,
+        stage_id: &str,
+        step_seq: u32,
+        results: &[tamma_brain_client::ChildStepResult],
+    ) {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return;
+        };
+        let payload = if results.len() == 1 {
+            let r = &results[0];
+            if let Ok(mut v) = tamma_workflows::step_result::extract_json_object(&r.raw_output) {
+                if v.get("status").is_some() && v.get("summary").is_some() {
+                    v.to_string()
+                } else {
+                    if !r.open_questions.is_empty() {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("open_questions".into(), json!(r.open_questions));
+                        }
+                    }
+                    json!({
+                        "status": r.status.as_deref().unwrap_or("done"),
+                        "summary": r.summary.as_deref().unwrap_or("Child sub-workflow finished."),
+                        "data": v,
+                        "files": [],
+                    })
+                    .to_string()
+                }
+            } else {
+                json!({
+                    "status": r.status.as_deref().unwrap_or("done"),
+                    "summary": r.summary.as_deref().unwrap_or("Child sub-workflow finished."),
+                    "data": { "raw": r.raw_output, "open_questions": r.open_questions },
+                    "files": [],
+                })
+                .to_string()
+            }
+        } else {
+            let mut all_open_questions = Vec::new();
+            let mut child_entries = Vec::with_capacity(results.len());
+            let mut overall = "done";
+            for r in results {
+                all_open_questions.extend(r.open_questions.iter().cloned());
+                if r.status.as_deref() == Some("failed") {
+                    overall = "failed";
+                } else if r.status.as_deref() == Some("blocked") && overall != "failed" {
+                    overall = "blocked";
+                }
+                let parsed = tamma_workflows::step_result::extract_json_object(&r.raw_output)
+                    .unwrap_or_else(|_| json!({ "raw": r.raw_output }));
+                child_entries.push(json!({
+                    "child_run_id": r.child_run_id,
+                    "status": r.status.as_deref().unwrap_or("done"),
+                    "summary": r.summary,
+                    "result": parsed,
+                }));
+            }
+            json!({
+                "status": overall,
+                "summary": format!("{} child sub-workflow(s) finished ({overall}).", results.len()),
+                "data": {
+                    "children": child_entries,
+                    "open_questions": all_open_questions,
+                },
+                "files": [],
+            })
+            .to_string()
+        };
+        let _ = w.keep_cloud_output(
+            wf,
+            parent_run_id,
+            "subworkflow",
+            stage_id,
+            step_seq,
+            &payload,
+        );
+    }
 }
 
 impl DaemonExecutor {
+    /// Assembles the Engine 13 `stage_prompts` parts (when `d.prompt` is present) with project →
+    /// user → Brain overrides on `role`/`action` parts only, exact `## Standalone input and reply`
+    /// cuts, and template rendering on `role`/`action` only. Falls back to `d.compiled_brief`
+    /// when `d.prompt` is absent.
+    fn assemble_step_brief(
+        &self,
+        d: &tamma_brain_client::protocol::StepDirective,
+        role: Role,
+    ) -> Result<String, &'static str> {
+        let Some(prompt) = d.prompt.as_ref() else {
+            return Ok(d.compiled_brief.clone());
+        };
+        use tamma_brain_client::protocol::StagePromptPart;
+        use tamma_workflows::stage_prompts::{
+            assemble_stage_prompt, PromptOverrideLookup, PromptPartKind, PromptPartRef,
+        };
+        struct ThreadsOverrides {
+            threads: Option<Arc<tamma_threads::Threads>>,
+            repo: Option<PathBuf>,
+        }
+        impl PromptOverrideLookup for ThreadsOverrides {
+            fn lookup_override(
+                &self,
+                kind: PromptPartKind,
+                name: &str,
+                wire_role: &str,
+            ) -> Option<String> {
+                self.threads.as_ref()?.lookup_stage_prompt_override(
+                    self.repo.as_deref(),
+                    kind,
+                    name,
+                    wire_role,
+                )
+            }
+        }
+        let parts: Vec<PromptPartRef<'_>> = prompt
+            .parts
+            .iter()
+            .map(|p| match p {
+                StagePromptPart::Role { role, text } => PromptPartRef::Role { role, text },
+                StagePromptPart::Action { role, action, text } => {
+                    PromptPartRef::Action { role, action, text }
+                }
+                StagePromptPart::Step { text } => PromptPartRef::Step { text },
+            })
+            .collect();
+        let overrides = ThreadsOverrides {
+            threads: self.projects.as_ref().and_then(Weak::upgrade),
+            repo: self.root(),
+        };
+        assemble_stage_prompt(&parts, &d.compiled_brief, None, role.as_str(), &overrides)
+            .map_err(|e| e.receipt_reason())
+    }
+
+    /// If `raw_text` carries a unified JSON+files `StepResult` (`status` in
+    /// `done|needs_revision|blocked|failed` plus `summary`), validates and materializes `files[]`
+    /// under `<scratch_dir>/steps/<stage_id>/<attempt>/` (10 MiB loud cap; writable paths
+    /// confined to worktree/scratch) and preserves full JSON via `result.json` when > 64 KiB.
+    /// Returns `Ok(None)` for legacy non-envelope outputs so existing steps continue seamlessly.
+    fn maybe_materialize_step_result(
+        &self,
+        raw_text: &str,
+        read_only: bool,
+        scratch_dir: &Path,
+        worktree: Option<&Path>,
+        stage_id: &str,
+        attempt: u32,
+    ) -> Result<Option<String>, tamma_workflows::step_result::StepResultError> {
+        let Ok(obj_val) = tamma_workflows::step_result::extract_json_object(raw_text) else {
+            return Ok(None);
+        };
+        let is_envelope = obj_val
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "done" | "needs_revision" | "blocked" | "failed"))
+            && obj_val.get("summary").and_then(Value::as_str).is_some();
+        if !is_envelope {
+            return Ok(None);
+        }
+        let ctx = tamma_workflows::step_result::MaterializeContext {
+            read_only,
+            scratch_dir,
+            worktree,
+            stage_id,
+            attempt,
+        };
+        let mut res = tamma_workflows::step_result::parse_and_materialize(raw_text, &ctx)?;
+        let serialized = res.serialize_preserving_full(scratch_dir, stage_id, attempt)?;
+        Ok(Some(serialized))
+    }
     /// Runs one seat of an Engine 10 multi-seat review panel with strict cross-provider author
     /// exclusion. Never sets `delivery.approved = true` or overwrites the stage output until
     /// [`Self::finish_seat_review_inner`] evaluates the whole panel's pass rule.
@@ -2692,8 +2991,12 @@ impl DaemonExecutor {
 
         let seat_role_wire = Role::from(seat_role);
         let routed = seat_role.as_str();
-        let mut input = Zeroizing::new(String::with_capacity(d.compiled_brief.len() + 256));
-        input.push_str(&d.compiled_brief);
+        let assembled_brief = match self.assemble_step_brief(d, seat_role_wire) {
+            Ok(b) => b,
+            Err(reason) => return SeatReviewOutcome::Aborted(CallOutcome::failed(reason)),
+        };
+        let mut input = Zeroizing::new(String::with_capacity(assembled_brief.len() + 256));
+        input.push_str(&assembled_brief);
         input.push_str(&format!("\n\nReview seat role: {routed}."));
         let live_turn_id = uuid::Uuid::now_v7().to_string();
         let local = match (self.workflows.upgrade(), self.workflow.as_ref()) {
@@ -3233,6 +3536,30 @@ Return a JSON object with:
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
             ExactCall::FileIssue(f) => self.file_issue(ctx, f),
         };
+        if let (Some(w), Some(wf), Some(text)) = (
+            self.workflows.upgrade(),
+            self.workflow.as_ref(),
+            app_step_result(call, &outcome, &delivery.check_output),
+        ) {
+            // An app-run step's result is kept like a turn's, so a later step that names its
+            // stage in `reads_stages` (a fix sent back by failed checks) reads why. It is kept
+            // under the app's own role: a step that reads by role never takes it for a model
+            // step's output.
+            if let Err(e) = w.keep_cloud_output(
+                wf,
+                ctx.run_id,
+                tamma_workflows::cloud_inputs::APP_ROLE,
+                &ctx.directive.stage_id,
+                ctx.directive.step_seq,
+                &text,
+            ) {
+                tracing::warn!(
+                    error = %e,
+                    stage = %ctx.directive.stage_id,
+                    "could not save the app-run step's local result"
+                );
+            }
+        }
         if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
             let status_str = match outcome.status {
                 CallStatus::Succeeded => "succeeded",
@@ -7327,6 +7654,7 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            prompt: None,
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -7419,6 +7747,7 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            prompt: None,
         }
     }
 
@@ -7701,6 +8030,7 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            prompt: None,
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -7826,6 +8156,23 @@ mod tests {
             local_ready_out.note.as_deref(),
             Some("git_action.local_branch_ready")
         );
+
+        let blocked_out = undelivered(
+            &wf,
+            &row,
+            &serde_json::json!({}),
+            &mut delivery,
+            Ok(tamma_workflows::engine::CloudDelivered::MergeBlocked(
+                "Not merged. Your work is on branch tamma/wf-1.".into(),
+            )),
+        );
+        assert_eq!(blocked_out.status, CallStatus::Failed);
+        assert_ne!(blocked_out.action_outcome, Some(ActionOutcome::Done));
+        assert_eq!(blocked_out.note.as_deref(), Some("git_action.failed"));
+        assert!(blocked_out
+            .local_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("tamma/wf-1")));
 
         let denied_out = undelivered(
             &wf,

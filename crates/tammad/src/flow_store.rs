@@ -20,7 +20,7 @@ use std::time::Duration;
 use reqwest::{header, redirect, Client, Error as HttpError, Response, StatusCode};
 use tamma_core::act_own::{self, OwnAct, WebOutcome};
 use tamma_workflows::flow_store::{
-    built_in_keys, Chosen, FlowStore, Refused, Skipped, TrustedKey, CHANNELS,
+    built_in_keys, Chosen, FlowStore, Refused, Skipped, TrustedKey, CHANNELS, MAX_PROMPT_BYTES,
 };
 use tamma_workflows::flow_tooling::{MAX_INDEX_BYTES, MAX_VERSION_BYTES};
 use tamma_workflows::shared_flows::Broken;
@@ -167,6 +167,8 @@ impl Asked {
             host: base.host_str().unwrap_or_default().to_owned(),
             purpose: if path == INDEX {
                 "flows.index"
+            } else if path.starts_with("prompts/") {
+                "flows.prompt"
             } else {
                 "flows.version"
             },
@@ -395,42 +397,68 @@ impl Flows {
         })
     }
 
-    /// One check: the index, then the versions it needs. Whether all of it went well.
+    /// One check: the index, then the flow versions and prompt files it needs. Whether all of it
+    /// went well.
     pub async fn check(&self) -> bool {
         let index = self.check_index().await;
         if let Err(reason) = &index {
             tracing::warn!(%reason, "the flow index was not updated; the saved flows stay");
         }
         let mut good = index.is_ok();
-        // The versions are fetched even so: the saved index may still lack some.
+        // The versions and prompts are fetched even so: the saved index may still lack some.
         let mut tried = BTreeSet::new();
+        let mut tried_prompts = BTreeSet::new();
         loop {
             let mut chosen = self.publish().await;
-            let next = chosen.wanted.iter().position(|w| !tried.contains(w));
-            let Some(next) = next else {
-                self.tell(&chosen).await;
-                if good {
-                    self.prune(chosen).await;
+            if let Some(next) = chosen.wanted.iter().position(|w| !tried.contains(w)) {
+                let wanted = chosen.wanted.swap_remove(next);
+                tried.insert(wanted.clone());
+                let path = wanted.path();
+                let got = self.source.get(&self.http, &path, MAX_VERSION_BYTES);
+                let taken = match got.await {
+                    Ok(file) => {
+                        let wanted = wanted.clone();
+                        self.with_store(move |s| s.take_version(&wanted, &file.bytes))
+                            .await
+                            .map_err(Failed::from)
+                    }
+                    Err(reason) => Err(reason),
+                };
+                if let Err(reason) = taken {
+                    good = false;
+                    tracing::warn!(flow = %wanted.id, version = %wanted.version, %reason, "a flow version was not downloaded");
                 }
-                return good;
-            };
-            let wanted = chosen.wanted.swap_remove(next);
-            tried.insert(wanted.clone());
-            let path = wanted.path();
-            let got = self.source.get(&self.http, &path, MAX_VERSION_BYTES);
-            let taken = match got.await {
-                Ok(file) => {
-                    let wanted = wanted.clone();
-                    self.with_store(move |s| s.take_version(&wanted, &file.bytes))
-                        .await
-                        .map_err(Failed::from)
-                }
-                Err(reason) => Err(reason),
-            };
-            if let Err(reason) = taken {
-                good = false;
-                tracing::warn!(flow = %wanted.id, version = %wanted.version, %reason, "a flow version was not downloaded");
+                continue;
             }
+            if let Some(next) = chosen
+                .wanted_prompts
+                .iter()
+                .position(|w| !tried_prompts.contains(w))
+            {
+                let wanted = chosen.wanted_prompts.swap_remove(next);
+                tried_prompts.insert(wanted.clone());
+                let path = wanted.path.clone();
+                let got = self.source.get(&self.http, &path, MAX_PROMPT_BYTES);
+                let taken = match got.await {
+                    Ok(file) => {
+                        let wanted = wanted.clone();
+                        self.with_store(move |s| s.take_prompt(&wanted, &file.bytes))
+                            .await
+                            .map_err(Failed::from)
+                    }
+                    Err(reason) => Err(reason),
+                };
+                if let Err(reason) = taken {
+                    good = false;
+                    tracing::warn!(prompt = %wanted.key, %reason, "a prompt file was not downloaded");
+                }
+                continue;
+            }
+            self.tell(&chosen).await;
+            if good {
+                self.prune(chosen).await;
+            }
+            return good;
         }
     }
 
@@ -469,8 +497,17 @@ impl Flows {
         self.log(&chosen);
         // Setting the flows only swaps them today. With #965 it also starts the clean-up runs
         // that waited for one, so no lock is held here and it is off the async threads.
-        let (workflows, loaded) = (self.workflows.clone(), chosen.loaded.clone());
-        self.run(move || workflows.set_shared_flows(loaded)).await;
+        let (workflows, loaded, prompts) = (
+            self.workflows.clone(),
+            chosen.loaded.clone(),
+            chosen.prompts.clone(),
+        );
+        self.run(move || {
+            let prompts = prompts.keeping_from(&workflows.store_prompts());
+            workflows.set_store_prompts(prompts);
+            workflows.set_shared_flows(loaded);
+        })
+        .await;
         chosen
     }
 

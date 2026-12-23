@@ -431,6 +431,7 @@ fn directive(stage: &str, role: Role) -> StepDirective {
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        prompt: None,
     }
 }
 

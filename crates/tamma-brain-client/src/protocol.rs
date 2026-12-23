@@ -546,15 +546,29 @@ pub const CAPABILITY_CALLS_AND_FILL: &str = "calls_and_fill";
 /// `StepReceipt.votes` + `result`, and offers `RunSummary.next_flow` to the person without
 /// auto-starting it.
 pub const CAPABILITY_SEATS: &str = "seats";
+/// Engine 13: the client validates and assembles Brain-supplied `StepDirective.prompt.parts`
+/// (`role`, `action`, `step`) in wire order, applies project → user → Brain precedence and
+/// `render_template` to `role`/`action` parts, applies `brief_fill` only to `step` parts, and
+/// reports `prompt.template_invalid` on template failure. Declared to both Full and Lite.
+pub const CAPABILITY_STAGE_PROMPTS: &str = "stage_prompts";
+/// Failure reason code reported when a stage prompt template is invalid or cannot be rendered.
+pub const PROMPT_TEMPLATE_INVALID: &str = "prompt.template_invalid";
+/// Maximum parts allowed in `StagePrompt.parts` (Engine 13 contract).
+pub const MAX_STAGE_PROMPT_PARTS: usize = 8;
+/// Maximum UTF-8 byte length of a single `StagePromptPart` text (64 KiB).
+pub const MAX_STAGE_PROMPT_PART_BYTES: usize = 65_536;
+/// Maximum combined UTF-8 byte length of all `StagePrompt.parts` texts (128 KiB).
+pub const MAX_STAGE_PROMPT_TOTAL_BYTES: usize = 131_072;
 /// Comma-separated client capabilities advertised in [`CLIENT_CAPABILITIES_HEADER`] on every
 /// start and catalog request.
 pub const HEADER_CLIENT_CAPABILITIES: &str =
-    "optional_max_turns,reads_stages,for_each,calls_and_fill,seats";
+    "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts";
 
 /// The capabilities a v2 start body declares: `file_issue`, `optional_max_turns`,
-/// `reads_stages`, `for_each`, `calls_and_fill`, and `seats` on v2 runs only (a v1 start body
-/// never sends the v2 `capabilities` field so strict v1-only servers still accept it; every
-/// start also advertises [`HEADER_CLIENT_CAPABILITIES`] via [`CLIENT_CAPABILITIES_HEADER`]).
+/// `reads_stages`, `for_each`, `calls_and_fill`, `seats`, and `stage_prompts` on v2 runs only
+/// (a v1 start body never sends the v2 `capabilities` field so strict v1-only servers still
+/// accept it; every start also advertises [`HEADER_CLIENT_CAPABILITIES`] via
+/// [`CLIENT_CAPABILITIES_HEADER`]).
 pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
     (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| {
         vec![
@@ -564,6 +578,7 @@ pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
             CAPABILITY_FOR_EACH.to_owned(),
             CAPABILITY_CALLS_AND_FILL.to_owned(),
             CAPABILITY_SEATS.to_owned(),
+            CAPABILITY_STAGE_PROMPTS.to_owned(),
         ]
     })
 }
@@ -906,6 +921,131 @@ pub struct StepDirective {
     /// Engine 11: when `true`, the client counts targets produced locally and reports `StepReceipt.targets`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count_targets: Option<bool>,
+    /// Engine 13: ordered prompt parts (`role`, `action`, `step`) delivered by Brain / Lite.
+    /// Left out when the stage declares none; redacted in `Debug`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<StagePrompt>,
+}
+
+/// Engine 13 wire prompt structure on `StepDirective.prompt`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagePrompt {
+    pub parts: Vec<StagePromptPart>,
+}
+
+impl std::fmt::Debug for StagePrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagePrompt")
+            .field("parts", &self.parts.len())
+            .finish()
+    }
+}
+
+/// One ordered prompt part inside [`StagePrompt::parts`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StagePromptPart {
+    Role {
+        role: String,
+        text: String,
+    },
+    Action {
+        role: String,
+        action: String,
+        text: String,
+    },
+    Step {
+        text: String,
+    },
+}
+
+impl std::fmt::Debug for StagePromptPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Role { role, text } => f
+                .debug_struct("Role")
+                .field("role", role)
+                .field("text_len", &text.len())
+                .finish(),
+            Self::Action { role, action, text } => f
+                .debug_struct("Action")
+                .field("role", role)
+                .field("action", action)
+                .field("text_len", &text.len())
+                .finish(),
+            Self::Step { text } => f
+                .debug_struct("Step")
+                .field("text_len", &text.len())
+                .finish(),
+        }
+    }
+}
+
+impl StagePromptPart {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Role { text, .. } | Self::Action { text, .. } | Self::Step { text } => text,
+        }
+    }
+}
+
+/// Validates a prompt role or action identifier (1..=64 ASCII `[a-z0-9_-]`).
+pub fn is_valid_prompt_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+impl StagePrompt {
+    /// Validates Engine 13 invariants: 1..=8 parts, valid role/action names, 1..=64 KiB per part,
+    /// <= 128 KiB total, and every `step` part's `text` equals `compiled_brief` byte-for-byte
+    /// (including watermark — strip nothing).
+    pub fn validate(&self, compiled_brief: &str) -> Result<(), &'static str> {
+        if self.parts.is_empty() || self.parts.len() > MAX_STAGE_PROMPT_PARTS {
+            return Err("stage prompt must contain 1 to 8 parts");
+        }
+        let mut total_bytes: usize = 0;
+        for part in &self.parts {
+            match part {
+                StagePromptPart::Role { role, text } => {
+                    if !is_valid_prompt_name(role) {
+                        return Err("invalid role name in stage prompt");
+                    }
+                    if text.is_empty() || text.len() > MAX_STAGE_PROMPT_PART_BYTES {
+                        return Err("stage prompt part text out of byte bounds");
+                    }
+                    total_bytes = total_bytes.saturating_add(text.len());
+                }
+                StagePromptPart::Action { role, action, text } => {
+                    if !is_valid_prompt_name(role) || !is_valid_prompt_name(action) {
+                        return Err("invalid role/action name in stage prompt");
+                    }
+                    if text.is_empty() || text.len() > MAX_STAGE_PROMPT_PART_BYTES {
+                        return Err("stage prompt part text out of byte bounds");
+                    }
+                    total_bytes = total_bytes.saturating_add(text.len());
+                }
+                StagePromptPart::Step { text } => {
+                    if text.is_empty() || text.len() > MAX_STAGE_PROMPT_PART_BYTES {
+                        return Err("stage prompt step text out of byte bounds");
+                    }
+                    if text.as_bytes() != compiled_brief.as_bytes() {
+                        return Err(
+                            "stage prompt step part does not match directive brief byte-for-byte",
+                        );
+                    }
+                    total_bytes = total_bytes.saturating_add(text.len());
+                }
+            }
+        }
+        if total_bytes > MAX_STAGE_PROMPT_TOTAL_BYTES {
+            return Err("stage prompt total size exceeds 128 KiB");
+        }
+        Ok(())
+    }
 }
 
 impl StepDirective {
@@ -1257,6 +1397,7 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "provider_turn.invalid_tool_allowlist"
         | "provider_turn.tool_unavailable"
         | "provider_turn.unknown_skill"
+        | "prompt.template_invalid"
         | "verify_gate.no_workspace"
         | "verify_gate.unknown_check"
         | "verify_gate.cancelled"
@@ -3246,6 +3387,7 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            prompt: None,
         };
         let shown = format!("{d:?}");
         assert!(!shown.contains("MARKER"), "{shown}");
@@ -3357,6 +3499,7 @@ mod tests {
                 CAPABILITY_FOR_EACH.to_owned(),
                 CAPABILITY_CALLS_AND_FILL.to_owned(),
                 CAPABILITY_SEATS.to_owned(),
+                CAPABILITY_STAGE_PROMPTS.to_owned(),
             ])
         );
         assert_eq!(capabilities_for(Some("v1")), None);
@@ -3376,7 +3519,7 @@ mod tests {
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(
             v["capabilities"],
-            json!(["file_issue", "optional_max_turns"])
+            json!(["file_issue", "optional_max_turns", "reads_stages"])
         );
         assert!(v.get("follow_up_of").is_none());
     }

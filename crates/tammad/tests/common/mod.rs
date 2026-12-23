@@ -60,19 +60,29 @@ impl Home {
             saqr_vault: Default::default(),
         };
         home.seed_finished_tutorial();
+        home.seed_role_prompts();
         home
+    }
+
+    /// Gives every role a `_system` prompt in the person's own prompt layer, as a home that has
+    /// downloaded the prompt store has one for each. Steps whose stage takes a role prompt fail
+    /// without it (no prompts are built into the app).
+    pub fn seed_role_prompts(&self) {
+        tamma_workflows::role_prompts::testing::seed_system_prompts(self.root.path()).unwrap();
     }
 
     /// A home whose person has not finished the automation tutorial yet.
     pub fn before_tutorial() -> Self {
         let dir = tempfile::Builder::new().prefix("td").tempdir().unwrap();
         let root = StateRoot::open(dir.path()).unwrap();
-        Home {
+        let home = Home {
             dir,
             root,
             secrets: Self::memory_secrets(),
             saqr_vault: Default::default(),
-        }
+        };
+        home.seed_role_prompts();
+        home
     }
 
     /// Never the developer's real keychain or 1Password.

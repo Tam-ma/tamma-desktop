@@ -36,6 +36,7 @@ fn step(stage_id: &str) -> StepDirective {
         retry_policy: None,
         approval_policy: None,
         reads_stages: Vec::new(),
+        prompt: None,
         output: None,
         hash: None,
         for_each: None,

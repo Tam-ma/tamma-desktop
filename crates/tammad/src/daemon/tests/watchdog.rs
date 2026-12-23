@@ -348,6 +348,10 @@ async fn a_catalog_outage_reaches_the_peer_and_repository_workflow_callers() {
     use serde_json::json;
     let temp = tempfile::tempdir().unwrap();
     let root = StateRoot::open(temp.path()).unwrap();
+    // The developer's prompt, as a home that downloaded the prompt store has one.
+    let developer = root.path().join("templates/prompts/roles/developer");
+    std::fs::create_dir_all(&developer).unwrap();
+    std::fs::write(developer.join("_system.md"), "You are the developer.\n").unwrap();
     let mut cfg = DaemonConfig::new(root.clone());
     cfg.schedule_tick = None;
     cfg.workflow_ports_injected = true;

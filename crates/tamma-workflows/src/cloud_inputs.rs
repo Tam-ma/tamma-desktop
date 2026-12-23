@@ -182,6 +182,11 @@ fn evict_excess(steps: &mut Vec<KeptStep>) -> Vec<(String, String)> {
 }
 
 /// The plan a planner step produced (its `clarify` step is a summary, not a plan).
+/// The role an app-run step's result (Tamma's own checks) is kept under: never a model role, so
+/// no step gets it in place of a model step's output (a test specification, a plan or a review);
+/// only a step that names its stage in `reads_stages` reads it.
+pub const APP_ROLE: &str = "app";
+
 fn is_plan(s: &KeptStep) -> bool {
     s.role == "planner" && s.stage_id != "clarify"
 }
@@ -354,6 +359,74 @@ impl Workflows {
             .read(|c| inputs::kept(c, SCOPE, workflow_id))?
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default())
+    }
+
+    /// Returns the most recently saved local step output for `run_id`, if any.
+    pub fn latest_cloud_output_for_run(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+    ) -> Result<Option<KeptStep>> {
+        Ok(self
+            .cloud_outputs(workflow_id)?
+            .into_iter()
+            .rev()
+            .find(|s| !run_id.is_empty() && s.run_id == run_id))
+    }
+
+    /// Appends one successfully filed issue (`{number, url, reused, doc_location}`) to the
+    /// run's result: `outputs.cloud_runs[run_id].filed_issues`, in the order filed.
+    pub fn record_cloud_filed_issue(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        filed: serde_json::Value,
+    ) -> Result<()> {
+        let now = self.now();
+        self.tx(|tx| {
+            let mut outputs = crate::engine::load_workflow(tx, &wf.workflow_id)?.outputs;
+            let runs = outputs
+                .entry("cloud_runs".to_owned())
+                .or_insert_with(|| serde_json::json!({}));
+            if !runs.is_object() {
+                *runs = serde_json::json!({});
+            }
+            let run = runs
+                .as_object_mut()
+                .expect("object")
+                .entry(run_id.to_owned())
+                .or_insert_with(|| serde_json::json!({}));
+            if !run.is_object() {
+                *run = serde_json::json!({});
+            }
+            let list = run
+                .as_object_mut()
+                .expect("object")
+                .entry("filed_issues".to_owned())
+                .or_insert_with(|| serde_json::json!([]));
+            if !list.is_array() {
+                *list = serde_json::json!([]);
+            }
+            // A step retried after its filing was saved files nothing new: the same issue (by
+            // number, or by where it was written down when it has none) is listed once.
+            let same = |e: &serde_json::Value| match filed["number"].as_u64().filter(|n| *n > 0) {
+                Some(n) => e["number"].as_u64() == Some(n),
+                None => {
+                    e["number"].as_u64().unwrap_or(0) == 0
+                        && e["doc_location"] == filed["doc_location"]
+                        && e["url"] == filed["url"]
+                }
+            };
+            let list = list.as_array_mut().expect("array");
+            if !list.iter().any(same) {
+                list.push(filed);
+            }
+            tx.execute(
+                "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
+                rusqlite::params![wf.workflow_id, serde_json::to_string(&outputs)?, now],
+            )?;
+            Ok(())
+        })
     }
 
     /// Returns the latest completed local step output for `(run_id, stage_id)` on this workflow.

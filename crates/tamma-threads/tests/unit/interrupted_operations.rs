@@ -12,6 +12,37 @@ fn interrupt<T>(lock: &Mutex<T>) {
     assert!(stopped.is_err());
 }
 
+/// Seeds the downloaded store prompts with a sample `tester/write-tests` (and the tester's
+/// `_system`), as a device that has been online once holds them.
+fn seed_tester_prompts(threads: &Threads) {
+    use tamma_workflows::flow_store::{LoadedPrompts, StoredPrompt};
+    let mut prompts = std::collections::BTreeMap::new();
+    for (action, raw) in [
+        ("_system", "---\nversion: 1\n---\nYou are the {{role}}.\n"),
+        ("write-tests", "---\nversion: 1\n---\nWrite sample tests.\n"),
+    ] {
+        let key = format!("tester/{action}");
+        prompts.insert(
+            key.clone(),
+            StoredPrompt {
+                key,
+                role: "tester".to_owned(),
+                action: action.to_owned(),
+                sha256: crate::config::sha256_hex(raw.as_bytes()),
+                version: Some(1),
+                variables: Vec::new(),
+                raw: raw.to_owned(),
+            },
+        );
+    }
+    threads.set_store_prompts(LoadedPrompts {
+        prompts,
+        downloading: Default::default(),
+        no_index: false,
+        seq: Some(1),
+    });
+}
+
 #[test]
 fn interrupted_transaction_rolls_back_and_the_next_writer_commits() {
     let dir = tempfile::tempdir().unwrap();
@@ -102,6 +133,7 @@ fn a_retry_after_an_interrupted_configuration_edit_publishes_the_saved_prompt() 
     let mut config = ThreadsConfig::new(dir.path().join("threads"));
     config.global_dir = Some(dir.path().into());
     let threads = Threads::open(config, Arc::new(|_| Ok(()))).unwrap();
+    seed_tester_prompts(&threads);
     interrupt(&threads.config_lock);
     let params = json!({"role":"tester","action":"write-tests"});
     let mut edit = params.clone();
@@ -158,6 +190,7 @@ fn user_prompt_edits_without_a_config_root_report_the_missing_folder() {
     let dir = tempfile::tempdir().unwrap();
     let threads =
         Threads::open(ThreadsConfig::new(dir.path().into()), Arc::new(|_| Ok(()))).unwrap();
+    seed_tester_prompts(&threads);
     let input = json!({"role":"tester","action":"write-tests","body":"Review samples"});
     let err = threads.config_prompt_set(input).unwrap_err();
     assert!(

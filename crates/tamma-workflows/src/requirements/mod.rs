@@ -139,6 +139,9 @@ pub enum ReqDecision {
         /// The Brain step's original raw role (for debugging), when a Brain step drove this.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         brain_role: Option<String>,
+        /// Earlier stages of this run whose saved results the step reads (`reads_stages`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reads_stages: Vec<String>,
     },
     Await(ReqWait),
     Complete {
