@@ -252,3 +252,191 @@ fn an_unlisted_target_keeps_its_own_name() {
     assert_eq!(ids(&ran)[..3], ["fix", "check", "merge_local"]);
     assert_eq!(ran[0].role, Role::Repairer);
 }
+
+/// A start's `inputs` are refused as the server refuses them: not a string-to-string map,
+/// more than 16 entries, or a name or value that is not an id.
+#[test]
+fn start_inputs_are_refused_as_the_server_refuses_them() {
+    let ctx = Ctx {
+        ledger: SeatLedger::default(),
+        marker: Arc::new("M".into()),
+        state: Arc::new(Mutex::new(State::default())),
+    };
+    let start_with = |inputs: Value| {
+        let mut st = State::default();
+        let body = json!({"workflow_id": "made-up-flow", "issue": {"title": "t"},
+                          "protocol_version": "v2", "inputs": inputs});
+        let (status, v) = start(&ctx, &mut st, &body, true);
+        (
+            status,
+            v["code"].clone(),
+            v["message"].clone(),
+            st.runs.len(),
+        )
+    };
+    let parse = |m: &str| (400, json!("bad_request"), json!(m), 0);
+    let invalid = (400, json!("bad_request"), json!("invalid_inputs"), 0);
+    assert_eq!(
+        start_with(json!({"size": 3})),
+        parse("inputs: invalid type")
+    );
+    assert_eq!(
+        start_with(json!({"fast": true})),
+        parse("inputs: invalid type")
+    );
+    assert_eq!(start_with(json!(["size"])), parse("inputs: invalid type"));
+    assert_eq!(
+        start_with(json!("size=large")),
+        parse("inputs: invalid type")
+    );
+    assert_eq!(start_with(json!({"size": "Large"})), invalid);
+    assert_eq!(start_with(json!({"Size": "large"})), invalid);
+    assert_eq!(start_with(json!({"size": ""})), invalid);
+    assert_eq!(start_with(json!({"size": "a".repeat(33)})), invalid);
+    let seventeen: serde_json::Map<String, Value> =
+        (0..17).map(|i| (format!("k{i}"), json!("v"))).collect();
+    assert_eq!(start_with(Value::Object(seventeen)), invalid);
+
+    let sixteen: serde_json::Map<String, Value> =
+        (0..16).map(|i| (format!("k{i}"), json!("v"))).collect();
+    for ok in [
+        json!(null),
+        json!({}),
+        json!({"size": "large", "mode": "fast-path"}),
+        Value::Object(sixteen),
+    ] {
+        let (status, _, _, runs) = start_with(ok);
+        assert_eq!((status, runs), (200, 1));
+    }
+}
+
+/// A respond to a scripted wait is refused as the server refuses it (tamma-brain `a475184`
+/// `backend.rs` `respond`), and the wait stays open: a `reason_code` outside the fill codes, or
+/// one sent with a choice, an answer or a resume state; a resume state with a `wait_id` or a
+/// choice, or on a run that waits; no `wait_id`; neither a choice nor a reason; ids that are
+/// not ids; a bad `client_request_id`; a run that does not wait or has finished. A plain
+/// `answer_not_shown` and a plain choice are taken.
+#[test]
+fn a_respond_is_refused_as_the_server_refuses_it() {
+    let ctx = Ctx {
+        ledger: SeatLedger::default(),
+        marker: Arc::new("M".into()),
+        state: Arc::new(Mutex::new(State::default())),
+    };
+    let answer_on = |extra: Value, waiting: bool, ended: bool| {
+        let mut st = State::default();
+        st.runs.insert(
+            "run-1".into(),
+            RunState {
+                token: "tok-1".into(),
+                waiting: waiting.then(|| ("wait-1".to_owned(), 0)),
+                scripted_open: waiting,
+                ended: ended.then(|| json!({"kind": "complete"})),
+                ..Default::default()
+            },
+        );
+        let mut body = json!({"run_token": "tok-1", "wait_id": "wait-1", "answered_by": "auto"});
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            body[k] = v;
+        }
+        let (status, v) = respond(&ctx, &mut st, &body);
+        let still_waiting = st.runs["run-1"].waiting.is_some();
+        (
+            status,
+            v["code"].clone(),
+            v["message"].clone(),
+            still_waiting,
+        )
+    };
+    let answer = |extra: Value| answer_on(extra, true, false);
+    let refused = |m: &str| (400, json!("bad_request"), json!(m), true);
+    let not_alone =
+        refused("reason_code is sent instead of choice, never with choice, answer or resume_state");
+    let required = refused("wait_id and choice are required when answering an active wait");
+
+    // A reason code stands alone, and is one of the fill codes.
+    assert_eq!(
+        answer(json!({"reason_code": "missing_stage_output", "answer": "text"})),
+        not_alone
+    );
+    assert_eq!(
+        answer(json!({"reason_code": "missing_stage_output", "choice": "yes"})),
+        not_alone
+    );
+    assert_eq!(
+        answer(json!({"reason_code": "missing_stage_output", "resume_state": "interrupted"})),
+        not_alone
+    );
+    for bad in ["Some free text", "stage_missing", "FILL_TOO_LONG", ""] {
+        assert_eq!(
+            answer(json!({"reason_code": bad})),
+            refused("invalid_reason_code")
+        );
+    }
+
+    // A resume never answers a wait.
+    assert_eq!(
+        answer(json!({"choice": "yes", "answered_by": "user", "resume_state": "interrupted"})),
+        refused("resume_state must not be combined with wait_id or choice")
+    );
+    assert_eq!(
+        answer(json!({"resume_state": "interrupted"})),
+        refused("resume_state must not be combined with wait_id or choice")
+    );
+    assert_eq!(
+        answer(json!({"wait_id": null, "resume_state": "suspended"})),
+        (
+            409,
+            json!("conflict"),
+            json!("run is awaiting human response; supply wait_id and choice"),
+            true
+        )
+    );
+
+    // An answer names its wait and carries one of a choice or a reason, each an id.
+    assert_eq!(answer(json!({})), required);
+    assert_eq!(
+        answer(json!({"wait_id": null, "choice": "yes", "answered_by": "user"})),
+        required
+    );
+    assert_eq!(
+        answer(json!({"choice": "not an id", "answered_by": "user"})),
+        refused("invalid wait_id or choice")
+    );
+    for cid in [String::new(), "c".repeat(129)] {
+        assert_eq!(
+            answer(json!({"choice": "yes", "answered_by": "user", "client_request_id": cid})),
+            refused("invalid client_request_id")
+        );
+    }
+
+    // Only a run that waits takes an answer.
+    assert_eq!(
+        answer_on(
+            json!({"choice": "yes", "answered_by": "user"}),
+            false,
+            false
+        ),
+        (
+            409,
+            json!("conflict"),
+            json!("run is not awaiting human response"),
+            false
+        )
+    );
+    assert_eq!(
+        answer_on(json!({"choice": "yes", "answered_by": "user"}), true, true),
+        (409, json!("conflict"), json!("run already finished"), true)
+    );
+
+    for ok in [
+        json!({"reason_code": "missing_stage_output"}),
+        json!({"reason_code": "fill_too_long"}),
+        json!({"reason_code": "prompt.template_invalid"}),
+        json!({"choice": "yes", "answered_by": "user"}),
+        json!({"choice": "yes", "answered_by": "user", "client_request_id": "respond-1"}),
+    ] {
+        let (status, _, _, still_waiting) = answer(ok);
+        assert_eq!((status, still_waiting), (200, false));
+    }
+}
