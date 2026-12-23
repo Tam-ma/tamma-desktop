@@ -226,16 +226,18 @@ pub(super) fn issue(st: &mut State, run_id: &str) -> (u16, Value) {
                 question: format!("Go ahead with stage '{stage_id}'?"),
                 options: choices
                     .into_iter()
-                    .map(|(id, label)| WaitOption { id, label })
+                    .map(|(id, label)| WaitOption {
+                        id,
+                        label,
+                        orchestrator: false,
+                    })
                     .collect(),
                 action_key: None,
                 assumed: None,
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
-                timeout: Some("none".into()),
                 binds,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),

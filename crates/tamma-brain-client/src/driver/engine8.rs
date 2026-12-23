@@ -6,7 +6,9 @@ use zeroize::Zeroizing;
 
 use super::{empty_failed_receipt, CallOutcome, CallStatus, ExactCallExecutor, StepContext};
 use crate::fill::LocalStageOutput;
-use crate::protocol::{file_issue, ExactCall, ReceiptStatus, StepDirective, StepReceipt};
+use crate::protocol::{
+    file_issue, ExactCall, ReceiptStatus, StagePromptPart, StepDirective, StepReceipt,
+};
 use crate::step_output::{self, HashRule, Judged, OutputContract};
 
 /// A `match` step's hash: its name, the stage that locked it (as the executor keeps it), and
@@ -46,6 +48,19 @@ fn saved_output(
             LocalStageOutput::Present(text),
         )),
         LocalStageOutput::Missing | LocalStageOutput::Truncated => None,
+    }
+}
+
+/// Appends `text` to the step's brief and, when it carries an engine 13 prompt, to that
+/// prompt's step part, which must stay equal to the brief byte for byte.
+pub(super) fn append_to_brief(directive: &mut StepDirective, text: &str) {
+    directive.compiled_brief.push_str(text);
+    if let Some(prompt) = directive.prompt.as_mut() {
+        for part in &mut prompt.parts {
+            if let StagePromptPart::Step { text: step } = part {
+                step.push_str(text);
+            }
+        }
     }
 }
 
@@ -207,9 +222,7 @@ impl Engine8 {
                         return o;
                     }
                     let mut directive = ctx.directive.clone();
-                    directive
-                        .compiled_brief
-                        .push_str(&step_output::repair_note(&problems));
+                    append_to_brief(&mut directive, &step_output::repair_note(&problems));
                     let repair = StepContext {
                         run_id: ctx.run_id,
                         depth: ctx.depth,
@@ -387,6 +400,31 @@ mod tests {
             timeout_ms: None,
             skill: None,
         }
+    }
+
+    #[test]
+    fn text_added_to_the_brief_goes_to_the_prompts_step_part_too() {
+        let mut d = directive(None, None);
+        append_to_brief(&mut d, "\nplain");
+        assert_eq!(d.compiled_brief, "brief\nplain");
+        d.prompt = Some(crate::protocol::StagePrompt {
+            parts: vec![
+                StagePromptPart::Role {
+                    role: "planner".into(),
+                    text: "You plan.".into(),
+                },
+                StagePromptPart::Step {
+                    text: d.compiled_brief.clone(),
+                },
+            ],
+        });
+        append_to_brief(&mut d, "\nReply format: ...");
+        let prompt = d.prompt.as_ref().unwrap();
+        assert_eq!(prompt.validate(&d.compiled_brief), Ok(()));
+        assert!(matches!(
+            &prompt.parts[0],
+            StagePromptPart::Role { text, .. } if text == "You plan."
+        ));
     }
 
     #[test]

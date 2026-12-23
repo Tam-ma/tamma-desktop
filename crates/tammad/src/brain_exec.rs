@@ -2333,6 +2333,15 @@ impl ExactCallExecutor for DaemonExecutor {
             .as_ref()
             .and_then(tamma_brain_client::protocol::WaitBinds::expected_sha256);
         let has_explicit = bind_name.is_some_and(|s| !s.is_empty());
+        // Engine 8: a gate that binds a hash shows the saved output of the stage that locked
+        // it, which is exactly what was hashed (checked against `binds.sha256` below).
+        let locked_by = match wait.binds.as_ref() {
+            Some(tamma_brain_client::protocol::WaitBinds::Structured { name, .. }) => {
+                tamma_brain_client::ExactCallExecutor::hash_lock(self, run_id, name)
+            }
+            _ => None,
+        };
+        let bind_name = locked_by.as_deref().or(bind_name);
         let allow_latest_fallback = matches!(
             wait.kind,
             tamma_brain_client::protocol::HumanWaitKind::PlanDecision

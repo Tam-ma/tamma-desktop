@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 541 | 460 |
 | network | 125 | 125 |
-| durable_state | 755 | 304 |
-| **all** | **1424** | **889** |
+| durable_state | 756 | 305 |
+| **all** | **1425** | **890** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -311,6 +311,7 @@ acts **Tamma itself** performs outside a turn.
 | `client.rs` | `<module>`: 2 network; `build_http`: 2 network; `build_http_with`: 3 network; `get_catalog_once`: 2 network; `new`: 1 network; `read_bounded`: 1 network; `seat_once`: 1 network; `transport_reason`: 1 network; `validate_brain_url`: 1 network; `with_seat_auth`: 1 network | none |
 | `device.rs` | `archive_existing`: 1 fs_write; `load_or_create`: 1 fs_write; `open_private`: 2 fs_write; `open_regular`: 1 fs_write; `restrict`: 1 fs_write; `rotate`: 2 fs_write; `wipe_file`: 1 fs_write; `write_private`: 2 fs_write | none |
 | `driver.rs` | `execute_for_target`: 1 durable_state; `execute_seat_review`: 1 durable_state; `execute_step`: 2 durable_state | none |
+| `driver/engine8.rs` | `report_from_reply`: 1 durable_state | none |
 | `github.rs` | `valid_install_url`: 1 network | none |
 | `github_app.rs` | `connect_start`: 1 network; `delete_binding`: 1 durable_state; `exec`: 1 durable_state; `gh_reset`: 2 durable_state; `put_binding`: 1 durable_state; `set_cursor`: 1 durable_state; `set_installation`: 1 durable_state; `set_last_event`: 1 durable_state; `set_last_sync`: 1 durable_state; `set_problem`: 1 durable_state | none |
 | `mock.rs` | `start_with_ledger`: 1 network | none |

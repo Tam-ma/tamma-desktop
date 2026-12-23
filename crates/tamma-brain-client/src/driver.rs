@@ -52,7 +52,7 @@ use crate::triage::{
 };
 
 mod engine8;
-use engine8::Engine8;
+use engine8::{append_to_brief, Engine8};
 
 /// Everything an executor may read while running one step. Borrowed: it cannot outlive the
 /// step, so directive content cannot be retained by an executor through this view.
@@ -2048,7 +2048,7 @@ impl RemoteRunDriver {
             }
 
             if let Some(format) = engine8.reply_format(&directive) {
-                directive.compiled_brief.push_str(&format);
+                append_to_brief(&mut directive, &format);
             }
 
             let main_end = calls.len() - raw_after_calls;
@@ -3010,13 +3010,6 @@ impl RemoteRunDriver {
             }
             (None, None) => None,
         };
-        // Engine 8: a gate that binds a hash shows the saved output that locked it, which is
-        // exactly what was hashed; the evidence is checked against `binds.sha256` below.
-        if wait.evidence_stage_id.is_none() {
-            if let Some(crate::protocol::WaitBinds::Structured { name, .. }) = &wait.binds {
-                wait.evidence_stage_id = self.exec.hash_lock(run_id, name);
-            }
-        }
         let evidence = self.exec.wait_plan_evidence(run_id, &wait);
         let pending = PendingHuman::from_directive(run_id, wait)
             .with_local_note(note.as_deref())
