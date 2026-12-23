@@ -140,6 +140,37 @@ fn assert_v2_start(body: &Value, names: &[&str]) {
         body["capabilities"] == serde_json::to_value(START_CAPABILITIES).unwrap(),
         "the start does not declare every capability"
     );
+    // What both engines take (Lite parses with `deny_unknown_fields`; the cell checks lengths):
+    // at most 64 names of at most 32 characters, and only the five context fields.
+    let caps = body["capabilities"].as_array().expect("a capability list");
+    assert!(caps.len() <= 64, "more than 64 capabilities");
+    assert!(
+        caps.iter().all(|c| c
+            .as_str()
+            .is_some_and(|c| !c.is_empty() && c.chars().count() <= 32)),
+        "a capability name is empty or longer than 32 characters"
+    );
+    let fields = body["run_context"]
+        .as_object()
+        .expect("the start has a run_context");
+    assert!(
+        fields.keys().all(|k| matches!(
+            k.as_str(),
+            "device_id" | "thread_id" | "project_id" | "request_id" | "origin"
+        )),
+        "the run context has a field Lite refuses"
+    );
+    assert!(
+        fields["device_id"].is_string() && fields["thread_id"].is_string(),
+        "the run context lacks device_id or thread_id"
+    );
+    assert!(
+        matches!(
+            fields["origin"].as_str(),
+            Some("chat" | "issue" | "connector")
+        ),
+        "the run context's origin is not chat, issue or connector"
+    );
     let ctx: RunContext =
         serde_json::from_value(body["run_context"].clone()).expect("the start has a run_context");
     assert!(ctx.is_bounded(), "the run context is not bounded");
