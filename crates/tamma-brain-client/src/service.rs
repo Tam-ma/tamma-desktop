@@ -1868,6 +1868,7 @@ impl BrainService {
                 return Err(e);
             }
         };
+        exec.resuming(run_id);
         // The open list carries no locked plan: an approval shown again from it cannot be
         // checked against one, so it can only be declined. A wait the cell gave again itself
         // (`respond {resume_state}`) is whole, and is checked as it was the first time.

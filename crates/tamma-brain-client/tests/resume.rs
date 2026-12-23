@@ -29,9 +29,15 @@ const SEAT: &str = "h.e30.s";
 struct Counting {
     ran: AtomicUsize,
     stop_first: usize,
+    /// How often a resume told it the run goes on with it.
+    resumed: AtomicUsize,
 }
 
 impl ExactCallExecutor for Counting {
+    fn resuming(&self, _run_id: &str) {
+        self.resumed.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
         let n = self.ran.fetch_add(1, Ordering::SeqCst);
         if n < self.stop_first {
@@ -366,22 +372,34 @@ async fn a_cell_that_cannot_be_asked_at_the_restart_leaves_the_run_to_try_again(
         (401, ErrorCode::Unauthorized),
     ] {
         mock.inject("/v1/workflows/active", status_code, code);
+        let tried = Arc::new(Counting::default());
         assert_eq!(
-            svc.resume_run(&run, Arc::new(Counting::default()))
-                .await
-                .unwrap(),
+            svc.resume_run(&run, tried.clone()).await.unwrap(),
             ResumeOutcome::Retry,
             "{status_code}"
         );
         assert_eq!(status(&svc, &run)["status"], "interrupted");
+        // A try that does not go on finds nothing of the run's work.
+        assert_eq!(tried.resumed.load(Ordering::SeqCst), 0, "{status_code}");
     }
     assert_eq!(mock.resumes(&run), 0);
+    // Two tries at once: only the one that drives the run is told it goes on.
+    let (a, b) = (Arc::new(Counting::default()), Arc::new(Counting::default()));
+    let (ra, rb) = tokio::join!(
+        svc.resume_run(&run, a.clone()),
+        svc.resume_run(&run, b.clone())
+    );
+    let mut outcomes = [ra.unwrap(), rb.unwrap()];
+    outcomes.sort_by_key(|o| format!("{o:?}"));
     assert_eq!(
-        svc.resume_run(&run, Arc::new(Counting::default()))
-            .await
-            .unwrap(),
-        ResumeOutcome::Resumed,
+        outcomes,
+        [ResumeOutcome::AlreadyDriven, ResumeOutcome::Resumed],
         "the next try goes on"
+    );
+    assert_eq!(
+        a.resumed.load(Ordering::SeqCst) + b.resumed.load(Ordering::SeqCst),
+        1,
+        "told once"
     );
     until("the question again", || !pending(&svc, &run).is_empty()).await;
     assert_eq!(mock.count("/v1/workflows/start"), 1);

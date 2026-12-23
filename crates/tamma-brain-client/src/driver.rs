@@ -322,6 +322,12 @@ pub enum SeatReviewOutcome {
 pub trait ExactCallExecutor: Send + Sync + 'static {
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome;
 
+    /// A run Tamma's stop left goes on with this executor: called once, by
+    /// [`crate::BrainService::resume_run`] after it took the run (no other resume drives it)
+    /// and the cell gave where it is, before the run's first step. A try that does not go on
+    /// never calls it, so what it finds of the run's work is found once.
+    fn resuming(&self, _run_id: &str) {}
+
     /// Executes one seat of an Engine 10 multi-seat review step (`StepDirective.seats`) with
     /// strict cross-provider author exclusion: no seat may use a provider that produced the
     /// work in this run; a seat that cannot be filled that way returns

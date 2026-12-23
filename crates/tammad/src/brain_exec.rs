@@ -2706,6 +2706,11 @@ fn resolve_tracker_matrix_id(action: &str) -> Option<&'static str> {
 }
 
 impl ExactCallExecutor for DaemonExecutor {
+    /// What its delivery had reached: the change, its checks and approvals, its authors.
+    fn resuming(&self, run_id: &str) {
+        self.restore_delivery(run_id);
+    }
+
     /// Under the Brain's `done_checks_failed` question (it follows a delivery whose done
     /// checks failed), what failed. No other question gets a note.
     fn wait_note(
@@ -5042,8 +5047,6 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             Some(workflow.clone()),
             self.agent_pids.clone(),
         );
-        // What its delivery had reached: the change, its checks and approvals, its authors.
-        exec.restore_delivery(run_id);
         let exec = Arc::new(exec);
         let outcome = self
             .runtime
