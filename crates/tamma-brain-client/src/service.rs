@@ -56,6 +56,11 @@ pub const BORROWED_SEAT_ENV: &str = "TAMMA_BORROWED_SEAT";
 /// Mode names reported by `brain.status`.
 pub const MODE_FREE: &str = "free_basic_local";
 pub const MODE_PAID: &str = "paid_tamma_ai";
+/// Escalation code of a run the cell refused to go on with whose history it lost (engine 20
+/// `history_incomplete`): nothing tells how it ended, so it is neither redone nor skipped.
+pub const HISTORY_INCOMPLETE: &str = "history_incomplete";
+const HISTORY_INCOMPLETE_MESSAGE: &str = "Tamma AI no longer has this work's whole history, so \
+Tamma cannot tell where it stopped. Nothing was done again or skipped. Tell Tamma how to go on.";
 
 /// Brain client settings.
 #[derive(Debug, Clone)]
@@ -1852,6 +1857,20 @@ impl BrainService {
                 failed?;
                 return Ok(ResumeOutcome::NotResumable);
             }
+            // Neither redone nor skipped: the person is asked how it goes on.
+            Ok(Pick::CannotTell) => {
+                let asked = self.store.update_run(
+                    run_id,
+                    &RunUpdate {
+                        status: Some(status::ESCALATED),
+                        escalation: Some((HISTORY_INCOMPLETE, HISTORY_INCOMPLETE_MESSAGE)),
+                        ..Default::default()
+                    },
+                );
+                release();
+                asked?;
+                return Ok(ResumeOutcome::NotResumable);
+            }
             Ok(Pick::Later) => {
                 release();
                 return Ok(ResumeOutcome::Retry);
@@ -1980,8 +1999,11 @@ impl BrainService {
             // ending (an expired wait or run) decide.
             Some(None) => match self.resume_at_step(&client, token.clone()).await? {
                 Pick::Not => match self.ended_on_cell(&client, &token).await {
-                    Ok(Some(halt)) => Ok(Pick::Go(token, Box::new(Decision::Halt(halt)), false)),
-                    Ok(None) => Ok(Pick::Not),
+                    Ok(OnCell::Ended(halt)) => {
+                        Ok(Pick::Go(token, Box::new(Decision::Halt(halt)), false))
+                    }
+                    Ok(OnCell::NotEnded) => Ok(Pick::Not),
+                    Ok(OnCell::CannotTell) => Ok(Pick::CannotTell),
                     Err(()) => Ok(Pick::Later),
                 },
                 picked => Ok(picked),
@@ -2035,11 +2057,7 @@ impl BrainService {
 
     /// How the cell ended a run that it no longer lists, from its events: only an ending the
     /// cell itself makes (an expired wait or run) is followed here.
-    async fn ended_on_cell(
-        &self,
-        client: &RemoteWorkflowBrain,
-        token: &str,
-    ) -> Result<Option<HaltReason>, ()> {
+    async fn ended_on_cell(&self, client: &RemoteWorkflowBrain, token: &str) -> Result<OnCell, ()> {
         let page = match client
             .run_events(&RunEventsRequest {
                 run_token: token.to_owned(),
@@ -2055,7 +2073,7 @@ impl BrainService {
                     Some(ErrorCode::UnknownInstance | ErrorCode::NotFound)
                 ) =>
             {
-                return Ok(None)
+                return Ok(OnCell::NotEnded)
             }
             Err(_) => return Err(()),
         };
@@ -2065,7 +2083,12 @@ impl BrainService {
             .rev()
             .find(|e| e.kind == crate::protocol::event_kind::RUN_FINISHED)
         else {
-            return Ok(None);
+            // What is missing may be how it ended: never read as "not ended".
+            return Ok(if page.history_incomplete {
+                OnCell::CannotTell
+            } else {
+                OnCell::NotEnded
+            });
         };
         let (code, message) = match finished.outcome.as_deref() {
             Some("wait_expired") => (
@@ -2073,9 +2096,9 @@ impl BrainService {
                 "Nobody answered before the wait expired.",
             ),
             Some("run_expired") => (HaltCode::RunExpired, "The run ran past its time limit."),
-            _ => return Ok(None),
+            _ => return Ok(OnCell::NotEnded),
         };
-        Ok(Some(HaltReason {
+        Ok(OnCell::Ended(HaltReason {
             code,
             message: message.into(),
         }))
@@ -2520,6 +2543,19 @@ enum Pick {
     Later,
     /// Its kept `for_each` lists cannot be read: the run cannot go on.
     Unreadable,
+    /// The cell refused the run and lost the history that would say how it ended.
+    CannotTell,
+}
+
+/// How a run the cell refused to go on with stands there, from its events.
+enum OnCell {
+    /// It ended for this reason (an expired wait or run): it ends here the same way.
+    Ended(HaltReason),
+    /// Its whole history says no such ending: a fresh run continues the work.
+    NotEnded,
+    /// Its history is incomplete and shows no ending: nothing tells whether finished steps
+    /// would be repeated or skipped.
+    CannotTell,
 }
 
 /// Sends the cell the pending cancel of `run_id` with the run's newest token (a cancel is

@@ -2563,6 +2563,10 @@ pub struct RunEventsResponse {
     pub run_id: String,
     pub workflow_version: String,
     pub events: Vec<RunEvent>,
+    /// The cell no longer has the run's whole history (engine 20): what is missing may be how
+    /// it ended. Absent: the history is whole.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_incomplete: bool,
 }
 
 /// Live state reported for an in-flight child sub-workflow.

@@ -127,6 +127,8 @@ struct RunState {
     /// Who may answer the open wait, saved with it as the cell saves it, and its options.
     wait_rule: (AnswerRule, Vec<WaitOption>),
     events: Vec<Value>,
+    /// The cell lost the run's history: its events read back empty, marked incomplete.
+    history_incomplete: bool,
     /// Parent only: the human scenario its children run.
     child_human: u8,
     /// `coding-child.v1`: the fan-out is one `desktop-coding` child with these labels.
@@ -730,6 +732,18 @@ impl MockBrain {
 
     /// `run_id` runs past its time limit now: the cell ends it (`run.finished` with outcome
     /// `run_expired`) and lists it no more.
+    /// Ends `run_id` as [`Self::expire_run`] does, and loses its history: its events read back
+    /// empty with `history_incomplete`, so nothing says how it ended.
+    pub fn expire_run_losing_history(&self, run_id: &str) {
+        self.expire_run(run_id);
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(r) = s.runs.get_mut(run_id) {
+                r.events.clear();
+                r.history_incomplete = true;
+            }
+        }
+    }
+
     pub fn expire_run(&self, run_id: &str) {
         if let Ok(mut s) = self.state.lock() {
             if let Some(r) = s.runs.get_mut(run_id) {
@@ -2712,11 +2726,12 @@ fn run_events(st: &mut State, body: &Value) -> (u16, Value) {
         .filter(|e| e["seq"].as_u64().is_some_and(|s| s > after))
         .cloned()
         .collect();
-    (
-        200,
-        json!({"protocol_version": PROTOCOL_VERSION, "run_id": run_id,
-               "workflow_version": "3", "events": events}),
-    )
+    let mut page = json!({"protocol_version": PROTOCOL_VERSION, "run_id": run_id,
+                          "workflow_version": "3", "events": events});
+    if r.history_incomplete {
+        page["history_incomplete"] = json!(true);
+    }
+    (200, page)
 }
 
 // ---------------------------------------------------------------------------------------------

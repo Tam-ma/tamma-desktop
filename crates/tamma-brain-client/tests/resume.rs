@@ -948,3 +948,31 @@ async fn a_cancelled_run_with_unreadable_lists_stays_cancelled() {
     assert_ne!(row["last_error_code"], "BRAIN.LOCAL_STATE", "{row}");
     svc.shutdown(Duration::from_secs(1)).await;
 }
+
+/// A run the cell refused to go on with, whose history the cell lost (engine 20
+/// `history_incomplete`, no ending in what is left): nothing says how it ended, so it is
+/// neither done again by a fresh run nor ended; the person is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_whose_history_the_cell_lost_is_not_redone_but_escalated() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = stopped_at_question(dir.path(), &mock).await;
+    mock.expire_run_losing_history(&run);
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    let exec = Arc::new(Counting::default());
+    assert_eq!(
+        svc.resume_run(&run, exec.clone()).await.unwrap(),
+        ResumeOutcome::NotResumable
+    );
+    let row = status(&svc, &run);
+    assert_eq!(row["status"], "escalated", "{row}");
+    assert_eq!(
+        row["escalation_code"],
+        tamma_brain_client::service::HISTORY_INCOMPLETE,
+        "{row}"
+    );
+    assert_eq!(exec.resumed.load(Ordering::SeqCst), 0, "it does not go on");
+    assert_eq!(exec.ran.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.count("/v1/workflows/start"), 1, "no fresh run");
+    svc.shutdown(Duration::from_secs(1)).await;
+}
