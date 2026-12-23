@@ -14121,6 +14121,10 @@ fn the_next_green_attempt_is_told_why_its_reason_was_refused() {
             .map_or(revision, |end| &revision[..end]);
         assert!(revision.contains(REFUSED_WHY), "{revision}");
         assert!(!revision.contains("without a stated reason"), "{revision}");
+        assert!(
+            revision.contains(coding::RED_CHANGE_REFUSED_NOTE),
+            "{revision}"
+        );
     }
 }
 
@@ -14294,6 +14298,124 @@ fn the_same_criterion_backed_change_offered_again_goes_to_red_review_then_to_the
         EDITED_ICS,
         "the approved change stands"
     );
+}
+
+/// The shepherd's rule: only a criterion-backed repeat reaches the person's card. Green's first
+/// offer adds an assertion to an existing test with no reason and is refused and restored; the
+/// same edit comes back with a reason that cites nothing ("tidier"). The review refuses it, and
+/// green goes again as after any refused review: no card offering approval without a review.
+#[test]
+fn a_repeated_change_whose_reason_cites_nothing_goes_back_to_green_with_no_card() {
+    const OLD_ICS: &str = "test('ics_title', () => {\n  assert.equal(ics(), 'a;b');\n});\n";
+    const ADDED_ICS: &str =
+        "test('ics_title', () => {\n  assert.equal(ics(), 'a;b');\n  assert.ok(ics().length > 0);\n});\n";
+    const NEW_RED: &str = "test('ac5_escape', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... FAILED\nfailures:\nac5_escape\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    let f = fx();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "add existing ics test"],
+    );
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Added an assertion.", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/ics.test.js", ADDED_ICS)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "document": "Added an assertion.",
+            "red_change_reason": "tidier",
+            "checks": ok_checks_coding(coding::GREEN)
+        }),
+        &[("tests/ics.test.js", ADDED_ICS)],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::RED_REVIEW,
+        json!({"status": "succeeded", "review_approved": false, "document": "Rejected.", "checks": ok_checks_coding(coding::RED_REVIEW)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Fixed the code.", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/ics.test.js", OLD_ICS)],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    for _ in 0..5 {
+        f.runner.push(0, PASS_OUT); // three greens, refactor, verify
+    }
+
+    let mut spec = coding_spec(&f);
+    spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.".into();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let calls = f.agent.calls();
+    let after_red: Vec<&str> = calls
+        .iter()
+        .map(|c| c.stage.as_str())
+        .skip_while(|s| *s != coding::GREEN)
+        .take(4)
+        .collect();
+    assert_eq!(
+        after_red,
+        [
+            coding::GREEN,
+            coding::GREEN,
+            coding::RED_REVIEW,
+            coding::GREEN
+        ],
+        "{:?}",
+        get(&wf, &id)
+    );
+    let greens: Vec<&str> = calls
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.as_str())
+        .collect();
+    assert!(
+        greens[1].contains(coding::RED_CHANGE_UNREASONED_NOTE),
+        "the first offer came with no reason: {}",
+        greens[1]
+    );
+    assert!(
+        !greens[1].contains(coding::RED_CHANGE_REFUSED_NOTE),
+        "{}",
+        greens[1]
+    );
+    assert!(
+        !thread_notes(&f.h)
+            .iter()
+            .any(|n| n.contains("approve the change to the tests")),
+        "no card offering approval"
+    );
+    let r = get(&wf, &id);
+    assert_ne!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
 }
 
 /// The supervisor's rule: a weakened test is refused though its reason cites the criterion

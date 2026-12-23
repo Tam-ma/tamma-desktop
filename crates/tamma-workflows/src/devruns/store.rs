@@ -649,16 +649,17 @@ pub struct Facts {
     /// decision on the edit says it, so nobody is asked to approve what cannot be approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub red_edit_refusal: Option<String>,
-    /// The keys ([`super::tracked_guard::tracked_change_key`]) of changes to existing tracked
-    /// tests Tamma's check refused and restored on this run. The same change offered again,
-    /// citing a known criterion and naming its tests, goes to review, never a second restore.
+    /// The key ([`super::tracked_guard::tracked_change_key`]) of each change to existing
+    /// tracked tests Tamma's check refused and restored on this run, once per restore. The same
+    /// change restored as often as the flow allows and offered again, citing a known criterion
+    /// and naming its tests, goes to review, never to another restore.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_tracked_edits: Vec<String>,
-    /// The last green or session attempt offered again a change Tamma's check refused and
-    /// restored once (see `refused_tracked_edits`): the reason it came with, for `red_review`'s
-    /// narrow rule, and so a review that refuses it goes to the person.
+    /// The last green or session attempt offered again such a change with such a reason (see
+    /// `refused_tracked_edits`): for `red_review`'s narrow rule, and so a review that refuses it
+    /// goes to the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repeated_tracked_reason: Option<String>,
+    pub repeated_tracked: Option<super::tracked_guard::RepeatedChange>,
     /// What the last green or session attempt's edit of the red tests changed, in words, for
     /// the decision on it (see [`RedEditChanges`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]

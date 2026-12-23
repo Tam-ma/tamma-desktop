@@ -82,9 +82,15 @@ impl BrainDev {
 ///
 /// Both types are in this build: every field and enum variant of `tamma_workflows`'
 /// `StepReceipt` has a field or variant of the same name and type in the Brain client's, except
-/// `turn_stopped` and the coding receipt's `already_passing`, which are cleared first (neither is
-/// serialized when cleared), so the conversion cannot fail. `every_receipt_field_fits_the_cell`
-/// fills every field to keep it so.
+/// `turn_stopped` and the coding receipt's `already_passing`, `head_red_tests_sha256`,
+/// `red_change_refused` and `red_review_floor`, which are cleared first (none is serialized
+/// when cleared), so the conversion cannot fail. `every_receipt_field_fits_the_cell` fills every
+/// field to keep it so.
+///
+/// So a Brain run's coding gets only half of the red-edit card work: the cell never learns why
+/// Tamma's check refused a reason, nor that the review refused a repeated criterion-backed
+/// change, so the person's card for that change opens in local runs only. A signal for it is
+/// the cell's to add (tamma#868), as a closed value: free text never goes over the wire.
 pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
     // Whether the turn was stopped is the local policy's business, not the cell's; the names of
     // the new tests that already pass are the project's, and stay on this computer.

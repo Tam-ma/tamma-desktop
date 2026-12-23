@@ -128,6 +128,45 @@ pub fn is_red_edit_decision(reason: Option<&str>) -> bool {
     reason == Some(RED_TESTS_EDITED)
 }
 
+/// The choices a [`RED_TESTS_EDITED`] card offers: restoring the tests and stopping always,
+/// approving the change only when Tamma's own check passed it. Its options and its sentence
+/// come from here, so the words never offer a choice the card does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RedEditChoices {
+    pub approve: bool,
+}
+
+const RED_EDIT_RESTORE: &str = "Restore the tests and try again";
+const RED_EDIT_APPROVE: &str = "Approve the change to the tests";
+const RED_EDIT_STOP: &str = "Stop the run";
+
+impl RedEditChoices {
+    /// What a card with `options` offers.
+    pub fn of(options: &[WaitChoice]) -> Self {
+        Self {
+            approve: options.iter().any(|o| o.id == CHOICE_APPROVE_RED_EDIT),
+        }
+    }
+
+    pub fn options(self) -> Vec<WaitChoice> {
+        let mut options = vec![WaitChoice::new(CHOICE_RESTORE_RED_TESTS, RED_EDIT_RESTORE)];
+        if self.approve {
+            options.push(WaitChoice::new(CHOICE_APPROVE_RED_EDIT, RED_EDIT_APPROVE));
+        }
+        options.push(WaitChoice::new(CHOICE_ABORT, RED_EDIT_STOP));
+        options
+    }
+
+    /// The choices in words.
+    pub fn sentence(self) -> &'static str {
+        if self.approve {
+            "You can restore the tests and try again, approve the change to the tests, or stop the run."
+        } else {
+            "You can restore the tests and try again, or stop the run."
+        }
+    }
+}
+
 /// How a decision on edited red tests was resolved, for the `RED.EDIT.RESOLVED` event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedEditResolution {
@@ -763,17 +802,16 @@ pub const RED_TESTS_EDITED_NOTE: &str = "The red tests were edited without a sta
 /// How the note starts when Tamma's own check refused the `red_change_reason` an attempt gave:
 /// the refusal follows, so the next attempt knows what a reason must meet.
 pub const RED_CHANGE_REFUSED_NOTE: &str = "Tamma's own check refused the `red_change_reason` given for changing the tests, so the change and its reason were dropped. A reason given again must meet this:";
+/// How the note starts when Tamma's own check refused a change to the tests that came with no
+/// `red_change_reason`: the refusal follows.
+pub const RED_CHANGE_UNREASONED_NOTE: &str = "Tamma's own check refused the change to the tests, which came with no `red_change_reason`, so the change was dropped. A change to them must meet this:";
 
-/// The note for an attempt whose edit of the red tests stands without a reason: the refusal of
-/// the reason it gave, when Tamma's check refused one, else that it gave none.
+/// The note for an attempt whose edit of the red tests stands without a reason: why Tamma's
+/// check refused it (the driver's note, [`RED_CHANGE_REFUSED_NOTE`] or
+/// [`RED_CHANGE_UNREASONED_NOTE`] and the refusal), when it refused it, else that it gave none.
 fn red_edit_note(c: &CodingReceipt) -> String {
-    match c
-        .red_change_refused
-        .as_deref()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-    {
-        Some(why) => truncate(&format!("{RED_CHANGE_REFUSED_NOTE} {why}"), MAX_NOTES_CHARS),
+    match c.red_change_refused.as_deref() {
+        Some(note) => truncate(note, MAX_NOTES_CHARS),
         None => RED_TESTS_EDITED_NOTE.to_owned(),
     }
 }
@@ -2781,11 +2819,7 @@ impl State {
             kind: "escalation".into(),
             reason_code: RED_TESTS_EDITED.into(),
             question: truncate(&question, 4_000),
-            options: vec![
-                WaitChoice::new(CHOICE_RESTORE_RED_TESTS, "Restore the tests and try again"),
-                WaitChoice::new(CHOICE_APPROVE_RED_EDIT, "Approve the change to the tests"),
-                WaitChoice::new(CHOICE_ABORT, "Stop the run"),
-            ],
+            options: RedEditChoices { approve: true }.options(),
             questions: Vec::new(),
             action_key: None,
             assumed: false,
@@ -2849,10 +2883,10 @@ impl State {
     /// came with one does; accepted, the run is held to it, rejected, green goes again. A
     /// reason-less approval, a typo or an empty answer asks again.
     fn apply_red_edit_decision(mut self, choice: &str, answer: Option<&str>) -> State {
-        let by = self
-            .review_answer_by
-            .take()
-            .unwrap_or_else(|| BY_PERSON.into());
+        let answered_by = self.review_answer_by.take();
+        // Only an answer the driver marked as the person's own accepts a refused change.
+        let by_the_person = answered_by.as_deref() == Some(BY_PERSON);
+        let by = answered_by.unwrap_or_else(|| BY_PERSON.into());
         let text = answer
             .map(str::trim)
             .filter(|a| !a.is_empty())
@@ -2904,7 +2938,7 @@ impl State {
                 // approval accepts it, never a second review that could refuse it again. Any
                 // other hash, or an approval that is not the person's, takes the usual way.
                 let floor = self.red_review_floor_sha256.take();
-                if by == BY_PERSON && floor.as_deref() == Some(sha.as_str()) {
+                if by_the_person && floor.as_deref() == Some(sha.as_str()) {
                     self.unreasoned_red_tests_sha256 = None;
                     self.attempts.insert(GREEN.into(), 0);
                     self.failures.remove(GREEN);
@@ -6199,7 +6233,8 @@ mod tests {
 
     /// The shepherd's rule: the review refused a change Tamma had restored once, so the card
     /// went to the person. The person's own approval of exactly that change accepts it with no
-    /// second review; an approval of another hash, or one that is not the person's, does not.
+    /// second review; an approval the driver did not mark as the person's, or the
+    /// Orchestrator's, does not.
     #[test]
     fn the_person_approving_a_change_the_review_refused_after_a_restore_accepts_it() {
         let floor_card = || {
@@ -6230,17 +6265,11 @@ mod tests {
         assert_eq!(ok.approved_red_changes.len(), 1);
         assert_eq!(ok.approved_red_changes[0].sha256, SHA2);
         assert!(ok.pending.is_none() && ok.proposed_red_tests_sha256.is_none());
-        // Another hash on the card: the approval does not apply, the edit goes to review.
-        let mut other = floor_card();
-        other.unreasoned_red_tests_sha256 = Some(SHA3.into());
-        let o = decide(
-            &other,
-            BY_PERSON,
-            CHOICE_APPROVE_RED_EDIT,
-            Some("AC-7 asks for it."),
-        );
-        assert_eq!(o.stage, RED_REVIEW);
-        assert!(o.approved_red_changes.is_empty());
+        // An approval nobody marked as the person's does not accept it: the edit goes to review.
+        let unmarked =
+            floor_card().apply_human(Some(CHOICE_APPROVE_RED_EDIT), Some("AC-7 asks for it."), 0);
+        assert_eq!(unmarked.stage, RED_REVIEW);
+        assert!(unmarked.approved_red_changes.is_empty());
         // The Orchestrator may not approve it at all, and an approval it forced would not count.
         assert!(card
             .orchestrator_may_decide_red_edit(CHOICE_APPROVE_RED_EDIT, Some("right"))

@@ -6201,9 +6201,11 @@ impl Workflows {
                     Option<String>,
                 )> = None;
                 if stage == coding::GREEN {
-                    // Only this attempt's refusal stands.
+                    // Only this attempt's refusal stands, and only Tamma gives one.
                     facts.red_edit_refusal = None;
-                    facts.repeated_tracked_reason = None;
+                    facts.repeated_tracked = None;
+                    c.red_change_refused = None;
+                    c.red_review_floor = None;
                     let held = facts
                         .held_red_sha256
                         .clone()
@@ -6274,8 +6276,7 @@ impl Workflows {
                                 &corpus,
                             ) {
                                 Ok(validated) => {
-                                    facts.repeated_tracked_reason =
-                                        human_reason.clone().filter(|_| validated.repeated);
+                                    facts.repeated_tracked.clone_from(&validated.repeated);
                                     facts
                                         .changed_tracked_test_files
                                         .clone_from(&validated.changed_files);
@@ -6325,11 +6326,9 @@ impl Workflows {
                                     note: refusal,
                                     change,
                                 }) => {
-                                    if !facts.refused_tracked_edits.contains(&change) {
-                                        facts.refused_tracked_edits.push(change);
-                                    }
+                                    facts.refused_tracked_edits.push(change);
                                     tracked_refused = true;
-                                    refuse_red_change(c, facts, &refusal);
+                                    refuse_red_change(c, facts, &refusal, human_reason.is_some());
                                     facts.proposed_red_tests_sha256 = None;
                                     facts.proposed_red_change_reason = None;
                                     facts.changed_tracked_test_files.clear();
@@ -6402,7 +6401,7 @@ impl Workflows {
                                     "Refused guarded test change: the guarded-test diff ({} bytes) exceeds the {MAX_DIFF}-byte review limit and cannot be reviewed without truncation.\nKeep test changes concise and focused; restoring guarded tests.",
                                     diff.len()
                                 );
-                                refuse_red_change(c, facts, &refusal);
+                                refuse_red_change(c, facts, &refusal, human_reason.is_some());
                                 facts.notes = Some(match facts.notes.take() {
                                     Some(n) if !n.trim().is_empty() => format!("{n}\n\n{refusal}"),
                                     _ => refusal,
@@ -6506,7 +6505,9 @@ impl Workflows {
                                 facts.cached_test_run = None;
                                 facts.cached_lint_run = None;
                                 let c = receipt.coding.get_or_insert_with(Default::default);
-                                refuse_red_change(c, facts, &refusal);
+                                // The base run checks only a change the guard passed, and the
+                                // guard passes none without a reason.
+                                refuse_red_change(c, facts, &refusal, true);
                                 facts.proposed_red_tests_sha256 = None;
                                 facts.proposed_red_change_reason = None;
                                 facts.changed_tracked_test_files.clear();
@@ -6816,6 +6817,10 @@ impl Workflows {
                 }
             }
             coding::RED_REVIEW => {
+                // Only Tamma opens the person's card on a refused repeated change.
+                if let Some(c) = receipt.coding.as_mut() {
+                    c.red_review_floor = None;
+                }
                 if receipt.review_approved == Some(true)
                     && !facts.changed_tracked_assertions.is_empty()
                 {
@@ -6824,7 +6829,7 @@ impl Workflows {
                         &facts.changed_tracked_assertions,
                         assertion_decisions,
                         &corpus,
-                        facts.repeated_tracked_reason.as_deref(),
+                        facts.repeated_tracked.as_ref(),
                     ) {
                         receipt.review_approved = Some(false);
                         facts.notes = Some(match facts.notes.take() {
@@ -6840,10 +6845,9 @@ impl Workflows {
                 // The review refused a change Tamma restored once already: the person decides,
                 // with the criteria and tests named, and may approve it.
                 if receipt.review_approved == Some(false) && receipt.status != Status::Failed {
-                    if let Some(reason) = facts.repeated_tracked_reason.as_deref() {
-                        let corpus = self.requirements_corpus(run_id, work);
+                    if let Some(repeated) = facts.repeated_tracked.as_ref() {
                         let floor = red_review_floor_text(
-                            &tracked_guard::cited_criteria(reason, &corpus),
+                            &repeated.criteria,
                             &facts.changed_tracked_assertions,
                         );
                         receipt
@@ -7376,9 +7380,11 @@ impl Workflows {
         };
         let c = receipt.coding.get_or_insert_with(Default::default);
         c.head_red_tests_sha256 = head_sha;
-        // Only this attempt's refusal stands.
+        // Only this attempt's refusal stands, and only Tamma gives one.
         facts.red_edit_refusal = None;
-        facts.repeated_tracked_reason = None;
+        facts.repeated_tracked = None;
+        c.red_change_refused = None;
+        c.red_review_floor = None;
         let held = facts
             .held_red_sha256
             .as_deref()
@@ -7418,8 +7424,7 @@ impl Workflows {
                 &corpus,
             ) {
                 Ok(validated) => {
-                    facts.repeated_tracked_reason =
-                        human_reason.clone().filter(|_| validated.repeated);
+                    facts.repeated_tracked.clone_from(&validated.repeated);
                     facts
                         .changed_tracked_test_files
                         .clone_from(&validated.changed_files);
@@ -7454,11 +7459,9 @@ impl Workflows {
                     note: refusal,
                     change,
                 }) => {
-                    if !facts.refused_tracked_edits.contains(&change) {
-                        facts.refused_tracked_edits.push(change);
-                    }
+                    facts.refused_tracked_edits.push(change);
                     tracked_refused = true;
-                    refuse_red_change(c, facts, &refusal);
+                    refuse_red_change(c, facts, &refusal, human_reason.is_some());
                     facts.proposed_red_tests_sha256 = None;
                     facts.proposed_red_change_reason = None;
                     facts.changed_tracked_test_files.clear();
@@ -7524,7 +7527,7 @@ impl Workflows {
                         "Refused guarded test change: the guarded-test diff ({} bytes) exceeds the {MAX_DIFF}-byte review limit and cannot be reviewed without truncation.\nKeep test changes concise and focused; restoring guarded tests.",
                         diff.len()
                     );
-                    refuse_red_change(c, facts, &refusal);
+                    refuse_red_change(c, facts, &refusal, human_reason.is_some());
                     facts.notes = Some(match facts.notes.take() {
                         Some(n) if !n.trim().is_empty() => format!("{n}\n\n{refusal}"),
                         _ => refusal,
@@ -7599,7 +7602,9 @@ impl Workflows {
                     facts.cached_test_run = None;
                     facts.cached_lint_run = None;
                     let c = receipt.coding.get_or_insert_with(Default::default);
-                    refuse_red_change(c, facts, &refusal);
+                    // The base run checks only a change the guard passed, and the guard passes
+                    // none without a reason.
+                    refuse_red_change(c, facts, &refusal, true);
                     facts.proposed_red_tests_sha256 = None;
                     facts.proposed_red_change_reason = None;
                     facts.changed_tracked_test_files.clear();
@@ -8093,7 +8098,7 @@ impl Workflows {
                             .and_then(|s| s.unreasoned_red_tests_sha256)
                             .is_some_and(|sha| data.facts.red_edit_approvable.as_deref() == Some(sha.as_str()))
                     {
-                        w.options.retain(|o| o.id != coding::CHOICE_APPROVE_RED_EDIT);
+                        w.options = coding::RedEditChoices { approve: false }.options();
                         w.question = format!(
                             "{} {}",
                             w.question,
@@ -8112,7 +8117,11 @@ impl Workflows {
                             w.question = format!("{} {}", w.question, changes.text);
                         }
                         // The choices in words come from the card's own list, after the filter.
-                        w.question = format!("{} {}", w.question, choices_sentence(&w.options));
+                        w.question = format!(
+                            "{} {}",
+                            w.question,
+                            coding::RedEditChoices::of(&w.options).sentence()
+                        );
                     }
                     // What Tamma itself saw of the tests, so the card never says more than it saw.
                     if handoff && fresh && kind == Kind::Coding {
@@ -8139,18 +8148,18 @@ impl Workflows {
                     row.phase = phase::HUMAN.into();
                     row.waiting_for = if handoff { "debug".into() } else { "human".into() };
                     let (wait_id, reason, questions) = (w.wait_id.clone(), w.reason_code.clone(), w.questions.len());
+                    let red_edit_choices = coding::RedEditChoices::of(&w.options);
                     row.wait = Some(w);
                     // Its work run's stage now waits on the person (or, for a hand-off, not).
                     resync = fresh || recovered;
                     if fresh {
-                        let red_edit = row
-                            .wait
-                            .as_ref()
-                            .map(|w| red_edit_note(&w.options, data.facts.red_edit_refusal.as_deref()))
-                            .unwrap_or_default();
+                        let red_edit;
                         let note = match reason.as_deref() {
                             Some(coding::NEEDS_DEBUG) => "The change did not get through its attempts. Tamma is handing it to debugging; the card says what failed and what the tests showed.",
-                            Some(coding::RED_TESTS_EDITED) => red_edit.as_str(),
+                            Some(coding::RED_TESTS_EDITED) => {
+                                red_edit = red_edit_note(red_edit_choices, data.facts.red_edit_refusal.as_deref());
+                                red_edit.as_str()
+                            }
                             r if coding::is_review_decision(r) => "The self-review keeps finding problems the fixes have not settled. The card lists the findings and the ways on.",
                             Some(debug::REPEATING) => "Tamma got the same result again and again, so it stopped instead of trying again the same way. Tell it what to change, or stop.",
                             Some(missing_tool::MISSING_TOOL) => "A step needs a program Tamma could not install. The card says which and why: skip the checks that need it, use an alternative, or stop.",
@@ -9891,33 +9900,6 @@ fn existing_test_conflict_note(broken_existing: &[String], red_files: &[String])
     )
 }
 
-/// The choices a card offers, in words, from its own list: the text never offers a choice the
-/// card does not have.
-fn choices_sentence(options: &[crate::requirements::WaitChoice]) -> String {
-    let labels: Vec<String> = options
-        .iter()
-        .map(|o| {
-            let label = o.label.trim();
-            let label = if label.is_empty() {
-                o.id.as_str()
-            } else {
-                label
-            };
-            let mut chars = label.chars();
-            chars
-                .next()
-                .map(|first| first.to_lowercase().chain(chars).collect())
-                .unwrap_or_default()
-        })
-        .collect();
-    let list = match labels.as_slice() {
-        [] => return String::new(),
-        [one] => one.clone(),
-        [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
-    };
-    format!("You can {list}.")
-}
-
 /// Why an edit of the red tests may not be approved: the refusal of Tamma's own check, in its
 /// words naming files and tests only, or that it never checked the edit.
 fn red_edit_unapprovable(refusal: Option<&str>) -> String {
@@ -9934,11 +9916,8 @@ fn red_edit_unapprovable(refusal: Option<&str>) -> String {
 
 /// The chat note for a decision on edited red tests: what happened, why approving is not on
 /// offer when it is not, and the card's own choices.
-fn red_edit_note(options: &[crate::requirements::WaitChoice], refusal: Option<&str>) -> String {
-    let approvable = options
-        .iter()
-        .any(|o| o.id == coding::CHOICE_APPROVE_RED_EDIT);
-    let what = if approvable {
+fn red_edit_note(choices: coding::RedEditChoices, refusal: Option<&str>) -> String {
+    let what = if choices.approve {
         match refusal {
             Some(why) => format!("The change passes its tests. {why}"),
             None => "The change passes its tests, but the attempts edited the failing tests written first without saying why.".to_owned(),
@@ -9949,38 +9928,37 @@ fn red_edit_note(options: &[crate::requirements::WaitChoice], refusal: Option<&s
             red_edit_unapprovable(refusal)
         )
     };
-    format!(
-        "{what} The card shows what changed. {}",
-        choices_sentence(options)
-    )
+    format!("{what} The card shows what changed. {}", choices.sentence())
 }
 
 /// What the person reads when the review refused a change Tamma restored once already: the
 /// criteria it cites (by id) and the tests it changes, never their contents.
-fn red_review_floor_text(
-    criteria: &[String],
-    changed: &[tracked_guard::ChangedAssertion],
-) -> String {
+fn red_review_floor_text(criteria: &str, changed: &[tracked_guard::ChangedAssertion]) -> String {
     let mut tests: Vec<String> = changed.iter().map(|a| format!("`{}`", a.test)).collect();
     tests.dedup();
-    let criteria = if criteria.is_empty() {
-        "no criterion the requirements have".to_owned()
-    } else {
-        criteria.join(", ")
-    };
     format!(
         "The review of a test change refused the change citing {criteria} for {} after Tamma had already restored it once, so it is not tried again on its own.",
         if tests.is_empty() { "the changed tests".to_owned() } else { tests.join(", ") }
     )
 }
 
-/// Tamma's own check refused the change to the tests an attempt made, with the reason it gave:
-/// the reason is dropped, and why it was refused is kept for the next attempt and for the
-/// decision on the edit.
-fn refuse_red_change(c: &mut super::receipt::CodingReceipt, facts: &mut Facts, refusal: &str) {
+/// Tamma's own check refused the change to the tests an attempt made (`reason_given`: with a
+/// `red_change_reason`): any reason is dropped, the next attempt is told why, and the decision
+/// on the edit says it.
+fn refuse_red_change(
+    c: &mut super::receipt::CodingReceipt,
+    facts: &mut Facts,
+    refusal: &str,
+    reason_given: bool,
+) {
     let why = tracked_guard::refusal_summary(refusal);
+    let lead = if reason_given {
+        coding::RED_CHANGE_REFUSED_NOTE
+    } else {
+        coding::RED_CHANGE_UNREASONED_NOTE
+    };
     c.red_change_reason = None;
-    c.red_change_refused = Some(why.clone());
+    c.red_change_refused = Some(format!("{lead} {why}"));
     facts.red_edit_refusal = Some(why);
 }
 
