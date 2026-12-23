@@ -4225,7 +4225,7 @@ fn verify_failing_while_every_test_passes_goes_to_the_person_not_to_debugging() 
     // Nothing failed: no debug run looks for a failure there is not (the 0.1.70 benchmark's
     // `dbg-01a2a39f`); the same result three times asks the person, told what failed.
     assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["wait"]["reason_code"], coding::RETRIES_EXHAUSTED, "{r}");
     assert_eq!(r["summary"]["tests_passed"], true, "{r}");
     assert!(
         !devruns(&wf).iter().any(|c| c["kind"] == "debug"),
@@ -4989,7 +4989,7 @@ fn tests_that_could_not_run_are_never_reported_as_passed_or_failed() {
     let id = wf.devrun_start(&coding_spec(&f)).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["wait"]["reason_code"], coding::RETRIES_EXHAUSTED, "{r}");
     assert!(
         !devruns(&wf).iter().any(|c| c["kind"] == "debug"),
         "no debug run started"

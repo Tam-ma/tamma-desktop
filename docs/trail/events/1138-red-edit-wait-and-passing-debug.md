@@ -32,10 +32,12 @@ passing-run floor could no longer be reached, so they are deleted.
 The server's list for tamma #873 settled what counts toward debugging and what doesn't.
 - Measured failures:
   - `tests_not_passing`: Tamma's own test run failed, whatever the reply status.
-  - `verify_check_failed`: verify reported a check other than lint failed.
+  - `check_failed` (recorded as `verify:check_failed`): verify reported a check other than
+    lint failed. The debug record names the failed items.
 - Refusals: every other result except a stopped turn. Refusals now have their own count, the
-  same `max_green_attempts` (3), with no waves on green's budget. When the count is spent,
-  the run opens the red-edit card if the edit stands. Otherwise it asks the person.
+  same `max_green_attempts` (3), for any mix, with no waves on green's budget. When the count
+  is spent, the run opens the red-edit card if the edit stands. Otherwise it waits on
+  `retries_exhausted`.
 - `lint_failed`: verify failed only on lint. It goes back to green to be fixed.
 - Blocked is asked at once and spends no count.
 - `tests_measured` is now kept in the saved receipt. A resumed advance had read measured
