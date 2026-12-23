@@ -1288,4 +1288,128 @@ mod tests {
         drop(tx);
         handle.join().unwrap();
     }
+
+    /// The recorded benchmark run's accounts: every chain starts with `claude-3` on Opus, and
+    /// the reviewer ranking puts `kimi-code` first, then `claude` and `claude-3` on Sonnet.
+    /// `kimi-code` needed sign-in, and the review moved to `claude` on Sonnet.
+    struct Recorded {
+        _dir: tempfile::TempDir,
+        hub: Arc<ProviderHub>,
+        wf: Workflows,
+    }
+
+    fn recorded() -> Recorded {
+        use tamma_providers::driver::{ErrorKind, ProviderError};
+        let spec = |v: Value| serde_json::from_value(v).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let factory = tamma_providers::drivers::ScriptedFactory::new();
+        let hub = Arc::new(
+            ProviderHub::open(
+                tamma_providers::HubConfig {
+                    providers_dir: dir.path().join("providers"),
+                    factory: factory.clone(),
+                    clock: Arc::new(tamma_providers::clock::ManualClock::new(1_800_000_000_000)),
+                    ambient: tamma_providers::AmbientEnv::Fixed(vec![(
+                        "PATH".into(),
+                        "/usr/bin:/bin".into(),
+                    )]),
+                    default_mcp_servers: Vec::new(),
+                    secrets: None,
+                    env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
+                    sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+                },
+                tamma_providers::events::null_sink(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        for id in ["claude-3", "kimi-code", "claude"] {
+            hub.register(spec(json!({
+                "instance_id": id, "driver": "claude", "account": id,
+                "account_home": "isolated", "display_name": id, "models": ["opus", "sonnet"],
+            })))
+            .unwrap();
+        }
+        let first = json!({"instance_id": "claude-3", "model": "opus"});
+        for (id, role) in [("chat", "orchestrator"), ("coding", "coder")] {
+            hub.set_chain(spec(json!({"chain": {"id": id, "scope": {"role": role}, "entries": [
+                first,
+                {"instance_id": "kimi-code", "model": ""},
+                {"instance_id": "claude", "model": "sonnet"},
+            ]}})))
+            .unwrap();
+        }
+        hub.set_chain(spec(json!({"chain": {"id": "desktop-reviewer", "scope": {"role": "reviewer"}, "entries": [
+            {"instance_id": "kimi-code", "model": ""},
+            {"instance_id": "claude", "model": "sonnet"},
+            {"instance_id": "claude-3", "model": "sonnet"},
+            first,
+        ]}})))
+        .unwrap();
+        factory
+            .account("kimi-code")
+            .fail_next_turn(ProviderError::new(ErrorKind::AuthExpired, "not signed in"));
+        let _ = hub.run_turn(spec(
+            json!({"workflow_id": "wf", "role": "reviewer", "input": "review"}),
+        ));
+        assert_eq!(
+            hub.account_health("kimi-code").unwrap().issue,
+            Some(HealthIssue::SignIn)
+        );
+        let wf = Workflows::open(
+            tamma_workflows::WorkflowsConfig::new(
+                dir.path().join("workflows"),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            Arc::new(|_| Ok(())),
+        )
+        .unwrap();
+        Recorded { _dir: dir, hub, wf }
+    }
+
+    #[test]
+    fn a_move_off_a_signed_out_account_names_the_account_and_model_that_ran() {
+        let r = recorded();
+        let mut t = Tracker::default();
+        let n = decide(
+            &mut t,
+            &r.hub,
+            &r.wf,
+            Signal::Switched {
+                from: "kimi-code".into(),
+                to: "claude".into(),
+                reason: "error".into(),
+            },
+        )
+        .expect("the move is news");
+        let text = n.text();
+        assert!(text.contains("needs sign-in"), "{text}");
+        assert!(text.contains("claude (sonnet)"), "{text}");
+        assert!(!text.contains("claude-3"), "{text}");
+        let p = n.payload();
+        assert!(!p.to_string().contains("claude-3"), "{p}");
+    }
+
+    #[test]
+    fn a_sign_in_issue_before_any_move_names_no_other_account() {
+        let r = recorded();
+        let mut t = Tracker::default();
+        let n = decide(
+            &mut t,
+            &r.hub,
+            &r.wf,
+            Signal::Account {
+                id: "kimi-code".into(),
+                switched_back: false,
+            },
+        )
+        .expect("the issue is news");
+        let text = n.text();
+        assert!(text.contains("needs sign-in"), "{text}");
+        assert!(text.contains("another ready account"), "{text}");
+        assert!(!text.contains("claude-3") && !text.contains("claude ("), "{text}");
+        let p = n.payload();
+        assert!(!p.to_string().contains("claude-3"), "{p}");
+        assert!(p.get("fallback").is_none() && p.get("to").is_none(), "{p}");
+    }
 }
