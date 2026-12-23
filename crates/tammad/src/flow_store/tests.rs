@@ -1538,8 +1538,11 @@ async fn a_store_without_an_http_client_is_published_as_never_asked() {
 }
 
 /// #1116 review: a connection coming back (a sign-in, hosted Lawh online) checks the store at
-/// once, not at the next check due (a minute or more after a failure), and what it reads is
-/// published.
+/// once, not at the next check due, and what it reads is published. After a failed check the
+/// next one is [`FIRST_RETRY`] or more away, so a publish seen sooner after the reconnect came
+/// from it. The waits are for what was published, never for a guess at how fast a runner is:
+/// a check publishes the index before it downloads the version, so the version running is
+/// what is waited for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connection_back_checks_the_store_at_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -1554,10 +1557,8 @@ async fn a_connection_back_checks_the_store_at_once() {
         Arc::new(tokio::sync::Notify::new()),
     );
     let task = flows.start(shutdown.clone(), connected.clone());
-    // The first check fails: the next one is a minute or more away.
-    let started = std::time::Instant::now();
+    // The first check, at start, fails.
     while server.asked().is_empty() {
-        assert!(started.elapsed() < Duration::from_secs(30), "never checked");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(wf.shared_flows().no_index);
@@ -1567,15 +1568,16 @@ async fn a_connection_back_checks_the_store_at_once() {
     for (path, bytes) in &files {
         server.put(path, 200, None, bytes);
     }
+    let reconnected = tokio::time::Instant::now();
     connected.notify_one();
-    let started = std::time::Instant::now();
-    while wf.shared_flows().no_index {
+    while running(&wf).is_empty() {
         assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "not checked on reconnect"
+            reconnected.elapsed() < FIRST_RETRY,
+            "checked only when the retry was due, not on the reconnect"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(!wf.shared_flows().no_index);
     assert_eq!(running(&wf), ["1.0.0"]);
     shutdown.cancel();
     task.await.unwrap();
