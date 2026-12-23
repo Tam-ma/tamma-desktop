@@ -226,6 +226,16 @@ impl OutputContract {
         })
     }
 
+    /// Every declared field but the `sha256` ones: what the app supplies itself when no reply
+    /// gives a value.
+    pub fn app_fields(&self) -> Vec<String> {
+        self.fields
+            .iter()
+            .filter(|(_, t)| *t != FieldType::Sha256)
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
     /// The values the executor computed for the declared fields it computes (`computed`),
     /// each checked against its type. `None` when one is missing or does not fit: the app
     /// supplies it, so no reply can.

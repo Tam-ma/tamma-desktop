@@ -302,12 +302,15 @@ impl Engine8 {
             if succeeded {
                 let judged = match self.report_ok {
                     Some(ok) => ok,
-                    None => match contract.judge("", &receipt.report, &self.computed) {
-                        Judged::Fits(report) => {
+                    // No turn replied: every value is the app's own (git-commit-push's
+                    // `outcome`), and each must be there and fit.
+                    None => match contract.computed_values(&receipt.report, &contract.app_fields())
+                    {
+                        Some(report) => {
                             receipt.report = report;
                             true
                         }
-                        Judged::Repair(_) | Judged::Invalid => false,
+                        None => false,
                     },
                 };
                 fits = judged
@@ -659,6 +662,11 @@ mod tests {
         assert!(wrong.report.is_empty());
         assert_eq!(wrong.result, None);
         assert_eq!(wrong.notes.as_deref(), Some("output_invalid"));
+        // Without the app's value there is no report either.
+        let mut missing = succeeded();
+        e.after(&mut missing, &fake, "run", "push");
+        assert!(missing.report.is_empty() && missing.result.is_none());
+        assert_eq!(missing.notes.as_deref(), Some("output_invalid"));
         let mut other = succeeded();
         other.result = Some("pushed".into());
         other
