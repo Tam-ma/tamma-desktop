@@ -2898,16 +2898,29 @@ impl Workflows {
             // An approval always shows how to approve and where to read it, and its approving
             // suggestion is the exact word: picking it approves.
             let (mut question, mut questions, mut options) = (question, questions, options);
+            // The approval's own question: the one with a suggestion that starts with an
+            // approval word ("Approve as described"), or the last when none has one. It
+            // carries the word and the approval line; other questions keep theirs.
+            let approval_at = questions
+                .iter()
+                .position(|q| {
+                    q["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .any(asks::starts_with_approval_word)
+                })
+                .or(questions.len().checked_sub(1));
             if let Some(word) = held.as_ref().and_then(|h| h.approving_option(&question)) {
-                // The approval question (the last, which carries the approval line, or the
-                // question itself when there are no structured questions) suggests the word,
-                // never something that reads as a yes without being it ("Approve as
-                // described", "Looks good", «نعم، موافق»). Other questions keep their own.
+                // The approval question (or the question itself when there are no structured
+                // questions) suggests the word, never something that reads as a yes without
+                // being it ("Approve as described", "Looks good", «نعم، موافق»).
                 let approving = |list: &mut Vec<String>| {
                     list.retain(|o| !asks::near_approval(o));
                     list.insert(0, word.to_owned());
                 };
-                match questions.last_mut() {
+                match approval_at.and_then(|i| questions.get_mut(i)) {
                     None => approving(&mut options),
                     Some(q) => {
                         let mut list: Vec<String> = q["options"]
@@ -2923,9 +2936,9 @@ impl Workflows {
             }
             if let Some(line) = held.as_ref().and_then(|h| h.approval_line(&question)) {
                 question.push_str(&line);
-                if let Some(last) = questions.last_mut() {
-                    let text = format!("{}{line}", last["text"].as_str().unwrap_or_default());
-                    last["text"] = json!(text);
+                if let Some(q) = approval_at.and_then(|i| questions.get_mut(i)) {
+                    let text = format!("{}{line}", q["text"].as_str().unwrap_or_default());
+                    q["text"] = json!(text);
                 }
             }
             let mut body = json!({"text": question, "asks": true});
@@ -3364,7 +3377,17 @@ impl Workflows {
                 .and_then(|()| self.workflow_cancel(args, &principal)),
             "workflow.ask_person" => self
                 .own_row("workflows", "workflow_id", &args, project)
-                .and_then(|()| self.workflow_ask_person(&args)),
+                .and_then(|()| {
+                    let id = args["workflow_id"].as_str().unwrap_or_default();
+                    // A question asked in chat in this turn waits for the person's reply there:
+                    // the same turn does not also give them its card.
+                    if self.read(|c| asks::asked_in_chat_this_turn(c, id, &chat.message_id))? {
+                        return Err(WorkflowError::invalid(
+                            "You asked the person this in chat in this turn: wait for their reply. Give them the card in a later turn, if they need it.",
+                        ));
+                    }
+                    self.workflow_ask_person(&args)
+                }),
             "workflow.answer" => self
                 .own_row("workflows", "workflow_id", &args, project)
                 .and_then(|()| self.workflow_answer(&args, &principal, written)),

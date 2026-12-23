@@ -607,12 +607,15 @@ pub(crate) const HOW_TO_ANSWER: [&str; 2] = ["not_exact", "ask"];
 
 /// Why the person's message at `msg_seq` is not their first reply to a decision shown at
 /// `shown_seq`, if it is not: a decision is taken only from the reply right after it.
-/// - Tamma asked another question in between: the message answers that later question.
+/// - Tamma wrote anything in chat in between, other than in the turn that showed the
+///   decision: a later question (`chat.ask`) or plain words ("Open a PR?"), the message may
+///   answer it.
 /// - The person wrote anything else in between: Tamma's reply to that may have asked them
 ///   something in plain words. Only a message the requirements thread answered with how to
-///   answer the approval does not count: its reply ([`HOW_TO_ANSWER`]: how to approve, or the
-///   card asking where a held message goes) asks nothing the next message could answer. Any
-///   other reply, the run's own included (a change it took), leaves the message counting.
+///   answer the approval ([`HOW_TO_ANSWER`]: how to approve, or the card asking where a held
+///   message goes) does not count. Any other reply, the run's own included (a change it took),
+///   leaves it counting. A held message the person sends on to Tamma (a new request) is
+///   caught by the first rule: Tamma's turn on it writes in chat before the next message.
 pub(crate) fn not_first_reply(
     tx: &Connection,
     project_id: &str,
@@ -630,12 +633,23 @@ pub(crate) fn not_first_reply(
             |r| r.get(0),
         )?)
     };
+    // The turn that showed the decision: its own closing words are part of the question.
+    let same_turn = "m.causation_id IS NOT NULL AND m.causation_id IS
+        (SELECT s.causation_id FROM orc_messages s WHERE s.seq = ?2)";
     if between(
         "outbound",
-        "m.kind = 'orc' AND json_extract(m.body, '$.asks') = 1",
+        &format!("m.kind = 'orc' AND json_extract(m.body, '$.asks') = 1 AND NOT ({same_turn})"),
     )? {
         return Ok(Some(
             "Tamma asked another question in chat after this one, so that chat message answers the later question, not this decision. Give the person the card with workflow.ask_person.",
+        ));
+    }
+    if between(
+        "outbound",
+        &format!("m.kind IN ('orc', 'orc.unavailable') AND NOT ({same_turn})"),
+    )? {
+        return Ok(Some(
+            "Tamma wrote something else in chat after this question, so that chat message may answer what Tamma wrote, not this decision. Give the person the card with workflow.ask_person.",
         ));
     }
     let how_to_answer = HOW_TO_ANSWER
@@ -766,43 +780,25 @@ const APPROVAL_WORDS: &[&str] = &[
 
 /// Words of a message that reads as a yes without approving: "Looks good", "yes, approve",
 /// "Approve as described", «نعم، موافق». Under an approval none of them is the exact word
-/// ([`is_exact_approval`]).
+/// ([`is_exact_approval`]). Only words that agree by themselves: a function word ("is",
+/// "this", "it") agrees only inside one of [`AGREEING_PHRASES`], so "is this the plan" is no
+/// yes. Policy kept in code for now: moving it to a flow or prompt is tracked for 0.1.72.
 const AGREEING_WORDS: &[&str] = &[
     "approve",
     "approved",
-    "i",
     "yes",
     "please",
     "ok",
     "okay",
-    "go",
-    "ahead",
     "looks",
     "good",
     "great",
-    "to",
-    "me",
     "lgtm",
-    "ship",
-    "it",
     "sounds",
     "agreed",
-    "agree",
-    "as",
-    "described",
-    "written",
-    "is",
-    "the",
-    "requirements",
-    "these",
-    "this",
-    "them",
-    "plan",
     "fine",
     "sure",
     "thanks",
-    "thank",
-    "you",
     "نعم",
     "تمام",
     "ممتاز",
@@ -812,15 +808,55 @@ const AGREEING_WORDS: &[&str] = &[
     "شكرا",
 ];
 
-/// Whether every word of `text` is an agreeing word ([`AGREEING_WORDS`], alef forms read as
-/// one).
+/// Two words that agree together ("looks good to me", "ship it", "approve as described").
+const AGREEING_PHRASES: &[[&str; 2]] = &[
+    ["i", "approve"],
+    ["i", "agree"],
+    ["go", "ahead"],
+    ["to", "me"],
+    ["ship", "it"],
+    ["approve", "it"],
+    ["approve", "them"],
+    ["as", "described"],
+    ["as", "written"],
+    ["the", "requirements"],
+    ["these", "requirements"],
+    ["the", "plan"],
+    ["this", "plan"],
+    ["thank", "you"],
+];
+
+/// Whether every word of `text` is an agreeing word ([`AGREEING_WORDS`]) or part of an
+/// agreeing phrase ([`AGREEING_PHRASES`]), alef forms read as one.
 pub(crate) fn only_agreeing_words(text: &str) -> bool {
     let lower = plain_alef(&text.to_lowercase());
-    let mut words = lower
+    let words: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        .peekable();
-    words.peek().is_some() && words.all(|w| AGREEING_WORDS.contains(&w))
+        .collect();
+    let mut i = 0;
+    while i < words.len() {
+        if words.get(i + 1).is_some_and(|next| {
+            AGREEING_PHRASES
+                .iter()
+                .any(|[a, b]| *a == words[i] && b == next)
+        }) {
+            i += 2;
+        } else if AGREEING_WORDS.contains(&words[i]) {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    !words.is_empty()
+}
+
+/// Whether `text` says any agreeing word ([`AGREEING_WORDS`]): a question that does ("Is this
+/// approved?", "Is this the plan?") is held as a question, never taken as a change.
+pub(crate) fn mentions_agreement(text: &str) -> bool {
+    plain_alef(&text.to_lowercase())
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| AGREEING_WORDS.contains(&w) || w == "plan" || w == "requirements")
 }
 
 /// Whether `text` reads as an approval without being the exact word: it starts with an
@@ -1238,6 +1274,37 @@ fn held_where(conn: &Connection, field: &str, value: &str) -> Result<Vec<(String
         .into_iter()
         .filter(|(_, e)| e[field].as_str() == Some(value))
         .collect())
+}
+
+/// Whether the turn answering `turn_message_id` asked one of `workflow_id`'s held waits in
+/// chat: that turn waits for the person's reply and does not also give them the card.
+pub(crate) fn asked_in_chat_this_turn(
+    conn: &Connection,
+    workflow_id: &str,
+    turn_message_id: &str,
+) -> Result<bool> {
+    for (_, e) in held_where(conn, "workflow_id", workflow_id)? {
+        let (kind, id) = (
+            e["kind"].as_str().unwrap_or_default(),
+            e["id"].as_str().unwrap_or_default(),
+        );
+        let Some(shown) = crate::inputs::kept(conn, SHOWN_SCOPE, &key(kind, id))?
+            .filter(|s| s["wait_id"] == e["wait_id"])
+        else {
+            continue;
+        };
+        let asked_by: Option<Option<String>> = conn
+            .query_row(
+                "SELECT causation_id FROM orc_messages WHERE message_id = ?1",
+                [shown["shown_message_id"].as_str().unwrap_or_default()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if asked_by.flatten().as_deref() == Some(turn_message_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Refuses an answer the person's policy does not hand to automation: anything but an
@@ -1755,9 +1822,18 @@ fn release_escalation(tx: &Connection, bookmark: &str, task: &Value, now: &str) 
 mod first_reply_tests {
     use super::*;
 
-    /// The approval shown, the person's message `between` answered by `reply` (or nothing),
-    /// then the person's "approve": whether `not_first_reply` refuses it.
-    fn refused_after(reply: Option<Value>) -> bool {
+    /// A chat message: id, direction, kind, body, and the message it answers.
+    type Row = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Value,
+        Option<&'static str>,
+    );
+
+    /// The decision shown (`shown`, caused by `shown_cause`), then `rows`, then the person's
+    /// "approve": whether `not_first_reply` refuses it.
+    fn refused(shown_cause: Option<&str>, rows: Vec<Row>) -> bool {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
         let add = |id: &str, direction: &str, kind: &str, body: Value, cause: Option<&str>| {
@@ -1770,22 +1846,22 @@ mod first_reply_tests {
             .unwrap();
             conn.last_insert_rowid()
         };
+        add(
+            "trigger",
+            "inbound",
+            "user",
+            json!({"text": "-", "person": true}),
+            None,
+        );
         let shown = add(
             "shown",
             "outbound",
-            "requirements",
-            json!({"text": "The requirements", "run_id": "r"}),
-            None,
+            "orc",
+            json!({"text": "The requirements", "asks": true}),
+            shown_cause,
         );
-        add(
-            "between",
-            "inbound",
-            "user",
-            json!({"text": "make it PDF, not CSV", "person": true}),
-            None,
-        );
-        if let Some(body) = reply {
-            add("reply", "outbound", "reply", body, Some("between"));
+        for (id, direction, kind, body, cause) in rows {
+            add(id, direction, kind, body, cause);
         }
         let approve = add(
             "approve",
@@ -1799,28 +1875,78 @@ mod first_reply_tests {
             .is_some()
     }
 
+    fn person(id: &'static str) -> Row {
+        (
+            id,
+            "inbound",
+            "user",
+            json!({"text": "make it PDF, not CSV", "person": true}),
+            None,
+        )
+    }
+
+    fn run_reply(body: Value) -> Row {
+        ("reply", "outbound", "reply", body, Some("between"))
+    }
+
     /// Shepherd ruling: only the thread's replies on how to answer the approval leave the
     /// person's next message their first reply; any other reply, the run's own included, does not.
     #[test]
     fn only_a_reply_on_how_to_answer_the_approval_keeps_the_next_message_the_first_reply() {
-        for kind in HOW_TO_ANSWER {
+        for (case, kind) in HOW_TO_ANSWER.into_iter().enumerate() {
+            let reply = run_reply(json!({"text": "-", "run_id": "r", "reply_kind": kind}));
             assert!(
-                !refused_after(Some(
-                    json!({"text": "-", "run_id": "r", "reply_kind": kind})
-                )),
-                "{kind}"
+                !refused(None, vec![person("between"), reply]),
+                "case {case}"
             );
         }
-        for body in [
+        for (case, body) in [
             json!({"text": "-", "run_id": "r", "reply_kind": "change"}),
             json!({"text": "-", "run_id": "r", "reply_kind": "answer"}),
+            json!({"text": "-", "run_id": "r", "reply_kind": "ask_after_failed_answer"}),
             json!({"text": "-", "run_id": "r"}),
             json!({"text": "-", "reply_kind": "not_exact"}),
             json!({"text": "-"}),
-        ] {
-            assert!(refused_after(Some(body.clone())), "{body}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                refused(None, vec![person("between"), run_reply(body)]),
+                "case {case}"
+            );
         }
-        assert!(refused_after(None), "no reply at all");
+        assert!(refused(None, vec![person("between")]), "no reply at all");
+    }
+
+    /// Fable H1 and M1: anything Tamma writes in chat after the question, in another turn,
+    /// leaves the next message no first reply: its answer to a held message the person sent on
+    /// ("Shall I start a second run?"), or a wake-up's "Open a PR?". The closing words of the
+    /// turn that asked the question are part of it.
+    #[test]
+    fn tamma_writing_in_another_turn_after_the_question_leaves_no_first_reply() {
+        let held = run_reply(json!({"text": "-", "run_id": "r", "reply_kind": "ask"}));
+        let tamma = |cause: &'static str| -> Row {
+            (
+                "tamma",
+                "outbound",
+                "orc",
+                json!({"text": "Shall I start a second run?"}),
+                Some(cause),
+            )
+        };
+        assert!(
+            refused(None, vec![person("between"), held, tamma("between")]),
+            "Tamma's turn on the held message"
+        );
+        assert!(
+            refused(Some("trigger"), vec![tamma("wake")]),
+            "another turn's plain words"
+        );
+        assert!(
+            !refused(Some("trigger"), vec![tamma("trigger")]),
+            "the asking turn's own closing words"
+        );
     }
 }
 
@@ -1884,17 +2010,20 @@ mod resume_tests {
     fn approve_approves_only_as_the_whole_message() {
         let approves =
             |t: &str| matches_person_reply_intent(t, PersonReplyIntent::RequirementsApprove);
-        for yes in [
+        for (case, yes) in [
             "approve",
             "Approved.",
             "  I Approve! ",
             "موافق",
             "أوافق",
             "اعتمد",
-        ] {
-            assert!(approves(yes), "{yes}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(approves(yes), "case {case}");
         }
-        for no in [
+        for (case, no) in [
             // Agreeing, but no approval word on its own.
             "Approve as described",
             "approve as written",
@@ -1927,35 +2056,68 @@ mod resume_tests {
             "لا، مش الآن",
             "yes but rename the file",
             "تمام بس غيّر الاسم",
-        ] {
-            assert!(!approves(no), "{no}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!approves(no), "case {case}");
         }
         // Quotes, guillemets and alef forms are not part of the word.
-        for yes in [
+        for (case, yes) in [
             "\"approve\"",
             "“Approved.”",
             "«موافق»",
             "اوافق",
             "'I approve'",
             "approve!",
-        ] {
-            assert!(is_exact_approval(yes), "{yes}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(is_exact_approval(yes), "case {case}");
         }
         // Only one full stop or exclamation mark ends it: a comma or "..." leaves it open.
-        for no in ["approve,", "approve...", "موافق،", "approve!!"] {
-            assert!(!is_exact_approval(no), "{no}");
-            assert!(near_approval(no), "{no}");
+        for (case, no) in ["approve,", "approve...", "موافق،", "approve!!"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(!is_exact_approval(no), "case {case}");
+            assert!(near_approval(no), "case {case}");
         }
-        for near in [
+        for (case, near) in [
             "Yes, approve as described",
             "Looks good",
             "نعم، موافق",
             "إعتمد تمام",
-        ] {
-            assert!(near_approval(near), "{near}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(near_approval(near), "case {case}");
         }
-        for not_near in ["I want changes", "CSV", "Drop the PDF criterion"] {
-            assert!(!near_approval(not_near), "{not_near}");
+        for (case, not_near) in [
+            "I want changes",
+            "CSV",
+            "Drop the PDF criterion",
+            "is this the plan",
+            "it is the requirements",
+            "is it",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!near_approval(not_near), "case {case}");
+        }
+        for (case, near) in [
+            "Looks good to me",
+            "I approve these requirements",
+            "ship it",
+            "go ahead, thank you",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(only_agreeing_words(near), "case {case}");
         }
     }
 
@@ -1968,22 +2130,28 @@ mod resume_tests {
         assert!(!reads_arabic("Approve the «موافق» list?"));
         assert!(!reads_arabic("123 ؟"));
         assert_eq!(plain_alef("أوافق إذن آخر"), "اوافق اذن اخر");
-        for yes in [
+        for (case, yes) in [
             "Approve as described",
             "approve",
             "Approved.",
             "موافق على كل شيء",
             "اوافق",
-        ] {
-            assert!(starts_with_approval_word(yes), "{yes}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(starts_with_approval_word(yes), "case {case}");
         }
-        for no in [
+        for (case, no) in [
             "Approver list",
             "I want changes (I'll explain)",
             "approvals later",
             "أريد تغييرات",
-        ] {
-            assert!(!starts_with_approval_word(no), "{no}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!starts_with_approval_word(no), "case {case}");
         }
     }
 

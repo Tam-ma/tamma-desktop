@@ -1557,7 +1557,10 @@ mod tests {
         }];
         let qa = qa_text(&asked, &answers);
         for w in words {
-            assert!(qa.contains(&format!("Answer: {w}")), "{qa}");
+            assert!(
+                qa.contains(&format!("Answer: {w}")),
+                "the questions and answers keep each answer"
+            );
         }
         let mut inp = inputs();
         inp.asked = asked;

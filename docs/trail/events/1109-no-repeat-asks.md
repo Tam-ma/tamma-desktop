@@ -22,6 +22,8 @@ A behaviour change from #1073, ruled by the supervisor and the shepherd for secu
 - "Card only" has to be enforced where the answer lands (`devruns_answer_inner`), not only where the question is asked: the Orchestrator can pass a chat reply on without ever asking in chat.
 - A plain-text reply from Tamma can ask a question too, so "the next question" is any message, not only `chat.ask`.
 - Releasing a hold must not clear the wait's first showing: the first-reply check reads it. `settled` is for an answered wait only. A release drops the hold before it shows the card, because the sub-thread view reads the hold.
+- "Nothing was asked in between" has to cover Tamma's own words in any other turn, not only `chat.ask` and the person's messages: a wake-up's plain question, or Tamma's turn on a held message the person sent on, sits between the question and the reply.
+- A test setup at dial 75 with a clean document is approved by the dial before any chat: keep thread-approval tests below the approval level (55).
 - The project chat has no thread column, so "the person's first reply" covers the whole project chat, in the main thread and in the run's sub-thread alike.
 - A test that counts events from zero breaks when its setup gains a step that emits one: count from the setup's last value.
 - `question-judgments.jsonl` in the run folder shows which round question each answer settled. It showed op-2 restates r1q2.

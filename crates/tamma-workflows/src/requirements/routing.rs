@@ -114,6 +114,9 @@ pub fn classify_chat(text: &str, stage: &str) -> ChatRoute {
                     // the word.
                     ChatRoute::NotExact
                 }
+            } else if text.contains(['?', '؟']) && crate::orc::asks::mentions_agreement(text) {
+                // A question about the approval ("Is this the plan?") is no change either.
+                ChatRoute::Ask
             } else {
                 ChatRoute::Change
             }
@@ -150,22 +153,25 @@ mod tests {
     #[test]
     fn at_approval_a_reply_approves_or_asks_for_a_change() {
         // Only an explicit approval word approves.
-        for word in [
+        for (case, word) in [
             "approve",
             "Approved.",
             "I approve!",
             "موافق",
             "أوافق",
             "اعتمد",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(
                 classify_chat(word, policy::APPROVE),
                 ChatRoute::Approve,
-                "{word}"
+                "case {case}"
             );
         }
         // A generic yes approves nothing, and is no change either.
-        for word in [
+        for (case, word) in [
             "Looks good!",
             "yes",
             "ok",
@@ -179,37 +185,61 @@ mod tests {
             "Approve as described",
             "I approve these requirements.",
             "موافق تمام",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(
                 classify_chat(word, policy::APPROVE),
                 ChatRoute::NotExact,
-                "{word}"
+                "case {case}"
             );
         }
         // Near-approvals are never a change, and a question is never read as a yes.
-        for near in [
+        for (case, near) in [
             "approve, thanks",
             "موافق شكرا",
             "إعتمد تمام",
             "approve,",
             "approve...",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(
                 classify_chat(near, policy::APPROVE),
                 ChatRoute::NotExact,
-                "{near}"
+                "case {case}"
             );
         }
+        for (case, question) in [
+            "Is this approved?",
+            "is this the plan?",
+            "هل هذه الخطة؟ تمام؟",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                classify_chat(question, policy::APPROVE),
+                ChatRoute::Ask,
+                "case {case}"
+            );
+        }
+        // #1109 review (Fable L1): function words agree only in a phrase.
         assert_eq!(
-            classify_chat("Is this approved?", policy::APPROVE),
-            ChatRoute::Ask
+            classify_chat("is this the plan", policy::APPROVE),
+            ChatRoute::Change
         );
         // The explicit word alone approves, also in quotes or written with a plain alef.
-        for word in ["approve", "\"approve\"", "«موافق»", "اوافق", "“Approved.”"] {
+        for (case, word) in ["approve", "\"approve\"", "«موافق»", "اوافق", "“Approved.”"]
+            .into_iter()
+            .enumerate()
+        {
             assert_eq!(
                 classify_chat(word, policy::APPROVE),
                 ChatRoute::Approve,
-                "{word}"
+                "case {case}"
             );
         }
         assert_eq!(

@@ -13504,18 +13504,18 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
             )
             .unwrap();
         let result = &out["tool_results"][0];
-        assert_eq!(result["status"], "failed", "{reply}: {}", result["reason"]);
+        assert_eq!(result["status"], "failed", "{choice}: {}", result["reason"]);
         assert!(
             result["reason"]
                 .as_str()
                 .unwrap_or_default()
                 .contains("decided on its card only"),
-            "{reply}: {}",
+            "{choice}: {}",
             result["reason"]
         );
         let r = get(&wf, &id);
-        assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{reply}");
-        assert_eq!(r["waiting_for_you"], true, "{reply}");
+        assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{choice}");
+        assert_eq!(r["waiting_for_you"], true, "{choice}");
     }
     // Nor does the Orchestrator decide it itself, to file or to skip.
     for choice in ["approve", "skip"] {

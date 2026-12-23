@@ -2605,14 +2605,17 @@ fn a_reply_to_tamma_reaches_tamma_while_requirements_are_gathered() {
 /// and the card stays.
 #[test]
 fn a_generic_yes_in_the_requirements_thread_approves_nothing() {
-    for (yes, how) in [
+    for (case, (yes, how)) in [
         ("Looks good", "reply with the single word \"approve\""),
         ("ok", "reply with the single word \"approve\""),
         ("lgtm", "reply with the single word \"approve\""),
         ("ship it", "reply with the single word \"approve\""),
         ("تمام", "«موافق»"),
         ("نعم", "«موافق»"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let h = Harness::new();
         let model = Model::new();
         let wf = open(&h, &model, None, 3);
@@ -2621,27 +2624,30 @@ fn a_generic_yes_in_the_requirements_thread_approves_nothing() {
         // The question round was answered on the way to the approval.
         let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED").len();
         let r = person_says_on(&wf, &thread, yes);
-        assert_eq!(r["requirements"]["route"], "not_exact", "{yes}");
+        assert_eq!(r["requirements"]["route"], "not_exact", "case {case}");
         let reply = r["reply"].as_str().unwrap();
-        assert!(reply.contains(how), "{yes}: {reply}");
+        assert!(reply.contains(how), "case {case}");
         let at = get(&wf, &run);
-        assert_eq!(at["status"], "active", "{yes}");
-        assert_eq!(at["stage"], "approve", "{yes}");
+        assert_eq!(at["status"], "active", "case {case}");
+        assert_eq!(at["stage"], "approve", "case {case}");
         assert_eq!(at["waiting_for_you"], true, "the card stays");
         assert_eq!(
             h.events_of("REQUIREMENTS.RUN.ANSWERED").len(),
             answered,
-            "{yes}: nothing is answered"
+            "case {case}: nothing is answered"
         );
     }
-    for word in ["approve", "I approve", "موافق", "أوافق", "اعتمد"] {
+    for (case, word) in ["approve", "I approve", "موافق", "أوافق", "اعتمد"]
+        .into_iter()
+        .enumerate()
+    {
         let h = Harness::new();
         let model = Model::new();
         let wf = open(&h, &model, None, 3);
         let run = document_posted(&wf, &model, &h);
         let r = person_says_on(&wf, &thread_of(&wf, &run), word);
-        assert_eq!(r["requirements"]["route"], "approve", "{word}");
-        assert_eq!(get(&wf, &run)["status"], "completed", "{word}");
+        assert_eq!(r["requirements"]["route"], "approve", "case {case}");
+        assert_eq!(get(&wf, &run)["status"], "completed", "case {case}");
     }
 }
 
@@ -2657,6 +2663,7 @@ fn an_approval_in_the_thread_after_the_person_wrote_tamma_something_else_approve
     let wf = open(&h, &model, None, 3);
     let run = thread_document_posted(&wf, &model);
     let thread = thread_of(&wf, &run);
+    let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED").len();
 
     tamma_says(
         &h,
@@ -2678,6 +2685,14 @@ fn an_approval_in_the_thread_after_the_person_wrote_tamma_something_else_approve
     let r = person_says_on(&wf, &thread, "موافق");
     assert_eq!(r["requirements"]["route"], "not_first");
     assert!(r["reply"].as_str().unwrap().contains("البطاقة"));
+    let at = get(&wf, &run);
+    assert_eq!(at["status"], "active");
+    assert_eq!(at["waiting_for_you"], true, "the card stays");
+    assert_eq!(
+        h.events_of("REQUIREMENTS.RUN.ANSWERED").len(),
+        answered,
+        "nothing was answered from chat"
+    );
 
     // The thread's own reply to a generic yes asks nothing: "approve" after it approves.
     let h = Harness::new();
@@ -2714,6 +2729,89 @@ fn thread_document_posted(wf: &Workflows, model: &Arc<Model>) -> String {
         "only the person's card answers: nothing approved it"
     );
     run
+}
+
+/// Fable H1: the person's held message, sent on to Tamma as a new request, gets a Tamma turn
+/// that may ask in plain words ("Shall I start a second run?"). «موافق» after it approves
+/// nothing: the card stays.
+#[test]
+fn an_approval_after_a_held_message_the_person_sent_on_to_tamma_approves_nothing() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let run = thread_document_posted(&wf, &model);
+    let thread = thread_of(&wf, &run);
+    let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED").len();
+    let r = person_says_on(&wf, &thread, "work on issue #12");
+    assert_eq!(r["requirements"]["route"], "ask");
+    let message_id = held_of(&wf, &run)[0]["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tamma_says(&h, "Shall I start a second run for issue #12?", vec![]);
+    let routed = wf
+        .requirements_route(
+            json!({"run_id": run, "message_id": message_id, "route": "new_request"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(routed["route"], "new_request");
+    let r = person_says_on(&wf, &thread, "موافق");
+    assert_eq!(r["requirements"]["route"], "not_first");
+    let at = get(&wf, &run);
+    assert_eq!(at["status"], "active");
+    assert_eq!(at["waiting_for_you"], true, "the card stays");
+    assert_eq!(
+        h.events_of("REQUIREMENTS.RUN.ANSWERED").len(),
+        answered,
+        "nothing was answered from chat"
+    );
+}
+
+/// Fable M2: a change the run could not take is held with the card asking where it goes; that
+/// card is no "how to approve" reply (the person's words were a real answer), so "approve"
+/// after it approves nothing.
+#[test]
+fn an_approval_after_a_change_the_run_could_not_take_approves_nothing() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let run = thread_document_posted(&wf, &model);
+    let thread = thread_of(&wf, &run);
+    // The approval offers no change any more: taking the person's change fails.
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE requirements_runs SET wait = json_remove(wait, '$.options[1]') WHERE run_id = ?1",
+        [&run],
+    )
+    .unwrap();
+    let left: String = db
+        .query_row(
+            "SELECT json_extract(wait, '$.options') FROM requirements_runs WHERE run_id = ?1",
+            [&run],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let left: Value = serde_json::from_str(&left).unwrap();
+    assert_eq!(left.as_array().map(Vec::len), Some(1));
+    assert_eq!(left[0]["id"], "approve");
+    drop(db);
+    let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED").len();
+    let r = person_says_on(&wf, &thread, "Make it PDF, not CSV");
+    assert_eq!(
+        r["requirements"]["route"], "ask",
+        "held after the failed change"
+    );
+    let r = person_says_on(&wf, &thread, "approve");
+    assert_eq!(r["requirements"]["route"], "not_first");
+    let at = get(&wf, &run);
+    assert_eq!(at["status"], "active");
+    assert_eq!(at["waiting_for_you"], true, "the card stays");
+    assert_eq!(
+        h.events_of("REQUIREMENTS.RUN.ANSWERED").len(),
+        answered,
+        "nothing was answered from chat"
+    );
 }
 
 fn runs_started(h: &Harness) -> usize {
@@ -7765,7 +7863,7 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
     // Case 1 (strict approvals, a #1073 behaviour change): an approval with answers or any
     // clause after it ("Approve with both choices: …", "Approve: …") is not an approval as-is.
     // Passing it on is refused, the Orchestrator is told not to ask again, and the run waits.
-    for phrase in [
+    for (case, phrase) in [
         "Approve with both choices: use original series order, and preserving event identity and revision is sufficient.",
         "Approve: use the original series order for already moved occurrences.",
         "Approve: use original series order. Leave the calendar client undecided.",
@@ -7773,7 +7871,10 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
         "Yes, approve these requirements",
         "Agreed",
         "Looks good to me",
-    ] {
+    ]
+.into_iter()
+.enumerate()
+ {
         let h = Harness::new();
         let model = Model::new();
         let wf = open(&h, &model, None, 3);
@@ -7799,15 +7900,15 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
         );
         tamma_says(&h, "It waits for your click on the card.", vec![]);
         let res = person_says(&wf, "Thanks");
-        assert_eq!(res["tool_results"][0]["status"], "failed", "{phrase}");
+        assert_eq!(res["tool_results"][0]["status"], "failed", "case {case}");
         assert!(
             res["tool_results"][0]["reason"]
                 .as_str()
                 .unwrap()
                 .contains("not an exact approval"),
-            "{phrase}"
+            "case {case}"
         );
-        assert_eq!(get(&wf, &run)["status"], "active", "{phrase}");
+        assert_eq!(get(&wf, &run)["status"], "active", "case {case}");
     }
 
     // The person approves on the card: the open points are asked once, on the open-points
@@ -8224,6 +8325,14 @@ fn an_approval_asked_in_chat_offers_the_exact_word_as_its_answer() {
             ]),
             json!([["CSV", "Looks good"], ["approve", "I want changes"]]),
         ),
+        // Fable L4: the approval's own question, also when it is not the last.
+        (
+            json!([
+                {"id": "b", "text": "Approve the requirements?", "options": ["Approve as described", "I want changes"]},
+                {"id": "a", "text": "Which format should the export use?", "options": ["CSV", "PDF"]}
+            ]),
+            json!([["approve", "I want changes"], ["CSV", "PDF"]]),
+        ),
     ] {
         let h = Harness::new();
         let model = Model::new();
@@ -8246,6 +8355,26 @@ fn an_approval_asked_in_chat_offers_the_exact_word_as_its_answer() {
             .map(|q| q["options"].clone())
             .collect();
         assert_eq!(Value::Array(options), expected);
+        // The approval line goes under the approval's question only.
+        let lined: Vec<bool> = asked["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|q| {
+                let text = q["text"].as_str().unwrap_or_default();
+                text.contains("the single word") || text.contains("«موافق»")
+            })
+            .collect();
+        let approvals: Vec<bool> = expected
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o[0] == "approve" || o[0] == "موافق")
+            .collect();
+        assert_eq!(
+            lined, approvals,
+            "the approval line is under the approval only"
+        );
     }
 }
 
@@ -8473,6 +8602,113 @@ fn an_approval_asked_in_chat_is_not_asked_again_before_the_person_replies() {
     assert_eq!(get(&wf, &run)["status"], "completed");
 }
 
+/// Fable M1: Tamma wrote in chat in another turn after the approval question (a wake-up's
+/// "Open a PR?"), so the person's «موافق» may answer that: passing it on approves nothing.
+#[test]
+fn an_approval_after_tamma_wrote_in_another_turn_is_not_taken_from_chat() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, wake, wait) = held_approval_wake(&h, &model, &wf);
+    orc_asks_in_wake(
+        &h,
+        &wf,
+        &wake,
+        &work,
+        Some(&wait),
+        "Approve the requirements?",
+    );
+    // Another wake-up turn's plain words, after the question.
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO orc_messages (message_id, channel, direction, project_id, kind, body,
+             causation_id, state, created_at)
+         VALUES ('other-wake-reply', 'chat', 'outbound', 'proj', 'orc',
+             '{\"text\": \"The fix is ready. Open a PR?\"}', 'other-wake', 'handled',
+             '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let result = person_reply_passed_on(&h, &wf, &work, "approve", "موافق");
+    refused_because(&result, "Tamma wrote something else");
+    assert_eq!(get(&wf, &run)["status"], "active");
+}
+
+/// Fable M4: a turn that asks the wait in chat waits for the person's reply; the same turn
+/// cannot also give them the card.
+#[test]
+fn a_turn_that_asks_in_chat_does_not_also_give_the_card() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, wake, wait) = held_approval_wake(&h, &model, &wf);
+    tamma_says(
+        &h,
+        "",
+        vec![
+            ToolCall {
+                tool: "chat.ask".into(),
+                args: json!({"questions": [{"id": "q", "text": "Approve the requirements?",
+                    "options": ["Approve", "I want changes (I'll explain)"]}],
+                    "workflow_id": work, "wait_id": wait}),
+            },
+            ToolCall {
+                tool: "workflow.ask_person".into(),
+                args: json!({"workflow_id": work}),
+            },
+        ],
+    );
+    tamma_says(&h, "It is with you.", vec![]);
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    assert_eq!(
+        out["tool_results"][0]["status"],
+        "completed",
+        "{}",
+        brief(&out["tool_results"][0])
+    );
+    refused_because(&out["tool_results"][1], "in chat in this turn");
+    assert_eq!(
+        get(&wf, &run)["held_for"],
+        "orchestrator",
+        "no card was given"
+    );
+
+    let result = person_reply_passed_on(&h, &wf, &work, "approve", "approve");
+    assert_eq!(result["status"], "completed", "{}", brief(&result));
+    assert_eq!(get(&wf, &run)["status"], "completed");
+}
+
+/// Fable (7783f63): giving the approval its card keeps its first showing in chat. After the
+/// person wrote something else and the card was given, their "approve" passed on is not
+/// their first reply. Clearing the showing on release (`settled` in `release_held`) would take
+/// the card's showing as the first and approve.
+#[test]
+fn giving_the_card_keeps_the_first_showing_of_an_approval_asked_in_chat() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, wake, wait) = held_approval_wake(&h, &model, &wf);
+    orc_asks_in_wake(
+        &h,
+        &wf,
+        &wake,
+        &work,
+        Some(&wait),
+        "Approve the requirements?",
+    );
+    // The person asks back; the turn asks nothing, so the approval goes to its card.
+    tamma_says(&h, "It covers the CSV export for admins.", vec![]);
+    person_says(&wf, "What does it cover?");
+    let at = get(&wf, &run);
+    assert!(at["held_for"].is_null(), "the card was given");
+    assert_eq!(at["waiting_for_you"], true);
+
+    let result = person_reply_passed_on(&h, &wf, &work, "approve", "approve");
+    assert_eq!(result["status"], "failed", "{}", brief(&result));
+    assert_eq!(get(&wf, &run)["status"], "active");
+}
+
 /// #1109 review: after the person replied to an approval asked in chat and the reply did not
 /// approve, the same approval is not asked again in chat: the card is the next step.
 #[test]
@@ -8523,7 +8759,7 @@ fn an_approval_the_person_replied_to_in_chat_is_never_asked_there_again() {
 /// approval, however often it is asked for), a "yes, but" is a change, a "no" approves nothing.
 #[test]
 fn a_natural_reply_to_a_chat_approval_gets_a_card_or_a_change_never_an_approval() {
-    for (reply, is_change) in [
+    for (case, (reply, is_change)) in [
         ("yes, looks good, go ahead", false),
         ("yes, go ahead", false),
         ("looks good", false),
@@ -8533,7 +8769,10 @@ fn a_natural_reply_to_a_chat_approval_gets_a_card_or_a_change_never_an_approval(
         ("لا، مش الآن", false),
         ("yes but rename the file", true),
         ("تمام بس غيّر الاسم", true),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let h = Harness::new();
         let model = Model::new();
         let wf = open(&h, &model, None, 3);
@@ -8559,20 +8798,25 @@ fn a_natural_reply_to_a_chat_approval_gets_a_card_or_a_change_never_an_approval(
         tamma_says(&h, "Noted.", vec![]);
         let out = person_says(&wf, reply);
         let refused = &out["tool_results"][0];
-        assert_eq!(refused["status"], "failed", "{reply}: {}", brief(refused));
+        assert_eq!(
+            refused["status"],
+            "failed",
+            "case {case}: {}",
+            brief(refused)
+        );
         assert!(
             refused["reason"]
                 .as_str()
                 .unwrap()
                 .contains("Do not ask the questions again"),
-            "{reply}: {}",
+            "case {case}: {}",
             brief(refused)
         );
         if is_change {
             assert_eq!(
                 out["tool_results"][1]["status"],
                 "completed",
-                "{reply}: {}",
+                "case {case}: {}",
                 brief(&out["tool_results"][1])
             );
             let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
@@ -8580,10 +8824,10 @@ fn a_natural_reply_to_a_chat_approval_gets_a_card_or_a_change_never_an_approval(
             assert_eq!(answered[0]["answeredBy"], "person");
             continue;
         }
-        assert_eq!(get(&wf, &run)["status"], "active", "{reply}");
+        assert_eq!(get(&wf, &run)["status"], "active", "case {case}");
         assert!(
             h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty(),
-            "{reply}"
+            "case {case}"
         );
         // The card shows once for this approval, however often it is asked for.
         let cards = |h: &Harness| {
@@ -8593,13 +8837,13 @@ fn a_natural_reply_to_a_chat_approval_gets_a_card_or_a_change_never_an_approval(
                 .count()
         };
         let shown = cards(&h);
-        assert!(shown <= 1, "{reply}");
+        assert!(shown <= 1, "case {case}");
         let _ = wf.workflow_ask_person(&json!({"workflow_id": work}));
         let again = wf
             .workflow_ask_person(&json!({"workflow_id": work}))
             .unwrap();
         assert_eq!(again["already_with_person"], true);
-        assert_eq!(cards(&h), 1, "{reply}: one card for this approval");
+        assert_eq!(cards(&h), 1, "case {case}: one card for this approval");
         assert_eq!(get(&wf, &run)["waiting_for_you"], true);
     }
 }

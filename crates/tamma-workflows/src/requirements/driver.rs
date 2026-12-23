@@ -467,12 +467,14 @@ enum Plan {
     NotFirst,
 }
 
-/// Whether the person's message `message_id` comes after more was said in chat since `row`'s
-/// open wait was shown ([`crate::orc::asks::not_first_reply`]).
+/// Whether the person's message `message_id` is not their first reply to `row`'s open wait
+/// ([`crate::orc::asks::not_first_reply`]). It fails closed: a wait with no record of being
+/// shown is never approved from chat (the card stays).
 fn not_first(tx: &Connection, row: &RequirementsRunRow, message_id: &str) -> Result<bool> {
-    let Some(wait) = row.wait.as_ref() else {
-        return Ok(false);
-    };
+    let wait = row
+        .wait
+        .as_ref()
+        .ok_or_else(|| WorkflowError::internal("an approval route on a run with no open wait"))?;
     let Some(shown_seq) = crate::orc::asks::first_shown_seq(
         tx,
         crate::orc::asks::REQUIREMENTS,
@@ -480,18 +482,13 @@ fn not_first(tx: &Connection, row: &RequirementsRunRow, message_id: &str) -> Res
         &wait.wait_id,
     )?
     else {
-        return Ok(false);
+        return Ok(true);
     };
-    let msg_seq: Option<i64> = tx
-        .query_row(
-            "SELECT seq FROM orc_messages WHERE message_id = ?1",
-            [message_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(msg_seq) = msg_seq else {
-        return Ok(false);
-    };
+    let msg_seq: i64 = tx.query_row(
+        "SELECT seq FROM orc_messages WHERE message_id = ?1",
+        [message_id],
+        |r| r.get(0),
+    )?;
     Ok(crate::orc::asks::not_first_reply(tx, &row.project_id, shown_seq, msg_seq)?.is_some())
 }
 
@@ -3494,9 +3491,10 @@ impl Workflows {
             .map(|w| w.wait_id.clone())
             .unwrap_or_default();
         let mut answered = false;
-        let (reply, route_name) = if !author.person {
+        let (reply, route_name, reply_kind) = if !author.person {
             (
                 "Tamma is waiting for the person's answers in this thread, so this message was not taken as an answer.".to_owned(),
+                "refused",
                 "refused",
             )
         } else {
@@ -3570,9 +3568,13 @@ impl Workflows {
                 Plan::Run(ChatRoute::Ask) => Ok((ROUTE_QUESTION, "ask")),
             };
             // An answer that can no longer be applied (the run moved meanwhile) is held too.
-            let (reply, name) = outcome.unwrap_or((ROUTE_QUESTION, "ask"));
+            // Its card is no "how to answer" reply: the person's words were a real answer.
+            let (reply, name, kind) = match outcome {
+                Ok((reply, name)) => (reply, name, name),
+                Err(_) => (ROUTE_QUESTION, "ask", "ask_after_failed_answer"),
+            };
             answered = !matches!(name, "ask" | "not_exact" | "not_first");
-            (reply.to_owned(), name)
+            (reply.to_owned(), name, kind)
         };
         let now = self.now();
         let response = self.tx(|tx| {
@@ -3608,7 +3610,7 @@ impl Workflows {
                     // (`not_exact`) and the card asking where a held message goes (`ask`) leave
                     // the person's next message their first reply (`asks::not_first_reply`).
                     body: json!({"text": reply, "run_id": row.run_id, "message_id": message_id,
-                        "reply_kind": route_name}),
+                        "reply_kind": reply_kind}),
                     correlation_id: command_id,
                     causation_id: Some(message_id),
                 },
