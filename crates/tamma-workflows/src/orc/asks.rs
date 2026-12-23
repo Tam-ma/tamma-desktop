@@ -1635,12 +1635,12 @@ impl Workflows {
             .cloud
             .get()
             .ok_or_else(|| WorkflowError::invalid("Tamma AI is unavailable."))?;
-        let wait = cloud
+        // Re-read live: the hold may be older than the wait. Who may pick `choice` is the
+        // brain client's answer rule (`PendingHuman::takes_auto`), checked before it is sent.
+        cloud
             .orchestrator_wait(root)?
             .filter(|w| w.run_id == run_id && w.wait_id == wait_id)
             .ok_or_else(|| WorkflowError::conflict("This question was already answered."))?;
-        // Re-read live: the hold may be older than the wait. Who may pick `choice` is the
-        // brain client's answer rule (`PendingHuman::takes_auto`), checked before it is sent.
         cloud.answer_wait(run_id, wait_id, choice, note)?;
         self.tx(|tx| settled(tx, BRAIN, run_id))?;
         Ok(json!({

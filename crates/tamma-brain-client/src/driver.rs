@@ -3745,7 +3745,6 @@ mod tests {
                 expires_at_ms: 9_999_999,
                 questions: Vec::new(),
                 binds: None,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
