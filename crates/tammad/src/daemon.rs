@@ -864,6 +864,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             threads: threads.clone(),
         }));
         wf.set_role_prompts(role_prompts(threads.clone()));
+        let prompt_threads = threads.clone();
+        wf.on_store_prompts(Arc::new(move |loaded| {
+            prompt_threads.set_store_prompts(loaded);
+        }));
         let config_threads = threads.clone();
         wf.set_project_config(Arc::new(move |repo| {
             config_threads

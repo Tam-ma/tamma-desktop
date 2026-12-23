@@ -35,7 +35,9 @@ struct Brain {
 
 impl Brain {
     fn new(flagged: &[&str]) -> Arc<Self> {
-        let choice = |id: &str, label: &str| WaitChoice::flagged(id, label, flagged.contains(&id));
+        let choice = |id: &str, label: &str| {
+            WaitChoice::new(id, label).for_orchestrator(flagged.contains(&id))
+        };
         Arc::new(Brain {
             statuses: Mutex::new(["awaiting_human"; 3].into_iter().collect()),
             wait: Mutex::new(Some(CloudWait {
@@ -107,6 +109,19 @@ impl CloudPlanner for Brain {
         choice: &str,
         note: Option<&str>,
     ) -> Result<()> {
+        // The brain client's answer rule: this wait has no deadline, so an automatic answer
+        // takes only a flagged option (`PendingHuman::takes_auto`).
+        let flagged = self
+            .wait
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|w| w.options.iter().any(|o| o.id == choice && o.orchestrator));
+        if !flagged {
+            return Err(tamma_workflows::WorkflowError::invalid(
+                "only a person may give this answer",
+            ));
+        }
         self.answers.lock().unwrap().push((
             run_id.into(),
             wait_id.into(),
@@ -237,7 +252,7 @@ fn an_issue_cycle_wait_with_a_flagged_option_asks_the_orchestrator_first() {
         results[0]["reason"]
             .as_str()
             .unwrap()
-            .contains("Only the person can choose `abort`"),
+            .contains("only a person may give this answer"),
         "{out}"
     );
     assert_eq!(results[1]["status"], "completed", "{out}");

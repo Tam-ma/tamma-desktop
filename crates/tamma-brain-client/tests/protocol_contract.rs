@@ -137,6 +137,11 @@ fn every_step_example_optional_fields_round_trip_on_step_directive() {
 
         let parsed: StepDirective = serde_json::from_value(projected.clone())
             .unwrap_or_else(|e| panic!("steps[{idx}] failed to parse: {e}\n{projected}"));
+        if let Some(prompt) = parsed.prompt.as_ref() {
+            prompt.validate(&parsed.compiled_brief).unwrap_or_else(|e| {
+                panic!("steps[{idx}] stage_prompt failed validation against compiled_brief: {e}")
+            });
+        }
         let back = serde_json::to_value(&parsed).unwrap();
         assert_eq!(
             back, projected,
@@ -524,27 +529,13 @@ fn full_catalog_and_cell_start_response_match_contract() {
     assert_eq!(serde_json::to_value(&step).unwrap(), projected);
 }
 
-/// Engine 15's contract, copied verbatim from `Tam-ma/tamma-brain` commit
-/// `a475184aa02ed0fa27f3eac7de01e5d90746ea0a` (tamma-brain #107),
-/// `schemas/contract/brain-protocol-contract.v1.json`. The main pin above stays on its own
-/// commit until engine 13 lands. The copy is checked against the sha256 of that commit's file,
-/// so it cannot drift. Delete it when the main pin moves to that commit or later.
-const ENGINE_15_CONTRACT_JSON: &str =
-    include_str!("fixtures/brain-protocol-contract.v1.a475184.json");
-const ENGINE_15_CONTRACT_SHA256: &str =
-    "41ee54d42b515a72b515fe67e4323bb3316a89f358a901a7a509d6a651629635";
-
 /// Engine 15: an option the flow lets the Orchestrator pick says `orchestrator: true`; every
 /// other option leaves it out (person-only). The flag reaches the local wait from a step's wait
 /// and from `/v1/workflows/active`, and the Orchestrator's answer names its option as a person's
 /// does, with `answered_by: auto`.
 #[test]
 fn an_orchestrator_flag_on_a_wait_option_round_trips_and_marks_only_that_option() {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(ENGINE_15_CONTRACT_JSON.as_bytes());
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(hex, ENGINE_15_CONTRACT_SHA256, "the a475184 copy changed");
-    let contract: Value = serde_json::from_str(ENGINE_15_CONTRACT_JSON).unwrap();
+    let contract: Value = serde_json::from_str(CONTRACT_JSON).unwrap();
     let raw = contract["waits"]["kinds"]
         .as_array()
         .unwrap()

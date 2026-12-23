@@ -251,18 +251,6 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
     Ok(message_id)
 }
 
-/// Refuses an Orchestrator's `choice` on a wait whose flow flagged some options (`flagged`)
-/// when it is not one of them. A wait with none flagged is answered as before.
-pub(crate) fn flagged_only(flagged: &[String], choice: &str) -> Result<()> {
-    if flagged.is_empty() || flagged.iter().any(|f| f == choice) {
-        return Ok(());
-    }
-    Err(WorkflowError::invalid(format!(
-        "Only the person can choose `{choice}` here: the flow lets you pick only {}. Choose {ASK_PERSON} to give them the card.",
-        flagged.join(", ")
-    )))
-}
-
 /// Whether some ask of `workflow_id` with flagged options is held for the Orchestrator: it
 /// may answer that run's ask even when the run is not its own.
 fn flagged_held(conn: &Connection, workflow_id: &str) -> Result<bool> {
@@ -1484,12 +1472,6 @@ impl Workflows {
                     // Orchestrator when the policy keeps it for the person.
                     self.read(|c| {
                         let row = crate::requirements::store::load(c, &run_id)?;
-                        let flagged = row
-                            .wait
-                            .as_ref()
-                            .map(crate::requirements::ReqWait::orchestrator_options)
-                            .unwrap_or_default();
-                        flagged_only(&flagged, &choice)?;
                         if row.stage == crate::requirements::policy::ASK
                             && (choice == crate::requirements::policy::CHOICE_ANSWER
                                 || choice == crate::requirements::policy::CHOICE_PROCEED)
@@ -1657,8 +1639,8 @@ impl Workflows {
             .orchestrator_wait(root)?
             .filter(|w| w.run_id == run_id && w.wait_id == wait_id)
             .ok_or_else(|| WorkflowError::conflict("This question was already answered."))?;
-        // Re-read live: the hold may be older than what the wait offers now.
-        flagged_only(&wait.orchestrator_options(), choice)?;
+        // Re-read live: the hold may be older than the wait. Who may pick `choice` is the
+        // brain client's answer rule (`PendingHuman::takes_auto`), checked before it is sent.
         cloud.answer_wait(run_id, wait_id, choice, note)?;
         self.tx(|tx| settled(tx, BRAIN, run_id))?;
         Ok(json!({
@@ -1849,22 +1831,6 @@ mod resume_tests {
 #[cfg(test)]
 mod flagged_tests {
     use super::*;
-
-    #[test]
-    fn with_flagged_options_the_orchestrator_picks_only_those() {
-        let flagged = vec!["repair".to_owned()];
-        assert!(flagged_only(&flagged, "repair").is_ok());
-        let refused = flagged_only(&flagged, "abort").unwrap_err();
-        assert!(
-            refused
-                .message
-                .contains("Only the person can choose `abort`")
-                && refused.message.contains(ASK_PERSON),
-            "{refused:?}"
-        );
-        // None flagged: answered as before the flag existed.
-        assert!(flagged_only(&[], "abort").is_ok());
-    }
 
     /// A planner without Brain waits holds nothing and answers nothing.
     #[test]

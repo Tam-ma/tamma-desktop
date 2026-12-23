@@ -10,17 +10,19 @@ agent: claude
 
 ## What happened
 Engine 15 support: a wait option may say `orchestrator: true`.
-- Desktop accepts an Auto answer only for a flagged option, and refuses any other one locally before sending.
+- The answer rule is #1096's (`PendingHuman::takes_auto`, and `requirements::auto_answer_allowed` for requirements and dev runs). #1097 first shipped its own flagged-only check beside it, and dropped it when it was rebuilt on #1096.
 - When a wait has a flagged option, the Orchestrator is asked first, on Brain runs and on issue cycles. It sees only the flagged options plus `ask_person`, which gives the person the full card.
 - A debug hand-off without a confirmed root cause no longer stops the coding run. Its wait goes to the Orchestrator with the debug result, and the Orchestrator may pick a flagged option such as `redesign`.
 - An issue cycle's coding child (`devrun_run_child`) now waits at such a wait instead of returning stopped.
-- The contract pin stays on main. Engine 15 is tested against a verbatim copy of tamma-brain `a475184`'s contract, guarded by its sha256, because that commit also carries engine 13 and 14 examples, which land with #1083.
+- The contract pin moves to tamma-brain `a475184` (sha256 `41ee54d4…`). Until #1083 brought engine 13's step `prompt`, the PR tested engine 15 against a sha256-guarded copy of that file instead.
 
 ## What we learned
 - Who may answer is decided per option, not per wait: `timeout: none` says nothing about it. `PendingHuman.requires_user_answer` went away with that.
 - `devrun_run_child` used to return `DEVRUN.CHILD.STOPPED` whenever its child stopped at a wait. A child the Orchestrator can still answer has to keep the cycle's step waiting and drive again once answered. The child tests fail without that loop.
 - Dropping the old "no root cause means abort" made the `DEBUG_ESCALATED` branch unreachable. A person's later `abort` now carries the saved debug result (`facts.debug_handoff_result`), so the branch is reachable again.
 - A contract pin that moves for one engine drags in every engine the server added since. Pin to a verbatim copy plus a sha256 for the part this PR needs, and let whichever PR lands last move the main pin.
+- Two PRs that each add an answer check end up with two rules. Keep one rule, and have the routing on top only choose what to offer.
+- Only `tamma-cli`'s `ai` test caught the stricter check (an automatic approval decline). Run every test file that sends `answered_by: auto`, not just the ones that look related.
 - New tests from main that build `WaitOption` or `PendingHuman` literals break on a merge (#1091 did). Grep for the literals after every merge, before pushing.
 - With the single build slot shared across agents, put clippy and the tests in one job, so the slot is waited for once instead of twice.
 

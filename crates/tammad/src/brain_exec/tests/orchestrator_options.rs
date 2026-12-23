@@ -236,7 +236,9 @@ async fn a_brain_wait_with_a_flagged_option_asks_the_orchestrator_first() {
             .unwrap()
             .unwrap_err();
     assert!(
-        refused.message.contains("only the person"),
+        refused
+            .message
+            .contains("only a person may give this answer"),
         "the unflagged answer was not refused as the person's"
     );
     let sent_auto = |mock: &MockBrain| {

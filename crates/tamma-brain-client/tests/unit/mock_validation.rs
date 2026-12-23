@@ -440,3 +440,235 @@ fn a_respond_is_refused_as_the_server_refuses_it() {
         assert_eq!((status, still_waiting), (200, false));
     }
 }
+
+/// Asks the wait a scripted playbook wait would ask, and saves its rule as the cell does.
+fn ask(st: &mut State, kind: &str, expires_at_ms: u64, options: Value) {
+    st.runs.insert(
+        "run".into(),
+        RunState {
+            token: "tok".into(),
+            waiting: Some(("w".into(), expires_at_ms)),
+            scripted_open: true,
+            ..RunState::default()
+        },
+    );
+    let wait: AwaitHumanDirective = serde_json::from_value(json!({
+        "wait_id": "w", "step_seq": 2, "stage_id": "gate", "kind": kind,
+        "question": "Go on?", "options": options, "expires_at_ms": expires_at_ms
+    }))
+    .unwrap();
+    let reply = json!({"run_token": "tok", "decision": Decision::AwaitHuman(wait)});
+    note_wait(st, &(200, reply));
+}
+
+/// The cell's answer rule (`CatalogAnswerRules`): a person may give any answer. An automatic
+/// one picks only an option marked `orchestrator`, or declines a plain approval that has a
+/// deadline; in a flow version without routes, anything but an automatic `approve`. Anything
+/// else gets `400 approval_requires_user`, and the run stays at its wait. An `answer_not_shown`
+/// (a reason code and no choice) is not an answer and goes through.
+#[test]
+fn an_answer_the_cell_would_refuse_gets_approval_requires_user() {
+    let ctx = Ctx {
+        ledger: SeatLedger::default(),
+        marker: Arc::new("M".into()),
+        state: Arc::new(Mutex::new(State::default())),
+    };
+    let approval = json!([{"id": "approve", "label": "Approve"},
+                          {"id": "decline", "label": "Decline"}]);
+    let marked = json!([{"id": "approve", "label": "Approve", "orchestrator": true},
+                        {"id": "decline", "label": "Decline"}]);
+    let soon = 1_900_000_000_000_u64;
+    // (kind, expires_at_ms, options, unrouted, choice, by, accepted)
+    let cases = [
+        (
+            "action_approval",
+            0,
+            &approval,
+            false,
+            "decline",
+            "auto",
+            false,
+        ),
+        (
+            "action_approval",
+            0,
+            &approval,
+            false,
+            "approve",
+            "auto",
+            false,
+        ),
+        (
+            "action_approval",
+            0,
+            &approval,
+            false,
+            "approve",
+            "user",
+            true,
+        ),
+        (
+            "action_approval",
+            0,
+            &marked,
+            false,
+            "approve",
+            "auto",
+            true,
+        ),
+        (
+            "action_approval",
+            0,
+            &marked,
+            false,
+            "decline",
+            "auto",
+            false,
+        ),
+        (
+            "action_approval",
+            soon,
+            &approval,
+            false,
+            "decline",
+            "auto",
+            true,
+        ),
+        (
+            "action_approval",
+            soon,
+            &approval,
+            false,
+            "DECLINE",
+            "auto",
+            true,
+        ),
+        (
+            "action_approval",
+            soon,
+            &approval,
+            false,
+            "approve",
+            "auto",
+            false,
+        ),
+        (
+            "plan_decision",
+            soon,
+            &approval,
+            false,
+            "decline",
+            "auto",
+            true,
+        ),
+        ("question", soon, &approval, false, "decline", "auto", false),
+        (
+            "escalation",
+            soon,
+            &approval,
+            false,
+            "decline",
+            "auto",
+            false,
+        ),
+        // A missing `answered_by` is not a person.
+        (
+            "action_approval",
+            soon,
+            &approval,
+            false,
+            "decline",
+            "",
+            false,
+        ),
+        // A flow version without routes.
+        (
+            "action_approval",
+            0,
+            &approval,
+            true,
+            "decline",
+            "auto",
+            true,
+        ),
+        (
+            "action_approval",
+            0,
+            &approval,
+            true,
+            "approve",
+            "auto",
+            false,
+        ),
+        ("action_approval", 0, &approval, true, "approve", "", true),
+        ("question", 0, &approval, true, "decline", "auto", false),
+    ];
+    for (kind, expires, options, unrouted, choice, by, accepted) in cases {
+        let mut st = State {
+            unrouted_flows: unrouted,
+            ..State::default()
+        };
+        ask(&mut st, kind, expires, options.clone());
+        let mut body = json!({"run_token": "tok", "wait_id": "w", "choice": choice});
+        if !by.is_empty() {
+            body["answered_by"] = json!(by);
+        }
+        let (code, reply) = respond(&ctx, &mut st, &body);
+        let case = format!("{kind} expires={expires} unrouted={unrouted} {choice:?} by {by:?}");
+        if accepted {
+            assert_eq!(code, 200, "{case}");
+            assert!(st.runs["run"].waiting.is_none(), "{case}");
+        } else {
+            assert_eq!(code, 400, "{case}");
+            assert_eq!(
+                reply["message"], "bad request: approval_requires_user",
+                "{case}"
+            );
+            assert!(
+                st.runs["run"].waiting.is_some(),
+                "{case}: the run stays at its wait"
+            );
+        }
+    }
+    // Not an answer: goes through on a wait only a person may answer.
+    let mut st = State::default();
+    ask(&mut st, "action_approval", 0, approval.clone());
+    let body = json!({"run_token": "tok", "wait_id": "w", "reason_code": "missing_stage_output",
+                      "answered_by": "auto"});
+    let (code, _) = respond(&ctx, &mut st, &body);
+    assert_eq!(code, 200);
+    assert!(st.runs["run"].waiting.is_none());
+}
+
+/// The mock's own approvals (`approve` / `reject`, with a deadline) take the same rule: a
+/// person's answer goes through; an automatic one is refused, `reject` being no `decline`.
+#[test]
+fn the_mocks_own_approvals_take_the_cells_answer_rule() {
+    let ctx = Ctx {
+        ledger: SeatLedger::default(),
+        marker: Arc::new("M".into()),
+        state: Arc::new(Mutex::new(State::default())),
+    };
+    for (choice, by, accepted) in [
+        ("reject", "auto", false),
+        ("approve", "auto", false),
+        ("reject", "user", true),
+    ] {
+        let mut st = State::default();
+        ask(
+            &mut st,
+            "plan_decision",
+            1_900_000_000_000,
+            json!([{"id": "approve", "label": "Approve"}, {"id": "reject", "label": "Reject"}]),
+        );
+        st.runs.get_mut("run").unwrap().scripted_open = false;
+        let body = json!({"run_token": "tok", "wait_id": "w", "choice": choice, "answered_by": by});
+        let (code, reply) = respond(&ctx, &mut st, &body);
+        if accepted {
+            assert_eq!(code, 200, "{choice} by {by}");
+        } else {
+            assert_eq!(code, 400, "{choice} by {by}");
+            assert_eq!(reply["message"], "bad request: approval_requires_user");
+        }
+    }
+}

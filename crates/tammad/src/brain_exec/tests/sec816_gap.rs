@@ -248,6 +248,7 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        prompt: None,
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -973,6 +974,7 @@ print(json.dumps({
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            prompt: None,
         };
         let mut delivery = Delivery::default();
         let (outcome, gated) = tokio::task::block_in_place(|| {

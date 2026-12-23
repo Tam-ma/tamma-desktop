@@ -43,8 +43,8 @@ use crate::protocol::{
     DocumentSummary, ErrorCode, ExactCall, ForEachOnError, ForEachSpec, HaltCode, HaltReason,
     HumanWaitKind, ItemOutcome, ItemStatus, NextFlowOffer, NextStepRequest, NextStepResponse,
     ReceiptStatus, ReportValue, RespondRequest, ReviewVotes, Role, RunEventsRequest,
-    SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective, StepReceipt,
-    SubWorkflowSpawn, TriageReceipt, WaitOption, MAX_SEATS,
+    SpawnSubWorkflows, StagePromptPart, StartRunRequest, StartRunResponse, StepDirective,
+    StepReceipt, SubWorkflowSpawn, TriageReceipt, WaitOption, MAX_SEATS, PROMPT_TEMPLATE_INVALID,
 };
 use crate::store::{status, BrainStore, NewRun, RunUpdate};
 use crate::triage::{
@@ -191,7 +191,6 @@ impl std::fmt::Debug for WaitPlanEvidence {
 pub struct ApprovedWaitBinding {
     pub action_key: Option<String>,
     pub binds: Option<String>,
-    pub evidence_stage_id: Option<String>,
     pub plan_stage_id: Option<String>,
     pub plan_sha256: Option<String>,
     pub plan_truncated: bool,
@@ -473,6 +472,50 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
             "child runs are driven here".into(),
         ))
     }
+
+    /// Copies requested parent stage outputs (`reads_stages`) and parent fixed inputs into a
+    /// child run's local storage before the child's first step executes.
+    fn prepare_child_inputs(
+        &self,
+        _parent_run_id: &str,
+        _child_run_id: &str,
+        _reads_stages: &[String],
+        _parent_inputs: &BTreeMap<String, ReportValue>,
+    ) {
+    }
+
+    /// Reads the final local step result (including `status`, `summary`, and `open_questions`)
+    /// recorded by a finished child run.
+    fn child_final_result(&self, _child_run_id: &str) -> Option<ChildStepResult> {
+        None
+    }
+
+    /// Records the child sub-workflow's final step result(s) as the parent calling stage's local
+    /// output so later parent steps listing `stage_id` in `reads_stages` receive the child's
+    /// `status`, `summary`, `data` (including `open_questions`), and `files`.
+    fn record_child_fan_in(
+        &self,
+        _parent_run_id: &str,
+        _stage_id: &str,
+        _step_seq: u32,
+        _results: &[ChildStepResult],
+    ) {
+    }
+}
+
+/// Local-only final step result of a completed child sub-workflow, propagated back to the
+/// parent run's calling stage for `reads_stages` without crossing the Brain wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildStepResult {
+    pub child_run_id: String,
+    /// Final step status (`"done"`, `"needs_revision"`, `"blocked"`, `"failed"`), if structured.
+    pub status: Option<String>,
+    /// Short local summary of how the child ended (never sent to Brain).
+    pub summary: Option<String>,
+    /// Full local JSON (or text) output of the child's final step.
+    pub raw_output: String,
+    /// Any `data.open_questions` emitted by the child to carry forward to the parent's next step.
+    pub open_questions: Vec<String>,
 }
 
 /// How a child run an executor drove ended.
@@ -692,6 +735,10 @@ fn hash_target_list(targets: &[String]) -> String {
     sha256_hex(buf.as_bytes())
 }
 
+/// The one automatic answer a plain approval with a deadline takes: the cell's decline
+/// (`CatalogFlowPolicy.ChoiceDecline`), exactly as the option is named.
+const DECLINE_CHOICE: &str = "decline";
+
 /// Choices that reject, cancel, defer, or request edits to a bound plan (always permitted even
 /// when local bound-plan evidence is missing, truncated, or mismatched).
 fn is_plan_rejection_choice(choice: &str) -> bool {
@@ -711,8 +758,12 @@ fn is_plan_rejection_choice(choice: &str) -> bool {
 }
 
 /// Fills `directive.brief_fill` and every `ExactCall::TrackerAction { params: Some(_) }` in
-/// `calls` locally on-device before any call executes. Shared by `execute_step` and
-/// `execute_for_each_step`.
+/// `calls` locally on-device before any call executes. Shared by `execute_step`,
+/// `execute_seats_step`, and `execute_for_each_step`.
+///
+/// Engine 13 (`stage_prompts`): validates `directive.prompt` against the wire
+/// `directive.compiled_brief` byte-for-byte BEFORE applying `brief_fill`; if `brief_fill` runs,
+/// updates ONLY the `step` part inside `directive.prompt` so `role`/`action` parts stay intact.
 fn fill_step_brief_and_params(
     exec: &dyn ExactCallExecutor,
     run_id: &str,
@@ -720,6 +771,11 @@ fn fill_step_brief_and_params(
     directive: &mut StepDirective,
     calls: &mut [ExactCall],
 ) -> Result<(), &'static str> {
+    if let Some(prompt) = directive.prompt.as_ref() {
+        if prompt.validate(&directive.compiled_brief).is_err() {
+            return Err(PROMPT_TEMPLATE_INVALID);
+        }
+    }
     let mut stage_cache: HashMap<String, LocalStageOutput> = HashMap::new();
     let mut lookup_stage = |stage: &str| -> LocalStageOutput {
         stage_cache
@@ -734,7 +790,14 @@ fn fill_step_brief_and_params(
         let filled =
             render_fill_template(tmpl, run_inputs, &mut lookup_stage, MAX_FILLED_BRIEF_CHARS)
                 .map_err(crate::fill::FillError::reason_code)?;
-        directive.compiled_brief = filled;
+        directive.compiled_brief = filled.clone();
+        if let Some(prompt) = directive.prompt.as_mut() {
+            for part in &mut prompt.parts {
+                if let StagePromptPart::Step { text } = part {
+                    *text = filled.clone();
+                }
+            }
+        }
     }
     for call in calls {
         if let ExactCall::TrackerAction {
@@ -973,6 +1036,11 @@ pub struct PendingHuman {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_key: Option<String>,
     pub expires_at_ms: u64,
+    /// True when the wait has no deadline (`expires_at_ms` 0): it waits until the person
+    /// answers or cancels, and an automatic answer may pick only an option marked
+    /// `orchestrator`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub requires_user_answer: bool,
     /// Held for the Orchestrator ([`HumanWaits::set_held`]): not shown to the person until it
     /// is released. Local only.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1050,7 +1118,8 @@ impl PendingHuman {
             action_key: d
                 .action_key
                 .filter(|k| is_delivery_action(k) || is_wire_id(k)),
-            expires_at_ms: if no_timeout { 0 } else { d.expires_at_ms },
+            expires_at_ms: d.expires_at_ms,
+            requires_user_answer: no_timeout,
             held_for_orchestrator: false,
             binds: d
                 .binds
@@ -1073,6 +1142,24 @@ impl PendingHuman {
             .filter(|o| o.orchestrator)
             .map(|o| o.id.clone())
             .collect()
+    }
+
+    /// True when an automatic answer (`answered_by: auto`) may pick `choice`: one of the
+    /// wait's options, and either marked `orchestrator` or the `decline` option of an
+    /// approval that has a deadline (names compared exactly, as the cell names them). Any
+    /// other automatic answer needs a person instead, so a wait with no deadline takes only
+    /// marked options.
+    pub fn takes_auto(&self, choice: &str) -> bool {
+        let Some(option) = self.options.iter().find(|o| o.id == choice) else {
+            return false;
+        };
+        option.orchestrator
+            || (!self.requires_user_answer
+                && matches!(
+                    self.kind,
+                    HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
+                )
+                && option.id == DECLINE_CHOICE)
     }
 
     /// True when this wait carries a structured `{name, sha256}` cell binding whose local plan
@@ -1256,20 +1343,10 @@ impl HumanWaits {
                     answer.choice
                 )));
             }
-            // Engine 15: `auto` (the Orchestrator, or Tamma's own hand-off) may only pick an
-            // option the flow flagged; everything else stays the person's, whatever the
-            // timeout. Refused here, before anything is sent.
-            if answer.answered_by != AnsweredBy::User
-                && !slot
-                    .pending
-                    .options
-                    .iter()
-                    .any(|o| o.id == answer.choice && o.orchestrator)
-            {
-                return Err(BrainClientError::Invalid(format!(
-                    "only the person can choose `{}` here: the flow does not let the Orchestrator pick it",
-                    answer.choice
-                )));
+            if answer.answered_by != AnsweredBy::User && !slot.pending.takes_auto(&answer.choice) {
+                return Err(BrainClientError::Invalid(
+                    "only a person may give this answer".into(),
+                ));
             }
             if slot.pending.is_structured_bind_unapprovable()
                 && !is_plan_rejection_choice(&answer.choice)
@@ -1711,7 +1788,11 @@ impl RemoteRunDriver {
                 limits::MAX_CHILD_SUMMARIES
             )));
         }
+        let parent_stage_id = spawn.stage_id.clone();
+        let parent_step_seq = spawn.step_seq;
+        let parent_inputs = self.inputs_for(parent_id);
         let mut summaries = Vec::with_capacity(spawn.children.len());
+        let mut child_results = Vec::with_capacity(spawn.children.len());
         for child in spawn.children {
             if child.depth > limits::MAX_WORKFLOW_DEPTH || child.depth != depth.saturating_add(1) {
                 return Err(BrainClientError::Protocol(format!(
@@ -1733,6 +1814,21 @@ impl RemoteRunDriver {
                 delivers_changes: None,
             })?;
             let child_id = child.child_run_id.clone();
+            // Collect requested parent stages from the spawn and the child's initial directive.
+            let mut requested_stages = child.reads_stages.clone();
+            for st in &child.directive.reads_stages {
+                if !requested_stages.contains(st) {
+                    requested_stages.push(st.clone());
+                }
+            }
+            if !requested_stages.is_empty() || !parent_inputs.is_empty() {
+                self.exec.prepare_child_inputs(
+                    parent_id,
+                    &child_id,
+                    &requested_stages,
+                    &parent_inputs,
+                );
+            }
             if self.exec.takes_child(&child.workflow_id) {
                 let exec = self.exec.clone();
                 let cancel = self.cancel.clone();
@@ -1760,6 +1856,9 @@ impl RemoteRunDriver {
                         ..Default::default()
                     },
                 )?;
+                if let Some(res) = self.exec.child_final_result(&child_id) {
+                    child_results.push(res);
+                }
                 summaries.push(ChildRunSummary {
                     child_run_id: child_id,
                     outcome: ran.outcome,
@@ -1768,18 +1867,19 @@ impl RemoteRunDriver {
                 });
                 continue;
             }
+            // Propagate parent fixed inputs into the child, with explicit child inputs overriding.
+            let mut merged_inputs = parent_inputs.clone();
             if let Some(child_inputs) = child.inputs.as_ref() {
-                let mut parsed = BTreeMap::new();
                 for (k, v) in child_inputs {
                     if let Ok(rv) = serde_json::from_value::<ReportValue>(v.clone()) {
                         if rv.is_valid() {
-                            parsed.insert(k.clone(), rv);
+                            merged_inputs.insert(k.clone(), rv);
                         }
                     }
                 }
-                if !parsed.is_empty() {
-                    self.set_run_inputs(&child_id, parsed);
-                }
+            }
+            if !merged_inputs.is_empty() {
+                self.set_run_inputs(&child_id, merged_inputs);
             }
             let outcome = self
                 .drive(
@@ -1810,6 +1910,9 @@ impl RemoteRunDriver {
                     )));
                 }
             };
+            if let Some(res) = self.exec.child_final_result(&child_id) {
+                child_results.push(res);
+            }
             summaries.push(ChildRunSummary {
                 child_run_id: child_id,
                 outcome,
@@ -1817,13 +1920,31 @@ impl RemoteRunDriver {
                 summary_id: None,
             });
         }
-        let status = if summaries
+        if !child_results.is_empty() {
+            self.exec.record_child_fan_in(
+                parent_id,
+                &parent_stage_id,
+                parent_step_seq,
+                &child_results,
+            );
+        }
+        let any_child_failed = child_results
+            .iter()
+            .any(|r| r.status.as_deref() == Some("failed"));
+        let any_child_blocked = child_results
+            .iter()
+            .any(|r| r.status.as_deref() == Some("blocked"));
+        let (status, result) = if any_child_failed {
+            (ReceiptStatus::Failed, Some("failed".to_owned()))
+        } else if any_child_blocked {
+            (ReceiptStatus::Blocked, Some("blocked".to_owned()))
+        } else if summaries
             .iter()
             .all(|s| s.outcome == ChildOutcome::Completed)
         {
-            ReceiptStatus::Succeeded
+            (ReceiptStatus::Succeeded, None)
         } else {
-            ReceiptStatus::NeedsRevision
+            (ReceiptStatus::NeedsRevision, None)
         };
         Ok(StepReceipt {
             status,
@@ -1844,7 +1965,7 @@ impl RemoteRunDriver {
             filed_issue: None,
             executed_role: None,
             acceptance: None,
-            result: None,
+            result,
             report: std::collections::BTreeMap::new(),
             hashes: std::collections::BTreeMap::new(),
             items: None,
@@ -2732,15 +2853,6 @@ impl RemoteRunDriver {
                 "await_human carries an invalid binds key".into(),
             ));
         }
-        if wait
-            .evidence_stage_id
-            .as_deref()
-            .is_some_and(|s| !is_wire_id(s))
-        {
-            return Err(BrainClientError::Protocol(
-                "await_human carries an invalid evidence_stage_id".into(),
-            ));
-        }
 
         // Engine 9: verify `reads_stages`, fill `question_fill`, and extract `questions_from`
         // strictly on-device before showing the wait. If any required stage output is missing,
@@ -2893,7 +3005,6 @@ impl RemoteRunDriver {
             (None, None) => None,
         };
         let evidence = self.exec.wait_plan_evidence(run_id, &wait);
-        let explicit_evidence_stage_id = wait.evidence_stage_id.clone();
         let pending = PendingHuman::from_directive(run_id, wait)
             .with_local_note(note.as_deref())
             .with_plan_evidence(evidence);
@@ -2903,14 +3014,11 @@ impl RemoteRunDriver {
         let wait_binding = ApprovedWaitBinding {
             action_key: pending.action_key.clone(),
             binds: pending.binds.clone(),
-            evidence_stage_id: explicit_evidence_stage_id,
             plan_stage_id: pending.plan_stage_id.clone(),
             plan_sha256: pending.plan_sha256.clone(),
             plan_truncated: pending.plan_truncated,
             plan_invalid: pending.plan_invalid,
         };
-        // `expires_at_ms == 0` means no deadline; human waits never expire locally.
-        let _has_deadline = pending.expires_at_ms > 0;
         let mut rx = self.waits.register(pending);
         let _guard = WaitGuard {
             waits: &self.waits,
@@ -3236,9 +3344,7 @@ mod tests {
             assumption_reason: None,
             expires_at_ms: 0,
             questions: Vec::new(),
-            timeout: None,
             binds: None,
-            evidence_stage_id: None,
             question_fill: None,
             questions_from: None,
             reads_stages: Vec::new(),
@@ -3298,9 +3404,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 1,
                 questions: Vec::new(),
-                timeout: None,
                 binds: None,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3412,9 +3516,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
-                timeout: None,
                 binds: None,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3440,9 +3542,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 1_900_000_000_000,
                 questions: Vec::new(),
-                timeout: None,
                 binds: None,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3508,9 +3608,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
-                timeout: None,
                 binds: None,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3534,9 +3632,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
-                timeout: None,
                 binds: None,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3547,7 +3643,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_none_wait_has_no_deadline_rejects_unflagged_auto_and_accepts_user() {
+    async fn a_wait_with_no_deadline_refuses_auto_and_keeps_the_wait_for_the_person() {
         let waits = HumanWaits::default();
         let pending = PendingHuman::from_directive(
             "run-no-timeout",
@@ -3566,11 +3662,9 @@ mod tests {
                 action_key: None,
                 assumed: None,
                 assumption_reason: None,
-                expires_at_ms: 9_999_999,
+                expires_at_ms: 0,
                 questions: Vec::new(),
-                timeout: Some("none".into()),
                 binds: None,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3578,9 +3672,10 @@ mod tests {
             },
         );
         assert_eq!(pending.expires_at_ms, 0);
+        assert!(pending.requires_user_answer);
         let rx = waits.register(pending);
 
-        // `AnsweredBy::Auto` on an unflagged option is refused atomically without closing the wait.
+        // `AnsweredBy::Auto` is refused atomically without closing the wait.
         let auto_err = waits
             .answer(
                 "run-no-timeout",
@@ -3628,7 +3723,7 @@ mod tests {
         assert!(waits.all().is_empty());
     }
 
-    fn flagged_wait(run_id: &str, timeout: Option<&str>) -> PendingHuman {
+    fn flagged_wait(run_id: &str) -> PendingHuman {
         let opt = |id: &str, orchestrator: bool| WaitOption {
             id: id.into(),
             label: id.into(),
@@ -3649,7 +3744,6 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 9_999_999,
                 questions: Vec::new(),
-                timeout: timeout.map(str::to_owned),
                 binds: None,
                 evidence_stage_id: None,
                 question_fill: None,
@@ -3669,58 +3763,11 @@ mod tests {
         }
     }
 
-    /// Engine 15: `auto` may pick an option the flow flagged, on a timed wait and on a
-    /// `timeout: "none"` one alike; an unflagged option stays the person's and is refused
-    /// before anything is sent, leaving the wait open.
-    #[tokio::test]
-    async fn auto_answers_only_an_option_the_flow_flagged() {
-        for timeout in [None, Some("none")] {
-            let waits = HumanWaits::default();
-            let pending = flagged_wait("run-orc", timeout);
-            assert_eq!(
-                pending.orchestrator_options(),
-                vec!["repair".to_owned()],
-                "{timeout:?}"
-            );
-            let rx = waits.register(pending);
-            let refused = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                waits.answer("run-orc", by("abort", AnsweredBy::Auto)),
-            )
-            .await
-            .expect("refused at once, never handed to the run")
-            .unwrap_err();
-            assert!(
-                matches!(&refused, BrainClientError::Invalid(m) if m.contains("only the person")),
-                "{refused:?}"
-            );
-            assert_eq!(waits.all().len(), 1, "refusal leaves the wait open");
-            let task = tokio::spawn({
-                let waits = waits.clone();
-                async move {
-                    waits
-                        .answer("run-orc", by("repair", AnsweredBy::Auto))
-                        .await
-                }
-            });
-            let (got, delivered) = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
-                .await
-                .expect("flagged auto answer delivered at once")
-                .expect("flagged auto answer delivered");
-            assert_eq!(
-                (got.choice.as_str(), got.answered_by),
-                ("repair", AnsweredBy::Auto)
-            );
-            delivered.send(Ok(())).unwrap();
-            task.await.unwrap().unwrap();
-        }
-    }
-
     /// The person may still pick any option, flagged or not.
     #[tokio::test]
     async fn the_person_answers_any_option() {
         let waits = HumanWaits::default();
-        let rx = waits.register(flagged_wait("run-p", None));
+        let rx = waits.register(flagged_wait("run-p"));
         let task = tokio::spawn({
             let waits = waits.clone();
             async move { waits.answer("run-p", by("abort", AnsweredBy::User)).await }
@@ -3736,7 +3783,7 @@ mod tests {
     #[test]
     fn a_held_wait_is_hidden_from_the_person_until_released() {
         let waits = HumanWaits::default();
-        let _rx = waits.register(flagged_wait("run-h", None));
+        let _rx = waits.register(flagged_wait("run-h"));
         assert!(!waits.set_held("run-h", "w-other", true), "wrong wait");
         assert!(waits.set_held("run-h", "w-orc", true));
         assert!(waits.for_person().is_empty());
@@ -3746,7 +3793,7 @@ mod tests {
         assert!(waits.set_held("run-h", "w-orc", false));
         assert_eq!(waits.for_person().len(), 1);
 
-        let mut unflagged = flagged_wait("run-u", None);
+        let mut unflagged = flagged_wait("run-u");
         unflagged
             .options
             .iter_mut()
@@ -3789,9 +3836,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
-                timeout: None,
                 binds: Some(crate::protocol::WaitBinds::Legacy("plan".into())),
-                evidence_stage_id: Some("plan".into()),
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3851,9 +3896,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
-                timeout: None,
                 binds: Some(crate::protocol::WaitBinds::Legacy("bad\nbinds".into())),
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3871,5 +3914,279 @@ mod tests {
         assert_eq!(rejected.plan_body, None);
         assert_eq!(rejected.plan_sha256, None);
         assert!(rejected.plan_invalid);
+    }
+
+    fn answer_rule_wait(
+        kind: HumanWaitKind,
+        expires_at_ms: u64,
+        options: &[(&str, bool)],
+    ) -> AwaitHumanDirective {
+        AwaitHumanDirective {
+            wait_id: "w-rule".into(),
+            step_seq: 4,
+            stage_id: "gate".into(),
+            kind,
+            reason_code: None,
+            question: "Go on?".into(),
+            options: options
+                .iter()
+                .map(|(id, orchestrator)| WaitOption {
+                    id: (*id).into(),
+                    label: (*id).into(),
+                    orchestrator: *orchestrator,
+                })
+                .collect(),
+            action_key: None,
+            assumed: None,
+            assumption_reason: None,
+            expires_at_ms,
+            questions: Vec::new(),
+            binds: None,
+            question_fill: None,
+            questions_from: None,
+            reads_stages: Vec::new(),
+            answer_stays_local: None,
+        }
+    }
+
+    /// Answers `choice` as `by`; `Ok(true)` when the answer reached the run, and the wait is
+    /// then closed. A refused answer leaves the wait open.
+    async fn answer_as(d: AwaitHumanDirective, choice: &str, by: AnsweredBy) -> BrainResult<bool> {
+        let waits = HumanWaits::default();
+        let mut rx = waits.register(PendingHuman::from_directive("run-rule", d));
+        let mut answering = tokio::spawn({
+            let waits = waits.clone();
+            let choice = choice.to_owned();
+            async move {
+                waits
+                    .answer(
+                        "run-rule",
+                        HumanAnswer {
+                            wait_id: "w-rule".into(),
+                            choice,
+                            answer: None,
+                            answered_by: by,
+                        },
+                    )
+                    .await
+            }
+        });
+        tokio::select! {
+            got = &mut rx => {
+                let (_, delivered) = got.expect("answer handed to the run");
+                delivered.send(Ok(())).unwrap();
+                answering.await.unwrap().map(|()| true)
+            }
+            res = &mut answering => {
+                // Only a refusal finishes before the run receives the answer.
+                let err = res.unwrap().unwrap_err();
+                assert_eq!(waits.all().len(), 1, "a refused answer leaves the wait open");
+                Err(err)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_with_no_deadline_and_no_marked_option_refuses_every_automatic_answer() {
+        for kind in [
+            HumanWaitKind::ActionApproval,
+            HumanWaitKind::PlanDecision,
+            HumanWaitKind::Question,
+        ] {
+            for choice in ["approve", "decline"] {
+                let d = answer_rule_wait(kind, 0, &[("approve", false), ("decline", false)]);
+                assert!(d.has_no_timeout(), "expires_at_ms 0 is no deadline");
+                let pending = PendingHuman::from_directive("run-rule", d.clone());
+                assert!(pending.requires_user_answer);
+                assert_eq!(pending.expires_at_ms, 0);
+                let e = answer_as(d.clone(), choice, AnsweredBy::Auto)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(e, BrainClientError::Invalid(_)),
+                    "{kind:?} {choice}: {e:?}"
+                );
+                assert!(answer_as(d, choice, AnsweredBy::User).await.unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_leaves_out_its_deadline_waits_for_a_person() {
+        for kind in ["action_approval", "plan_decision", "question"] {
+            let d: AwaitHumanDirective = serde_json::from_value(serde_json::json!({
+                "wait_id": "w-rule", "step_seq": 4, "stage_id": "gate", "kind": kind,
+                "question": "Go on?",
+                "options": [{"id": "approve", "label": "Approve"},
+                            {"id": "decline", "label": "Decline"}]
+            }))
+            .expect("a wait without expires_at_ms parses");
+            assert_eq!(d.expires_at_ms, 0, "{kind}");
+            assert!(d.has_no_timeout(), "{kind}");
+            assert!(
+                PendingHuman::from_directive("run-rule", d.clone()).requires_user_answer,
+                "{kind}"
+            );
+            for choice in ["approve", "decline"] {
+                let e = answer_as(d.clone(), choice, AnsweredBy::Auto)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(e, BrainClientError::Invalid(_)),
+                    "{kind} {choice}: {e:?}"
+                );
+            }
+        }
+    }
+
+    /// In 0.1.70 a wait with options marked for the Orchestrator still goes to the person:
+    /// it is listed with every option, marked or not, and a person may pick any of them.
+    #[tokio::test]
+    async fn a_wait_with_marked_options_shows_every_option_to_the_person_who_may_pick_any() {
+        for expires in [0, 1_900_000_000_000] {
+            for kind in [HumanWaitKind::ActionApproval, HumanWaitKind::Question] {
+                let options = [("approve", true), ("decline", false), ("later", true)];
+                let d = answer_rule_wait(kind, expires, &options);
+                let waits = HumanWaits::default();
+                let _rx = waits.register(PendingHuman::from_directive("run-rule", d.clone()));
+                let listed = waits.all();
+                assert_eq!(listed.len(), 1, "{kind:?} {expires}");
+                let shown: Vec<(&str, bool)> = listed[0]
+                    .options
+                    .iter()
+                    .map(|o| (o.id.as_str(), o.orchestrator))
+                    .collect();
+                assert_eq!(shown, options, "{kind:?} {expires}");
+                for (choice, _) in options {
+                    assert!(
+                        answer_as(d.clone(), choice, AnsweredBy::User)
+                            .await
+                            .unwrap(),
+                        "{kind:?} {expires} {choice}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_with_no_deadline_takes_an_automatic_answer_only_for_its_marked_option() {
+        let d = answer_rule_wait(
+            HumanWaitKind::Question,
+            0,
+            &[("retry", true), ("abort", false)],
+        );
+        assert!(answer_as(d.clone(), "retry", AnsweredBy::Auto)
+            .await
+            .unwrap());
+        let e = answer_as(d.clone(), "abort", AnsweredBy::Auto)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, BrainClientError::Invalid(_)), "{e:?}");
+        assert!(answer_as(d, "abort", AnsweredBy::User).await.unwrap());
+        // The flag reaches the card as the cell sent it, and is left out when false.
+        let shown = serde_json::to_value(PendingHuman::from_directive(
+            "run-rule",
+            answer_rule_wait(
+                HumanWaitKind::Question,
+                0,
+                &[("retry", true), ("abort", false)],
+            ),
+        ))
+        .unwrap();
+        assert_eq!(shown["options"][0]["orchestrator"], true);
+        assert!(shown["options"][1].get("orchestrator").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_approval_with_a_deadline_takes_only_an_automatic_decline() {
+        let soon = 1_900_000_000_000;
+        // A deadline already past is still a deadline: the cell, not Desktop, closes the wait.
+        for (kind, expires) in [
+            (HumanWaitKind::ActionApproval, soon),
+            (HumanWaitKind::PlanDecision, soon),
+            (HumanWaitKind::ActionApproval, 1),
+        ] {
+            let d = answer_rule_wait(kind, expires, &[("approve", false), ("decline", false)]);
+            assert!(!d.has_no_timeout());
+            assert!(answer_as(d.clone(), "decline", AnsweredBy::Auto)
+                .await
+                .unwrap());
+            let e = answer_as(d.clone(), "approve", AnsweredBy::Auto)
+                .await
+                .unwrap_err();
+            assert!(matches!(e, BrainClientError::Invalid(_)), "{kind:?}: {e:?}");
+            assert!(answer_as(d, "approve", AnsweredBy::User).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_automatic_answer_is_refused_unless_it_is_the_cells_own_decline_option() {
+        let soon = 1_900_000_000_000;
+        type Case<'a> = (HumanWaitKind, &'a [(&'a str, bool)], &'a str);
+        let cases: [Case; 9] = [
+            // Other ways of saying no are not the cell's decline.
+            (
+                HumanWaitKind::ActionApproval,
+                &[("approve", false), ("reject", false)],
+                "reject",
+            ),
+            (
+                HumanWaitKind::ActionApproval,
+                &[("approve", false), ("abort", false)],
+                "abort",
+            ),
+            // Names are compared exactly.
+            (
+                HumanWaitKind::ActionApproval,
+                &[("approve", false), ("decline", false)],
+                "DECLINE",
+            ),
+            (
+                HumanWaitKind::ActionApproval,
+                &[("APPROVE", false), ("DECLINE", false)],
+                "DECLINE",
+            ),
+            (
+                HumanWaitKind::PlanDecision,
+                &[("approve", false), ("decline", false)],
+                "REJECT",
+            ),
+            // A decline the wait does not offer.
+            (HumanWaitKind::ActionApproval, &[], "decline"),
+            (
+                HumanWaitKind::ActionApproval,
+                &[("approve", false), ("reject", false)],
+                "decline",
+            ),
+            // A deadline does not open a question or an escalation to automation.
+            (
+                HumanWaitKind::Question,
+                &[("yes", false), ("decline", false)],
+                "decline",
+            ),
+            (
+                HumanWaitKind::Escalation,
+                &[("retry", false), ("decline", false)],
+                "decline",
+            ),
+        ];
+        for (kind, options, choice) in cases {
+            let d = answer_rule_wait(kind, soon, options);
+            // The rule itself, apart from the options check `answer` makes first.
+            assert!(
+                !PendingHuman::from_directive("run-1", d.clone()).takes_auto(choice),
+                "{kind:?} {options:?} {choice}"
+            );
+            let e = answer_as(d, choice, AnsweredBy::Auto).await.unwrap_err();
+            assert!(
+                matches!(e, BrainClientError::Invalid(_)),
+                "{kind:?} {options:?} {choice}: {e:?}"
+            );
+        }
+        // A marked option is matched exactly too.
+        let d = answer_rule_wait(HumanWaitKind::Question, 0, &[("Yes", true), ("no", false)]);
+        assert!(answer_as(d.clone(), "yes", AnsweredBy::Auto).await.is_err());
+        assert!(answer_as(d, "Yes", AnsweredBy::Auto).await.unwrap());
     }
 }

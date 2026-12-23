@@ -246,6 +246,8 @@ pub struct Threads {
     pub(crate) config_lock: Mutex<()>,
     /// This computer's device id, for approvals answered here (installed by the host).
     local_device: Mutex<Option<tamma_core::origin::LocalDeviceId>>,
+    /// Verified prompts loaded from the R2 store (installed by the host from `FlowStore`).
+    pub(crate) store_prompts: Mutex<Arc<tamma_workflows::flow_store::LoadedPrompts>>,
 }
 
 impl std::fmt::Debug for Threads {
@@ -307,7 +309,21 @@ impl Threads {
             kicker: Mutex::new(None),
             config_lock: Mutex::new(()),
             local_device: Mutex::new(None),
+            store_prompts: Mutex::default(),
         })
+    }
+
+    /// Updates the verified R2 prompt store snapshot backing Settings and local prompt resolution.
+    pub fn set_store_prompts(&self, loaded: tamma_workflows::flow_store::LoadedPrompts) {
+        *self.store_prompts.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(loaded);
+    }
+
+    /// Current verified R2 prompt store snapshot.
+    pub fn store_prompts(&self) -> Arc<tamma_workflows::flow_store::LoadedPrompts> {
+        self.store_prompts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Installs how to read this computer's device id, recorded with approvals answered here.

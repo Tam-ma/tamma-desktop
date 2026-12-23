@@ -60,7 +60,7 @@ pub struct ReqQuestion {
 pub struct WaitChoice {
     pub id: String,
     pub label: String,
-    /// Engine 15: the flow lets the Orchestrator pick this choice. Absent: the person's only.
+    /// The cell marked this choice for the Orchestrator (`orchestrator: true` on the wire).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub orchestrator: bool,
 }
@@ -75,13 +75,28 @@ impl WaitChoice {
         }
     }
 
-    /// [`Self::new`], with the flow's `orchestrator` flag.
-    pub fn flagged(id: &str, label: &str, orchestrator: bool) -> Self {
-        WaitChoice {
-            orchestrator,
-            ..Self::new(id, label)
-        }
+    /// This choice, marked (or not) for the Orchestrator as the cell sent it.
+    #[must_use]
+    pub fn for_orchestrator(mut self, marked: bool) -> Self {
+        self.orchestrator = marked;
+        self
     }
+}
+
+/// Whether an answer not given by the person may pick `choice` on `wait` of a requirements,
+/// debug or coding run. These runs are never catalog flows: Tamma AI starts them only as
+/// `desktop-requirements`, `desktop-debug` or `desktop-coding` (the starts refuse any other
+/// flow), and those flows keep their automation. A catalog flow's wait takes the full answer
+/// rule on the run path instead (`HumanWaits::answer`). What still holds here: a wait with no
+/// deadline whose options Tamma AI marked for the Orchestrator takes an automatic answer only
+/// for a marked option (this computer's own waits mark nothing).
+pub(crate) fn auto_answer_allowed(wait: &ReqWait, choice: &str) -> bool {
+    !wait.options.iter().any(|o| o.orchestrator)
+        || wait.expires_at_ms.is_some()
+        || wait
+            .options
+            .iter()
+            .any(|o| o.id == choice && o.orchestrator)
 }
 
 impl ReqWait {
@@ -137,6 +152,9 @@ pub enum ReqDecision {
         /// The Brain step's original raw role (for debugging), when a Brain step drove this.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         brain_role: Option<String>,
+        /// Earlier stages of this run whose saved results the step reads (`reads_stages`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reads_stages: Vec<String>,
     },
     Await(ReqWait),
     Complete {

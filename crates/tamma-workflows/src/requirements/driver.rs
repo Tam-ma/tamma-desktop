@@ -719,6 +719,8 @@ fn evaluate_approval_policy_with_warn(
 
 /// Where why a requirements write was sent back is kept for its next attempt.
 const RETRY_SCOPE: &str = "requirements.retry";
+/// The earlier stages the current step reads (`reads_stages`), kept until the next step.
+const READS_SCOPE: &str = "requirements.reads_stages";
 /// Where every change the person asked for at approval is kept, in order (keyed by the
 /// requirements run): the document's own copy is cleared once the writer applies it, but the
 /// change stays part of the request, and its asked items.
@@ -1671,6 +1673,12 @@ impl Workflows {
                         }
                     }
                 };
+                let mut prompt = stages::prompt(&row.stage, role_prompt.as_deref(), &inp);
+                let reads: Vec<String> = self
+                    .read(|c| crate::inputs::kept(c, READS_SCOPE, &row.run_id))?
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                prompt.push_str(&stages::read_stage_results(&reads, &inp));
                 let turn = RequirementsTurn {
                     op_id,
                     workflow_id,
@@ -1681,7 +1689,7 @@ impl Workflows {
                     action: action.into(),
                     brain_role,
                     live_turn_id: Some(live_turn_id),
-                    prompt: stages::prompt(&row.stage, role_prompt.as_deref(), &inp),
+                    prompt,
                 };
                 let reply = self.cfg.ports.requirements.turn(&turn);
                 if let Err(err) = &reply {
@@ -1896,7 +1904,13 @@ impl Workflows {
                     stage_id,
                     step_seq,
                     brain_role,
+                    reads_stages,
                 } => {
+                    if reads_stages.is_empty() {
+                        crate::inputs::forget(tx, READS_SCOPE, &row.run_id)?;
+                    } else {
+                        crate::inputs::keep(tx, READS_SCOPE, &row.run_id, &json!(reads_stages))?;
+                    }
                     match brain_role.as_deref().filter(|r| !r.is_empty()) {
                         Some(br) => {
                             lock(&self.req_brain_roles).insert(row.run_id.clone(), br.to_owned());
@@ -1977,6 +1991,10 @@ impl Workflows {
                     let questions = w.questions.len();
                     let wait_id = w.wait_id.clone();
                     let kind = w.kind.clone();
+                    // A Tamma AI wait the cell marked for the Orchestrator, with no deadline,
+                    // takes an answer on the person's behalf only for a marked choice.
+                    let may_approve = super::auto_answer_allowed(&w, policy::CHOICE_APPROVE);
+                    let may_change = super::auto_answer_allowed(&w, policy::CHOICE_CHANGE);
                     // Both Local and Brain approval waits follow the automation level of the
                     // action the wait names (e.g. `doc.accept.acceptance_criteria`); a wait
                     // that names no action keeps asking the person. At or above the level, the
@@ -1999,7 +2017,7 @@ impl Workflows {
                     } else {
                         0
                     };
-                    let late = unwritten && late_used < u64::from(MAX_LATE_CHANGES);
+                    let late = unwritten && late_used < u64::from(MAX_LATE_CHANGES) && may_change;
                     let ask_decision = if row.stage == ASK
                         && questions > 0
                         && w.options.iter().any(|o| o.id == policy::CHOICE_ANSWER)
@@ -2016,9 +2034,10 @@ impl Workflows {
                     } else {
                         None
                     };
-                    let automated = approve_decision
-                        .as_ref()
-                        .is_some_and(is_automated_threshold);
+                    let automated = may_approve
+                        && approve_decision
+                            .as_ref()
+                            .is_some_and(is_automated_threshold);
                     row.wait = Some(w);
                     if fresh {
                         let note: String = if late {
@@ -2651,6 +2670,11 @@ impl Workflows {
             if !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
+            if by != crate::orc::asks::PERSON && !super::auto_answer_allowed(&wait, &choice) {
+                return Err(WorkflowError::invalid(
+                    "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator.",
+                ));
+            }
             let mut data = store::data(tx, run_id)?;
             if (automated_only || person_message_id.is_some()) && choice == policy::CHOICE_PROCEED {
                 return Err(WorkflowError::invalid(
@@ -3135,6 +3159,13 @@ impl Workflows {
                     }
                     let should_approve = if r.stage == APPROVE {
                         match r.wait.as_ref() {
+                            Some(wait)
+                                if !super::auto_answer_allowed(wait,
+                                    policy::CHOICE_APPROVE,
+                                ) =>
+                            {
+                                false
+                            }
                             Some(wait) => matches!(
                                 evaluate_approval_policy_with_warn(
                                     tx,

@@ -58,6 +58,7 @@ fn step(seq: u32, stage: &str, role: Role, calls: Vec<ExactCall>) -> StepDirecti
         after_calls: None,
         seats: Vec::new(),
         pass: None,
+        prompt: None,
         count_targets: None,
     }
 }
@@ -102,9 +103,7 @@ fn wait(wait_id: &str, stage: &str, question: &str) -> AwaitHumanDirective {
         assumption_reason: None,
         expires_at_ms: 0,
         questions: Vec::new(),
-        timeout: None,
         binds: None,
-        evidence_stage_id: None,
         question_fill: None,
         questions_from: None,
         reads_stages: Vec::new(),
@@ -534,7 +533,6 @@ async fn a_wait_whose_fill_has_no_stage_output_is_answered_not_shown() {
 fn open_wait() -> AwaitHumanDirective {
     let mut ask = wait("wait-open", "confirm", "Go ahead with the made-up change?");
     ask.expires_at_ms = 0;
-    ask.timeout = Some("none".into());
     ask
 }
 
@@ -572,12 +570,9 @@ async fn an_open_wait_stays_open_across_many_event_reads_then_takes_the_answer()
         "the card is not the open wait"
     );
     assert!(card["expires_at_ms"] == 0, "the open wait has a deadline");
-    // No option is flagged for the Orchestrator (engine 15), so only the person answers it.
     assert!(
-        card["options"]
-            .as_array()
-            .is_some_and(|o| o.iter().all(|o| o.get("orchestrator").is_none())),
-        "the open wait lets the Orchestrator answer"
+        card["requires_user_answer"] == true,
+        "the open wait does not require a person's answer"
     );
     assert!(
         card.get("held_for_orchestrator").is_none(),

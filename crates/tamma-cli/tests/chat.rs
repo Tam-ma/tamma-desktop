@@ -58,6 +58,7 @@ impl ChatFx {
         tamma_core::unattended::init(Some(dir.path())).unwrap();
         let root = tamma_core::StateRoot::open(dir.path()).unwrap();
         tamma_workflows::tutorial::testing::seed_finished(&root.path().join("workflows")).unwrap();
+        tamma_workflows::role_prompts::testing::seed_system_prompts(root.path()).unwrap();
         let home = Home { dir, root };
         let fake_home = tempfile::Builder::new().prefix("fh").tempdir().unwrap();
         let repo = tempfile::Builder::new().prefix("rp").tempdir().unwrap();
