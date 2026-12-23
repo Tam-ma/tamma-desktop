@@ -98,7 +98,12 @@ fn value_of<'a>(argv: &'a [String], names: &[&str]) -> Option<&'a str> {
 fn redis_command(argv: &[String]) -> Option<&str> {
     let mut words = argv.iter().skip(1);
     while let Some(word) = words.next() {
-        if matches!(word.as_str(), "-h" | "-p" | "-n") {
+        // The options that take a value: the server's URL, address, port, database, password,
+        // user and socket.
+        if matches!(
+            word.as_str(),
+            "-h" | "-p" | "-n" | "-u" | "-a" | "-s" | "--user" | "--pass"
+        ) {
             words.next();
         } else if !word.starts_with('-') {
             return Some(word);
