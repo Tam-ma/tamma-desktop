@@ -8223,3 +8223,150 @@ fn the_persons_answer_is_still_their_answer() {
     assert_eq!(answer["kind"], "answer", "{answer}");
     assert!(get(&wf, &run)["assumptions"].as_array().unwrap().is_empty());
 }
+
+/// The person picks an Arabic option in chat; the Orchestrator passes it on with their
+/// message id. First it forwards a different Arabic answer, which is refused; then the option
+/// they picked, which is stored as the person's answer.
+#[test]
+fn an_arabic_option_the_person_picked_in_chat_is_their_answer() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    set_dial(&wf, 75);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "من يمكنه تصدير الفواتير؟", "options": ["المسؤولون", "الجميع"]}]}),
+    );
+    let started = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "تصدير الفواتير",
+                "brief": "اسمح بتصدير الفواتير",
+                "input": {"original_request": "اسمح بتصدير الفواتير"},
+                "requirements": {"origin": "chat", "request_id": "msg-1"}}),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    let qid = r["wait"]["questions"][0]["id"].as_str().unwrap().to_owned();
+
+    // The person clicks the option "الجميع": its text is their message.
+    tamma_says(&h, "شكرًا.", vec![]);
+    let picked = person_says(&wf, "الجميع");
+    let msg = picked["message_id"].as_str().unwrap().to_owned();
+
+    // Forwarding another option as theirs is refused; forwarding the one they picked is theirs.
+    let forward = |answer: &str| ToolCall {
+        tool: "workflow.answer".into(),
+        args: json!({"workflow_id": work, "choice": "answer",
+            "answers": [{"question_id": qid, "answer": answer}], "person_message_id": msg}),
+    };
+    tamma_says(
+        &h,
+        "Passing it on.",
+        vec![forward("المسؤولون"), forward("الجميع")],
+    );
+    tamma_says(&h, "تم.", vec![]);
+    let out = person_says(&wf, "تابع من فضلك");
+    let results = out["tool_results"].as_array().unwrap();
+    assert_ne!(results[0]["status"], "completed", "{out}");
+    assert_eq!(results[1]["status"], "completed", "{out}");
+    assert_eq!(results[1]["result"]["answered_by"], "person", "{out}");
+
+    let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert_eq!(answered[0]["answeredBy"], "person");
+    let incorporate = model.last_prompt("incorporate");
+    assert!(incorporate.contains("Answer: الجميع"), "{incorporate}");
+    assert!(!incorporate.contains("Tamma assumed"), "{incorporate}");
+    let ledger = asked_ledger(&h, &work);
+    let item = ledger["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["quote"] == "الجميع")
+        .cloned()
+        .unwrap_or_else(|| panic!("{ledger}"));
+    assert_eq!(item["kind"], "answer", "{item}");
+    assert!(get(&wf, &run)["assumptions"].as_array().unwrap().is_empty());
+}
+
+/// The Orchestrator's own Arabic choice for a held question is its assumption, never the
+/// person's answer.
+#[test]
+fn the_orchestrators_arabic_choice_stays_its_assumption() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |_project: String, message: String| {
+        sink.lock().unwrap().push(message);
+    }));
+    set_dial(&wf, 100);
+    allow_resolve_ambiguity(&wf);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "من يمكنه تصدير الفواتير؟", "options": ["المسؤولون", "الجميع"]}]}),
+    );
+    let (work, run) = start(&wf, "اسمح بتصدير الفواتير");
+    assert_eq!(get(&wf, &run)["held_for"], "orchestrator");
+    let (wake, body) = ask_wakes(&h).pop().unwrap();
+    let qid = body["ask"]["questions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tamma_says(
+        &h,
+        "Answering.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer", "assumptions": [
+                {"about": "من يمكنه تصدير الفواتير؟", "chose": "المسؤولون فقط", "keeps_existing": true,
+                 "why": "لا يرى الفواتير اليوم إلا المسؤولون", "ask_id": qid}]}),
+        }],
+    );
+    tamma_says(&h, "Answered.", vec![]);
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+
+    let incorporate = model.last_prompt("incorporate");
+    assert!(
+        incorporate.contains(&format!(
+            "{} المسؤولون فقط",
+            tamma_workflows::requirements::stages::TAMMA_ANSWER
+        )),
+        "{incorporate}"
+    );
+    assert!(
+        !incorporate.contains("Answer: المسؤولون فقط"),
+        "{incorporate}"
+    );
+    let r = get(&wf, &run);
+    let assumed = r["assumptions"].as_array().unwrap();
+    assert!(
+        assumed.iter().any(|a| a["chose"] == "المسؤولون فقط"
+            && a["by"] == "orchestrator"
+            && a["keeps_existing"] == true),
+        "{r}"
+    );
+    let ledger = asked_ledger(&h, &work);
+    let item = ledger["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| {
+            i["quote"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("المسؤولون فقط")
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("{ledger}"));
+    assert_eq!(item["kind"], "assumption", "{item}");
+}
