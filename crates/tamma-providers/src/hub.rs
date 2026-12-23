@@ -12524,8 +12524,6 @@ fn sanitize_catalog(models: &[String]) -> Vec<String> {
     out
 }
 
-/// The owner supplies its authorized canonical root. Reject a removed root, a file,
-/// or a new symlink redirecting the launch outside that root.
 /// Where turns that name no folder get theirs ([`own_turn_folder`]), under Tamma's folder (the
 /// state root: the only place outside a run a turn policy accepts as a run or scratch folder).
 /// The daemon clears it at startup ([`sweep_own_turn_folders`]).
@@ -12611,6 +12609,8 @@ pub fn sweep_own_turn_folders(state_root: &std::path::Path) -> usize {
     removed
 }
 
+/// The owner supplies its authorized canonical root. Reject a removed root, a file,
+/// or a new symlink redirecting the launch outside that root.
 fn validated_turn_root(root: &std::path::Path) -> Result<PathBuf, HubError> {
     let path = tamma_core::paths::canonicalize(root)
         .map_err(|e| HubError::invalid(format!("invalid turn directory: {e}")))?;

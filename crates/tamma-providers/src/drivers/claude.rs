@@ -1830,6 +1830,12 @@ fn absolute_config_path(instance: &ProviderInstance, key: &str) -> Option<String
         .map(str::to_owned)
 }
 
+/// The turn runs in a project or worktree folder: not the profile fallback, and not a private
+/// folder the hub gave a turn that named none ([`DriverContext::own_folder`]).
+fn project_folder(ctx: &DriverContext) -> bool {
+    ctx.cwd.is_some() && !ctx.own_folder
+}
+
 /// `--settings` permission rules that prevent Claude Code's built-in file tools from silently
 /// bypassing Tamma's `can_use_tool` gate inside `~/.claude*/projects/**` (and any configured
 /// absolute `CLAUDE_CONFIG_DIR/projects/**`).
@@ -1843,12 +1849,6 @@ fn absolute_config_path(instance: &ProviderInstance, key: &str) -> Option<String
 ///   stdio before Claude Code's default-mode / `CLAUDE_CONFIG_DIR` auto-allow or `--allowedTools`,
 ///   so Tamma's gate can allow ONLY the active turn's own `tool-results/` read-only while refusing
 ///   everything else at level 101.
-/// The turn runs in a project or worktree folder: not the profile fallback, and not a private
-/// folder the hub gave a turn that named none ([`DriverContext::own_folder`]).
-fn project_folder(ctx: &DriverContext) -> bool {
-    ctx.cwd.is_some() && !ctx.own_folder
-}
-
 fn claude_projects_permissions(ctx: &DriverContext) -> Value {
     let mut prefixes = vec!["~/.claude*/projects".to_owned()];
     if let Some(raw_dir) = ctx.env.get("CLAUDE_CONFIG_DIR") {
