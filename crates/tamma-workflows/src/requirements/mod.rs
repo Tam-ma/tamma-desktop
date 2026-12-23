@@ -18,6 +18,7 @@
 //! document never leave this computer and never go into events. The server keeps only the
 //! questions and the document's hash; events carry ids, stages and counts.
 
+pub mod assumed;
 pub mod policy;
 pub mod stages;
 

@@ -40,7 +40,7 @@
   let change = $state("");
   let changing = $state(false);
   let sending = $state<string | null>(null);
-  let submittedQa = $state<{ key: string; question: string; answer: string }[]>([]);
+  let submittedQa = $state<{ key: string; question: string; answer: string; byPerson: boolean }[]>([]);
   let submittedNote = $state<string | null>(null);
 
   let lastRunId = "";
@@ -159,7 +159,7 @@
       });
       if (choice === "answer" && snapshotWait) {
         const pairs = snapshotWait.questions
-          .map((q) => ({ key: `${snapshotWait.waitId}:${q.id}`, question: q.text, answer: (snapshotAnswers[q.id] ?? "").trim() }))
+          .map((q) => ({ key: `${snapshotWait.waitId}:${q.id}`, question: q.text, answer: (snapshotAnswers[q.id] ?? "").trim(), byPerson: true }))
           .filter((entry) => entry.answer.length > 0);
         if (pairs.length > 0) submittedQa = pairs;
         submittedNote = snapshotNote || null;
@@ -176,26 +176,29 @@
     const qMap = new Map<string, string>();
     for (const q of detail?.questions ?? []) qMap.set(q.id, q.text);
     for (const q of wait?.questions ?? []) qMap.set(q.id, q.text);
-    const items: { key: string; question: string; answer: string }[] = [];
-    const notes: { key: string; text: string }[] = [];
-    for (const round of detail?.answers ?? []) {
+    const items: { key: string; question: string; answer: string; byPerson: boolean }[] = [];
+    const notes: { key: string; text: string; byPerson: boolean }[] = [];
+    for (const [i, round] of (detail?.answers ?? []).entries()) {
+      // Tamma's rounds are its assumptions: never labelled as the person's answer.
+      const who = round.byPerson ? "" : ":tamma";
       for (const ans of round.answers) {
         const trimmed = ans.answer.trim();
         if (!trimmed) continue;
         items.push({
-          key: `r${round.round}:${ans.questionId}`,
+          key: `r${round.round}:${i}:${ans.questionId}${who}`,
           question: qMap.get(ans.questionId) ?? ans.questionId,
           answer: trimmed,
+          byPerson: round.byPerson,
         });
       }
       if (round.note && round.note.trim()) {
-        notes.push({ key: `r${round.round}:note`, text: round.note.trim() });
+        notes.push({ key: `r${round.round}:${i}:note${who}`, text: round.note.trim(), byPerson: round.byPerson });
       }
     }
     if (items.length === 0 && notes.length === 0 && (submittedQa.length > 0 || submittedNote)) {
       return {
         items: submittedQa,
-        notes: submittedNote ? [{ key: "local:note", text: submittedNote }] : [],
+        notes: submittedNote ? [{ key: "local:note", text: submittedNote, byPerson: true }] : [],
       };
     }
     return { items, notes };
@@ -350,8 +353,8 @@
               <dt class="text-fg">
                 <MarkdownText class="text-xs leading-relaxed" text={qa.question} />
               </dt>
-              <dd class="mt-1.5 rounded border border-ok/30 bg-bubble/60 px-2.5 py-1.5 text-fg" data-testid="requirements-qa-answer">
-                <span class="block text-2xs font-medium text-muted">{i18n.t("requirements.qa.yourAnswer")}</span>
+              <dd class="mt-1.5 rounded border px-2.5 py-1.5 text-fg {qa.byPerson ? 'border-ok/30 bg-bubble/60' : 'border-warn/40 bg-surface-2'}" data-testid="requirements-qa-answer" data-by={qa.byPerson ? "person" : "tamma"}>
+                <span class="block text-2xs font-medium text-muted">{i18n.t(qa.byPerson ? "requirements.qa.yourAnswer" : "requirements.qa.tammaAssumed")}</span>
                 <MarkdownText class="mt-0.5 text-xs leading-relaxed" text={qa.answer} />
               </dd>
             </div>
@@ -359,8 +362,8 @@
         </dl>
       {/if}
       {#each qaHistory.notes as n (n.key)}
-        <div class="mt-1.5 rounded border border-ok/30 bg-bubble/60 px-2.5 py-1.5 text-fg" data-testid="requirements-qa-note">
-          <span class="block text-2xs font-medium text-muted">{i18n.t("requirements.qa.note")}</span>
+        <div class="mt-1.5 rounded border px-2.5 py-1.5 text-fg {n.byPerson ? 'border-ok/30 bg-bubble/60' : 'border-warn/40 bg-surface-2'}" data-testid="requirements-qa-note" data-by={n.byPerson ? "person" : "tamma"}>
+          <span class="block text-2xs font-medium text-muted">{i18n.t(n.byPerson ? "requirements.qa.note" : "requirements.qa.tammaNote")}</span>
           <p class="mt-0.5 whitespace-pre-wrap break-words text-xs">{n.text}</p>
         </div>
       {/each}
@@ -372,6 +375,41 @@
     <p class="text-2xs text-faint">{i18n.t("requirements.document.hint")}</p>
     {#if detail?.assumptionReason}
       <p class="mt-1 text-2xs text-warn" data-testid="requirements-assumed">{i18n.t("requirements.assumed")}</p>
+    {/if}
+    {#if (detail?.assumptions ?? []).length > 0}
+      <div class="mt-1.5 rounded-md border border-warn/40 bg-surface px-3 py-2" data-testid="requirements-assumptions">
+        <h4 class="text-2xs font-semibold text-muted">{i18n.t("requirements.assumptions.title")}</h4>
+        <p class="text-2xs text-faint">{i18n.t("requirements.assumptions.hint")}</p>
+        <ul class="mt-1.5 space-y-1.5">
+          {#each detail?.assumptions ?? [] as a, i (i)}
+            <li class="rounded border border-line/50 bg-surface-2/60 px-2.5 py-1.5" data-testid="requirements-assumption" data-keeps={a.keepsExisting === null ? "unknown" : String(a.keepsExisting)}>
+              {#if a.about}
+                <p class="text-2xs font-medium text-muted">{a.about}</p>
+              {:else if a.from === "change"}
+                <p class="text-2xs font-medium text-muted">{i18n.t("requirements.assumptions.change")}</p>
+              {/if}
+              <p class="mt-0.5 whitespace-pre-wrap break-words text-xs text-fg">{a.from === "unreadable" ? i18n.t("requirements.assumptions.unreadable") : a.chose}</p>
+              {#if a.keepsExisting === false}
+                <p class="mt-1 text-2xs font-medium text-warn" data-testid="requirements-assumption-changes">
+                  {a.changes ? i18n.t("requirements.assumptions.changesExistingWhat", { changes: a.changes }) : i18n.t("requirements.assumptions.changesExisting")}
+                </p>
+              {:else if a.keepsExisting === null}
+                <p class="mt-1 text-2xs text-warn" data-testid="requirements-assumption-unstated">{i18n.t("requirements.assumptions.mayChangeExisting")}</p>
+              {/if}
+              {#if a.why}
+                <p class="mt-0.5 text-2xs text-faint">{i18n.t("requirements.assumptions.why", { why: a.why })}</p>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+        {#if (detail?.assumptionsNotShown ?? 0) > 0}
+          <p class="mt-1 text-2xs text-faint" data-testid="requirements-assumptions-more">
+            {detail?.assumptionsNotShown === 1
+              ? i18n.t("requirements.assumptions.moreOne")
+              : i18n.t("requirements.assumptions.more", { count: detail?.assumptionsNotShown ?? 0 })}
+          </p>
+        {/if}
+      </div>
     {/if}
     {#if !documentReady}
       <p class="mt-1.5 text-2xs text-faint" role="status" data-testid="requirements-document-loading">{i18n.t("requirements.document.loading")}</p>

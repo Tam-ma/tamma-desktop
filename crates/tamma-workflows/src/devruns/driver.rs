@@ -8803,7 +8803,8 @@ impl Workflows {
                     msg_id,
                     intent,
                     required_key.as_deref(),
-                )?);
+                )?
+                .receipt);
             }
             let count = answers.len() + usize::from(note.is_some());
             let forwarded_answer = note

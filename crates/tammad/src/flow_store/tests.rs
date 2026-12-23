@@ -209,13 +209,27 @@ impl Publisher {
         };
         let payload = json!({"schema": "tamma.flow-index.v1", "target": "desktop",
             "channel": "production", "seq": seq, "commit": "0", "flows": flows});
-        let payload = serde_json::to_vec(&payload).unwrap();
+        (self.sign(&payload), files)
+    }
+
+    /// An index of no flows and `prompts`, as the index lists them.
+    fn publish_prompts(&self, seq: u64, prompts: Value) -> Vec<u8> {
+        self.sign(
+            &json!({"schema": "tamma.flow-index.v1", "target": "desktop",
+            "channel": "production", "seq": seq, "commit": "0", "flows": {},
+            "prompts": prompts}),
+        )
+    }
+
+    /// The signed envelope of `payload`.
+    fn sign(&self, payload: &Value) -> Vec<u8> {
+        let payload = serde_json::to_vec(payload).unwrap();
         let covered = [b"tamma-flow-index.v1\n".as_slice(), &payload].concat();
         let sig = URL_SAFE_NO_PAD.encode(self.key.sign(&covered).to_bytes());
         let index = json!({"schema": "tamma.signed-flow-index.v1",
             "payload": URL_SAFE_NO_PAD.encode(&payload),
             "signatures": [{"key_id": "test-a", "sig": sig}]});
-        (serde_json::to_vec(&index).unwrap(), files)
+        serde_json::to_vec(&index).unwrap()
     }
 }
 
@@ -459,6 +473,78 @@ async fn a_flow_that_is_off_is_logged_once() {
     let flows = open().await.unwrap();
     assert!(flows.check().await);
     assert_eq!(count(&flows), (0, 0));
+}
+
+/// The 0.1.70 failure through the daemon's own check: a prompt in the hashed path form the live
+/// store uses is downloaded from that path and given to the workflows; one the reader refuses is
+/// never asked for, and its refusal is logged once however many checks see it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hashed_prompt_is_fetched_and_a_refused_one_is_logged_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, p) = (Server::start(), Publisher::new());
+    let text = b"---\nversion: 1\n---\nPlan the work.\n";
+    let path = format!("prompts/architect/plan-work/{}.md", sha(text));
+    let refused_path = format!("prompts/developer/implement/{}.md", sha(b"other"));
+    let index = p.publish_prompts(
+        1,
+        json!({
+            "architect/plan-work": {"path": path, "sha256": sha(text), "size": text.len(),
+                                    "version": 1},
+            "developer/implement": {"path": refused_path, "sha256": sha(text),
+                                    "size": text.len(), "version": 1},
+        }),
+    );
+    server.put("index.json", 200, None, &index);
+    server.put(&path, 200, None, text);
+    server.put(&refused_path, 200, None, text);
+    let wf = workflows(dir.path());
+    let config = p.config(&server.address);
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let flows = flows.await.unwrap();
+
+    assert!(flows.check().await);
+    let asked = server.asked();
+    assert!(asked.contains(&format!("/production/{path}")), "{asked:?}");
+    assert!(!asked.iter().any(|a| a.contains("developer")), "{asked:?}");
+    let loaded = wf.store_prompts();
+    assert_eq!(
+        loaded.prompts["architect/plan-work"].raw.as_bytes(),
+        text.as_slice()
+    );
+    assert_eq!(loaded.listed, 2);
+    assert_eq!(
+        loaded.refused,
+        std::collections::BTreeSet::from(["developer/implement".to_owned()])
+    );
+    // Saved where the index names it, one folder per part on every OS (the path is joined with
+    // `/`, which Windows takes as a separator too).
+    let saved = std::fs::read_dir(dir.path().join("flows")).unwrap();
+    let saved: Vec<_> = saved.flatten().map(|e| e.path()).collect();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let file = saved[0]
+        .join("prompts")
+        .join("architect")
+        .join("plan-work")
+        .join(format!("{}.md", sha(text)));
+    assert_eq!(std::fs::read(&file).unwrap(), text, "{}", file.display());
+
+    // The check logged the refusal: nothing is left to log, after a second check too. As in
+    // `a_flow_that_is_off_is_logged_once`, the log itself is not read (tests in other threads
+    // can switch a log line off).
+    let chosen = flows.with_store(|s| s.choose()).await;
+    assert_eq!(chosen.refused_prompts.len(), 1);
+    assert!(flows.prompts_not_logged(&chosen).is_empty());
+    assert!(flows.check().await);
+    assert!(flows.prompts_not_logged(&chosen).is_empty());
+    // A restart logs it again, once: opening gives the workflows the saved set, and logs it.
+    let again = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let again = again.await.unwrap();
+    let key = (
+        "prompt developer/implement".to_owned(),
+        "path_not_for_key_and_sha256".to_owned(),
+    );
+    assert!(lock(&again.logged).contains(&key));
+    assert!(again.prompts_not_logged(&chosen).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1053,4 +1139,305 @@ fn every_request_and_every_saved_file_is_recorded() {
     assert_eq!(written(more[paths[0]].len()), 2);
     // The first version went when the second took its place.
     assert!(of("ACT.STATE.REMOVED").any(|a| a.payload["status"] == "ok"));
+}
+
+/// The index entries and files of `prompts` (`(role, action, text)`), in the hashed path form
+/// the live store publishes (`prompts/<role>/<action>/<sha256>.md`, #1105).
+fn prompt_files(prompts: &[(&str, String, String)]) -> (Value, BTreeMap<String, Vec<u8>>) {
+    let mut files = BTreeMap::new();
+    let mut listed = json!({});
+    for (role, action, text) in prompts {
+        let bytes = text.as_bytes().to_vec();
+        let sha256 = sha(&bytes);
+        let path = format!("prompts/{role}/{action}/{sha256}.md");
+        listed[format!("{role}/{action}")] =
+            json!({"path": path, "sha256": sha256, "size": bytes.len(), "version": 1});
+        files.insert(path, bytes);
+    }
+    (listed, files)
+}
+
+/// Saves `prompts` under `root` as an earlier daemon with `config` would have downloaded them.
+fn save_prompts(
+    root: &std::path::Path,
+    p: &Publisher,
+    config: &FlowStoreConfig,
+    prompts: &[(&str, String, String)],
+) {
+    let (listed, files) = prompt_files(prompts);
+    let index = p.publish_prompts(1, listed);
+    let (address, keys) = (&config.address, config.keys.clone());
+    let mut store = FlowStore::open(root, address, "production", keys);
+    store.take_index(&index, None).unwrap();
+    let wanted = store.choose().wanted_prompts;
+    assert_eq!(wanted.len(), prompts.len(), "every prompt is listed");
+    for w in wanted {
+        store.take_prompt(&w, &files[&w.path]).unwrap();
+    }
+}
+
+/// A daemon whose saved prompt store holds `prompts`, and a client of it.
+async fn daemon_with_prompts(
+    dir: &std::path::Path,
+    prompts: &[(&str, String, String)],
+) -> (crate::daemon::RunningDaemon, crate::Client) {
+    let p = Publisher::new();
+    let address = dir.join("gone/production");
+    let config = p.config(&address.to_string_lossy());
+    let root = tamma_core::StateRoot::open(&dir.join("state")).unwrap();
+    save_prompts(&root.path().join("flows"), &p, &config, prompts);
+    start_daemon(root, config, None).await
+}
+
+/// The bytes a reply takes on the wire, as the router frames it.
+fn reply_bytes(result: &Value) -> usize {
+    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": result}))
+        .unwrap()
+        .len()
+        + 1
+}
+
+/// The live store's prompts made the one-shot list 2.5 MB and the router refused it (#1115):
+/// with 2000 prompts of 700 bytes each, every `config.prompts` page fits well inside one frame,
+/// carries no prompt text, and the pages together list each prompt once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_of_thousands_of_prompts_lists_in_pages_that_fit_the_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = tamma_threads::config::role_prompts::KNOWN_WIRE_ROLES;
+    let prompts: Vec<(&str, String, String)> = (0..2000)
+        .map(|i| {
+            let role = roles[i % roles.len()];
+            let text = format!("Prompt {i} for {{{{role}}}}. {}\n", "x".repeat(700));
+            (role, format!("action-{i:04}"), text)
+        })
+        .collect();
+    let text_bytes: usize = prompts.iter().map(|(_, _, t)| t.len()).sum();
+    assert!(
+        2 * text_bytes > tamma_core::MAX_FRAME_BYTES,
+        "the fixture's text alone is more than one frame"
+    );
+    let (daemon, mut client) = daemon_with_prompts(dir.path(), &prompts).await;
+
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut after, mut pages) = (None::<String>, 0);
+    loop {
+        let params = match &after {
+            Some(a) => json!({"after": a}),
+            None => json!({}),
+        };
+        let page = client.call("config.prompts", params).await.unwrap();
+        pages += 1;
+        let bytes = reply_bytes(&page);
+        assert!(
+            bytes < tamma_core::MAX_FRAME_BYTES / 2,
+            "page {pages} is {bytes} bytes"
+        );
+        for entry in page["prompts"].as_array().unwrap() {
+            assert!(
+                entry.get("body").is_none() && entry.get("builtin_body").is_none(),
+                "page {pages} carries prompt text"
+            );
+            assert!(entry["size"].as_u64().unwrap() > 700);
+            assert!(seen.insert(entry["key"].as_str().unwrap().to_owned()));
+        }
+        match page["next_after"].as_str() {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+        assert!(pages < 100, "paging ends");
+    }
+    assert_eq!(
+        seen.len(),
+        prompts.len(),
+        "{} of {} listed",
+        seen.len(),
+        prompts.len()
+    );
+    assert!(pages > 1, "{pages} pages");
+    daemon.shutdown().await;
+}
+
+/// `config.prompt` sends one prompt's text; a text too large to send as one reply is refused by
+/// name, not cut off and not dropped by the router.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_prompt_comes_with_its_text_and_one_too_large_to_send_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = "Write the tests for {{role}}.\n".to_owned();
+    // Each control character is six bytes as JSON: 1.2 MB for the text.
+    let huge = "\u{1}".repeat(200_000);
+    let prompts = vec![
+        ("tester", "write-tests".to_owned(), small.clone()),
+        ("tester", "huge".to_owned(), huge),
+    ];
+    let (daemon, mut client) = daemon_with_prompts(dir.path(), &prompts).await;
+
+    let one = client
+        .call(
+            "config.prompt",
+            json!({"role": "tester", "action": "write-tests"}),
+        )
+        .await
+        .unwrap();
+    assert!(one["body"] == small.as_str(), "the text differs");
+    assert!(one.get("builtin_body").is_none(), "one text only");
+    assert_eq!(one["source"], "builtin");
+
+    let err = client
+        .call("config.prompt", json!({"role": "tester", "action": "huge"}))
+        .await
+        .unwrap_err();
+    let crate::ClientError::Rpc(err) = err else {
+        panic!("not a reply error")
+    };
+    assert_eq!(err.code, -32003, "frame too large");
+    assert_eq!(err.data.unwrap()["code"], "PROMPT.TOO_LARGE");
+    assert!(
+        err.message.contains("tester/huge"),
+        "the error names the prompt"
+    );
+
+    // The list still has both, with sizes and no text.
+    let list = client.call("config.prompts", json!({})).await.unwrap();
+    let sizes: Vec<u64> = list["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["size"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sizes, [200_000, small.len() as u64]);
+    assert!(list["next_after"].is_null());
+    daemon.shutdown().await;
+}
+
+/// The store's refused and downloading keys come with the list. A signed index of nearly the
+/// largest size this app reads, mostly long refused keys, with entries still downloading and
+/// prompts saved, gives every `config.prompts` page inside one frame: the key sets come once,
+/// on the first page, and that page's entries take what they leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_store_key_sets_and_every_page_fit_the_frame_with_the_largest_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = tamma_threads::config::role_prompts::KNOWN_WIRE_ROLES;
+    // Saved prompts with names as long as a name may be: about 420 bytes each as list entries,
+    // so 1000 of them are more than one page however much of it the key sets leave. Nothing
+    // here depends on the platform: no path, folder or line ending is in a key or a text.
+    let saved: Vec<(&str, String, String)> = (0..1000)
+        .map(|i| {
+            let role = roles[i % roles.len()];
+            (
+                role,
+                format!("{i:04}-{}", "s".repeat(59)),
+                format!("Prompt {i}.\n"),
+            )
+        })
+        .collect();
+    let (mut listed, files) = prompt_files(&saved);
+    // Entries the index lists whose files never come: downloading.
+    for i in 0..300 {
+        let action = format!("{i:04}-{}", "d".repeat(59));
+        let text = format!("Downloading {i}.\n");
+        let sha256 = sha(text.as_bytes());
+        listed[format!("tester/{action}")] = json!({
+            "path": format!("prompts/tester/{action}/{sha256}.md"),
+            "sha256": sha256, "size": text.len(), "version": 1,
+        });
+    }
+    // Then refused entries, each little more than its long key, in batches of 50 (about 17 KiB
+    // of signed index each): the last batch that keeps the index at least 4 KiB under the
+    // largest this app reads, so it ends within about 21 KiB of it.
+    let p = Publisher::new();
+    let mut refused = 0;
+    let index = loop {
+        for _ in 0..50 {
+            listed[format!("refused-{refused:06}-{}", "r".repeat(240))] = json!(0);
+            refused += 1;
+        }
+        let index = p.publish_prompts(1, listed.clone());
+        if index.len() > MAX_INDEX_BYTES - 4096 {
+            // One batch too many: drop it again.
+            for i in refused - 50..refused {
+                listed
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(&format!("refused-{i:06}-{}", "r".repeat(240)));
+            }
+            refused -= 50;
+            break p.publish_prompts(1, listed.clone());
+        }
+    };
+    assert!(
+        index.len() > MAX_INDEX_BYTES - 64 * 1024 && index.len() <= MAX_INDEX_BYTES,
+        "the index is {} bytes",
+        index.len()
+    );
+
+    let address = dir.path().join("gone/production");
+    let config = p.config(&address.to_string_lossy());
+    let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
+    let mut store = FlowStore::open(
+        &root.path().join("flows"),
+        &config.address,
+        "production",
+        config.keys.clone(),
+    );
+    store.take_index(&index, None).unwrap();
+    let mut taken = 0;
+    for w in store.choose().wanted_prompts {
+        if let Some(bytes) = files.get(&w.path) {
+            store.take_prompt(&w, bytes).unwrap();
+            taken += 1;
+        }
+    }
+    assert_eq!(taken, saved.len(), "the saved prompts are taken");
+    drop(store);
+    let (daemon, mut client) = start_daemon(root, config, None).await;
+
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut after, mut pages, mut entry_bytes) = (None::<String>, 0, 0);
+    loop {
+        let params = match &after {
+            Some(a) => json!({"after": a}),
+            None => json!({}),
+        };
+        let page = client.call("config.prompts", params).await.unwrap();
+        pages += 1;
+        entry_bytes += page["prompts"].to_string().len();
+        let bytes = reply_bytes(&page);
+        assert!(
+            bytes < tamma_core::MAX_FRAME_BYTES,
+            "page {pages} is {bytes} bytes"
+        );
+        if pages == 1 {
+            let count = |k: &str| page[k].as_array().map_or(0, Vec::len);
+            assert_eq!(
+                (count("refused"), count("downloading")),
+                (refused, 300),
+                "the first page carries both key sets"
+            );
+            assert!(
+                bytes > tamma_core::MAX_FRAME_BYTES / 2,
+                "page 1 is {bytes} bytes"
+            );
+        } else {
+            assert!(
+                page.get("refused").is_none() && page.get("downloading").is_none(),
+                "page {pages} repeats the key sets"
+            );
+        }
+        for entry in page["prompts"].as_array().unwrap() {
+            assert!(seen.insert(entry["key"].as_str().unwrap().to_owned()));
+        }
+        match page["next_after"].as_str() {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+        assert!(pages < 100, "paging ends");
+    }
+    assert!(seen.len() >= saved.len(), "{} listed", seen.len());
+    // The entries alone are more than any one page may carry, so they must be paged.
+    assert!(
+        entry_bytes > tamma_core::MAX_FRAME_BYTES / 4,
+        "{entry_bytes} bytes of entries"
+    );
+    assert!(pages > 1, "{pages} pages");
+    daemon.shutdown().await;
 }
