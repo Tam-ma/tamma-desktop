@@ -15769,3 +15769,128 @@ fn an_editing_step_naming_a_stage_with_no_result_does_not_run() {
         "{last_error}"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// The flow store's switch: an explicit `enabled: false` on `adl.coding` or `adl.debug`.
+
+/// The store's index with `ids` turned off and nothing else.
+fn turned_off(ids: &[&str]) -> tamma_workflows::shared_flows::Loaded {
+    tamma_workflows::shared_flows::Loaded {
+        turned_off: ids.iter().map(|id| (*id).to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn only_an_explicit_off_refuses_a_new_debug_or_coding_run_and_a_hand_off_goes_on() {
+    let f = fx();
+    let wf = f.open();
+    let spec = |kind: Kind, stage: &str| DevStart {
+        work_stage: stage.to_owned(),
+        ..start_spec(&f, kind, Some(vec!["cargo".into(), "test".into()]))
+    };
+    let off = turned_off(&[coding::LOCAL_WORKFLOW_ID, debug::LOCAL_WORKFLOW_ID]);
+    wf.set_shared_flows(off.clone());
+    for kind in [Kind::Coding, Kind::Debug] {
+        let err = wf
+            .devrun_start(&spec(kind, "implement/devrun"))
+            .unwrap_err();
+        assert_eq!(
+            err.stable_code(),
+            Some("DEVRUN.FLOW.TURNED_OFF"),
+            "{}",
+            kind.local_workflow_id()
+        );
+    }
+    assert!(devruns(&wf).is_empty());
+    // No store entry, or a broken one: the built-in run starts, as before.
+    let broken = tamma_workflows::shared_flows::load(&[(coding::LOCAL_WORKFLOW_ID, "{")]);
+    assert!(broken.broken(coding::LOCAL_WORKFLOW_ID).is_some());
+    let mut first = String::new();
+    for (stage, flows) in [("implement/a", Default::default()), ("implement/b", broken)] {
+        wf.set_shared_flows(flows);
+        let id = wf.devrun_start(&spec(Kind::Coding, stage)).unwrap();
+        let run = get(&wf, &id);
+        assert_eq!(run["workflow_id"], coding::LOCAL_WORKFLOW_ID, "{stage}");
+        assert_eq!(run["engine"], "local", "{stage}");
+        if first.is_empty() {
+            first = id;
+        }
+    }
+    assert_eq!(devruns(&wf).len(), 2);
+    // A hand-off inside a run already going is that run's own: not refused as off (it is
+    // stale here, its run waits for none).
+    wf.set_shared_flows(off);
+    let handoff = DevStart {
+        kind: Kind::Debug,
+        parent_run_id: Some(first),
+        request_id: Some("w-1".into()),
+        ..spec(Kind::Coding, "implement/a")
+    };
+    let err = wf.devrun_start(&handoff).unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.HANDOFF.STALE"));
+}
+
+#[test]
+fn coding_turned_off_in_the_store_keeps_the_work_waiting_and_on_again_it_goes_on() {
+    let f = fx();
+    let wf = f.open();
+    wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    // Nothing ran in its place, and the work is neither done nor failed: it waits.
+    assert_eq!(work_status(&wf, &work), "waiting");
+    assert!(devruns(&wf).is_empty());
+    assert!(f.agent.calls().is_empty());
+    let waiting = f.h.events_of("WORKFLOW.RUN.WAITING");
+    let said = waiting.last().unwrap();
+    assert_eq!(said["gate"], "flow_off");
+    assert_eq!(said["bookmark_id"], coding::LOCAL_WORKFLOW_ID);
+    assert_eq!(said["reason"], "flow_turned_off");
+    assert_eq!(
+        said["message"],
+        "Coding is switched off in Tamma's flow store at the moment. Your request is kept: it \
+         goes on by itself once coding is switched back on."
+    );
+    // Kept across a restart.
+    drop(wf);
+    let wf = f.open();
+    wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
+    assert_eq!(work_status(&wf, &work), "waiting");
+    assert!(devruns(&wf).is_empty());
+    // On again (here no store entry: the built-in path), it goes on by itself.
+    wf.set_shared_flows(Default::default());
+    assert_eq!(work_status(&wf, &work), "running");
+    assert!(f
+        .h
+        .events_of("WORKFLOW.RUN.RESUMED")
+        .iter()
+        .any(|e| e["resumed_by"] == "flow_on"));
+    wf.drive(&work).unwrap();
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["workflow_id"], coding::LOCAL_WORKFLOW_ID);
+    assert_past_implement(&wf, &work);
+}
+
+#[test]
+fn a_coding_run_going_when_the_store_turns_coding_off_finishes_and_its_work_goes_on() {
+    let f = fx();
+    let wf = f.open();
+    // Coding runs are driven in the background, as in the daemon.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
+    assert_eq!(wf.devrun_drive(&run_id).unwrap(), "completed");
+    wf.drive(&work).unwrap();
+    assert_past_implement(&wf, &work);
+    assert_eq!(devruns(&wf).len(), 1);
+}

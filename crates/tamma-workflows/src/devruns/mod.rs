@@ -48,6 +48,14 @@ pub use driver::{
 };
 pub use receipt::{DocKind, DocSummary, StepReceipt};
 
+/// The error a new debug or coding run gets when the flow store turned its local flow off
+/// (an explicit `"enabled": false` on `adl.debug` or `adl.coding`). No built-in run takes its
+/// place: off means off. No store entry, or a broken one, still runs the built-in path.
+pub const FLOW_TURNED_OFF: &str = "DEVRUN.FLOW.TURNED_OFF";
+/// The gate a work run waits on while the flow its next debug or coding run needs is turned
+/// off: its request is kept, and it goes on by itself once the flow is on again.
+pub const FLOW_OFF_GATE: &str = "flow_off";
+
 /// Every choice a debug or coding run's wait offers (`devruns.respond`). Desktop's shell checks
 /// the same list, and `tests/shell_contract.rs` keeps both equal to the waits' own choices.
 pub const RESPOND_CHOICES: &[&str] = &[

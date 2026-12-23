@@ -65,16 +65,12 @@ pub const DOWNLOADING: &str = "flow_downloading";
 /// definition loaded: off is not broken. Runs already going go on.
 pub const TURNED_OFF: &str = "flow_turned_off";
 /// Why a start ran nothing: the flows its steps start (`requires.flows`) nest deeper than
-/// [`MAX_FLOW_DEPTH`].
+/// [`tamma_core::MAX_WORKFLOW_DEPTH`] levels.
 pub const TOO_DEEP: &str = "flow_too_deep";
 /// Why a step or a start cannot use a flow whose definition did not load.
 pub const DISABLED: &str = "flow_disabled";
 /// What a person reads of a flow the flow store turned off.
 pub const TURNED_OFF_TEXT: &str = "turned off in the flow store";
-/// The deepest a start follows `requires.flows`: a run starts child runs at most this many
-/// levels below it. The same bound as `tamma_brain_client::protocol::limits::MAX_WORKFLOW_DEPTH`
-/// (a tammad test keeps the two equal).
-pub const MAX_FLOW_DEPTH: usize = 3;
 
 /// Whether `reason` is one of [`Loaded::absent`]'s "no definition available yet" reasons.
 pub(crate) fn is_absent_reason(reason: &str) -> bool {
@@ -658,7 +654,7 @@ pub struct Loaded {
 pub enum Refusal {
     /// The flow store turned this flow off: the start's own flow, or one its steps start.
     TurnedOff(String),
-    /// The flows its steps start nest deeper than [`MAX_FLOW_DEPTH`].
+    /// The flows its steps start nest deeper than [`tamma_core::MAX_WORKFLOW_DEPTH`] levels.
     TooDeep,
 }
 
@@ -677,7 +673,10 @@ impl Refusal {
             Refusal::TurnedOff(off) if off == id => TURNED_OFF_TEXT.to_owned(),
             Refusal::TurnedOff(off) => format!("it needs {off}, which is {TURNED_OFF_TEXT}"),
             Refusal::TooDeep => {
-                format!("the flows it starts nest deeper than {MAX_FLOW_DEPTH} levels")
+                format!(
+                    "the flows it starts nest deeper than {} levels",
+                    tamma_core::MAX_WORKFLOW_DEPTH
+                )
             }
         }
     }
@@ -745,8 +744,9 @@ impl Loaded {
 
     /// Why a new start of `id` runs nothing before any step runs: the flow store turned it off,
     /// or a flow its steps start, at any depth of `requires.flows` (named), or they nest deeper
-    /// than [`MAX_FLOW_DEPTH`]. A flow met again (flows that start each other) is followed once.
-    /// A flow that is not here is passed over: its step says why when it runs.
+    /// than [`tamma_core::MAX_WORKFLOW_DEPTH`], the depth a run may start child runs to. A flow
+    /// met again (flows that start each other) is followed once. A flow that is not here is
+    /// passed over: its step says why when it runs.
     pub fn start_refused(&self, id: &str) -> Option<Refusal> {
         let mut seen = std::collections::BTreeSet::from([id.to_owned()]);
         // Breadth first, so each flow is met at its shallowest depth.
@@ -762,7 +762,7 @@ impl Loaded {
                 if !seen.insert(child.clone()) {
                     continue;
                 }
-                if depth >= MAX_FLOW_DEPTH {
+                if depth >= usize::from(tamma_core::MAX_WORKFLOW_DEPTH) {
                     return Some(Refusal::TooDeep);
                 }
                 next.push_back((child.clone(), depth + 1));
@@ -1605,11 +1605,19 @@ impl Workflows {
     /// Makes `flows` the shared flow definitions starts use, in place of any before: the app
     /// ships none, so until the host provides them every start says the flow is unavailable.
     /// Flows that come after [`Self::recover`] also start what it could not: the stop of what
-    /// ended runs left, once.
+    /// ended runs left, once; and work that waited for a flow the store turned off goes on
+    /// once that flow is on.
     pub fn set_shared_flows(&self, mut flows: Loaded) {
         refuse_cycles(&mut flows);
         *crate::service::lock(&self.shared_flows) = Arc::new(flows);
         self.stop_left_processes_when_provided();
+        // Work that waited for a flow the store had turned off goes on once it is on again.
+        if let Err(e) = self.resume_flow_off_waits() {
+            tracing::warn!(
+                code = e.stable_code().unwrap_or("internal"),
+                "work waiting for a flow that is on again was not resumed"
+            );
+        }
     }
 
     /// Records that the engine would have used `flow_id`, and why it cannot (`reason`: one of
@@ -2653,7 +2661,7 @@ mod tests {
             ("s.three", &[]),
         ];
         // The deepest a start follows is the last level it may reach.
-        assert_eq!(chain.len() - 1, MAX_FLOW_DEPTH);
+        assert_eq!(chain.len() - 1, usize::from(tamma_core::MAX_WORKFLOW_DEPTH));
         for off in ["s.one", "s.two", "s.three"] {
             let loaded = tree(chain, &[off]);
             assert_eq!(

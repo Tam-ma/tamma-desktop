@@ -2178,6 +2178,17 @@ fn sub_thread_waiting_on(
         .emit(conn)
 }
 
+/// What the person is told while their work waits for a flow the store turned off.
+fn flow_off_text(flow_id: &str) -> &'static str {
+    if flow_id == crate::devruns::debug::LOCAL_WORKFLOW_ID {
+        "Debugging is switched off in Tamma's flow store at the moment. Your request is kept: \
+         it goes on by itself once debugging is switched back on."
+    } else {
+        "Coding is switched off in Tamma's flow store at the moment. Your request is kept: it \
+         goes on by itself once coding is switched back on."
+    }
+}
+
 /// What a waiting stage's sub-thread says: `waiting` (Desktop: "Waiting on you") only when
 /// the wait may be on the person. A stage waiting on its own coding run while that run works
 /// on its own (`waiting_on` = `coding`), or on a timed retry of a cloud call, works.
@@ -4768,6 +4779,57 @@ impl Workflows {
         Ok(resumed)
     }
 
+    /// Work runs waiting for a flow the store turned off (`flow_off`) whose flow is not off any
+    /// more go on: running again (`WORKFLOW.RUN.RESUMED`, `resumed_by: flow_on`), and kicked.
+    /// Generation-checked. Returns the runs released.
+    pub fn resume_flow_off_waits(&self) -> Result<Vec<String>> {
+        let flows = self.shared_flows();
+        let now = self.now();
+        let released = self.tx(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT workflow_id, generation, escalation FROM workflows
+                 WHERE status = 'waiting' AND json_extract(escalation, '$.flow_off') IS NOT NULL
+                 ORDER BY workflow_id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(stmt);
+            let mut released = Vec::new();
+            for (id, generation, escalation) in rows {
+                let wait = serde_json::from_str::<Value>(&escalation)
+                    .map(|v| v["flow_off"].clone())
+                    .unwrap_or(Value::Null);
+                let still_off = wait["flow_id"]
+                    .as_str()
+                    .is_none_or(|flow| flows.is_turned_off(flow));
+                if wait["generation"].as_i64() != Some(generation) || still_off {
+                    continue;
+                }
+                let changed = tx.execute(
+                    "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?3
+                     WHERE workflow_id = ?1 AND status = 'waiting' AND generation = ?2",
+                    params![id, generation, now],
+                )?;
+                if changed == 1 {
+                    emit_resumed_event(tx, &load_workflow(tx, &id)?, "flow_on")?;
+                    released.push(id);
+                }
+            }
+            Ok(released)
+        })?;
+        for id in &released {
+            self.kick(id);
+        }
+        Ok(released)
+    }
+
     /// Releases a single workflow parked in `cloud_backoff` once `retry_after_ms` has elapsed
     /// and kicks it in the background. Returns `true` if resumed.
     pub fn resume_cloud_backoff(&self, workflow_id: &str) -> Result<bool> {
@@ -6253,6 +6315,20 @@ impl Workflows {
                             params![wf.workflow_id, esc, now],
                         )?;
                         usize::from(was_running)
+                    } else if kind == crate::devruns::FLOW_OFF_GATE {
+                        // What it waits for, so turning the flow on again finds it.
+                        let esc = serde_json::to_string(&json!({
+                            "flow_off": {
+                                "flow_id": bookmark_id,
+                                "stage_id": stage.id(),
+                                "generation": wf.generation,
+                            }
+                        }))?;
+                        tx.execute(
+                            "UPDATE workflows SET status = 'waiting', escalation = ?2, updated_at = ?3
+                             WHERE workflow_id = ?1 AND status = 'running'",
+                            params![wf.workflow_id, esc, now],
+                        )?
                     } else {
                         tx.execute(
                             "UPDATE workflows SET status = 'waiting', updated_at = ?2 WHERE workflow_id = ?1 AND status = 'running'",
@@ -6263,6 +6339,13 @@ impl Workflows {
                         let mut payload = json!({"stage_id": stage.id(), "bookmark_id": bookmark_id, "gate": kind});
                         if let Some(until) = retry_after_ms {
                             payload["retry_after_ms"] = json!(until);
+                        }
+                        if kind == crate::devruns::FLOW_OFF_GATE {
+                            // Said plainly: the work is not done and has not failed, it waits.
+                            let text = flow_off_text(&bookmark_id);
+                            payload["reason"] = json!(crate::shared_flows::TURNED_OFF);
+                            payload["message"] = json!(text);
+                            crate::orc::thread_note_listing(tx, wf, "run.paused", stage.id(), text, None, &now)?;
                         }
                         // Read in the transaction, as `coding_approvals_changed` reads it: an
                         // approval raised before this read is seen here, and one raised after
@@ -11870,17 +11953,26 @@ impl Workflows {
         let state_sendback_reason = state["sendback_reason"]
             .as_str()
             .and_then(crate::devruns::coding::valid_sendback_reason);
+        // A review fix round is a coding revision whatever the first route was.
+        let run_kind = if route == DebugRoute::Debug && review_round == 0 {
+            Kind::Debug
+        } else {
+            Kind::Coding
+        };
+        // The flow store turned the run's flow off: the work waits, its request kept, until the
+        // flow is on again ([`Self::resume_flow_off_waits`]). Nothing runs in its place.
+        let flow_off = |e: &WorkflowError| {
+            (e.stable_code() == Some(crate::devruns::FLOW_TURNED_OFF)).then(|| Step::Waiting {
+                bookmark_id: run_kind.local_workflow_id().to_owned(),
+                kind: crate::devruns::FLOW_OFF_GATE.into(),
+            })
+        };
         // `guidance`: what the person said when they let an escalated run go on.
         let start_devrun = |attempt: u64,
                             guidance: Option<&str>,
                             from_person_escalation: bool|
          -> Result<String> {
-            // A review fix round is a coding revision whatever the first route was.
-            let kind = if route == DebugRoute::Debug && review_round == 0 {
-                Kind::Debug
-            } else {
-                Kind::Coding
-            };
+            let kind = run_kind;
             let mut labels = crate::devruns::labels_of(&wf.params);
             if review_round > 0 {
                 labels.push(crate::devruns::coding::REVISION_LABEL.into());
@@ -11953,7 +12045,10 @@ impl Workflows {
             Some(id) => id.to_owned(),
             None => {
                 let attempt = state[&format!("{key}_attempts")].as_u64().unwrap_or(0);
-                let id = start_devrun(attempt, None, false)?;
+                let id = match start_devrun(attempt, None, false) {
+                    Ok(id) => id,
+                    Err(e) => return flow_off(&e).map(Some).ok_or(e),
+                };
                 state[&key] = json!(id);
                 self.save_stage_state(&wf.workflow_id, stage_id, state)?;
                 self.kick_devrun(&id);
@@ -12158,7 +12253,10 @@ impl Workflows {
                 }
                 // A devrun ended unfinished: a fresh continuation run on the existing worktree.
                 let next_id =
-                    start_devrun(next_attempt, guidance.as_deref(), from_person_escalation)?;
+                    match start_devrun(next_attempt, guidance.as_deref(), from_person_escalation) {
+                        Ok(id) => id,
+                        Err(e) => return flow_off(&e).map(Some).ok_or(e),
+                    };
                 state[&attempts_key] = json!(next_attempt);
                 state[&key] = json!(next_id);
                 self.save_stage_state(&wf.workflow_id, stage_id, state)?;

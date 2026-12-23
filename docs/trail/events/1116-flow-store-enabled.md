@@ -15,9 +15,10 @@ The flows repository asked Desktop to read `enabled`, the on/off switch the flow
 ## What we learned
 
 - Off must not drop the definition. A resumed shared-flow run drives from its stored graph, and the leftovers step looks up its pinned check flow in `Loaded::flows`. Removing an off flow from `flows` would break runs already going. A separate set leaves those paths untouched.
-- `tamma-workflows` does not depend on `tamma-brain-client`, so the child-run depth could not be imported. `MAX_FLOW_DEPTH` copies it, and a tammad test, which sees both crates, keeps the two equal.
+- `tamma-workflows` does not depend on `tamma-brain-client`, so the child-run depth was moved to `tamma_core::MAX_WORKFLOW_DEPTH`, which both crates use (the shepherd's ruling: one constant, not a copy plus an equality test).
+- Off means off for coding and debug too (the supervisor's and flows owner's ruling). Falling back to the built-in path, as a broken flow does, was overruled. The work run keeps the request as a `flow_off` wait, and `set_shared_flows` releases it once the flow is on again.
 - Load-time `refuse_cycles` only covers `load.leftovers` chains. The start-time walk still needs its own guard for flows that start each other.
-- `startable()` is shared by the catalog, the devrun driver and the stop sweep. Putting the refusal there gave all of them the off rule at once. It also means a turned-off store devrun flow falls back to the built-in path, the same way a broken one does.
+- `startable()` is shared by the catalog and the stop sweep. Putting the refusal there gave both the off rule at once. The devrun driver needs its own check in `devrun_start`, because there `startable() == None` used to mean the built-in path.
 
 ## Keep doing
 

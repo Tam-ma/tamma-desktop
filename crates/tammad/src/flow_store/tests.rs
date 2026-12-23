@@ -466,15 +466,6 @@ async fn a_flow_that_is_off_is_logged_once() {
     assert_eq!(count(&flows, &chosen), (0, 0, 0));
 }
 
-/// A start follows `requires.flows` as deep as a run may start child runs, and no deeper.
-#[test]
-fn the_flow_depth_a_start_checks_is_the_child_run_depth() {
-    assert_eq!(
-        tamma_workflows::shared_flows::MAX_FLOW_DEPTH,
-        usize::from(tamma_brain_client::protocol::limits::MAX_WORKFLOW_DEPTH)
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_check_keeps_the_saved_flows_and_none_means_none() {
     let dir = tempfile::tempdir().unwrap();

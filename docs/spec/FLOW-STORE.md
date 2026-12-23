@@ -85,8 +85,9 @@ downloaded and kept, so:
   "flow_turned_off"`, `turned_off` naming the flow, and `why` (`turned off in the flow store`).
 - A start is refused the same way, before any step runs, when any flow in its `requires.flows`
   tree is off, at any depth; `turned_off` names that flow. The walk follows each flow once (flows
-  that start each other end it) and goes at most 3 levels down, the depth a run may start child
-  runs to; a deeper tree answers `reason: "flow_too_deep"`.
+  that start each other end it) and goes at most `tamma_core::MAX_WORKFLOW_DEPTH` (3) levels
+  down, the depth a run may start child runs to; a deeper tree answers
+  `reason: "flow_too_deep"`.
 - Runs already going finish on the version they started with, and resume after a restart.
 - A step that starts a flow turned off after its run started (`load.leftovers`) refuses with
   `reason: "flow_turned_off"`, as one whose definition did not load refuses with
@@ -94,6 +95,29 @@ downloaded and kept, so:
 - `workflow.list` lists it under `unavailable` with `reason` (`flow_turned_off`, `flow_too_deep`,
   or `flow_disabled` for a broken one) and a plain `text`, never under `definitions`.
 - Turned on again, the next start runs it.
+- The load gate keeps reading its limits from the check flow while that flow is off: off
+  refuses new check runs, never the check itself.
+
+### Coding and debug (`adl.coding`, `adl.debug`)
+
+Off means off for these too. A new local debug or coding run whose flow is explicitly
+`"enabled": false` is refused (`DEVRUN.FLOW.TURNED_OFF`). The built-in path does not run in
+its place.
+
+- The work run that asked for it waits: status `waiting`, escalation
+  `{"flow_off": {"flow_id", "stage_id", "generation"}}`, and `WORKFLOW.RUN.WAITING` with
+  `gate: "flow_off"`, `reason: "flow_turned_off"` and a plain `message`. The same text goes
+  to its chat thread as a `run.paused` note: the work is switched off at the moment and the
+  request is kept. It is neither done nor failed.
+- The request lives in that work run, also across a restart. When a later load of the flows
+  shows the flow on again (the next store check, or the daemon's start), the run goes on by
+  itself (`WORKFLOW.RUN.RESUMED`, `resumed_by: "flow_on"`) and starts its coding or debug
+  run then. The person can also cancel it.
+- A run already going finishes, and a debug hand-off inside a coding run already going is
+  part of that run.
+- With no entry for these ids, or a broken one, the built-in path runs as before. Only an
+  explicit `false` refuses.
+- A run on Tamma AI follows Tamma AI's own index, not this one.
 
 ## Which version runs
 
