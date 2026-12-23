@@ -12,7 +12,8 @@ Ed25519 is libsodium's, through PyNaCl, installed pinned by hash:
 
     python3 scripts/verify-update-signature.py FILE FILE.sig [--conf tauri.conf.json]
 
-Exits 0 when the signature is good, 1 when it is not, and prints the trusted comment only.
+Exits 0 when the signature is good and 1 when it is not, and prints only which, with the file's
+name: never a key, a signature or its comments.
 """
 import argparse
 import base64
@@ -89,13 +90,11 @@ def main(argv=None):
     parser.add_argument("--conf", default="apps/desktop/src-tauri/tauri.conf.json")
     args = parser.parse_args(argv)
     try:
-        trusted = verify(
-            updater_pubkey(args.conf), args.sig.read_text(), data=args.file.read_bytes()
-        )
-    except ValueError as e:
-        print(f"signature refused: {e}", file=sys.stderr)
+        verify(updater_pubkey(args.conf), args.sig.read_text(), data=args.file.read_bytes())
+    except ValueError:
+        print(f"signature refused: {args.file.name}", file=sys.stderr)
         return 1
-    print(f"signature good: {trusted}")
+    print(f"signature good: {args.file.name}")
     return 0
 
 
