@@ -636,6 +636,7 @@ fn new_state(
         status_assigned: false,
         scratch: scratch.map(shell_spelling),
         cwd: cwd.map(shell_spelling),
+        start: cwd.map(shell_spelling),
         oldpwd: None,
         first_sure_cd: None,
         nested_shell: false,
@@ -3548,6 +3549,9 @@ struct State {
     status_assigned: bool,
     scratch: Option<String>,
     cwd: Option<String>,
+    /// The folder the call starts in (the run's), which no `cd` changes: a script is read by
+    /// its body only inside it ([`file_within`]).
+    start: Option<String>,
     /// `$OLDPWD` while it is known: the folder a sure `cd` (see `sure_cd`) left, until anything
     /// else may change directory or the script sets `OLDPWD`. `cd -` goes back there.
     oldpwd: Option<String>,
@@ -4935,7 +4939,7 @@ impl State {
             return None;
         }
         let cwd = self.cwd.as_deref()?;
-        let path = file_within(Path::new(cwd), &file)?;
+        let path = file_within(Path::new(self.start.as_deref()?), Path::new(cwd), &file)?;
         let meta = super::host_disk::metadata(&path).ok()?;
         if !meta.is_file() || meta.len() > MAX_SCRIPT_BYTES {
             return None;
@@ -6213,10 +6217,12 @@ fn shell_shebang(line: &str) -> bool {
 }
 
 /// The file `rel` names under `cwd`, as it resolves through every link, when that is inside
-/// `cwd`: a script linked out of the folder (`scripts/check.sh` -> `/tmp/x.sh`) is not read as
-/// one of its own, and stays a path the rules cannot read.
-fn file_within(cwd: &Path, rel: &str) -> Option<std::path::PathBuf> {
-    let base = super::host_disk::canonicalize(cwd).ok()?;
+/// `start`, the folder the call starts in: a script linked out of the folder
+/// (`scripts/check.sh` -> `/tmp/x.sh`), or one in a folder a `cd` entered outside it (the
+/// project's original checkout), is not read as one of the run's own, and stays a path the
+/// rules cannot read.
+fn file_within(start: &Path, cwd: &Path, rel: &str) -> Option<std::path::PathBuf> {
+    let base = super::host_disk::canonicalize(start).ok()?;
     let target = super::host_disk::canonicalize(cwd.join(rel)).ok()?;
     target.starts_with(&base).then_some(target)
 }
