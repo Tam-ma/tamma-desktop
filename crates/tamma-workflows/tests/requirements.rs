@@ -20,7 +20,7 @@ use tamma_workflows::ports::{
 };
 use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
 use tamma_workflows::requirements::{
-    policy, ActiveRun, Advance, ReqDecision, ReqReceipt, RequirementsBackend, RunContext,
+    policy, ActiveRun, Advance, ReqDecision, ReqReceipt, RequirementsBackend, RunAsked, RunContext,
 };
 use tamma_workflows::{Result, WorkflowError, WorkflowEvent, Workflows};
 
@@ -4211,134 +4211,309 @@ fn seed_requirements_wait(h: &Harness, id: &str, thread: &str) {
     .unwrap();
 }
 
+/// A server that lists no runs at all, and answers for one run as `asked` says (a backend
+/// that does not ask, with `asked: None`).
+#[derive(Debug)]
+struct EmptyDirectory {
+    local: tamma_workflows::requirements::LocalBackend,
+    asked: Option<Mutex<Result<RunAsked>>>,
+    calls: Mutex<usize>,
+}
+
+impl EmptyDirectory {
+    fn answering(asked: Option<Result<RunAsked>>) -> Arc<Self> {
+        Arc::new(EmptyDirectory {
+            local: tamma_workflows::requirements::LocalBackend::default(),
+            asked: asked.map(Mutex::new),
+            calls: Mutex::new(0),
+        })
+    }
+    fn set(&self, asked: Result<RunAsked>) {
+        *self.asked.as_ref().unwrap().lock().unwrap() = asked;
+    }
+    fn calls(&self) -> usize {
+        *self.calls.lock().unwrap()
+    }
+}
+
+impl RequirementsBackend for EmptyDirectory {
+    fn workflow_id(&self) -> &'static str {
+        "desktop-requirements"
+    }
+    fn engine(&self) -> &'static str {
+        "brain"
+    }
+    fn start(
+        &self,
+        id: &str,
+        ctx: &tamma_workflows::requirements::RunContext,
+        max: u32,
+        now: i64,
+    ) -> Result<tamma_workflows::requirements::Advance> {
+        self.local.start(id, ctx, max, now)
+    }
+    fn next_step(
+        &self,
+        t: &str,
+        seq: u32,
+        s: &str,
+        r: &tamma_workflows::requirements::ReqReceipt,
+        n: i64,
+    ) -> Result<tamma_workflows::requirements::Advance> {
+        self.local.next_step(t, seq, s, r, n)
+    }
+    fn cancel(&self, t: &str) -> Result<tamma_workflows::requirements::Advance> {
+        self.local.cancel(t)
+    }
+    fn respond(
+        &self,
+        run_id: &str,
+        t: &str,
+        w: &str,
+        c: &str,
+        by: Option<&str>,
+        n: i64,
+    ) -> Result<tamma_workflows::requirements::Advance> {
+        self.local.respond(run_id, t, w, c, by, n)
+    }
+    fn active(
+        &self,
+        _thread: Option<&str>,
+    ) -> Result<Option<Vec<tamma_workflows::requirements::ActiveRun>>> {
+        Ok(Some(vec![]))
+    }
+    fn ended(&self, token: &str) -> Result<RunAsked> {
+        assert_eq!(token, "saved-token");
+        *self.calls.lock().unwrap() += 1;
+        match &self.asked {
+            Some(asked) => asked.lock().unwrap().clone(),
+            // As the trait's own answer, for a backend that cannot ask.
+            None => Ok(RunAsked::Open),
+        }
+    }
+}
+
+/// The waiting run `req-missing` as it is stored: its status, engine, wait, server run,
+/// request and what it says.
+fn missing_run(h: &Harness) -> (Value, Option<String>, String) {
+    let saved = h
+        .open()
+        .requirements_get(json!({"run_id": "req-missing"}))
+        .unwrap();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let (remote, request): (Option<String>, String) = db
+        .query_row(
+            "SELECT r.remote_run_id, d.request FROM requirements_runs r
+             JOIN requirements_data d ON d.run_id = r.run_id WHERE r.run_id = 'req-missing'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    (saved, remote, request)
+}
+
+fn resume_with(h: &Harness, backend: Arc<EmptyDirectory>) {
+    let wf = h.open();
+    wf.set_requirements_brain(backend);
+    wf.set_kicker(Arc::new(|_| {}));
+    wf.requirements_resume(json!({"project_id": "shop"}))
+        .unwrap();
+}
+
 #[test]
 /// A run missing from the server's lists (the device's and its own thread's) is not ended
-/// for that alone: the server leaves out a run it cannot read. Only the run itself, asked,
-/// ends it here, onto local recovery. Live on the server, or when the server cannot tell or
-/// cannot be asked, it keeps its server run, its question and the person's request; a
-/// server that cannot be asked is said in the run's status.
-fn a_run_missing_from_the_server_lists_goes_local_only_when_the_server_ended_it() {
-    use tamma_workflows::requirements::LocalBackend;
-
-    #[derive(Debug)]
-    struct EmptyDirectory(LocalBackend, Option<Option<bool>>);
-    impl RequirementsBackend for EmptyDirectory {
-        fn workflow_id(&self) -> &'static str {
-            "desktop-requirements"
-        }
-        fn engine(&self) -> &'static str {
-            "brain"
-        }
-        fn start(
-            &self,
-            id: &str,
-            ctx: &tamma_workflows::requirements::RunContext,
-            max: u32,
-            now: i64,
-        ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
-            self.0.start(id, ctx, max, now)
-        }
-        fn next_step(
-            &self,
-            t: &str,
-            seq: u32,
-            s: &str,
-            r: &tamma_workflows::requirements::ReqReceipt,
-            n: i64,
-        ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
-            self.0.next_step(t, seq, s, r, n)
-        }
-        fn cancel(
-            &self,
-            t: &str,
-        ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
-            self.0.cancel(t)
-        }
-        fn respond(
-            &self,
-            run_id: &str,
-            t: &str,
-            w: &str,
-            c: &str,
-            by: Option<&str>,
-            n: i64,
-        ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
-            self.0.respond(run_id, t, w, c, by, n)
-        }
-        fn active(
-            &self,
-            _thread: Option<&str>,
-        ) -> tamma_workflows::Result<Option<Vec<tamma_workflows::requirements::ActiveRun>>>
-        {
-            Ok(Some(vec![]))
-        }
-        /// `None`: the server cannot be asked now.
-        fn ended(&self, token: &str) -> tamma_workflows::Result<Option<bool>> {
-            assert_eq!(token, "saved-token");
-            self.1
-                .ok_or_else(|| tamma_workflows::WorkflowError::internal("Tamma AI is unreachable."))
-        }
-    }
-
-    for (ended, local) in [
-        (Some(Some(true)), true),
-        (Some(Some(false)), false),
-        (Some(None), false),
-        (None, false),
-    ] {
+/// for that alone: the server leaves out a run it cannot read. The run itself is asked. Ended
+/// there, or a token the server no longer accepts: it continues here, on local recovery, and
+/// says why when the server did not end it. Open there, asked with another account, the
+/// server out of reach, any other failure, or a backend that cannot ask: it keeps its server
+/// run and question, and says why when it was not found open. Never ended or cancelled here,
+/// and the person's request is always kept.
+fn a_run_missing_from_the_server_lists_goes_local_only_when_the_server_says_so() {
+    let refused = || {
+        Err(WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidRequest,
+            "TAMMA_AI.NOT_SIGNED_IN",
+            "Sign in to Tamma AI to continue.",
+        ))
+    };
+    // (what the server says, continues here, what the run says)
+    let cases: [(Option<Result<RunAsked>>, bool, Option<&str>); 8] = [
+        (Some(Ok(RunAsked::Ended)), true, None),
+        (
+            Some(Ok(RunAsked::Rejected)),
+            true,
+            Some("no longer accepts this run"),
+        ),
+        (Some(Ok(RunAsked::Open)), false, None),
+        (None, false, None),
+        (
+            Some(Ok(RunAsked::Unknown)),
+            false,
+            Some("could not find this run"),
+        ),
+        (
+            Some(Ok(RunAsked::WrongAccount)),
+            false,
+            Some("another account or computer"),
+        ),
+        (
+            Some(Ok(RunAsked::Unreachable)),
+            false,
+            Some("could not be reached"),
+        ),
+        (
+            Some(refused()),
+            false,
+            Some("Sign in to Tamma AI to continue."),
+        ),
+    ];
+    for (asked, local, said) in cases {
+        let label = format!("{asked:?}");
         let h = Harness::new();
-        let wf = h.open();
-        seed_requirements_wait(&h, "req-expired", "expired");
-        wf.set_requirements_brain(Arc::new(EmptyDirectory(LocalBackend::default(), ended)));
-        wf.set_kicker(Arc::new(|_| {}));
-        wf.requirements_resume(json!({"project_id": "shop"}))
-            .unwrap();
-        drop(wf);
+        drop(h.open());
+        seed_requirements_wait(&h, "req-missing", "missing");
+        let backend = EmptyDirectory::answering(asked);
+        resume_with(&h, backend.clone());
+        assert_eq!(backend.calls(), 1, "asked once: {label}");
 
-        let saved = h
-            .open()
-            .requirements_get(json!({"run_id": "req-expired"}))
-            .unwrap();
-        assert_eq!(saved["status"], "active", "{ended:?}: {saved}");
-        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
-        let (remote, request): (Option<String>, String) = db
-            .query_row(
-                "SELECT r.remote_run_id, d.request FROM requirements_runs r
-                 JOIN requirements_data d ON d.run_id = r.run_id WHERE r.run_id = 'req-expired'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(request, "Export invoices", "the request is kept: {ended:?}");
+        let (saved, remote, request) = missing_run(&h);
+        assert_eq!(saved["status"], "active", "{label}: {saved}");
+        assert_eq!(request, "Export invoices", "the request is kept: {label}");
         if local {
-            assert_eq!(saved["engine"], "local", "{saved}");
-            assert!(saved["wait"].is_null(), "{saved}");
-            assert_eq!(remote, None);
+            assert_eq!(saved["engine"], "local", "{label}: {saved}");
+            assert!(saved["wait"].is_null(), "{label}: {saved}");
+            assert_eq!(remote, None, "{label}");
         } else {
-            assert_eq!(saved["engine"], "brain", "{ended:?}: {saved}");
-            assert_eq!(saved["wait"]["wait_id"], "wait-1", "{ended:?}: {saved}");
-            assert_eq!(remote.as_deref(), Some("req-expired"), "{ended:?}");
+            assert_eq!(saved["engine"], "brain", "{label}: {saved}");
+            assert_eq!(saved["wait"]["wait_id"], "wait-1", "{label}: {saved}");
+            assert_eq!(remote.as_deref(), Some("req-missing"), "{label}");
         }
-        // A server that cannot be asked is said on the run, not only in the log.
-        let said = saved["last_error"].as_str().unwrap_or_default();
-        assert_eq!(
-            said.contains("could not be reached"),
-            ended.is_none(),
-            "{ended:?}: {saved}"
-        );
-        // And recorded, with the stable code of why and never the error's words.
+        match said {
+            Some(said) => assert!(
+                saved["last_error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains(said)),
+                "{label}: {saved}"
+            ),
+            None => assert!(saved["last_error"].is_null(), "{label}: {saved}"),
+        }
+        // A run kept without an answer is recorded, with a stable code and never the error's
+        // words.
         let unasked = events(&h, "REQUIREMENTS.RUN.UNASKED");
-        assert_eq!(unasked.len(), usize::from(ended.is_none()), "{ended:?}");
+        assert_eq!(
+            unasked.len(),
+            usize::from(!local && said.is_some()),
+            "{label}"
+        );
         for e in &unasked {
-            assert_eq!(e.payload["runId"], "req-expired");
+            assert_eq!(e.payload["runId"], "req-missing");
             assert!(e.payload["code"].is_string(), "{}", e.payload);
-            assert!(
-                !e.payload.to_string().contains("unreachable"),
-                "{}",
-                e.payload
-            );
+            assert!(!e.payload.to_string().contains("Sign in"), "{}", e.payload);
         }
     }
+}
+
+#[test]
+/// One "could not find this run" is no proof: the cell says it for a run it only failed to
+/// load. Tamma asks again, and counts a try only when it comes far enough after the last one;
+/// the count is kept across restarts. Only after enough tries does the run continue here,
+/// and even then it is never ended or cancelled.
+fn a_run_the_server_cannot_find_continues_here_only_after_spaced_tries() {
+    let h = Harness::new();
+    drop(h.open());
+    seed_requirements_wait(&h, "req-missing", "missing");
+    let backend = EmptyDirectory::answering(Some(Ok(RunAsked::Unknown)));
+    let spacing = i64::try_from(h.config().requirements.unknown_spacing_secs * 1000).unwrap();
+    let tries = h.config().requirements.unknown_tries;
+    assert!(tries > 1 && spacing > 0, "the test needs a bound to reach");
+    let counted = |h: &Harness| events(h, "REQUIREMENTS.RUN.UNKNOWN").len();
+
+    resume_with(&h, backend.clone());
+    assert_eq!(counted(&h), 1);
+    // Asked again at once (a restart, a thread opened): not counted.
+    resume_with(&h, backend.clone());
+    assert_eq!(backend.calls(), 2);
+    assert_eq!(counted(&h), 1, "a try right after the last is not counted");
+    for n in 2..tries {
+        h.clock.advance(spacing);
+        resume_with(&h, backend.clone());
+        assert_eq!(counted(&h), usize::try_from(n).unwrap());
+        let (saved, ..) = missing_run(&h);
+        assert_eq!(saved["engine"], "brain", "still waiting after {n}: {saved}");
+        assert!(
+            saved["last_error"]
+                .as_str()
+                .is_some_and(|e| e.contains("asks again")),
+            "{saved}"
+        );
+    }
+    h.clock.advance(spacing);
+    resume_with(&h, backend.clone());
+    let (saved, remote, request) = missing_run(&h);
+    assert_eq!(saved["engine"], "local", "{saved}");
+    assert_eq!(
+        saved["status"], "active",
+        "never ended or cancelled: {saved}"
+    );
+    assert_eq!(remote, None);
+    assert_eq!(request, "Export invoices");
+    assert!(
+        saved["last_error"]
+            .as_str()
+            .is_some_and(|e| e.contains(&format!("asked {tries} times"))),
+        "{saved}"
+    );
+}
+
+#[test]
+/// What a run says about asking the server goes once the server holds it open again (and the
+/// count of "could not find" goes with it); something else the run said is never replaced.
+fn a_run_found_open_again_drops_what_it_said_about_asking_and_keeps_anything_else() {
+    let h = Harness::new();
+    drop(h.open());
+    seed_requirements_wait(&h, "req-missing", "missing");
+    let backend = EmptyDirectory::answering(Some(Ok(RunAsked::Unknown)));
+    resume_with(&h, backend.clone());
+    backend.set(Ok(RunAsked::Unreachable));
+    resume_with(&h, backend.clone());
+    let (saved, ..) = missing_run(&h);
+    assert!(
+        saved["last_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("could not be reached")),
+        "a newer word about asking replaces the older: {saved}"
+    );
+    backend.set(Ok(RunAsked::Open));
+    resume_with(&h, backend.clone());
+    let (saved, ..) = missing_run(&h);
+    assert!(saved["last_error"].is_null(), "{saved}");
+    assert_eq!(events(&h, "REQUIREMENTS.RUN.FOUND").len(), 1);
+    // The count started again: one more "could not find" is the first try, not the second.
+    backend.set(Ok(RunAsked::Unknown));
+    h.clock
+        .advance(i64::try_from(h.config().requirements.unknown_spacing_secs * 1000).unwrap());
+    resume_with(&h, backend.clone());
+    let unknown = events(&h, "REQUIREMENTS.RUN.UNKNOWN");
+    assert_eq!(unknown.last().unwrap().payload["tries"], 1, "{unknown:?}");
+    // Found open again with nothing to drop: nothing is written.
+    backend.set(Ok(RunAsked::Open));
+    resume_with(&h, backend.clone());
+    resume_with(&h, backend.clone());
+    assert_eq!(events(&h, "REQUIREMENTS.RUN.FOUND").len(), 2);
+
+    // Anything else the run said stays.
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE requirements_runs SET last_error = 'The ask step failed.' WHERE run_id = 'req-missing'",
+        [],
+    )
+    .unwrap();
+    backend.set(Ok(RunAsked::Unreachable));
+    resume_with(&h, backend.clone());
+    backend.set(Ok(RunAsked::Open));
+    resume_with(&h, backend.clone());
+    let (saved, ..) = missing_run(&h);
+    assert_eq!(saved["last_error"], "The ask step failed.", "{saved}");
 }
 
 #[test]

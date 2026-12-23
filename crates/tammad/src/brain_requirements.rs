@@ -13,11 +13,11 @@ use tamma_brain_client::protocol::{
     NextStepResponse, ReceiptStatus as WireStatus, RequirementsReceipt, RequirementsVerdict,
     RunContext as WireContext, RunOrigin, StepReceipt, WaitQuestion, WaitingFor,
 };
-use tamma_brain_client::requirements::DESKTOP_REQUIREMENTS_WORKFLOW_ID;
+use tamma_brain_client::requirements::{RunOnCell, DESKTOP_REQUIREMENTS_WORKFLOW_ID};
 use tamma_brain_client::{BrainClientError, BrainService};
 use tamma_workflows::requirements::{
     ActiveRun, Advance, DocRef, ReceiptStatus, ReqDecision, ReqQuestion, ReqReceipt, ReqWait,
-    RequirementsBackend, RunContext, Verdict, WaitChoice,
+    RequirementsBackend, RunAsked, RunContext, Verdict, WaitChoice,
 };
 use tamma_workflows::{Result, WorkflowError};
 
@@ -492,10 +492,17 @@ impl RequirementsBackend for BrainRequirements {
         }
     }
 
-    fn ended(&self, token: &str) -> Result<Option<bool>> {
-        self.block(self.service.requirements_ended(token))
-            .map(Some)
-            .map_err(remote_error)
+    fn ended(&self, token: &str) -> Result<RunAsked> {
+        match self.block(self.service.requirements_ended(token)) {
+            Ok(RunOnCell::Finished) => Ok(RunAsked::Ended),
+            Ok(RunOnCell::Open) => Ok(RunAsked::Open),
+            Ok(RunOnCell::Unknown) => Ok(RunAsked::Unknown),
+            Ok(RunOnCell::Rejected) => Ok(RunAsked::Rejected),
+            Ok(RunOnCell::WrongAccount) => Ok(RunAsked::WrongAccount),
+            // Offline, a transport blip or a cell that is down: nothing is said of the run.
+            Err(e) if e.is_transient() => Ok(RunAsked::Unreachable),
+            Err(e) => Err(remote_error(e)),
+        }
     }
 
     fn active(&self, thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
@@ -659,6 +666,102 @@ mod tests {
         assert_eq!(err.stable_code(), Some("WORKFLOW.NOT_AVAILABLE"));
         assert_eq!(err.message, "This flow is not available yet.");
     }
+    /// `ended` against the mock cell: each way a run stands there, and a cell out of reach
+    /// is said as such, never as an ending or an error about the run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ended_says_how_a_run_stands_on_the_cell() {
+        use tamma_brain_client::mock::MockBrain;
+        use tamma_brain_client::protocol::RunOrigin;
+        const SEAT: &str = "h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s";
+        const EVENTS: &str = "/v1/workflows/events";
+
+        let mock = MockBrain::start(SEAT, "SENTINEL-requirements-ended")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = tamma_brain_client::BrainConfig::new(dir.path().join("brain"));
+        cfg.retry = tamma_brain_client::RetryPolicy {
+            attempts: 2,
+            base: std::time::Duration::from_millis(5),
+            max: std::time::Duration::from_millis(10),
+        };
+        let service = Arc::new(
+            BrainService::open(cfg, Arc::new(tamma_brain_client::service::RefusingExecutor))
+                .unwrap(),
+        );
+        service
+            .configure(tamma_brain_client::ConfigureParams {
+                tamma_ai_enabled: Some(true),
+                brain_url: Some(mock.url()),
+                engine: Some(tamma_brain_client::Engine::Full),
+            })
+            .unwrap();
+        service.accept_workflow_consent().unwrap();
+        service
+            .set_session(
+                serde_json::from_value(json!({"seat_jwt": SEAT, "seat_tier": "pro"})).unwrap(),
+            )
+            .await
+            .unwrap();
+        service
+            .register_device(tamma_brain_client::RegisterParams::default())
+            .await
+            .unwrap();
+        let context = tamma_brain_client::protocol::RunContext {
+            device_id: "dev-1".into(),
+            thread_id: "t-ended".into(),
+            project_id: Some("p-ended".into()),
+            request_id: Some("r-ended".into()),
+            origin: RunOrigin::Chat,
+        };
+        let run = service.requirements_start(context, "ended").await.unwrap();
+        let intake = Arc::new(BrainRequirements {
+            service: service.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        let ask = |token: String| {
+            let intake = intake.clone();
+            tokio::task::spawn_blocking(move || intake.ended(&token))
+        };
+
+        assert_eq!(
+            ask(run.run_token.clone()).await.unwrap().unwrap(),
+            RunAsked::Open
+        );
+        mock.inject(EVENTS, 404, ErrorCode::UnknownInstance);
+        assert_eq!(
+            ask(run.run_token.clone()).await.unwrap().unwrap(),
+            RunAsked::Unknown
+        );
+        assert_eq!(
+            ask("rtok.not-issued.1".into()).await.unwrap().unwrap(),
+            RunAsked::Rejected
+        );
+        mock.inject(EVENTS, 403, ErrorCode::Forbidden);
+        assert_eq!(
+            ask(run.run_token.clone()).await.unwrap().unwrap(),
+            RunAsked::WrongAccount
+        );
+        // A route the cell lacks says nothing of the run: an error, in plain words.
+        mock.inject(EVENTS, 404, ErrorCode::NotFound);
+        let e = ask(run.run_token.clone()).await.unwrap().unwrap_err();
+        assert_eq!(
+            e.message,
+            "Tamma AI could not take this step. Tamma tries again."
+        );
+
+        let ended = service.requirements_cancel(&run.run_token).await.unwrap();
+        assert_eq!(
+            ask(ended.run_token.clone()).await.unwrap().unwrap(),
+            RunAsked::Ended
+        );
+        mock.stop();
+        assert_eq!(
+            ask(ended.run_token).await.unwrap().unwrap(),
+            RunAsked::Unreachable
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_backend_task_propagates_its_error_and_leaves_the_runtime_usable() {
         let dir = tempfile::tempdir().unwrap();

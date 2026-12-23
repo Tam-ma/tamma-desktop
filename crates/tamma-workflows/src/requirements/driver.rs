@@ -18,8 +18,8 @@ use super::routing::{route_chat, ChatRoute, ChatTarget};
 use super::stages::{self, Answer, AnswerRound, RequirementsTurn, StageInputs};
 use super::store::{self, phase, status, NewRun, RequirementsRunRow};
 use super::{
-    Advance, LocalBackend, ReqDecision, ReqQuestion, ReqReceipt, RequirementsBackend, RunContext,
-    Verdict,
+    Advance, LocalBackend, ReqDecision, ReqQuestion, ReqReceipt, RequirementsBackend, RunAsked,
+    RunContext, Verdict,
 };
 use crate::docs::parse;
 use crate::documents::DocumentTypeKey;
@@ -51,6 +51,11 @@ pub struct RequirementsConfig {
     pub max_rounds: u32,
     /// How long a question waits for the person (seconds; the local engine).
     pub wait_secs: u64,
+    /// A run the server says it cannot find, asked this many times at least
+    /// `unknown_spacing_secs` apart, continues here (the server says so for a run it only
+    /// failed to load).
+    pub unknown_tries: u32,
+    pub unknown_spacing_secs: u64,
 }
 
 impl Default for RequirementsConfig {
@@ -59,6 +64,8 @@ impl Default for RequirementsConfig {
             gate_work: true,
             max_rounds: policy::DEFAULT_MAX_ROUNDS,
             wait_secs: policy::DEFAULT_WAIT_SECS,
+            unknown_tries: 3,
+            unknown_spacing_secs: 120,
         }
     }
 }
@@ -534,9 +541,51 @@ fn saw_wait(written: &Written, row: &RequirementsRunRow) -> bool {
     })
 }
 
-/// What a run says while the server cannot be asked whether it ended.
+/// What a run says while the server cannot be reached to ask whether it ended.
 const UNASKED: &str =
     "Tamma AI could not be reached to check this run. It keeps waiting, and Tamma checks again when it starts or the thread opens.";
+/// What a run says while Tamma asks again about a run the server could not find.
+const UNKNOWN_CHECKING: &str =
+    "Tamma AI could not find this run. It keeps waiting, and Tamma asks again a few times, minutes apart, before it continues the run on this computer.";
+/// What a run says when it was asked about with another account, seat or computer.
+const WRONG_ACCOUNT: &str =
+    "Tamma AI holds this run for another account or computer. Sign in with the account that started it, on the computer it started on, to continue it.";
+/// What a run says when the server could not be asked for another reason (the reason follows).
+const COULD_NOT_ASK: &str = "Tamma could not ask Tamma AI about this run: ";
+/// What a run that continues here says, when the server no longer accepts it.
+const REJECTED: &str =
+    "Tamma AI no longer accepts this run, so it continues on this computer from where it was.";
+/// Runs asked about at once at a resume.
+const PROBES_AT_ONCE: usize = 4;
+
+/// Asks the server about one run missing from its device-wide list: its own thread's list
+/// first when `by_thread` (a run listed there is not missing: `None`), then the run itself.
+fn probe(
+    backend: &dyn RequirementsBackend,
+    by_thread: bool,
+    row: &RequirementsRunRow,
+    token: &str,
+) -> Option<Result<RunAsked>> {
+    if by_thread {
+        if let Ok(Some(list)) = backend.active(Some(&row.wire_thread_id)) {
+            if list
+                .iter()
+                .any(|a| Some(a.remote_run_id.as_str()) == row.remote_run_id.as_deref())
+            {
+                return None;
+            }
+        }
+    }
+    Some(backend.ended(token))
+}
+
+/// Whether `text` is a status this code wrote about asking the server (and so is its to clear).
+fn is_asking_notice(text: &str) -> bool {
+    text == UNASKED
+        || text == UNKNOWN_CHECKING
+        || text == WRONG_ACCOUNT
+        || text.starts_with(COULD_NOT_ASK)
+}
 
 /// The view of a run the Desktop list and thread show.
 fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
@@ -1504,30 +1553,82 @@ impl Workflows {
         }
     }
 
-    /// A run missing from the server's lists that the server could not be asked about: it
-    /// keeps waiting as it is, and its status says why (the next call that goes through
-    /// clears it).
-    fn requirements_unasked(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
-        tracing::warn!(
-            run_id = %row.run_id,
-            code = e.stable_code().unwrap_or_default(),
-            "could not ask Tamma AI whether a requirements run ended"
-        );
+    /// A run missing from the server's lists that the server could not answer for: it keeps
+    /// waiting as it is, and its status says why (`text`), unless it already says something
+    /// else. Recorded with `code`, never the error's words.
+    fn requirements_unasked(&self, row: &RequirementsRunRow, text: &str, code: &str) -> Result<()> {
+        tracing::warn!(run_id = %row.run_id, code, "Tamma AI did not say whether a requirements run ended");
         let now_ms = self.now_ms();
-        let code = e.stable_code().unwrap_or("unknown");
         self.tx(|tx| {
-            tx.execute(
-                "UPDATE requirements_runs SET last_error = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
-                params![row.run_id, UNASKED, now_ms],
-            )?;
-            // The run is kept as it is: what it shows now, and the stable code of why.
-            event(
-                tx,
-                "REQUIREMENTS.RUN.UNASKED",
-                row,
-                json!({"code": code}),
-            )
+            let now = store::load(tx, &row.run_id)?;
+            if now.last_error.as_deref().is_none_or(is_asking_notice) {
+                tx.execute(
+                    "UPDATE requirements_runs SET last_error = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+                    params![row.run_id, text, now_ms],
+                )?;
+            }
+            event(tx, "REQUIREMENTS.RUN.UNASKED", &now, json!({"code": code}))
         })
+    }
+
+    /// The server holds the run, still open: what was said or counted while it could not tell
+    /// goes.
+    fn requirements_found(&self, row: &RequirementsRunRow) -> Result<()> {
+        let now_ms = self.now_ms();
+        self.tx(|tx| {
+            let now = store::load(tx, &row.run_id)?;
+            let said = now.last_error.as_deref().is_some_and(is_asking_notice);
+            let counted = store::unknown_tries(tx, &row.run_id)? != store::UnknownTries::default();
+            if !said && !counted {
+                return Ok(());
+            }
+            if said {
+                tx.execute(
+                    "UPDATE requirements_runs SET last_error = NULL, updated_at_ms = ?2 WHERE run_id = ?1",
+                    params![row.run_id, now_ms],
+                )?;
+            }
+            store::set_unknown_tries(tx, &row.run_id, store::UnknownTries::default())?;
+            event(tx, "REQUIREMENTS.RUN.FOUND", &now, json!({}))
+        })
+    }
+
+    /// The server could not find the run: one more try, counted only when it comes at least
+    /// [`RequirementsConfig::unknown_spacing_secs`] after the last one. `true` once it said so
+    /// [`RequirementsConfig::unknown_tries`] times: the run continues here.
+    fn requirements_unknown(&self, row: &RequirementsRunRow) -> Result<bool> {
+        let now_ms = self.now_ms();
+        let spacing_ms = i64::try_from(
+            self.cfg
+                .requirements
+                .unknown_spacing_secs
+                .saturating_mul(1000),
+        )
+        .unwrap_or(i64::MAX);
+        let enough = self.cfg.requirements.unknown_tries;
+        let tries = self.tx(|tx| {
+            let mut t = store::unknown_tries(tx, &row.run_id)?;
+            if t.at_ms
+                .is_none_or(|at| now_ms.saturating_sub(at) >= spacing_ms)
+            {
+                t.tries = t.tries.saturating_add(1);
+                t.at_ms = Some(now_ms);
+                store::set_unknown_tries(tx, &row.run_id, t)?;
+                let now = store::load(tx, &row.run_id)?;
+                event(
+                    tx,
+                    "REQUIREMENTS.RUN.UNKNOWN",
+                    &now,
+                    json!({"tries": t.tries}),
+                )?;
+            }
+            Ok(t.tries)
+        })?;
+        if tries >= enough {
+            return Ok(true);
+        }
+        self.requirements_unasked(row, UNKNOWN_CHECKING, "unknown_instance")?;
+        Ok(false)
     }
 
     fn requirements_error(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
@@ -2967,7 +3068,6 @@ impl Workflows {
                 self.requirements_after(WorkAfter::CancelRemote(r.run_id, r.engine, token));
             }
         }
-        let mut ended = Vec::new();
         if !on_brain.is_empty() {
             let wire_thread = p.thread_id.as_ref().and_then(|_| {
                 on_brain
@@ -2979,56 +3079,91 @@ impl Workflows {
                             .all(|r| r.wire_thread_id == on_brain[0].wire_thread_id)
                     })
             });
-            let backend = self.requirements_backend("brain");
-            let server = backend
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|b| b.active(wire_thread.as_deref()));
-            match server {
-                Ok(Some(active)) => {
+            let listed = self.requirements_backend("brain").and_then(|b| {
+                let active = b.active(wire_thread.as_deref())?;
+                Ok((b, active))
+            });
+            match listed {
+                Ok((backend, Some(active))) => {
                     let mut missing = Vec::new();
                     for row in on_brain {
                         let found = row
                             .remote_run_id
                             .as_deref()
                             .and_then(|id| active.iter().find(|a| a.remote_run_id == id));
-                        match found {
-                            Some(a) => self.requirements_reconcile(row, a)?,
-                            None if row.remote_run_id.is_some() && row.phase == phase::HUMAN => {
-                                missing.push(row);
+                        match (found, row.bookmark_token.as_deref()) {
+                            (Some(a), _) => self.requirements_reconcile(row, a)?,
+                            (None, Some(token))
+                                if row.remote_run_id.is_some() && row.phase == phase::HUMAN =>
+                            {
+                                missing.push((row, token));
                             }
-                            None => {}
+                            (None, _) => {}
                         }
                     }
-                    // A device-wide list is bounded, so a run missing from it may only have
-                    // been left out: ask for its own thread before ending anything. Missing
-                    // from that too is still no ending (the server leaves out a run it cannot
-                    // read): only the run itself, asked, says it ended.
-                    for row in missing {
-                        let unlisted = wire_thread.is_some()
-                            || matches!(
-                                backend.as_ref().map(|b| b.active(Some(&row.wire_thread_id))),
-                                Ok(Ok(Some(list))) if !list.iter().any(|a| Some(a.remote_run_id.as_str()) == row.remote_run_id.as_deref())
-                            );
-                        let asked = match (unlisted, row.bookmark_token.as_deref()) {
-                            (true, Some(token)) => backend.as_ref().map(|b| b.ended(token)).ok(),
-                            _ => None,
-                        };
-                        let gone = match asked {
-                            Some(Ok(ended)) => ended == Some(true),
-                            // Kept, and said on the run: a run the server never answers for
-                            // is not left waiting without a word.
-                            Some(Err(e)) => {
-                                self.requirements_unasked(row, &e)?;
-                                false
+                    // Missing from the server's lists is no ending: a device-wide list is
+                    // bounded, and the server leaves out a run it cannot read. Each run is
+                    // asked about itself (a few at once, so a slow server never holds up the
+                    // start), and only what it says decides.
+                    let by_thread = wire_thread.is_none();
+                    let asked: Vec<(&RequirementsRunRow, Option<Result<RunAsked>>)> = missing
+                        .chunks(PROBES_AT_ONCE)
+                        .flat_map(|chunk| {
+                            std::thread::scope(|s| {
+                                let probes: Vec<_> = chunk
+                                    .iter()
+                                    .map(|&(row, token)| {
+                                        let backend = &backend;
+                                        s.spawn(move || {
+                                            (row, probe(backend.as_ref(), by_thread, row, token))
+                                        })
+                                    })
+                                    .collect();
+                                probes
+                                    .into_iter()
+                                    .map(|p| {
+                                        p.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    for (row, asked) in asked {
+                        let Some(asked) = asked else { continue };
+                        let wait_id = row.wait.as_ref().map(|w| w.wait_id.as_str());
+                        match asked {
+                            Ok(RunAsked::Ended) => {
+                                self.requirements_end_missing(&row.run_id, wait_id, None)?
                             }
-                            None => false,
-                        };
-                        if gone {
-                            ended.push((
-                                row.run_id.clone(),
-                                row.wait.as_ref().map(|w| w.wait_id.clone()),
-                            ));
+                            Ok(RunAsked::Rejected) => {
+                                self.requirements_end_missing(&row.run_id, wait_id, Some(REJECTED))?
+                            }
+                            Ok(RunAsked::Unknown) => {
+                                if self.requirements_unknown(row)? {
+                                    let n = self.cfg.requirements.unknown_tries;
+                                    let note = format!("Tamma AI could not find this run when asked {n} times, so it continues on this computer from where it was.");
+                                    self.requirements_end_missing(
+                                        &row.run_id,
+                                        wait_id,
+                                        Some(&note),
+                                    )?;
+                                }
+                            }
+                            Ok(RunAsked::Open) => self.requirements_found(row)?,
+                            Ok(RunAsked::WrongAccount) => {
+                                self.requirements_unasked(row, WRONG_ACCOUNT, "wrong_account")?
+                            }
+                            Ok(RunAsked::Unreachable) => {
+                                self.requirements_unasked(row, UNASKED, "unreachable")?
+                            }
+                            Err(e) => {
+                                let text = format!("{COULD_NOT_ASK}{}", e.message);
+                                self.requirements_unasked(
+                                    row,
+                                    &text,
+                                    e.stable_code().unwrap_or("unknown"),
+                                )?
+                            }
                         }
                     }
                     // Runs ended here whose server run is still open (a cancel that did not
@@ -3044,24 +3179,16 @@ impl Workflows {
                         }
                     }
                 }
-                Ok(None) => {}
+                Ok((_, None)) => {}
                 Err(e) => tracing::warn!(
                     code = e.stable_code().unwrap_or("unknown"),
                     "could not list the server's open runs"
                 ),
             }
         }
-        let mut gone = Vec::new();
-        for (run_id, wait_id) in &ended {
-            if self.requirements_end_missing(run_id, wait_id.as_deref())? {
-                gone.push(run_id.clone());
-            }
-        }
         for row in &open {
-            if gone.contains(&row.run_id) {
-                continue;
-            }
-            // Decide from what is committed now (a reconcile or an answer may have moved it).
+            // Decide from what is committed now (a reconcile, an answer or a move onto local
+            // recovery may have changed it).
             let now = self.read(|c| store::load(c, &row.run_id))?;
             let waiting = now.phase == phase::HUMAN && now.engine != "local";
             if now.status == status::ACTIVE && !waiting {
@@ -3254,7 +3381,13 @@ impl Workflows {
     /// The server no longer has a run this computer waits on (e.g. pruned past cell retention).
     /// Instead of halting the requirements run and cancelling the parent workflow, transition it
     /// cleanly onto local recovery (preserving all local request/answer state) so work continues.
-    fn requirements_end_missing(&self, run_id: &str, wait_id: Option<&str>) -> Result<bool> {
+    /// `note`: what the run says of why (`None`: the server ended it, nothing to say).
+    fn requirements_end_missing(
+        &self,
+        run_id: &str,
+        wait_id: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<()> {
         let now_ms = self.now_ms();
         self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
@@ -3265,7 +3398,7 @@ impl Workflows {
                 || row.pending_choice.is_some()
                 || row.engine == "local"
             {
-                return Ok(false);
+                return Ok(());
             }
             row.engine = "local".into();
             row.remote_run_id = None;
@@ -3276,9 +3409,10 @@ impl Workflows {
             row.pending_receipt = None;
             row.pending_choice = None;
             row.outcome_code = None;
+            row.last_error = note.map(str::to_owned);
             row.updated_at_ms = now_ms;
             store::save(tx, &row)?;
-            Ok(false)
+            store::set_unknown_tries(tx, run_id, store::UnknownTries::default())
         })
     }
 

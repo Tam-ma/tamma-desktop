@@ -9,10 +9,10 @@ agent: claude-code
 ---
 
 ## What happened
-On restart, a requirements run waiting for the person that was missing from both of the server's open-run lists (the device's and its own thread's) was moved to local recovery: its server run and its question were dropped. The gateway leaves out a run it cannot read (tamma-brain #115), so a live run could lose its place. Now the run itself is asked (`/workflows/events`): it goes to local recovery only when the server says it finished or no longer knows it. When the server cannot be asked, the run is kept as it is.
+On restart, a requirements run waiting for the person that was missing from both of the server's open-run lists (the device's and its own thread's) was moved to local recovery: its server run and its question were dropped. The gateway leaves out a run it cannot read (tamma-brain #115), so a live run could lose its place. Now the run itself is asked (`/workflows/events`, read until a read brings nothing new). Finished there: local recovery. A token the cell no longer accepts (`invalid_run_token`): local recovery, saying so. `unknown_instance`: asked again, counted only when spaced apart and kept across restarts, and only after enough tries does it continue here (the cell says it for any run it failed to load). Asked with another account or computer (`forbidden`, `cell_pool_mismatch`): kept, and the person is told to sign in with the right one. Out of reach, or any other failure: kept, and said on the run until the server is reached again. A generic `not_found` is never an ending. The runs are asked a few at once, so a slow cell does not hold up the start.
 
 ## What we learned
-A list of open things is not a list of everything open. Absence from a bounded or filtered list proves nothing; ask the item itself before ending it.
+A list of open things is not a list of everything open. Absence from a bounded or filtered list proves nothing; ask the item itself before ending it. And one "not found" from a cell is not proof either: the cell may say it for a load that failed, so count spaced tries before acting on it.
 
 ## Keep doing
-Test the three answers (ended, live, cannot tell) in one table against the same seeded run, and keep the "really ended" case so the old recovery is still covered.
+Test every answer the server can give in one table against the same seeded run, and keep the "really ended" case so the old recovery is still covered. A status the code writes about asking is the code's to clear: mark which texts are its own, and never replace a status someone else wrote.
