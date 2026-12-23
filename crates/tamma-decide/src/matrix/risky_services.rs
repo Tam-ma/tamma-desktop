@@ -1088,8 +1088,8 @@ pub(crate) fn is_managed_run_root_under_state_root(run_root: &Path, state_root: 
 
 /// Returns `true` only when `run_root` is a non-symlink-aliased per-project or per-thread
 /// folder of its own Tamma made for a turn with no checkout, strictly inside `state_root`:
-/// - `<state_root>/workflows/orc-chat/<project>` (the Orchestrator chat of a project outside
-///   Git), or
+/// - `<state_root>/workflows/orc-chat/<project>-<hash8>` (the Orchestrator chat of a project
+///   outside Git), or
 /// - `<state_root>/threads/scratch/<thread_id>` (a delegated `scratch` thread).
 ///
 /// Rejects `orc-chat` and `scratch` themselves, any deeper folder, a `..` or symlink alias,
@@ -1107,7 +1107,7 @@ pub(crate) fn is_managed_own_folder_under_state_root(run_root: &Path, state_root
 
 /// [`is_managed_run_root_under_state_root`]'s managed worktree layouts only: a checkout
 /// `tamma-git` made (`<state_root>/worktrees/<id>` or `<state_root>/worktrees/<repo_id>/<wf>`).
-pub fn is_managed_worktree_under_state_root(run_root: &Path, state_root: &Path) -> bool {
+pub(crate) fn is_managed_worktree_under_state_root(run_root: &Path, state_root: &Path) -> bool {
     is_strict_managed_subdir_under_state_root(run_root, state_root, |segs| {
         if !segs
             .first()
@@ -1495,9 +1495,9 @@ fn classify_unix_socket_with_reader(
 mod tests {
     use super::*;
 
-    /// A turn's own folder (`workflows/orc-chat/<project>`, `threads/scratch/<thread>`) is a
-    /// managed run root, never a managed worktree; nothing above, below or beside it is, and no
-    /// `..` or symlink spelling of it is.
+    /// A turn's own folder (`workflows/orc-chat/<project>-<hash8>`, `threads/scratch/<thread>`)
+    /// is a managed run root, never a managed worktree; nothing above, below or beside it is,
+    /// and no `..` or symlink spelling of it is.
     #[test]
     fn a_turns_own_folder_is_a_managed_run_root_and_nothing_near_it_is() {
         let tmp = tempfile::tempdir().unwrap();

@@ -2518,14 +2518,6 @@ fn weekly_reading(at: i64, pct: f64) -> tamma_providers::usage::UsageSnapshot {
     s
 }
 
-/// What a turn was handed, for assert messages: its strategy and the runs it covered only.
-fn handed(r: &Value) -> String {
-    format!(
-        "strategy {} covering {}",
-        r["handoff"]["strategy"], r["handoff"]["covered_runs"]
-    )
-}
-
 /// Five steps of one coder workflow: steps 1–2 on `a`, a weekly stop on `a` at step 3 moves it
 /// to `b` (steps 3–4), and once a quiet usage read after the stop shows `a` has room again
 /// (verified recovery) step 5 is back on `a`. `b` must be billed per request
@@ -2579,22 +2571,12 @@ fn in_its_folder_a_turn_resumes_its_session_and_is_handed_only_the_runs_it_misse
         .native_thread_id
         .clone()
         .expect("step 2 resumes step 1's session");
-    assert!(r[1]["handoff"].is_null(), "{}", handed(&r[1]));
-    assert_eq!(r[2]["handoff"]["strategy"], "full", "{}", handed(&r[2]));
-    assert_eq!(
-        r[2]["handoff"]["covered_runs"],
-        json!([1, 2]),
-        "{}",
-        handed(&r[2])
-    );
+    assert!(r[1]["handoff"].is_null(), "step 2");
+    assert_eq!(r[2]["handoff"]["strategy"], "full", "step 3");
+    assert_eq!(r[2]["handoff"]["covered_runs"], json!([1, 2]), "step 3");
     // Back on `a`: its session already has steps 1–2, so it is handed only 3–4.
-    assert_eq!(r[4]["handoff"]["strategy"], "delta", "{}", handed(&r[4]));
-    assert_eq!(
-        r[4]["handoff"]["covered_runs"],
-        json!([3, 4]),
-        "{}",
-        handed(&r[4])
-    );
+    assert_eq!(r[4]["handoff"]["strategy"], "delta", "step 5");
+    assert_eq!(r[4]["handoff"]["covered_runs"], json!([3, 4]), "step 5");
     assert_eq!(r[4]["native_thread_id"], thread.as_str());
     let last = a.last().unwrap();
     assert_eq!(last.native_thread_id.as_deref(), Some(thread.as_str()));
@@ -2621,19 +2603,13 @@ fn a_turn_with_no_folder_resumes_no_session_and_is_handed_every_run() {
     );
     // No turn names a session for its caller to resume either.
     assert!(r.iter().all(|r| r["native_thread_id"].is_null()));
-    assert_eq!(r[1]["handoff"]["strategy"], "full", "{}", handed(&r[1]));
-    assert_eq!(
-        r[1]["handoff"]["covered_runs"],
-        json!([1]),
-        "{}",
-        handed(&r[1])
-    );
-    assert_eq!(r[4]["handoff"]["strategy"], "full", "{}", handed(&r[4]));
+    assert_eq!(r[1]["handoff"]["strategy"], "full", "step 2");
+    assert_eq!(r[1]["handoff"]["covered_runs"], json!([1]), "step 2");
+    assert_eq!(r[4]["handoff"]["strategy"], "full", "step 5");
     assert_eq!(
         r[4]["handoff"]["covered_runs"],
         json!([1, 2, 3, 4]),
-        "{}",
-        handed(&r[4])
+        "step 5"
     );
     let summary = &a.last().unwrap().handoff.as_ref().unwrap().summary;
     assert!(
@@ -2659,8 +2635,8 @@ fn a_turn_in_a_folder_never_resumes_a_session_a_turn_with_no_folder_started() {
         .run_turn_streaming(coder_turn("wf-mixed", &root, "step 2"), &exec)
         .unwrap();
     assert_eq!(r["selected"]["instance_id"], "a");
-    assert_eq!(r["handoff"]["strategy"], "full", "{}", handed(&r));
-    assert_eq!(r["handoff"]["covered_runs"], json!([1]), "{}", handed(&r));
+    assert_eq!(r["handoff"]["strategy"], "full", "the turn");
+    assert_eq!(r["handoff"]["covered_runs"], json!([1]), "the turn");
     let last = rig.factory.account("a").requests().last().cloned().unwrap();
     assert_eq!(last.native_thread_id, None);
     assert!(
@@ -2702,12 +2678,11 @@ fn the_switch_preview_of_a_turn_with_no_folder_hands_what_that_turn_is_handed() 
             &exec,
         )
         .unwrap();
-    assert_eq!(r["handoff"]["strategy"], "full", "{}", handed(&r));
+    assert_eq!(r["handoff"]["strategy"], "full", "the turn");
     assert_eq!(
         r["handoff"]["covered_runs"],
         json!(no_folder.covered_runs),
-        "{}",
-        handed(&r)
+        "the turn"
     );
 }
 

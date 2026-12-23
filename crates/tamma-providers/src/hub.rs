@@ -12709,7 +12709,7 @@ mod own_turn_folder_tests {
         assert!(tamma_core::act_own::flush());
         drop(sink);
         let events = seen.lock().unwrap().clone();
-        assert_eq!(events.len(), 1, "one act per sweep that acts: {events:?}");
+        assert_eq!(events.len(), 1, "one act per sweep that acts");
         let e = &events[0];
         assert_eq!(e.event_type, act::STATE_REMOVED);
         let p = &e.payload;
@@ -12724,9 +12724,13 @@ mod own_turn_folder_tests {
         let text = p.to_string();
         assert!(
             names.iter().all(|n| !text.contains(n.as_str())),
-            "no folder name is in the event: {text}"
+            "no folder name is in the event"
         );
-        assert!(act::content_keys(p).is_empty(), "{text}");
+        assert!(
+            act::content_keys(p).is_empty(),
+            "content keys {:?}",
+            act::content_keys(p)
+        );
     }
 
     /// A link with a turn folder's name is removed as a link: what it points at stays.

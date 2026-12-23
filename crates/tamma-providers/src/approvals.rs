@@ -3240,14 +3240,30 @@ impl ReadPolicy {
             return false;
         };
         let extra = Readable::new(roots, &self.revisions);
+        // A part that only sets variables (`export GIT_DIR=…`, `declare -x …`, a bare
+        // `GIT_DIR=…`) changes what every git after it reads.
+        // Read from the line as written too, so no way of splitting it hides one; a word that
+        // only looks like one (in a commit message, say) asks, which is the safe side.
+        let sets_git_location = argvs.iter().any(|argv| {
+            let first = argv.first().map(String::as_str).unwrap_or("");
+            let setter = matches!(
+                first,
+                "export" | "declare" | "typeset" | "readonly" | "local"
+            ) || is_git_location_assignment(first);
+            setter && argv.iter().any(|w| is_git_location_assignment(w))
+        }) || command
+            .split(|c: char| c.is_whitespace() || ";&|()`'\"".contains(c))
+            .any(is_git_location_assignment);
         argvs.iter().any(|argv| {
             let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let Some(at) = words
-                .iter()
-                .position(|w| *w == "git" || w.ends_with("/git"))
-            else {
+            let Some(at) = words.iter().position(|w| is_git_program(w)) else {
                 return false;
             };
+            // `GIT_DIR=…`, `env GIT_WORK_TREE=… git`, or an earlier `export GIT_DIR=…`: git
+            // then reads the repository the variable names, not the one it finds.
+            if words[..at].iter().any(|w| is_git_location_assignment(w)) || sets_git_location {
+                return true;
+            }
             // Global options other than turning the pager/locks off, `-c core.fsmonitor=false`,
             // or `-C <scoped_dir>` (`-c <other>`, `--git-dir`, `--exec-path`, ...) change what git
             // reads or runs: out of scope.
@@ -3296,9 +3312,10 @@ impl ReadPolicy {
             // Safety floor: git finds a repository by climbing from the folder it starts in. A
             // run root that is not a repository's top (a turn's own folder, or a project that
             // is not in Git, under a folder that is) would have git read the repository above
-            // it: its history, its other files and their changes. That asks, unless the root is
-            // a checkout Tamma made ([`run_root_is_repo_top`]).
-            if !in_read_root && !run_root_is_repo_top(eff_root) {
+            // it: its history, its other files and their changes. That asks, for every git
+            // part, `-C <read root>` included: a read root beside such a run root is in the
+            // same repository above ([`run_root_is_repo_top`]).
+            if !run_root_is_repo_top(root) {
                 return true;
             }
             let programs = extra.git_programs(&eff_cwd);
@@ -6770,43 +6787,133 @@ fn git_chdir_target<'a>(
     None
 }
 
+/// Whether `word` starts git: `git`, a path to it, or Windows's `git.exe`, in any case
+/// (`Git`, `GIT.EXE`, `C:\Git\bin\git.exe`).
+fn is_git_program(word: &str) -> bool {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let name = name.to_ascii_lowercase();
+    name == "git" || name == "git.exe"
+}
+
+/// Whether `word` sets a variable that tells git which repository or work tree to use
+/// (`GIT_DIR=…`, `GIT_WORK_TREE=…`, …), in any case: Windows takes `git_dir` too.
+fn is_git_location_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "GIT_DIR"
+            | "GIT_WORK_TREE"
+            | "GIT_COMMON_DIR"
+            | "GIT_INDEX_FILE"
+            | "GIT_OBJECT_DIRECTORY"
+            | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+            | "GIT_CEILING_DIRECTORIES"
+            | "GIT_DISCOVERY_ACROSS_FILESYSTEM"
+            | "GIT_NAMESPACE"
+    )
+}
+
 /// Whether git started in `root` stays in `root`'s own repository: `root` is no folder, is in
-/// no repository, is the top of the one git finds from it (its own checkout, or a linked
-/// worktree's), or is a checkout Tamma made under its state folder. `false` when git finds a
-/// repository whose top is a folder above `root`, or cannot tell.
+/// no repository, or is the top of its own checkout or of a linked worktree whose repository
+/// lists it. `false` when git may find a repository above `root` or a `.git` that names
+/// another one, or when Tamma cannot tell.
+///
+/// Read from the folders themselves, never by starting git: an approval starts no process
+/// (`approval_latency_tests`), and a `.git` written since the last ask is seen at the next. It
+/// climbs as far as git ever could, past ceilings and filesystem edges, so it asks wherever git
+/// might climb.
+///
+/// It is deliberately more cautious than git, a safety floor that errs toward asking: a
+/// submodule's `.git` file (`gitdir: ../.git/modules/x`) names no linked worktree, so git in a
+/// submodule asks, as does a `.git` that is a link. Git chats and steps run at a worktree's
+/// top, which this never asks about.
 fn run_root_is_repo_top(root: &Path) -> bool {
     // git cannot start in a folder that is not there, so it climbs nowhere.
     if !root.is_dir() {
         return true;
     }
-    let Some((code, stdout)) = git_preflight_output(
-        root,
-        &[
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "rev-parse",
-            "--show-toplevel",
-        ],
-        // 128: not in a repository (or inside a `.git` folder, which has no top).
-        &[0, 128],
-    ) else {
+    let Ok(root) = tamma_core::paths::canonicalize(root) else {
         return false;
     };
-    if code != 0 {
-        return true;
+    let dot = root.join(".git");
+    match std::fs::symlink_metadata(&dot) {
+        Ok(m) if m.file_type().is_dir() => return plain_git_dir(&dot),
+        Ok(m) if m.file_type().is_file() => return linked_worktree_of(&dot),
+        Ok(_) => return false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
     }
-    let raw = String::from_utf8_lossy(&stdout).trim().to_owned();
-    let same = |a: &Path, b: &Path| match (
-        tamma_core::paths::canonicalize(a),
-        tamma_core::paths::canonicalize(b),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+    // No `.git` of its own: git would take this folder, or one above it, as a repository's
+    // git folder (a bare repository, the inside of a `.git`), or climb to a `.git` above.
+    if looks_like_git_dir(&root) {
+        return false;
+    }
+    let mut at = root.parent();
+    while let Some(dir) = at {
+        if looks_like_git_dir(dir) || std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+            return false;
+        }
+        at = dir.parent();
+    }
+    true
+}
+
+/// A checkout's own `.git` folder that keeps its history to itself: it shares no other
+/// repository's (`commondir`) and borrows no other's objects (`objects/info/alternates`).
+fn plain_git_dir(dot: &Path) -> bool {
+    std::fs::symlink_metadata(dot.join("commondir")).is_err()
+        && std::fs::symlink_metadata(dot.join("objects").join("info").join("alternates")).is_err()
+}
+
+/// Whether the `.git` file `dot` is a linked worktree's (`git worktree add`): it names a
+/// folder of another repository's `worktrees`, whose `gitdir` file names `dot` back.
+fn linked_worktree_of(dot: &Path) -> bool {
+    let read = |p: &Path| -> Option<String> {
+        let m = std::fs::symlink_metadata(p).ok()?;
+        if !m.file_type().is_file() || m.len() > 4096 {
+            return None;
+        }
+        std::fs::read_to_string(p).ok()
     };
-    (!raw.is_empty() && same(Path::new(&raw), root))
-        || tamma_decide::env_floor::state_root()
-            .is_some_and(|sr| tamma_decide::matrix::is_managed_worktree_under_state_root(root, &sr))
+    let Some(text) = read(dot) else {
+        return false;
+    };
+    let Some(target) = text.trim_end().strip_prefix("gitdir: ") else {
+        return false;
+    };
+    let Some(base) = dot.parent() else {
+        return false;
+    };
+    let Ok(gitdir) = tamma_core::paths::canonicalize(base.join(target)) else {
+        return false;
+    };
+    if gitdir.parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new("worktrees"))
+        || std::fs::symlink_metadata(gitdir.join("commondir")).is_err()
+    {
+        return false;
+    }
+    let Some(back) = read(&gitdir.join("gitdir")) else {
+        return false;
+    };
+    let back = Path::new(back.trim_end());
+    let back = if back.is_absolute() {
+        back.to_path_buf()
+    } else {
+        gitdir.join(back)
+    };
+    matches!(
+        (tamma_core::paths::canonicalize(&back), tamma_core::paths::canonicalize(dot)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// Whether git would take `dir` itself as a repository's git folder: a `HEAD` beside
+/// `objects` or `refs` (a bare repository, the inside of a `.git`).
+fn looks_like_git_dir(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join("HEAD")).is_ok_and(|m| !m.file_type().is_dir())
+        && (dir.join("objects").is_dir() || dir.join("refs").is_dir())
 }
 
 /// Canonical git common dir for `dir`, or `None` when `dir` is not inside a git repository.
@@ -6853,10 +6960,7 @@ fn git_target_dirs(
     };
     for argv in &argvs {
         let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let Some(at) = words
-            .iter()
-            .position(|w| *w == "git" || w.ends_with("/git"))
-        else {
+        let Some(at) = words.iter().position(|w| is_git_program(w)) else {
             continue;
         };
         let mut eff_cwd = cwd.to_path_buf();
@@ -6913,10 +7017,7 @@ fn git_command_patch_secret_status(
     let mut worst = GitPatchSecretCheck::Clean;
     for argv in &argvs {
         let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let Some(at) = words
-            .iter()
-            .position(|w| *w == "git" || w.ends_with("/git"))
-        else {
+        let Some(at) = words.iter().position(|w| is_git_program(w)) else {
             continue;
         };
         let mut eff_cwd = cwd.to_path_buf();
@@ -12755,12 +12856,41 @@ mod ask_reasons {
                 ask(write_out),
                 "edits {edits}"
             );
-            // A read outside the folder is an outside read (above the default dial).
+            // A read outside the folder is an outside read (above the default dial), by its
+            // real path, by `..` out of the folder, or through a link in it.
             assert_eq!(
                 at(&read(project.join("notes.md"))),
                 ask(AskReason::AboveDial),
                 "edits {edits}"
             );
+            assert_eq!(
+                at(&read(escaped.clone())),
+                ask(AskReason::AboveDial),
+                "edits {edits}"
+            );
+            // Through a link the rules may name a reason of their own: never a run, never the
+            // read-only step's alone.
+            let outside_read = |got: Baseline| {
+                assert!(
+                    matches!(got, Baseline::Ask(Some(r)) if r != AskReason::ReadOnlyStep),
+                    "edits {edits}: {got:?}"
+                );
+            };
+            #[cfg(unix)]
+            outside_read(at(&read(chat.join("link").join("notes.md"))));
+            // `cat` of it asks by one reason by its real path or by `..`, and through a link.
+            let cat_real = at(&bash(&format!(
+                "cat {}",
+                project.join("notes.md").display()
+            )));
+            assert_eq!(
+                at(&bash("cat ../../project/notes.md")),
+                cat_real,
+                "edits {edits}"
+            );
+            outside_read(cat_real);
+            #[cfg(unix)]
+            outside_read(at(&bash("cat link/notes.md")));
             let (sudo, install) = if edits {
                 (AskReason::AlwaysAsks, AskReason::AboveDial)
             } else {
@@ -12812,6 +12942,284 @@ mod ask_reasons {
                 policy(75, true).baseline(Some(&own), &bash(command)),
                 Baseline::Run,
                 "{command}"
+            );
+        }
+    }
+
+    /// git with fixed identity, for the floor's layouts.
+    fn git_at(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.email=t@e", "-c", "user.name=t"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+
+    /// A repository with one commit at `dir`.
+    fn repo_at(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        git_at(dir, &["init", "-q"]);
+        std::fs::write(dir.join("history.txt"), "x").unwrap();
+        git_at(dir, &["add", "."]);
+        git_at(dir, &["commit", "-qm", "first"]);
+    }
+
+    /// The floor's answer for each layout, read from the folders alone: a checkout's own top
+    /// and a real linked worktree (also under Tamma's state folder) are tops; a folder under a
+    /// repository, under or inside a bare one, inside a `.git`, a `.git` that is a link, one
+    /// that shares or borrows another repository's history, a stray or a submodule's `.git`
+    /// file, all are not. A `.git` written since the last ask is seen at the next.
+    #[test]
+    fn the_floor_reads_each_layout_from_the_folders_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let top = |p: &Path| run_root_is_repo_top(p);
+
+        // No folder, and a folder in no repository.
+        assert!(top(&base.join("missing")), "no folder");
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(top(&plain), "in no repository");
+
+        // A checkout's own top, and a folder under it.
+        let main = base.join("main");
+        repo_at(&main);
+        assert!(top(&main), "own top");
+        let under = main.join("orc-chat").join("proj");
+        std::fs::create_dir_all(&under).unwrap();
+        assert!(!top(&under), "under a repository");
+        assert!(!top(&main.join(".git")), "inside a .git");
+        assert!(!top(&main.join(".git").join("refs")), "deeper in a .git");
+
+        // A real linked worktree, beside and under a managed layout.
+        let wt = base.join("wt");
+        git_at(
+            &main,
+            &["worktree", "add", "-q", "-b", "w1", wt.to_str().unwrap()],
+        );
+        assert!(top(&wt), "linked worktree");
+        let managed = base.join("state").join("worktrees").join("wf-1");
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        git_at(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "w2",
+                managed.to_str().unwrap(),
+            ],
+        );
+        assert!(top(&managed), "managed worktree");
+
+        // A bare repository, and a folder under it.
+        let bare = base.join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git_at(&bare, &["init", "-q", "--bare"]);
+        assert!(!top(&bare), "bare repository");
+        let in_bare = bare.join("sub");
+        std::fs::create_dir_all(&in_bare).unwrap();
+        assert!(!top(&in_bare), "under a bare repository");
+
+        // A `.git` file that names no linked worktree: a stray one, a submodule's.
+        let stray = base.join("stray");
+        std::fs::create_dir_all(&stray).unwrap();
+        let main_git = main.join(".git");
+        std::fs::write(
+            stray.join(".git"),
+            format!("gitdir: {}\n", main_git.display()),
+        )
+        .unwrap();
+        assert!(!top(&stray), "stray .git file");
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/x\n").unwrap();
+        assert!(!top(&sub), "submodule .git file");
+
+        // A `.git` folder that shares another repository's history or borrows its objects.
+        for (name, file) in [
+            ("shares", "commondir"),
+            ("borrows", "objects/info/alternates"),
+        ] {
+            let dir = base.join(name);
+            repo_at(&dir);
+            let at = dir.join(".git").join(file);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, main_git.to_str().unwrap()).unwrap();
+            assert!(!top(&dir), "{name}");
+        }
+
+        // A `.git` that is a link.
+        #[cfg(unix)]
+        {
+            let linked = base.join("linked");
+            std::fs::create_dir_all(&linked).unwrap();
+            std::os::unix::fs::symlink(&main_git, linked.join(".git")).unwrap();
+            assert!(!top(&linked), ".git link");
+        }
+
+        // Planted between two asks: seen at the next.
+        let planted = base.join("planted");
+        std::fs::create_dir_all(&planted).unwrap();
+        assert!(top(&planted), "before");
+        std::fs::write(
+            planted.join(".git"),
+            format!("gitdir: {}\n", main_git.display()),
+        )
+        .unwrap();
+        assert!(!top(&planted), "a .git file planted since");
+        // `git init` in a folder under a repository makes it its own repository's top: git
+        // there reads only the history it makes.
+        git_at(&under, &["init", "-q"]);
+        assert!(top(&under), "its own repository after git init");
+    }
+
+    /// A read root beside a run root that is not a repository's top is in the same repository
+    /// above them both: `git -C <read root>` reads that repository too, so it asks.
+    #[test]
+    fn git_in_a_read_root_beside_a_root_under_a_repository_asks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        repo_at(&parent);
+        let root = parent.join("orc-chat").join("proj");
+        let beside = parent.join("orc-chat").join("other");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&beside).unwrap();
+        let p = ReadPolicy {
+            read_roots: vec![beside.clone()],
+            ..policy(75, true)
+        };
+        let rr = beside.display();
+        for command in [
+            format!("git -C {rr} log -p"),
+            format!("git --no-optional-locks -C {rr} status"),
+        ] {
+            assert_eq!(
+                p.baseline(Some(&root), &bash(&command)),
+                Baseline::Ask(Some(AskReason::GitOutsideRun)),
+                "{command}"
+            );
+        }
+    }
+
+    /// A run root git takes as a repository's git folder (a bare repository, the inside of a
+    /// `.git`) asks for git; a real linked worktree under Tamma's state folder runs git reads.
+    #[test]
+    fn git_in_a_bare_repository_or_inside_a_git_folder_asks_and_in_a_worktree_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let bare = base.join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git_at(&bare, &["init", "-q", "--bare"]);
+        let p = policy(75, true);
+        let main = base.join("main");
+        repo_at(&main);
+        for root in [bare.clone(), main.join(".git")] {
+            assert!(
+                p.git_out_of_scope(&root, &root, "git log -p", &[]),
+                "{root:?}"
+            );
+            let got = p.baseline(Some(&root), &bash("git log -p"));
+            assert!(matches!(got, Baseline::Ask(Some(_))), "{root:?}: {got:?}");
+        }
+        let wt = base.join("state").join("worktrees").join("wf-1");
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        git_at(
+            &main,
+            &["worktree", "add", "-q", "-b", "w1", wt.to_str().unwrap()],
+        );
+        for command in ["git status", "git log --oneline", "git diff --stat"] {
+            assert_eq!(
+                policy(75, true).baseline(Some(&wt), &bash(command)),
+                Baseline::Run,
+                "{command}"
+            );
+        }
+    }
+
+    /// git by another spelling (`Git`, `GIT`, `git.exe`, a path to it) is git to the floor, and
+    /// a variable that names the repository (`GIT_DIR=…` before it, through `env`, or set by an
+    /// earlier `export`) asks: git would read the repository it names. A write of a `.git`
+    /// into the run root asks too.
+    #[test]
+    fn git_by_any_name_or_pointed_elsewhere_asks_and_a_planted_git_asks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        repo_at(&parent);
+        let root = parent.join("orc-chat").join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        // The floor itself sees each spelling as git; the whole decision asks, by whichever
+        // reason the rules name first for a program spelled so.
+        let p = policy(75, true);
+        for command in [
+            "Git log -p",
+            "GIT log",
+            "git.exe log",
+            "GIT.EXE log",
+            "/usr/bin/git log",
+        ] {
+            assert!(p.git_out_of_scope(&root, &root, command, &[]), "{command}");
+            assert!(
+                matches!(
+                    p.baseline(Some(&root), &bash(command)),
+                    Baseline::Ask(Some(_))
+                ),
+                "{command}"
+            );
+        }
+        assert!(is_git_program("C:\\Git\\bin\\git.exe"));
+        assert!(!is_git_program("gitk") && !is_git_program("legit"));
+
+        let own_dir = tempfile::tempdir().unwrap();
+        let own = tamma_core::paths::canonicalize(own_dir.path()).unwrap();
+        repo_at(&own);
+        let elsewhere = parent.join(".git");
+        let e = elsewhere.display();
+        for command in [
+            format!("GIT_DIR={e} git log"),
+            format!("env GIT_DIR={e} git log"),
+            format!("git_dir={e} git log"),
+            format!("GIT_WORK_TREE={} git status", parent.display()),
+            format!("export GIT_DIR={e}; git log"),
+            format!("export GIT_DIR={e} && git log"),
+        ] {
+            assert!(p.git_out_of_scope(&own, &own, &command, &[]), "{command}");
+            assert!(
+                matches!(
+                    p.baseline(Some(&own), &bash(&command)),
+                    Baseline::Ask(Some(_))
+                ),
+                "{command}"
+            );
+        }
+        assert!(!p.git_out_of_scope(&own, &own, "export LANG=C; git log", &[]));
+        assert_eq!(
+            p.baseline(Some(&own), &bash("git log --oneline")),
+            Baseline::Run,
+            "its own history"
+        );
+
+        let write = |path: PathBuf| tool("Write", json!({"file_path": path, "content": "x"}));
+        let gitdir = format!("gitdir: {e}");
+        for req in [
+            write(own.join(".git")),
+            write(own.join("sub").join(".git")),
+            bash(&format!("echo '{gitdir}' > .git")),
+            bash(&format!("printf '{gitdir}' > sub/.git")),
+        ] {
+            assert!(
+                matches!(p.baseline(Some(&own), &req), Baseline::Ask(Some(_))),
+                "{}",
+                req.input
             );
         }
     }

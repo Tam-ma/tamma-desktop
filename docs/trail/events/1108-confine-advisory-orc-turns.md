@@ -80,19 +80,33 @@ follows the same resume rule, and a folderless turn's result names no session.
 
 The Orchestrator chat for a project outside Git sent no folder, so it became folderless too:
 every turn started a new session and a long chat kept only a capped digest of its early turns.
-It now runs in a folder of its own, `<workflows>/orc-chat/<project>` (`0700`, kept across turns),
-and resumes as it did before. Any turn sent with no folder (the shape of an advisory turn) is
+It now runs in a folder of its own, `<workflows>/orc-chat/<project>-<hash8>` (`0700`, kept
+across turns), and resumes as it did before. Any turn sent with no folder (the shape of an advisory turn) is
 also planned as one that resumes nothing, which is how this showed up.
 
 A folder of its own only works if the rules treat it as one. Under Tamma's state folder, the
 state floor asked for every read in it, so in the real layout `cat notes.md` in the chat's
-folder asked. `workflows/orc-chat/<project>` and `threads/scratch/<thread>` are now managed run
-roots (real folders only, no `..` or link spelling, never a neighbour's folder); the chat's
+folder asked. `workflows/orc-chat/<project>-<hash8>` and `threads/scratch/<thread>` are now
+managed run roots (real folders only, no `..` or link spelling, never a neighbour's folder); the chat's
 `workflows/runs/<id>/tmp` scratch already was one. A test in its own binary pins the state root
 to that layout. A folder that is not in Git can still sit under one that is, and git climbs:
-`git log -p` there would read the parent repository. A git command now asks (`GitOutsideRun`)
-unless its run root is a repository's top or a checkout Tamma made. The chat folder's name
-carries a short hash of the project id, so `a/b` and `a_b` never share one.
+`git log -p` there would read the parent repository. Every git part now asks (`GitOutsideRun`)
+unless its run root is a repository's own top, `-C <read root>` included: a read root beside
+such a run root is in the same repository above. The floor reads the folders, never starting
+git, because an approval starts no process (the first version ran `git rev-parse` per ask and
+broke `approval_latency_tests`). It errs toward asking: it climbs past ceilings and filesystem
+edges; it asks in a bare repository, inside a `.git`, for a `.git` that is a link, shares or
+borrows another repository's history, and for a `.git` file that names no linked worktree that
+names it back (a stray one, a submodule's). A `.git` planted since the last ask is seen at the
+next. A real `git worktree add` worktree is a top, so no special case for Tamma's own checkouts
+is needed. git spelled `Git`, `GIT`, `git.exe` or by a path is git to the floor, and a
+`GIT_DIR`-like variable set before it, through `env`, or by an earlier `export` asks too. The
+chat folder's name carries a short hash of the project id, so `a/b` and `a_b` never share one.
+
+The chat is a read-only step, so a write outside its folder within the dial is refused by the
+Orchestrator with guidance and puts no card; only one above the dial reaches the person. The
+first end-to-end test expected a card for any outside write and failed in CI. It now checks
+the write is never made and, separately, that a write above the dial puts exactly one card.
 
 ## Keep doing
 

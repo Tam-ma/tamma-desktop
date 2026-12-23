@@ -1498,7 +1498,7 @@ fn safe_attachment_segment(raw: &str, fallback: &str, max_len: usize) -> String 
 }
 
 /// The folder the chat of `project` runs in when it has no checkout:
-/// `<workflows>/orc-chat/<project>-<hash>` (`0700`, real folders only, never through a link),
+/// `<workflows>/orc-chat/<project>-<hash8>` (`0700`, real folders only, never through a link),
 /// kept across its turns. The name is the project id made safe for a path plus the first 8 hex
 /// digits of its SHA-256, so two ids that read the same once made safe (`a/b`, `a_b`) never
 /// share a folder. Canonical, as the hub takes a turn's folder. `None` when it cannot be made

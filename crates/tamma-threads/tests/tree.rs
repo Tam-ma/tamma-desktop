@@ -1702,7 +1702,7 @@ fn a_project_thread_without_its_worktree_runs_no_turn_until_it_is_attached() {
         "thread.create",
         json!({"title": "Payments", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "orch"}),
     );
-    assert_eq!(project["workspace_mode"], "orch", "{project}");
+    assert_eq!(project["workspace_mode"], "orch");
     let id = project["thread_id"].as_str().unwrap().to_owned();
     drop(t);
     // As after a crash before its worktree was attached.
@@ -1759,8 +1759,8 @@ fn the_project_threads_children_never_share_its_orch_worktree() {
         "thread.create",
         json!({"title": "Payments", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "orch"}),
     );
-    assert_eq!(project["workspace_mode"], "orch", "{project}");
-    assert_eq!(project["workspace_state"], "ready", "{project}");
+    assert_eq!(project["workspace_mode"], "orch");
+    assert_eq!(project["workspace_state"], "ready");
     let orch = project["worktree_path"].as_str().unwrap().to_owned();
     ok(
         &t,

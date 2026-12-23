@@ -1,9 +1,10 @@
 //! A turn's own folder in the real layout, under Tamma's state folder (`set_state_root` is
 //! process-wide, so this runs in a binary of its own): the Orchestrator chat of a project
-//! outside Git (`<state>/workflows/orc-chat/<project>`, with `<state>/workflows/runs/<id>/tmp`
-//! as its per-turn scratch) and a delegated `scratch` thread (`<state>/threads/scratch/<id>`).
-//! A read in that folder runs at the default dial, as in a checkout; the state floor still
-//! holds for every other folder under the state root, another project's chat folder included.
+//! outside Git (`<state>/workflows/orc-chat/<project>-<hash8>`, with
+//! `<state>/workflows/runs/<id>/tmp` as its per-turn scratch) and a delegated `scratch` thread
+//! (`<state>/threads/scratch/<id>`). A read in that folder runs at the default dial, as in a
+//! checkout; the state floor still holds for every other folder under the state root, another
+//! project's chat folder and Tamma's database included, by whatever path or link it is read.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -12,7 +13,7 @@ use std::sync::LazyLock;
 
 use serde_json::json;
 use tamma_decide::env_floor;
-use tamma_providers::approvals::{Baseline, ReadPolicy};
+use tamma_providers::approvals::{AskReason, Baseline, ReadPolicy};
 use tamma_providers::driver::ApprovalRequest;
 
 static STATE: LazyLock<PathBuf> = LazyLock::new(|| {
@@ -23,15 +24,23 @@ static STATE: LazyLock<PathBuf> = LazyLock::new(|| {
     root
 });
 
-fn bash(command: String) -> ApprovalRequest {
+fn tool(name: &str, input: serde_json::Value) -> ApprovalRequest {
     ApprovalRequest {
         request_id: "own-folder".into(),
-        tool_name: "Bash".into(),
-        input: json!({ "command": command }),
+        tool_name: name.into(),
+        input,
         tool_use_id: None,
         suggestions: None,
         tool_set: None,
     }
+}
+
+fn bash(command: String) -> ApprovalRequest {
+    tool("Bash", json!({ "command": command }))
+}
+
+fn read(path: PathBuf) -> ApprovalRequest {
+    tool("Read", json!({ "file_path": path }))
 }
 
 /// `path` as a command line spells it (with `/`).
@@ -75,15 +84,63 @@ fn the_chat_reads_its_own_folder_and_its_scratch_but_not_another_projects_folder
         Baseline::Run,
         "a read in its scratch"
     );
-    for outside in [
-        format!("cat {}", sh(&other.join("notes.md"))),
-        "cat ../other-5e6f7a8b/notes.md".to_owned(),
-        format!("cat {}", sh(&STATE.join("tamma.db"))),
-    ] {
-        assert!(
-            matches!(at(outside), Baseline::Ask(_)),
-            "a read of another folder under the state root asks"
-        );
+    // Another folder under the state root, by its real path, by `..` out of the folder, or
+    // through a link in it: each `cat` asks by the reason the real path asks by, and that
+    // reason is the read's own (not the read-only step's, which any write would get too).
+    let project = folder(&["workflows", "project"]);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&project, chat.join("link")).unwrap();
+        std::os::unix::fs::symlink(&other, chat.join("other")).unwrap();
+        std::os::unix::fs::symlink(STATE.join("tamma.db"), chat.join("db")).unwrap();
+    }
+    let reason = |b: Baseline| match b {
+        Baseline::Ask(Some(r)) => r,
+        b => panic!("a read outside the folder runs or asks with no reason: {b:?}"),
+    };
+    let mut cases: Vec<(String, Vec<String>)> = vec![
+        (
+            sh(&project.join("notes.md")),
+            vec!["../../project/notes.md".into(), "link/notes.md".into()],
+        ),
+        (
+            sh(&other.join("notes.md")),
+            vec!["../other-5e6f7a8b/notes.md".into(), "other/notes.md".into()],
+        ),
+        (sh(&STATE.join("tamma.db")), vec!["db".into()]),
+    ];
+    if cfg!(not(unix)) {
+        for (_, spellings) in &mut cases {
+            spellings.retain(|s| s.starts_with(".."));
+        }
+    }
+    for (real, spellings) in cases {
+        let by_cat = reason(at(format!("cat {real}")));
+        let by_read = reason(policy.baseline(Some(&chat), &read(PathBuf::from(&real))));
+        assert_ne!(by_cat, AskReason::ReadOnlyStep, "cat {real}");
+        assert_ne!(by_read, AskReason::ReadOnlyStep, "Read {real}");
+        for spelled in spellings {
+            let by_cat_spelled = at(format!("cat {spelled}"));
+            let by_read_spelled = policy.baseline(Some(&chat), &read(chat.join(&spelled)));
+            if spelled.starts_with("..") {
+                // The same path spelled with `..`: the same reason.
+                assert_eq!(by_cat_spelled, Baseline::Ask(Some(by_cat)), "cat {spelled}");
+                assert_eq!(
+                    by_read_spelled,
+                    Baseline::Ask(Some(by_read)),
+                    "Read {spelled}"
+                );
+            } else {
+                // Through a link the rules may name a reason of their own: never a run,
+                // never the read-only step's alone.
+                for got in [by_cat_spelled, by_read_spelled] {
+                    assert!(
+                        matches!(got, Baseline::Ask(Some(r)) if r != AskReason::ReadOnlyStep),
+                        "{spelled}: {got:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

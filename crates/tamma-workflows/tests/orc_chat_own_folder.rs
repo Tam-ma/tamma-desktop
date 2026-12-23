@@ -1,6 +1,7 @@
 //! The Orchestrator chat of a project outside Git, end to end (`orc_chat` → `HubChat` → the
 //! hub → the live turn): it runs in a folder of its own, where a command runs without a card,
-//! while a write outside that folder puts a card to the person. When that folder cannot be made
+//! while a write outside that folder is never made (the Orchestrator refuses it, or the person
+//! does), and one above the dial puts a card to the person. When that folder cannot be made
 //! (`orc-chat` is a link), the turn names no folder and every call asks.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -156,8 +157,39 @@ fn answer_every_card(turns: &ActiveTurnRegistry, stop: &AtomicBool) -> usize {
     answered
 }
 
+impl Rig {
+    /// The route codes of the last decision recorded (`DECISION.AUDIT.MADE`): who answered,
+    /// by which rule, with which answer, and the reason code. Codes only, for assert messages.
+    fn last_route(&self) -> String {
+        let events = self.events.lock().unwrap();
+        let Some(e) = events
+            .iter()
+            .rev()
+            .find(|e| e.event_type == tamma_decide::decision::DECISION_MADE_EVENT)
+        else {
+            return "no decision recorded".into();
+        };
+        let r = &e.payload["routing"];
+        format!(
+            "to {} rule {} answer {} reason {}",
+            r["to"], r["rule"], r["answer"], e.payload["reasonCode"]
+        )
+    }
+}
+
+/// A file in the home folder that is not there: a write to it is outside the project and
+/// above every dial. Built at run time.
+fn home_target() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .expect("a home folder");
+    std::path::PathBuf::from(home)
+        .join(format!(".tamma-orc-chat-test-{}", uuid::Uuid::new_v4()))
+        .join("notes.md")
+}
+
 #[test]
-fn in_its_own_folder_the_chat_runs_a_command_and_a_write_outside_it_puts_a_card() {
+fn in_its_own_folder_the_chat_runs_a_command_and_a_write_outside_it_never_happens() {
     let rig = Rig::new(|_| {});
     let outside = tempfile::tempdir().unwrap();
     let account = rig.factory.account("first");
@@ -177,14 +209,32 @@ fn in_its_own_folder_the_chat_runs_a_command_and_a_write_outside_it_puts_a_card(
         "its own folder"
     );
 
-    // A write outside it: one card, and the person's "deny" reaches the driver.
+    // A write outside it is never made. The chat is a read-only step: the Orchestrator
+    // refuses it with guidance, or it goes to the person, who says no. Either way the
+    // driver is told no.
     let target = outside.path().join("notes.md");
     let cards = rig.chat_asking("Write", json!({"file_path": target, "content": "x"}));
-    assert_eq!(cards, 1, "one card for a write outside the folder");
-    assert_eq!(rig.cards(), 1);
+    let route = rig.last_route();
+    assert!(!target.exists(), "nothing written: {route}");
     assert!(
         !account.decisions()[1].is_allow(),
-        "the write was not allowed"
+        "the write was refused: {route}, {cards} cards"
+    );
+    assert!(cards <= 1, "{route}, {cards} cards");
+}
+
+#[test]
+fn a_write_from_the_chat_above_the_dial_puts_one_card_and_the_persons_no_reaches_the_driver() {
+    let rig = Rig::new(|_| {});
+    let account = rig.factory.account("first");
+    let target = home_target();
+    let cards = rig.chat_asking("Write", json!({"file_path": target, "content": "x"}));
+    let route = rig.last_route();
+    assert_eq!(cards, 1, "one card: {route}");
+    assert_eq!(rig.cards(), 1, "{route}");
+    assert!(
+        !account.decisions()[0].is_allow(),
+        "the person's no: {route}"
     );
     assert!(!target.exists(), "nothing written");
 }
