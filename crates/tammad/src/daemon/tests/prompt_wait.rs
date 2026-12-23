@@ -91,3 +91,206 @@ async fn a_daemon_with_no_prompt_store_answers_a_missing_prompt_not_found() {
     assert_eq!(answer["skipped"], true, "reason: {}", answer["reason"]);
     assert!(answer.get("held").is_none(), "held: {}", answer["held"]);
 }
+
+/// A made-up store flow a person starts (`person-request`), for the kept starts below.
+const KEPT_FLOW: &str = "sample.kept";
+
+fn kept_flow() -> tamma_workflows::shared_flows::Loaded {
+    let doc = serde_json::json!({
+        "id": KEPT_FLOW,
+        "version": "1.0.0",
+        "requires": {"engine": ">=1"},
+        "title": "Sample",
+        "description": "A made-up flow for a test.",
+        "triggers": {"person-request": {}},
+        "stages": [{
+            "kind": "action",
+            "stage_id": "find",
+            "action": "repos.find",
+            "params": {
+                "roots": ["."],
+                "max_depth": 1,
+                "skip": [],
+                "skip_case": "platform",
+                "descend_into_repos": false,
+                "max_entries": 10,
+                "deadline_ms": 100
+            }
+        }],
+    });
+    let loaded = tamma_workflows::shared_flows::load(&[(KEPT_FLOW, &doc.to_string())]);
+    assert!(loaded.broken.is_empty(), "{:?}", loaded.broken);
+    loaded
+}
+
+/// No flow index here yet: every flow may still come.
+fn not_fetched() -> tamma_workflows::shared_flows::Loaded {
+    tamma_workflows::shared_flows::Loaded {
+        no_index: true,
+        ..Default::default()
+    }
+}
+
+/// The workflows of `root`, whose every project is `folder`.
+fn kept_workflows(
+    root: &StateRoot,
+    store: &Store,
+    folder: &std::path::Path,
+) -> Arc<tamma_workflows::Workflows> {
+    let config = tamma_workflows::WorkflowsConfig::for_state_root(
+        root,
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let wf = tamma_workflows::Workflows::open(config, tamma_workflows::store_sink(store.clone()))
+        .unwrap();
+    let folder = folder.to_owned();
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(folder.clone()))));
+    Arc::new(wf)
+}
+
+/// Keeps a start of the sample flow that `principal` asked for.
+fn keep_start(wf: &tamma_workflows::Workflows, principal: &str) {
+    let ask = serde_json::json!({"flow_id": KEPT_FLOW, "project_id": "p",
+                                 "trigger": "person-request"});
+    let answer = wf.shared_flow_start(ask, principal).unwrap();
+    assert_eq!(answer["held"], true, "reason: {}", answer["reason"]);
+}
+
+/// How many runs of the sample flow there are, how many starts are kept, and how many lines
+/// about kept starts were said.
+fn runs_kept_and_lines(wf: &tamma_workflows::Workflows) -> (i64, i64, i64) {
+    let db = rusqlite::Connection::open(wf.config().dir.join("workflows.sqlite")).unwrap();
+    let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    (
+        count("SELECT COUNT(*) FROM workflows WHERE definition_id = 'sample.kept'"),
+        count("SELECT COUNT(*) FROM held_flow_starts"),
+        count("SELECT COUNT(*) FROM orc_messages WHERE kind LIKE 'flows.held%'"),
+    )
+}
+
+/// Opens `host`'s Saqr runtime, as remote access does, and waits for what that started.
+async fn open_remote_access(host: &Arc<crate::ipc::SaqrHost>, kept_starts: &TaskTracker) {
+    let opener = host.clone();
+    tokio::task::spawn_blocking(move || opener.runtime().map(|_| ()))
+        .await
+        .unwrap()
+        .unwrap();
+    kept_starts.close();
+    kept_starts.wait().await;
+    kept_starts.reopen();
+}
+
+/// Review of #1124 (round 4 H1): remote access that opens before any flows were provided makes
+/// no kept start: with no flows yet each would read as not offered and end. The start stays
+/// kept, nothing is said, and the first flows make it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_access_opening_before_the_flows_come_makes_no_kept_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = StateRoot::open(temp.path()).unwrap();
+    let store = Store::open(&root, Default::default()).unwrap();
+    let folder = temp.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    // Kept before a restart.
+    let before = kept_workflows(&root, &store, &folder);
+    before.set_shared_flows(not_fetched());
+    keep_start(&before, "local:test");
+    drop(before);
+
+    let wf = kept_workflows(&root, &store, &folder);
+    let host = Arc::new(crate::ipc::SaqrHost::new(
+        DaemonConfig::new(root.clone()).saqr_config(),
+        store.clone(),
+    ));
+    let kept_starts = TaskTracker::new();
+    wire_kept_starts(
+        &wf,
+        &host,
+        Arc::new(|_: &tamma_saqr::Saqr, _: &str| -> tamma_saqr::Result<bool> { Ok(true) }),
+        CancellationToken::new(),
+        kept_starts.clone(),
+    );
+    open_remote_access(&host, &kept_starts).await;
+    assert_eq!(runs_kept_and_lines(&wf), (0, 1, 0));
+
+    wf.set_shared_flows(kept_flow());
+    assert_eq!(runs_kept_and_lines(&wf), (1, 0, 0));
+    store.shutdown();
+}
+
+/// Review of #1124 (round 4 M1): the daemon's wiring. A paired device's start is kept while
+/// remote access is closed, also once its flow came (that cannot be told yet); remote access
+/// opening makes it, once. Without the principal check it would run with remote access closed;
+/// without the hook it would never run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_devices_kept_start_runs_once_remote_access_opens() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = StateRoot::open(temp.path()).unwrap();
+    let store = Store::open(&root, Default::default()).unwrap();
+    let folder = temp.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let wf = kept_workflows(&root, &store, &folder);
+    let host = Arc::new(crate::ipc::SaqrHost::new(
+        DaemonConfig::new(root.clone()).saqr_config(),
+        store.clone(),
+    ));
+    let kept_starts = TaskTracker::new();
+    let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let seen = asked.clone();
+    wire_kept_starts(
+        &wf,
+        &host,
+        Arc::new(
+            move |_: &tamma_saqr::Saqr, device: &str| -> tamma_saqr::Result<bool> {
+                seen.lock().unwrap().push(device.to_owned());
+                Ok(true)
+            },
+        ),
+        CancellationToken::new(),
+        kept_starts.clone(),
+    );
+    wf.set_shared_flows(not_fetched());
+    keep_start(&wf, "device:d-1");
+    wf.set_shared_flows(kept_flow());
+    assert!(host.opened().is_none());
+    assert_eq!(runs_kept_and_lines(&wf), (0, 1, 0));
+
+    open_remote_access(&host, &kept_starts).await;
+    assert_eq!(*asked.lock().unwrap(), ["d-1"]);
+    assert_eq!(runs_kept_and_lines(&wf), (1, 0, 0));
+    // Opened again, and the flows again: nothing more.
+    open_remote_access(&host, &kept_starts).await;
+    wf.set_shared_flows(kept_flow());
+    assert_eq!(runs_kept_and_lines(&wf), (1, 0, 0));
+    store.shutdown();
+}
+
+/// Review of #1124 (round 4 L1): once the daemon stops, remote access opening makes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_access_opening_after_shutdown_makes_no_kept_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = StateRoot::open(temp.path()).unwrap();
+    let store = Store::open(&root, Default::default()).unwrap();
+    let folder = temp.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let wf = kept_workflows(&root, &store, &folder);
+    let host = Arc::new(crate::ipc::SaqrHost::new(
+        DaemonConfig::new(root.clone()).saqr_config(),
+        store.clone(),
+    ));
+    let kept_starts = TaskTracker::new();
+    let stop = CancellationToken::new();
+    wire_kept_starts(
+        &wf,
+        &host,
+        Arc::new(|_: &tamma_saqr::Saqr, _: &str| -> tamma_saqr::Result<bool> { Ok(true) }),
+        stop.clone(),
+        kept_starts.clone(),
+    );
+    wf.set_shared_flows(not_fetched());
+    keep_start(&wf, "device:d-1");
+    wf.set_shared_flows(kept_flow());
+    stop.cancel();
+    open_remote_access(&host, &kept_starts).await;
+    assert_eq!(runs_kept_and_lines(&wf), (0, 1, 0));
+    store.shutdown();
+}

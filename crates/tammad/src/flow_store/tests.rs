@@ -1584,3 +1584,61 @@ async fn the_store_key_sets_and_every_page_fit_the_frame_with_the_largest_index(
     assert!(pages > 1, "{pages} pages");
     daemon.shutdown().await;
 }
+
+/// Review of #1124 (round 4 M2): a paired device's kept start whose record could not be read
+/// when its flow came stays kept, and the next check of the store makes it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_start_whose_device_could_not_be_read_runs_at_the_next_check() {
+    use tamma_workflows::prompt_wait::Asker;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, p) = (Server::start(), Publisher::new());
+    let (index, files) = p.publish(1, &["1.0.0"]);
+    server.put("index.json", 200, None, &index);
+    for (path, bytes) in &files {
+        server.put(path, 200, None, bytes);
+    }
+    let wf = workflows(dir.path());
+    let folder = dir.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(folder.clone()))));
+    // The device's record cannot be read the first time it is asked about.
+    let reads = Arc::new(Mutex::new(0_u32));
+    let counted = reads.clone();
+    wf.set_principal_check(Arc::new(move |principal: &str| -> Asker {
+        crate::ipc::kept_start_allowed(principal, |_| {
+            let mut n = lock(&counted);
+            *n += 1;
+            Some(if *n == 1 {
+                Err(tamma_saqr::SaqrError::internal(
+                    "the record could not be read",
+                ))
+            } else {
+                Ok(true)
+            })
+        })
+    }));
+    let config = p.config(&server.address);
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone())
+        .await
+        .unwrap();
+    let ask = json!({"flow_id": ONE, "project_id": "p", "trigger": "person-request"});
+    let answer = wf.shared_flow_start(ask, "device:d-1").unwrap();
+    assert_eq!(answer["held"], true, "reason: {}", answer["reason"]);
+
+    let db = rusqlite::Connection::open(wf.config().dir.join("workflows.sqlite")).unwrap();
+    let runs_and_kept = || {
+        let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        (
+            count("SELECT COUNT(*) FROM workflows WHERE definition_id = 'sample.one'"),
+            count("SELECT COUNT(*) FROM held_flow_starts"),
+        )
+    };
+    flows.check().await;
+    assert_eq!(*lock(&reads), 1);
+    assert_eq!(runs_and_kept(), (0, 1));
+    flows.check().await;
+    assert_eq!(*lock(&reads), 2);
+    assert_eq!(runs_and_kept(), (1, 0));
+    flows.check().await;
+    assert_eq!(runs_and_kept(), (1, 0));
+}

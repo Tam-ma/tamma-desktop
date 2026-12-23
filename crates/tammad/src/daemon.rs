@@ -985,22 +985,13 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             server_state.brain.clone(),
             tokio::runtime::Handle::current(),
         )));
-        // A start a paired device asked for, kept while its flow downloads, is made only if
-        // that device is still paired (not revoked) when the flow comes. Until remote access
-        // opens that cannot be told: the start stays kept, and the kept starts are made again
-        // once it opens.
-        let host = saqr_host.clone();
-        wf.set_principal_check(Arc::new(move |principal: &str| {
-            crate::ipc::kept_start_allowed(principal, |device| {
-                host.opened().map(|saqr| saqr.device_active(device))
-            })
-        }));
-        let kept = wf.clone();
-        let runtime = tokio::runtime::Handle::current();
-        saqr_host.on_opened(Arc::new(move || {
-            let kept = kept.clone();
-            drop(runtime.spawn_blocking(move || kept.make_kept_starts()));
-        }));
+        wire_kept_starts(
+            wf,
+            saqr_host,
+            Arc::new(|saqr: &tamma_saqr::Saqr, device: &str| saqr.device_active(device)),
+            shutdown.clone(),
+            server_state.kept_starts.clone(),
+        );
     }
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
     // Project folders in the spelling config keys, git and tools use: on Windows a plain drive
@@ -1477,6 +1468,48 @@ fn open_net_digests(
         tracing::warn!("secret-scan HMACs: cannot start the loader; kept in memory only");
     }
     digests
+}
+
+/// How the open Saqr runtime says whether paired device `device` is still paired.
+pub(crate) type DeviceActive =
+    Arc<dyn Fn(&tamma_saqr::Saqr, &str) -> tamma_saqr::Result<bool> + Send + Sync>;
+
+/// Ties kept store flow starts to remote access. A start a paired device asked for, kept while
+/// its flow downloads, is made only if that device is still paired (not revoked) when the flow
+/// comes (`device_active`). Until remote access opens, or while the device's record cannot be
+/// read, that cannot be told: the start stays kept, and is made again when remote access opens
+/// and at each check of the flow store. What opening starts runs on a blocking thread in
+/// `kept_starts`, which the drain waits for; once `shutdown` is asked for, nothing more starts.
+pub(crate) fn wire_kept_starts(
+    wf: &Arc<tamma_workflows::Workflows>,
+    host: &Arc<crate::ipc::SaqrHost>,
+    device_active: DeviceActive,
+    shutdown: CancellationToken,
+    kept_starts: TaskTracker,
+) {
+    let opened = host.clone();
+    wf.set_principal_check(Arc::new(move |principal: &str| {
+        crate::ipc::kept_start_allowed(principal, |device| {
+            opened
+                .opened()
+                .map(|saqr| device_active(saqr.as_ref(), device))
+        })
+    }));
+    // Weak: the workflows hold the host (the check above), and the host this hook.
+    let weak = Arc::downgrade(wf);
+    let handle = tokio::runtime::Handle::current();
+    host.on_opened(Arc::new(move || {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let (weak, stopping) = (weak.clone(), shutdown.clone());
+        let make = move || {
+            if let Some(wf) = weak.upgrade().filter(|_| !stopping.is_cancelled()) {
+                wf.make_kept_starts();
+            }
+        };
+        drop(kept_starts.spawn_blocking_on(make, &handle));
+    }));
 }
 
 /// Reads each project's chat queue on a blocking thread of its own, so Send returns at once and
@@ -2251,6 +2284,14 @@ async fn serve(
         .is_err()
     {
         tracing::warn!("drain timeout elapsed; closing remaining connections");
+    }
+    // The kept starts remote access opening made settle before the stores close.
+    state.kept_starts.close();
+    if tokio::time::timeout(config.drain_timeout, state.kept_starts.wait())
+        .await
+        .is_err()
+    {
+        tracing::warn!("kept flow starts were still being made at shutdown");
     }
     // The chat messages whose replies just ended are recorded as cut off before the stores close.
     state.chat_queues.close();

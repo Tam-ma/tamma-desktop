@@ -163,6 +163,10 @@ pub(crate) struct PromptWaits {
     held_starts: Mutex<()>,
     /// Whether a kept start's principal may still have it made; none: every one may.
     principal_check: Mutex<Option<PrincipalCheck>>,
+    /// Whether the host provided the flows once ([`Workflows::set_shared_flows`]). Until then
+    /// no flow is known as missing, so [`Workflows::make_kept_starts`] makes nothing; the
+    /// first flows make the kept starts themselves.
+    flows_provided: std::sync::atomic::AtomicBool,
     /// Called at named points of a kept start (`before_hold`, `before_start`), for tests that
     /// change things in between.
     #[cfg(feature = "test-fixtures")]
@@ -565,14 +569,16 @@ impl Workflows {
         let ids = match ids {
             Ok(ids) => ids,
             Err(e) => {
-                tracing::warn!(error = %e, "kept flow starts were not read");
+                let code = e.stable_code().unwrap_or("internal");
+                tracing::warn!(code, "kept flow starts were not read");
                 return;
             }
         };
         for id in ids {
             self.held_hook("before_start", &id);
             if let Err(e) = self.start_held(&id) {
-                tracing::warn!(error = %e, "a kept flow start was not made");
+                let code = e.stable_code().unwrap_or("internal");
+                tracing::warn!(code, "a kept flow start was not made");
             }
         }
     }
@@ -605,7 +611,9 @@ impl Workflows {
         if still_coming(&flows, &flow) {
             return Ok(());
         }
-        // Its project is gone: there is no chat of it to say how it ended in.
+        // Its project is gone: there is no chat of it to say how it ended in. (The host's registry
+        // answers `None` only for a project it does not have: every project it has has a folder,
+        // `projects.path` being `NOT NULL` in tamma-threads' `db.rs`.)
         if self.hygiene_folder(&project)?.is_none() {
             tracing::info!(flow = %flow, "a kept flow start's project is gone");
             return self.end_held(id, &project, None);
@@ -726,9 +734,24 @@ impl Workflows {
     }
 
     /// Makes each kept start whose flow is here, as when the flows change: the host calls it
-    /// when who asked for one can be told now (remote access opened).
+    /// when who asked for one can be told now (remote access opened). Nothing before the host
+    /// provided the flows once: with none yet, every flow would read as not offered, and the
+    /// first flows make the kept starts themselves.
     pub fn make_kept_starts(&self) {
-        self.start_held_shared_flows();
+        if self
+            .prompt_waits
+            .flows_provided
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.start_held_shared_flows();
+        }
+    }
+
+    /// Records that the host provided the flows, once they are in place.
+    pub(crate) fn flows_were_provided(&self) {
+        self.prompt_waits
+            .flows_provided
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The ids of the starts of `flow_id` kept for `project_id`, oldest first.

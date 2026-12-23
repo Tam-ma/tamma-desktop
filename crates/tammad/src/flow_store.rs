@@ -417,6 +417,9 @@ impl Flows {
 
     /// Checks now, then about every hour until `shutdown`; sooner after a failure, at least
     /// every [`FIRST_RETRY`] while a run waits for prompts, and at once when a run starts to.
+    /// Each check gives the workflows the flows again ([`Self::publish`]), which makes each kept
+    /// store flow start that may be made now: one whose asker could not be told at the check
+    /// before (its device's record unreadable) is made at the next one.
     /// The task ends once nothing here writes any more.
     pub fn start(self: Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()> {
         tokio::spawn(async move {

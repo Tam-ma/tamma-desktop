@@ -1620,3 +1620,31 @@ fn a_revoked_devices_kept_start_never_takes_the_persons_with_the_same_command_id
     assert_eq!(ended_as(&wf, &device), HELD_START_GONE);
     assert_eq!(ended_as(&wf, &person), HELD_START_STARTED);
 }
+
+/// Review of #1124 (round 4 H1): asked to make the kept starts before the host provided any
+/// flows (remote access opening first after a restart), nothing is made or said: with no flows
+/// yet each would read as not offered. The first flows make the start, once.
+#[test]
+fn kept_starts_are_not_made_before_the_host_provides_flows() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    let provided = (*wf.shared_flows()).clone();
+    wf.set_shared_flows(not_fetched());
+    let kept = kept_start(&wf, "person-request", "local:test");
+    drop(wf);
+
+    let wf = h.open();
+    let folder = root.clone();
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(folder.clone()))));
+    wf.make_kept_starts();
+    assert_eq!(held_lines(&h), Vec::<String>::new());
+    assert_eq!(sample_runs_and_kept(&h), (0, 1));
+    wf.set_shared_flows(provided);
+    assert_eq!(held_lines(&h), Vec::<String>::new());
+    assert_eq!(sample_runs_and_kept(&h), (1, 0));
+    assert_eq!(
+        ended_as(&wf, &kept),
+        tamma_workflows::prompt_wait::HELD_START_STARTED
+    );
+}

@@ -40,8 +40,11 @@ without a run says why in its project's chat, in the same transaction that lets 
 offered, a definition that did not load, a flow that does not take the start, a recent run,
 waited too long, or a revoked device asked for it. One whose project is gone is only logged,
 however it would have ended. A paired device's start whose device cannot be told yet (remote
-access still opening, or its record unreadable) stays kept and is made when remote access
-opens; it is never dropped as not allowed.
+access still opening, or its record unreadable) stays kept, never dropped as not allowed. It
+is asked about again when remote access opens (`SaqrHost::on_opened`, on a tracked blocking
+thread the drain waits for, nothing once shutdown is asked) and at each check of the flow
+store, which gives the workflows the flows again. Nothing is made before the host provided
+the flows once: with none yet, every flow would read as not offered.
 Code floors, safety only: 64 kept per project and 64 KiB each (refused with
 `WORKFLOW.HELD_START.TOO_MANY` / `TOO_LARGE`). A kept start has no age limit unless its flow's
 trigger sets one (`held_start_max_age_secs`, engine 3, at least 1 s); Tamma sets no most and
@@ -59,7 +62,6 @@ own starts are not kept, and schedules never start store flows.
   arrives mid-drive is lost.
 - The prompts' store hook feeds the threads' copy of the prompts. Waits are released after it
   runs, or a woken run reads the old copy and waits again.
-
 - Two PRs took migration 24 at once (#1111 too). The table is made with `IF NOT EXISTS` by its
   migration and again on every open, so it never hangs on its number: a file stamped 24 by the
   other change still gets it.
@@ -72,6 +74,9 @@ own starts are not kept, and schedules never start store flows.
   size, an age only when the flow sets one (a ruled "no limit" default stands), and a line for
   every way it ends.
 - `&self.db()?` does not coerce a `MutexGuard` to `&Connection`: `?` fixes the type first.
+- A hook that runs work at "something opened" runs before what that work needs may be there:
+  gate it on a flag the other side sets (the flows provided once), not on the order the
+  daemon wires things in.
 - A check that cannot answer yet is not a "no". Make it three-way (yes, no, cannot tell yet),
   keep what waits on "cannot tell", and look again when the answer can come; a wrong refusal
   that drops the work is the fail-silent kind of error.

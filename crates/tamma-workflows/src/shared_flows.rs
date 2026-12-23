@@ -1517,6 +1517,7 @@ impl Workflows {
     pub fn set_shared_flows(&self, mut flows: Loaded) {
         refuse_cycles(&mut flows);
         *crate::service::lock(&self.shared_flows) = Arc::new(flows);
+        self.flows_were_provided();
         self.stop_left_processes_when_provided();
         self.start_held_shared_flows();
     }

@@ -843,6 +843,7 @@ fn held_flow_starts(conn: &Connection) -> Result<()> {
             principal TEXT NOT NULL,
             held_at TEXT NOT NULL
         );
+        -- Only development files made by earlier builds of #1124 have it: no release did.
         DROP INDEX IF EXISTS held_flow_starts_one;
         CREATE UNIQUE INDEX IF NOT EXISTS held_flow_starts_one_asker
             ON held_flow_starts (flow_id, project_id, trigger, principal, request_id);

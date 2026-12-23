@@ -773,8 +773,9 @@ impl SaqrHost {
 /// a paired device's (`device:<id>`) only while that device is paired and not revoked; this
 /// computer's and Tamma's own always. `device_active` asks the open Saqr runtime about a device;
 /// `None`: remote access is not open yet. A device's cannot be told then, or when its record
-/// cannot be read: the start stays kept, and is made once remote access opens
-/// ([`SaqrHost::on_opened`]), never dropped as not allowed.
+/// cannot be read: the start stays kept, never dropped as not allowed. It is asked about again
+/// when remote access opens ([`SaqrHost::on_opened`]) and at each check of the flow store
+/// (`crate::flow_store::Flows::start`), which gives the workflows the flows again.
 pub(crate) fn kept_start_allowed(
     principal: &str,
     device_active: impl FnOnce(&str) -> Option<tamma_saqr::Result<bool>>,
