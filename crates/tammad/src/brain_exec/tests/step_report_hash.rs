@@ -18,7 +18,9 @@
 use super::triage_run::{reply, world, World};
 use serde_json::{json, Value};
 use tamma_brain_client::mock::CatalogStage;
-use tamma_brain_client::protocol::{ExactCall, ModelTier, Role, StepDirective};
+use tamma_brain_client::protocol::{
+    ExactCall, ModelTier, Role, StagePrompt, StagePromptPart, StepDirective,
+};
 
 const FLOW: &str = "made-up-engine8";
 /// A hash the model claims in its reply. The receipt must never carry it.
@@ -69,8 +71,8 @@ fn step(stage: &str, role: Role, output: Option<Value>, hash: Option<Value>) -> 
     }
 }
 
-fn draft() -> CatalogStage {
-    CatalogStage::Step(Box::new(step(
+fn draft_step() -> StepDirective {
+    step(
         "draft",
         Role::Planner,
         Some(json!({"report": {
@@ -79,7 +81,11 @@ fn draft() -> CatalogStage {
             "risky": {"bool": true},
         }})),
         Some(json!({"lock": "proposal"})),
-    )))
+    )
+}
+
+fn draft() -> CatalogStage {
+    CatalogStage::Step(Box::new(draft_step()))
 }
 
 fn confirm() -> CatalogStage {
@@ -506,4 +512,46 @@ async fn a_lock_outlives_its_driver_and_changed_output_still_fires_hash_changed(
         "{receipts:?}"
     );
     assert_eq!(w.account.requests().len(), 1, "apply never ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_with_a_stage_prompt_gets_its_reply_format_and_repair_note_in_its_step_part() {
+    let w = world().await;
+    // The draft step also carries an engine 13 prompt, whose step part must stay equal to the
+    // brief byte for byte, the reply format and the repair note included.
+    let mut d = draft_step();
+    d.prompt = Some(StagePrompt {
+        parts: vec![
+            StagePromptPart::Role {
+                role: "planner".into(),
+                text: "You plan made-up changes.".into(),
+            },
+            StagePromptPart::Step {
+                text: d.compiled_brief.clone(),
+            },
+        ],
+    });
+    w.mock
+        .set_catalog_flow(FLOW, vec![CatalogStage::Step(Box::new(d))]);
+    w.account
+        .next_turn_from(|_| reply(json!({"kind": "bug", "risky": false}).to_string()));
+    w.account
+        .next_turn_from(|_| reply(json!({"kind": "bug", "files": 1, "risky": false}).to_string()));
+    let exec = w.executor("acme/ledger#28");
+    let result = w.svc.run_from_chat(start_params(), exec).await.unwrap();
+    assert_eq!(result["status"], "completed", "{result}");
+    let turns = w.account.requests();
+    assert_eq!(turns.len(), 2, "the draft and its repair");
+    assert!(
+        turns[0].input.contains("You plan made-up changes."),
+        "the turn is built from the prompt"
+    );
+    assert!(
+        turns[0].input.contains("Reply format"),
+        "the prompt's step part has the reply format"
+    );
+    assert!(
+        turns[1].input.contains("\"files\" is missing"),
+        "the repair turn's step part names the problem"
+    );
 }
