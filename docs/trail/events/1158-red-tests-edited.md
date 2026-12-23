@@ -16,11 +16,19 @@ Fixes #1153 for 0.1.71, stacked on #1135.
   - every editing turn runs the existing-test guard against the pre-run baseline;
   - a refused edit is put back, as the native path already did;
   - `verify_gate` runs the same guard before it reuses a cached pass.
+- The same hole held for `new_tests_pass_on_base`: a retry that changed nothing passed, and verify never ran the new tests on the base.
+  - Now `verify_gate` also runs the tests the run added since it started on the base, before the cache.
+  - The flow completes only after verify passes, so new tests that pass on the base can no longer reach done.
+- Without a route for the refusal, an agent that edits an existing test every turn ends at a question to the person:
+  - `max_rounds` when the flow routes `needs_revision` back by name;
+  - `flow_escalated` once the stage's attempts are spent.
 
 ## What we learned
 - A floor that runs only when the worktree changed misses what an earlier step left behind. A refusal that doesn't put the change back must be checked again on the next turn.
 - The native and flow paths had different floors for the same rule. When one path gets a guard, check the other.
 - The flow path has no way to approve an edit to an existing test. That approval belongs in the flow (#1149's `refusal_routes`), not in code.
 
+- Every refusal code needs the same check: does a no-change retry clear it, and does verify measure it again?
+
 ## Open
-- A no-change retry after `new_tests_pass_on_base` still passes the floors. The new tests stay, and verify doesn't run them on the base.
+- Verify's new-test proof runs a base checkout on every verify that has new tests, cache hit or not. It could be cached by worktree fingerprint later.

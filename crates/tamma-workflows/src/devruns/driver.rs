@@ -2932,6 +2932,57 @@ impl Workflows {
         }
     }
 
+    /// Verify's proof that the tests the run added since it started fail on `base_ref`, as
+    /// the post-turn floor proves them for the turn that added them. A file the person had
+    /// changed before the run and the run left alone is not the run's. `None` when there are
+    /// no new tests or they fail on the base; otherwise the refusal code and note.
+    fn new_tests_pass_on_base(
+        &self,
+        row: &DevRunRow,
+        root: &Path,
+        git: Option<&tamma_git::Git>,
+        base_ref: &str,
+        facts: &Facts,
+    ) -> Option<(&'static str, String)> {
+        let dirty_now = git
+            .map(|g| trusted::dirty_files(g, root))
+            .unwrap_or_default();
+        let changed = trusted::changed_between(&facts.dirty_before, &dirty_now);
+        let new_tests =
+            super::worktree_floors::files_with_added_tests(git, root, base_ref, &changed);
+        if new_tests.is_empty() {
+            return None;
+        }
+        let Some(cmd) = facts.test_command.as_ref().filter(|c| !c.is_empty()) else {
+            return Some((
+                "floor_unavailable",
+                "Verify could not run the new tests on the base: no configured test command".into(),
+            ));
+        };
+        match self.prove_new_tests_fail_on_base(
+            root,
+            &row.run_id,
+            row.step_seq,
+            git,
+            base_ref,
+            &new_tests,
+            cmd,
+        ) {
+            Ok(true) => None,
+            Ok(false) => Some((
+                "new_tests_pass_on_base",
+                format!(
+                    "Verify refused: new tests in {} already pass on base commit `{base_ref}` (new tests must fail on the old code and pass on the new).",
+                    new_tests.join(", ")
+                ),
+            )),
+            Err(reason) => Some((
+                "floor_unavailable",
+                format!("Verify could not run the new tests on the base: {reason}"),
+            )),
+        }
+    }
+
     /// Runs `cmd` in a scratch checkout of `rev` in the run's private temp folder, never in
     /// the run worktree, with the worktree's dependency folders cloned (APFS `cp -c`) or
     /// linked in. When `overlay` is given, only safe, confined test files from `root` are
@@ -3686,9 +3737,10 @@ impl Workflows {
         } else {
             checks.to_vec()
         };
-        // Verify compares the tracked tests with the base before anything else, cache
-        // included: an existing test edited and not put back never passes (#1153). The edit is
-        // put back, so the step verify sends the work to starts from the tests as they were.
+        // Verify compares the tracked tests with the base and runs the run's new tests on the
+        // base before anything else, cache included (#1153): an existing test edited and not
+        // put back never passes, and neither do new tests the base passes too. An edit is put
+        // back, so the step verify sends the work to starts from the tests as they were.
         let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
         let refused =
             super::worktree_floors::existing_tests_floor(&super::worktree_floors::FloorCheck {
@@ -3726,6 +3778,12 @@ impl Workflows {
                 "floor_unavailable",
                 format!("Verify could not check the pre-existing tests: {reason}"),
             )),
+        };
+        // New tests that pass on the base prove nothing: a retry that changed nothing after
+        // the floor refused them must not pass verify on them either (#1153).
+        let found = match found {
+            Some(found) => Some(found),
+            None => self.new_tests_pass_on_base(row, &root, git.as_ref(), &base_ref, &facts),
         };
         if let Some((code, note)) = found {
             facts.verify_cache = None;

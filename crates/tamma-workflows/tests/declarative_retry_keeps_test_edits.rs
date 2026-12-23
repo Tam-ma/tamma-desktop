@@ -358,5 +358,8 @@ fn a_retry_that_changes_nothing_never_completes_with_new_tests_that_pass_on_base
         ran.turns
     );
     assert_asks_the_person(&ran, "max_rounds");
-    assert_eq!(ran.turns, 4, "refused by the floor once, then by verify each round");
+    assert_eq!(
+        ran.turns, 4,
+        "refused by the floor once, then by verify each round"
+    );
 }
