@@ -7956,3 +7956,101 @@ fn a_requirements_step_reads_the_results_of_the_earlier_stages_it_names() {
         "{write}"
     );
 }
+
+/// The outbound chat texts the Orchestrator wrote in `proj`, oldest first.
+fn orc_chat_texts(h: &Harness) -> Vec<String> {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT json_extract(body, '$.text') FROM orc_messages
+             WHERE project_id = 'proj' AND channel = 'chat' AND direction = 'outbound'
+               AND kind = 'orc'
+             ORDER BY seq",
+        )
+        .unwrap();
+    let texts = stmt
+        .query_map([], |r| r.get::<_, Option<String>>(0))
+        .unwrap()
+        .filter_map(|t| t.unwrap())
+        .collect();
+    texts
+}
+
+/// Bench run s1 (orch-claude-opus-5) at 13:23:45: the Orchestrator's reply said "I've approved
+/// the requirements" in the same model reply as the `workflow.answer` call, and the chat showed
+/// it in the same millisecond that the call failed ("only the person can approve"). Text that
+/// comes with tool calls is shown only once every call in it completed; otherwise the person
+/// never sees it, and the Orchestrator is told so and says what really happened.
+#[test]
+fn a_claim_written_with_a_failed_tool_call_never_reaches_the_chat() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 75);
+    wf.set_waker(Arc::new(|_, _| {}));
+    model.push(
+        "write",
+        json!({
+            "issueId": "local",
+            "summary": "Move a room booking.",
+            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A booking can be moved.", "asks": []}],
+            "outOfScope": [],
+            "assumptions": [],
+            "openPoints": ["Is the London room open all 24 hours?"]
+        }),
+    );
+    let (work, run) = start(&wf, "Let users move a room booking");
+    assert_eq!(get(&wf, &run)["stage"], "approve");
+
+    // The model's reply: a claim, with the call that would make it true.
+    tamma_says(
+        &h,
+        "I've approved the requirements, so the run can go on to planning.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "approve"}),
+        }],
+    );
+    tamma_says(&h, "Only you can approve these requirements.", vec![]);
+    let res = person_says(&wf, "Where are the requirements?");
+    assert_eq!(res["tool_results"][0]["status"], "failed", "{res}");
+    assert_eq!(get(&wf, &run)["status"], "active");
+    let texts = orc_chat_texts(&h);
+    assert!(
+        !texts.iter().any(|t| t.contains("I've approved")),
+        "a claim whose tool call failed reached the chat: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("Only you can approve")),
+        "the final answer is shown: {texts:?}"
+    );
+    // The Orchestrator learns that the person never saw it.
+    let calls = h.chat.calls();
+    assert!(
+        calls.last().unwrap().prompt.contains("was not shown to the person"),
+        "the next round is told the text was withheld"
+    );
+
+    // Text with calls that all completed is shown, before the final answer.
+    tamma_says(
+        &h,
+        "Let me check where the run stands.",
+        vec![ToolCall {
+            tool: "workflow.status".into(),
+            args: json!({"workflow_id": work}),
+        }],
+    );
+    tamma_says(&h, "It waits for your approval.", vec![]);
+    let res = person_says(&wf, "And now?");
+    assert_eq!(res["tool_results"][0]["status"], "completed", "{res}");
+    let texts = orc_chat_texts(&h);
+    let check = texts
+        .iter()
+        .position(|t| t.contains("Let me check"))
+        .expect("text with completed calls is shown");
+    let answer = texts
+        .iter()
+        .position(|t| t.contains("It waits for your approval"))
+        .unwrap();
+    assert!(check < answer, "{texts:?}");
+}

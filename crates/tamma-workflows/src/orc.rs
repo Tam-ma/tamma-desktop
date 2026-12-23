@@ -2821,6 +2821,39 @@ impl Workflows {
     /// `asks`, caused by the person message this turn answers. Carries optional suggested
     /// `options` and structured `questions` (`[{id, text, options}]`) so Desktop renders an
     /// interactive question card with suggested answers plus open-text input.
+    /// Shows the text that came with a round of tool calls in the chat.
+    fn record_step_text(
+        &self,
+        project: &str,
+        orc_id: &str,
+        message_id: &str,
+        command_id: Option<&str>,
+        text: &str,
+    ) -> Result<()> {
+        self.tx(|tx| {
+            let step_id = record_message(
+                tx,
+                &OrcMessage {
+                    channel: "chat",
+                    direction: "outbound",
+                    project_id: project,
+                    kind: "orc",
+                    body: json!({"text": text, "step": true}),
+                    correlation_id: command_id,
+                    causation_id: Some(message_id),
+                },
+                &self.now(),
+            )?;
+            ev(
+                "ORC.MESSAGE.APPENDED",
+                json!({"projectId": project, "text": text, "author": "orc", "failure": Value::Null, "messageId": step_id, "inReplyTo": message_id}),
+            )
+            .tag("projectId", project)
+            .tag("orcId", orc_id)
+            .emit(tx)
+        })
+    }
+
     fn orc_chat_ask(
         &self,
         orc_id: &str,
@@ -4460,32 +4493,11 @@ impl Workflows {
                 );
             }
             rounds += 1;
-            let step_text = reply.text.trim();
-            if !step_text.is_empty() {
-                self.tx(|tx| {
-                    let step_id = record_message(
-                        tx,
-                        &OrcMessage {
-                            channel: "chat",
-                            direction: "outbound",
-                            project_id: &project,
-                            kind: "orc",
-                            body: json!({"text": step_text, "step": true}),
-                            correlation_id: command_id,
-                            causation_id: Some(&message_id),
-                        },
-                        &self.now(),
-                    )?;
-                    ev(
-                        "ORC.MESSAGE.APPENDED",
-                        json!({"projectId": project, "text": step_text, "author": "orc", "failure": Value::Null, "messageId": step_id, "inReplyTo": message_id}),
-                    )
-                    .tag("projectId", &project)
-                    .tag("orcId", &orc_id)
-                    .emit(tx)
-                })?;
-                emitted_step_text = true;
-            }
+            // Text that comes with tool calls is held until they ran: it often says what the calls
+            // do ("I've approved the requirements"), so it is shown only once every call before
+            // it completed, never in the same moment a call fails.
+            let mut step_text = Some(reply.text.trim()).filter(|t| !t.is_empty());
+            let mut round_ok = true;
             req.prompt.push_str(&format!("\nTamma: {}\n", reply.text));
             let mut only_asked = true;
             for call in &reply.tool_calls {
@@ -4519,6 +4531,12 @@ impl Workflows {
                 } else if starts_work(&call.tool) && tool_results.iter().any(started_or_proposed) {
                     json!({"tool":call.tool,"status":"denied","reason":"Work has already been started or proposed for this message."})
                 } else if call.tool == CHAT_ASK {
+                    // A question shows after the words that lead to it.
+                    if let Some(text) = step_text.filter(|_| round_ok) {
+                        self.record_step_text(&project, &orc_id, &message_id, command_id, text)?;
+                        emitted_step_text = true;
+                        step_text = None;
+                    }
                     let r = self.orc_chat_ask(&orc_id, &project, &message_id, command_id, call)?;
                     // The question is already in the chat: an empty final reply adds nothing.
                     emitted_step_text |= r["status"] == "completed";
@@ -4590,7 +4608,16 @@ impl Workflows {
                         .emit(tx)
                 })?;
                 }
+                round_ok &= r["status"] == "completed";
                 tool_results.push(r);
+            }
+            if let Some(text) = step_text {
+                if round_ok {
+                    self.record_step_text(&project, &orc_id, &message_id, command_id, text)?;
+                    emitted_step_text = true;
+                } else {
+                    req.prompt.push_str("Your text above was not shown to the person, because a tool call in that reply did not complete. Tell them what really happened.\n");
+                }
             }
             // A question put to the person ends the turn when it was the only completed call in
             // the round: it is already in the chat, and their next message comes back as the
