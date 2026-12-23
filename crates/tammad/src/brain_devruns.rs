@@ -82,8 +82,8 @@ impl BrainDev {
 ///
 /// Both types are in this build: every field and enum variant of `tamma_workflows`'
 /// `StepReceipt` has a field or variant of the same name and type in the Brain client's, except
-/// `turn_stopped`, `tests_measured` and the coding receipt's `already_passing` and
-/// `head_red_tests_sha256`, which are cleared first (none is serialized when cleared), so the
+/// `turn_stopped`, `tests_measured` and the coding receipt's `already_passing`,
+/// `head_red_tests_sha256` and `na_refused`, which are cleared first (none is serialized when cleared), so the
 /// conversion cannot fail. `every_receipt_field_fits_the_cell` fills every field to keep it so.
 /// `tests_passed` goes only when Tamma measured it (ran the test command itself): the agent's
 /// word about its tests is no result for the cell to count.
@@ -100,6 +100,7 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
             .map(|c| tamma_workflows::devruns::receipt::CodingReceipt {
                 already_passing: None,
                 head_red_tests_sha256: None,
+                na_refused: None,
                 ..c
             }),
         ..r.clone()
@@ -701,6 +702,7 @@ mod tests {
             already_passing: Some(vec!["test/sort.test.js > ac3 sorts".into()]),
             tests_total: Some(44),
             change_sha256: Some("d".repeat(64)),
+            na_refused: Some(vec!["data".into()]),
         };
         let kinds = [
             DocKind::Plan,
@@ -774,6 +776,7 @@ mod tests {
             let wire_json = serde_json::to_value(&wire).unwrap().to_string();
             assert!(!wire_json.contains("already_passing"), "{wire_json}");
             assert!(!wire_json.contains("head_red_tests_sha256"), "{wire_json}");
+            assert!(!wire_json.contains("na_refused"), "{wire_json}");
             assert!(!wire_json.contains("worktree_changed"), "{wire_json}");
             assert!(!wire_json.contains("ui_changed"), "{wire_json}");
             assert!(!wire_json.contains("tests_measured"), "{wire_json}");

@@ -396,9 +396,9 @@ fn already_passing_note(passing: u32, written: u32, names: Option<&[String]>) ->
 
 /// Items whose `n/a` needs a reason Tamma checks ([`NaReason`]): error handling, logging and
 /// data safety. A free-text reason ("lint forbids console") is not enough.
-/// How the note on an `n/a` Tamma did not accept begins ([`super::trusted::na_refusal`]): the
-/// item is recorded as failed so the step is sent back, but that is Tamma's refusal of the
-/// claim, not a check that ran and failed.
+/// How the note on an `n/a` Tamma did not accept begins ([`super::trusted::na_refusal`]). The
+/// item is recorded as failed so the step is sent back, and named in the receipt's
+/// `na_refused`: Tamma's refusal of the claim, not a check that ran and failed.
 pub fn na_not_accepted(id: &str) -> String {
     format!("`{id}` n/a was not accepted:")
 }
@@ -2680,6 +2680,11 @@ impl State {
         let Some(r) = receipt.filter(|_| stage == VERIFY) else {
             return (Vec::new(), false);
         };
+        let refused: &[String] = r
+            .coding
+            .as_ref()
+            .and_then(|c| c.na_refused.as_deref())
+            .unwrap_or_default();
         let failed: Vec<&str> = r
             .coding
             .as_ref()
@@ -2689,7 +2694,7 @@ impl State {
             .filter(|c| c.status == "failed")
             // An `n/a` Tamma did not accept is a refusal of the claim: the evidence rule sends
             // verify back for it, never a measured failure.
-            .filter(|c| !c.evidence.starts_with(&na_not_accepted(&c.id)))
+            .filter(|c| !refused.contains(&c.id))
             .map(|c| c.id.as_str())
             .collect();
         let other: Vec<String> = failed
@@ -7005,14 +7010,16 @@ mod tests {
     #[test]
     fn an_na_tamma_did_not_accept_at_verify_is_no_measured_failure() {
         let mut r = verify_with_failed("data");
+        // As the driver records it: the item's evidence a hash of the note, the refusal named.
         for c in r.coding.as_mut().unwrap().checks.as_mut().unwrap() {
             if c.id == "data" {
-                c.evidence = format!(
-                    "{} the change touches code that writes or fails.",
-                    na_not_accepted("data")
-                );
+                c.evidence = format!("sha256:{}", "e".repeat(64));
             }
         }
+        // Without the refusal named, the same receipt is a measured failure.
+        let measured = at_verify().advance(Some(&r), 0);
+        assert_eq!(measured.measured_failures, ["verify:check_failed"]);
+        r.coding.as_mut().unwrap().na_refused = Some(vec!["data".into()]);
         let s = at_verify().advance(Some(&r), 0);
         assert_eq!(s.stage, VERIFY);
         assert!(s.measured_failures.is_empty(), "{:?}", s.measured_failures);

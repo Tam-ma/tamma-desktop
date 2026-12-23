@@ -75,3 +75,8 @@ The server's list for tamma #873 settled what counts toward debugging and what d
 - Tamma records an `n/a` it did not accept as a failed item, which made it read as a
   measured verify failure. It is a refusal of the claim, so verify runs again for its
   evidence. Tell a failed item apart by who failed it, not by its status alone.
+  The first fix matched the note's opening words in the item's evidence. The driver stores
+  evidence as a `sha256:` reference, so a real run never matched, and the unit test passed
+  only because it set raw text. The receipt now names those items in `na_refused`, which is
+  local-only and stripped from the wire. Build policy-test receipts the way the driver
+  records them.

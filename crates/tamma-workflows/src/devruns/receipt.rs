@@ -189,6 +189,11 @@ pub struct CodingReceipt {
     /// as the round before means the fix changed nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_sha256: Option<String>,
+    /// Tamma's own: the checklist items recorded `failed` because Tamma did not accept their
+    /// `n/a`. That is a refusal of the claim, not a check that ran and failed, so the local
+    /// policy never counts it as a measured failure. Stays on this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub na_refused: Option<Vec<String>>,
 }
 
 /// One self-review finding as the cell reads it (`StepReceipt.review_issues`, Tamma PR #739):

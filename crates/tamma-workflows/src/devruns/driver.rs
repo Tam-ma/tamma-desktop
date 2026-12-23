@@ -5725,6 +5725,13 @@ impl Workflows {
             for claim in na_claims {
                 if let Some(note) = trusted::na_refusal(claim, change.as_ref(), repo.as_ref()) {
                     stages::set_check(receipt, facts, stage, &claim.id, false, &note);
+                    // The item's evidence is a hash of the note: the refusal is said here.
+                    receipt
+                        .coding
+                        .get_or_insert_with(Default::default)
+                        .na_refused
+                        .get_or_insert_with(Vec::new)
+                        .push(claim.id.clone());
                     notes.push(note);
                 }
             }
