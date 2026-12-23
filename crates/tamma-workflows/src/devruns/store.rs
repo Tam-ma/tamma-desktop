@@ -838,6 +838,9 @@ pub struct Facts {
     /// The checks of the last `verify_gate` that failed in Tamma's own run (lint left out).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verify_failed_checks: Vec<String>,
+    /// The checks of the last `verify_gate` whose program was not there (exit 127).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify_absent_checks: Vec<String>,
 }
 
 /// Provider session kept across non-review coding stages of the same round and routing role.

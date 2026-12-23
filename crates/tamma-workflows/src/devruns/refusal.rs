@@ -386,8 +386,12 @@ pub enum FactCode {
     DocHashMatch,
     /// It is not.
     DocHashMismatch,
-    /// The check could not run here.
+    /// The program the check needs is absent ([`ToolState::Absent`]).
     CheckUnavailable,
+    /// The program is there, but running it was denied ([`ToolState::Denied`]).
+    CheckDenied,
+    /// The program ran and failed ([`ToolState::Failing`]).
+    CheckFailed,
     /// The reference names nothing Tamma can read inside the run.
     RefUnresolved,
 }
@@ -403,6 +407,8 @@ impl FactCode {
             FactCode::DocHashMatch => "doc_hash_match",
             FactCode::DocHashMismatch => "doc_hash_mismatch",
             FactCode::CheckUnavailable => "check_unavailable",
+            FactCode::CheckDenied => "check_denied",
+            FactCode::CheckFailed => "check_failed",
             FactCode::RefUnresolved => "ref_unresolved",
         }
     }
@@ -418,6 +424,34 @@ pub struct Fact {
     /// The sha256 Tamma read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_sha256: Option<String>,
+    /// For a `command` reference: which of the three states Tamma measured for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_state: Option<ToolState>,
+}
+
+/// What Tamma measured about a program a check needs. Only `absent` can lead to
+/// `tool_missing` (and to looking for an alternative). A denied action keeps its own denied
+/// route. A failing one is a measured failure: `real_bug` when it qualifies, otherwise the
+/// refusal is handled as usual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolState {
+    /// Not there: exit 127 (or "command not found"), or a check recorded as unavailable.
+    Absent,
+    /// There, but running it was denied (a sandbox or permission refusal).
+    Denied,
+    /// There, ran, and failed.
+    Failing,
+}
+
+impl ToolState {
+    pub fn code(self) -> &'static str {
+        match self {
+            ToolState::Absent => "absent",
+            ToolState::Denied => "denied",
+            ToolState::Failing => "failing",
+        }
+    }
 }
 
 /// What Tamma measured for one dispute, beyond the evidence.
@@ -429,8 +463,53 @@ pub struct Measured {
     pub step_changed_worktree: bool,
     /// Checks of Tamma's own last verification that failed (lint left out): the tamma#873 list.
     pub failed_checks: Vec<String>,
-    /// Checks recorded as not able to run here.
-    pub unavailable_checks: Vec<String>,
+    /// Checks and programs measured absent: exit 127, "command not found", or recorded as
+    /// unable to run here.
+    pub absent: Vec<String>,
+    /// Programs whose run was denied (a sandbox or permission refusal).
+    pub denied: Vec<String>,
+}
+
+impl Measured {
+    /// The state of check or program `id`. A denial wins: something denied is never treated as
+    /// missing.
+    pub fn tool_state(&self, id: &str) -> Option<ToolState> {
+        let has = |list: &[String]| list.iter().any(|x| x == id);
+        if has(&self.denied) {
+            Some(ToolState::Denied)
+        } else if has(&self.absent) {
+            Some(ToolState::Absent)
+        } else if has(&self.failed_checks) {
+            Some(ToolState::Failing)
+        } else {
+            None
+        }
+    }
+}
+
+/// The programs the agent's refused shell commands show absent and denied, in that order:
+/// "command not found" or exit 127 is absent; any other refusal (sandbox, permission, spawn) is
+/// a denial. A command that ran and failed with its own output is neither.
+pub fn shell_signals(failures: &[super::shell::ShellFailure]) -> (Vec<String>, Vec<String>) {
+    let (mut absent, mut denied) = (Vec::new(), Vec::new());
+    for f in failures {
+        let error = f.error.to_ascii_lowercase();
+        let program = super::shell::program(&f.command);
+        if program.is_empty() {
+            continue;
+        }
+        let list = if error.contains("command not found") || error.contains("exit code 127") {
+            &mut absent
+        } else if super::shell::refused(f) {
+            &mut denied
+        } else {
+            continue;
+        };
+        if !list.contains(&program) {
+            list.push(program);
+        }
+    }
+    (absent, denied)
 }
 
 /// Whether the measurement holds the refusal up.
@@ -467,9 +546,12 @@ pub fn allowed(m: &Measured, facts: &[Fact]) -> Vec<Outcome> {
             Outcome::RequirementUnclear => requirement && named_test,
             Outcome::DesignChange => {
                 has(EvidenceKind::Design, FactCode::DocHashMatch)
-                    && (measured_failure || !m.unavailable_checks.is_empty())
+                    && (measured_failure || !m.absent.is_empty())
             }
-            Outcome::ToolMissing => !m.unavailable_checks.is_empty(),
+            // Only a program Tamma measured absent: never a denied or a failing one.
+            Outcome::ToolMissing => facts.iter().any(|f| {
+                f.kind == EvidenceKind::Command && f.tool_state == Some(ToolState::Absent)
+            }),
         };
         if ok {
             out.push(o);
@@ -713,6 +795,7 @@ pub fn doc_fact(kind: EvidenceKind, expected: Option<&str>, observed: Option<&st
         code,
         expected_sha256: expected.map(str::to_ascii_lowercase),
         observed_sha256: observed.map(str::to_owned),
+        tool_state: None,
     }
 }
 
@@ -730,6 +813,7 @@ pub fn test_fact(failing: &[String], passing: &[String], name: &str) -> Fact {
         code,
         expected_sha256: None,
         observed_sha256: None,
+        tool_state: None,
     }
 }
 
@@ -746,6 +830,7 @@ pub fn file_fact(
             code: FactCode::RefUnresolved,
             expected_sha256: expected.map(str::to_ascii_lowercase),
             observed_sha256: None,
+            tool_state: None,
         };
     };
     Fact {
@@ -757,20 +842,24 @@ pub fn file_fact(
         },
         expected_sha256: expected.map(str::to_ascii_lowercase),
         observed_sha256: file_sha256(path),
+        tool_state: None,
     }
 }
 
 /// The fact of a check reference.
-pub fn command_fact(unavailable: &[String], check: &str) -> Fact {
+pub fn command_fact(m: &Measured, check: &str) -> Fact {
+    let tool_state = m.tool_state(check);
     Fact {
         kind: EvidenceKind::Command,
-        code: if unavailable.iter().any(|u| u == check) {
-            FactCode::CheckUnavailable
-        } else {
-            FactCode::RefUnresolved
+        code: match tool_state {
+            Some(ToolState::Absent) => FactCode::CheckUnavailable,
+            Some(ToolState::Denied) => FactCode::CheckDenied,
+            Some(ToolState::Failing) => FactCode::CheckFailed,
+            None => FactCode::RefUnresolved,
         },
         expected_sha256: None,
         observed_sha256: None,
+        tool_state,
     }
 }
 
@@ -840,6 +929,7 @@ pub mod events {
             "disputeId": v.dispute_id,
             "verdict": v.verdict.code(),
             "factCodes": v.facts.iter().map(|f| f.code.code()).collect::<Vec<_>>(),
+            "toolStates": v.facts.iter().filter_map(|f| f.tool_state).map(ToolState::code).collect::<Vec<_>>(),
             "measuredSeq": v.measured_seq,
             "allowedOutcomes": v.allowed.iter().map(|o| o.code()).collect::<Vec<_>>(),
         })
@@ -908,7 +998,8 @@ mod tests {
             recheck,
             step_changed_worktree: false,
             failed_checks: Vec::new(),
-            unavailable_checks: Vec::new(),
+            absent: Vec::new(),
+            denied: Vec::new(),
         }
     }
 
@@ -918,6 +1009,7 @@ mod tests {
             code,
             expected_sha256: None,
             observed_sha256: None,
+            tool_state: None,
         }
     }
 
@@ -1052,12 +1144,63 @@ mod tests {
     }
 
     #[test]
-    fn tool_missing_needs_a_check_that_could_not_run() {
+    fn an_absent_program_may_be_tool_missing() {
         let mut m = measured(Recheck::Refused(vec!["x".into()]));
-        let said = [fact(EvidenceKind::Command, FactCode::RefUnresolved)];
+        let said = [command_fact(&m, "e2e")];
+        assert_eq!(said[0].tool_state, None);
         assert!(!allowed(&m, &said).contains(&Outcome::ToolMissing));
-        m.unavailable_checks = vec!["e2e".into()];
-        assert!(allowed(&m, &[]).contains(&Outcome::ToolMissing));
+        // An UnavailableCheck, or exit 127 from Tamma's own run.
+        m.absent = vec!["e2e".into()];
+        let f = command_fact(&m, "e2e");
+        assert_eq!(f.tool_state, Some(ToolState::Absent));
+        assert_eq!(f.code, FactCode::CheckUnavailable);
+        assert!(allowed(&m, &[f]).contains(&Outcome::ToolMissing));
+        // An absent program the agent does not name is not enough.
+        assert!(!allowed(&m, &[]).contains(&Outcome::ToolMissing));
+    }
+
+    #[test]
+    fn a_denied_program_is_never_offered_tool_missing() {
+        let mut m = measured(Recheck::Refused(vec!["x".into()]));
+        m.denied = vec!["playwright".into()];
+        let f = command_fact(&m, "playwright");
+        assert_eq!(f.tool_state, Some(ToolState::Denied));
+        assert_eq!(f.code, FactCode::CheckDenied);
+        assert!(!allowed(&m, std::slice::from_ref(&f)).contains(&Outcome::ToolMissing));
+        // Denied wins even when it was also seen absent.
+        m.absent = vec!["playwright".into()];
+        let f = command_fact(&m, "playwright");
+        assert_eq!(f.tool_state, Some(ToolState::Denied));
+        assert!(!allowed(&m, &[f]).contains(&Outcome::ToolMissing));
+    }
+
+    #[test]
+    fn a_failing_program_is_a_measured_failure_not_tool_missing() {
+        let mut m = measured(Recheck::Failed);
+        m.failed_checks = vec!["build".into()];
+        let f = command_fact(&m, "build");
+        assert_eq!(f.tool_state, Some(ToolState::Failing));
+        assert_eq!(f.code, FactCode::CheckFailed);
+        let allowed = allowed(&m, &[f]);
+        assert!(!allowed.contains(&Outcome::ToolMissing));
+        // The tests were not edited, so a measured failure is a real bug (tamma#873).
+        assert!(allowed.contains(&Outcome::RealBug));
+    }
+
+    #[test]
+    fn the_shell_tells_absent_from_denied_and_from_a_command_that_ran() {
+        use crate::devruns::shell::ShellFailure;
+        let f = |command: &str, error: &str| ShellFailure {
+            command: command.into(),
+            error: error.into(),
+        };
+        let (absent, denied) = shell_signals(&[
+            f("playwright test", "zsh:1: command not found: playwright\nExit code 127"),
+            f("cd web && npm run e2e", "Operation not permitted\nExit code 1"),
+            f("cargo build", "error[E0425]: cannot find value `x`\nerror: could not compile\nwarning: 1\nnote: 2\nExit code 101"),
+        ]);
+        assert_eq!(absent, ["playwright"]);
+        assert_eq!(denied, ["npm"]);
     }
 
     #[test]
@@ -1198,6 +1341,7 @@ mod tests {
             code: FactCode::BlobEqual,
             expected_sha256: None,
             observed_sha256: Some("cd".repeat(32)),
+            tool_state: None,
         }];
         let v = verify(
             &r,

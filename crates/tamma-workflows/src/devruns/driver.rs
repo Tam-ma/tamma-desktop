@@ -3845,6 +3845,8 @@ impl Workflows {
         let mut check_families: Vec<String> = Vec::new();
         // The checks that ran here and failed, lint left out: a measured failure (tamma#873).
         let mut failed_checks: Vec<String> = Vec::new();
+        // The checks whose program is not there (exit 127): absent, not a measured failure.
+        let mut absent_checks: Vec<String> = Vec::new();
         for check in &requested {
             let norm = check.trim().to_ascii_lowercase();
             match norm.as_str() {
@@ -3854,7 +3856,9 @@ impl Workflows {
                         check_families.push("tests".into());
                         let passed = out.passed();
                         tests_ok = Some(tests_ok.unwrap_or(true) && passed);
-                        if !passed {
+                        if out.exit_code == Some(127) {
+                            absent_checks.push("test".into());
+                        } else if !passed {
                             failed_checks.push("test".into());
                         }
                         // The tests this run named, for a dispute that names one.
@@ -3919,7 +3923,9 @@ impl Workflows {
                         )?;
                         let passed = out.passed();
                         build_ok &= passed;
-                        if !passed {
+                        if out.exit_code == Some(127) {
+                            absent_checks.push("build".into());
+                        } else if !passed {
                             failed_checks.push("build".into());
                         }
                         report.push_str(&format!(
@@ -3939,6 +3945,7 @@ impl Workflows {
         }
 
         facts.verify_failed_checks = failed_checks;
+        facts.verify_absent_checks = absent_checks;
         let fp_after = super::worktree_floors::worktree_fingerprint(git.as_ref(), &root);
         let unchanged_during_verify = match (&fp_before, &fp_after) {
             (Some(a), Some(b)) => a == b,
@@ -4685,15 +4692,22 @@ impl Workflows {
             rf::Recheck::Refused(files) => files.clone(),
             rf::Recheck::Clear | rf::Recheck::Failed => Vec::new(),
         };
+        // Absent: a check recorded as unable to run here, exit 127 from Tamma's own run, or
+        // "command not found" in the shell. Denied: the shell refused to run it.
+        let (shell_absent, denied) = rf::shell_signals(&facts.shell_failures);
+        let mut absent: Vec<String> = facts
+            .unavailable_checks
+            .iter()
+            .map(|u| u.id.clone())
+            .chain(facts.verify_absent_checks.iter().cloned())
+            .collect();
+        absent.extend(shell_absent);
         let measured = rf::Measured {
             recheck,
             step_changed_worktree: receipt.worktree_changed,
             failed_checks: facts.verify_failed_checks.clone(),
-            unavailable_checks: facts
-                .unavailable_checks
-                .iter()
-                .map(|u| u.id.clone())
-                .collect(),
+            absent,
+            denied,
         };
         let docs = self.read(|c| store::docs(c, &row.run_id))?;
         let (failing, passing) = measured_names(&facts.measured);
@@ -4718,9 +4732,7 @@ impl Workflows {
                             .map(|(_, body)| rf::text_sha256(&body));
                         rf::doc_fact(e.kind, expected, observed.as_deref())
                     }
-                    rf::EvidenceKind::Command => {
-                        rf::command_fact(&measured.unavailable_checks, &e.reference)
-                    }
+                    rf::EvidenceKind::Command => rf::command_fact(&measured, &e.reference),
                 }
             })
             .collect();
