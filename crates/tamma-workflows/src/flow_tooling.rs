@@ -69,6 +69,7 @@ const FEATURES: &[(&str, u32)] = &[
     ("field:deliverable", 2),
     ("field:needs_project_folder", 2),
     ("field:bounds", 3),
+    ("field:bounds.max_tracked_restores", 4),
     ("field:stage.when", 3),
     ("field:stage.on", 3),
     ("trigger_option:each_start_runs", 2),
@@ -656,6 +657,9 @@ pub fn min_engine_with(features: &BTreeMap<String, u32>, doc: &Value) -> u32 {
         doc.get("needs_project_folder")
             .map(|_| "field:needs_project_folder".to_owned()),
         doc.get("bounds").map(|_| "field:bounds".to_owned()),
+        doc.get("bounds")
+            .and_then(|b| b.get("max_tracked_restores"))
+            .map(|_| "field:bounds.max_tracked_restores".to_owned()),
     ];
     let trigger_opts = doc["triggers"]
         .as_object()
@@ -1356,6 +1360,7 @@ pub fn read_definition_for_engine(
             ("max_steps", max_steps_cap),
             ("max_rounds", max_rounds_cap),
             ("max_review_rounds", max_review_cap),
+            ("max_tracked_restores", shared_flows::MAX_TRACKED_RESTORES),
         ] {
             if bounds
                 .get(field)

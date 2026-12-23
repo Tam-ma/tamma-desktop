@@ -77,7 +77,7 @@ pub const OWN_RUN: &str = "own_run";
 /// The engine API version: it rises whenever the engine adds or changes an action, a node
 /// kind, an event shape or the definition schema. A definition names the lowest it needs
 /// (`requires.engine`), and a newer one than this engine is refused.
-pub const ENGINE_API_VERSION: u32 = 3;
+pub const ENGINE_API_VERSION: u32 = 4;
 
 /// Prompt cell named by a `kind: "model"` stage in an engine >=3 local flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,10 +105,33 @@ pub struct FlowBounds {
     pub max_rounds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_review_rounds: Option<u32>,
+    /// How many times Tamma's check may refuse and restore the same change to existing tracked
+    /// tests before that change, offered again with a reason citing a criterion and naming each
+    /// changed test, goes to the review of a test change (engine >=4). Default
+    /// [`DEFAULT_TRACKED_RESTORES`], at most [`MAX_TRACKED_RESTORES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tracked_restores: Option<u32>,
 }
 
 /// Code ceilings on flow-level bounds and per-stage attempt caps.
 pub const FLOW_BOUNDS_CEILINGS: (u32, u32, u32, u32) = (40, 10, 6, 10); // max_steps, max_rounds, max_review_rounds, max_attempts
+/// The restores of one tracked-test change a run makes when its flow sets none, or no flow is
+/// pinned.
+pub const DEFAULT_TRACKED_RESTORES: u32 = 1;
+/// The most restores of one tracked-test change a flow may ask for.
+pub const MAX_TRACKED_RESTORES: u32 = 3;
+
+impl FlowBounds {
+    /// The restores of one tracked-test change a run makes: its flow's
+    /// `max_tracked_restores`, kept to 1..=[`MAX_TRACKED_RESTORES`], else
+    /// [`DEFAULT_TRACKED_RESTORES`].
+    pub fn tracked_restores(bounds: Option<&FlowBounds>) -> u32 {
+        bounds
+            .and_then(|b| b.max_tracked_restores)
+            .unwrap_or(DEFAULT_TRACKED_RESTORES)
+            .clamp(1, MAX_TRACKED_RESTORES)
+    }
+}
 
 /// Parameters for the `verify_gate` action primitive (engine >=3).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

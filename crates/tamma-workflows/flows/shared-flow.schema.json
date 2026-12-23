@@ -44,7 +44,8 @@
       "properties": {
         "max_steps": { "type": "integer", "minimum": 1 },
         "max_rounds": { "type": "integer", "minimum": 1 },
-        "max_review_rounds": { "type": "integer", "minimum": 1 }
+        "max_review_rounds": { "type": "integer", "minimum": 1 },
+        "max_tracked_restores": { "description": "How many times Tamma's check may refuse and restore the same change to existing tracked tests before that change, offered again with a reason citing a criterion and naming each changed test, goes to the review of a test change (engine >=4). Default 1; code keeps it to at most 3.", "type": "integer", "minimum": 1 }
       }
     },
     "triggers": {

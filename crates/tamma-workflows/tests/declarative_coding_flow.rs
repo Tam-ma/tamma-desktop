@@ -101,7 +101,7 @@ fn load_sample(doc: &Value) -> shared_flows::SharedFlow {
 
 #[test]
 fn engine_3_model_flow_passes_schema_and_flow_check_and_enforces_engine_and_floors() {
-    assert_eq!(ENGINE_API_VERSION, 3);
+    assert_eq!(ENGINE_API_VERSION, 4);
     let doc = sample_coding_flow("2.0.0");
     let flow = load_sample(&doc);
     assert!(flow.has_model_stages());
@@ -145,6 +145,52 @@ fn engine_3_model_flow_passes_schema_and_flow_check_and_enforces_engine_and_floo
         "{:?}",
         reading.problems
     );
+}
+
+/// The owner rule: how often Tamma's check restores the same change to existing tracked tests
+/// is the flow's bound (engine >=4), kept to at most its code ceiling, and 1 when the flow sets
+/// none or no flow is pinned.
+#[test]
+fn max_tracked_restores_is_a_flow_bound_kept_to_its_ceiling() {
+    use tamma_workflows::shared_flows::{FlowBounds, MAX_TRACKED_RESTORES};
+    let mut doc = sample_coding_flow("2.0.0");
+    doc["requires"]["engine"] = json!(">=4");
+    doc["bounds"]["max_tracked_restores"] = json!(MAX_TRACKED_RESTORES);
+    let reading = flow_tooling::read_definition(&doc, &flow_tooling::features());
+    assert!(reading.problems.is_empty(), "{:?}", reading.problems);
+    let flow = load_sample(&doc);
+    assert_eq!(
+        FlowBounds::tracked_restores(flow.bounds.as_ref()),
+        MAX_TRACKED_RESTORES
+    );
+
+    // Above the ceiling: refused.
+    let mut over = doc.clone();
+    over["bounds"]["max_tracked_restores"] = json!(MAX_TRACKED_RESTORES + 1);
+    let reading = flow_tooling::read_definition(&over, &flow_tooling::features());
+    assert!(
+        reading
+            .problems
+            .iter()
+            .any(|p| p.code == "floor" && p.at.as_deref() == Some("/bounds/max_tracked_restores")),
+        "{:?}",
+        reading.problems
+    );
+
+    // The field needs engine 4.
+    let mut low = doc.clone();
+    low["requires"]["engine"] = json!(">=3");
+    let reading = flow_tooling::read_definition(&low, &flow_tooling::features());
+    assert!(
+        reading.problems.iter().any(|p| p.code == "engine_too_low"),
+        "{:?}",
+        reading.problems
+    );
+
+    // Absent, or no flow: 1.
+    let plain = load_sample(&sample_coding_flow("2.0.0"));
+    assert_eq!(FlowBounds::tracked_restores(plain.bounds.as_ref()), 1);
+    assert_eq!(FlowBounds::tracked_restores(None), 1);
 }
 
 #[test]
