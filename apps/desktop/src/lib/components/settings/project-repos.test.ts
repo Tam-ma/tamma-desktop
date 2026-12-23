@@ -338,11 +338,14 @@ it("the discovery record reads a failed step from the answer's step counts", () 
 /** The answer of a search kept until its flow arrives: every start kept for the project. */
 const HELD_REPLY = { ...OFF_REPLY, reason: "flow_downloading", held: true, held_id: "held-2", held_ids: ["held-1", "held-2"] };
 
+let startedSeq = 10;
+/** A run's start, each its own event (a repeated event id is applied once). */
 function started(workflowId: string, definitionId: string) {
-  applyStoredEvents(daemon.state, [{ seq: "2", type: "WORKFLOW.RUN.STARTED",
+  const seq = String(++startedSeq);
+  applyStoredEvents(daemon.state, [{ seq, type: "WORKFLOW.RUN.STARTED",
     payload: { workflow_id: workflowId, definition_id: definitionId, project_id: "p", status: "running" },
     tags: [{ key: "workflowId", value: workflowId }, { key: "projectId", value: "p" }],
-    event_id: "e2", correlation_id: "c", schema_version: 1, recorded_at: "2026-12-20T12:00:00Z" }], false, []);
+    event_id: `e${seq}`, correlation_id: "c", schema_version: 1, recorded_at: "2026-12-20T12:00:00Z" }], false, []);
 }
 
 it("a search kept until it arrives says so with Cancel, never that nothing was found; Cancel cancels each kept start", async () => {
