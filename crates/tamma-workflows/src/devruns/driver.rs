@@ -6203,6 +6203,7 @@ impl Workflows {
                 if stage == coding::GREEN {
                     // Only this attempt's refusal stands.
                     facts.red_edit_refusal = None;
+                    facts.repeated_tracked_reason = None;
                     let held = facts
                         .held_red_sha256
                         .clone()
@@ -6273,6 +6274,9 @@ impl Workflows {
                                 &corpus,
                             ) {
                                 Ok(validated) => {
+                                    facts.repeated_tracked_reason = human_reason
+                                        .clone()
+                                        .filter(|_| validated.repeated);
                                     facts
                                         .changed_tracked_test_files
                                         .clone_from(&validated.changed_files);
@@ -6821,6 +6825,7 @@ impl Workflows {
                         &facts.changed_tracked_assertions,
                         assertion_decisions,
                         &corpus,
+                        facts.repeated_tracked_reason.as_deref(),
                     ) {
                         receipt.review_approved = Some(false);
                         facts.notes = Some(match facts.notes.take() {
@@ -6832,6 +6837,25 @@ impl Workflows {
                     }
                 } else if receipt.review_approved == Some(true) {
                     facts.changed_tracked_assertions.clear();
+                }
+                // The review refused a change Tamma restored once already: the person decides,
+                // with the criteria and tests named, and may approve it.
+                if receipt.review_approved == Some(false) && receipt.status != Status::Failed {
+                    if let Some(reason) = facts.repeated_tracked_reason.as_deref() {
+                        let corpus = self.requirements_corpus(run_id, work);
+                        let floor = red_review_floor_text(
+                            &tracked_guard::cited_criteria(reason, &corpus),
+                            &facts.changed_tracked_assertions,
+                        );
+                        receipt
+                            .coding
+                            .get_or_insert_with(Default::default)
+                            .red_review_floor = Some(floor.clone());
+                        facts.red_edit_refusal = Some(floor);
+                        facts
+                            .red_edit_approvable
+                            .clone_from(&facts.proposed_red_tests_sha256);
+                    }
                 }
             }
             _ => {}
@@ -7355,6 +7379,7 @@ impl Workflows {
         c.head_red_tests_sha256 = head_sha;
         // Only this attempt's refusal stands.
         facts.red_edit_refusal = None;
+        facts.repeated_tracked_reason = None;
         let held = facts
             .held_red_sha256
             .as_deref()
@@ -7394,6 +7419,8 @@ impl Workflows {
                 &corpus,
             ) {
                 Ok(validated) => {
+                    facts.repeated_tracked_reason =
+                        human_reason.clone().filter(|_| validated.repeated);
                     facts
                         .changed_tracked_test_files
                         .clone_from(&validated.changed_files);
@@ -9886,7 +9913,10 @@ fn red_edit_note(options: &[crate::requirements::WaitChoice], refusal: Option<&s
         .iter()
         .any(|o| o.id == coding::CHOICE_APPROVE_RED_EDIT);
     let what = if approvable {
-        "The change passes its tests, but the attempts edited the failing tests written first without saying why.".to_owned()
+        match refusal {
+            Some(why) => format!("The change passes its tests. {why}"),
+            None => "The change passes its tests, but the attempts edited the failing tests written first without saying why.".to_owned(),
+        }
     } else {
         format!(
             "The change passes its tests, but the attempts edited the failing tests written first. {}",
@@ -9896,6 +9926,25 @@ fn red_edit_note(options: &[crate::requirements::WaitChoice], refusal: Option<&s
     format!(
         "{what} The card shows what changed. {}",
         choices_sentence(options)
+    )
+}
+
+/// What the person reads when the review refused a change Tamma restored once already: the
+/// criteria it cites (by id) and the tests it changes, never their contents.
+fn red_review_floor_text(
+    criteria: &[String],
+    changed: &[tracked_guard::ChangedAssertion],
+) -> String {
+    let mut tests: Vec<String> = changed.iter().map(|a| format!("`{}`", a.test)).collect();
+    tests.dedup();
+    let criteria = if criteria.is_empty() {
+        "no criterion the requirements have".to_owned()
+    } else {
+        criteria.join(", ")
+    };
+    format!(
+        "The review of a test change refused the change citing {criteria} for {} after Tamma had already restored it once, so it is not tried again on its own.",
+        if tests.is_empty() { "the changed tests".to_owned() } else { tests.join(", ") }
     )
 }
 

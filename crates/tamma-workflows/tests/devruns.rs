@@ -14115,12 +14115,13 @@ fn the_next_green_attempt_is_told_why_its_reason_was_refused() {
     }
 }
 
-/// The supervisor's rule, from the roombook-move run: a criterion-backed change to existing
+/// The supervisor's rules, from the roombook-move run: a criterion-backed change to existing
 /// tests is restored at most once without a review. Green's first offer is refused and restored;
 /// the same edit comes back, citing a criterion and naming the test, and the next step is
-/// `red_review`, not a second restore.
+/// `red_review`, not a second restore. When the review refuses it too, the person decides on a
+/// card naming the criterion and the test, and may approve it; there is no third attempt.
 #[test]
-fn the_same_criterion_backed_change_offered_again_after_a_restore_goes_to_red_review() {
+fn the_same_criterion_backed_change_offered_again_goes_to_red_review_then_to_the_person() {
     const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
     const EDITED_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
     const NEW_RED: &str = "test('ac5_escape', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
@@ -14171,21 +14172,18 @@ fn the_same_criterion_backed_change_offered_again_after_a_restore_goes_to_red_re
         coding::RED_REVIEW,
         json!({"status": "succeeded", "review_approved": false, "document": "Rejected.", "checks": ok_checks_coding(coding::RED_REVIEW)}),
     );
-    f.agent.on_with_files(
+    // Scripted, but never reached: no third attempt after the review refuses the change.
+    f.agent.on(
         Kind::Coding,
         coding::GREEN,
         json!({"status": "succeeded", "document": "Fixed the code.", "checks": ok_checks_coding(coding::GREEN)}),
-        &[("tests/ics.test.js", OLD_ICS)],
     );
-    script_coding_rest(&f.agent, 0);
     f.runner.push(0, BASELINE_OUT);
     f.runner.push(101, RED_OUT);
     f.runner.push(0, PASS_OUT); // green 1: refused and restored
     f.runner.push(0, PASS_OUT); // green 2: the same change
     f.runner.push(101, BASE_FAILS); // its base run: the edited test fails on the base
-    f.runner.push(0, PASS_OUT); // green 3
-    f.runner.push(0, PASS_OUT); // refactor
-    f.runner.push(0, PASS_OUT); // verify
+    f.runner.push(0, PASS_OUT); // a third attempt, if one wrongly ran
 
     let mut spec = coding_spec(&f);
     spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.\nAC-7: A booking on the night the clocks go back is checked in UTC.".into();
@@ -14220,6 +14218,30 @@ fn the_same_criterion_backed_change_offered_again_after_a_restore_goes_to_red_re
         .find(|c| c.stage == coding::RED_REVIEW)
         .unwrap();
     assert!(review.prompt.contains("tests/ics.test.js"), "{}", review.prompt);
+
+    // The review refused it: the person's card, never a third attempt.
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(r["held_for"].is_null(), "{r}");
+    let mut options = wait_options(&r);
+    options.sort();
+    assert_eq!(options, ["abort", "approve_red_edit", "restore_red_tests"], "{r}");
+    assert_eq!(greens.len(), 2, "no third attempt");
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("AC7") && question.contains("`ics_title`"),
+        "the card names the criterion and the test: {question}"
+    );
+    let note = thread_notes(&f.h)
+        .into_iter()
+        .rfind(|n| n.contains("Choices:"))
+        .expect("the wait's chat note");
+    assert!(note.contains("AC7") && note.contains("`ics_title`"), "{note}");
+    assert!(
+        note.contains("You can restore the tests and try again, approve the change to the tests, or stop the run."),
+        "{note}"
+    );
 }
 
 /// The supervisor's rule: a weakened test is refused though its reason cites the criterion

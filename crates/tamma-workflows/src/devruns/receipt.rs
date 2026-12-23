@@ -181,6 +181,11 @@ pub struct CodingReceipt {
     /// step gave (the reason is then dropped), so the next attempt is told what to meet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub red_change_refused: Option<String>,
+    /// Tamma's own, never the agent's: the review of a test change refused a change Tamma had
+    /// restored once already, in words naming its criteria and tests. The decision goes to the
+    /// person, never to another attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_review_floor: Option<String>,
     /// Tamma's own, never the agent's: the new tests red declared that its run shows passing,
     /// as the test files name them.
     #[serde(default, skip_serializing_if = "Option::is_none")]

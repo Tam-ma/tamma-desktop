@@ -23,6 +23,8 @@ The sentence rule was only about wording. A reason that cited AC-5 and named a t
 
 The supervisor added a rule: a change to existing tracked tests that is backed by an acceptance criterion is restored at most once without a review. Each refused change's key (`tracked_change_key`) is kept in `Facts::refused_tracked_edits`. The key is a hash of what the edited test blocks now hold, never of the reason's wording. If the same change comes back citing a known criterion by its ID and naming each changed test, the citation-relevance check is skipped and the change goes to the base run and `red_review`. The weakening checks still run first. A restore the Orchestrator chooses follows a refusal, so the same rule covers it.
 
+In `red_review`, `validate_assertion_decisions` skips the relevance heuristic only for a repeated change, and only for an assertion of a test its reason names, when the reviewer's decision cites a criterion that reason cites (by an ID the requirements have). The checks for missing decisions, refused decisions and unknown IDs stay. If the review refuses a repeated change, the decision goes straight to the person. Their card names the criterion and the tests, and they may approve the change or restore the tests. There is no third automatic attempt. Without this rule, the same heuristic refusing again inside the review would have brought back the restore loop by another route.
+
 Refusal messages now carry the plain reason on line 1, and the instructions or quoted lines for the agent on the lines after it. Only line 1 goes to the person.
 
 ## Keep doing

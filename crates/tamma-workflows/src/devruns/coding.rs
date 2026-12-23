@@ -1334,7 +1334,10 @@ impl State {
                                 && r.status != super::receipt::Status::Failed
                                 && r.review_approved == Some(false)
                         });
-                        next.red_review_rejected(fix_stage, code, rejected)
+                        let floor = receipt
+                            .and_then(|r| r.coding.as_ref())
+                            .and_then(|c| c.red_review_floor.as_deref());
+                        next.red_review_rejected(fix_stage, code, rejected, floor)
                     }
                     SELF_REVIEW => next.revise(SELF_REVIEW, GREEN, None, true, code),
                     s => next.revise(s, s, None, true, code),
@@ -1727,7 +1730,12 @@ impl State {
             }
             RED_REVIEW => {
                 if receipt.review_approved != Some(true) {
-                    return next.red_review_rejected(fix_stage, "red_change_rejected", true);
+                    return next.red_review_rejected(
+                        fix_stage,
+                        "red_change_rejected",
+                        true,
+                        c.red_review_floor.as_deref(),
+                    );
                 }
                 let accepted = next.proposed_red_tests_sha256.take();
                 let reason = next.proposed_red_change_reason.take().unwrap_or_default();
@@ -2461,10 +2469,26 @@ impl State {
     /// goes again. When the reviewer `rejected` it, the edit is remembered, and restored as any
     /// refused edit is (the Orchestrator may not send the same edit back to the review, see
     /// `red_edit_rejected_before`).
-    fn red_review_rejected(mut self, fix_stage: &str, code: &str, rejected: bool) -> State {
+    ///
+    /// `floor`: the reviewer refused a change Tamma had restored once already (the driver's
+    /// words naming its criteria and tests). It is not tried again on its own: the person
+    /// decides, and may approve it.
+    fn red_review_rejected(
+        mut self,
+        fix_stage: &str,
+        code: &str,
+        rejected: bool,
+        floor: Option<&str>,
+    ) -> State {
         if let Some(sha) = self.proposed_red_tests_sha256.clone().filter(|_| rejected) {
             remember(&mut self.red_edit_rejected, &sha);
             remember(&mut self.red_edit_restored, &sha);
+            if let Some(floor) = floor {
+                self.proposed_red_tests_sha256 = None;
+                self.proposed_red_change_reason = None;
+                self.unreasoned_red_tests_sha256 = Some(sha);
+                return self.red_edit_wait(&format!("{} ", truncate(floor, MAX_NOTES_CHARS)));
+            }
         }
         self.revise(
             RED_REVIEW,
@@ -2748,7 +2772,7 @@ impl State {
         self.stage = if self.single_session { SESSION } else { GREEN }.into();
         self.is_revision = true;
         let question = format!(
-            "{prefix}{} The last attempt passed the tests but changed the failing tests written first, which are frozen, and gave no reason Tamma's check accepted.",
+            "{prefix}{} The last attempt passed the tests but changed the failing tests written first, which are frozen, and the change was not accepted.",
             self.green_failures_text()
         );
         self.pending = Some(PendingWait {

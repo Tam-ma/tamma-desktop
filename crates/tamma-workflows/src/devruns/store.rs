@@ -654,6 +654,11 @@ pub struct Facts {
     /// citing a known criterion and naming its tests, goes to review, never a second restore.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_tracked_edits: Vec<String>,
+    /// The last green or session attempt offered again a change Tamma's check refused and
+    /// restored once (see `refused_tracked_edits`): the reason it came with, for `red_review`'s
+    /// narrow rule, and so a review that refuses it goes to the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeated_tracked_reason: Option<String>,
     /// What the last green or session attempt's edit of the red tests changed, in words, for
     /// the decision on it (see [`RedEditChanges`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -162,6 +162,10 @@ pub(crate) struct ValidatedTrackedEdits {
     /// Every original assertion in a pre-existing test that was modified or removed relative to
     /// baseline; each must be approved item by item in `red_review` with its AC.
     pub changed_assertions: Vec<ChangedAssertion>,
+    /// This very change was refused and restored once already (its key is in
+    /// `Facts::refused_tracked_edits`): `red_review` judges it with the narrow rule of
+    /// [`validate_assertion_decisions`], and a review that refuses it goes to the person.
+    pub repeated: bool,
 }
 
 impl ValidatedTrackedEdits {
@@ -2702,6 +2706,21 @@ fn extract_requirement_ids(text: &str) -> BTreeSet<String> {
     ids
 }
 
+/// The requirement ids `text` cites that the requirements have.
+fn known_requirement_ids(text: &str, entries: &BTreeMap<String, String>) -> BTreeSet<String> {
+    extract_requirement_ids(text)
+        .into_iter()
+        .filter(|id| entries.contains_key(id))
+        .collect()
+}
+
+/// The criteria `text` cites that `corpus` has, by id (`AC5`), for words a person reads.
+pub(crate) fn cited_criteria(text: &str, corpus: &str) -> Vec<String> {
+    known_requirement_ids(text, &extract_requirement_entries(corpus))
+        .into_iter()
+        .collect()
+}
+
 fn extract_requirement_entries(corpus: &str) -> BTreeMap<String, String> {
     let mut entries: BTreeMap<String, String> = BTreeMap::new();
     let lines: Vec<&str> = corpus.lines().collect();
@@ -3322,15 +3341,24 @@ pub(crate) fn diff_original_assertions(
 
 /// Validates that `red_review` explicitly addressed and approved EVERY original assertion in
 /// `expected` item by item with a valid, relevant requirement/AC citation from `corpus`.
+///
+/// `repeated_reason`: the change is one Tamma's check refused and restored once already, and
+/// this is the reason it came back with. For an assertion of a test that reason names, a
+/// decision citing a criterion that reason cites (by an id the requirements have) is not judged
+/// again by the relevance heuristic that refused the change before; every other check stands.
 pub(crate) fn validate_assertion_decisions(
     expected: &[ChangedAssertion],
     decisions: &[AssertionDecision],
     corpus: &str,
+    repeated_reason: Option<&str>,
 ) -> std::result::Result<(), String> {
     if expected.is_empty() {
         return Ok(());
     }
     let corpus_entries = extract_requirement_entries(corpus);
+    let change_ids: BTreeSet<String> = repeated_reason
+        .map(|r| known_requirement_ids(r, &corpus_entries))
+        .unwrap_or_default();
     for item in expected {
         let Some(decision) = decisions
             .iter()
@@ -3352,6 +3380,16 @@ pub(crate) fn validate_assertion_decisions(
                 "Refused `red_review`: approval for `{}` (`{}` in `{}`) must include a non-empty `reason`.",
                 item.id, item.test, item.file
             ));
+        }
+        let same_criterion = repeated_reason.is_some_and(|r| {
+            r.to_ascii_lowercase()
+                .contains(&item.test.to_ascii_lowercase())
+                && known_requirement_ids(&decision.requirement, &corpus_entries)
+                    .iter()
+                    .any(|id| change_ids.contains(id))
+        });
+        if same_criterion {
+            continue;
         }
         let target = CitationTarget {
             label: &item.test,
@@ -3493,6 +3531,7 @@ fn validate_edits(
             altered_tests_needing_base_fail: Vec::new(),
             helper_or_shared_needs_base_fail: false,
             changed_assertions: Vec::new(),
+            repeated: restored_before,
         });
     }
 
@@ -3615,6 +3654,7 @@ fn validate_edits(
         altered_tests_needing_base_fail,
         helper_or_shared_needs_base_fail,
         changed_assertions,
+        repeated: restored_before,
     })
 }
 
@@ -4154,5 +4194,52 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
                 assert!(!why.contains("does not relate"), "the floor, not the citation: {why}");
             }
         }
+    }
+
+    /// The supervisor's narrow rule for `red_review`: for a change restored once and offered
+    /// again, a reviewer approving it with the criterion the change cites is not refused again by
+    /// the relevance heuristic; with another criterion, or an unknown one, the heuristic and the
+    /// other checks stand.
+    #[test]
+    fn red_review_judges_a_repeated_change_by_the_criterion_it_cites() {
+        let corpus = format!(
+            "{ROOMBOOK_AC5}AC-7: A booking on the night the clocks go back is checked in UTC.\nAC-9: Rooms list their opening hours.\n"
+        );
+        let reason = "AC-7 asks for the change to 'TEXT values are escaped' and to 'the feed has one event per booking, CRLF line ends and UTC times'.";
+        let edit = roombook_edit(&roombook_ics_edited());
+        let expected = validate_edits(&[edit], Some(reason), &corpus, true)
+            .expect("the repeated change goes to review")
+            .changed_assertions;
+        assert!(!expected.is_empty());
+        let decide = |requirement: &str| -> Vec<AssertionDecision> {
+            expected
+                .iter()
+                .map(|a| AssertionDecision {
+                    id: a.id.clone(),
+                    approved: true,
+                    requirement: requirement.into(),
+                    reason: "The requirement asks for it.".into(),
+                })
+                .collect()
+        };
+        // (1) The same criterion: accepted.
+        assert_eq!(
+            validate_assertion_decisions(&expected, &decide("AC-7"), &corpus, Some(reason)),
+            Ok(())
+        );
+        // Not a repeated change: the heuristic judges it, and refuses.
+        assert!(validate_assertion_decisions(&expected, &decide("AC-7"), &corpus, None).is_err());
+        // (2) Another criterion: the heuristic still applies.
+        let other = validate_assertion_decisions(&expected, &decide("AC-9"), &corpus, Some(reason));
+        assert!(other.is_err_and(|e| e.contains("does not relate")));
+        // An id the requirements do not have, a missing decision, a refused one: still refused.
+        assert!(
+            validate_assertion_decisions(&expected, &decide("AC-70"), &corpus, Some(reason))
+                .is_err()
+        );
+        assert!(validate_assertion_decisions(&expected, &[], &corpus, Some(reason)).is_err());
+        let mut no = decide("AC-7");
+        no[0].approved = false;
+        assert!(validate_assertion_decisions(&expected, &no, &corpus, Some(reason)).is_err());
     }
 }
