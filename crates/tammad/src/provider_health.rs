@@ -318,8 +318,9 @@ impl Tracker {
             }
             ProviderNotice::MovedOff { health, .. } => {
                 self.unposted.remove(&key);
-                self.unposted_notices
-                    .retain(|n| !(matches!(n, ProviderNotice::MovedOff { .. }) && key_of(n) == key));
+                self.unposted_notices.retain(|n| {
+                    !(matches!(n, ProviderNotice::MovedOff { .. }) && key_of(n) == key)
+                });
                 if let Some(issue) = health.issue {
                     self.announced
                         .insert(key.clone(), issue.as_str().to_owned());
@@ -964,7 +965,10 @@ mod tests {
         t.not_posted(&latest);
         t.record_posted(&latest, 2);
         assert!(t.take_unposted_notices().is_empty());
-        assert_eq!(t.announced.get("kimi-code").map(String::as_str), Some("sign_in"));
+        assert_eq!(
+            t.announced.get("kimi-code").map(String::as_str),
+            Some("sign_in")
+        );
     }
 
     #[test]
@@ -1441,19 +1445,23 @@ mod tests {
         }
         let first = json!({"instance_id": "claude-3", "model": "opus"});
         for (id, role) in [("chat", "orchestrator"), ("coding", "coder")] {
-            hub.set_chain(spec(json!({"chain": {"id": id, "scope": {"role": role}, "entries": [
-                first,
-                {"instance_id": "kimi-code", "model": ""},
-                {"instance_id": "claude", "model": "sonnet"},
-            ]}})))
+            hub.set_chain(spec(
+                json!({"chain": {"id": id, "scope": {"role": role}, "entries": [
+                    first,
+                    {"instance_id": "kimi-code", "model": ""},
+                    {"instance_id": "claude", "model": "sonnet"},
+                ]}}),
+            ))
             .unwrap();
         }
-        hub.set_chain(spec(json!({"chain": {"id": "desktop-reviewer", "scope": {"role": "reviewer"}, "entries": [
-            {"instance_id": "kimi-code", "model": ""},
-            {"instance_id": "claude", "model": "sonnet"},
-            {"instance_id": "claude-3", "model": "sonnet"},
-            first,
-        ]}})))
+        hub.set_chain(spec(
+            json!({"chain": {"id": "desktop-reviewer", "scope": {"role": "reviewer"}, "entries": [
+                {"instance_id": "kimi-code", "model": ""},
+                {"instance_id": "claude", "model": "sonnet"},
+                {"instance_id": "claude-3", "model": "sonnet"},
+                first,
+            ]}}),
+        ))
         .unwrap();
         factory
             .account("kimi-code")
@@ -1517,7 +1525,10 @@ mod tests {
         let text = n.text();
         assert!(text.contains("needs sign-in"), "{text}");
         assert!(text.contains("another ready account"), "{text}");
-        assert!(!text.contains("claude-3") && !text.contains("claude ("), "{text}");
+        assert!(
+            !text.contains("claude-3") && !text.contains("claude ("),
+            "{text}"
+        );
         let p = n.payload();
         assert!(!p.to_string().contains("claude-3"), "{p}");
         assert!(p.get("fallback").is_none() && p.get("to").is_none(), "{p}");
