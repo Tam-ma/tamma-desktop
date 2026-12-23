@@ -122,7 +122,28 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         routing.kind = Some(RouteKind::Unclear);
         routing.answer = None;
     }
+    // A form matched but a `when` fact of its action did not hold: the rules could not settle
+    // what the call does. The person answers, as for a script the rules cannot read; the model
+    // never maps it.
+    if routing.to == RouteTo::Judge && when_fact_failed(ask) {
+        routing.to = RouteTo::Person;
+        routing.rule = RouteRule::AlwaysAsk;
+        routing.kind = Some(RouteKind::AlwaysAsk);
+        routing.answer = None;
+    }
     routing
+}
+
+/// Whether a part of a shell call matched a form whose action's `when` facts did not hold
+/// ([`crate::matrix::command_map::WHEN_FACT_FAILED`]).
+fn when_fact_failed(ask: &Ask<'_>) -> bool {
+    ask.shell
+        && ask
+            .rules
+            .shape
+            .iter()
+            .flat_map(|s| s.parts.iter())
+            .any(|p| p.reason == crate::matrix::command_map::WHEN_FACT_FAILED)
 }
 
 /// [`route`], by the rules alone.

@@ -5512,6 +5512,25 @@ fn decide_outside_allowlist_call(
                     Some(tamma_decide::decision::ALWAYS_HUMAN),
                     OUT_OF_TIME_HOLD_TITLE,
                 )
+            } else if when_fact_unsettled(&classified) {
+                // A form matched but a `when` fact of its action did not hold: the rules could
+                // not settle what the call does, so it is not out of the step's bounds either.
+                // The person sees the command and answers; nothing refuses it here. A step
+                // scope refusal named the generic fallback, not the call, so it is set aside
+                // when the call is that one part.
+                if classified.action.parts.len() <= 1 {
+                    hard_refusal = None;
+                }
+                summary = Some(shell_card_summary_from_value(
+                    &canonical.input["command"],
+                    &winning.action_id,
+                    &classify_policy.commands,
+                ));
+                (
+                    winning.action_id,
+                    Some(tamma_decide::decision::ALWAYS_HUMAN),
+                    UNSETTLED_HOLD_TITLE,
+                )
             } else {
                 call_out_of_time = out_of_time;
                 hard_refusal = Some(held_refusal_message(
@@ -6728,6 +6747,23 @@ fn should_retry(
 /// shell commands are always refused as out of time on read-only steps. The other floors (a
 /// secret, a rule, the floor, a refused entry, a changed check) already make the refusal not
 /// time's. Both paths ask this.
+/// The title of a step's command held because the rules could not settle what it does.
+const UNSETTLED_HOLD_TITLE: &str = "Run this command? Tamma could not tell what it reaches.";
+
+/// Whether the rules matched a form for a part of the call but could not settle a `when` fact
+/// of its action ([`tamma_decide::matrix::command_map::WHEN_FACT_FAILED`]), and nothing in it
+/// is refused or reaches a secret: such a call is the person's, never a refusal as out of the
+/// step's bounds.
+fn when_fact_unsettled(decision: &tamma_decide::decision::DecisionRequest) -> bool {
+    decision
+        .action
+        .parts
+        .iter()
+        .any(|p| p.reason == tamma_decide::matrix::command_map::WHEN_FACT_FAILED)
+        && !decision.action.all_entries().any(|e| e.refused)
+        && !action_has_secret(&decision.action)
+}
+
 fn may_put_to_person(step_allows_writes: bool, request: &ApprovalRequest) -> bool {
     step_allows_writes || tamma_providers::driver::reads_files_only(request)
 }

@@ -21698,10 +21698,16 @@ fn infer_bash_facts(
                 if read.privileged { "true" } else { "false" },
             );
         }
+        // A privileged service reaches the host as a mount outside the run does: both make it
+        // `container.run.host` (95), never a generic `shell.run` from a failed `when`.
         if !facts.contains_key("mounts.outside_project") {
             facts.set(
                 "mounts.outside_project",
-                if read.outside { "true" } else { "false" },
+                if read.outside || read.privileged {
+                    "true"
+                } else {
+                    "false"
+                },
             );
         }
     }
@@ -25057,6 +25063,34 @@ mod tests {
         {
             let asks = level(files, command, false);
             assert!(asks > 75, "case {i}: {asks}");
+        }
+        // A compose file reading shows to reach the host is `container.run.host` (95), never
+        // the generic `shell.run` a failed `when` would leave.
+        for (i, text) in [
+            "services:\n  web:\n    image: x\n    privileged: true\n",
+            "services:\n  web:\n    image: x\n    volumes: [\"/:/host\"]\n",
+            "services: [web\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join("compose.yaml"), text).unwrap();
+            let ctx = MatchContext::for_run(tmp.path())
+                .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+                .with_sandbox_verified(true)
+                .with_log_fallbacks(false);
+            let call = ToolCall::Bash {
+                command: "docker compose up -d".into(),
+            };
+            let cls = classify_call_with_map(
+                shipped_matrix(),
+                &ctx,
+                &call,
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            );
+            assert_eq!(cls.action_id, "container.run.host", "case {i}");
         }
     }
 

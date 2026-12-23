@@ -313,6 +313,50 @@ mod tests {
         outside: false,
     };
 
+    /// The whole reading, from real folders, the same on every OS: a plain local file in the
+    /// folder is safe; no file, a remote engine, or a `.env` that steers compose is risky.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn up_in_reads_the_folder_and_the_engine_on_every_os() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let env = InheritedEnv::empty_known();
+        let in_run = |p: &str| !p.starts_with(['/', '~', '\\']) && !p.contains("..");
+        assert_eq!(
+            up_in(dir.path(), Some(home.path()), &env, in_run),
+            ComposeFacts::RISKY
+        );
+        std::fs::write(
+            dir.path().join("compose.yaml"),
+            "services:\n  web:\n    image: nginx\n    volumes:\n      - ./src:/app/src\n",
+        )
+        .unwrap();
+        assert_eq!(up_in(dir.path(), Some(home.path()), &env, in_run), SAFE);
+        assert_eq!(up_in(dir.path(), None, &env, in_run), ComposeFacts::RISKY);
+        std::fs::create_dir_all(home.path().join(".docker")).unwrap();
+        std::fs::write(
+            home.path().join(".docker").join("config.json"),
+            r#"{"currentContext":"default"}"#,
+        )
+        .unwrap();
+        assert_eq!(up_in(dir.path(), Some(home.path()), &env, in_run), SAFE);
+        std::fs::write(
+            home.path().join(".docker").join("config.json"),
+            r#"{"currentContext":"prod"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            up_in(dir.path(), Some(home.path()), &env, in_run),
+            ComposeFacts::RISKY
+        );
+        std::fs::remove_file(home.path().join(".docker").join("config.json")).unwrap();
+        std::fs::write(dir.path().join(".env"), "DOCKER_HOST=ssh://prod\n").unwrap();
+        assert_eq!(
+            up_in(dir.path(), Some(home.path()), &env, in_run),
+            ComposeFacts::RISKY
+        );
+    }
+
     #[test]
     fn a_plain_local_file_is_neither_privileged_nor_outside() {
         for text in [

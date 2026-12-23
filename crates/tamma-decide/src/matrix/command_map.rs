@@ -598,6 +598,11 @@ pub enum MapRejectionReason {
     Raised,
 }
 
+/// A part's reason when its form matched but a `when` fact of its action did not hold: the
+/// rules could not settle what the call does, so it asks the person (never the model, and
+/// never a refusal as out of a step's bounds).
+pub const WHEN_FACT_FAILED: &str = "map.when_fact_failed";
+
 impl MapRejectionReason {
     /// The snake_case name this reason serializes to.
     pub const fn as_str(self) -> &'static str {
