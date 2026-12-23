@@ -104,6 +104,11 @@ pub struct AnswerRound {
     /// again before the person is asked to approve it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unwritten: bool,
+    /// Who gave this round's answers and note when it was not the person (`orchestrator`, …):
+    /// then they are Tamma's assumptions, never the person's words. `None` is the person (on
+    /// the card, or a chat message of theirs the app recorded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 impl AnswerRound {
@@ -556,14 +561,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 findings.push_str("Rewrite the document with the change applied; keep everything the change does not touch.\n");
                 change_context(&mut findings);
             }
-            let delegated = left_to_tamma(&inp.asked, &inp.answers);
-            if !delegated.is_empty() {
-                findings.push_str(&format!(
-                    "The person left this to Tamma in their answers to {}: decide each, in line with the request, under assumptions, never under openPoints.\n",
-                    delegated.join(", ")
-                ));
-            }
-            findings.push_str("An openPoints entry that restates a question already asked is {\"point\": \"the point\", \"restates\": \"the question's id, for example r1q5\"}; any other entry is the point as a string. A point that the request's own words or the repository's data settle (a value in a data or config file, an existing rule in the code) is not open either: state it under assumptions and say where it comes from (for example: \"the request calls the London room a 24-hour desk\", \"data/rooms.json opens it 00:00–24:00\").\n");
+            findings.push_str("An openPoints entry that restates a question already asked is {\"point\": \"the point\", \"restates\": \"the question's id, for example r1q5\", \"description\": \"the point again\"}; any other entry is the point as a string.\n");
             if let Some(items) = inp.asked_items.brief() {
                 findings.push_str(&items);
                 findings.push('\n');
@@ -1004,47 +1002,6 @@ pub fn defers(assumption: &str) -> bool {
             .any(|w| matches!(w, "tbd" | "tbc"))
 }
 
-/// The questions of `asked` whose answer leaves them to Tamma ([`delegates`]), by id.
-pub fn left_to_tamma(asked: &[ReqQuestion], answers: &[AnswerRound]) -> Vec<String> {
-    asked
-        .iter()
-        .filter(|q| {
-            answers
-                .iter()
-                .flat_map(|r| &r.answers)
-                .any(|a| a.question_id == q.id && delegates(&a.answer))
-        })
-        .map(|q| q.id.clone())
-        .collect()
-}
-
-/// Whether the person's answer leaves the question to Tamma ("no preference", "use your
-/// judgment", "up to you") instead of answering it. Such a question is Tamma's to decide, as
-/// when the person skips the questions; an answer that only says they do not know yet is not.
-pub fn delegates(answer: &str) -> bool {
-    let a = answer.to_lowercase().replace('\u{2019}', "'");
-    const LEAVES_IT: &[&str] = &[
-        "no preference",
-        "use your judgment",
-        "use your judgement",
-        "your judgment",
-        "your judgement",
-        "your call",
-        "up to you",
-        "you decide",
-        "you choose",
-        "your choice",
-        "whatever you think",
-        "whichever you think",
-        "i don't mind",
-        "either is fine",
-        "either way is fine",
-        "doesn't matter to me",
-        "no strong opinion",
-    ];
-    LEAVES_IT.iter().any(|p| a.contains(p))
-}
-
 /// The heading of the points only the person can settle (see [`open_points`]).
 pub const OPEN_POINTS_HEADING: &str = "## Open points";
 
@@ -1438,13 +1395,28 @@ fn open_point_entries(v: &Value, asked: &[ReqQuestion]) -> (Vec<String>, Vec<(St
     let mut points = Vec::new();
     let mut links = Vec::new();
     for entry in v.as_array().into_iter().flatten() {
-        let Some(text) = entry
+        let named = entry
             .as_str()
             .or_else(|| entry["point"].as_str())
-            .or_else(|| entry["description"].as_str())
-            .map(|s| clip(s, 1000))
-            .filter(|s| !s.is_empty())
-        else {
+            .or_else(|| entry["description"].as_str());
+        // An object without `point` or `description` keeps any text it has as the point: an
+        // open point is never dropped for its shape.
+        let text = match named {
+            Some(text) => Some(text),
+            None => {
+                let keys: Vec<&str> = entry
+                    .as_object()
+                    .map(|o| o.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                tracing::warn!(?keys, "an openPoints entry names no point or description");
+                entry.as_object().and_then(|o| {
+                    o.iter()
+                        .filter(|(k, _)| k.as_str() != "restates")
+                        .find_map(|(_, v)| v.as_str().filter(|t| !t.trim().is_empty()))
+                })
+            }
+        };
+        let Some(text) = text.map(|s| clip(s, 1000)).filter(|s| !s.is_empty()) else {
             continue;
         };
         if let Some(id) = entry["restates"]
@@ -1498,32 +1470,46 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// Whether an answer leaves the choice to Tamma is the writer's judgment (the stored
+    /// prompt): the app never reads it from the words, so these stay the person's answers.
     #[test]
-    fn an_answer_that_leaves_the_question_to_tamma_is_marked_for_the_writer() {
-        assert!(delegates(
-            "No preference; the ticket doesn't specify that. Use your judgment and keep to the original request."
-        ));
-        assert!(delegates("Up to you."));
-        assert!(!delegates("I don't know yet."));
-        assert!(!delegates("Admins only, CSV"));
-        let asked = vec![ReqQuestion {
-            id: "r1q5".into(),
-            text: "What happens to a moved meeting later?".into(),
-            options: vec![],
-        }];
+    fn the_persons_answers_reach_the_writer_as_their_words() {
+        let asked: Vec<ReqQuestion> = ["r1q1", "r1q2", "r1q3"]
+            .iter()
+            .map(|id| ReqQuestion {
+                id: (*id).into(),
+                text: format!("Question {id}?"),
+                options: vec![],
+            })
+            .collect();
+        let words = [
+            "It's not your call, ask legal",
+            "not up to you",
+            "No preference on format, but it must be UTC",
+        ];
         let answers = vec![AnswerRound {
             round: 1,
-            answers: vec![Answer {
-                question_id: "r1q5".into(),
-                answer: "No preference.".into(),
-            }],
+            answers: asked
+                .iter()
+                .zip(words)
+                .map(|(q, w)| Answer {
+                    question_id: q.id.clone(),
+                    answer: w.into(),
+                })
+                .collect(),
             ..AnswerRound::default()
         }];
-        assert_eq!(left_to_tamma(&asked, &answers), ["r1q5"]);
+        let qa = qa_text(&asked, &answers);
+        for w in words {
+            assert!(qa.contains(&format!("Answer: {w}")), "{qa}");
+        }
+        let mut inp = inputs();
+        inp.asked = asked;
+        inp.answers = answers;
+        let write = prompt(policy::WRITE, None, &inp);
+        assert!(!write.contains("left this to Tamma"), "{write}");
     }
 
-    /// 0.1.70 reads an openPoints object by its `description`, so the stored prompt gives the
-    /// point text there too: `point` wins, `description` is the fallback, and `restates` holds.
     #[test]
     fn an_open_point_object_with_a_description_keeps_its_point_and_link() {
         let asked = vec![ReqQuestion {
@@ -1535,7 +1521,9 @@ mod tests {
             &json!([
                 {"point": "Does a moved occurrence shift too?", "restates": "r1q5",
                  "description": "Does a moved occurrence shift too?"},
-                {"description": "Does it stay where it was moved?", "restates": "r1q5"}
+                {"description": "Does it stay where it was moved?", "restates": "r1q5"},
+                {"question": "Which calendar client?", "restates": "r1q5"},
+                {"restates": "r1q5"}
             ]),
             &asked,
         );
@@ -1543,7 +1531,8 @@ mod tests {
             points,
             [
                 "Does a moved occurrence shift too?",
-                "Does it stay where it was moved?"
+                "Does it stay where it was moved?",
+                "Which calendar client?"
             ]
         );
         assert_eq!(
@@ -1556,7 +1545,8 @@ mod tests {
                 (
                     "Does it stay where it was moved?".to_owned(),
                     "r1q5".to_owned()
-                )
+                ),
+                ("Which calendar client?".to_owned(), "r1q5".to_owned())
             ]
         );
     }

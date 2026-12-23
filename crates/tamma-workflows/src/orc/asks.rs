@@ -157,8 +157,9 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
         );
     }
     text.push_str(&format!(
-        "\nAnswer it yourself with workflow.answer (workflow_id {wf_id}, choice one of [{options}], and answers [{{question_id, answer}}] or note with your guidance) whenever the request, the run's documents or your own knowledge settle it; the run goes on at once. When answering any detail the person did not specify, never invent extra blocking or rejection rules that narrow an explicit rule or rejection list in the original request. Only when a decision is genuinely the person's (a product choice only they can make), ask them in chat with chat.ask (passing structured questions and suggested options) and pass their answer on with workflow.answer, or give them the card with workflow.ask_person (workflow_id {wf_id}). Never tell the person to answer a card for you.",
+        "\nAnswer it yourself with workflow.answer (workflow_id {wf_id}, choice one of [{options}], and answers [{{question_id, answer}}] or note with your guidance) whenever the request, the run's documents or your own knowledge settle it; the run goes on at once. When answering any detail the person did not specify, never invent extra blocking or rejection rules that narrow an explicit rule or rejection list in the original request. Only when a decision is genuinely the person's (a product choice only they can make), ask them in chat with chat.ask (passing structured questions and suggested options, and workflow_id {wf_id} and wait_id {wait_id} so their reply can answer it) and pass their answer on with workflow.answer (person_message_id), or give them the card with workflow.ask_person (workflow_id {wf_id}). Never tell the person to answer a card for you.",
         wf_id = wf.workflow_id,
+        wait_id = ask.wait_id,
         options = ask.options.join(", ")
     ));
     let draft_document = ask
@@ -210,46 +211,46 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
     Ok(message_id)
 }
 
-/// A held ask the Orchestrator put to the person with `chat.ask` is shown to them by its
-/// latest question after the wake-up: their reply after it answers the ask, and the
-/// Orchestrator passes it on with `workflow.answer` (`person_message_id`) instead of giving
-/// them the card as well. An approval is bound to the document as it was when asked.
-fn shown_in_chat(tx: &Connection, held: &Value) -> Result<()> {
-    let (Some(kind), Some(id), Some(wait_id), Some(project), Some(wake)) = (
-        held["kind"].as_str(),
-        held["id"].as_str(),
-        held["wait_id"].as_str(),
-        held["project_id"].as_str(),
-        held["message_id"].as_str(),
-    ) else {
-        return Ok(());
-    };
-    let asked: Option<String> = tx
-        .query_row(
-            "SELECT message_id FROM orc_messages
-             WHERE project_id = ?1 AND channel = 'chat' AND direction = 'outbound'
-               AND kind = 'orc' AND json_extract(body, '$.asks') = 1
-               AND seq > (SELECT seq FROM orc_messages WHERE message_id = ?2)
-             ORDER BY seq DESC LIMIT 1",
-            params![project, wake],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(asked) = asked else { return Ok(()) };
-    let document_sha256 = if kind == REQUIREMENTS {
-        crate::requirements::driver::document_sha256(tx, id)?
-    } else {
-        None
-    };
-    record_wait_shown(
-        tx,
-        kind,
-        id,
-        wait_id,
-        project,
-        &asked,
-        document_sha256.as_deref(),
-    )
+/// `chat.ask` naming a held wait (`workflow_id` and `wait_id`, checked with [`is_held_wait`]
+/// in the same transaction) puts that wait to the person: it is recorded as shown by the
+/// question `asked_message_id`, with the document as it is now for an approval, so the
+/// person's reply after it can be passed on with `workflow.answer`.
+pub(crate) fn shown_by_ask(
+    tx: &Connection,
+    workflow_id: &str,
+    wait_id: &str,
+    asked_message_id: &str,
+) -> Result<()> {
+    for (_, held) in held_where(tx, "workflow_id", workflow_id)?
+        .into_iter()
+        .filter(|(_, e)| e["wait_id"].as_str() == Some(wait_id))
+    {
+        let kind = held["kind"].as_str().unwrap_or_default();
+        let id = held["id"].as_str().unwrap_or_default();
+        let project = held["project_id"].as_str().unwrap_or_default();
+        let document_sha256 = if kind == REQUIREMENTS {
+            crate::requirements::driver::document_sha256(tx, id)?
+        } else {
+            None
+        };
+        record_wait_shown(
+            tx,
+            kind,
+            id,
+            wait_id,
+            project,
+            asked_message_id,
+            document_sha256.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether run `workflow_id` holds its wait `wait_id` for the Orchestrator ([`shown_by_ask`]).
+pub(crate) fn is_held_wait(tx: &Connection, workflow_id: &str, wait_id: &str) -> Result<bool> {
+    Ok(held_where(tx, "workflow_id", workflow_id)?
+        .iter()
+        .any(|(_, e)| e["wait_id"].as_str() == Some(wait_id)))
 }
 
 /// Whether the wait `wait_id` of `(kind, id)` is held for the Orchestrator.
@@ -543,9 +544,14 @@ fn is_pure_courtesy_or_greeting(norm: &str) -> bool {
     NON_ANSWERS.contains(&norm)
 }
 
-/// Exact allowlisted approval phrases plus unambiguous leading approval clauses followed by
-/// open-point answers (e.g. `"Approve with both choices: …"` or `"Approve: use UTC"`).
-/// Still fails closed on negations, competing proposals, questions, and cross-action phrasing.
+/// Why a chat reply that is not an exact approval did not approve the requirements, and what
+/// the Orchestrator does with it in the same turn (never asking the questions again).
+const NOT_AN_EXACT_APPROVAL: &str = "That chat message is not an exact approval, so it did not approve the requirements. Do not ask the questions again. In one line, tell the person what you understood from it, then: if they agreed, give them the approval card with workflow.ask_person (one click confirms); if they asked for a change (\"yes, but …\"), pass it on with workflow.answer, choice change, their words as note and the same person_message_id; if they said no or not yet, approve nothing and tell them the requirements wait for them.";
+
+/// Only an exact, whole-message approval phrase approves requirements from chat. Anything
+/// more ("Approve: no", "Approve - not yet", "Approve with …", "موافق: لا تعتمد") is not an
+/// approval as-is: the Orchestrator asks again or gives the person the card, and open points
+/// are answered on the open-points card.
 fn matches_requirements_approve(norm: &str) -> bool {
     const EXACT: &[&str] = &[
         "approve",
@@ -581,110 +587,7 @@ fn matches_requirements_approve(norm: &str) -> bool {
         "أوافق",
         "اعتمد",
     ];
-    if EXACT.contains(&norm) {
-        return true;
-    }
-    const DISQUALIFIERS: &[&str] = &[
-        "don't approve",
-        "dont approve",
-        "do not approve",
-        "not approve",
-        "never approve",
-        "not these",
-        "not this",
-        "not the requirements",
-        "not the plan",
-        "don't accept",
-        "dont accept",
-        "do not accept",
-        "other proposal",
-        "different proposal",
-        "wrong proposal",
-        "other plan",
-        "different plan",
-        "wrong plan",
-        "another plan",
-        "another proposal",
-        "other requirements",
-        "different requirements",
-        "previous plan",
-        "previous draft",
-        "earlier plan",
-        "earlier draft",
-        "old plan",
-        "old draft",
-        "other draft",
-        "other version",
-        "file it",
-        "stop the run",
-        "stop this run",
-        "hold off",
-    ];
-    if DISQUALIFIERS.iter().any(|d| norm.contains(d)) {
-        return false;
-    }
-    const CLAUSE_PREFIXES: &[&str] = &[
-        "approve with ",
-        "approved with ",
-        "i approve with ",
-        "yes, approve with ",
-        "yes approve with ",
-        "approve:",
-        "approved:",
-        "i approve:",
-        "yes, approve:",
-        "yes approve:",
-        "approve —",
-        "approve –",
-        "approve -",
-        "approved —",
-        "approved –",
-        "approved -",
-        "yes, approve —",
-        "yes, approve –",
-        "yes, approve -",
-        "approve;",
-        "approved;",
-        "approve. ",
-        "approved. ",
-        "approve these requirements:",
-        "approve the requirements:",
-        "yes, approve these requirements:",
-        "yes, approve the requirements:",
-        "موافق:",
-        "أوافق:",
-        "اعتمد:",
-    ];
-    const BLOCKED_SUFFIX_WORDS: &[&str] = &[
-        "instead", "wait", "waiting", "hold", "holding", "however", "except", "unless", "but",
-        "pr", "pull", "issue", "issues", "ticket", "tickets", "file", "filing", "filed",
-    ];
-    const BLOCKED_SUFFIX_PREFIXES: &[&str] = &[
-        "merg", "deploy", "publish", "push", "rotat", "releas", "rollback", "abort", "cancel",
-        "reject", "skip", "reservat", "delet",
-    ];
-    CLAUSE_PREFIXES.iter().any(|p| {
-        norm.strip_prefix(p).is_some_and(|rest| {
-            let rest = rest.trim();
-            if rest.is_empty()
-                || rest.starts_with("the other ")
-                || rest.starts_with("other ")
-                || rest.starts_with("another ")
-            {
-                return false;
-            }
-            let words: Vec<&str> = rest
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| !w.is_empty())
-                .collect();
-            !words.iter().any(|w| {
-                BLOCKED_SUFFIX_WORDS.contains(w)
-                    || BLOCKED_SUFFIX_PREFIXES
-                        .iter()
-                        .any(|pref| w.starts_with(pref))
-            })
-        })
-    })
+    EXACT.contains(&norm)
 }
 
 /// Strict, action-specific intent check on a person's chat message. Rejects unrelated remarks
@@ -948,6 +851,9 @@ pub(crate) fn verify_and_consume_person_reply(
         }
     }
     if !matches_person_reply_intent(person_text, intent) {
+        if intent == PersonReplyIntent::RequirementsApprove {
+            return Err(WorkflowError::invalid(NOT_AN_EXACT_APPROVAL));
+        }
         return Err(WorkflowError::invalid(
             "That chat message does not clearly authorize or answer this decision. Ask the person again instead of citing an unrelated, negative, or ambiguous message.",
         ));
@@ -1283,7 +1189,6 @@ impl Workflows {
                     let already = e["awaiting_chat"] == true;
                     e["awaiting_chat"] = json!(true);
                     crate::inputs::keep(tx, SCOPE, &k, &e)?;
-                    shown_in_chat(tx, &e)?;
                     if !already {
                         crate::engine::set_stage_waiting_on_person(
                             tx,
@@ -1633,8 +1538,9 @@ mod resume_tests {
         assert!(!refused(json!({"code": not_done})));
     }
 
-    /// "Approve as described" (the option the Orchestrator offers in chat) approves only as
-    /// the whole message: a negation, a question or a change never reads as approval as-is.
+    /// Only an exact whole-message phrase approves ("Approve as described", the option the
+    /// Orchestrator offers in chat, or bare "موافق"): a negation, a question, a change or any
+    /// clause after the phrase never reads as approval as-is.
     #[test]
     fn approve_as_written_approves_only_as_the_whole_message() {
         let approves =
@@ -1653,6 +1559,22 @@ mod resume_tests {
             "approve but change X",
             "approve as written but change the time zone",
             "1. Approve as described\n2. Use UTC",
+            // An approval phrase with any clause after it.
+            "Approve: no",
+            "Approve - not yet",
+            "approve. not really",
+            "Approve with both choices: use UTC",
+            "Approve: use the original series order",
+            "موافق: لا تعتمد",
+            "موافق، بس غيّر الاسم",
+            "اعتمد: لا",
+            // Natural yes, no, and yes-but: none approves by itself.
+            "yes, looks good, go ahead",
+            "تمام، كمّل",
+            "no, not yet",
+            "لا، مش الآن",
+            "yes but rename the file",
+            "تمام بس غيّر الاسم",
         ] {
             assert!(!approves(no), "{no}");
         }

@@ -1164,7 +1164,7 @@ const JEV_DECIDE: &str = "jev.decide";
 /// Tamma asks the person a question in chat. The question is stored with `asks: true`, so the
 /// person's next chat message goes back to Tamma even while a requirements run is open.
 const CHAT_ASK: &str = "chat.ask";
-const CHAT_ASK_DESCRIPTION: &str = "Ask the person something you need answered before you go on: a confirmation, a choice, or a fact only they know. Args: question (readable Markdown, as the person should read it; use short headings or bullets when asking more than one point); optional options (array of 2-6 concise suggested answer strings for a single question); optional questions (array of {id?, text, options?} when asking multiple structured questions, each with 2-6 concise suggested answers). Always provide realistic suggested answers whenever choices exist—the person also gets an open-text box. Tamma renders this as an interactive question card in chat, so don't repeat it in your reply. The person's next chat message comes back to you as the answer.";
+const CHAT_ASK_DESCRIPTION: &str = "Ask the person something you need answered before you go on: a confirmation, a choice, or a fact only they know. Args: question (readable Markdown, as the person should read it; use short headings or bullets when asking more than one point); optional options (array of 2-6 concise suggested answer strings for a single question); optional questions (array of {id?, text, options?} when asking multiple structured questions, each with 2-6 concise suggested answers). Always provide realistic suggested answers whenever choices exist—the person also gets an open-text box. Tamma renders this as an interactive question card in chat, so don't repeat it in your reply. The person's next chat message comes back to you as the answer. When the question is one a run holds for you (a run.asks wake-up), also pass its workflow_id and wait_id: only then can their reply be passed on to that run with workflow.answer (person_message_id).";
 /// Longest question `chat.ask` posts (characters).
 const MAX_QUESTION_CHARS: usize = 2_000;
 /// Maximum suggested options on a `chat.ask` card or structured question.
@@ -2858,6 +2858,18 @@ impl Workflows {
                 json!({"tool": CHAT_ASK, "status": "failed", "reason": "chat.ask needs a question."}),
             );
         }
+        // A held wait the question puts to the person, named by its run and wait.
+        let wait = match (
+            call.args["workflow_id"].as_str().map(str::trim),
+            call.args["wait_id"].as_str().map(str::trim),
+        ) {
+            (None, None) => None,
+            (Some(w), Some(i)) if !w.is_empty() && !i.is_empty() => Some((w, i)),
+            _ => {
+                return Ok(json!({"tool": CHAT_ASK, "status": "failed",
+                    "reason": "Name both workflow_id and wait_id of the question a run holds for you, or neither."}))
+            }
+        };
         let mut body = json!({"text": question, "asks": true});
         let mut payload = json!({
             "projectId": project,
@@ -2876,6 +2888,11 @@ impl Workflows {
             payload["questions"] = json!(questions);
         }
         let id = self.tx(|tx| {
+            if let Some((workflow_id, wait_id)) = wait {
+                if !asks::is_held_wait(tx, workflow_id, wait_id)? {
+                    return Ok(None);
+                }
+            }
             let id = record_message(
                 tx,
                 &OrcMessage {
@@ -2894,8 +2911,15 @@ impl Workflows {
                 .tag("projectId", project)
                 .tag("orcId", orc_id)
                 .emit(tx)?;
-            Ok(id)
+            if let Some((workflow_id, wait_id)) = wait {
+                asks::shown_by_ask(tx, workflow_id, wait_id, &id)?;
+            }
+            Ok(Some(id))
         })?;
+        let Some(id) = id else {
+            return Ok(json!({"tool": CHAT_ASK, "status": "failed",
+                "reason": "No run holds that question for you (workflow_id and wait_id). Ask without them, or name the wait from the wake-up."}));
+        };
         Ok(
             json!({"tool": CHAT_ASK, "status": "completed", "result": {"asked": true, "message_id": id}}),
         )

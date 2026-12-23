@@ -7609,14 +7609,12 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
 
 /// Reproduces v0.1.69 Astra/Opus Roombook turns 9–13:
 /// 1. When `WRITE` produces requirements with two `## Open points`, the person-only `APPROVE` wait
-///    goes straight to the person (never `held_for: "orchestrator"`), so the Orchestrator cannot
-///    trigger `ORC.TOOL.FAILED` ("This question has not been shown to the person in main chat yet")
-///    or ask the same points in chat before releasing the card.
-/// 2. When the person replies in chat with substantive approval wording settling the two points
-///    (`"Approve with both choices: use original series order and UID/revision preservation is sufficient"`),
-///    the approval records them as settled and `open_points` NEVER opens a duplicate card.
-/// 3. Meanwhile, bare approval wording (`"Yes, approve these requirements"`) does NOT falsely
-///    settle unanswered open points, so the `open_points` card still asks them once.
+///    goes straight to the person (never `held_for: "orchestrator"`).
+/// 2. Only an exact approval phrase approves from chat (#1109 changed #1073 here): an approval
+///    with answers or any clause after it is refused, and the open points are answered once, on
+///    the open-points card, and never asked again.
+/// 3. Bare approval wording (`"Yes, approve these requirements"`) approves but does NOT settle
+///    unanswered open points, so the `open_points` card still asks them once.
 #[test]
 fn roombook_open_points_settled_on_approval_are_never_asked_again() {
     let roombook_doc = || {
@@ -7635,7 +7633,53 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
         })
     };
 
-    // Case 1: Substantive chat approval settles the open points -> ZERO duplicate open_points card.
+    // Case 1 (strict approvals, a #1073 behaviour change): an approval with answers or any
+    // clause after it ("Approve with both choices: …", "Approve: …") is not an approval as-is.
+    // Passing it on is refused, the Orchestrator is told not to ask again, and the run waits.
+    for phrase in [
+        "Approve with both choices: use original series order, and preserving event identity and revision is sufficient.",
+        "Approve: use the original series order for already moved occurrences.",
+        "Approve: use original series order. Leave the calendar client undecided.",
+        "Approve: leave the export format undecided for now.",
+    ] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        set_dial(&wf, 75);
+        wf.set_waker(Arc::new(|_, _| {}));
+        model.push("write", roombook_doc());
+        let (work, run) = start(&wf, "Let users move a room booking or recurring series");
+        let at_approve = get(&wf, &run);
+        assert!(at_approve["held_for"].is_null(), "{at_approve}");
+        assert_eq!(at_approve["waiting_for_you"], true, "{at_approve}");
+        tamma_says(&h, "I will record your approval.", vec![]);
+        let reply_id = person_says(&wf, phrase)["message_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        tamma_says(
+            &h,
+            "",
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({"workflow_id": work, "choice": "approve", "person_message_id": reply_id}),
+            }],
+        );
+        tamma_says(&h, "It waits for your click on the card.", vec![]);
+        let res = person_says(&wf, "Thanks");
+        assert_eq!(res["tool_results"][0]["status"], "failed", "{phrase}: {res}");
+        assert!(
+            res["tool_results"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("not an exact approval"),
+            "{phrase}: {res}"
+        );
+        assert_eq!(get(&wf, &run)["status"], "active", "{phrase}");
+    }
+
+    // The person approves on the card: the open points are asked once, on the open-points
+    // card; answered there, they are settled and never asked again.
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
@@ -7643,45 +7687,37 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
     wf.set_waker(Arc::new(|_, _| {}));
     model.push("write", roombook_doc());
     let (work, run) = start(&wf, "Let users move a room booking or recurring series");
-
-    let at_approve = get(&wf, &run);
-    assert_eq!(at_approve["stage"], "approve", "{at_approve}");
-    assert!(
-        at_approve["held_for"].is_null(),
-        "person-only approve with open points must NOT be held for orchestrator: {at_approve}"
-    );
-    assert_eq!(at_approve["waiting_for_you"], true, "{at_approve}");
-
-    tamma_says(&h, "I will record your approval.", vec![]);
-    let person_reply = person_says(
-        &wf,
-        "Approve with both choices: use original series order, and preserving event identity and revision is sufficient.",
-    );
-    let reply_id = person_reply["message_id"].as_str().unwrap().to_owned();
-    tamma_says(
-        &h,
-        "Recording approval with your answers.",
-        vec![ToolCall {
-            tool: "workflow.answer".into(),
-            args: json!({
-                "workflow_id": work,
-                "choice": "approve",
-                "person_message_id": reply_id
-            }),
-        }],
-    );
-    tamma_says(&h, "Approved and planning started.", vec![]);
-    let recorded = person_says(&wf, "Thanks");
-    assert_eq!(
-        recorded["tool_results"][0]["status"], "completed",
-        "{recorded}"
-    );
+    respond(&wf, &run, "approve");
     assert_eq!(get(&wf, &run)["status"], "completed");
+    wf.drive(&work).unwrap();
+    let task = open_points_task(&wf, &work);
     assert_eq!(
-        open_points_task(&wf, &work),
-        Value::Null,
-        "settled open points must NOT open a duplicate 'Open points in the requirements' card"
+        task["subject"]["questions"].as_array().unwrap().len(),
+        2,
+        "{task}"
     );
+    wf.task_respond(
+        json!({
+            "task_id": task["task_id"],
+            "expected_revision": task["revision"],
+            "command_id": "roombook-open-points",
+            "response": "accept",
+            "answers": [
+                {"questionId": "op-1", "answer": "Use the original series order."},
+                {"questionId": "op-2", "answer": "Preserving the identity and revision is enough."},
+            ],
+        }),
+        "local:test",
+    )
+    .unwrap();
+    wf.drive(&work).unwrap();
+    wf.drive(&work).unwrap();
+    let opened = h
+        .events_of("TASK.GATE.OPENED")
+        .iter()
+        .filter(|e| e["title"] == "Open points in the requirements")
+        .count();
+    assert_eq!(opened, 1, "settled open points are never asked again");
 
     // Case 2: Bare approval phrasing (including "Yes, approve these requirements", "Agreed",
     // "Looks good to me", and bare Arabic "موافق") MUST NOT settle unanswered open points even
@@ -7734,163 +7770,6 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
             task["subject"]["questions"].as_array().unwrap().len(),
             2,
             "both unanswered points must remain open for bare phrase {bare_phrase:?}: {task}"
-        );
-    }
-
-    // Case 3: Partial answer addressing ONLY question #1 settles question #1 while keeping
-    // unanswered question #2 open on the `open_points` card.
-    let h3 = Harness::new();
-    let model3 = Model::new();
-    let wf3 = open(&h3, &model3, None, 3);
-    set_dial(&wf3, 75);
-    wf3.set_waker(Arc::new(|_, _| {}));
-    model3.push("write", roombook_doc());
-    let (work3, _run3) = start(&wf3, "Let users move a room booking or recurring series");
-    tamma_says(&h3, "Recording approval.", vec![]);
-    let partial_id = person_says(
-        &wf3,
-        "Approve: use the original series order for already moved occurrences.",
-    )["message_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    tamma_says(
-        &h3,
-        "Approving with partial answer.",
-        vec![ToolCall {
-            tool: "workflow.answer".into(),
-            args: json!({
-                "workflow_id": work3,
-                "choice": "approve",
-                "person_message_id": partial_id
-            }),
-        }],
-    );
-    tamma_says(&h3, "Approved.", vec![]);
-    let partial_res = person_says(&wf3, "Ok");
-    assert_eq!(
-        partial_res["tool_results"][0]["status"], "completed",
-        "{partial_res}"
-    );
-    let partial_task = open_points_task(&wf3, &work3);
-    assert_eq!(partial_task["title"], "Open points in the requirements");
-    let remaining = partial_task["subject"]["questions"].as_array().unwrap();
-    assert_eq!(
-        remaining.len(),
-        1,
-        "only the unanswered second open point should remain open: {partial_task}"
-    );
-    assert!(
-        remaining[0]["question"]
-            .as_str()
-            .unwrap()
-            .contains("calendar client"),
-        "expected unanswered calendar-client point to remain open: {remaining:?}"
-    );
-
-    // Case 4: Explicitly deferred second point ("Leave the calendar client undecided.") MUST NOT
-    // settle question #2 even though it names "calendar client".
-    let h4 = Harness::new();
-    let model4 = Model::new();
-    let wf4 = open(&h4, &model4, None, 3);
-    set_dial(&wf4, 75);
-    wf4.set_waker(Arc::new(|_, _| {}));
-    model4.push("write", roombook_doc());
-    let (work4, _run4) = start(&wf4, "Let users move a room booking or recurring series");
-    tamma_says(&h4, "Recording approval.", vec![]);
-    let deferred_id = person_says(
-        &wf4,
-        "Approve: use original series order. Leave the calendar client undecided.",
-    )["message_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    tamma_says(
-        &h4,
-        "Approving with partial answer and deferral.",
-        vec![ToolCall {
-            tool: "workflow.answer".into(),
-            args: json!({
-                "workflow_id": work4,
-                "choice": "approve",
-                "person_message_id": deferred_id
-            }),
-        }],
-    );
-    tamma_says(&h4, "Approved.", vec![]);
-    let deferred_res = person_says(&wf4, "Ok");
-    assert_eq!(
-        deferred_res["tool_results"][0]["status"], "completed",
-        "{deferred_res}"
-    );
-    let deferred_task = open_points_task(&wf4, &work4);
-    assert_eq!(deferred_task["title"], "Open points in the requirements");
-    let remaining4 = deferred_task["subject"]["questions"].as_array().unwrap();
-    assert_eq!(
-        remaining4.len(),
-        1,
-        "explicitly deferred calendar-client point must stay open: {deferred_task}"
-    );
-    assert!(
-        remaining4[0]["question"]
-            .as_str()
-            .unwrap()
-            .contains("calendar client"),
-        "expected deferred calendar-client point to remain open: {remaining4:?}"
-    );
-
-    // Case 5: Single open point with explicit deferral ("leave the export format undecided" or
-    // "keep the export format open") MUST stay open rather than taking the single-point shortcut.
-    for defer_phrase in [
-        "Approve: leave the export format undecided for now.",
-        "Approve: keep the export format open.",
-    ] {
-        let h5 = Harness::new();
-        let model5 = Model::new();
-        let wf5 = open(&h5, &model5, None, 3);
-        set_dial(&wf5, 75);
-        wf5.set_waker(Arc::new(|_, _| {}));
-        model5.push(
-            "write",
-            json!({
-                "issueId": "local",
-                "summary": "Export report.",
-                "criteria": [
-                    {"id": "AC-1", "form": "checklist", "statement": "Exports report.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}
-                ],
-                "outOfScope": [],
-                "assumptions": [],
-                "openPoints": ["Which export format should be used?"]
-            }),
-        );
-        let (work5, _run5) = start(&wf5, "Export the monthly report");
-        tamma_says(&h5, "Recording approval.", vec![]);
-        let single_defer_id = person_says(&wf5, defer_phrase)["message_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        tamma_says(
-            &h5,
-            "Approving with deferred single point.",
-            vec![ToolCall {
-                tool: "workflow.answer".into(),
-                args: json!({
-                    "workflow_id": work5,
-                    "choice": "approve",
-                    "person_message_id": single_defer_id
-                }),
-            }],
-        );
-        tamma_says(&h5, "Approved.", vec![]);
-        let single_defer_res = person_says(&wf5, "Ok");
-        assert_eq!(
-            single_defer_res["tool_results"][0]["status"], "completed",
-            "{defer_phrase}: {single_defer_res}"
-        );
-        let single_task = open_points_task(&wf5, &work5);
-        assert_eq!(
-            single_task["title"], "Open points in the requirements",
-            "deferred single open point ({defer_phrase:?}) must stay open: {single_task}"
         );
     }
 }
@@ -7957,65 +7836,275 @@ fn a_requirements_step_reads_the_results_of_the_earlier_stages_it_names() {
     );
 }
 
+/// A held approval, its wake-up and the wait it holds: (work, run, wake message, wait id).
+fn held_approval_wake(
+    h: &Harness,
+    model: &Arc<Model>,
+    wf: &Workflows,
+) -> (String, String, String, String) {
+    set_dial(wf, 50);
+    let (work, run) = held_approval(h, model, wf, &[]);
+    let (wake, body) = ask_wakes(h).remove(0);
+    let wait = body["ask"]["wait_id"].as_str().unwrap().to_owned();
+    assert_eq!(get(wf, &run)["wait"]["wait_id"], wait.as_str());
+    (work, run, wake, wait)
+}
+
+/// The Orchestrator's question in the wake-up turn; `wait` names the held wait it puts to the
+/// person, or `None` for a question about something else.
+fn orc_asks_in_wake(
+    h: &Harness,
+    wf: &Workflows,
+    wake: &str,
+    work: &str,
+    wait: Option<&str>,
+    text: &str,
+) {
+    let mut args = json!({"questions": [{"id": "q", "text": text,
+        "options": ["Approve as described", "I want changes (I'll explain)"]}]});
+    if let Some(wait) = wait {
+        args["workflow_id"] = json!(work);
+        args["wait_id"] = json!(wait);
+    }
+    tamma_says(
+        h,
+        "",
+        vec![ToolCall {
+            tool: "chat.ask".into(),
+            args,
+        }],
+    );
+    wf.orc_wake("proj", wake).unwrap();
+}
+
+/// The person's reply, in a turn where the Orchestrator passes it on with `choice`.
+fn person_reply_passed_on(
+    h: &Harness,
+    wf: &Workflows,
+    work: &str,
+    choice: &str,
+    reply: &str,
+) -> Value {
+    tamma_says(
+        h,
+        "",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": choice, "note": reply,
+                "person_message_id": tamma_workflows::ports::TURN_MESSAGE_ID}),
+        }],
+    );
+    tamma_says(h, "Done.", vec![]);
+    let out = person_says(wf, reply);
+    out["tool_results"][0].clone()
+}
+
 /// Bench run s1 (orch-claude-opus-5) at 13:24:41: the Orchestrator asked about a held approval
 /// with `chat.ask`, the person replied "Approve as described" (one of the options it offered),
 /// and passing that reply on failed with "This question has not been shown to the person in
-/// main chat yet". A `chat.ask` for a held wait shows that wait to the person, so their reply
-/// after it answers it, and the approval is asked once.
+/// main chat yet". A `chat.ask` that names the held wait shows that wait to the person, so
+/// their exact approval after it answers it, and the approval is asked once.
 #[test]
 fn a_held_approval_asked_in_chat_takes_the_persons_reply() {
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
-    // Below the approval's level (55): the approval is the person's; the clean draft is held
-    // for the Orchestrator first.
-    set_dial(&wf, 50);
-    let (work, run) = held_approval(&h, &model, &wf, &[]);
-    let wakes = ask_wakes(&h);
-    let (wake, _) = &wakes[0];
-    tamma_says(
+    let (work, run, wake, wait) = held_approval_wake(&h, &model, &wf);
+    orc_asks_in_wake(
         &h,
-        "",
-        vec![ToolCall {
-            tool: "chat.ask".into(),
-            args: json!({"questions": [{"id": "approve",
-                "text": "Approve the requirements for the invoice export?",
-                "options": ["Approve as described", "I want changes (I'll explain)"]}]}),
-        }],
+        &wf,
+        &wake,
+        &work,
+        Some(&wait),
+        "Approve the requirements for the invoice export?",
     );
-    wf.orc_wake("proj", wake).unwrap();
     assert_eq!(get(&wf, &run)["waiting_for_you"], false);
+    let result = person_reply_passed_on(&h, &wf, &work, "approve", "Approve as described");
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
+    assert_eq!(answered[0]["answeredBy"], "person", "{answered:?}");
+}
 
-    // The turn for their reply passes it on, naming the reply.
+/// The shown record is the named wait's and its document's: a question about something else, a
+/// reply written before the question, or a document changed after it never approves.
+#[test]
+fn a_chat_reply_approves_only_the_wait_and_document_it_was_asked_about() {
+    // A question about something else: "yes, go ahead" answers it, not the held approval.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, wake, _) = held_approval_wake(&h, &model, &wf);
+    orc_asks_in_wake(&h, &wf, &wake, &work, None, "Shall I also check the logs?");
+    let result = person_reply_passed_on(&h, &wf, &work, "approve", "yes, go ahead");
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(get(&wf, &run)["status"], "active");
+
+    // A reply written before the question.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, wake, wait) = held_approval_wake(&h, &model, &wf);
+    tamma_says(&h, "I am reading the requirements.", vec![]);
+    let early = person_says(&wf, "Approve as described")["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    orc_asks_in_wake(
+        &h,
+        &wf,
+        &wake,
+        &work,
+        Some(&wait),
+        "Approve the requirements?",
+    );
     tamma_says(
         &h,
         "",
         vec![ToolCall {
             tool: "workflow.answer".into(),
-            args: json!({"workflow_id": work, "choice": "approve",
-                "person_message_id": tamma_workflows::ports::TURN_MESSAGE_ID}),
+            args: json!({"workflow_id": work, "choice": "approve", "person_message_id": early}),
         }],
     );
-    tamma_says(&h, "Approved; planning starts.", vec![]);
-    let out = person_says(&wf, "Approve as described");
-    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
-    assert_eq!(get(&wf, &run)["status"], "completed");
-    let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
-    assert_eq!(answered[0]["answeredBy"], "person", "{answered:?}");
+    tamma_says(&h, "Done.", vec![]);
+    let out = person_says(&wf, "Did that go through?");
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(get(&wf, &run)["status"], "active");
+
+    // The document changed after the question: the reply approves the version it was asked
+    // about, not this one.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, wake, wait) = held_approval_wake(&h, &model, &wf);
+    orc_asks_in_wake(
+        &h,
+        &wf,
+        &wake,
+        &work,
+        Some(&wait),
+        "Approve the requirements?",
+    );
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE requirements_data SET document = document || '\n- Also export PDF.\n' WHERE run_id = ?1",
+        [&run],
+    )
+    .unwrap();
+    drop(db);
+    let result = person_reply_passed_on(&h, &wf, &work, "approve", "Approve as described");
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(get(&wf, &run)["status"], "active");
+
+    // A chat.ask naming a wait no run holds posts nothing.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, _, wake, _) = held_approval_wake(&h, &model, &wf);
+    tamma_says(
+        &h,
+        "",
+        vec![ToolCall {
+            tool: "chat.ask".into(),
+            args: json!({"question": "Approve?", "workflow_id": work, "wait_id": "wait-nope"}),
+        }],
+    );
+    tamma_says(&h, "I could not ask that.", vec![]);
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+}
+
+/// A natural reply is never an approval by itself (only the exact phrase is). The Orchestrator
+/// is told what to do instead, in the same turn: a "yes" gets the approval card (once per
+/// approval, however often it is asked for), a "yes, but" is a change, a "no" approves nothing.
+#[test]
+fn a_natural_reply_to_a_chat_approval_gets_a_card_or_a_change_never_an_approval() {
+    for (reply, is_change) in [
+        ("yes, looks good, go ahead", false),
+        ("تمام، كمّل", false),
+        ("no, not yet", false),
+        ("لا، مش الآن", false),
+        ("yes but rename the file", true),
+        ("تمام بس غيّر الاسم", true),
+    ] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        let (work, run, wake, wait) = held_approval_wake(&h, &model, &wf);
+        orc_asks_in_wake(
+            &h,
+            &wf,
+            &wake,
+            &work,
+            Some(&wait),
+            "Approve the requirements?",
+        );
+        let pass_on = |choice: &str| ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": choice, "note": reply,
+                "person_message_id": tamma_workflows::ports::TURN_MESSAGE_ID}),
+        };
+        // The turn for the reply tries to pass it on as an approval, then does what it is told.
+        tamma_says(&h, "", vec![pass_on("approve")]);
+        if is_change {
+            tamma_says(&h, "", vec![pass_on("change")]);
+        }
+        tamma_says(&h, "Noted.", vec![]);
+        let out = person_says(&wf, reply);
+        let refused = &out["tool_results"][0];
+        assert_eq!(refused["status"], "failed", "{reply}: {out}");
+        assert!(
+            refused["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Do not ask the questions again"),
+            "{reply}: {out}"
+        );
+        if is_change {
+            assert_eq!(
+                out["tool_results"][1]["status"], "completed",
+                "{reply}: {out}"
+            );
+            let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
+            assert_eq!(answered[0]["choice"], "change", "{answered:?}");
+            assert_eq!(answered[0]["answeredBy"], "person", "{answered:?}");
+            continue;
+        }
+        assert_eq!(get(&wf, &run)["status"], "active", "{reply}");
+        assert!(
+            h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty(),
+            "{reply}"
+        );
+        // The card shows once for this approval, however often it is asked for.
+        let cards = |h: &Harness| {
+            h.events_of("REQUIREMENTS.RUN.WAITING")
+                .iter()
+                .filter(|e| e["askedBy"] == "orchestrator")
+                .count()
+        };
+        let shown = cards(&h);
+        assert!(shown <= 1, "{reply}");
+        let _ = wf.workflow_ask_person(&json!({"workflow_id": work}));
+        let again = wf
+            .workflow_ask_person(&json!({"workflow_id": work}))
+            .unwrap();
+        assert_eq!(again["already_with_person"], true, "{again}");
+        assert_eq!(cards(&h), 1, "{reply}: one card for this approval");
+        assert_eq!(get(&wf, &run)["waiting_for_you"], true);
+    }
 }
 
 /// The person's answer that hands a question to Tamma, word for word from bench run s1.
 const LEFT_TO_TAMMA: &str =
     "No preference; the ticket doesn't specify that. Use your judgment and keep to the original request.";
 
-/// Bench run s1 (orch-claude-opus-5): the person answered round question r1q5 (and r1q2) with
-/// "No preference … Use your judgment", the draft turned both into open points, the person
-/// approved the requirements, and an "Open points in the requirements" card asked both again
-/// (13:25:08). An open point that restates a round question names its id (`restates`); a
-/// question the person answered, or left to Tamma, is settled, so approving never opens a
-/// second card for it.
-#[test]
-fn open_points_that_restate_answered_or_delegated_questions_are_never_asked_again() {
+/// The s1 roombook run up to the open-points card: the person answers the round (`answer` for
+/// each question id, or `None` to skip it), the writer restates r1q5 and r1q2 as open points
+/// (in the stored prompt's shape, which 0.1.70 reads by `description`), and the person approves
+/// on the card. Returns the open-points card, `Null` when none opened.
+fn roombook_open_points_after_card_approval(
+    answer: impl Fn(&str) -> Option<&'static str>,
+) -> Value {
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
@@ -8033,6 +8122,8 @@ fn open_points_that_restate_answered_or_delegated_questions_are_never_asked_agai
         ]}),
     );
     let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
+    let moved = "When a later 'this and following' move covers an occurrence that was moved on its own earlier, does that occurrence shift by the same amount from its moved time, or stay where it is?";
+    let london = "Is the London room open all 24 hours, so that any booking that crosses midnight is within opening hours?";
     model.push(
         "write",
         json!({
@@ -8042,8 +8133,8 @@ fn open_points_that_restate_answered_or_delegated_questions_are_never_asked_agai
             "outOfScope": [],
             "assumptions": [],
             "openPoints": [
-                {"point": "When a later 'this and following' move covers an occurrence that was moved on its own earlier, does that occurrence shift by the same amount from its moved time, or stay where it is?", "restates": "r1q5"},
-                {"point": "Is the London room open all 24 hours, so that any booking that crosses midnight is within opening hours?", "restates": "r1q2"}
+                {"point": moved, "restates": "r1q5", "description": moved},
+                {"description": london, "restates": "r1q2"}
             ]
         }),
     );
@@ -8057,13 +8148,9 @@ fn open_points_that_restate_answered_or_delegated_questions_are_never_asked_agai
         .as_array()
         .unwrap()
         .iter()
-        .map(|q| {
+        .filter_map(|q| {
             let id = q["id"].as_str().unwrap();
-            let answer = match id {
-                "r1q2" | "r1q5" => LEFT_TO_TAMMA,
-                _ => "Let the user pick; same elapsed time; same UID with a higher SEQUENCE.",
-            };
-            json!({"question_id": id, "answer": answer})
+            answer(id).map(|a| json!({"question_id": id, "answer": a}))
         })
         .collect();
     wf.requirements_respond(
@@ -8075,29 +8162,52 @@ fn open_points_that_restate_answered_or_delegated_questions_are_never_asked_agai
     assert_eq!(r["stage"], "approve", "{r}");
     // The person sees the points as written, without the link.
     let doc = r["document"].as_str().unwrap();
-    assert!(
-        doc.contains("Is the London room open all 24 hours"),
-        "{doc}"
-    );
+    assert!(doc.contains(moved) && doc.contains(london), "{doc}");
     assert!(!doc.contains("r1q2"), "{doc}");
-    // The writer is told that a question left to Tamma is Tamma's to decide.
-    let write = model.last_prompt("write");
-    assert!(write.contains("left this to Tamma"), "{write}");
-    assert!(write.contains("\"restates\""), "{write}");
-
+    assert!(model.last_prompt("write").contains("\"restates\""));
     // The person approves on the card.
     respond(&wf, &run, "approve");
     assert_eq!(get(&wf, &run)["status"], "completed");
     wf.drive(&work).unwrap();
+    open_points_task(&wf, &work)
+}
+
+/// Bench run s1 (orch-claude-opus-5): the person answered round questions r1q5 and r1q2 with
+/// "No preference … Use your judgment", the draft turned both into open points, the person
+/// approved the requirements, and an "Open points in the requirements" card asked both again
+/// (13:25:08). An open point that restates a round question names its id (`restates`); the
+/// person's own answer to that question settles it, so approving never opens a second card.
+#[test]
+fn open_points_that_restate_answered_or_delegated_questions_are_never_asked_again() {
+    let card = roombook_open_points_after_card_approval(|id| {
+        Some(match id {
+            "r1q2" | "r1q5" => LEFT_TO_TAMMA,
+            _ => "Let the user pick; same elapsed time; same UID with a higher SEQUENCE.",
+        })
+    });
     assert_eq!(
-        open_points_task(&wf, &work),
+        card,
         Value::Null,
-        "points that restate answered or delegated questions are not asked again"
+        "points that restate answered questions are not asked again"
     );
+}
+
+/// A link settles a point only with the person's own answer to its question: a question they
+/// skipped leaves its point open, and the card asks it (once).
+#[test]
+fn a_linked_open_point_whose_question_the_person_skipped_is_still_asked() {
+    let card = roombook_open_points_after_card_approval(|id| match id {
+        "r1q2" => None,
+        "r1q5" => Some(LEFT_TO_TAMMA),
+        _ => Some("Let the user pick; same elapsed time; same UID with a higher SEQUENCE."),
+    });
+    let questions = card["subject"]["questions"].as_array().unwrap();
+    assert_eq!(questions.len(), 1, "{card}");
     assert!(
-        !h.events_of("TASK.GATE.OPENED")
-            .iter()
-            .any(|e| e["title"] == "Open points in the requirements"),
-        "no open-points card opened"
+        questions[0]["question"]
+            .as_str()
+            .unwrap()
+            .starts_with("Is the London room open"),
+        "{card}"
     );
 }

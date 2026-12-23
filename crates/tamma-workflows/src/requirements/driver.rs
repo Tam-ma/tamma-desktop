@@ -333,9 +333,7 @@ fn thread_note(
 
 /// The digest of run `run_id`'s current document, when it has one.
 pub(crate) fn document_sha256(conn: &Connection, run_id: &str) -> Result<Option<String>> {
-    Ok(store::data(conn, run_id)
-        .ok()
-        .and_then(|d| current_document_sha256(&d)))
+    Ok(current_document_sha256(&store::data(conn, run_id)?))
 }
 
 fn current_document_sha256(data: &store::LocalData) -> Option<String> {
@@ -1003,13 +1001,23 @@ pub(crate) fn approved_requirements(
                 .or(round.round_reply())
                 .map(str::trim)
                 .filter(|t| !t.is_empty());
-            if let Some(answer) = answer {
+            // A linked point is settled only by the person's own answer to that question: never
+            // the Orchestrator's, nor a reply to the whole round.
+            let persons = round
+                .answers
+                .iter()
+                .find(|a| a.question_id == question.id)
+                .map(|a| a.answer.trim())
+                .filter(|t| round.by.is_none() && !t.is_empty());
+            if let Some(persons) = persons {
                 for (point, _) in links.iter().filter(|(_, id)| *id == question.id) {
                     settled.push(crate::open_points::Settled {
                         point: point.clone(),
-                        answer: answer.to_owned(),
+                        answer: persons.to_owned(),
                     });
                 }
+            }
+            if let Some(answer) = answer {
                 settled.push(crate::open_points::Settled {
                     point: question.text.clone(),
                     answer: answer.to_owned(),
@@ -2787,29 +2795,27 @@ impl Workflows {
                     round: row.round,
                     answers,
                     note,
+                    // The Orchestrator's or an agent's answers are never the person's.
+                    by: (by == crate::orc::asks::BY || is_agent_principal(by))
+                        .then(|| by.to_owned()),
                     ..AnswerRound::default()
                 });
             }
-            // When the person approves requirements that carry `## Open points` with explicit
-            // person-authored answer text (verified chat `person_words` on forwarded chat
-            // approvals, or direct card `note` when there is no forwarded chat message), record
-            // ONLY the points that text actually addresses so unanswered points stay open.
+            // When the person approves requirements that carry `## Open points` with a note on the
+            // card that answers them, record ONLY the points that text actually addresses so
+            // unanswered points stay open.
             if row.stage == APPROVE
                 && choice == policy::CHOICE_APPROVE
                 && !automated_only
                 && crate::open_points::may_answer(by)
             {
-                let answer_text = if person_words.is_some() {
-                    person_words
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| is_substantive_open_point_answer(s))
-                } else {
-                    approve_note
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| is_substantive_open_point_answer(s))
-                };
+                // A chat approval is an exact phrase only (see `crate::orc::asks`): it answers
+                // no open point. The person's note on the card can.
+                let answer_text = approve_note
+                    .as_deref()
+                    .filter(|_| person_words.is_none())
+                    .map(str::trim)
+                    .filter(|s| is_substantive_open_point_answer(s));
                 if let (Some(work_id), Some(doc), Some(ans)) = (
                     row.work_workflow_id.as_deref(),
                     data.document.as_deref(),
@@ -3673,6 +3679,7 @@ impl Workflows {
                     note: Some(clipped.clone()),
                     busy: true,
                     unwritten,
+                    ..AnswerRound::default()
                 });
                 row.updated_at_ms = now_ms;
                 store::save(tx, &row)?;

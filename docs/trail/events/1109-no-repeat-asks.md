@@ -9,17 +9,23 @@ agent: claude-code
 ---
 
 ## What happened
-In bench run s1 (orch-claude-opus-5), the moved-occurrence question was asked 3 times and the 24-hour question twice. Both open points restated round questions, r1q5 and r1q2. The person had answered both with "No preference … Use your judgment", and the only check for repeats was an exact text match. Open points now name the question they restate (`restates`), and the person's answer to that question settles them, including an answer that leaves it to Tamma. The writer is told to decide such questions under assumptions, and to state a point settled by the request or the repository's data as an assumption that names its source.
+In bench run s1 (orch-claude-opus-5), the moved-occurrence question was asked 3 times and the 24-hour question twice. Both open points restated round questions, r1q5 and r1q2, which the person had answered "No preference … Use your judgment", and the only check for repeats was an exact text match. Now an open point names the question it restates (`restates`, in the stored prompt's `{point, restates, description}` shape), and the person's own answer to that question settles it. The Orchestrator's answer and a whole-round note never do.
 
-The approval was asked twice. `chat.ask` never recorded the held wait as shown, so the person's reply "Approve as described" could not be passed on (seq 6126), and the card followed. Now the wait is recorded as shown when the turn that asked in chat ends.
+The approval was asked twice: the Orchestrator's `chat.ask` never recorded the held wait as shown, so the person's "Approve as described" could not be passed on (seq 6126). Now `chat.ask` names the wait it puts to the person (`workflow_id`, `wait_id`). The shown record is written in the same transaction, with the document digest as it is at that moment.
+
+A behaviour change from #1073, ruled by the supervisor for security: only an exact, whole-message phrase approves requirements from chat. "Approve: no", "Approve - not yet" and "موافق: لا تعتمد" used to approve through the clause-prefix path. Now every "Approve with …" / "Approve: …" form is refused. The refusal tells the Orchestrator what to do instead: never ask the questions again, give the person the card for a yes, pass a "yes, but" on as a change, and approve nothing for a no. Open points are answered on the open-points card, once.
 
 ## What we learned
-- The Orchestrator's run was handled as "asked in chat" everywhere except the one record that `verify_and_consume_person_reply` reads. That record (`SHOWN_SCOPE`) was written only when a card was given to the person.
-- `question-judgments.jsonl` in the run folder shows which round question each answer settled. It showed that op-2 restates r1q2, a link `events.json` does not show.
+- The app treated the Orchestrator's run as "asked in chat" everywhere except the one record that `verify_and_consume_person_reply` reads. That record was written only when the card was given.
+- A shown record taken from "the latest question after the wake-up" is not a link. Any unrelated `chat.ask` would certify the approval. The question has to name its wait.
+- `question-judgments.jsonl` in the run folder shows which round question each answer settled. It showed op-2 restates r1q2.
+- Whether an answer leaves the choice to Tamma is the writer's judgment in the stored prompt. A substring list in code read "not up to you" as delegation.
 
 ## Keep doing
-Link a later question to an earlier one by id, not by matching text. The writer is the one that knows which question it is restating.
+Link a later question to an earlier one by id, written by whoever knows the link, never by matching text.
+
+## Stop doing
+Approving from a phrase prefix with a free tail: the tail can say no.
 
 ## Open
-- An open point the writer does not link to a question is still asked, even when an answer covered it.
-- A bare approval still opens the open-points card for unlinked points (#1073's rule).
+An open point the writer does not link is still asked, even when an answer covered it.
