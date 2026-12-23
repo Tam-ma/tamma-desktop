@@ -475,6 +475,10 @@ pub struct ApprovedRedChange {
 pub struct StepResult {
     pub step_seq: u32,
     pub body: String,
+    /// How many documents the run had saved when this was kept, so a read can tell which of
+    /// the two is newer. `None` on a result kept before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_saved: Option<usize>,
 }
 
 /// The most of one [`StepResult`] kept.
@@ -950,6 +954,16 @@ pub(crate) fn add_doc(conn: &Connection, run_id: &str, doc: &LocalDoc, now_ms: i
 }
 
 /// Every document of a run, oldest first.
+/// How many documents a run has saved.
+pub(crate) fn doc_count(conn: &Connection, run_id: &str) -> Result<usize> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM dev_run_docs WHERE run_id = ?1",
+        [run_id],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
 pub(crate) fn docs(conn: &Connection, run_id: &str) -> Result<Vec<LocalDoc>> {
     let mut stmt = conn.prepare(
         "SELECT stage, step_seq, kind, sha256, byte_len, body FROM dev_run_docs

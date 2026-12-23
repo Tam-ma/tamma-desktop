@@ -101,17 +101,16 @@ pub fn receipt_of(filing: Filing) -> StepReceipt {
     }
 }
 
-/// A filing that names where it went: a positive issue number or a document location.
+/// A filing that names where it went: a positive issue number.
 pub fn is_filed(f: &FiledIssue) -> bool {
-    f.number > 0 || f.doc_location != "none"
+    f.number > 0
 }
 
 /// The result a filing keeps for later steps, as the issue cycle keeps it:
-/// `{status, summary, data: {filed_issue}}`. Never `done` without a number or a document
-/// location.
+/// `{status, summary, data: {filed_issue}}`. Never `done` without an issue number.
 pub fn stage_result(r: &StepReceipt) -> serde_json::Value {
-    match r.filed_issue.as_ref() {
-        Some(f) if is_filed(f) => serde_json::json!({
+    match r.filed_issue.as_ref().filter(|f| is_filed(f)) {
+        Some(f) => serde_json::json!({
             "status": "done",
             "summary": if f.reused {
                 format!("Reused existing issue #{}.", f.number)
@@ -119,12 +118,6 @@ pub fn stage_result(r: &StepReceipt) -> serde_json::Value {
                 format!("Filed issue #{}.", f.number)
             },
             "data": {"filed_issue": f},
-            "files": [],
-        }),
-        Some(_) => serde_json::json!({
-            "status": "failed",
-            "summary": "Issue filing returned neither an issue number nor a document location.",
-            "data": {},
             "files": [],
         }),
         None => serde_json::json!({
