@@ -406,33 +406,14 @@ fn run_store_smoke(args: &Args, home_env: Option<OsString>) -> ExitCode {
             return ExitCode::from(EXIT_SOFTWARE);
         }
     };
+    let home = cfg.home.clone();
     let result = runtime.block_on(store_smoke::run(cfg, &|line| println!("{line}")));
     runtime.shutdown_timeout(EXIT_GRACE);
-    match result {
-        Ok(passed) => {
-            print_json(json!({
-                "status": "passed",
-                "seq": passed.store.seq,
-                "prompts_listed": passed.store.prompts_listed,
-                "prompts_taken": passed.store.prompts_taken,
-                "flows": passed.store.flows,
-                "stage": passed.stage,
-                "prompt": passed.prompt_key,
-                "prompt_sha256": passed.prompt_sha256,
-                "received_sha256": passed.received_sha256,
-            }));
-            ExitCode::SUCCESS
-        }
-        Err(failures) => {
-            // The last line is what a CI report reads: codes and counts only.
-            let codes: Vec<&str> = failures.iter().map(|f| f.code).collect();
-            let mut refusals = std::collections::BTreeMap::<&str, usize>::new();
-            for code in failures.iter().filter_map(|f| f.refusal) {
-                *refusals.entry(code).or_default() += 1;
-            }
-            print_json(json!({"status": "failed", "failures": codes, "refusals": refusals}));
-            ExitCode::from(EXIT_GATE)
-        }
+    // Every failure with its detail, and the result line, in one place.
+    if store_smoke::report(&result, &home, &|line| println!("{line}")) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_GATE)
     }
 }
 

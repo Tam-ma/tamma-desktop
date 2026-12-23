@@ -19,7 +19,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tamma_workflows::flow_store::TrustedKey;
-use tamma_workflows::role_prompts::stage_prompt;
+use tamma_workflows::role_prompts::{stage_prompt, STAGE_PROMPTS};
 use tammad::flow_store::FlowStoreConfig;
 use tammad::store_smoke::{self, SmokeConfig};
 
@@ -122,6 +122,39 @@ fn plan_keys() -> (String, String) {
     )
 }
 
+/// Every other stage's own prompt and its role's `_system` prompt (the gate wants each stage's),
+/// as `(key, text)`: all but `plan_keys`.
+fn other_stages() -> Vec<(String, String)> {
+    let (own, system) = plan_keys();
+    let mut keys: Vec<(String, String)> = STAGE_PROMPTS
+        .iter()
+        .flat_map(|s| {
+            [
+                (format!("{}/_system", s.role), format!("Be a {}.\n", s.role)),
+                (
+                    format!("{}/{}", s.role, s.action),
+                    format!("Do {}.\n", s.action),
+                ),
+            ]
+        })
+        .filter(|(k, _)| *k != own && *k != system)
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// `plan` (the plan stage's two prompts, each with its path) and every other stage's, in the
+/// form [`Store::publish`] takes.
+fn with_other_stages<'a>(
+    plan: &[(&'a str, &'a str, Option<&'a str>)],
+    others: &'a [(String, String)],
+) -> Vec<(&'a str, &'a str, Option<&'a str>)> {
+    let mut all = plan.to_vec();
+    all.extend(others.iter().map(|(k, t)| (k.as_str(), t.as_str(), None)));
+    all
+}
+
 /// A home with a short path: the daemon's socket lives in it.
 fn home() -> tempfile::TempDir {
     tempfile::Builder::new().prefix("ts").tempdir().unwrap()
@@ -141,37 +174,43 @@ async fn smoke(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_gate_passes_when_every_prompt_is_taken_and_the_plan_turn_gets_the_stores_text() {
     let (own, system) = plan_keys();
-    let store = Store::publish(&[
-        (
-            &system,
-            "---\nversion: 1\n---\nYou design systems for {{role}}.\n",
-            None,
-        ),
-        (
-            &own,
-            "---\nversion: 1\n---\nPlan the design. {{conventions}}\n",
-            None,
-        ),
-        ("tester/write-tests", "Write the tests.\n", None),
-    ]);
+    let others = other_stages();
+    let store = Store::publish(&with_other_stages(
+        &[
+            (
+                &system,
+                "---\nversion: 1\n---\nYou design systems for {{role}}.\n",
+                None,
+            ),
+            (
+                &own,
+                "---\nversion: 1\n---\nPlan the design. {{conventions}}\n",
+                None,
+            ),
+        ],
+        &others,
+    ));
+    let listed = others.len() + 2;
     let home = home();
     let (result, lines) = smoke(store.config(home.path())).await;
     let passed = result.unwrap_or_else(|f| panic!("{f:?}\n{}", lines.join("\n")));
     assert_eq!(passed.store.seq, Some(1));
     assert_eq!(
         (passed.store.prompts_listed, passed.store.prompts_taken),
-        (3, 3)
+        (listed, listed)
     );
     assert_eq!(passed.store.prompts_refused, 0);
     assert_eq!(passed.store.flows, [format!("{FLOW}@1.0.0")]);
-    assert_eq!(passed.stage, "plan");
-    assert_eq!(passed.prompt_key, own);
+    assert_eq!(passed.turn.stage, "plan");
+    assert_eq!(passed.turn.prompt_key, own);
     let own_text = "---\nversion: 1\n---\nPlan the design. {{conventions}}\n";
-    assert_eq!(passed.prompt_sha256, sha(own_text.as_bytes()));
+    assert_eq!(passed.turn.prompt_sha256, sha(own_text.as_bytes()));
     // What is printed is counts, keys, codes and digests: no prompt text, no path.
     let printed = lines.join("\n");
     assert!(
-        printed.contains("prompts listed 3, taken 3, refused 0"),
+        printed.contains(&format!(
+            "prompts listed {listed}, taken {listed}, refused 0"
+        )),
         "{printed}"
     );
     for secret_ish in [
@@ -188,18 +227,18 @@ async fn the_gate_passes_when_every_prompt_is_taken_and_the_plan_turn_gets_the_s
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_gate_fails_when_the_reader_refuses_the_stores_prompts() {
     let (own, system) = plan_keys();
-    let store = Store::publish(&[
-        (
-            &system,
-            "You design systems.\n",
-            Some(&format!("prompts/{system}/latest.md")),
-        ),
-        (
-            &own,
-            "Plan the design.\n",
-            Some(&format!("prompts/{own}/latest.md")),
-        ),
-    ]);
+    let others = other_stages();
+    let (system_path, own_path) = (
+        format!("prompts/{system}/latest.md"),
+        format!("prompts/{own}/latest.md"),
+    );
+    let store = Store::publish(&with_other_stages(
+        &[
+            (&system, "You design systems.\n", Some(&system_path)),
+            (&own, "Plan the design.\n", Some(&own_path)),
+        ],
+        &others,
+    ));
     let home = home();
     let (result, lines) = smoke(store.config(home.path())).await;
     let failures = result.expect_err("a store whose prompts are refused must fail the gate");
@@ -217,5 +256,36 @@ async fn the_gate_fails_when_the_reader_refuses_the_stores_prompts() {
     assert!(
         failures[2].detail.contains("PROMPT.NOT_FOUND"),
         "{failures:?}"
+    );
+}
+
+/// An index no built-in key signed is refused by every check: the gate says so at once instead
+/// of waiting out the store wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_gate_fails_at_once_on_an_index_this_app_refuses() {
+    let (own, system) = plan_keys();
+    let others = other_stages();
+    let store = Store::publish(&with_other_stages(
+        &[
+            (&system, "You design systems.\n", None),
+            (&own, "Plan the design.\n", None),
+        ],
+        &others,
+    ));
+    let home = home();
+    let mut cfg = store.config(home.path());
+    // Another key than the one that signed it.
+    let stranger = Store::publish(&[]);
+    cfg.store.keys[0].public_key = stranger.key.verifying_key().to_bytes();
+    cfg.store_wait = Duration::from_secs(600);
+    let started = std::time::Instant::now();
+    let (result, lines) = smoke(cfg).await;
+    let failures = result.expect_err("an index no trusted key signed must fail the gate");
+    let codes: Vec<&str> = failures.iter().map(|f| f.code).collect();
+    assert_eq!(codes, ["store.index_refused"], "{}", lines.join("\n"));
+    assert_eq!(failures[0].detail, "no built-in key signed it");
+    assert!(
+        started.elapsed() < Duration::from_secs(300),
+        "the gate waited out the store wait"
     );
 }

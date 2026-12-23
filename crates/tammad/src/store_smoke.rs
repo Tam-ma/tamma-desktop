@@ -12,9 +12,13 @@
 //! 3. the first turn of a planning run that takes a role prompt reaches the agent with exactly
 //!    the app's rendering of the store's text for that stage's role and action.
 //!
+//! The run is the app's own built-in `adl.plan` (or `--flow`): no flow from the store is executed.
+//! The store's flows are only taken, verified and loaded, as the app does for new runs.
+//!
 //! The agent is the workflows' scripted agent ([`ScriptedAgent`]): no account, no model, no
 //! network but the store's. Everything printed is counts, keys, codes and digests: the store is
-//! public, but CI logs are too, so no path, address from the environment or prompt text.
+//! public, but CI logs are too, so no path, address from the environment or prompt text
+//! ([`report`] says it).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,9 +30,9 @@ use tamma_core::StateRoot;
 use tamma_threads::config::role_prompts as prompt_layers;
 use tamma_workflows::flow_store::Chosen;
 use tamma_workflows::ports::{AgentRequest, ScriptedAgent};
-use tamma_workflows::role_prompts::{issue_is_bug, stage_prompt, StagePrompt};
+use tamma_workflows::role_prompts::{issue_is_bug, stage_prompt, StagePrompt, STAGE_PROMPTS};
 
-use crate::flow_store::{open_saved, FlowStoreConfig};
+use crate::flow_store::{open_saved, probe_index, FlowStoreConfig, IndexProbe};
 use crate::{Client, DaemonConfig};
 
 /// The planning flow a run starts unless told another.
@@ -39,6 +43,10 @@ pub const DEFAULT_STORE_WAIT: Duration = Duration::from_secs(600);
 pub const DEFAULT_TURN_WAIT: Duration = Duration::from_secs(120);
 /// How often the saved store and the run are looked at.
 const POLL: Duration = Duration::from_millis(500);
+/// The longest one call to the daemon may take.
+const CALL_WAIT: Duration = Duration::from_secs(30);
+/// The longest the daemon may take to stop.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(60);
 
 /// The made-up issue the run plans. Not a bug, so the stages take their feature prompts.
 const ISSUE_ID: &str = "SMOKE-1";
@@ -105,16 +113,22 @@ pub struct StoreCounts {
     pub flows: Vec<String>,
 }
 
-/// What a passing run saw.
+/// The first prompted turn, as it should be.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Passed {
-    pub store: StoreCounts,
+pub struct Turn {
     pub stage: String,
     pub prompt_key: String,
     /// The store's sha256 of the stage's own prompt text.
     pub prompt_sha256: String,
     /// The sha256 of the role prompt the agent got.
     pub received_sha256: String,
+}
+
+/// What a passing run saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Passed {
+    pub store: StoreCounts,
+    pub turn: Turn,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -155,9 +169,11 @@ fn settled(chosen: &Chosen) -> bool {
     !chosen.prompts.no_index && chosen.wanted.is_empty() && chosen.wanted_prompts.is_empty()
 }
 
-/// Everything wrong with a settled store for this app: refused or missing prompts, a text whose
-/// sha256 is not its entry's, a flow meant for this version that does not load, or a notice the
-/// person would be given. Empty when the store is fit for this release.
+/// Everything wrong with the saved store for this app: refused prompts or ones still not
+/// downloaded, a stage whose own prompt it lacks or cannot render, no flow for this version, a
+/// flow meant for this version that does not load, or a notice the person would be given. Empty
+/// when the store is fit for this release. (Every text taken already matched its sha256: the
+/// reader takes no other.)
 pub fn judge_store(chosen: &Chosen) -> Vec<Failure> {
     let mut out = Vec::new();
     if chosen.prompts.no_index {
@@ -198,10 +214,24 @@ pub fn judge_store(chosen: &Chosen) -> Vec<Failure> {
             ),
         ));
     }
-    for (key, stored) in &p.prompts {
-        if sha256_hex(stored.raw.as_bytes()) != stored.sha256 {
-            out.push(Failure::new("prompts.sha256", key.clone()));
+    // Every stage's own prompt, bug and feature alike, renders from the store's texts. One the
+    // index lists but this app refused or has not downloaded is named above already.
+    for stage in STAGE_PROMPTS {
+        let key = format!("{}/{}", stage.role, stage.action);
+        if p.refused.contains(&key) || p.downloading.contains(&key) {
+            continue;
         }
+        if let Err(f) = expected_role_prompt(chosen, *stage) {
+            out.push(f);
+        }
+    }
+    let loaded = &chosen.loaded;
+    if loaded.flows.is_empty() && loaded.broken.is_empty() && loaded.downloading.is_empty() {
+        let newer = chosen.skipped.iter().filter(|s| s.for_newer_app).count();
+        out.push(Failure::new(
+            "flows.none_listed",
+            format!("the index lists no flow this version runs ({newer} versions for a newer app)"),
+        ));
     }
     for b in &chosen.loaded.broken {
         out.push(Failure::new(
@@ -245,12 +275,86 @@ pub fn expected_role_prompt(
     Ok((rendered, key, own.sha256.clone()))
 }
 
-/// The first turn in `calls` whose stage takes a role prompt, with that stage's prompt.
-fn first_prompted_turn(calls: &[AgentRequest], bug: bool) -> Option<(&AgentRequest, StagePrompt)> {
-    calls.iter().find_map(|c| {
-        let stage = stage_prompt(c.stage_id.as_deref()?, bug)?;
-        Some((c, stage))
-    })
+/// Whether `req`, a turn of a run planning a bug (`bug`) or a feature, got exactly the app's
+/// rendering of the store's text for its stage's role and action. `None` when its stage takes
+/// no role prompt.
+pub fn judge_turn(req: &AgentRequest, chosen: &Chosen, bug: bool) -> Option<Result<Turn, Failure>> {
+    let stage_id = req.stage_id.as_deref()?;
+    let stage = stage_prompt(stage_id, bug)?;
+    Some(
+        expected_role_prompt(chosen, stage).and_then(|(expected, key, sha)| {
+            // A turn given no role prompt got nothing like the store's text: a mismatch too.
+            let received = req.role_prompt.as_deref().unwrap_or_default();
+            let received_sha = sha256_hex(received.as_bytes());
+            if received != expected {
+                return Err(Failure::new(
+                    "role_prompt.mismatch",
+                    format!(
+                    "stage {stage_id} got sha256 {received_sha}, the store's {key} renders to {}",
+                    sha256_hex(expected.as_bytes())
+                ),
+                ));
+            }
+            Ok(Turn {
+                stage: stage_id.to_owned(),
+                prompt_key: key,
+                prompt_sha256: sha,
+                received_sha256: received_sha,
+            })
+        }),
+    )
+}
+
+/// Prints every failure with its detail, then one JSON line of the result: counts, codes and
+/// digests. `home` (a runner's temporary folder) is printed as `<home>`. Whether the gate passed.
+pub fn report(result: &Result<Passed, Vec<Failure>>, home: &Path, say: &dyn Fn(&str)) -> bool {
+    let homes: Vec<String> = [Some(home.to_path_buf()), std::fs::canonicalize(home).ok()]
+        .into_iter()
+        .flatten()
+        .map(|h| h.display().to_string())
+        .filter(|h| !h.is_empty())
+        .collect();
+    let without_home = |line: &str| {
+        homes.iter().fold(line.to_owned(), |line, h| {
+            line.replace(h.as_str(), "<home>")
+        })
+    };
+    // A failure's detail may quote the daemon: scrubbed. The result line is codes, counts and
+    // digests only, kept as they are for the CI report that reads it.
+    let fail = |f: &Failure| {
+        say(&crate::logging::scrub_text(&without_home(&format!(
+            "FAIL {f}"
+        ))))
+    };
+    let result_line = |v: Value| say(&without_home(&v.to_string()));
+    match result {
+        Ok(passed) => {
+            result_line(json!({
+                "status": "passed",
+                "seq": passed.store.seq,
+                "prompts_listed": passed.store.prompts_listed,
+                "prompts_taken": passed.store.prompts_taken,
+                "flows": passed.store.flows,
+                "stage": passed.turn.stage,
+                "prompt": passed.turn.prompt_key,
+                "prompt_sha256": passed.turn.prompt_sha256,
+                "received_sha256": passed.turn.received_sha256,
+            }));
+            true
+        }
+        Err(failures) => {
+            let mut refusals = std::collections::BTreeMap::<&str, usize>::new();
+            for f in failures {
+                fail(f);
+                if let Some(code) = f.refusal {
+                    *refusals.entry(code).or_default() += 1;
+                }
+            }
+            let codes: Vec<&str> = failures.iter().map(|f| f.code).collect();
+            result_line(json!({"status": "failed", "failures": codes, "refusals": refusals}));
+            false
+        }
+    }
 }
 
 /// Runs the gate on `cfg.home`, which the caller made sure was fresh ([`check_fresh`]) before
@@ -278,8 +382,22 @@ pub async fn run(cfg: SmokeConfig, say: &(dyn Fn(&str) + Sync)) -> Result<Passed
 
     let daemon = tammad_start(config).await.map_err(|f| vec![f])?;
     let result = drive(&cfg, &daemon, &agent, &repo, say).await;
-    daemon.shutdown().await;
-    result
+    if tokio::time::timeout(SHUTDOWN_WAIT, daemon.shutdown())
+        .await
+        .is_ok()
+    {
+        return result;
+    }
+    let late = Failure::new(
+        "daemon.shutdown",
+        format!(
+            "the daemon did not stop within {}s",
+            SHUTDOWN_WAIT.as_secs()
+        ),
+    );
+    let mut failures = result.err().unwrap_or_default();
+    failures.push(late);
+    Err(failures)
 }
 
 async fn tammad_start(config: DaemonConfig) -> Result<crate::RunningDaemon, Failure> {
@@ -296,7 +414,7 @@ async fn drive(
     say: &(dyn Fn(&str) + Sync),
 ) -> Result<Passed, Vec<Failure>> {
     // 1. The daemon's own first check, read back as the daemon reads it.
-    let chosen = wait_for_store(cfg).await.map_err(|f| vec![f])?;
+    let chosen = wait_for_store(cfg, say).await.map_err(|f| vec![f])?;
     let got = counts(&chosen);
     say(&format!(
         "store: index seq {} taken; prompts listed {}, taken {}, refused {}; flows {} [{}]",
@@ -309,15 +427,12 @@ async fn drive(
     ));
     // 2. Fit for this release.
     let mut failures = judge_store(&chosen);
-    for f in &failures {
-        say(&format!("FAIL {f}"));
-    }
     if chosen.prompts.no_index {
         return Err(failures);
     }
     if failures.is_empty() {
         say(&format!(
-            "store: every prompt's text matches its sha256 ({})",
+            "store: every listed prompt taken ({}) and every stage's own prompt renders",
             got.prompts_taken
         ));
     }
@@ -331,19 +446,29 @@ async fn drive(
         },
     )
     .await
-    .map_err(|e| vec![Failure::new("ipc.connect", e.to_string())])?;
-    let turn = plan_turn(cfg, &mut c, agent, repo, &chosen, say).await;
+    .map_err(|e| {
+        let why = crate::logging::scrub_text(&e.to_string());
+        failures.push(Failure::new("ipc.connect", why));
+        std::mem::take(&mut failures)
+    })?;
+    let mut run_id = None;
+    let turn = plan_turn(cfg, &mut c, agent, repo, &chosen, &mut run_id, say).await;
+    // The run stops here, before the daemon does.
+    if let Some(id) = run_id {
+        let reason = "the store smoke has seen its first prompted turn";
+        let cancelled = call(
+            &mut c,
+            "workflow.cancel",
+            json!({"workflow_id": id, "reason": reason}),
+        );
+        if let Err(f) = cancelled.await {
+            say(&format!("run: not cancelled ({f})"));
+        }
+    }
     match turn {
-        Ok((stage, key, prompt_sha256, received_sha256)) if failures.is_empty() => Ok(Passed {
-            store: got,
-            stage,
-            prompt_key: key,
-            prompt_sha256,
-            received_sha256,
-        }),
+        Ok(turn) if failures.is_empty() => Ok(Passed { store: got, turn }),
         Ok(_) => Err(failures),
         Err(f) => {
-            say(&format!("FAIL {f}"));
             failures.push(f);
             Err(failures)
         }
@@ -351,9 +476,18 @@ async fn drive(
 }
 
 /// Waits until the daemon's check has brought everything its index lists, and gives what the
-/// saved store holds then.
-async fn wait_for_store(cfg: &SmokeConfig) -> Result<Chosen, Failure> {
+/// saved store holds then, or at `cfg.store_wait` whatever it holds ([`judge_store`] names what
+/// is missing). An index this app refuses fails at once: no later check takes it.
+async fn wait_for_store(cfg: &SmokeConfig, say: &(dyn Fn(&str) + Sync)) -> Result<Chosen, Failure> {
     let deadline = tokio::time::Instant::now() + cfg.store_wait;
+    match probe_index(&cfg.store, cfg.home.join("smoke-index")).await {
+        Ok(()) => {}
+        Err(IndexProbe::Refused(why)) => return Err(Failure::new("store.index_refused", why)),
+        // The daemon's checks try again; the wait below says how that went.
+        Err(IndexProbe::NotTaken(why)) => {
+            say(&format!("store: the index did not come yet ({why})"))
+        }
+    }
     let (store, flows) = (cfg.store.clone(), cfg.home.join("flows"));
     loop {
         let (store, flows) = (store.clone(), flows.clone());
@@ -363,29 +497,21 @@ async fn wait_for_store(cfg: &SmokeConfig) -> Result<Chosen, Failure> {
         .await
         .map_err(|_| Failure::new("store.read", "reading the saved store panicked"))?
         .map_err(|reason| Failure::new("store.address", reason))?;
-        if settled(&chosen) {
+        if settled(&chosen) || tokio::time::Instant::now() >= deadline {
             return Ok(chosen);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            if chosen.prompts.no_index {
-                return Ok(chosen);
-            }
-            return Err(Failure::new(
-                "store.not_settled",
-                format!(
-                    "after {}s, {} flow versions and {} prompts were still not downloaded (the daemon's log names why)",
-                    cfg.store_wait.as_secs(),
-                    chosen.wanted.len(),
-                    chosen.wanted_prompts.len()
-                ),
-            ));
         }
         tokio::time::sleep(POLL).await;
     }
 }
 
 async fn call(c: &mut Client, method: &str, params: Value) -> Result<Value, Failure> {
-    c.call(method, params).await.map_err(|e| {
+    let Ok(answer) = tokio::time::timeout(CALL_WAIT, c.call(method, params)).await else {
+        return Err(Failure::new(
+            "ipc.timeout",
+            format!("{method} got no answer within {}s", CALL_WAIT.as_secs()),
+        ));
+    };
+    answer.map_err(|e| {
         // The daemon's own error code and message (a frame over the ceiling, say), scrubbed.
         let why = match e.rpc() {
             Some(r) => {
@@ -402,16 +528,17 @@ async fn call(c: &mut Client, method: &str, params: Value) -> Result<Value, Fail
 }
 
 /// Finishes the tutorial as Desktop does, adds `repo` as a project, starts `cfg.flow` for the
-/// made-up issue and waits for its first turn that takes a role prompt. Gives the stage, the
-/// store key and sha256 of its prompt, and the sha256 of what the agent got.
+/// made-up issue (its id goes in `run_id`) and waits for its first turn that takes a role
+/// prompt, judged by [`judge_turn`].
 async fn plan_turn(
     cfg: &SmokeConfig,
     c: &mut Client,
     agent: &Arc<ScriptedAgent>,
     repo: &Path,
     chosen: &Chosen,
+    run_id: &mut Option<String>,
     say: &(dyn Fn(&str) + Sync),
-) -> Result<(String, String, String, String), Failure> {
+) -> Result<Turn, Failure> {
     // The published prompts reach the app's prompt layers before the run starts.
     let deadline = tokio::time::Instant::now() + cfg.turn_wait;
     loop {
@@ -462,35 +589,19 @@ async fn plan_turn(
         .as_str()
         .unwrap_or_default()
         .to_owned();
+    *run_id = Some(id.clone());
     say(&format!("run: {} started", cfg.flow));
 
     let deadline = tokio::time::Instant::now() + cfg.turn_wait;
     loop {
         let calls = agent.calls();
-        if let Some((req, stage)) = first_prompted_turn(&calls, bug) {
-            let stage_id = req.stage_id.clone().unwrap_or_default();
-            let (expected, key, sha) = expected_role_prompt(chosen, stage)?;
-            let received = req.role_prompt.clone().unwrap_or_default();
-            let received_sha = sha256_hex(received.as_bytes());
-            if received.trim().is_empty() {
-                return Err(Failure::new(
-                    "role_prompt.empty",
-                    format!("stage {stage_id} got no role prompt"),
-                ));
-            }
-            if received != expected {
-                return Err(Failure::new(
-                    "role_prompt.mismatch",
-                    format!(
-                        "stage {stage_id} got sha256 {received_sha}, the store's {key} renders to {}",
-                        sha256_hex(expected.as_bytes())
-                    ),
-                ));
-            }
+        if let Some(verdict) = calls.iter().find_map(|req| judge_turn(req, chosen, bug)) {
+            let turn = verdict?;
             say(&format!(
-                "turn: stage {stage_id} got {key} (store sha256 {sha}); received role prompt sha256 {received_sha} is the app's rendering of it"
+                "turn: stage {} got {} (store sha256 {}); received role prompt sha256 {} is the app's rendering of it",
+                turn.stage, turn.prompt_key, turn.prompt_sha256, turn.received_sha256
             ));
-            return Ok((stage_id, key, sha, received_sha));
+            return Ok(turn);
         }
         let status = call(c, "workflow.status", json!({"workflow_id": id})).await?;
         if stopped(&status) {

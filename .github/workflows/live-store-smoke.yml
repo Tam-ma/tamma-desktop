@@ -5,20 +5,24 @@ name: Live store smoke
 # must get the store's prompt. v0.1.70 refused all of the store's prompts and nothing before the
 # release had started the app against the store.
 #
-# Each leg is a platform and a source of `tammad`:
-# - `packaged`: called by release.yml with that release's cli-<platform> archives;
-#   `publish-release` waits for it.
-# - `build`: built from the ref this runs on (main on the schedule; the pull request's head on
-#   a pull request that changes the reader, the prompt layers or this gate).
-# - `released`: on the schedule and by hand, the latest GitHub release's signed Desktop bundle,
-#   its updater signature checked as the updater does (scripts/verify-update-signature.py,
-#   libsodium through PyNaCl pinned by hash), and
-#   the `tammad` inside it: what people already have. A release older than the first with
-#   `store-smoke` (0.1.71) is skipped with a notice; the flows side covers those versions.
+# Called only: by release.yml (`packaged`, the release's own archives; `publish-release` waits
+# for it) and by live-store-smoke-daily.yml (the schedule, by hand and on pull requests, which
+# also reports a failing daily run). Its one job reads the repository and nothing else, so a
+# caller that grants `contents: read` can call it.
 #
-# A failed scheduled run opens (or comments on) one issue, and the next passing one closes it.
+# Each leg is a platform and a source of `tammad`:
+# - `packaged`: the caller's cli-<platform> archives.
+# - `build`: built from the ref the caller runs on.
+# - `released`: the newest GitHub release (tag v<major>.<minor>.<patch>), its signed Desktop
+#   bundle checked as the updater checks it (scripts/verify-update-signature.py, libsodium
+#   through PyNaCl pinned by hash, and the signed version must be the tag's), and the `tammad`
+#   inside it: what people already have. A release older than the first with `store-smoke`
+#   (0.1.71) is skipped with a notice; the flows side covers those versions.
+#
 # Store-side, Tam-ma/flows runs the latest released `tammad store-smoke` against staging before
 # promoting to production (TAMMA_FLOWS_URL names staging there; this file never sets it).
+#
+# macOS x64 is packaged by release.yml but not smoked here: no Intel runner is used.
 
 on:
   workflow_call:
@@ -27,22 +31,10 @@ on:
         description: "Use the caller's packaged cli-<platform> archives instead of building"
         type: boolean
         default: false
-  schedule:
-    - cron: "17 5 * * *"
-  workflow_dispatch:
-  pull_request:
-    paths:
-      - ".github/workflows/live-store-smoke.yml"
-      - "scripts/verify-update-signature.py"
-      - "scripts/test-verify-update-signature.py"
-      - "scripts/requirements/verify-update-signature.txt"
-      - "crates/tamma-workflows/src/flow_store.rs"
-      - "crates/tamma-workflows/src/role_prompts.rs"
-      - "crates/tamma-workflows/flows/keys.json"
-      - "crates/tamma-threads/src/config/role_prompts.rs"
-      - "crates/tammad/src/flow_store.rs"
-      - "crates/tammad/src/store_smoke.rs"
-      - "crates/tammad/src/store_smoke/**"
+      sources:
+        description: 'The sources of tammad to smoke without release-artifacts, as JSON: ["build"] or ["build", "released"]'
+        type: string
+        default: '["build"]'
 
 permissions: {}
 
@@ -59,10 +51,7 @@ jobs:
       fail-fast: false
       matrix:
         platform: [macos-arm64, linux-x64, windows-x64]
-        source: >-
-          ${{ fromJSON(inputs.release-artifacts && '["packaged"]'
-          || github.event_name == 'pull_request' && '["build"]'
-          || '["build", "released"]') }}
+        source: ${{ fromJSON(inputs.release-artifacts && '["packaged"]' || inputs.sources) }}
         include:
           - platform: macos-arm64
             os: macos-latest
@@ -142,18 +131,47 @@ jobs:
           BUNDLE: ${{ matrix.bundle }}
         run: |
           set -euo pipefail
-          tag=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
-          newer='import sys; v = lambda s: tuple(map(int, s.lstrip("v").split("-")[0].split("."))); sys.exit(v(sys.argv[1]) < v(sys.argv[2]))'
-          if ! python -I -c "$newer" "$tag" "$FIRST_SMOKE_VERSION"; then
-            echo "::notice::The latest release $tag is older than $FIRST_SMOKE_VERSION, the first whose tammad has store-smoke: the released-app leg is skipped. The flows side covers older versions."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            mkdir -p smoke-log
-            echo "{\"platform\":\"$PLATFORM\",\"source\":\"$SOURCE\",\"status\":\"skipped\",\"release\":\"$tag\"}" > smoke-log/result.json
-            exit 0
-          fi
+          # The newest app release: tags v<major>.<minor>.<patch> only (others, flow-runner-*
+          # say, are not app releases). Exit 0: smoke it; 1: older than the first with
+          # store-smoke; 3: a v-tag that is not a version; 4: no v-tag at all.
+          tags=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+            --limit 200 --json tagName --jq '.[].tagName')
+          newest='import re, sys
+          first = tuple(map(int, sys.argv[1].split(".")))
+          found = []
+          for tag in sys.stdin.read().split():
+              if not re.match(r"v[0-9]", tag):
+                  continue
+              m = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)", tag)
+              if not m:
+                  print(tag)
+                  sys.exit(3)
+              found.append((tuple(map(int, m.groups())), tag))
+          if not found:
+              sys.exit(4)
+          version, tag = max(found)
+          print(tag)
+          sys.exit(0 if version >= first else 1)'
+          set +e
+          tag=$(python -I -c "$newest" "$FIRST_SMOKE_VERSION" <<<"$tags")
+          picked=$?
+          set -e
+          case "$picked" in
+            0) ;;
+            1)
+              echo "::notice::The newest release $tag is older than $FIRST_SMOKE_VERSION, the first whose tammad has store-smoke: the released-app leg is skipped. The flows side covers older versions."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              mkdir -p smoke-log
+              echo "{\"platform\":\"$PLATFORM\",\"source\":\"$SOURCE\",\"status\":\"skipped\",\"release\":\"$tag\"}" > smoke-log/result.json
+              exit 0 ;;
+            3) echo "::error::The release tag $tag starts like a version but is not v<major>.<minor>.<patch>."; exit 3 ;;
+            4) echo "::error::No release has a v<major>.<minor>.<patch> tag."; exit 4 ;;
+            *) echo "::error::Picking the newest release failed (exit $picked)."; exit "$picked" ;;
+          esac
           mkdir -p released/out
           gh release download "$tag" -R "$GITHUB_REPOSITORY" -D released -p "$BUNDLE" -p "$BUNDLE.sig"
-          python -I scripts/verify-update-signature.py "released/$BUNDLE" "released/$BUNDLE.sig"
+          python -I scripts/verify-update-signature.py --expect-version "$tag" \
+            "released/$BUNDLE" "released/$BUNDLE.sig"
           case "$BUNDLE" in
             *.app.tar.gz) tar -C released/out -xzf "released/$BUNDLE"
                           bin=$(find released/out -path '*Contents/MacOS/tammad' -type f) ;;
@@ -163,7 +181,11 @@ jobs:
             *.exe) 7z x -y -oreleased/out "released/$BUNDLE" >/dev/null
                    bin=$(find released/out -iname tammad.exe -type f) ;;
           esac
-          test "$(printf '%s\n' "$bin" | grep -c .)" -eq 1
+          found=$(printf '%s\n' "$bin" | grep -c . || true)
+          if [ "$found" -ne 1 ]; then
+            echo "::error::Expected exactly one tammad in $BUNDLE, found $found."
+            exit 1
+          fi
           chmod +x "$bin"
           echo "TAMMAD_BIN=$PWD/$bin" >> "$GITHUB_ENV"
           echo "release=$tag" >> "$GITHUB_OUTPUT"
@@ -220,60 +242,3 @@ jobs:
           path: smoke-log
           if-no-files-found: warn
           retention-days: 14
-
-  # One issue for a failing daily run: opened (or commented on) with the run, the platform and
-  # the codes; closed by the next run that passes.
-  report:
-    name: Report the daily result
-    needs: smoke
-    if: always() && github.event_name == 'schedule'
-    permissions:
-      issues: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TITLE: "Live store smoke fails on the daily run"
-      LABEL: live-store-smoke
-      RESULT: ${{ needs.smoke.result }}
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: live-store-smoke-*
-          path: results
-
-      - name: Open, update or close the issue
-        run: |
-          set -euo pipefail
-          open=$(gh issue list -R "$GITHUB_REPOSITORY" --label "$LABEL" --state open \
-            --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty')
-          if [ "$RESULT" = success ]; then
-            if [ -n "$open" ]; then
-              gh issue close "$open" -R "$GITHUB_REPOSITORY" --comment "The daily run passes again: $RUN_URL"
-            fi
-            exit 0
-          fi
-          python3 -I - "$RUN_URL" > body.md <<'PY'
-          import glob, json, sys
-          rows = []
-          for path in sorted(glob.glob("results/*/result.json")):
-              try:
-                  r = json.load(open(path, encoding="utf-8"))
-              except (OSError, ValueError):
-                  continue
-              refusals = ", ".join(f"{k} x{v}" for k, v in sorted(r.get("refusals", {}).items()))
-              rows.append(f"| {r.get('platform')} | {r.get('source')} | {r.get('release') or '-'} | "
-                          f"{r.get('status')} | {', '.join(r.get('failures', [])) or '-'} | {refusals or '-'} |")
-          print(f"The daily live store smoke failed: {sys.argv[1]}\n")
-          print("| platform | tammad | release | result | failure codes | refusal codes |")
-          print("|---|---|---|---|---|---|")
-          print("\n".join(rows) or "| - | - | - | no result was recorded | - | - |")
-          PY
-          if [ -n "$open" ]; then
-            gh issue comment "$open" -R "$GITHUB_REPOSITORY" --body-file body.md
-          else
-            gh label create "$LABEL" -R "$GITHUB_REPOSITORY" --color B60205 \
-              --description "The daily live flow store smoke is failing" --force
-            gh issue create -R "$GITHUB_REPOSITORY" --title "$TITLE" --label "$LABEL" --body-file body.md
-          fi

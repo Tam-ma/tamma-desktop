@@ -10,6 +10,8 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import nacl.signing
+
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("verify", HERE / "verify-update-signature.py")
 verify = importlib.util.module_from_spec(spec)
@@ -33,6 +35,33 @@ def refused(**kwargs):
 
 def resign(lines):
     return base64.b64encode("\n".join(lines).encode()).decode()
+
+
+def minisign_b64(*lines):
+    """A minisign file as Tauri stores it: its text base64-encoded once more."""
+    return base64.b64encode(("\n".join(lines) + "\n").encode()).decode()
+
+
+def legacy_vector(data):
+    """A key of this test's own, and its legacy `Ed` signature of `data` (the file itself, not
+    a digest), for the path no Tauri release uses now but the updater still takes."""
+    key = nacl.signing.SigningKey(bytes(range(32)))
+    key_id = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+    public = key.verify_key.encode()
+    pubkey = minisign_b64(
+        "untrusted comment: test key",
+        base64.b64encode(b"Ed" + key_id + public).decode(),
+    )
+    signature = key.sign(data).signature
+    trusted = "timestamp:1\tfile:legacy.bin\tversion:0.1.71"
+    global_sig = key.sign(signature + trusted.encode()).signature
+    sig = minisign_b64(
+        "untrusted comment: signature",
+        base64.b64encode(b"Ed" + key_id + signature).decode(),
+        "trusted comment: " + trusted,
+        base64.b64encode(global_sig).decode(),
+    )
+    return pubkey, sig
 
 
 def main():
@@ -60,6 +89,23 @@ def main():
     assert refused(pubkey_b64=PUBKEY, sig_b64=resign(["x"]), prehash=PREHASH) == (
         "not a minisign signature"
     )
+    # The legacy `Ed` form signs the file itself.
+    data = b"a legacy bundle\n"
+    pubkey, sig = legacy_vector(data)
+    assert verify.verify(pubkey, sig, data=data).endswith("version:0.1.71")
+    assert refused(pubkey_b64=pubkey, sig_b64=sig, data=data + b"x") == (
+        "the signature does not match the file"
+    )
+    assert refused(pubkey_b64=pubkey, sig_b64=sig, prehash=PREHASH) == (
+        "a legacy signature needs the file itself"
+    )
+
+    # The signed version must be the release's tag.
+    assert verify.is_version(trusted, "v0.1.70")
+    assert verify.is_version(trusted, "0.1.70")
+    assert not verify.is_version(trusted, "v0.1.71")
+    assert not verify.is_version("timestamp:1\tfile:x", "v0.1.70")
+
     print("verify-update-signature: ok")
     return 0
 

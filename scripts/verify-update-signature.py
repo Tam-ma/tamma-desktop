@@ -10,7 +10,11 @@ Ed25519 is libsodium's, through PyNaCl, installed pinned by hash:
     python -m pip install --require-hashes --only-binary :all: \
         -r scripts/requirements/verify-update-signature.txt
 
-    python3 scripts/verify-update-signature.py FILE FILE.sig [--conf tauri.conf.json]
+    python3 scripts/verify-update-signature.py FILE FILE.sig [--conf tauri.conf.json] \
+        [--expect-version v0.1.71]
+
+With --expect-version, the version the signature's trusted comment names must be that one (a
+leading `v` is ignored): a bundle of another release, signed as it was, is refused too.
 
 Exits 0 when the signature is good and 1 when it is not, and prints only which, with the file's
 name: never a key, a signature or its comments.
@@ -79,6 +83,20 @@ def verify(pubkey_b64, sig_b64, data=None, prehash=None):
     return trusted
 
 
+def signed_version(trusted):
+    """The `version:` field of a trusted comment (Tauri writes `timestamp:… file:… version:…`,
+    tab-separated), or None."""
+    for field in trusted.split("\t"):
+        if field.startswith("version:"):
+            return field[len("version:"):]
+    return None
+
+
+def is_version(trusted, expected):
+    """Whether the trusted comment names `expected` (a leading `v` on it is ignored)."""
+    return signed_version(trusted) == expected.removeprefix("v")
+
+
 def updater_pubkey(conf):
     return json.loads(Path(conf).read_text())["plugins"]["updater"]["pubkey"]
 
@@ -88,11 +106,15 @@ def main(argv=None):
     parser.add_argument("file", type=Path)
     parser.add_argument("sig", type=Path)
     parser.add_argument("--conf", default="apps/desktop/src-tauri/tauri.conf.json")
+    parser.add_argument("--expect-version")
     args = parser.parse_args(argv)
     try:
-        verify(updater_pubkey(args.conf), args.sig.read_text(), data=args.file.read_bytes())
+        trusted = verify(updater_pubkey(args.conf), args.sig.read_text(), data=args.file.read_bytes())
     except ValueError:
         print(f"signature refused: {args.file.name}", file=sys.stderr)
+        return 1
+    if args.expect_version is not None and not is_version(trusted, args.expect_version):
+        print(f"signed for another version: {args.file.name}", file=sys.stderr)
         return 1
     print(f"signature good: {args.file.name}")
     return 0

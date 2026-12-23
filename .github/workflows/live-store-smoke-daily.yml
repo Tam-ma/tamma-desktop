@@ -1,0 +1,95 @@
+name: Live store smoke (daily)
+
+# The live store smoke (live-store-smoke.yml) on main's build and the newest release, daily and
+# by hand, and on main's build of a pull request that changes the reader, the prompt layers or
+# the gate. A failed scheduled run opens (or comments on) one issue, and the next passing one
+# closes it: only this job may write issues, so the reusable file stays callable with
+# `contents: read` (as release.yml calls it).
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/live-store-smoke.yml"
+      - ".github/workflows/live-store-smoke-daily.yml"
+      - "scripts/verify-update-signature.py"
+      - "scripts/test-verify-update-signature.py"
+      - "scripts/requirements/verify-update-signature.txt"
+      - "crates/tamma-workflows/src/flow_store.rs"
+      - "crates/tamma-workflows/src/role_prompts.rs"
+      - "crates/tamma-workflows/flows/keys.json"
+      - "crates/tamma-threads/src/config/role_prompts.rs"
+      - "crates/tamma-threads/src/prompts.rs"
+      - "crates/tammad/src/flow_store.rs"
+      - "crates/tammad/src/store_smoke.rs"
+      - "crates/tammad/src/store_smoke/**"
+
+permissions: {}
+
+jobs:
+  smoke:
+    name: Live store smoke
+    permissions:
+      contents: read
+    uses: ./.github/workflows/live-store-smoke.yml
+    with:
+      sources: ${{ github.event_name == 'pull_request' && '["build"]' || '["build", "released"]' }}
+
+  # One issue for a failing daily run: opened (or commented on) with the run, the platform and
+  # the codes; closed by the next run that passes.
+  report:
+    name: Report the daily result
+    needs: smoke
+    if: always() && github.event_name == 'schedule'
+    permissions:
+      issues: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TITLE: "Live store smoke fails on the daily run"
+      LABEL: live-store-smoke
+      RESULT: ${{ needs.smoke.result }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: live-store-smoke-*
+          path: results
+
+      - name: Open, update or close the issue
+        run: |
+          set -euo pipefail
+          open=$(gh issue list -R "$GITHUB_REPOSITORY" --label "$LABEL" --state open \
+            --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty')
+          if [ "$RESULT" = success ]; then
+            if [ -n "$open" ]; then
+              gh issue close "$open" -R "$GITHUB_REPOSITORY" --comment "The daily run passes again: $RUN_URL"
+            fi
+            exit 0
+          fi
+          python3 -I - "$RUN_URL" > body.md <<'PY'
+          import glob, json, sys
+          rows = []
+          for path in sorted(glob.glob("results/*/result.json")):
+              try:
+                  r = json.load(open(path, encoding="utf-8"))
+              except (OSError, ValueError):
+                  continue
+              refusals = ", ".join(f"{k} x{v}" for k, v in sorted(r.get("refusals", {}).items()))
+              rows.append(f"| {r.get('platform')} | {r.get('source')} | {r.get('release') or '-'} | "
+                          f"{r.get('status')} | {', '.join(r.get('failures', [])) or '-'} | {refusals or '-'} |")
+          print(f"The daily live store smoke failed: {sys.argv[1]}\n")
+          print("| platform | tammad | release | result | failure codes | refusal codes |")
+          print("|---|---|---|---|---|---|")
+          print("\n".join(rows) or "| - | - | - | no result was recorded | - | - |")
+          PY
+          if [ -n "$open" ]; then
+            gh issue comment "$open" -R "$GITHUB_REPOSITORY" --body-file body.md
+          else
+            gh label create "$LABEL" -R "$GITHUB_REPOSITORY" --color B60205 \
+              --description "The daily live flow store smoke is failing" --force
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$TITLE" --label "$LABEL" --body-file body.md
+          fi

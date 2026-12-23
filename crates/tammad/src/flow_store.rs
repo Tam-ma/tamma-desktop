@@ -77,6 +77,51 @@ pub fn open_saved(
     Ok((store, channel))
 }
 
+/// The client every request to the store goes through: the app's name and version as its
+/// `User-Agent` and nothing else about the person, no redirects, `request_timeout` a request.
+fn http_client(config: &FlowStoreConfig) -> Result<Client, HttpError> {
+    Client::builder()
+        .user_agent(concat!("Tamma Desktop/", env!("CARGO_PKG_VERSION")))
+        .redirect(redirect::Policy::none())
+        .timeout(config.request_timeout)
+        .build()
+}
+
+/// Why [`probe_index`] did not take the store's index. Safe to print: no address, no path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexProbe {
+    /// It came and is not one this app trusts (unsigned, another key, another store, ...): no
+    /// later check takes it either.
+    Refused(String),
+    /// It did not come, or could not be saved: a later check may still bring it.
+    NotTaken(String),
+}
+
+/// Asks for the index at `config`'s address now and checks it as a daemon's check does, saving
+/// it under `scratch` (a folder of its own, never a daemon's). Nothing else is fetched.
+pub async fn probe_index(config: &FlowStoreConfig, scratch: PathBuf) -> Result<(), IndexProbe> {
+    let (source, channel) =
+        Source::parse(&config.address).map_err(|r| IndexProbe::Refused(r.to_owned()))?;
+    let http = http_client(config).map_err(|_| IndexProbe::NotTaken("no HTTP client".into()))?;
+    let file = source
+        .get(&http, INDEX, MAX_INDEX_BYTES)
+        .await
+        .map_err(|e| match e {
+            Failed::Refused(r) => IndexProbe::Refused(r.to_string()),
+            other => IndexProbe::NotTaken(other.to_string()),
+        })?;
+    let (name, keys) = (source.name(), config.keys.clone());
+    blocking(move || {
+        FlowStore::open(&scratch, &name, channel, keys)
+            .take_index(&file.bytes, file.etag.as_deref())
+    })
+    .await
+    .map_err(|r| match r {
+        Refused::Save(_) => IndexProbe::NotTaken(r.to_string()),
+        _ => IndexProbe::Refused(r.to_string()),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Source {
     Web(url::Url),
@@ -360,12 +405,7 @@ impl Flows {
                 return None;
             }
         };
-        let http = Client::builder()
-            .user_agent(concat!("Tamma Desktop/", env!("CARGO_PKG_VERSION")))
-            .redirect(redirect::Policy::none())
-            .timeout(config.request_timeout)
-            .build();
-        let http = match http {
+        let http = match http_client(config) {
             Ok(http) => http,
             Err(e) => {
                 tracing::error!(error = %e, "no HTTP client for the flow store; no flows");
