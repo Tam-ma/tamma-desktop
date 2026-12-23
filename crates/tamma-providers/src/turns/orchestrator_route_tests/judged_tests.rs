@@ -7,7 +7,7 @@
 //! levels. The judge here is a fake port: no model is called.
 use super::*;
 use crate::orchestrator_judge::{ApprovalJudge, JudgeReply, JudgeRequest};
-use std::sync::mpsc;
+use std::sync::{mpsc, Condvar};
 
 /// Write then read: `out.txt` is written by the redirect, then read. Inside the verified
 /// sandbox these turns run in, no longer unclear (owner's rule, gridcalc v0.1.54): the rules
@@ -24,6 +24,8 @@ const ALLOW: &str = r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths
 /// A judge port that records each turn and answers `reply`, once `hold` (when set) lets it.
 pub(super) struct FakeJudge {
     pub(super) seen: Mutex<Vec<JudgeRequest>>,
+    /// Told each time a turn is recorded in `seen`.
+    called: Condvar,
     reply: String,
     hold: Mutex<Option<mpsc::Receiver<()>>>,
 }
@@ -32,6 +34,7 @@ impl FakeJudge {
     pub(super) fn new(reply: &str) -> Arc<Self> {
         Arc::new(Self {
             seen: Mutex::default(),
+            called: Condvar::new(),
             reply: reply.into(),
             hold: Mutex::new(None),
         })
@@ -48,6 +51,14 @@ impl FakeJudge {
     pub(super) fn calls(&self) -> usize {
         self.seen.lock().unwrap().len()
     }
+
+    /// Blocks until `n` turns were recorded. The judge runs on a thread of its own, which a
+    /// slow machine may start only after the asking turn stopped waiting for it: waiting on
+    /// the call itself, not on the clock, makes the count certain.
+    pub(super) fn wait_for_calls(&self, n: usize) {
+        let seen = self.seen.lock().unwrap();
+        drop(self.called.wait_while(seen, |seen| seen.len() < n).unwrap());
+    }
 }
 
 impl ApprovalJudge for FakeJudge {
@@ -57,6 +68,7 @@ impl ApprovalJudge for FakeJudge {
         _stopped: &dyn Fn() -> bool,
     ) -> Result<JudgeReply, String> {
         self.seen.lock().unwrap().push(request.clone());
+        self.called.notify_all();
         let held = self.hold.lock().unwrap().take();
         if let Some(held) = held {
             let _ = held.recv();
@@ -366,6 +378,8 @@ fn a_judge_past_its_deadline_sends_the_ask_to_the_person_in_the_main_chat() {
     run.judged_by(judge.clone(), Duration::from_millis(200));
     let req = bash("slow", DISQUALIFIED);
     let (turn, decision, a) = ask_in(&run, "wf-slow", "implement", true, &req);
+    // Held, the judge cannot answer before the deadline, however soon its thread starts.
+    judge.wait_for_calls(1);
     drop(release);
     assert_eq!(judge.calls(), 1);
     assert!(!decision.is_allow(), "the person said no");
