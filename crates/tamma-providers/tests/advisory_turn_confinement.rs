@@ -26,7 +26,7 @@ use tamma_providers::sandbox::CommandSandbox;
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderHub};
 use tamma_sandbox::{probe, SandboxConfig};
 
-const TESTS: [&str; 8] = [
+const TESTS: [&str; 9] = [
     "a_judge_turn_with_no_folder_is_confined_to_the_write_roots",
     "a_flow_planner_turn_with_no_folder_is_confined_to_the_write_roots",
     "without_a_sandbox_a_judge_turn_with_write_roots_still_refuses_to_start",
@@ -35,6 +35,7 @@ const TESTS: [&str; 8] = [
     "a_turn_naming_only_a_temp_folder_is_confined_there",
     "claude_code_gets_a_launcher_for_a_folderless_turn",
     "on_any_driver_a_folderless_turn_runs_in_its_own_folder",
+    "through_the_turn_registry_judge_and_planner_turns_start_confined",
 ];
 
 fn main() {
@@ -87,6 +88,10 @@ fn main() {
     if wanted(TESTS[7]) {
         on_any_driver_a_folderless_turn_runs_in_its_own_folder();
         println!("{}: ok", TESTS[7]);
+    }
+    if wanted(TESTS[8]) {
+        through_the_turn_registry_judge_and_planner_turns_start_confined();
+        println!("{}: ok", TESTS[8]);
     }
 }
 
@@ -266,9 +271,35 @@ fn expresses_write_roots(f: &Folders, sb: &CommandSandbox) -> bool {
     }
 }
 
+/// How a turn reaches the hub: with an execution context made here, or the way the app sends
+/// the judge's and the flow planner's turns (`tamma-workflows` `HubChat`): through the turn
+/// registry, which makes the turn's execution context itself.
+#[derive(Clone, Copy, PartialEq)]
+enum Via {
+    Hub,
+    Registry,
+}
+
 /// One dispatch of `turn` with `roots` set (or not), on a fresh hub: what it was handed.
 fn dispatch(f: &Folders, sb: &Arc<CommandSandbox>, turn: TurnSpec, roots: bool) -> Seen {
-    let dir = f.home.join(if roots { "roots" } else { "plain" });
+    dispatch_via(f, sb, turn, roots, Via::Hub)
+}
+
+fn dispatch_via(
+    f: &Folders,
+    sb: &Arc<CommandSandbox>,
+    turn: TurnSpec,
+    roots: bool,
+    via: Via,
+) -> Seen {
+    // A hub of its own for each dispatch (one test may send several).
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = f.home.join(format!(
+        "{}-{}-{n}",
+        if via == Via::Hub { "hub" } else { "registry" },
+        if roots { "roots" } else { "plain" }
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let factory = ScriptedFactory::new();
     let hub = hub(&dir, factory.clone(), scripted_instance());
@@ -278,8 +309,14 @@ fn dispatch(f: &Folders, sb: &Arc<CommandSandbox>, turn: TurnSpec, roots: bool) 
     if roots {
         std::env::set_var(ENV, std::env::join_paths([f.out.as_path()]).unwrap());
     }
-    let exec = TurnExecutionContext::new(Arc::new(NullSink));
-    let result = hub.run_turn_streaming(turn, &exec);
+    let result = match via {
+        Via::Hub => {
+            let exec = TurnExecutionContext::new(Arc::new(NullSink));
+            hub.run_turn_streaming(turn, &exec)
+        }
+        Via::Registry => tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(|_| {}))
+            .run_owned(&hub, turn, None, None),
+    };
     std::env::remove_var(ENV);
     let v = result.unwrap();
     assert_eq!(v["status"], "completed", "{v}");
@@ -563,6 +600,48 @@ fn on_any_driver_a_folderless_turn_runs_in_its_own_folder() {
         "a driver that wraps no commands gets no sandbox"
     );
     assert!(own_folders(&f.state).is_empty());
+}
+
+/// The benchmark finding (0.1.70, `TAMMA_SANDBOX_WRITE_ROOTS` set): every approval-judge and
+/// visual flow-planner turn was refused for want of a launcher. They reach the hub through the
+/// turn registry (`HubChat` calls `run_owned`), which gives each one an execution context, so
+/// what they lacked was a folder and a scratch folder (`cwd: None`, a default policy). Sent the
+/// same way, both now start in a folder of their own and are confined: to the write roots where
+/// the backend holds them (macOS); where it cannot (Linux) nothing is prepared, and Claude Code
+/// refuses the turn, as it refuses every turn with write roots there (TAM-144).
+fn through_the_turn_registry_judge_and_planner_turns_start_confined() {
+    let f = folders();
+    let Some(sb) = sandbox(&f) else { return };
+    let holds_roots = expresses_write_roots(&f, &sb);
+    for turn in [judge_turn as fn() -> TurnSpec, flow_planner_turn] {
+        let plain = dispatch_via(&f, &sb, turn(), false, Via::Registry);
+        let cwd = ran_in_its_own_folder(&f, &plain);
+        let confined = plain
+            .sandbox
+            .expect("a turn sent through the registry gets a prepared sandbox");
+        assert_eq!(
+            (&confined.run_root, &confined.scratch),
+            (&cwd, &cwd),
+            "one folder for both"
+        );
+
+        let with_roots = dispatch_via(&f, &sb, turn(), true, Via::Registry);
+        let cwd = ran_in_its_own_folder(&f, &with_roots);
+        if holds_roots {
+            let confined = with_roots
+                .sandbox
+                .expect("with write roots set, the turn starts confined to them");
+            assert_eq!(confined.write_roots, Some(vec![f.out.clone()]));
+            assert_eq!(
+                (&confined.run_root, &confined.scratch),
+                (&cwd, &cwd),
+                "one folder for both"
+            );
+            starts_empty(&confined);
+        } else {
+            assert!(with_roots.sandbox.is_none());
+        }
+    }
 }
 
 /// The Orchestrator's chat for a project that is not in Git names only its private temp folder
