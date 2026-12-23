@@ -2,7 +2,7 @@
 schema: 1
 kind: pr
 pr: 1136
-title: A resumed Claude session keeps its previous total while other sessions of the run take turns
+title: A resumed Claude turn records its share of the session's cost and tokens, never the session's totals
 date: 2026-12-23
 session: 27d990d7-6fdf-4f9b-85b2-dcf259620266
 agent: claude-code
@@ -12,25 +12,37 @@ agent: claude-code
 Benchmark finding 6. A developer turn resumed its Claude session after architect turns in
 other sessions of the same run. It recorded the session's running total ($4.045698 and
 $4.299162) as its own cost, when the real costs were $0.646595 and $0.253464. The run's total
-was overstated by $7.44. The hub keeps each session's previous total so it can turn Claude's
-cumulative `total_cost_usd` into a per-turn delta. Its cleanup, though, kept only each
-workflow lineage's newest thread. All roles of a run share one lineage, so the architect's new
-session evicted the developer's baseline. With no baseline, the hub used Claude's per-model
-`costUSD`, which is also the session's running total. Cleanup now keeps every resumable thread.
-On a resumed session the per-model costs are dropped: a turn costs the delta, or a token
-estimate when the previous total is unknown.
+was overstated by $7.44.
+
+The hub keeps each session's previous totals so it can turn Claude's session-wide numbers into
+a turn's share. Its cleanup, though, kept only each workflow lineage's newest thread. All roles
+of a run share one lineage, so the architect's new session evicted the developer's baseline.
+With no baseline, the hub used Claude's per-model `costUSD`, which is also the session's
+running total.
+
+The review (Fable, round 1) found three more problems: the cap evicted by session id; tokens
+were session totals too, so the estimate fallback inflated cost in another bucket; and
+resumed multi-model turns priced cumulative per-model tokens.
+
+Now each session keeps its cost total, its per-model tokens and the order in which its last
+turn settled. The cap evicts the oldest session. A resumed turn records the deltas, with its
+cost on the turn and no per-model pricing. A resumed turn with no known baseline, or with no
+`total_cost_usd`, records no tokens and no cost, carries the `session_baseline_unknown` note,
+and counts as estimated.
 
 ## What we learned
-- Claude's `result.modelUsage` is session-cumulative on a resumed session: its `costUSD` and
-  token counts both span earlier turns. Only `total_cost_usd` minus the kept previous total is
-  per-turn.
+- Claude's `result` is session-wide on a resumed session: `total_cost_usd` and every
+  `modelUsage` entry (its tokens and its `costUSD`) span earlier turns. The driver takes the
+  max of each top-level `usage` bucket and the `modelUsage` sum, so top-level tokens are
+  cumulative too.
 - "Newest thread of the lineage" is not "the session that will be resumed". Workflow steps
-  resume their own sessions (`resume_session_if_same`) while other roles start new ones in
-  the same lineage.
-- The earlier fallback test used a scripted outcome with no `model_usage`, so it never saw the
-  real shape. Cost tests should build outcomes with `claude_result_from_value` from a real
-  `result` frame.
+  resume their own sessions (`resume_session_if_same`) while other roles start new ones in the
+  same lineage. The hub has no signal that a run has finished.
+- Cost tests should build outcomes with `claude_result_from_value` from a real `result` frame
+  with cumulative numbers. Scripted outcomes with no `modelUsage` hid all of this.
 
 ## Open
-- Token counts on resumed Claude turns are session totals: the driver takes the per-bucket max
-  of `usage` and `modelUsage`. This inflates recorded tokens and the fallback estimate.
+- Protecting the sessions of a still-active run from eviction needs a run-finished (or
+  run-active) signal from tamma-workflows to the hub. Today a session is evicted only after
+  256 other sessions on its account have settled a turn since its own last turn.
+- A failed resumed turn with an unknown baseline gets no usage record (no tokens and no cost).

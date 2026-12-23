@@ -19,7 +19,9 @@ use tamma_providers::env_secrets::MemoryEnvSecrets;
 use tamma_providers::events::TURN_USAGE_RECORDED;
 use tamma_providers::hub::{CredentialSpec, TurnSpec};
 use tamma_providers::ids::Billing;
-use tamma_providers::turn_usage::{summarize, GroupBy, TotalsFilter, TurnUsageRecord};
+use tamma_providers::turn_usage::{
+    cost_note, summarize, CostBasis, GroupBy, TotalsFilter, TurnUsageRecord,
+};
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderEvent, ProviderHub};
 
 fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
@@ -152,7 +154,7 @@ impl Fixture {
         let account = self.factory.account("claude-work");
         account.next_turn(result);
         let turn = self.hub.run_turn(Self::claude_turn_spec(workflow)).unwrap();
-        assert_eq!(turn["status"], "completed", "{turn}");
+        assert_eq!(turn["status"], "completed");
         assert_eq!(
             account
                 .requests()
@@ -171,6 +173,18 @@ impl Fixture {
             "model": {"instance_id": "claude-work", "model": "claude-haiku-4-5"},
             "estimated_input_tokens": 10_000, "max_output_tokens": 100
         }))
+    }
+
+    /// Each kept session's previous cost total, by session.
+    fn watermark_costs(&self) -> Value {
+        let account = &self.watermarks()["claude-work"];
+        let costs: serde_json::Map<String, Value> = account
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(session, kept)| (session.clone(), kept["cost_micros"].clone()))
+            .collect();
+        Value::Object(costs)
     }
 
     fn watermarks(&self) -> Value {
@@ -217,7 +231,7 @@ fn claude_resumes_record_deltas_and_preserve_the_watermark_across_restart() {
 }
 
 #[test]
-fn claude_resumes_use_estimates_when_a_delta_is_unavailable() {
+fn claude_resumes_record_no_cost_when_a_delta_is_unavailable() {
     let fx = Fixture::with_billing(Billing::Api);
     // An older session can be resumed even when it has no cost watermark.
     assert_eq!(fx.claude_cost_turn("wf", "s1", None, None), None);
@@ -239,10 +253,21 @@ fn claude_resumes_use_estimates_when_a_delta_is_unavailable() {
         None
     );
     let budget = fx.hub.budget_status(None).unwrap();
-    // All five turns without a usable reported delta (including the first turn before custom
-    // prices were set) share the single turn-usage rate ($1/MTok × 10k input = 10_000 micros).
-    assert_eq!(budget["totals"]["estimated_usd"]["micros"], 50_000);
+    // Only the first turn, a new session without a reported total, is priced from its tokens
+    // ($1/MTok × 10k input). A resumed turn without a usable delta reported session-wide
+    // numbers only: nothing of it is priced as the turn's.
+    assert_eq!(budget["totals"]["estimated_usd"]["micros"], 10_000);
     assert_eq!(budget["totals"]["actual_usd"]["micros"], 100_000);
+    let unknown = fx
+        .records()
+        .iter()
+        .filter(|r| {
+            r.cost_notes
+                .iter()
+                .any(|n| n == cost_note::SESSION_BASELINE_UNKNOWN)
+        })
+        .count();
+    assert_eq!(unknown, 4);
 }
 
 #[test]
@@ -265,7 +290,7 @@ fn a_new_claude_session_on_the_same_account_records_its_full_cost() {
 }
 
 #[test]
-fn interrupted_claude_resumes_use_an_estimate_and_keep_only_the_uncertain_hold() {
+fn interrupted_claude_resumes_leave_the_next_turn_unknown_and_keep_only_the_uncertain_hold() {
     for (kind, message, uncertain) in [
         (ErrorKind::Unknown, "Claude reported an error", false),
         (ErrorKind::Cancelled, "turn cancelled by the operator", true),
@@ -328,7 +353,8 @@ fn interrupted_claude_resumes_use_an_estimate_and_keep_only_the_uncertain_hold()
         );
         let settled = fx.hub.budget_status(None).unwrap();
         assert_eq!(settled["reservations"], failed["reservations"]);
-        assert_eq!(settled["totals"]["estimated_usd"]["micros"], 10_000);
+        // The turn after the interruption had no baseline, so it has no cost at all.
+        assert_eq!(settled["totals"]["estimated_usd"]["micros"], 0);
         assert_eq!(settled["totals"]["actual_usd"]["micros"], 550_000);
     }
 }
@@ -351,7 +377,7 @@ fn claude_resume_with_empty_result_session_keeps_the_requested_watermark() {
         fx.records().pop().unwrap().provider_reported_cost_usd,
         Some(format_usd(300_000))
     );
-    assert_eq!(fx.watermarks()["claude-work"], json!({"s1": 800_000}));
+    assert_eq!(fx.watermark_costs(), json!({"s1": 800_000}));
     assert_eq!(
         fx.claude_cost_turn("wf", "s1", Some("s1"), Some(900_000)),
         Some(format_usd(100_000))
@@ -372,7 +398,7 @@ fn claude_watermarks_skip_review_and_ephemeral_turns_and_clear_on_auth_changes()
         turn.role = Some(role.into());
         turn.ephemeral = ephemeral;
         assert_eq!(fx.hub.run_turn(turn).unwrap()["status"], "completed");
-        assert_eq!(fx.watermarks()["claude-work"], json!({"s1": 500_000}));
+        assert_eq!(fx.watermark_costs(), json!({"s1": 500_000}));
     }
     fx.hub
         .set_credential(
@@ -421,7 +447,7 @@ fn claude_watermarks_drop_replaced_sessions_and_are_capped_per_account() {
         fx.claude_cost_turn("wf", "s2", Some("s1"), Some(100_000)),
         None
     );
-    assert_eq!(fx.watermarks()["claude-work"], json!({"s2": 100_000}));
+    assert_eq!(fx.watermark_costs(), json!({"s2": 100_000}));
 
     for n in 0..256 {
         let session = format!("thread-{n:03}");
@@ -435,31 +461,92 @@ fn claude_watermarks_drop_replaced_sessions_and_are_capped_per_account() {
         fx.claude_cost_turn("wf", "s2", Some("s2"), Some(200_000)),
         None
     );
-    assert_eq!(fx.watermarks()["claude-work"]["s2"], 200_000);
+    assert_eq!(fx.watermark_costs()["s2"], 200_000);
 }
 
-/// A Claude `result` as the CLI sends it: on a resumed session both `total_cost_usd` and the
-/// per-model `costUSD` are the session's running total, not the turn's cost.
-fn claude_session_result(session: &str, total_usd: f64) -> TurnOutcome {
-    claude_result_from_value(&json!({
+/// One model's line in a Claude `result`'s `modelUsage`: on a resumed session its tokens and
+/// `costUSD` are the session's totals so far.
+struct ModelLine {
+    model: &'static str,
+    input: u64,
+    cached: u64,
+    cache_write: u64,
+    output: u64,
+    cost_usd: f64,
+}
+
+/// A one-model line whose cost is the session's total, with no tokens.
+fn line(cost_usd: f64) -> ModelLine {
+    ModelLine {
+        model: "claude-haiku-4-5",
+        input: 0,
+        cached: 0,
+        cache_write: 0,
+        output: 0,
+        cost_usd,
+    }
+}
+
+/// A Claude `result` frame as the CLI sends it. `total_usd` is its `total_cost_usd`, left out
+/// when `None`.
+fn claude_result(session: &str, total_usd: Option<f64>, models: &[ModelLine]) -> TurnOutcome {
+    let model_usage: serde_json::Map<String, Value> = models
+        .iter()
+        .map(|m| {
+            (
+                m.model.to_owned(),
+                json!({
+                    "inputTokens": m.input, "outputTokens": m.output,
+                    "cacheReadInputTokens": m.cached, "cacheCreationInputTokens": m.cache_write,
+                    "costUSD": m.cost_usd
+                }),
+            )
+        })
+        .collect();
+    let mut frame = json!({
         "type": "result", "subtype": "success", "is_error": false, "result": "done",
-        "session_id": session, "total_cost_usd": total_usd,
-        "usage": {"input_tokens": 10_000, "output_tokens": 0},
-        "modelUsage": {"claude-haiku-4-5": {
-            "inputTokens": 10_000, "outputTokens": 0, "cacheReadInputTokens": 0,
-            "cacheCreationInputTokens": 0, "costUSD": total_usd
-        }}
-    }))
-    .unwrap()
+        "session_id": session, "usage": {"input_tokens": 0, "output_tokens": 0},
+        "modelUsage": model_usage
+    });
+    if let Some(total) = total_usd {
+        frame["total_cost_usd"] = json!(total);
+    }
+    claude_result_from_value(&frame).unwrap()
+}
+
+/// What the Claude driver reports for a `result` with no `total_cost_usd`: the summed
+/// per-model `costUSD`, as an incremental cost.
+fn summed_model_costs(mut outcome: TurnOutcome) -> TurnOutcome {
+    let sum = outcome
+        .model_usage
+        .iter()
+        .filter_map(|e| e.reported_cost_micros)
+        .sum::<Micros>();
+    outcome.reported_cost_micros = Some(sum);
+    outcome.reported_cost_is_incremental = true;
+    outcome
+}
+
+fn has_note(record: &TurnUsageRecord, note: &str) -> bool {
+    record.cost_notes.iter().any(|n| n == note)
 }
 
 impl Fixture {
-    /// One workflow step in a session of its own, the way a run's roles take their turns: a
-    /// fresh session, or (`resume`) the step's own earlier session. Returns the record.
-    fn claude_step(&self, session: &str, resume: Option<&str>, total_usd: f64) -> TurnUsageRecord {
+    /// One step of the run `wf-run` in a session of its own, the way a run's roles take their
+    /// turns: a fresh session, or (`resume`) the step's own earlier session.
+    fn claude_step(&self, outcome: TurnOutcome, resume: Option<&str>) -> TurnUsageRecord {
+        self.claude_step_in("wf-run", outcome, resume)
+    }
+
+    fn claude_step_in(
+        &self,
+        workflow: &str,
+        outcome: TurnOutcome,
+        resume: Option<&str>,
+    ) -> TurnUsageRecord {
         let account = self.factory.account("claude-work");
-        account.next_turn(claude_session_result(session, total_usd));
-        let mut turn = Self::claude_turn_spec("wf-run");
+        account.next_turn(outcome);
+        let mut turn = Self::claude_turn_spec(workflow);
         turn.fresh_session = true;
         turn.resume_session_if_same = resume.map(|thread| {
             (
@@ -469,7 +556,7 @@ impl Fixture {
             )
         });
         let result = self.hub.run_turn(turn).unwrap();
-        assert_eq!(result["status"], "completed", "{result}");
+        assert_eq!(result["status"], "completed");
         assert_eq!(
             account
                 .requests()
@@ -497,6 +584,17 @@ impl Fixture {
     }
 }
 
+fn cost(r: &TurnUsageRecord) -> (Option<Micros>, Option<String>) {
+    (
+        r.equivalent_cost_micros,
+        r.provider_reported_cost_usd.clone(),
+    )
+}
+
+fn reported(v: Micros) -> (Option<Micros>, Option<String>) {
+    (Some(v), Some(format_usd(v)))
+}
+
 /// Benchmark finding 6: a developer turn that resumed its session after architect turns in
 /// other sessions of the same run recorded the session's running total ($4.045698) as its
 /// cost. Its cost is the rise over the session's previous total ($3.399103), also after a
@@ -504,34 +602,29 @@ impl Fixture {
 #[test]
 fn a_resumed_claude_session_keeps_its_previous_total_across_other_sessions_of_the_run() {
     let mut fx = Fixture::with_billing(Billing::Api);
-    let cost = |r: &TurnUsageRecord| {
-        (
-            r.equivalent_cost_micros,
-            r.provider_reported_cost_usd.clone(),
-        )
+    let step = |fx: &Fixture, session: &str, resume, total: f64| {
+        fx.claude_step(claude_result(session, Some(total), &[line(total)]), resume)
     };
-    let reported = |v: Micros| (Some(v), Some(format_usd(v)));
+    assert_eq!(cost(&step(&fx, "dev", None, 3.399103)), reported(3_399_103));
     assert_eq!(
-        cost(&fx.claude_step("dev", None, 3.399103)),
-        reported(3_399_103)
-    );
-    assert_eq!(
-        cost(&fx.claude_step("arch-1", None, 0.510213)),
+        cost(&step(&fx, "arch-1", None, 0.510213)),
         reported(510_213)
     );
     assert_eq!(
-        cost(&fx.claude_step("dev", Some("dev"), 4.045698)),
+        cost(&step(&fx, "dev", Some("dev"), 4.045698)),
         reported(646_595)
     );
     let _before_restart = fx.reopen();
     assert_eq!(
-        cost(&fx.claude_step("arch-2", None, 0.410244)),
+        cost(&step(&fx, "arch-2", None, 0.410244)),
         reported(410_244)
     );
-    let last = fx.claude_step("dev", Some("dev"), 4.299162);
+    let last = step(&fx, "dev", Some("dev"), 4.299162);
     assert_eq!(cost(&last), reported(253_464));
     // The model's share is the turn's cost too, not the session's total.
     assert_eq!(last.trace.model_usage[0].cost_micros, Some(253_464));
+    // A total that did not move is a turn that cost nothing.
+    assert_eq!(cost(&step(&fx, "dev", Some("dev"), 4.299162)), reported(0));
     let budget = fx.hub.budget_status(None).unwrap();
     assert_eq!(
         budget["totals"]["actual_usd"]["micros"],
@@ -539,26 +632,192 @@ fn a_resumed_claude_session_keeps_its_previous_total_across_other_sessions_of_th
     );
 }
 
-/// When the previous total of a resumed session is unknown (it was evicted, or its last turn
-/// failed), the turn's cost is an estimate from its tokens, never the session's running total.
+/// The tokens of a resumed turn are its share of the session's: the run's developer session
+/// had read 6,032,577 cached tokens before the turn and 7,786,812 after it.
 #[test]
-fn a_resumed_claude_session_without_a_previous_total_is_estimated_not_charged_its_total() {
+fn a_resumed_claude_turn_records_its_share_of_the_session_tokens() {
+    let fx = Fixture::with_billing(Billing::Api);
+    let session = |cost_usd, input, cached, cache_write, output| ModelLine {
+        model: "claude-haiku-4-5",
+        input,
+        cached,
+        cache_write,
+        output,
+        cost_usd,
+    };
+    let before = session(3.399103, 131, 6_032_577, 180_210, 36_325);
+    fx.claude_step(claude_result("dev", Some(3.399103), &[before]), None);
+    let after = session(4.045698, 146, 7_786_812, 209_944, 40_410);
+    let record = fx.claude_step(claude_result("dev", Some(4.045698), &[after]), Some("dev"));
+    let share = TokenUsage {
+        input_tokens: 15,
+        output_tokens: 4_085,
+        cached_input_tokens: 1_754_235,
+        reasoning_tokens: 0,
+        cache_write_input_tokens: 29_734,
+    };
+    assert_eq!(record.trace.model_usage[0].usage, share);
+    assert_eq!(record.tokens.input.0, Some(15));
+    assert_eq!(record.tokens.output.0, Some(4_085));
+    assert_eq!(record.tokens.cache_read.0, Some(1_754_235));
+    assert_eq!(record.tokens.cache_write.0, Some(29_734));
+    assert_eq!(cost(&record), reported(646_595));
+}
+
+/// When a resumed session's previous totals are unknown (evicted, or its last turn failed or
+/// reported no total), its numbers span earlier turns: none is recorded or priced as the turn's.
+#[test]
+fn a_resumed_claude_session_without_a_previous_total_has_no_cost_or_tokens() {
     let fx = Fixture::with_billing(Billing::Api);
     fx.set_claude_price();
-    let record = fx.claude_step("dev", Some("dev"), 4.045698);
-    assert_eq!(record.provider_reported_cost_usd, None);
-    // $1/MTok × 10k input tokens.
-    assert_eq!(record.equivalent_cost_micros, Some(10_000));
-    assert_eq!(record.trace.model_usage[0].cost_micros, Some(10_000));
+    let session = ModelLine {
+        input: 7_786_958,
+        output: 40_410,
+        ..line(4.045698)
+    };
+    let record = fx.claude_step(
+        claude_result("dev", Some(4.045698), &[session]),
+        Some("dev"),
+    );
+    assert_eq!(cost(&record), (None, None));
+    assert!(
+        has_note(&record, cost_note::SESSION_BASELINE_UNKNOWN),
+        "{:?}",
+        record.cost_notes
+    );
+    assert_eq!(record.cost_basis, CostBasis::Estimated);
+    assert!(!record.tokens.any_reported());
+    assert!(record.trace.model_usage.is_empty());
     let budget = fx.hub.budget_status(None).unwrap();
     assert_eq!(budget["totals"]["actual_usd"]["micros"], 0);
-    assert_eq!(budget["totals"]["estimated_usd"]["micros"], 10_000);
-    // The total it reported is the baseline for the session's next turn.
-    assert_eq!(
-        fx.claude_step("dev", Some("dev"), 4.1)
-            .provider_reported_cost_usd,
-        Some(format_usd(54_302))
+    assert_eq!(budget["totals"]["estimated_usd"]["micros"], 0);
+    let summary = summarize(&fx.records(), &TotalsFilter::default(), &[]);
+    assert_eq!(summary.total.estimated_turns, 1);
+    // The totals it reported are the baseline for the session's next turn.
+    let next = ModelLine {
+        input: 7_787_000,
+        output: 41_000,
+        ..line(4.1)
+    };
+    let record = fx.claude_step(claude_result("dev", Some(4.1), &[next]), Some("dev"));
+    assert_eq!(cost(&record), reported(54_302));
+    assert_eq!(record.tokens.input.0, Some(42));
+    assert_eq!(record.tokens.output.0, Some(590));
+}
+
+/// A resumed `result` with no `total_cost_usd` gives no share: the driver's sum of the
+/// per-model `costUSD` is the session's total, never the turn's.
+#[test]
+fn a_resumed_claude_turn_without_a_session_total_is_unknown_not_its_model_costs() {
+    let fx = Fixture::with_billing(Billing::Api);
+    let first = fx.claude_step(
+        summed_model_costs(claude_result("dev", None, &[line(0.1)])),
+        None,
     );
+    assert_eq!(cost(&first), reported(100_000));
+    let second = fx.claude_step(
+        summed_model_costs(claude_result("dev", None, &[line(0.25)])),
+        Some("dev"),
+    );
+    assert_eq!(cost(&second), (None, None));
+    assert!(has_note(&second, cost_note::SESSION_BASELINE_UNKNOWN));
+    // That turn kept no baseline, so the next total is not split either; the one after is.
+    for (total, expected) in [(0.4, None), (0.45, Some(50_000))] {
+        let record = fx.claude_step(
+            claude_result("dev", Some(total), &[line(total)]),
+            Some("dev"),
+        );
+        assert_eq!(record.provider_reported_cost_usd, expected.map(format_usd));
+    }
+    let budget = fx.hub.budget_status(None).unwrap();
+    assert_eq!(budget["totals"]["actual_usd"]["micros"], 150_000);
+}
+
+/// A resumed turn that ran two models (the main model and a helper) has its cost on the turn:
+/// each model gets its share of the tokens, unpriced, so no split can disagree with the cost.
+#[test]
+fn a_resumed_two_model_claude_turn_puts_its_cost_on_the_turn() {
+    let fx = Fixture::with_billing(Billing::Api);
+    let models = |sonnet: (u64, f64), haiku: (u64, f64)| {
+        [
+            ModelLine {
+                model: "claude-sonnet-4-5",
+                output: sonnet.0,
+                ..line(sonnet.1)
+            },
+            ModelLine {
+                model: "claude-haiku-4-5",
+                output: haiku.0,
+                ..line(haiku.1)
+            },
+        ]
+    };
+    let first = fx.claude_step(
+        claude_result("dev", Some(0.32), &models((1_000, 0.30), (200, 0.02))),
+        None,
+    );
+    assert_eq!(cost(&first), reported(320_000));
+    let record = fx.claude_step(
+        claude_result("dev", Some(0.55), &models((2_500, 0.50), (500, 0.05))),
+        Some("dev"),
+    );
+    assert_eq!(cost(&record), reported(230_000));
+    assert!(
+        !has_note(&record, cost_note::SPLIT_MISMATCH),
+        "{:?}",
+        record.cost_notes
+    );
+    let entry = |model: &str| {
+        record
+            .trace
+            .model_usage
+            .iter()
+            .find(|e| e.model == model)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(entry("claude-sonnet-4-5").usage.output_tokens, 1_500);
+    assert_eq!(entry("claude-haiku-4-5").usage.output_tokens, 300);
+    assert_eq!(entry("claude-sonnet-4-5").cost_micros, None);
+    assert_eq!(entry("claude-haiku-4-5").cost_micros, None);
+    assert_eq!(entry("unknown").cost_micros, Some(230_000));
+    let by_model = summarize([&record], &TotalsFilter::default(), &[GroupBy::Model]);
+    assert_eq!(
+        by_model.groups[&GroupBy::Model]
+            .iter()
+            .map(|g| g.equivalent_cost_micros)
+            .sum::<i64>(),
+        230_000
+    );
+}
+
+/// The cap on kept sessions evicts the one whose last turn settled longest ago. Here the live
+/// session sorts first by id but is not the oldest: it keeps its baseline.
+#[test]
+fn the_claude_session_cap_evicts_the_oldest_session_not_the_first_by_id() {
+    let fx = Fixture::with_billing(Billing::Api);
+    let new_session = |workflow: &str, session: &str| {
+        fx.claude_step_in(
+            workflow,
+            claude_result(session, Some(0.1), &[line(0.1)]),
+            None,
+        );
+    };
+    new_session("wf-old", "zz-old");
+    new_session("wf-run", "00-live");
+    for n in 0..255 {
+        new_session(&format!("wf-{n:03}"), &format!("s-{n:03}"));
+    }
+    let kept = fx.watermark_costs();
+    let kept = kept.as_object().unwrap();
+    assert_eq!(kept.len(), 256);
+    assert!(kept.contains_key("00-live"));
+    assert!(!kept.contains_key("zz-old"));
+    let resumed = fx.claude_step(
+        claude_result("00-live", Some(0.35), &[line(0.35)]),
+        Some("00-live"),
+    );
+    assert_eq!(cost(&resumed), reported(250_000));
 }
 
 #[test]
@@ -1617,6 +1876,7 @@ fn provider_reported_cost_per_model_grouping_incomplete_pricing_and_legacy_norma
             duration_ms: Some(1_000),
             provider_reported_cost_micros: rep,
             single_request: false,
+            session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
         };
 
     let sonnet_10 = ModelTokenUsage {
@@ -1985,6 +2245,7 @@ fn untied_turn_level_reported_cost_stays_under_unknown_without_allocating_to_mod
             duration_ms: Some(1_000),
             provider_reported_cost_micros: Some(420_000),
             single_request: false,
+            session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
         },
     );
     assert_eq!(rec.equivalent_cost_micros, Some(420_000));
@@ -2068,6 +2329,7 @@ fn untied_turn_level_reported_cost_stays_under_unknown_without_allocating_to_mod
             duration_ms: Some(1_000),
             provider_reported_cost_micros: Some(420_000),
             single_request: false,
+            session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
         },
     );
     assert_eq!(priced_vs_total.equivalent_cost_micros, Some(420_000));
@@ -2149,6 +2411,7 @@ fn untied_turn_level_reported_cost_stays_under_unknown_without_allocating_to_mod
             duration_ms: Some(1_000),
             provider_reported_cost_micros: Some(420_000),
             single_request: false,
+            session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
         },
     );
     let unk = untied_unpriced
@@ -2172,41 +2435,6 @@ fn untied_turn_level_reported_cost_stays_under_unknown_without_allocating_to_mod
             .sum::<i64>(),
         420_000
     );
-}
-
-#[test]
-fn resumed_claude_incremental_costs_never_subtract_prior_watermarks() {
-    let fx = Fixture::with_billing(Billing::Api);
-    let acct = fx.factory.account("claude-work");
-    for (cost, label) in [(100_000, "first"), (200_000, "second")] {
-        let mut o = outcome(
-            Some("claude-sonnet-4-5"),
-            TokenUsage {
-                output_tokens: 10,
-                ..TokenUsage::default()
-            },
-            Some(UsageReported::all()),
-        );
-        o.native_thread_id = Some("s-inc-res".into());
-        o.reported_cost_micros = Some(cost);
-        o.reported_cost_is_incremental = true;
-        acct.next_turn(o);
-        let res = fx
-            .hub
-            .run_turn(Fixture::claude_turn_spec("wf-inc-res"))
-            .unwrap();
-        assert_eq!(res["status"], "completed", "{label}: {res}");
-        let rec = fx.records().pop().unwrap();
-        assert_eq!(rec.equivalent_cost_micros, Some(cost), "{label}");
-        assert_eq!(
-            rec.provider_reported_cost_usd,
-            Some(format_usd(cost)),
-            "{label}"
-        );
-    }
-    // Ledger must hold $0.10 + $0.20 = $0.30 (never $0.10 + $0.10 = $0.20 from watermark subtraction).
-    let budget = fx.hub.budget_status(None).unwrap();
-    assert_eq!(budget["totals"]["actual_usd"]["micros"], 300_000);
 }
 
 #[test]
@@ -2437,6 +2665,7 @@ fn per_model_reporting_flags_survive_serialization_into_grouped_totals() {
             duration_ms: Some(1_000),
             provider_reported_cost_micros: None,
             single_request: false,
+            session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
         },
     );
     // Round-trip through JSON (as stored in the event log / read back by daemon totals).
@@ -2520,6 +2749,7 @@ fn reported_turn_total_wins_over_disagreeing_splits_and_flags_split_mismatch() {
             duration_ms: Some(1_000),
             provider_reported_cost_micros: Some(420_000),
             single_request: false,
+            session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
         },
     );
     // Authoritative turn total is $0.42 (NOT $0.50); entries stay as reported ($0.30, $0.20)
@@ -2555,53 +2785,6 @@ fn reported_turn_total_wins_over_disagreeing_splits_and_flags_split_mismatch() {
     let s = summarize([&rec], &TotalsFilter::default(), &[GroupBy::Model]);
     assert_eq!(s.total.equivalent_cost_micros, 420_000);
     assert_eq!(s.total.cost_known_turns, 1);
-}
-
-#[test]
-fn claude_watermark_advances_on_incremental_between_cumulative_turns() {
-    use tamma_providers::turn_usage::CostSource;
-    let fx = Fixture::with_billing(Billing::Api);
-    let acct = fx.factory.account("claude-work");
-    // Turn 1: cumulative $0.50 -> charges $0.50 (watermark = $0.50).
-    // Turn 2: incremental $0.20 -> charges $0.20 and advances watermark to $0.70.
-    // Turn 3: cumulative $1.00 -> charges $1.00 - $0.70 = $0.30 (NOT $0.01 estimated!).
-    let cases = [
-        (500_000, false, "u-wm-1"),
-        (200_000, true, "u-wm-2"),
-        (1_000_000, false, "u-wm-3"),
-    ];
-    for (cost, is_inc, uid) in cases {
-        let mut o = outcome(
-            Some("claude-sonnet-4-5"),
-            TokenUsage {
-                input_tokens: 100,
-                output_tokens: 100,
-                ..TokenUsage::default()
-            },
-            Some(UsageReported::all()),
-        );
-        o.native_thread_id = Some("ses-claude-wm".into());
-        o.reported_cost_micros = Some(cost);
-        o.reported_cost_is_incremental = is_inc;
-        o.usage_id = Some(uid.into());
-        acct.next_turn(o);
-        let res = fx
-            .hub
-            .run_turn(Fixture::claude_turn_spec("wf-claude-wm"))
-            .unwrap();
-        assert_eq!(res["status"], "completed", "{res}");
-    }
-    let recs = fx.records();
-    assert_eq!(recs.len(), 3);
-    assert_eq!(recs[0].equivalent_cost_micros, Some(500_000));
-    assert_eq!(recs[1].equivalent_cost_micros, Some(200_000));
-    assert_eq!(recs[2].equivalent_cost_micros, Some(300_000));
-    assert_eq!(
-        recs[2].trace.cost_source,
-        Some(CostSource::ProviderReported)
-    );
-    let budget = fx.hub.budget_status(None).unwrap();
-    assert_eq!(budget["totals"]["actual_usd"]["micros"], 1_000_000);
 }
 
 #[test]
@@ -2703,6 +2886,7 @@ fn known_model_with_no_reported_tokens_or_cost_reports_zero_cost_known_turns() {
             duration_ms: Some(1_000),
             provider_reported_cost_micros: None,
             single_request: true,
+            session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
         },
     );
     assert_eq!(rec.equivalent_cost_micros, None);

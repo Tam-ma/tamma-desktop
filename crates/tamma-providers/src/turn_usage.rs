@@ -387,6 +387,24 @@ pub struct TurnFacts {
     /// The turn was one model request, so its prompt size is that request's prompt size (and a
     /// context tier can be applied exactly).
     pub single_request: bool,
+    /// How the reported numbers relate to a resumed native session.
+    pub session_totals: SessionTotals,
+}
+
+/// How a turn's reported numbers relate to a resumed native session. Claude reports
+/// session-wide totals (`total_cost_usd`, `modelUsage`); the hub turns them into the turn's
+/// share against the session's previous totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionTotals {
+    /// The numbers are the turn's own: a new session, or a provider that reports per turn.
+    TurnOwn,
+    /// A resumed session's numbers less its previous totals. The reported cost is the
+    /// turn's; per-model entries carry token shares and are not priced on their own.
+    Delta,
+    /// A resumed session whose previous totals are unknown: its numbers span earlier turns, so
+    /// none was kept as the turn's. The turn is estimated with
+    /// [`cost_note::SESSION_BASELINE_UNKNOWN`] and has no cost.
+    BaselineUnknown,
 }
 
 impl TurnUsageRecord {
@@ -596,6 +614,9 @@ pub mod cost_note {
     /// Per-model reported entries disagreed with the provider-reported turn total; the turn's
     /// authoritative cost is the provider-reported total and entries are shown as reported.
     pub const SPLIT_MISMATCH: &str = "split_mismatch";
+    /// The turn resumed a session whose previous totals are unknown, so the session-wide numbers
+    /// it reported could not be split into this turn's share: its tokens and cost are unknown.
+    pub const SESSION_BASELINE_UNKNOWN: &str = "session_baseline_unknown";
 }
 
 fn push_unique(notes: &mut Vec<String>, note: &str) {
@@ -685,7 +706,12 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
     let mut priced_entries: Vec<PricedModelUsage> = Vec::new();
     let mut all_entries_provider_reported = false;
 
-    let (resolved, mut cost, mut basis, prices) = if !f.model_usage.is_empty() {
+    let (resolved, mut cost, mut basis, prices) = if f.session_totals
+        == SessionTotals::BaselineUnknown
+    {
+        push_unique(&mut notes, cost_note::SESSION_BASELINE_UNKNOWN);
+        (None, None, CostBasis::Estimated, UnitPrices::default())
+    } else if !f.model_usage.is_empty() {
         let mut sum_input = 0u64;
         let mut sum_output = 0u64;
         let mut sum_cache_read = 0u64;
@@ -712,7 +738,11 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
             // Keep channel availability strictly per message/model entry; never mark a channel
             // reported on one model just because another model or top-level field reported it.
             let entry_tokens = TurnTokens::from_usage(&entry.usage, entry.reported);
-            let res = pricing.resolve(&entry.model);
+            // A resumed session's share has its cost on the turn: a model's tokens are not
+            // priced into a split that could disagree with it.
+            let res = (f.session_totals != SessionTotals::Delta)
+                .then(|| pricing.resolve(&entry.model))
+                .flatten();
             let mut model_priced_cost: Option<Micros> = None;
             if let Some(ref res) = res {
                 let mut entry_notes = Vec::new();
@@ -1382,6 +1412,7 @@ mod tests {
             duration_ms: Some(1_000),
             provider_reported_cost_micros: None,
             single_request: false,
+            session_totals: SessionTotals::TurnOwn,
         }
     }
 

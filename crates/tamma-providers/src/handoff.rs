@@ -452,15 +452,6 @@ pub struct ProviderThread {
     pub divergent: bool,
 }
 
-impl ProviderThread {
-    /// Whether `(instance, generation)` can still resume this thread.
-    pub fn resumable_by(&self, instance_id: &str, generation: u64) -> bool {
-        self.instance_id == instance_id
-            && self.credential_generation == generation
-            && !self.divergent
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HandoffStrategy {
@@ -626,10 +617,9 @@ impl Lineage {
 
     /// The newest compatible, non-divergent native thread for `(instance, generation)`.
     pub fn compatible_thread(&self, instance_id: &str, generation: u64) -> Option<&ProviderThread> {
-        self.threads
-            .iter()
-            .rev()
-            .find(|t| t.resumable_by(instance_id, generation))
+        self.threads.iter().rev().find(|t| {
+            t.instance_id == instance_id && t.credential_generation == generation && !t.divergent
+        })
     }
 
     /// What a fresh-session turn of `stage_id` is handed: the attempts at it that stopped

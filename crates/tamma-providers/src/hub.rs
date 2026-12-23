@@ -28,6 +28,7 @@ use crate::chains::{
     evaluate, sibling_subscriptions, CandidateDecision, ChainConfig, ChainEntry, Exclusion,
     ModelTier, Oracle, ProviderChain, RoutingRequest, SwitchContext, SwitchMode,
 };
+use crate::claude_totals::ClaudeBaseline;
 use crate::clock::{rfc3339, Clock, SystemClock};
 use crate::cost::{format_usd, Attribution, Bucket, CostLedger, Micros, Period, PriceBook};
 use crate::credits::{CreditLedger, Redemption, RedemptionStatus};
@@ -51,6 +52,7 @@ use crate::registry::{
 };
 use crate::roles::Standing;
 use crate::setup::{LoginOutcome, LoginRegistry, LoginView};
+use crate::turn_usage::SessionTotals;
 use crate::usage::{PlanLimit, ProbeApply, Unavailability, UsageSample, UsageState, UsageWindow};
 
 /// 2: removing an account frees its id (version 1 kept a tombstone that blocked it forever).
@@ -264,9 +266,9 @@ struct HubState {
     chains: ChainConfig,
     routes: BTreeMap<String, WorkflowRoute>,
     lineages: BTreeMap<String, Lineage>,
-    /// Last Claude cost totals by account and native session, stored alongside the ledger.
+    /// Last Claude session totals by account and native session, stored alongside the ledger.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    claude_cost_totals: BTreeMap<String, BTreeMap<String, Micros>>,
+    claude_cost_totals: BTreeMap<String, BTreeMap<String, ClaudeBaseline>>,
     #[serde(default)]
     pending_switches: BTreeMap<String, PendingSwitch>,
     credits: CreditLedger,
@@ -2711,132 +2713,76 @@ fn sel_of(d: &CandidateDecision) -> Selection {
 }
 
 impl HubState {
-    fn take_claude_watermark(&mut self, account: &str, session: &str) -> Option<Micros> {
+    fn take_claude_watermark(&mut self, account: &str, session: &str) -> Option<ClaudeBaseline> {
         let sessions = self.claude_cost_totals.get_mut(account)?;
-        let total = sessions.remove(session);
+        let baseline = sessions.remove(session);
         if sessions.is_empty() {
             self.claude_cost_totals.remove(account);
         }
-        total
+        baseline
     }
 
-    fn prune_claude_watermarks(&mut self, inst: &ProviderInstance, latest: Option<&str>) {
-        const MAX_SESSIONS_PER_ACCOUNT: usize = 256;
-        let account = inst.instance_id.fold_key();
-        let Some(sessions) = self.claude_cost_totals.get_mut(&account) else {
-            return;
-        };
-        let live: std::collections::BTreeSet<_> = self
-            .lineages
+    /// Keeps `baseline` as `session`'s, stamped as the account's latest settled turn.
+    fn keep_claude_baseline(
+        &mut self,
+        account: String,
+        session: &str,
+        mut baseline: ClaudeBaseline,
+    ) {
+        let sessions = self.claude_cost_totals.entry(account).or_default();
+        baseline.seq = sessions
             .values()
-            .flat_map(|lineage| &lineage.threads)
-            .filter(|thread| {
-                thread.resumable_by(inst.instance_id.as_str(), inst.credential_generation)
-            })
-            .map(|thread| thread.native_thread_id.as_str())
-            .collect();
-        sessions.retain(|session, _| !session.is_empty() && live.contains(session.as_str()));
-        // Keep the just-completed session when the account has more resumable threads
-        // than the cache can hold. Evicted sessions use an estimate on their next turn.
-        if sessions.len() > MAX_SESSIONS_PER_ACCOUNT {
-            let latest = latest.and_then(|session| sessions.remove_entry(session));
-            let limit = MAX_SESSIONS_PER_ACCOUNT - usize::from(latest.is_some());
-            while sessions.len() > limit {
-                sessions.pop_first();
-            }
-            sessions.extend(latest);
-        }
-        if sessions.is_empty() {
-            self.claude_cost_totals.remove(&account);
-        }
+            .map(|b| b.seq)
+            .max()
+            .map_or(1, |seq| seq + 1);
+        sessions.insert(session.to_owned(), baseline);
+        crate::claude_totals::cap(sessions);
     }
 
-    /// Turns the Claude session total `outcome` carries into this turn's cost, in place.
-    fn settle_claude_turn_cost(
+    /// Turns the session-wide numbers Claude reports (`total_cost_usd`, `modelUsage`) into this
+    /// turn's, in place, and keeps them as the session's baseline for its next turn.
+    fn settle_claude_turn(
         &mut self,
         dispatch: &Dispatch,
         outcome: &mut TurnOutcome,
         resumable: bool,
-    ) {
-        outcome.reported_cost_micros = self.claude_turn_cost(dispatch, outcome, resumable);
+    ) -> SessionTotals {
         let resumed = dispatch
             .request
             .native_thread_id
             .as_deref()
-            .is_some_and(|s| !s.is_empty());
-        if resumed && !outcome.reported_cost_is_incremental {
-            // Claude's per-model `costUSD` is the resumed session's running total, like its
-            // `total_cost_usd`: it is never this turn's cost. The turn's cost is the delta above
-            // when the previous total is known, else an estimate from the turn's tokens.
-            for entry in &mut outcome.model_usage {
-                entry.reported_cost_micros = None;
-            }
-        }
-    }
-
-    fn claude_turn_cost(
-        &mut self,
-        dispatch: &Dispatch,
-        outcome: &TurnOutcome,
-        resumable: bool,
-    ) -> Option<Micros> {
-        let inst = &dispatch.ctx.instance;
-        let resumed_session = dispatch
-            .request
+            .filter(|s| !s.is_empty());
+        let Some(session) = outcome
             .native_thread_id
             .as_deref()
-            .filter(|s| !s.is_empty());
-        let result_session = outcome
-            .native_thread_id
-            .as_deref()
-            .filter(|s| !s.is_empty());
-        let total = outcome.reported_cost_micros;
-        let Some(session) = result_session.or(resumed_session) else {
-            return total;
+            .filter(|s| !s.is_empty())
+            .or(resumed)
+            .map(str::to_owned)
+        else {
+            return SessionTotals::TurnOwn;
         };
-        let account = inst.instance_id.fold_key();
-        // Incremental turn costs (e.g. summed assistant `costUSD` without a session-wide
-        // `total_cost_usd`) are already per-turn: never subtract a prior session watermark, and
-        // advance the cumulative session watermark by known incremental charges so a subsequent
-        // cumulative `total_cost_usd` still computes the exact delta.
-        if outcome.reported_cost_is_incremental {
-            let next_watermark = match (resumable, total, resumed_session) {
-                (true, Some(inc), None) => Some(inc),
-                (true, Some(inc), Some(resumed)) if resumed == session => dispatch
-                    .prior_watermark
-                    .map(|prev| prev.saturating_add(inc)),
-                _ => None,
-            };
-            if let Some(wm) = next_watermark {
-                self.claude_cost_totals
-                    .entry(account)
-                    .or_default()
-                    .insert(session.to_owned(), wm);
-            } else {
-                self.take_claude_watermark(&account, session);
+        let account = dispatch.ctx.instance.instance_id.fold_key();
+        let reported = ClaudeBaseline::reported(outcome, resumed.is_none());
+        let totals = match resumed {
+            None => SessionTotals::TurnOwn,
+            Some(resumed) if resumed == session => {
+                crate::claude_totals::take_share(dispatch.prior_watermark.as_ref(), outcome)
             }
-            self.prune_claude_watermarks(inst, Some(session));
-            return total;
+            // Claude can report a different session after a reset: its numbers are that
+            // session's, not known to be this turn's alone. They seed its baseline.
+            Some(_) => {
+                crate::claude_totals::forget(outcome);
+                SessionTotals::BaselineUnknown
+            }
+        };
+        match reported.filter(|_| resumable) {
+            Some(baseline) => self.keep_claude_baseline(account, &session, baseline),
+            // A later share would include a turn whose totals were not kept.
+            None => {
+                self.take_claude_watermark(&account, &session);
+            }
         }
-        if let Some(total) = total.filter(|_| resumable) {
-            self.claude_cost_totals
-                .entry(account)
-                .or_default()
-                .insert(session.to_owned(), total);
-        } else {
-            // A later delta would include a turn whose total we could not retain.
-            self.take_claude_watermark(&account, session);
-        }
-        self.prune_claude_watermarks(inst, Some(session));
-        match resumed_session {
-            None => total,
-            Some(resumed) if resumed == session => total
-                .zip(dispatch.prior_watermark)
-                .and_then(|(total, prev)| total.checked_sub(prev))
-                .filter(|delta| *delta >= 0),
-            // Claude can report a different session after a reset. Seed its baseline.
-            Some(_) => None,
-        }
+        totals
     }
 
     /// Map each ranked account to whether any of its chains is usable by this project.
@@ -4690,7 +4636,7 @@ struct Dispatch {
     selection: Selection,
     credential_generation: u64,
     /// Taken from durable state before a Claude resume and used only on verified success.
-    prior_watermark: Option<Micros>,
+    prior_watermark: Option<ClaudeBaseline>,
     /// When the driver was handed the turn (for the usage record's duration).
     started_at_ms: i64,
     /// The same moment, for the person-wait clock.
@@ -4782,17 +4728,12 @@ impl ProviderHub {
         };
         // Holds from before a restart belong to effects whose outcome is unknown.
         state.cost.holds_uncertain_after_restart();
-        let accounts: Vec<_> = state.claude_cost_totals.keys().cloned().collect();
-        for account in accounts {
-            match state.registry.live(&account).cloned() {
-                Ok(inst) if inst.driver == DriverKind::ClaudeAgent => {
-                    state.prune_claude_watermarks(&inst, None);
-                }
-                _ => {
-                    state.claude_cost_totals.remove(&account);
-                }
-            }
-        }
+        let registry = &state.registry;
+        state.claude_cost_totals.retain(|account, _| {
+            registry
+                .live(account)
+                .is_ok_and(|inst| inst.driver == DriverKind::ClaudeAgent)
+        });
         let identity_salt = load_identity_salt(&config.providers_dir.join("identity-salt"))?;
         let pricing = crate::pricing::Pricing::load(&config.providers_dir).unwrap_or_else(|e| {
             tracing::warn!(error = %e.message, "ignoring the price override file");
@@ -10172,18 +10113,27 @@ impl ProviderHub {
             .as_ref()
             .map(|h| kept_handoff(h, spec.ephemeral, head));
         let ordinal = lineage.record_run(run, d.credential_generation, applied.as_ref());
-        if inst.driver == DriverKind::ClaudeAgent {
+        let session_totals = if inst.driver == DriverKind::ClaudeAgent {
             inner
                 .state
-                .settle_claude_turn_cost(d, &mut outcome, !review && !spec.ephemeral);
-        }
+                .settle_claude_turn(d, &mut outcome, !review && !spec.ephemeral)
+        } else {
+            SessionTotals::TurnOwn
+        };
         let mut events = Vec::new();
         // Single pricing pass for this turn: `turn_usage_record` computes per-model harness costs
         // (honoring provider-reported cost -> per-model rates -> unknown), and feeds the ledger,
         // `COST.TURN.RECORDED`, and `PROVIDER_RUN.FINISH.SUCCEEDED` with that exact same result.
         let effective_pricing = self.pricing_with_price_book(&inner.state.cost.price_book);
-        let record =
-            self.turn_usage_record_with_pricing(&effective_pricing, spec, d, &inst, &outcome, now);
+        let record = self.turn_usage_record_with_pricing(
+            &effective_pricing,
+            spec,
+            d,
+            &inst,
+            &outcome,
+            session_totals,
+            now,
+        );
         let stored_cost = record.effective_cost_micros();
         let cash = match inst.billing {
             Billing::Api => stored_cost.unwrap_or(0),
@@ -10471,6 +10421,7 @@ impl ProviderHub {
         d: &Dispatch,
         inst: &ProviderInstance,
         outcome: &TurnOutcome,
+        session_totals: SessionTotals,
         now: i64,
     ) -> crate::turn_usage::TurnUsageRecord {
         use crate::turn_usage::{
@@ -10548,6 +10499,7 @@ impl ProviderHub {
                 duration_ms: u64::try_from(now.saturating_sub(d.started_at_ms)).ok(),
                 provider_reported_cost_micros: outcome.reported_cost_micros,
                 single_request: outcome.single_request,
+                session_totals,
             },
         );
         record.trace = turn_trace(spec, d, &record, outcome);
@@ -10753,37 +10705,42 @@ impl ProviderHub {
                         outcome.usage = u;
                     }
                 }
-                if inst.driver == DriverKind::ClaudeAgent {
+                let session_totals = if inst.driver == DriverKind::ClaudeAgent {
                     outcome.native_thread_id =
                         outcome.native_thread_id.take().filter(|s| !s.is_empty());
-                    inner.state.settle_claude_turn_cost(
+                    inner.state.settle_claude_turn(
                         d,
                         &mut outcome,
                         !is_review(spec) && !spec.ephemeral,
-                    );
-                }
-                Some(outcome)
+                    )
+                } else {
+                    SessionTotals::TurnOwn
+                };
+                Some((outcome, session_totals))
             }
-            (None, Some(usage)) => Some(TurnOutcome {
-                output: String::new(),
-                native_thread_id: None,
-                usage,
-                reported_cost_micros: None,
-                reported_cost_is_incremental: false,
-                headers: Vec::new(),
-                usage_id: None,
-                model: None,
-                launched_model: None,
-                aux_models: Vec::new(),
-                model_usage: Vec::new(),
-                usage_reported: None,
-                usage_from_session_log: false,
-                single_request: false,
-                tool_activity,
-            }),
+            (None, Some(usage)) => Some((
+                TurnOutcome {
+                    output: String::new(),
+                    native_thread_id: None,
+                    usage,
+                    reported_cost_micros: None,
+                    reported_cost_is_incremental: false,
+                    headers: Vec::new(),
+                    usage_id: None,
+                    model: None,
+                    launched_model: None,
+                    aux_models: Vec::new(),
+                    model_usage: Vec::new(),
+                    usage_reported: None,
+                    usage_from_session_log: false,
+                    single_request: false,
+                    tool_activity,
+                },
+                SessionTotals::TurnOwn,
+            )),
             (None, None) => None,
         };
-        if let Some(outcome) = settled_outcome {
+        if let Some((outcome, session_totals)) = settled_outcome {
             let effective_pricing = self.pricing_with_price_book(&inner.state.cost.price_book);
             let record = self.turn_usage_record_with_pricing(
                 &effective_pricing,
@@ -10791,6 +10748,7 @@ impl ProviderHub {
                 d,
                 &inst,
                 &outcome,
+                session_totals,
                 now,
             );
             if record.tokens.any_reported() || record.effective_cost_micros().is_some() {

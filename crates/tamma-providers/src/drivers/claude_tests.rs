@@ -2496,6 +2496,7 @@ fn claude_keeps_distinct_same_model_messages_and_prices_uncovered_tokens_separat
                 duration_ms: Some(1_000),
                 provider_reported_cost_micros: out.reported_cost_micros,
                 single_request: false,
+                session_totals: crate::turn_usage::SessionTotals::TurnOwn,
             },
         );
         // $0.10 (100_000) reported + $0.015 (15_000) priced from 1,000 Sonnet output tokens = $0.115.

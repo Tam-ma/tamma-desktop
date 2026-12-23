@@ -521,6 +521,7 @@ pub(crate) fn decision_usage_record(
             provider_reported_cost_micros: None,
             // One request per decision.
             single_request: true,
+            session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
         },
     )
 }
@@ -1115,6 +1116,7 @@ mod tests {
                 duration_ms: None,
                 provider_reported_cost_micros: None,
                 single_request: false,
+                session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
             },
         );
         let filter = TotalsFilter {

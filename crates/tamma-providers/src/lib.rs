@@ -40,6 +40,7 @@ pub mod antigravity_usage;
 pub mod approvals;
 pub mod canonical_model;
 pub mod chains;
+mod claude_totals;
 pub mod cli_install;
 pub mod clock;
 mod codex_overlay;
