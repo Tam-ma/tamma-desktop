@@ -941,27 +941,32 @@ impl DownloadingStore {
         store
     }
 
+    /// As the threads resolver answers a stage: it waits while the action's prompt or the
+    /// role's general one (`_system`) may still come; then the action's answers, else the
+    /// role's general one, else `PROMPT.NOT_FOUND`.
     fn resolve(&self, role: &str, action: &str) -> tamma_workflows::Result<String> {
         let state = self.state.lock().unwrap();
         let needed = [format!("{role}/{action}"), format!("{role}/_system")];
-        let missing = |k: &String| state.no_index || state.downloading.contains(k);
-        let keys: Vec<String> = needed.iter().filter(|k| missing(k)).cloned().collect();
-        let gone = needed.iter().any(|k| state.unlisted.contains(k));
-        if gone || (state.off && !keys.is_empty()) {
-            return Err(tamma_workflows::WorkflowError::coded(
+        let coming = |k: &String| !state.off && (state.no_index || state.downloading.contains(k));
+        let here = |k: &String| {
+            !state.no_index && !state.downloading.contains(k) && !state.unlisted.contains(k)
+        };
+        let keys: Vec<String> = needed.iter().filter(|k| coming(k)).cloned().collect();
+        if !keys.is_empty() {
+            return Err(tamma_workflows::WorkflowError::new(
+                tamma_core::ErrorCode::Conflict,
+                format!("the prompt for role `{role}` action `{action}` is still downloading"),
+            )
+            .with_data(json!({"code": "PROMPT.DOWNLOADING", "keys": keys})));
+        }
+        match needed.iter().find(|k| here(k)) {
+            Some(k) => Ok(format!("ROLE PROMPT {k}")),
+            None => Err(tamma_workflows::WorkflowError::coded(
                 tamma_core::ErrorCode::Internal,
                 "PROMPT.NOT_FOUND",
                 format!("no prompt for role `{role}` action `{action}`"),
-            ));
+            )),
         }
-        if keys.is_empty() {
-            return Ok(format!("ROLE PROMPT {role}/{action}"));
-        }
-        Err(tamma_workflows::WorkflowError::new(
-            tamma_core::ErrorCode::Conflict,
-            format!("the prompt for role `{role}` action `{action}` is still downloading"),
-        )
-        .with_data(json!({"code": "PROMPT.DOWNLOADING", "keys": keys})))
     }
 
     /// What the daemon publishes: the index's prompts, `downloading` still to come.

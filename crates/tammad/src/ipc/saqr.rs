@@ -749,6 +749,20 @@ impl SaqrHost {
 /// the peer's direct WebSocket route or active relay connection. A message is only marked
 /// delivered after the peer returns a cryptographically authenticated receipt.
 #[derive(Debug)]
+/// Whether a kept flow start that `principal` asked for may still be made when its flow comes:
+/// a paired device's (`device:<id>`) only while that device is paired and not revoked; this
+/// computer's and Tamma's own always. A device's is not while remote access is closed (`opened`
+/// gives none) or its record cannot be read: no device acts on this computer then.
+pub(crate) fn kept_start_allowed(
+    principal: &str,
+    opened: impl FnOnce() -> Option<Arc<Saqr>>,
+) -> bool {
+    match principal.strip_prefix(tamma_saqr::pty_guard::REMOTE_PRINCIPAL_PREFIX) {
+        None => true,
+        Some(device) => opened().is_some_and(|saqr| saqr.device_active(device).unwrap_or(false)),
+    }
+}
+
 pub(crate) struct SaqrPeerTransport {
     host: Arc<SaqrHost>,
     brain: Option<Arc<tamma_brain_client::BrainService>>,
@@ -1703,6 +1717,17 @@ mod peer_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Review of #1124 (L11): a kept start's principal is checked as it is made. Only a paired
+    /// device's needs the device still paired; with remote access closed, a device's is not
+    /// made. (A revoked device reads as not active: tamma-saqr's lifecycle test.)
+    #[test]
+    fn a_kept_start_from_a_device_needs_remote_access_open() {
+        for principal in ["local:desktop", "local:cli", "agent:orc"] {
+            assert!(super::kept_start_allowed(principal, || None), "{principal}");
+        }
+        assert!(!super::kept_start_allowed("device:d-1", || None));
+    }
+
     /// The start-up open in the background: the drain's wait leaves the runtime open (or the
     /// open given up), and a call during it waits on the same open instead of a second one.
     #[tokio::test(flavor = "multi_thread")]

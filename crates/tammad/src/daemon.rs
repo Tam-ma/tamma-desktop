@@ -985,6 +985,12 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             server_state.brain.clone(),
             tokio::runtime::Handle::current(),
         )));
+        // A start a paired device asked for, kept while its flow downloads, is made only if
+        // that device is still paired (not revoked) when the flow comes.
+        let host = saqr_host.clone();
+        wf.set_principal_check(Arc::new(move |principal: &str| {
+            crate::ipc::kept_start_allowed(principal, || host.opened())
+        }));
     }
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
     // Project folders in the spelling config keys, git and tools use: on Windows a plain drive
@@ -1873,10 +1879,15 @@ pub(crate) async fn start_workflow_background(
         None => None,
     };
     // No store, or nothing that checks it: what is saved is all there will be, so no stage
-    // waits for a prompt to download (it gets what answers, or `PROMPT.NOT_FOUND`).
+    // waits for a prompt to download (it gets what answers, or `PROMPT.NOT_FOUND`), and no
+    // start waits for a flow to download (the starts kept from before end, saying why).
     if flows.is_none() || tick.is_none() {
         let off = wf.clone();
-        if let Err(e) = tokio::task::spawn_blocking(move || off.set_prompt_store_off()).await {
+        let mark = move || {
+            off.set_shared_flows_off();
+            off.set_prompt_store_off();
+        };
+        if let Err(e) = tokio::task::spawn_blocking(mark).await {
             tracing::warn!(error = %e, "the prompts were not marked as final");
         }
     }

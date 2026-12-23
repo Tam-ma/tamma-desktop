@@ -836,13 +836,14 @@ fn held_flow_starts(conn: &Connection) -> Result<()> {
             flow_id TEXT NOT NULL,
             project_id TEXT NOT NULL,
             trigger TEXT NOT NULL,
-            input TEXT NOT NULL,
+            request_id TEXT,
             raw TEXT NOT NULL,
             principal TEXT NOT NULL,
             held_at TEXT NOT NULL
         );
         CREATE UNIQUE INDEX IF NOT EXISTS held_flow_starts_one
-            ON held_flow_starts (flow_id, project_id, trigger, input);",
+            ON held_flow_starts (flow_id, project_id, trigger, request_id);
+        CREATE INDEX IF NOT EXISTS held_flow_starts_project ON held_flow_starts (project_id);",
     )?;
     Ok(())
 }
@@ -994,18 +995,24 @@ mod tests {
         let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
         assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
         let insert = "INSERT INTO held_flow_starts
-            (held_id, flow_id, project_id, trigger, input, raw, principal, held_at)
-            VALUES (?1, 'f', 'p', 't', '\"a\"', '{}', 'local:test', 'now')";
-        conn.execute(insert, ["held-1"]).unwrap();
-        // One kept start per flow, project, trigger and input.
-        assert!(conn.execute(insert, ["held-2"]).is_err());
+            (held_id, flow_id, project_id, trigger, request_id, raw, principal, held_at)
+            VALUES (?1, 'f', 'p', 't', ?2, '{}', 'local:test', 'now')";
+        conn.execute(insert, ["held-1", "ask-1"]).unwrap();
+        // One kept start per flow, project, trigger and the caller's request id.
+        assert!(conn.execute(insert, ["held-2", "ask-1"]).is_err());
+        // A start with no request id is its own, however many there are.
+        let own = "INSERT INTO held_flow_starts
+            (held_id, flow_id, project_id, trigger, request_id, raw, principal, held_at)
+            VALUES (?1, 'f', 'p', 't', NULL, '{}', 'local:test', 'now')";
+        conn.execute(own, ["held-3"]).unwrap();
+        conn.execute(own, ["held-4"]).unwrap();
         drop(conn);
         // Opened again, what was kept stays.
         let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
         let kept: i64 = conn
             .query_row("SELECT COUNT(*) FROM held_flow_starts", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(kept, 1);
+        assert_eq!(kept, 3);
     }
 
     /// A file at schema 6 (the release before alert triage) with one intake row.

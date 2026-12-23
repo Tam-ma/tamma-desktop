@@ -9247,22 +9247,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-workflows/src/prompt_wait.rs",
-      "function": "cancel_held_start",
-      "kind": "durable_state",
-      "site": "self.tx(|tx| Ok(tx.execute(\"DELETE FROM held_flow_starts WHERE held_id = ?1\", [id])?))?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/prompt_wait.rs",
-      "function": "hold_shared_flow_start",
-      "kind": "durable_state",
-      "site": "tx.execute("
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-workflows/src/repo_files.rs",
       "function": "land",
       "kind": "fs_write",

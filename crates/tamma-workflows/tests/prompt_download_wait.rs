@@ -96,9 +96,19 @@ fn assert_waits(h: &Harness, wf: &Workflows, id: &str) {
     assert!(wf.waits_for_prompts());
 }
 
-/// How the same plan ends when its prompts are here from the start: the status a plan that
-/// waited must end with too.
-fn status_with_prompts_here() -> Value {
+/// How a run of a plan ended, as two runs of it are compared: its status, its escalation's code
+/// and its completion check's verdict.
+fn how_it_ended(run: &Value) -> Value {
+    json!({
+        "status": run["status"],
+        "escalation": run["escalation"]["code"],
+        "verdict": run["completion_check"]["verdict"],
+    })
+}
+
+/// How the same plan ends when its prompts are here from the start: how a plan that waited must
+/// end too.
+fn ended_with_prompts_here() -> Value {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
     wf.governance_dial_set(json!({"value": 90}), "local:test")
@@ -111,7 +121,9 @@ fn status_with_prompts_here() -> Value {
         plan_turns(&h),
         [Some("ROLE PROMPT architect/plan-system-design".to_owned())]
     );
-    status(&wf, &id)
+    let run = wf.workflow_status(json!({"workflow_id": id})).unwrap();
+    common::assert_ended(&run);
+    how_it_ended(&run)
 }
 
 /// Run `id` went on, once, on its own prompt, and ended as the same plan ends with its prompts
@@ -122,7 +134,8 @@ fn assert_went_on(h: &Harness, wf: &Workflows, id: &str) {
         [Some("ROLE PROMPT architect/plan-system-design".to_owned())]
     );
     let run = wf.workflow_status(json!({"workflow_id": id})).unwrap();
-    assert_eq!(run["status"], status_with_prompts_here(), "{run}");
+    common::assert_ended(&run);
+    assert_eq!(how_it_ended(&run), ended_with_prompts_here(), "{run}");
     assert_eq!(h.events_of("WORKFLOW.RUN.FAILED"), Vec::<Value>::new());
     assert_eq!(wf.wanted_prompts(), BTreeSet::new());
     assert!(!wf.waits_for_prompts());
@@ -282,13 +295,35 @@ fn planning_before_the_index_came_waits_for_it_then_for_its_prompts() {
     assert_went_on(&h, &wf, &id);
 }
 
+/// Review of #1124 (M2): an action's prompt the index stops listing while a run waits is not
+/// coming: the run goes on with its role's general prompt (`_system`), as the threads resolver
+/// answers, and ends as the plan does.
 #[test]
-fn a_prompt_the_index_stops_listing_while_a_run_waits_fails_it_with_its_real_error() {
+fn a_prompt_the_index_stops_listing_while_a_run_waits_goes_on_with_its_roles_general_prompt() {
     let (h, wf, store, id, kicks) = waiting_plan();
     // Its role's `_system` prompt came; the action's own prompt is no longer listed.
     store.arrive(&wf, &PLAN_KEYS[1..]);
     assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
     store.unlist(&wf, &PLAN_KEYS[..1]);
+    assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
+    assert_eq!(
+        plan_turns(&h),
+        [Some("ROLE PROMPT architect/_system".to_owned())]
+    );
+    let run = wf.workflow_status(json!({"workflow_id": id})).unwrap();
+    common::assert_ended(&run);
+    assert_eq!(h.events_of("WORKFLOW.RUN.FAILED"), Vec::<Value>::new());
+    assert_eq!(wf.wanted_prompts(), BTreeSet::new());
+    assert!(!wf.waits_for_prompts());
+}
+
+/// Review of #1124 (M2): when the index stops listing both the action's prompt and its role's
+/// general one, nothing answers: the run fails with `PROMPT.NOT_FOUND`, never on another
+/// prompt.
+#[test]
+fn a_run_whose_prompt_and_general_prompt_are_both_unlisted_fails_with_not_found() {
+    let (h, wf, store, id, kicks) = waiting_plan();
+    store.unlist(&wf, &PLAN_KEYS);
     assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
     assert_eq!(status(&wf, &id), "failed");
     assert_eq!(plan_turns(&h), Vec::<Option<String>>::new());
@@ -296,6 +331,7 @@ fn a_prompt_the_index_stops_listing_while_a_run_waits_fails_it_with_its_real_err
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(failed[0]["error_code"], "PROMPT.NOT_FOUND");
     assert_eq!(wf.wanted_prompts(), BTreeSet::new());
+    assert!(!wf.waits_for_prompts());
 }
 
 #[test]
@@ -344,7 +380,9 @@ fn a_second_wait_in_the_same_project_is_told_again() {
     assert_eq!(prompt_lines(&h), std::slice::from_ref(&downloading));
     store.arrive(&wf, &PLAN_KEYS);
     assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&first));
-    assert_eq!(status(&wf, &first), status_with_prompts_here());
+    let run = wf.workflow_status(json!({"workflow_id": first})).unwrap();
+    common::assert_ended(&run);
+    assert_eq!(how_it_ended(&run), ended_with_prompts_here(), "{run}");
 
     // A new index lists the plan's prompts again, still to come: the next plan waits.
     store.relist(&wf, &PLAN_KEYS);

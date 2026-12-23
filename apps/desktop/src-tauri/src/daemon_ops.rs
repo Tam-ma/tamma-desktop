@@ -3948,6 +3948,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             if !REPOS_DISCOVER_TRIGGERS.contains(&trigger.as_str()) {
                 return Err(bad("trigger must be project-opened or person-request"));
             }
+            // The same ask each time for the project and trigger: asked again while the flow
+            // downloads, it is the one start kept, never another.
+            m.insert(
+                "command_id".into(),
+                json!(format!("{REPOS_DISCOVER_FLOW}:{trigger}")),
+            );
             m.insert("trigger".into(), json!(trigger));
             m.insert("flow_id".into(), json!(REPOS_DISCOVER_FLOW));
             m.insert("wait".into(), json!(true));

@@ -12,7 +12,14 @@
 //!
 //! A start of a store flow whose definition may still come is kept in the database, when its
 //! caller asks for that ([`Workflows::shared_flow_start`]), and made once when the flow comes
-//! ([`Workflows::set_shared_flows`]). `workflow.cancel` with its id drops it.
+//! ([`Workflows::set_shared_flows`]). `workflow.cancel` with its id drops it. When no flow store
+//! answers on this computer ([`Workflows::set_shared_flows_off`]), no flow may still come: no
+//! start is kept, and those kept end.
+//!
+//! Kept starts have code floors, for safety only: at most [`MAX_HELD_STARTS_PER_PROJECT`] for a
+//! project and [`MAX_HELD_START_BYTES`] each (a start past one is refused with its code, never
+//! dropped), and none waits longer than [`HELD_START_MAX_AGE_SECS`]. How long a flow's start may
+//! wait is the flow's own (its trigger's `held_start_max_age_secs`), up to that floor.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -80,6 +87,9 @@ impl PromptStoreLink {
 /// Called when a run starts to wait, so the host checks the store now.
 pub type PromptWaitHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Whether who asked for a kept start (its principal) may still have it made.
+pub type PrincipalCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Called with a point and an id as a kept flow start reaches it (tests only).
 #[cfg(feature = "test-fixtures")]
 pub type HeldStartHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
@@ -93,6 +103,28 @@ pub const HELD_START_STARTED: &str = "WORKFLOW.HELD_START.STARTED";
 /// `workflow.cancel` of a kept start that is no longer kept (cancelled, or it ended without a
 /// run).
 pub const HELD_START_GONE: &str = "WORKFLOW.HELD_START.GONE";
+
+/// A start that cannot be kept: its project has [`MAX_HELD_STARTS_PER_PROJECT`] kept already.
+pub const HELD_START_TOO_MANY: &str = "WORKFLOW.HELD_START.TOO_MANY";
+
+/// A start that cannot be kept: it is larger than [`MAX_HELD_START_BYTES`].
+pub const HELD_START_TOO_LARGE: &str = "WORKFLOW.HELD_START.TOO_LARGE";
+
+/// A start was kept until its flow comes (ids only).
+pub const HELD_START_KEPT_EVENT: &str = "WORKFLOW.HELD_START.KEPT";
+
+/// A kept start was cancelled; it never runs (ids only).
+pub const HELD_START_CANCELLED_EVENT: &str = "WORKFLOW.HELD_START.CANCELLED";
+
+/// The longest any start is kept, whatever its flow says: 30 days. A flow's trigger asks for
+/// less with `held_start_max_age_secs`; a definition asking for more is refused when it loads.
+pub const HELD_START_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// The most starts kept at once for one project.
+pub const MAX_HELD_STARTS_PER_PROJECT: u32 = 64;
+
+/// The most bytes one kept start stores: its input and the rest of what was asked.
+pub const MAX_HELD_START_BYTES: usize = 64 * 1024;
 
 /// Whether `id` names a kept store flow start.
 pub fn is_held_id(id: &str) -> bool {
@@ -120,23 +152,30 @@ pub(crate) struct PromptWaits {
     /// Taken by each kept flow start as it is made and by its cancel, so a start cancelled
     /// once its row was read never runs, and a cancel after it ran says so.
     held_starts: Mutex<()>,
+    /// Whether a kept start's principal may still have it made; none: every one may.
+    principal_check: Mutex<Option<PrincipalCheck>>,
     /// Called at named points of a kept start (`before_hold`, `before_start`), for tests that
     /// change things in between.
     #[cfg(feature = "test-fixtures")]
     held_hook: Mutex<Option<HeldStartHook>>,
 }
 
-/// What a kept flow start that ended without a run says in its project's chat.
+/// What a kept flow start that ended without a run says in its project's chat. One whose
+/// project is gone says nothing: there is no chat of it to say it in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeldStartEnd {
     /// The store does not offer the flow.
     Unavailable,
-    /// The project is no longer on this computer.
-    NoProject,
-    /// The flow came and is off in this version of Tamma.
+    /// The flow's definition came and did not load in this version of Tamma.
     Off,
+    /// The flow that came does not take this start (its trigger, or how it runs).
+    Invalid,
     /// A run a moment ago already did it; its result stands.
     Recent,
+    /// It waited longer than its flow, or the code floor, lets a start wait.
+    Expired,
+    /// Who asked for it (a paired device since revoked) may no longer.
+    NotAllowed,
     /// It could not start.
     Failed,
 }
@@ -146,7 +185,6 @@ impl HeldStartEnd {
     fn of(answer: &Result<Value>) -> Option<HeldStartEnd> {
         match answer {
             Ok(a) if a["skipped"] == true => Some(match a["reason"].as_str() {
-                Some("no_project") => HeldStartEnd::NoProject,
                 Some("recent") => HeldStartEnd::Recent,
                 _ => HeldStartEnd::Unavailable,
             }),
@@ -154,6 +192,7 @@ impl HeldStartEnd {
             Err(e) if e.stable_code() == Some(crate::shared_flows::FLOW_DISABLED) => {
                 Some(HeldStartEnd::Off)
             }
+            Err(e) if e.code == tamma_core::ErrorCode::InvalidParams => Some(HeldStartEnd::Invalid),
             Err(_) => Some(HeldStartEnd::Failed),
         }
     }
@@ -162,9 +201,11 @@ impl HeldStartEnd {
     pub fn kind(self) -> &'static str {
         match self {
             HeldStartEnd::Unavailable => "flows.held_unavailable",
-            HeldStartEnd::NoProject => "flows.held_no_project",
             HeldStartEnd::Off => "flows.held_off",
+            HeldStartEnd::Invalid => "flows.held_invalid",
             HeldStartEnd::Recent => "flows.held_recent",
+            HeldStartEnd::Expired => "flows.held_expired",
+            HeldStartEnd::NotAllowed => "flows.held_not_allowed",
             HeldStartEnd::Failed => "flows.held_failed",
         }
     }
@@ -175,20 +216,36 @@ impl HeldStartEnd {
             HeldStartEnd::Unavailable => {
                 "A request that waited for Tamma's flows didn't start: the flow store no longer offers what it needs."
             }
-            HeldStartEnd::NoProject => {
-                "A request that waited for Tamma's flows didn't start: its project is no longer on this computer."
-            }
             HeldStartEnd::Off => {
-                "A request that waited for Tamma's flows didn't start: the flow it needs is off in this version of Tamma."
+                "A request that waited for Tamma's flows didn't start: the definition of the flow it needs came, and this version of Tamma can't use it."
+            }
+            HeldStartEnd::Invalid => {
+                "A request that waited for Tamma's flows didn't start: the flow that came doesn't take this kind of request."
             }
             HeldStartEnd::Recent => {
                 "A request that waited for Tamma's flows didn't run again: it ran a moment ago, and that result stands."
+            }
+            HeldStartEnd::Expired => {
+                "A request that waited for Tamma's flows didn't start: it waited too long. Ask for it again if you still need it."
+            }
+            HeldStartEnd::NotAllowed => {
+                "A request that waited for Tamma's flows didn't start: the device that asked for it is no longer allowed."
             }
             HeldStartEnd::Failed => {
                 "A request that waited for Tamma's flows couldn't start. Please ask for it again."
             }
         }
     }
+}
+
+/// A kept store flow start, as its row has it.
+struct Held {
+    flow: String,
+    project: String,
+    trigger: String,
+    raw: Value,
+    principal: String,
+    held_at: String,
 }
 
 /// The store keys a `PROMPT.DOWNLOADING` error waits for.
@@ -210,10 +267,11 @@ fn arrived(loaded: &LoadedPrompts, keys: &BTreeSet<String>) -> bool {
         || (loaded.seq.is_some() && keys.iter().all(|k| !loaded.downloading.contains(k)))
 }
 
-/// Whether the store may still bring flow `id`, which is not here now: its index has not come
-/// yet, or lists it and its file is still downloading.
+/// Whether the store may still bring flow `id`, which is not here now: a store answers on this
+/// computer, and its index has not come yet, or lists it and its file is still downloading.
 pub(crate) fn still_coming(flows: &crate::shared_flows::Loaded, id: &str) -> bool {
-    flows.flow(id).is_none()
+    !flows.store_off
+        && flows.flow(id).is_none()
         && flows.broken(id).is_none()
         && matches!(
             flows.absent(id),
@@ -238,6 +296,20 @@ impl Workflows {
         let mut loaded = (*self.store_prompts()).clone();
         loaded.store_off = true;
         self.set_store_prompts(loaded);
+    }
+
+    /// Says that no flow store answers on this computer: no flow that is not here may still
+    /// come, so no start is kept, and the starts kept now end.
+    pub fn set_shared_flows_off(&self) {
+        let mut flows = (*self.shared_flows()).clone();
+        flows.store_off = true;
+        self.set_shared_flows(flows);
+    }
+
+    /// Installs what says whether a kept start's principal may still have it made, asked as
+    /// each one is made: a paired device revoked meanwhile may not.
+    pub fn set_principal_check(&self, check: PrincipalCheck) {
+        *lock(&self.prompt_waits.principal_check) = Some(check);
     }
 
     /// The store keys waiting runs need, to be fetched before the others.
@@ -390,52 +462,53 @@ impl Workflows {
     /// Says `text` (of `kind`) in `project_id`'s chat, from the Orchestrator.
     fn say_line(&self, project_id: &str, kind: &str, text: &str) -> Result<()> {
         let now = self.now();
-        self.tx(|tx| {
-            let orc_id = ensure_orc(tx, project_id, &now)?;
-            let id = record_message(
-                tx,
-                &OrcMessage {
-                    channel: "chat",
-                    direction: "outbound",
-                    project_id,
-                    kind,
-                    body: json!({"text": text}),
-                    correlation_id: None,
-                    causation_id: None,
-                },
-                &now,
-            )?;
-            ev(
-                "ORC.MESSAGE.APPENDED",
-                json!({"projectId": project_id, "text": text, "author": "orc", "messageId": id,
-                    "kind": kind}),
-            )
-            .tag("projectId", project_id)
-            .tag("orcId", &orc_id)
-            .emit(tx)
-        })
+        self.tx(|tx| say_line_in(tx, project_id, kind, text, &now))
     }
 
     /// Keeps a store flow start whose flow may still come, to make it when the flow is here.
-    /// A start with the same flow, project, trigger and input as one kept already is that one.
-    /// Its id.
+    /// A start whose caller gives the same `command_id` for the same flow, project and trigger
+    /// as one kept already is that one; a start without one is kept on its own, whatever its
+    /// input. Its id. Refused past the floors: [`HELD_START_TOO_MANY`], [`HELD_START_TOO_LARGE`].
     pub(crate) fn hold_shared_flow_start(&self, raw: &Value, principal: &str) -> Result<String> {
         let field = |k: &str| raw[k].as_str().unwrap_or_default().to_owned();
         let (flow, project, trigger) = (field("flow_id"), field("project_id"), field("trigger"));
-        let input = raw["input"].to_string();
+        let request: Option<String> = raw["command_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         let now = self.now();
         self.held_hook("before_hold", &flow);
         self.tx(|tx| {
-            let kept: Option<String> = tx
-                .query_row(
-                    "SELECT held_id FROM held_flow_starts
-                     WHERE flow_id = ?1 AND project_id = ?2 AND trigger = ?3 AND input = ?4",
-                    params![flow, project, trigger, input],
-                    |r| r.get(0),
+            if let Some(request) = &request {
+                let kept: Option<String> = tx
+                    .query_row(
+                        "SELECT held_id FROM held_flow_starts
+                         WHERE flow_id = ?1 AND project_id = ?2 AND trigger = ?3
+                           AND request_id = ?4",
+                        params![flow, project, trigger, request],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(id) = kept {
+                    return Ok(id);
+                }
+            }
+            let held: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM held_flow_starts WHERE project_id = ?1",
+                [&project],
+                |r| r.get(0),
+            )?;
+            if held >= i64::from(MAX_HELD_STARTS_PER_PROJECT) {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    HELD_START_TOO_MANY,
+                    format!(
+                        "This project already has {MAX_HELD_STARTS_PER_PROJECT} requests waiting \
+                         for Tamma's flows; cancel one, or wait for the flows to arrive."
+                    ),
                 )
-                .optional()?;
-            if let Some(id) = kept {
-                return Ok(id);
+                .with_data(json!({"code": HELD_START_TOO_MANY,
+                    "max": MAX_HELD_STARTS_PER_PROJECT})));
             }
             let id = format!("{HELD_PREFIX}{}", new_id());
             let mut start = raw.clone();
@@ -443,21 +516,30 @@ impl Workflows {
             // the start's command id, so a start made again after a restart is the same run.
             start["wait"] = json!(false);
             start["command_id"] = json!(id);
+            let stored = start.to_string();
+            if stored.len() > MAX_HELD_START_BYTES {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidParams,
+                    HELD_START_TOO_LARGE,
+                    format!(
+                        "This request is too large to keep while its flow downloads (at most \
+                         {MAX_HELD_START_BYTES} bytes)."
+                    ),
+                )
+                .with_data(json!({"code": HELD_START_TOO_LARGE, "max": MAX_HELD_START_BYTES})));
+            }
             tx.execute(
                 "INSERT INTO held_flow_starts
-                   (held_id, flow_id, project_id, trigger, input, raw, principal, held_at)
+                   (held_id, flow_id, project_id, trigger, request_id, raw, principal, held_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    id,
-                    flow,
-                    project,
-                    trigger,
-                    input,
-                    start.to_string(),
-                    principal,
-                    now
-                ],
+                params![id, flow, project, trigger, request, stored, principal, now],
             )?;
+            ev(
+                HELD_START_KEPT_EVENT,
+                json!({"heldId": id, "flowId": flow, "projectId": project, "trigger": trigger}),
+            )
+            .tag("projectId", &project)
+            .emit(tx)?;
             Ok(id)
         })
     }
@@ -486,14 +568,77 @@ impl Workflows {
         }
     }
 
-    /// Makes kept start `id` if it is still kept and its flow no longer may come.
+    /// Makes kept start `id` if it is still kept and its flow no longer may come: unless it
+    /// waited too long, or who asked may no longer. It is let go in the transaction that says
+    /// how it ended, so a line that could not be written leaves it kept, to end again.
     fn start_held(&self, id: &str) -> Result<()> {
         let _one = lock(&self.prompt_waits.held_starts);
-        let kept = self.read(|c| {
+        // Cancelled once the list was read.
+        let Some(held) = self.read_held(id)? else {
+            return Ok(());
+        };
+        let Held {
+            flow,
+            project,
+            trigger,
+            raw,
+            principal,
+            held_at,
+        } = held;
+        // Made before a restart that came ahead of letting it go: its run stands, nothing more
+        // is made or said (made now, a flow off since would read as a failure).
+        if self.held_start_run(id)?.is_some() {
+            return self.end_held(id, &project, None);
+        }
+        let flows = self.shared_flows();
+        if still_coming(&flows, &flow) {
+            return Ok(());
+        }
+        let max_age = flows
+            .startable(&flow)
+            .and_then(|f| f.triggers.get(&trigger))
+            .and_then(|rule| rule.held_start_max_age_secs)
+            .unwrap_or(HELD_START_MAX_AGE_SECS);
+        let end = if i128::from(self.secs_since(&held_at)) > i128::from(max_age) {
+            tracing::info!(flow = %flow, max_age, "a kept flow start waited too long");
+            Some(HeldStartEnd::Expired)
+        } else if !self.principal_allowed(&principal) {
+            tracing::info!(flow = %flow, "who asked for a kept flow start may no longer");
+            Some(HeldStartEnd::NotAllowed)
+        } else {
+            let answer = self
+                .cfg
+                .faults
+                .hit("flows.held_start")
+                .and_then(|()| self.shared_flow_run_holding(&flows, raw, &principal, false));
+            match &answer {
+                // Its project is gone: there is no chat of it to say this in.
+                Ok(a) if a["skipped"] == true && a["reason"] == "no_project" => {
+                    tracing::info!(flow = %flow, "a kept flow start's project is gone");
+                    None
+                }
+                Ok(a) => {
+                    if a["skipped"] == true {
+                        tracing::info!(flow = %flow, reason = %a["reason"], "a kept flow start did not start");
+                    }
+                    HeldStartEnd::of(&answer)
+                }
+                Err(e) => {
+                    tracing::warn!(flow = %flow, error = %e, "a kept flow start failed");
+                    HeldStartEnd::of(&answer)
+                }
+            }
+        };
+        self.end_held(id, &project, end)
+    }
+
+    /// Kept start `id`'s row, if it is still kept.
+    fn read_held(&self, id: &str) -> Result<Option<Held>> {
+        self.read(|c| {
             let row = c
                 .query_row(
-                    "SELECT flow_id, project_id, raw, principal FROM held_flow_starts
-                     WHERE held_id = ?1",
+                    "SELECT flow_id, project_id, trigger, raw, principal, held_at
+                     FROM held_flow_starts WHERE held_id = ?1",
                     [id],
                     |r| {
                         Ok((
@@ -501,44 +646,58 @@ impl Workflows {
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
                             r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
                         ))
                     },
                 )
                 .optional()?;
-            row.map(|(flow, project, raw, principal)| {
-                let raw: Value = serde_json::from_str(&raw)?;
-                Ok::<_, WorkflowError>((flow, project, raw, principal))
+            row.map(|(flow, project, trigger, raw, principal, held_at)| {
+                Ok::<_, WorkflowError>(Held {
+                    flow,
+                    project,
+                    trigger,
+                    raw: serde_json::from_str(&raw)?,
+                    principal,
+                    held_at,
+                })
             })
             .transpose()
+        })
+    }
+
+    /// The run kept start `id` made, by its start's receipt, if it made one.
+    fn held_start_run(&self, id: &str) -> Result<Option<Value>> {
+        let response: Option<String> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT response FROM receipts WHERE scope = 'workflow.start' AND command_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?)
         })?;
-        // Cancelled once the list was read.
-        let Some((flow, project, raw, principal)) = kept else {
-            return Ok(());
-        };
-        let flows = self.shared_flows();
-        if still_coming(&flows, &flow) {
-            return Ok(());
-        }
-        let answer = self
-            .cfg
-            .faults
-            .hit("flows.held_start")
-            .and_then(|()| self.shared_flow_run_holding(&flows, raw, &principal, false));
-        // After the start: one made again after a restart before this is the same run.
+        response
+            .map(|r| serde_json::from_str::<Value>(&r).map_err(WorkflowError::from))
+            .transpose()
+    }
+
+    /// Lets kept start `id` go and says `end`'s line in `project_id`'s chat, in one
+    /// transaction.
+    fn end_held(&self, id: &str, project_id: &str, end: Option<HeldStartEnd>) -> Result<()> {
+        let now = self.now();
         self.tx(|tx| {
             tx.execute("DELETE FROM held_flow_starts WHERE held_id = ?1", [id])?;
-            Ok(())
-        })?;
-        if let Some(end) = HeldStartEnd::of(&answer) {
-            match &answer {
-                Ok(a) => {
-                    tracing::info!(flow = %flow, reason = %a["reason"], "a kept flow start did not start")
-                }
-                Err(e) => tracing::warn!(flow = %flow, error = %e, "a kept flow start failed"),
+            if let Some(end) = end {
+                say_line_in(tx, project_id, end.kind(), end.text(), &now)?;
             }
-            self.say_line(&project, end.kind(), end.text())?;
-        }
-        Ok(())
+            Ok(())
+        })
+    }
+
+    /// Whether `principal` may still have a start it asked for made.
+    fn principal_allowed(&self, principal: &str) -> bool {
+        let check = lock(&self.prompt_waits.principal_check).clone();
+        check.is_none_or(|check| check(principal))
     }
 
     /// The ids of the starts of `flow_id` kept for `project_id`, oldest first.
@@ -576,29 +735,36 @@ impl Workflows {
     /// started, which a cancel of its own stops.
     pub(crate) fn cancel_held_start(&self, id: &str) -> Result<Value> {
         let _one = lock(&self.prompt_waits.held_starts);
-        let dropped =
-            self.tx(|tx| Ok(tx.execute("DELETE FROM held_flow_starts WHERE held_id = ?1", [id])?))?;
-        if dropped > 0 {
+        let dropped = self.tx(|tx| {
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT flow_id, project_id FROM held_flow_starts WHERE held_id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((flow, project)) = row else {
+                return Ok(false);
+            };
+            tx.execute("DELETE FROM held_flow_starts WHERE held_id = ?1", [id])?;
+            ev(
+                HELD_START_CANCELLED_EVENT,
+                json!({"heldId": id, "flowId": flow, "projectId": project}),
+            )
+            .tag("projectId", &project)
+            .emit(tx)?;
+            Ok(true)
+        })?;
+        if dropped {
             return Ok(json!({"workflow_id": id, "status": "cancelled", "tasks_cancelled": 0}));
         }
-        let started: Option<String> = self.read(|c| {
-            Ok(c.query_row(
-                "SELECT response FROM receipts WHERE scope = 'workflow.start' AND command_id = ?1",
-                [id],
-                |r| r.get(0),
+        match self.held_start_run(id)? {
+            Some(run) => Err(WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                HELD_START_STARTED,
+                "This request already started when its flow arrived; cancel its run instead.",
             )
-            .optional()?)
-        })?;
-        match started {
-            Some(response) => {
-                let run: Value = serde_json::from_str(&response)?;
-                Err(WorkflowError::coded(
-                    tamma_core::ErrorCode::Conflict,
-                    HELD_START_STARTED,
-                    "This request already started when its flow arrived; cancel its run instead.",
-                )
-                .with_data(json!({"code": HELD_START_STARTED, "workflow_id": run["workflow_id"]})))
-            }
+            .with_data(json!({"code": HELD_START_STARTED, "workflow_id": run["workflow_id"]}))),
             None => Err(WorkflowError::coded(
                 tamma_core::ErrorCode::NotFound,
                 HELD_START_GONE,
@@ -606,4 +772,37 @@ impl Workflows {
             )),
         }
     }
+}
+
+/// Says `text` (of `kind`) in `project_id`'s chat, from the Orchestrator, in `conn`'s
+/// transaction.
+fn say_line_in(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    kind: &str,
+    text: &str,
+    now: &str,
+) -> Result<()> {
+    let orc_id = ensure_orc(conn, project_id, now)?;
+    let id = record_message(
+        conn,
+        &OrcMessage {
+            channel: "chat",
+            direction: "outbound",
+            project_id,
+            kind,
+            body: json!({"text": text}),
+            correlation_id: None,
+            causation_id: None,
+        },
+        now,
+    )?;
+    ev(
+        "ORC.MESSAGE.APPENDED",
+        json!({"projectId": project_id, "text": text, "author": "orc", "messageId": id,
+            "kind": kind}),
+    )
+    .tag("projectId", project_id)
+    .tag("orcId", &orc_id)
+    .emit(conn)
 }

@@ -82,4 +82,12 @@ async fn a_daemon_with_no_prompt_store_answers_a_missing_prompt_not_found() {
     );
     assert_eq!(err.code, tamma_core::ErrorCode::Internal);
     assert!(!wf.waits_for_prompts());
+    // Review of #1124 (M4): no flow may still come either, so a person's start of a flow that
+    // is not here is not kept: it says why, as before.
+    assert!(wf.shared_flows().store_off);
+    let ask = serde_json::json!({"flow_id": "sample.not.here", "project_id": "p",
+                                 "trigger": "person-request"});
+    let answer = wf.shared_flow_start(ask, "local:test").unwrap();
+    assert_eq!(answer["skipped"], true, "{answer}");
+    assert!(answer.get("held").is_none(), "{answer}");
 }

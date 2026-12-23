@@ -287,6 +287,12 @@ pub struct TriggerRule {
     /// itself): never answered with a run already going. Not with a skip.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub each_start_runs: bool,
+    /// How long a start on this trigger may be kept while the flow downloads, in seconds; past
+    /// it, the start ends without a run when the flow comes. At most the code floor
+    /// ([`crate::prompt_wait::HELD_START_MAX_AGE_SECS`]), which also applies when it is not
+    /// given; a definition asking for more is refused when it loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_start_max_age_secs: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -634,6 +640,8 @@ pub struct Loaded {
     pub downloading: std::collections::BTreeSet<String>,
     /// No flow index was ever taken on this computer: every flow is missing, not one.
     pub no_index: bool,
+    /// No flow store answers on this computer: a flow that is not here never comes.
+    pub store_off: bool,
 }
 
 impl Loaded {

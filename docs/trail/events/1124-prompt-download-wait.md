@@ -28,12 +28,21 @@ the store is failing, only an update helps, or a prompt cannot be saved. A cance
 run waits for nothing.
 
 A store flow start the person or the Orchestrator asks for (`shared_flow_start`) while its flow
-may still come is kept in the database (`held_flow_starts`, migration 24), one per flow,
-project, trigger and input. It starts once when the flow comes, also across a restart: its
-`held-` id is the start's `command_id`, so the receipt replays a start made before a crash.
-`workflow.cancel` takes the id; Desktop shows a kept repository search with Cancel. One that
-ends without a run says why in its project's chat. Tamma's own starts are not kept, and
-schedules never start store flows.
+may still come is kept in the database (`held_flow_starts`, migration 24). Each start is kept
+on its own; the caller's same `command_id` for the same flow, project and trigger is the one
+kept (Desktop's and the daemon's repository search send one), never the same input. It starts
+once when the flow comes, also across a restart: its `held-` id is the start's `command_id`,
+and a start whose receipt is there is let go without starting again or saying anything.
+`workflow.cancel` takes the id; Desktop shows a kept repository search with Cancel. Keeping
+and cancelling record `WORKFLOW.HELD_START.KEPT` and `.CANCELLED`, ids only. One that ends
+without a run says why in its project's chat, in the same transaction that lets it go: not
+offered, a definition that did not load, a flow that does not take the start, a recent run,
+waited too long, or a revoked device asked for it. One whose project is gone is only logged.
+Code floors, safety only: 64 kept per project and 64 KiB each (refused with
+`WORKFLOW.HELD_START.TOO_MANY` / `TOO_LARGE`), and 30 days at most. The flow's trigger sets
+its own age (`held_start_max_age_secs`, engine 3) up to that floor. With no flow store on this
+computer the daemon calls `set_shared_flows_off`: nothing is kept, and those kept end. Tamma's
+own starts are not kept, and schedules never start store flows.
 
 ## What we learned
 - One error code reached four engines, and each handled it its own way. A silent `warn` and a
@@ -49,6 +58,13 @@ schedules never start store flows.
 - Two PRs took migration 24 at once (#1111 too). The table is made with `IF NOT EXISTS` by its
   migration and again on every open, so it never hangs on its number: a file stamped 24 by the
   other change still gets it.
+- A fake port that answers less than the real one tests a product that does not exist. The
+  fake prompt store first failed a run whose action prompt was unlisted, while the real
+  resolver falls back to the role's `_system`. Make a fake answer the way the real one does,
+  and compare a run that waited with a control run by status, escalation and verdict, not by
+  status alone.
+- Anything kept for later needs bounds and an end the person sees: a code floor on count, size
+  and age, the flow's own age under it, and a line for every way it ends.
 - A test clock gives every row the same `held_at`: order kept rows by `rowid`, never by a
   random id, or "in the order made" is flaky.
 

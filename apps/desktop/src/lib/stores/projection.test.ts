@@ -813,9 +813,11 @@ describe("live projection", () => {
     "prompts.update_needed",
     "prompts.cannot_save",
     "flows.held_unavailable",
-    "flows.held_no_project",
     "flows.held_off",
+    "flows.held_invalid",
     "flows.held_recent",
+    "flows.held_expired",
+    "flows.held_not_allowed",
     "flows.held_failed",
   ] as const)("says %s in the person's language", (kind) => {
     const said = (messageId: string) => ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind, messageId, text: "From the daemon." });

@@ -1125,3 +1125,308 @@ fn a_definitions_folder_holds_one_file_per_version_and_sets_aside_what_does_not_
         .reason
         .contains("another id"));
 }
+
+/// Review of #1124 (M3): how long a trigger's starts may be kept while the flow downloads is the
+/// flow's (`held_start_max_age_secs`, engine 3), up to the code floor: a definition asking for
+/// more, or naming it below engine 3, is refused when it loads. The format schema says the same.
+#[test]
+fn a_trigger_keeps_starts_as_long_as_it_says_up_to_the_code_floor() {
+    use tamma_workflows::prompt_wait::HELD_START_MAX_AGE_SECS;
+    let read = |path: &Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let schema = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("flows/shared-flow.schema.json"));
+    let option = &schema["properties"]["triggers"]["additionalProperties"]["properties"]
+        ["held_start_max_age_secs"];
+    assert_eq!(option["maximum"], json!(HELD_START_MAX_AGE_SECS));
+    assert_eq!(option["minimum"], json!(1));
+    let validator = jsonschema::validator_for(&schema).unwrap();
+
+    let mut flow = read(&samples().join("sample.repos.scan/1.0.0.json"));
+    flow["requires"]["engine"] = json!(">=3");
+    let with = |engine: &str, secs: u64| {
+        let mut f = flow.clone();
+        f["requires"]["engine"] = json!(engine);
+        f["triggers"]["person-request"]["held_start_max_age_secs"] = json!(secs);
+        f
+    };
+    let at_floor = with(">=3", HELD_START_MAX_AGE_SECS);
+    assert!(validator.is_valid(&at_floor));
+    let loaded = load(&[(SAMPLE, &at_floor.to_string())]);
+    assert!(loaded.broken.is_empty(), "{:?}", loaded.broken);
+    assert_eq!(
+        loaded.flow(SAMPLE).unwrap().triggers["person-request"].held_start_max_age_secs,
+        Some(HELD_START_MAX_AGE_SECS)
+    );
+    // Not given: none, and the floor applies.
+    let plain = load(&[(SAMPLE, &flow.to_string())]);
+    assert_eq!(
+        plain.flow(SAMPLE).unwrap().triggers["person-request"].held_start_max_age_secs,
+        None
+    );
+    for refused in [
+        with(">=3", HELD_START_MAX_AGE_SECS + 1),
+        with(">=3", 0),
+        with(">=2", 60),
+    ] {
+        let loaded = load(&[(SAMPLE, &refused.to_string())]);
+        assert!(loaded.flow(SAMPLE).is_none(), "{refused}");
+        assert_eq!(loaded.broken.len(), 1, "{refused}");
+    }
+    assert!(!validator.is_valid(&with(">=3", HELD_START_MAX_AGE_SECS + 1)));
+}
+
+/// No flow index here yet: every flow may still come, so a person's start is kept.
+fn not_fetched() -> Loaded {
+    Loaded {
+        no_index: true,
+        ..Default::default()
+    }
+}
+
+/// A start of the sample flow on `trigger` by `principal`, kept while the flows download.
+fn kept_start(wf: &tamma_workflows::Workflows, trigger: &str, principal: &str) -> String {
+    let ask = json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": trigger});
+    let answer = wf.shared_flow_start(ask, principal).unwrap();
+    assert_eq!(answer["held"], true, "{answer}");
+    answer["held_id"].as_str().unwrap().to_owned()
+}
+
+/// The kinds of the lines said about kept starts that ended without a run, in order.
+fn held_lines(h: &Harness) -> Vec<String> {
+    h.events_of("ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter_map(|p| {
+            p["kind"]
+                .as_str()
+                .filter(|k| k.starts_with("flows.held"))
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+fn workflows_db(h: &Harness) -> rusqlite::Connection {
+    rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap()
+}
+
+/// How many runs of the sample flow there are, and how many starts are kept.
+fn sample_runs_and_kept(h: &Harness) -> (i64, i64) {
+    let db = workflows_db(h);
+    let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    (
+        count("SELECT COUNT(*) FROM workflows WHERE definition_id = 'sample.repos.scan'"),
+        count("SELECT COUNT(*) FROM held_flow_starts"),
+    )
+}
+
+/// Review of #1124 (M6, L8): a kept start its flow does not run says why by how the flow came:
+/// not offered, a definition that did not load, a flow that does not take the start (never
+/// "ask again"), or a run a moment ago that answers it.
+#[test]
+fn a_kept_start_its_flow_does_not_run_says_why_by_how_the_flow_came() {
+    use tamma_workflows::prompt_wait::HeldStartEnd;
+    let kind = |end: HeldStartEnd| end.kind().to_owned();
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    let provided = (*wf.shared_flows()).clone();
+
+    // The index came and does not list the flow.
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "person-request", "local:test");
+    wf.set_shared_flows(Loaded::default());
+    assert_eq!(held_lines(&h), [kind(HeldStartEnd::Unavailable)]);
+    // Its definition came and does not load.
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "person-request", "local:test");
+    wf.set_shared_flows(load(&[(SAMPLE, "{")]));
+    assert_eq!(
+        held_lines(&h),
+        [kind(HeldStartEnd::Unavailable), kind(HeldStartEnd::Off)]
+    );
+    // The flow came, and does not start on the trigger asked.
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "status-request", "local:test");
+    wf.set_shared_flows(provided.clone());
+    assert_eq!(
+        held_lines(&h),
+        [
+            kind(HeldStartEnd::Unavailable),
+            kind(HeldStartEnd::Off),
+            kind(HeldStartEnd::Invalid)
+        ]
+    );
+    assert!(!HeldStartEnd::Invalid.text().contains("again"));
+    assert_eq!(sample_runs_and_kept(&h), (0, 0));
+    // A run a moment ago did it: its result stands (`project-opened` skips one 300 s old).
+    let first = run(&wf, "project-added");
+    assert_eq!(first["status"], "completed", "{first}");
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "project-opened", "local:test");
+    wf.set_shared_flows(provided);
+    assert_eq!(held_lines(&h).last(), Some(&kind(HeldStartEnd::Recent)));
+    assert_eq!(held_lines(&h).len(), 4);
+    assert_eq!(sample_runs_and_kept(&h), (1, 0));
+}
+
+/// Review of #1124 (M3): a kept start waits no longer than its flow's trigger says
+/// (`held_start_max_age_secs`), nor than the code floor when the flow says nothing: past it, it
+/// ends without a run and says so.
+#[test]
+fn a_kept_start_waits_no_longer_than_its_flow_says_or_the_code_floor() {
+    use tamma_workflows::prompt_wait::{HeldStartEnd, HELD_START_MAX_AGE_SECS};
+    let expired = HeldStartEnd::Expired.kind().to_owned();
+    let ms = |secs: u64| i64::try_from(secs).unwrap() * 1000;
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    let provided = (*wf.shared_flows()).clone();
+
+    // The flow says nothing: the floor.
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "person-request", "local:test");
+    h.clock.advance(ms(HELD_START_MAX_AGE_SECS));
+    let in_time = kept_start(&wf, "person-request", "local:test");
+    h.clock.advance(1_000);
+    wf.set_shared_flows(provided);
+    assert_eq!(held_lines(&h), std::slice::from_ref(&expired));
+    // The one kept a second under the floor ran.
+    assert_eq!(sample_runs_and_kept(&h), (1, 0));
+    assert!(in_time.starts_with("held-"));
+
+    // The flow says 60 s.
+    let mut doc = sample_value();
+    doc["requires"]["engine"] = json!(">=3");
+    doc["triggers"]["person-request"]["held_start_max_age_secs"] = json!(60);
+    let sixty = load(&[(SAMPLE, &doc.to_string())]);
+    assert!(sixty.broken.is_empty(), "{:?}", sixty.broken);
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "person-request", "local:test");
+    h.clock.advance(61_000);
+    wf.set_shared_flows(sixty);
+    assert_eq!(held_lines(&h), [expired.clone(), expired]);
+    assert_eq!(sample_runs_and_kept(&h), (1, 0));
+}
+
+/// Review of #1124 (M3, M5): the code floors on kept starts. A project keeps at most
+/// `MAX_HELD_STARTS_PER_PROJECT`, and a start keeps at most `MAX_HELD_START_BYTES`; one past
+/// either is refused with its code, never dropped, and keeps nothing. Each kept start is
+/// recorded, by its ids only.
+#[test]
+fn kept_starts_past_the_code_floors_are_refused_with_their_code() {
+    use tamma_workflows::prompt_wait::{
+        HELD_START_TOO_LARGE, HELD_START_TOO_MANY, MAX_HELD_STARTS_PER_PROJECT,
+        MAX_HELD_START_BYTES,
+    };
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    wf.set_shared_flows(not_fetched());
+    let floor = i64::from(MAX_HELD_STARTS_PER_PROJECT);
+    for _ in 0..MAX_HELD_STARTS_PER_PROJECT {
+        kept_start(&wf, "person-request", "local:test");
+    }
+    let ask = |project: &str, q: String| {
+        json!({"flow_id": SAMPLE, "project_id": project, "trigger": "person-request",
+               "input": {"q": q}})
+    };
+    let many = wf
+        .shared_flow_start(ask("proj", String::new()), "local:test")
+        .unwrap_err();
+    assert_eq!(many.stable_code(), Some(HELD_START_TOO_MANY));
+    assert_eq!(many.code, tamma_core::ErrorCode::Conflict);
+    assert_eq!(sample_runs_and_kept(&h), (0, floor));
+    // Another project has its own room; a start just under the size floor is kept there.
+    let under = ask("other", "x".repeat(MAX_HELD_START_BYTES - 512));
+    assert_eq!(
+        wf.shared_flow_start(under, "local:test").unwrap()["held"],
+        true
+    );
+    let large = wf
+        .shared_flow_start(ask("other", "x".repeat(MAX_HELD_START_BYTES)), "local:test")
+        .unwrap_err();
+    assert_eq!(large.stable_code(), Some(HELD_START_TOO_LARGE));
+    assert_eq!(sample_runs_and_kept(&h), (0, floor + 1));
+
+    let kept = h.events_of("WORKFLOW.HELD_START.KEPT");
+    assert_eq!(kept.len(), usize::try_from(floor + 1).unwrap());
+    let mut fields: Vec<&str> = kept[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["flowId", "heldId", "projectId", "trigger"]);
+    assert_eq!(kept[0]["flowId"], SAMPLE);
+}
+
+/// Review of #1124 (M4): with no flow store on this computer, no flow that is not here comes:
+/// the starts kept end, saying why, and no start is kept any more.
+#[test]
+fn with_no_flow_store_no_start_is_kept_and_those_kept_end() {
+    use tamma_workflows::prompt_wait::HeldStartEnd;
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "person-request", "local:test");
+    wf.set_shared_flows_off();
+    assert_eq!(held_lines(&h), [HeldStartEnd::Unavailable.kind()]);
+    let ask = json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "person-request"});
+    let answer = wf.shared_flow_start(ask, "local:test").unwrap();
+    assert_eq!(answer["reason"], "flows_not_fetched", "{answer}");
+    assert!(answer.get("held").is_none(), "{answer}");
+    assert_eq!(sample_runs_and_kept(&h), (0, 0));
+}
+
+/// Review of #1124 (L9): a kept start made before a restart that came ahead of letting it go is
+/// its run: made again with its flow off since, it is let go, nothing runs and nothing is said
+/// (never a false "couldn't start").
+#[test]
+fn a_kept_start_made_before_a_restart_is_let_go_without_a_line() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    let provided = (*wf.shared_flows()).clone();
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "person-request", "local:test");
+    let db = workflows_db(&h);
+    db.execute_batch("CREATE TABLE kept_before AS SELECT * FROM held_flow_starts")
+        .unwrap();
+    wf.set_shared_flows(provided);
+    assert_eq!(sample_runs_and_kept(&h), (1, 0));
+    drop(wf);
+    db.execute_batch("INSERT INTO held_flow_starts SELECT * FROM kept_before")
+        .unwrap();
+    assert_eq!(sample_runs_and_kept(&h), (1, 1));
+
+    let wf = h.open();
+    wf.set_shared_flows(load(&[(SAMPLE, "{")]));
+    assert_eq!(held_lines(&h), Vec::<String>::new());
+    assert_eq!(sample_runs_and_kept(&h), (1, 0));
+}
+
+/// Review of #1124 (L11): who asked for a kept start is checked again as it is made: one a
+/// paired device since revoked asked for ends without a run, saying so; the others run.
+#[test]
+fn a_kept_start_whose_asker_may_no_longer_ends_without_a_run() {
+    use tamma_workflows::prompt_wait::HeldStartEnd;
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    let provided = (*wf.shared_flows()).clone();
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = asked.clone();
+    wf.set_principal_check(Arc::new(move |principal: &str| {
+        seen.lock().unwrap().push(principal.to_owned());
+        principal != "device:revoked"
+    }));
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "person-request", "device:revoked");
+    kept_start(&wf, "person-request", "local:test");
+    wf.set_shared_flows(provided);
+    assert_eq!(*asked.lock().unwrap(), ["device:revoked", "local:test"]);
+    assert_eq!(held_lines(&h), [HeldStartEnd::NotAllowed.kind()]);
+    assert_eq!(sample_runs_and_kept(&h), (1, 0));
+}

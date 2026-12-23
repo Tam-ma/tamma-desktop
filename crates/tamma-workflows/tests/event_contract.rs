@@ -1388,6 +1388,16 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // produced by tests/flow_store.rs.
                         "WORKFLOW.HELD_START.STARTED",
                         "WORKFLOW.HELD_START.GONE",
+                        // Closed codes of a start refused a keep past a code floor (too many
+                        // for its project, too large), carried in the error; produced by
+                        // tests/shared_flows.rs.
+                        "WORKFLOW.HELD_START.TOO_MANY",
+                        "WORKFLOW.HELD_START.TOO_LARGE",
+                        // A start kept while its flow downloads, and a kept start cancelled:
+                        // exercise() has no flow store that may still bring a flow. Produced
+                        // by tests/shared_flows.rs and tests/flow_store.rs.
+                        "WORKFLOW.HELD_START.KEPT",
+                        "WORKFLOW.HELD_START.CANCELLED",
                         // Closed codes of a heavy step the load gate did not let run, carried
                         // in the error; produced by tests/machine_load.rs.
                         "MACHINE.LOAD.BUSY",

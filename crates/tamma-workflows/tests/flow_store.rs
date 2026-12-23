@@ -825,7 +825,8 @@ fn a_start_says_why_there_is_no_flow_and_a_run_keeps_its_version_and_hash() {
     wf.set_registered_project_folder(std::sync::Arc::new(move |_| Ok(Some(folder.clone()))));
     // The person's start: kept while its flow may still come.
     let start = |id: &str| {
-        let ask = json!({"flow_id": id, "project_id": "proj", "trigger": "person-request"});
+        let ask = json!({"flow_id": id, "project_id": "proj", "trigger": "person-request",
+                         "command_id": "ask-1"});
         wf.shared_flow_start(ask, "local:test").unwrap()
     };
     let p = Publisher::with(&[(ONE, "1.0.0")]);
@@ -858,7 +859,7 @@ fn a_start_says_why_there_is_no_flow_and_a_run_keeps_its_version_and_hash() {
         ),
         (&json!(true), &json!(true), &json!(null))
     );
-    // The same start again is the one kept.
+    // The same ask again (its caller's same `command_id`) is the one kept.
     assert_eq!(waiting["held_id"], held_id.as_str());
     // The index does not list this one: it will not come, so nothing is kept.
     let absent = start(TWO);
@@ -1457,12 +1458,14 @@ fn asked_of(h: &Harness, flow: &str) -> Vec<Value> {
     rows.map(|q| json!(q.unwrap())).collect()
 }
 
-/// The kept store flow starts, each row's columns in order, `held_id` first.
+/// The kept store flow starts, each row's columns in order, `held_id` first (no request id
+/// reads as an empty one).
 fn kept_rows(h: &Harness) -> Vec<Vec<String>> {
     let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
     let mut stmt = db
         .prepare(
-            "SELECT held_id, flow_id, project_id, trigger, input, raw, principal, held_at
+            "SELECT held_id, flow_id, project_id, trigger, COALESCE(request_id, ''), raw,
+                    principal, held_at
              FROM held_flow_starts ORDER BY held_id",
         )
         .unwrap();
@@ -1473,7 +1476,7 @@ fn kept_rows(h: &Harness) -> Vec<Vec<String>> {
 }
 
 /// Review of #1124: starts the person made while the flow downloaded are kept in the database,
-/// one per input: each runs once when the flow comes, also across a restart, also when the
+/// each on its own: each runs once when the flow comes, also across a restart, also when the
 /// restart came after a start was made but before it was let go; a cancelled one never runs.
 #[test]
 fn kept_flow_starts_run_once_each_across_a_restart_and_a_cancelled_one_never() {
@@ -1508,9 +1511,7 @@ fn kept_flow_starts_run_once_each_across_a_restart_and_a_cancelled_one_never() {
     let a = kept(&wf, "a");
     let b = kept(&wf, "b");
     let cancelled = kept(&wf, "c");
-    // Another input is another start; the same input again is the one kept.
     assert_ne!(a, b);
-    assert_eq!(kept(&wf, "a"), a);
     let answer = wf
         .workflow_cancel(json!({"workflow_id": cancelled}), "local:test")
         .unwrap();
@@ -1543,8 +1544,8 @@ fn kept_flow_starts_run_once_each_across_a_restart_and_a_cancelled_one_never() {
     for row in &before {
         db.execute(
             "INSERT INTO held_flow_starts
-               (held_id, flow_id, project_id, trigger, input, raw, principal, held_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+               (held_id, flow_id, project_id, trigger, request_id, raw, principal, held_at)
+             VALUES (?1, ?2, ?3, ?4, NULLIF(?5, ''), ?6, ?7, ?8)",
             rusqlite::params_from_iter(row),
         )
         .unwrap();
@@ -1710,6 +1711,15 @@ fn kept_starts_are_listed_and_cancelled_after_a_restart() {
             .unwrap();
         assert_eq!(answer["status"], "cancelled");
     }
+    // Each cancel is recorded, by its ids only.
+    let cancelled = k.h.events_of("WORKFLOW.HELD_START.CANCELLED");
+    assert_eq!(
+        cancelled,
+        [
+            json!({"heldId": asked, "flowId": OWN, "projectId": KEPT_PROJECT}),
+            json!({"heldId": opened, "flowId": OWN, "projectId": KEPT_PROJECT}),
+        ]
+    );
     assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
     k.arrive(&wf);
     assert_eq!(asked_of(&k.h, OWN), Vec::<Value>::new());
@@ -1752,25 +1762,32 @@ fn a_flow_that_arrives_while_its_start_is_kept_still_starts_it() {
 }
 
 /// Review of #1124: a kept start that ends without a run says why in its project's chat, one
-/// line by its reason, with no ids or paths: skipped (its project is gone) and failed.
+/// line by its reason, with no ids or paths (failed); one whose project is gone says nothing,
+/// and makes no chat for that project (L7).
 #[test]
 fn a_kept_start_that_ends_without_a_run_says_why() {
     use tamma_workflows::prompt_wait::HeldStartEnd;
     let line = |end: HeldStartEnd| (end.kind().to_owned(), end.text().to_owned());
 
-    // Skipped: the project is no longer on this computer.
+    // Its project is no longer on this computer: let go, and only logged.
     let k = Kept::new(false);
     let wf = k.opened();
-    let id = k.start(&wf, "person-request", "a")["held_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    k.start(&wf, "person-request", "a");
     k.arrive(&wf);
     assert_eq!(asked_of(&k.h, OWN), Vec::<Value>::new());
-    assert_eq!(k.lines(), [line(HeldStartEnd::NoProject)]);
-    // Neither the kept start's id nor the project's id is in what the person reads.
-    assert!(!k.lines()[0].1.contains(&id) && !k.lines()[0].1.contains(KEPT_PROJECT));
+    assert_eq!(k.lines(), Vec::<(String, String)>::new());
     assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
+    let db = rusqlite::Connection::open(k.h.config().dir.join("workflows.sqlite")).unwrap();
+    for table in ["orc_state", "orc_messages"] {
+        let rows: i64 = db
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE project_id = ?1"),
+                [KEPT_PROJECT],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "{table}");
+    }
 
     // Failed: the start itself failed.
     let k = Kept::new(true);
@@ -1781,5 +1798,31 @@ fn a_kept_start_that_ends_without_a_run_says_why() {
     assert_eq!(k.h.faults.remaining("flows.held_start"), 0);
     assert_eq!(asked_of(&k.h, OWN), Vec::<Value>::new());
     assert_eq!(k.lines(), [line(HeldStartEnd::Failed)]);
+    // Neither the kept start's id nor the project's id is in what the person reads.
+    let kept = k.h.events_of("WORKFLOW.HELD_START.KEPT");
+    let id = kept[0]["heldId"].as_str().unwrap();
+    let lines = k.lines();
+    assert!(!lines[0].1.contains(id) && !lines[0].1.contains(KEPT_PROJECT));
+    assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
+}
+
+/// Review of #1124 (L10): starts of a flow whose every start is its own run are kept each on
+/// its own, the same input or not: two asks are two starts, and two runs. Only the caller's
+/// same `command_id` again is the one start kept.
+#[test]
+fn two_same_asks_of_a_flow_whose_starts_are_each_their_own_run_stay_two() {
+    let k = Kept::new(true);
+    let wf = k.opened();
+    let held = |answer: Value| answer["held_id"].as_str().unwrap().to_owned();
+    let first = held(k.start(&wf, "person-request", "a"));
+    let second = held(k.start(&wf, "person-request", "a"));
+    assert_ne!(first, second);
+    let ask = json!({"flow_id": OWN, "project_id": KEPT_PROJECT, "trigger": "person-request",
+                     "input": {"q": "b"}, "command_id": "ask-b"});
+    let b = held(wf.shared_flow_start(ask.clone(), "local:test").unwrap());
+    assert_eq!(held(wf.shared_flow_start(ask, "local:test").unwrap()), b);
+    assert_eq!(kept_rows(&k.h).len(), 3);
+    k.arrive(&wf);
+    assert_eq!(asked_of(&k.h, OWN), [json!("a"), json!("a"), json!("b")]);
     assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
 }

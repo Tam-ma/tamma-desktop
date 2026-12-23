@@ -5492,7 +5492,8 @@
       "trigger:status-request": 2,
       "trigger:thread-checkout": 1,
       "trigger:workflow-checkout": 1,
-      "trigger_option:each_start_runs": 2
+      "trigger_option:each_start_runs": 2,
+      "trigger_option:held_start_max_age_secs": 3
     }
   },
   "flowFloors": [],

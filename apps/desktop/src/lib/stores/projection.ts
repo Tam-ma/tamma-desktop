@@ -1708,9 +1708,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           notice === "prompts.update_needed" ||
           notice === "prompts.cannot_save" ||
           notice === "flows.held_unavailable" ||
-          notice === "flows.held_no_project" ||
           notice === "flows.held_off" ||
+          notice === "flows.held_invalid" ||
           notice === "flows.held_recent" ||
+          notice === "flows.held_expired" ||
+          notice === "flows.held_not_allowed" ||
           notice === "flows.held_failed")
           ? i18n.t(notice)
           : null;
