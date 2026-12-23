@@ -29,6 +29,19 @@ is a refusal and goes to its own decision: the red-edit card, the same-result qu
 reports without Tamma's run is `needs_revision`. The old non-debuggable escalation and the
 passing-run floor could no longer be reached, so they are deleted.
 
+The server's list for tamma #873 settled what counts toward debugging and what doesn't.
+- Measured failures:
+  - `tests_not_passing`: Tamma's own test run failed, whatever the reply status.
+  - `verify_check_failed`: verify reported a check other than lint failed.
+- Refusals: every other result except a stopped turn. Refusals now have their own count, the
+  same `max_green_attempts` (3), with no waves on green's budget. When the count is spent,
+  the run opens the red-edit card if the edit stands. Otherwise it asks the person.
+- `lint_failed`: verify failed only on lint. It goes back to green to be fixed.
+- Blocked is asked at once and spends no count.
+- `tests_measured` is now kept in the saved receipt. A resumed advance had read measured
+  failures as refusals.
+- Brain gets `tests_passed` only when Tamma ran the tests itself.
+
 ## What we learned
 - A free-text "missing tool" can name Tamma's own check. When the agent is blocked, look at
   what Tamma refused first, before reading the reply's words.
@@ -37,3 +50,5 @@ passing-run floor could no longer be reached, so they are deleted.
 - Choosing by "dominant failure code" counted `red_tests_edited` as debuggable. Whether
   anything failed is the measurement's call, not the failure codes'. Keep refusals and
   measured failures apart from the start, so no list of codes decides it.
+- A `skip_serializing` field that a decision depends on is lost on resume. Keep it on the
+  saved copy and clear it only on the wire.

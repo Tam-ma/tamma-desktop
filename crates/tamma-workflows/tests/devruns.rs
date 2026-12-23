@@ -4174,9 +4174,10 @@ fn stopping_at_a_broken_shell_ends_the_run() {
     assert_eq!(get(&wf, &id)["status"], "cancelled");
 }
 
-/// Verify failed three times while every test Tamma ran passed: no test failed, so no debug run
-/// starts (a refusal never does), and the person is asked with what failed (verification, with
-/// its reasons), never told that the tests failed.
+/// Verify failed three times while every test Tamma ran passed, lint the only check it reported
+/// failed: lint goes back to green to be fixed, never to debugging (a refusal never starts a
+/// debug run), and the person is asked with what failed (lint at verification), never told
+/// that the tests failed.
 #[test]
 fn verify_failing_while_every_test_passes_goes_to_the_person_not_to_debugging() {
     let f = fx();
@@ -4241,8 +4242,8 @@ fn verify_failing_while_every_test_passes_goes_to_the_person_not_to_debugging() 
         assert!(!note.contains("failed its tests"), "{note}");
         assert!(!note.contains("against its tests"), "{note}");
     }
-    // Verify ran again twice, each time because its evidence fell short (the roombook case:
-    // verify ran twice and the store could not say why).
+    // Green ran again twice, each time sent back by verify's lint failure (the roombook case:
+    // a rerun the store could not say why).
     let reruns: Vec<Value> =
         f.h.events_of("DEVRUN.RUN.STEPPED")
             .into_iter()
@@ -4250,9 +4251,9 @@ fn verify_failing_while_every_test_passes_goes_to_the_person_not_to_debugging() 
             .collect();
     assert_eq!(reruns.len(), 2, "{reruns:?}");
     for (i, e) in reruns.iter().enumerate() {
-        assert_eq!(e["stage"], coding::VERIFY, "{e}");
-        assert_eq!(e["rerunReason"], "evidence_missing", "{e}");
-        assert!(e.get("rerunOf").is_none(), "{e}");
+        assert_eq!(e["stage"], coding::GREEN, "{e}");
+        assert_eq!(e["rerunReason"], coding::LINT_FAILED, "{e}");
+        assert_eq!(e["rerunOf"], coding::VERIFY, "{e}");
         assert_eq!(e["attempt"], i + 1, "{e}");
     }
 }
@@ -4524,9 +4525,10 @@ fn a_lint_run_that_cannot_start_clears_the_last_lint_failure() {
     assert!(!review.contains("stale_lint_marker"), "{review}");
 }
 
-/// Round-2 review: verify #1 replies blocked and its lint run fails, so verify runs again with
-/// no green between; verify #2's lint command cannot start. Self-review is not shown verify
-/// #1's failure as the lint run after verify.
+/// Round-2 review: verify #1 replies blocked and its lint run fails; blocked is asked at once,
+/// and on the person's guidance verify runs again with no green between; verify #2's lint
+/// command cannot start. Self-review is not shown verify #1's failure as the lint run after
+/// verify.
 #[test]
 fn a_verify_run_twice_in_a_row_does_not_pass_on_the_first_ones_lint_output() {
     const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
@@ -4553,13 +4555,17 @@ fn a_verify_run_twice_in_a_row_does_not_pass_on_the_first_ones_lint_output() {
     spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
     let id = wf.devrun_start(&spec).unwrap();
     wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["stage"], coding::VERIFY, "{r}");
+    respond(&wf, &id, "more_info");
     let calls = f.agent.calls();
     let stages: Vec<&str> = calls.iter().map(|c| c.stage.as_str()).collect();
     let first_verify = stages.iter().position(|s| *s == coding::VERIFY).unwrap();
     assert_eq!(
         stages[first_verify + 1],
         coding::VERIFY,
-        "verify runs again straight away: {stages:?} {}",
+        "verify runs again on the answer: {stages:?} {}",
         get(&wf, &id)
     );
     let review = calls

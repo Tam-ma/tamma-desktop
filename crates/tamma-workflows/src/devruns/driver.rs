@@ -3703,6 +3703,8 @@ impl Workflows {
                         .iter()
                         .any(|c| c.trim().eq_ignore_ascii_case("lint"));
                     receipt.tests_passed = tests_req.then_some(true);
+                    // Tamma's own run, reused for the unchanged worktree.
+                    receipt.tests_measured = tests_req;
                     receipt.lint_passed = lint_req.then_some(true);
                     // The reused report is this step's result too, for a step that reads it.
                     let report = cache.output.clone();
@@ -7688,6 +7690,7 @@ impl Workflows {
         match &run {
             Some(o) if ran(o) => {
                 receipt.tests_passed = Some(o.passed());
+                receipt.tests_measured = true;
                 facts.tests_passed = Some(o.passed());
             }
             // The test command could not start: no pass, no failure.

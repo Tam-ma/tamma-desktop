@@ -82,14 +82,18 @@ impl BrainDev {
 ///
 /// Both types are in this build: every field and enum variant of `tamma_workflows`'
 /// `StepReceipt` has a field or variant of the same name and type in the Brain client's, except
-/// `turn_stopped` and the coding receipt's `already_passing`, which are cleared first (neither is
-/// serialized when cleared), so the conversion cannot fail. `every_receipt_field_fits_the_cell`
-/// fills every field to keep it so.
+/// `turn_stopped`, `tests_measured` and the coding receipt's `already_passing` and
+/// `head_red_tests_sha256`, which are cleared first (none is serialized when cleared), so the
+/// conversion cannot fail. `every_receipt_field_fits_the_cell` fills every field to keep it so.
+/// `tests_passed` goes only when Tamma measured it (ran the test command itself): the agent's
+/// word about its tests is no result for the cell to count.
 pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
     // Whether the turn was stopped is the local policy's business, not the cell's; the names of
     // the new tests that already pass are the project's, and stay on this computer.
     let r = StepReceipt {
         turn_stopped: false,
+        tests_measured: false,
+        tests_passed: r.tests_passed.filter(|_| r.tests_measured),
         coding: r
             .coding
             .clone()
@@ -636,6 +640,10 @@ mod tests {
         assert_eq!(v["documents"][0]["kind"], "test_report");
         assert!(v["documents"][0].get("summary").is_none());
         assert_eq!(v["coding"]["tests_failed"], 2);
+        // The agent's word about its tests is no result: only Tamma's own run goes.
+        assert_eq!(wire.tests_passed, None);
+        r.tests_measured = true;
+        assert_eq!(wire_receipt(&r).tests_passed, Some(false));
     }
 
     /// `wire_receipt`'s invariant: every field and every enum variant converts. The struct
@@ -768,6 +776,8 @@ mod tests {
             assert!(!wire_json.contains("head_red_tests_sha256"), "{wire_json}");
             assert!(!wire_json.contains("worktree_changed"), "{wire_json}");
             assert!(!wire_json.contains("ui_changed"), "{wire_json}");
+            assert!(!wire_json.contains("tests_measured"), "{wire_json}");
+            assert_eq!(wire.tests_passed, Some(true));
             assert!(!wire_json.contains("ac3 sorts"), "{wire_json}");
             // The risk assessment stays on this computer; the progress measures go to the cell.
             assert!(!wire_json.contains("RISK_REASON_STAYS_HERE"), "{wire_json}");
