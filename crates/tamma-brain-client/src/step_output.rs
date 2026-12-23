@@ -35,12 +35,19 @@ pub enum FieldType {
     Sha256,
 }
 
+/// The most repair turns a flow may give a step (`output.repair_turns`): the app's own ceiling.
+pub const MAX_REPAIR_TURNS: u8 = 3;
+/// The repair turns a step gets when its flow names none.
+pub const DEFAULT_REPAIR_TURNS: u8 = 1;
+
 /// A step's declared `output.report`, by field name (the directive's JSON object keeps no
-/// order), and its `result_from`.
+/// order), its `result_from`, and how many repair turns its replies get in all
+/// (`output.repair_turns`, 0 to [`MAX_REPAIR_TURNS`], [`DEFAULT_REPAIR_TURNS`] when absent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputContract {
     pub fields: Vec<(String, FieldType)>,
     pub result_from: Option<String>,
+    pub repair_turns: u8,
 }
 
 /// Why a declaration from the directive cannot be used. The step does not run.
@@ -60,11 +67,10 @@ fn is_id(s: &str) -> bool {
 
 impl FieldType {
     fn parse(spec: &Value) -> Result<Self, Malformed> {
-        let obj = spec.as_object().ok_or(Malformed)?;
-        if obj.len() != 1 {
+        let mut entries = spec.as_object().ok_or(Malformed)?.iter();
+        let (Some((kind, value)), None) = (entries.next(), entries.next()) else {
             return Err(Malformed);
-        }
-        let (kind, value) = obj.iter().next().ok_or(Malformed)?;
+        };
         match (kind.as_str(), value) {
             ("enum", Value::Array(values)) if !values.is_empty() => values
                 .iter()
@@ -133,8 +139,8 @@ pub enum Judged {
     Fits(BTreeMap<String, ReportValue>),
     /// The reply's values do not fit: one line per problem, for a repair turn.
     Repair(Vec<String>),
-    /// A value the app supplies (a `sha256` hash, or a value the executor computed) is missing
-    /// or of the wrong type: another turn cannot change that.
+    /// A value the executor computes is missing or of the wrong type: another turn cannot
+    /// change that.
     Invalid,
 }
 
@@ -173,9 +179,18 @@ impl OutputContract {
             }
             Some(_) => return Err(Malformed),
         };
+        let repair_turns = match output.get("repair_turns") {
+            None => DEFAULT_REPAIR_TURNS,
+            Some(n) => n
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| *n <= MAX_REPAIR_TURNS)
+                .ok_or(Malformed)?,
+        };
         Ok(Some(OutputContract {
             fields,
             result_from,
+            repair_turns,
         }))
     }
 
@@ -211,21 +226,40 @@ impl OutputContract {
         })
     }
 
-    /// Checks `reply` against the contract. `app` holds the values the executor computed for
-    /// declared fields (they are kept, not read from the reply).
-    pub fn judge(&self, reply: &str, app: &BTreeMap<String, ReportValue>) -> Judged {
-        let mut report = BTreeMap::new();
-        for (name, t) in &self.fields {
-            if let Some(v) = app.get(name) {
-                if !t.fits(v) {
-                    return Judged::Invalid;
-                }
-                report.insert(name.clone(), v.clone());
-            }
-        }
+    /// The values the executor computed for the declared fields it computes (`computed`),
+    /// each checked against its type. `None` when one is missing or does not fit: the app
+    /// supplies it, so no reply can.
+    pub fn computed_values(
+        &self,
+        app: &BTreeMap<String, ReportValue>,
+        computed: &[String],
+    ) -> Option<BTreeMap<String, ReportValue>> {
+        self.fields
+            .iter()
+            .filter(|(name, _)| computed.contains(name))
+            .map(|(name, t)| {
+                app.get(name)
+                    .filter(|v| t.fits(v))
+                    .map(|v| (name.clone(), v.clone()))
+            })
+            .collect()
+    }
+
+    /// Checks `reply` against the contract. `computed` names the fields the executor computes
+    /// itself: their values come from `app` only (never from the reply, never asked for in a
+    /// repair turn), and the reply is [`Judged::Invalid`] when one is missing there.
+    pub fn judge(
+        &self,
+        reply: &str,
+        app: &BTreeMap<String, ReportValue>,
+        computed: &[String],
+    ) -> Judged {
+        let Some(mut report) = self.computed_values(app, computed) else {
+            return Judged::Invalid;
+        };
         let parsed = crate::fill::parse_stage_json(reply);
         let mut problems = Vec::new();
-        for (name, t, wanted) in self.reply_fields(|n| app.contains_key(n)) {
+        for (name, t, wanted) in self.reply_fields(|n| computed.iter().any(|c| c == n)) {
             match parsed.as_ref().and_then(|o| o.get(name)) {
                 None => problems.push(format!("- \"{name}\" is missing")),
                 Some(v) => match t.read(v) {
@@ -246,15 +280,15 @@ impl OutputContract {
         }
     }
 
-    /// Fills each `sha256` field with `sha256`, the app's own hash of the step's saved output.
-    /// `Err` when a field needs it and there is none.
+    /// Sets each `sha256` field to `sha256`, the app's own hash of the step's saved output,
+    /// whatever the field held. `Err` when a field needs it and there is none.
     pub fn fill_hashes(
         &self,
         report: &mut BTreeMap<String, ReportValue>,
         sha256: Option<&str>,
     ) -> Result<(), Malformed> {
         for (name, t) in &self.fields {
-            if *t == FieldType::Sha256 && !report.contains_key(name) {
+            if *t == FieldType::Sha256 {
                 let sha = sha256.ok_or(Malformed)?;
                 report.insert(name.clone(), ReportValue::Text(sha.to_owned()));
             }
@@ -320,12 +354,6 @@ impl HashRule {
                     .ok_or(Malformed)
             }
             _ => Err(Malformed),
-        }
-    }
-
-    pub fn name(&self) -> &str {
-        match self {
-            HashRule::Lock(n) | HashRule::Match { name: n, .. } => n,
         }
     }
 }
@@ -415,6 +443,7 @@ mod tests {
         let fits = c.judge(
             "Done.\n```json\n{\"kind\": \"bug\", \"files\": 3, \"risky\": false, \"digest\": \"zz\"}\n```",
             &none,
+            &[],
         );
         let Judged::Fits(report) = fits else {
             panic!("{fits:?}")
@@ -430,7 +459,8 @@ mod tests {
         assert_eq!(
             c.judge(
                 &json!({"kind": "chore", "files": 1_000_001, "risky": "yes"}).to_string(),
-                &none
+                &none,
+                &[]
             ),
             Judged::Repair(vec![
                 "- \"files\" must be a whole number from 0 to 1000000".into(),
@@ -441,14 +471,15 @@ mod tests {
         assert_eq!(
             c.judge(
                 &json!({"kind": "bug", "files": -1, "risky": true}).to_string(),
-                &none
+                &none,
+                &[]
             ),
             Judged::Repair(vec![
                 "- \"files\" must be a whole number from 0 to 1000000".into()
             ])
         );
         assert_eq!(
-            c.judge("no json here", &none),
+            c.judge("no json here", &none, &[]),
             Judged::Repair(vec![
                 "- the reply is not a JSON object".into(),
                 "- \"files\" is missing".into(),
@@ -458,22 +489,91 @@ mod tests {
         );
 
         // A value the executor computed is kept, and must fit too.
+        let computed = ["progress".to_owned()];
         let progress = contract(json!({"progress": {"enum": ["approved", "progress", "stuck"]}}));
         let app = BTreeMap::from([("progress".to_owned(), ReportValue::Text("stuck".into()))]);
-        assert_eq!(progress.reply_format(&["progress".to_owned()]), None);
+        assert_eq!(progress.reply_format(&computed), None);
         assert!(progress.reply_format(&[]).is_some());
-        assert_eq!(progress.judge("anything", &app), Judged::Fits(app.clone()));
+        assert_eq!(
+            progress.judge("anything", &app, &computed),
+            Judged::Fits(app.clone())
+        );
         let wrong = BTreeMap::from([("progress".to_owned(), ReportValue::Count(2))]);
-        assert_eq!(progress.judge("anything", &wrong), Judged::Invalid);
-        let digest = contract(json!({"digest": {"sha256": true}}));
-        let sha = BTreeMap::from([("digest".to_owned(), ReportValue::Text(output_hash("x")))]);
-        assert_eq!(digest.judge("", &sha), Judged::Fits(sha.clone()));
-        let mut kept = sha.clone();
-        digest.fill_hashes(&mut kept, None).unwrap();
-        assert_eq!(kept, sha, "a hash the executor computed is not replaced");
+        assert_eq!(
+            progress.judge("anything", &wrong, &computed),
+            Judged::Invalid
+        );
+        // A value the reply gives is read from the reply, whatever the executor put there.
         let flag = contract(json!({"ok": {"bool": true}}));
         let as_bool = BTreeMap::from([("ok".to_owned(), ReportValue::Bool(true))]);
-        assert_eq!(flag.judge("", &as_bool), Judged::Fits(as_bool.clone()));
+        assert!(matches!(flag.judge("", &as_bool, &[]), Judged::Repair(_)));
+        assert_eq!(
+            flag.judge(r#"{"ok": false}"#, &as_bool, &[]),
+            Judged::Fits(BTreeMap::from([(
+                "ok".to_owned(),
+                ReportValue::Bool(false)
+            )]))
+        );
+    }
+
+    #[test]
+    fn a_computed_value_the_executor_did_not_supply_is_invalid_and_never_read_from_the_reply() {
+        let computed = ["progress".to_owned()];
+        let c = contract(json!({
+            "progress": {"enum": ["approved", "progress", "stuck"]}, "files": {"count": true},
+        }));
+        let reply = json!({"progress": "approved", "files": 2}).to_string();
+        assert_eq!(
+            c.judge(&reply, &BTreeMap::new(), &computed),
+            Judged::Invalid
+        );
+        assert_eq!(c.computed_values(&BTreeMap::new(), &computed), None);
+        // With it supplied, the reply still cannot change it, and only the other field is
+        // asked for.
+        let app = BTreeMap::from([("progress".to_owned(), ReportValue::Text("stuck".into()))]);
+        let Judged::Fits(report) = c.judge(&reply, &app, &computed) else {
+            panic!("fits")
+        };
+        assert_eq!(
+            report.get("progress"),
+            Some(&ReportValue::Text("stuck".into()))
+        );
+        assert_eq!(
+            c.judge("{}", &app, &computed),
+            Judged::Repair(vec!["- \"files\" is missing".into()])
+        );
+    }
+
+    #[test]
+    fn repair_turns_come_from_the_flow_within_the_apps_ceiling() {
+        let report = json!({"a": {"bool": true}});
+        let of = |output: Value| OutputContract::of(&directive(Some(output), None));
+        assert_eq!(
+            of(json!({"report": report})).unwrap().unwrap().repair_turns,
+            DEFAULT_REPAIR_TURNS
+        );
+        for n in 0..=MAX_REPAIR_TURNS {
+            assert_eq!(
+                of(json!({"report": report, "repair_turns": n}))
+                    .unwrap()
+                    .unwrap()
+                    .repair_turns,
+                n
+            );
+        }
+        for bad in [
+            json!(MAX_REPAIR_TURNS + 1),
+            json!(256),
+            json!(-1),
+            json!(1.5),
+            json!("1"),
+        ] {
+            assert_eq!(
+                of(json!({"report": report, "repair_turns": bad})),
+                Err(Malformed),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -496,10 +596,13 @@ mod tests {
         ))
         .unwrap()
         .unwrap();
-        let Judged::Fits(mut report) = c.judge(r#"{"verdict": "poor"}"#, &BTreeMap::new()) else {
+        let Judged::Fits(mut report) = c.judge(r#"{"verdict": "poor"}"#, &BTreeMap::new(), &[])
+        else {
             panic!()
         };
         assert_eq!(c.fill_hashes(&mut report.clone(), None), Err(Malformed));
+        // Whatever a `sha256` field held, it becomes the app's hash.
+        report.insert("digest".into(), ReportValue::Text("b".repeat(64)));
         let sha = output_hash("saved");
         c.fill_hashes(&mut report, Some(&sha)).unwrap();
         assert_eq!(report.get("digest"), Some(&ReportValue::Text(sha)));
@@ -508,6 +611,7 @@ mod tests {
         let counted = OutputContract {
             fields: Vec::new(),
             result_from: Some("n".into()),
+            repair_turns: DEFAULT_REPAIR_TURNS,
         };
         assert_eq!(
             counted.result(&BTreeMap::from([("n".to_owned(), ReportValue::Count(1))])),
@@ -523,14 +627,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(lock, HashRule::Lock("plan".into()));
-        assert_eq!(lock.name(), "plan");
         let m = HashRule::of(&directive(
             None,
             Some(json!({"match": "plan", "sha256": sha})),
         ))
         .unwrap()
         .unwrap();
-        assert_eq!(m.name(), "plan");
         assert_eq!(
             m,
             HashRule::Match {

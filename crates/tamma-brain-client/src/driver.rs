@@ -64,6 +64,15 @@ pub struct StepContext<'a> {
     pub cancel: &'a CancellationToken,
 }
 
+/// Engine 8: one saved step output: the stage and step whose turn saved it, and the role the
+/// turn ran as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedRow {
+    pub stage_id: String,
+    pub step_seq: u32,
+    pub role: String,
+}
+
 /// Result of one `ExactCall`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CallStatus {
@@ -410,19 +419,25 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         LocalStageOutput::Missing
     }
 
-    /// Engine 8: keeps, with the run's saved outputs, that hash `name` in `run_id` is of
-    /// `stage_id`'s saved output, so a later `match` step or a gate's `binds` finds it after a
+    /// Engine 8: the output a step's turn saved in `run_id`, exactly that row (not the newest
+    /// output of its stage). Defaults to [`LocalStageOutput::Missing`] (fail closed).
+    fn saved_step_output(&self, _run_id: &str, _row: &SavedRow) -> LocalStageOutput {
+        LocalStageOutput::Missing
+    }
+
+    /// Engine 8: keeps, with the run's saved outputs, that hash `name` in `run_id` is of the
+    /// output saved as `row`, so a later `match` step or a gate's `binds` finds it after a
     /// restart. A later lock of the same name replaces the earlier one. Fails closed by default
     /// (the locking step then reports no hash: `hash_missing`).
-    fn keep_hash_lock(&self, _run_id: &str, _name: &str, _stage_id: &str) -> BrainResult<()> {
+    fn keep_hash_lock(&self, _run_id: &str, _name: &str, _row: &SavedRow) -> BrainResult<()> {
         Err(BrainClientError::Local(
             "cannot keep a hash lock without an attached workflow store".into(),
         ))
     }
 
-    /// The stage whose saved output hash `name` in `run_id` is of (see
-    /// [`Self::keep_hash_lock`]). Defaults to `None` (fail closed: `hash_missing`).
-    fn hash_lock(&self, _run_id: &str, _name: &str) -> Option<String> {
+    /// The saved output hash `name` in `run_id` is of (see [`Self::keep_hash_lock`]).
+    /// Defaults to `None` (fail closed: `hash_missing`).
+    fn hash_lock(&self, _run_id: &str, _name: &str) -> Option<SavedRow> {
         None
     }
 
@@ -2047,7 +2062,7 @@ impl RemoteRunDriver {
                 );
             }
 
-            if let Some(format) = engine8.reply_format(&directive) {
+            if let Some(format) = engine8.reply_format() {
                 append_to_brief(&mut directive, &format);
             }
 

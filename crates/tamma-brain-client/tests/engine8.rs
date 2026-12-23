@@ -5,8 +5,9 @@
 //!   before any call runs;
 //! * a `match` step hashes its locked output once and fills its brief from those same bytes;
 //! * a repair turn on a `match` step rechecks the hash first;
-//! * a step gets one repair turn in all, and any report that does not fit makes the step's
-//!   report invalid.
+//! * a step gets one repair turn in all (unless its flow names another number), and any
+//!   report that does not fit makes the step's report invalid;
+//! * a review the executor sends back keeps the progress it computed, for the cell to route on.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -18,8 +19,9 @@ use serde_json::{json, Value};
 use tamma_brain_client::mock::{CatalogStage, MockBrain};
 use tamma_brain_client::protocol::{DocumentKind, ExactCall, StepDirective};
 use tamma_brain_client::{
-    Artifact, BrainConfig, BrainResult, BrainService, CallOutcome, ConfigureParams,
-    ExactCallExecutor, LocalStageOutput, RegisterParams, RetryPolicy, RunStartParams, StepContext,
+    Artifact, BrainConfig, BrainResult, BrainService, CallOutcome, CallStatus, ConfigureParams,
+    ExactCallExecutor, LocalStageOutput, RegisterParams, ReportValue, RetryPolicy, RunStartParams,
+    SavedRow, StepContext,
 };
 use zeroize::Zeroizing;
 
@@ -40,9 +42,12 @@ struct Scripted {
     /// What the n-th read of a stage returns (the last entry from then on), in place of `saved`.
     reads_script: Mutex<HashMap<String, Vec<String>>>,
     reads: Mutex<HashMap<String, usize>>,
-    locks: Mutex<HashMap<(String, String), String>>,
+    locks: Mutex<HashMap<(String, String), SavedRow>>,
     on_turn: Mutex<Option<OnTurn>>,
     calls: Mutex<usize>,
+    /// Every turn is a review the executor sends back with this computed progress (as the
+    /// daemon does for a rejecting review).
+    sends_back: Mutex<Option<&'static str>>,
 }
 
 impl Scripted {
@@ -95,14 +100,30 @@ impl ExactCallExecutor for Scripted {
         if let Some(hook) = self.on_turn.lock().unwrap().as_ref() {
             hook(self, &stage);
         }
-        CallOutcome {
+        let mut o = CallOutcome {
             artifacts: vec![Artifact {
                 kind: DocumentKind::Plan,
                 bytes: Zeroizing::new(reply.into_bytes()),
                 summary: "turn".into(),
             }],
             ..Default::default()
+        };
+        if let Some(progress) = *self.sends_back.lock().unwrap() {
+            o.status = CallStatus::NeedsRevision;
+            o.review_approved = Some(false);
+            o.report
+                .insert("progress".into(), ReportValue::Text(progress.into()));
+            o.result = Some(progress.into());
         }
+        o
+    }
+
+    fn saved_step_output(&self, run_id: &str, row: &SavedRow) -> LocalStageOutput {
+        assert_eq!(
+            row.role, "planner",
+            "a turn's output is saved under its role"
+        );
+        self.local_stage_output(run_id, &row.stage_id)
     }
 
     fn local_stage_output(&self, _run_id: &str, stage_id: &str) -> LocalStageOutput {
@@ -121,15 +142,15 @@ impl ExactCallExecutor for Scripted {
         }
     }
 
-    fn keep_hash_lock(&self, run_id: &str, name: &str, stage_id: &str) -> BrainResult<()> {
+    fn keep_hash_lock(&self, run_id: &str, name: &str, row: &SavedRow) -> BrainResult<()> {
         self.locks
             .lock()
             .unwrap()
-            .insert((run_id.to_owned(), name.to_owned()), stage_id.to_owned());
+            .insert((run_id.to_owned(), name.to_owned()), row.clone());
         Ok(())
     }
 
-    fn hash_lock(&self, run_id: &str, name: &str) -> Option<String> {
+    fn hash_lock(&self, run_id: &str, name: &str) -> Option<SavedRow> {
         self.locks
             .lock()
             .unwrap()
@@ -395,4 +416,51 @@ async fn a_step_gets_one_repair_turn_in_all_and_any_invalid_report_spoils_it() {
     assert_eq!(result["status"], "escalated", "{result}");
     assert!(result.to_string().contains("output_invalid"), "{result}");
     assert!(receipts[0].get("report").is_none(), "{receipts:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_flow_names_how_many_repair_turns_a_step_gets() {
+    let bad = json!({"kind": "chore"});
+    let flow = |turns: u64| {
+        vec![CatalogStage::Step(Box::new(step(
+            "draft",
+            json!({"output": {"report": {"kind": {"enum": ["bug", "feature"]}},
+                              "repair_turns": turns}}),
+        )))]
+    };
+    for (turns, ran) in [(0, 1), (2, 3)] {
+        let exec = Scripted::replying(&[bad.clone(), bad.clone(), bad.clone(), bad.clone()]);
+        let (result, receipts) = run(flow(turns), exec.clone()).await;
+        assert_eq!(exec.turns().len(), ran, "repair_turns {turns}");
+        assert!(result.to_string().contains("output_invalid"), "{result}");
+        assert!(receipts[0].get("report").is_none(), "{receipts:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_sent_back_keeps_its_computed_progress_and_result_for_the_cell() {
+    let flow = vec![CatalogStage::Step(Box::new(step(
+        "review",
+        json!({"output": {"report": {"progress": {"enum": ["approved", "progress", "stuck"]}},
+                          "result_from": "progress"}}),
+    )))];
+    let exec = Scripted::replying(&[json!({"verdict": "request_changes"})]);
+    *exec.sends_back.lock().unwrap() = Some("stuck");
+    let (_result, receipts) = run(flow, exec.clone()).await;
+    assert_eq!(
+        exec.turns().len(),
+        1,
+        "a reply sent back gets no repair turn"
+    );
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    assert_eq!(receipts[0]["status"], "needs_revision", "{receipts:?}");
+    assert_eq!(
+        receipts[0]["report"],
+        json!({"progress": "stuck"}),
+        "{receipts:?}"
+    );
+    assert_eq!(receipts[0]["result"], "stuck", "{receipts:?}");
+    assert!(receipts[0]
+        .get("notes")
+        .is_none_or(|n| !n.to_string().contains("output_invalid")));
 }

@@ -19,7 +19,7 @@ const SCOPE: &str = "cloud.steps";
 const EVICTED_SCOPE: &str = "cloud.steps.evicted";
 /// Engine 8 hash locks: which stage's saved output each hash name of a run is of.
 const HASH_LOCKS_SCOPE: &str = "cloud.hash_locks";
-/// The most hash locks kept per work run (the newest).
+/// The most hash locks kept per Brain run (its newest): another run's locks never evict them.
 const MAX_HASH_LOCKS: usize = 64;
 const CUT_MARKER: &str = "\n…[cut]";
 /// The definition the issue-cycle steps are checked and recorded against.
@@ -117,6 +117,35 @@ pub struct CloudStep<'a> {
     /// Mutating steps stop closed if a `reads_stages` output is missing or truncated; read-only
     /// steps continue with an explicit note.
     pub mutating: bool,
+    /// An engine 8 `match` step's locked output and the hash it was given. The turn reads that
+    /// exact saved output for its stage, and only when it still hashes to `sha256`, in the same
+    /// read that builds the turn's inputs.
+    pub pinned: Option<PinnedOutput<'a>>,
+}
+
+/// One saved step output, by where it was kept: the stage and step whose turn saved it, and
+/// the role the turn ran as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepRow {
+    pub stage_id: String,
+    pub step_seq: u32,
+    pub role: String,
+}
+
+impl StepRow {
+    fn is(&self, run_id: &str, s: &KeptStep) -> bool {
+        s.run_id == run_id
+            && s.stage_id == self.stage_id
+            && s.step_seq == self.step_seq
+            && s.role == self.role
+    }
+}
+
+/// See [`CloudStep::pinned`].
+#[derive(Debug, Clone, Copy)]
+pub struct PinnedOutput<'a> {
+    pub row: &'a StepRow,
+    pub sha256: &'a str,
 }
 
 fn cut(text: &str, max: usize) -> String {
@@ -185,12 +214,64 @@ fn evict_excess(steps: &mut Vec<KeptStep>) -> Vec<(String, String)> {
     evicted
 }
 
-/// One engine 8 hash lock: hash `name` in run `run_id` is of `stage_id`'s saved output.
+/// One engine 8 hash lock: hash `name` in run `run_id` is of the output saved as `row`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct HashLock {
     run_id: String,
     name: String,
-    stage_id: String,
+    #[serde(flatten)]
+    row: StepRow,
+}
+
+/// The hash locks kept for `workflow_id`. A list that does not read is logged (its scope and
+/// what was wrong, never its content) and treated as empty: every lock in it is then missing,
+/// so a `match` step fails closed (`hash_missing`).
+fn hash_locks(conn: &rusqlite::Connection, workflow_id: &str) -> Result<Vec<HashLock>> {
+    let Some(value) = inputs::kept(conn, HASH_LOCKS_SCOPE, workflow_id)? else {
+        return Ok(Vec::new());
+    };
+    Ok(
+        serde_json::from_value(value).unwrap_or_else(|e: serde_json::Error| {
+            tracing::warn!(
+                scope = HASH_LOCKS_SCOPE,
+                error_kind = ?e.classify(),
+                "could not read the kept hash locks; treating them as missing"
+            );
+            Vec::new()
+        }),
+    )
+}
+
+/// The pinned output of a `match` step's turn, from `kept` (one read), or why the turn must
+/// not run: the output is not kept whole, or no longer hashes to what the step was given.
+/// Every other output of the pinned stage in the run is dropped, so whatever the turn reads of
+/// that stage is exactly the locked output.
+fn pin(kept: Vec<KeptStep>, run_id: &str, pinned: &PinnedOutput<'_>) -> Result<Vec<KeptStep>> {
+    let refused = |stable: &str, message: &str| {
+        crate::error::WorkflowError::coded(tamma_core::ErrorCode::Conflict, stable, message)
+    };
+    let now = kept
+        .iter()
+        .find(|s| pinned.row.is(run_id, s))
+        .and_then(KeptStep::verified_untruncated_sha256)
+        .ok_or_else(|| {
+            refused(
+                inputs::LOCKED_OUTPUT_MISSING,
+                "the locked output is not kept whole",
+            )
+        })?;
+    if now != pinned.sha256 {
+        return Err(refused(
+            inputs::LOCKED_OUTPUT_CHANGED,
+            "the locked output changed",
+        ));
+    }
+    Ok(kept
+        .into_iter()
+        .filter(|s| {
+            pinned.row.is(run_id, s) || !(s.run_id == run_id && s.stage_id == pinned.row.stage_id)
+        })
+        .collect())
 }
 
 /// The plan a planner step produced (its `clarify` step is a summary, not a plan).
@@ -282,29 +363,47 @@ impl Workflows {
         })
     }
 
-    /// Keeps, next to the run's saved outputs, that hash `name` in `run_id` is of `stage_id`'s
-    /// saved output (engine 8 `hash.lock`), so a `match` step or a gate's `binds` finds it after
-    /// a restart. A later lock of the same name in the same run replaces the earlier one.
+    /// Keeps, next to the run's saved outputs, that hash `name` in `run_id` is of the output
+    /// saved as `row` (engine 8 `hash.lock`), so a `match` step or a gate's `binds` finds it
+    /// after a restart. A later lock of the same name in the same run replaces the earlier one.
+    /// Fails when that output is not kept. A lock whose output is no longer kept is dropped (it
+    /// can match nothing), and each run keeps its own newest [`MAX_HASH_LOCKS`].
     pub fn keep_hash_lock(
         &self,
         wf: &WorkflowRow,
         run_id: &str,
         name: &str,
-        stage_id: &str,
+        row: &StepRow,
     ) -> Result<()> {
         self.tx(|tx| {
-            let mut locks: Vec<HashLock> = inputs::kept(tx, HASH_LOCKS_SCOPE, &wf.workflow_id)?
+            let steps: Vec<KeptStep> = inputs::kept(tx, SCOPE, &wf.workflow_id)?
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
-            locks.retain(|l| !(l.run_id == run_id && l.name == name));
+            if !steps.iter().any(|s| row.is(run_id, s)) {
+                return Err(crate::error::WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    inputs::LOCKED_OUTPUT_MISSING,
+                    "the output to lock is not kept",
+                ));
+            }
+            let mut locks = hash_locks(tx, &wf.workflow_id)?;
+            locks.retain(|l| {
+                !(l.run_id == run_id && l.name == name)
+                    && steps.iter().any(|s| l.row.is(&l.run_id, s))
+            });
             locks.push(HashLock {
                 run_id: run_id.to_owned(),
                 name: name.to_owned(),
-                stage_id: stage_id.to_owned(),
+                row: row.clone(),
             });
-            if locks.len() > MAX_HASH_LOCKS {
-                let extra = locks.len() - MAX_HASH_LOCKS;
-                locks.drain(..extra);
+            let in_run = locks.iter().filter(|l| l.run_id == run_id).count();
+            if in_run > MAX_HASH_LOCKS {
+                let mut extra = in_run - MAX_HASH_LOCKS;
+                locks.retain(|l| {
+                    let drop = extra > 0 && l.run_id == run_id;
+                    extra -= usize::from(drop);
+                    !drop
+                });
             }
             inputs::keep(
                 tx,
@@ -315,16 +414,31 @@ impl Workflows {
         })
     }
 
-    /// The stage whose saved output hash `name` in `run_id` is of ([`Self::keep_hash_lock`]).
-    pub fn hash_lock(&self, workflow_id: &str, run_id: &str, name: &str) -> Result<Option<String>> {
-        let locks: Vec<HashLock> = self
-            .read(|c| inputs::kept(c, HASH_LOCKS_SCOPE, workflow_id))?
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        Ok(locks
+    /// The saved output hash `name` in `run_id` is of ([`Self::keep_hash_lock`]).
+    pub fn hash_lock(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        name: &str,
+    ) -> Result<Option<StepRow>> {
+        Ok(self
+            .read(|c| hash_locks(c, workflow_id))?
             .into_iter()
             .find(|l| l.run_id == run_id && l.name == name)
-            .map(|l| l.stage_id))
+            .map(|l| l.row))
+    }
+
+    /// The output saved as `row` in `run_id`: exactly that one, not the newest of its stage.
+    pub fn cloud_step_output_by_row(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        row: &StepRow,
+    ) -> Result<Option<KeptStep>> {
+        Ok(self
+            .cloud_outputs(workflow_id)?
+            .into_iter()
+            .find(|s| row.is(run_id, s)))
     }
 
     fn cloud_evicted(
@@ -585,6 +699,10 @@ impl Workflows {
         }
         let asked = self.request_inputs(wf)?;
         let kept = self.cloud_outputs(&wf.workflow_id)?;
+        let kept = match &step.pinned {
+            Some(pinned) => pin(kept, step.run_id, pinned)?,
+            None => kept,
+        };
         let evicted = if explicit_reads {
             self.cloud_evicted(&wf.workflow_id)?
         } else {
@@ -927,44 +1045,141 @@ mod plan_binding_tests {
         (dir, w, wf)
     }
 
+    fn row(stage: &str, seq: u32, role: &str) -> StepRow {
+        StepRow {
+            stage_id: stage.into(),
+            step_seq: seq,
+            role: role.into(),
+        }
+    }
+
     #[test]
     fn a_hash_lock_is_kept_per_run_and_name_and_a_later_lock_replaces_it() {
         let (_dir, w, wf) = test_workflows();
+        let draft = row("draft", 1, "planner");
+        let redraft = row("draft", 3, "planner");
+        let other = row("other", 1, "planner");
         assert_eq!(
             w.hash_lock(&wf.workflow_id, "run-1", "proposal").unwrap(),
             None
         );
-        w.keep_hash_lock(&wf, "run-1", "proposal", "draft").unwrap();
-        w.keep_hash_lock(&wf, "run-2", "proposal", "other").unwrap();
-        w.keep_hash_lock(&wf, "run-1", "proposal", "redraft")
+        // Only an output that is kept can be locked.
+        let err = w
+            .keep_hash_lock(&wf, "run-1", "proposal", &draft)
+            .unwrap_err();
+        assert_eq!(err.stable_code(), Some(inputs::LOCKED_OUTPUT_MISSING));
+        for (run, r) in [("run-1", &draft), ("run-1", &redraft), ("run-2", &other)] {
+            w.keep_cloud_output(&wf, run, &r.role, &r.stage_id, r.step_seq, "text")
+                .unwrap();
+        }
+        // An app call after the turn saves another output of the same stage and step.
+        w.keep_cloud_output(&wf, "run-1", APP_ROLE, "draft", 1, "checks")
+            .unwrap();
+        w.keep_hash_lock(&wf, "run-1", "proposal", &draft).unwrap();
+        w.keep_hash_lock(&wf, "run-2", "proposal", &other).unwrap();
+        assert_eq!(
+            w.hash_lock(&wf.workflow_id, "run-1", "proposal").unwrap(),
+            Some(draft.clone())
+        );
+        assert_eq!(
+            w.cloud_step_output_by_row(&wf.workflow_id, "run-1", &draft)
+                .unwrap()
+                .map(|s| (s.role, s.text)),
+            Some(("planner".to_owned(), "text".to_owned())),
+            "the lock reads its own row, not the stage's newest output"
+        );
+        w.keep_hash_lock(&wf, "run-1", "proposal", &redraft)
             .unwrap();
         assert_eq!(
-            w.hash_lock(&wf.workflow_id, "run-1", "proposal")
-                .unwrap()
-                .as_deref(),
-            Some("redraft")
+            w.hash_lock(&wf.workflow_id, "run-1", "proposal").unwrap(),
+            Some(redraft)
         );
         assert_eq!(
-            w.hash_lock(&wf.workflow_id, "run-2", "proposal")
-                .unwrap()
-                .as_deref(),
-            Some("other")
+            w.hash_lock(&wf.workflow_id, "run-2", "proposal").unwrap(),
+            Some(other.clone())
         );
         assert_eq!(w.hash_lock(&wf.workflow_id, "run-1", "plan").unwrap(), None);
-        // The newest locks are kept.
-        for n in 0..MAX_HASH_LOCKS {
-            w.keep_hash_lock(&wf, "run-3", &format!("h{n}"), "s")
+    }
+
+    #[test]
+    fn hash_locks_are_capped_per_run_so_another_run_never_evicts_a_waiting_runs_lock() {
+        let (_dir, w, wf) = test_workflows();
+        let waiting = row("draft", 1, "planner");
+        let busy = row("s", 1, "planner");
+        w.keep_cloud_output(&wf, "waiting", "planner", "draft", 1, "plan")
+            .unwrap();
+        w.keep_cloud_output(&wf, "busy", "planner", "s", 1, "text")
+            .unwrap();
+        w.keep_hash_lock(&wf, "waiting", "proposal", &waiting)
+            .unwrap();
+        for n in 0..=MAX_HASH_LOCKS {
+            w.keep_hash_lock(&wf, "busy", &format!("h{n}"), &busy)
                 .unwrap();
         }
         assert_eq!(
-            w.hash_lock(&wf.workflow_id, "run-1", "proposal").unwrap(),
+            w.hash_lock(&wf.workflow_id, "waiting", "proposal").unwrap(),
+            Some(waiting)
+        );
+        // The busy run keeps its own newest locks.
+        assert_eq!(w.hash_lock(&wf.workflow_id, "busy", "h0").unwrap(), None);
+        assert_eq!(
+            w.hash_lock(&wf.workflow_id, "busy", "h1").unwrap(),
+            Some(busy.clone())
+        );
+        assert_eq!(
+            w.hash_lock(&wf.workflow_id, "busy", &format!("h{MAX_HASH_LOCKS}"))
+                .unwrap(),
+            Some(busy)
+        );
+    }
+
+    #[test]
+    fn a_lock_whose_output_is_no_longer_kept_is_dropped() {
+        let (_dir, w, wf) = test_workflows();
+        let first = row("first", 1, "planner");
+        w.keep_cloud_output(&wf, "old", "planner", "first", 1, "plan")
+            .unwrap();
+        w.keep_hash_lock(&wf, "old", "proposal", &first).unwrap();
+        // Later runs' outputs evict the old run's output: its lock can match nothing.
+        for n in 0..MAX_STEPS as u32 {
+            w.keep_cloud_output(&wf, "new", "planner", &format!("s{n}"), n, "x")
+                .unwrap();
+        }
+        let last = row("s0", 0, "planner");
+        w.keep_hash_lock(&wf, "new", "h", &last).unwrap();
+        assert_eq!(
+            w.hash_lock(&wf.workflow_id, "old", "proposal").unwrap(),
             None
         );
         assert_eq!(
-            w.hash_lock(&wf.workflow_id, "run-3", "h0")
-                .unwrap()
-                .as_deref(),
-            Some("s")
+            w.hash_lock(&wf.workflow_id, "new", "h").unwrap(),
+            Some(last)
+        );
+    }
+
+    #[test]
+    fn a_hash_lock_list_that_does_not_read_is_no_lock_and_a_new_lock_replaces_it() {
+        let (_dir, w, wf) = test_workflows();
+        w.tx(|tx| {
+            inputs::keep(
+                tx,
+                HASH_LOCKS_SCOPE,
+                &wf.workflow_id,
+                &serde_json::json!([{"run_id": "run", "name": "proposal", "stage_id": "draft"}]),
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            w.hash_lock(&wf.workflow_id, "run", "proposal").unwrap(),
+            None
+        );
+        let draft = row("draft", 1, "planner");
+        w.keep_cloud_output(&wf, "run", "planner", "draft", 1, "plan")
+            .unwrap();
+        w.keep_hash_lock(&wf, "run", "proposal", &draft).unwrap();
+        assert_eq!(
+            w.hash_lock(&wf.workflow_id, "run", "proposal").unwrap(),
+            Some(draft)
         );
     }
 
