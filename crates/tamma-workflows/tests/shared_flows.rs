@@ -1577,3 +1577,46 @@ fn a_kept_start_whose_project_is_gone_ends_saying_nothing() {
         assert_eq!(rows, 0, "{table}");
     }
 }
+
+/// Review of #1124 (round 3 L3): a paired device and the person on this computer who send the
+/// same `command_id` for the same flow, project and trigger are two kept starts, never one:
+/// the device revoked meanwhile, only its start ends as not allowed, and the person's runs.
+#[test]
+fn a_revoked_devices_kept_start_never_takes_the_persons_with_the_same_command_id() {
+    use tamma_workflows::prompt_wait::{Asker, HeldStartEnd, HELD_START_GONE, HELD_START_STARTED};
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    let provided = (*wf.shared_flows()).clone();
+    let revoked = Arc::new(Mutex::new(false));
+    let now = revoked.clone();
+    wf.set_principal_check(Arc::new(move |principal: &str| {
+        if principal == "device:d-1" && *now.lock().unwrap() {
+            Asker::MayNot
+        } else {
+            Asker::May
+        }
+    }));
+    wf.set_shared_flows(not_fetched());
+    let ask = json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "person-request",
+                     "command_id": "ask-1"});
+    let held = |principal: &str| {
+        let answer = wf.shared_flow_start(ask.clone(), principal).unwrap();
+        assert_eq!(answer["held"], true, "reason: {}", answer["reason"]);
+        answer["held_id"].as_str().unwrap().to_owned()
+    };
+    let device = held("device:d-1");
+    let person = held("local:test");
+    assert_ne!(device, person);
+    // Each asker's same ask again is its own one.
+    assert_eq!(held("device:d-1"), device);
+    assert_eq!(held("local:test"), person);
+    assert_eq!(sample_runs_and_kept(&h), (0, 2));
+
+    *revoked.lock().unwrap() = true;
+    wf.set_shared_flows(provided);
+    assert_eq!(held_lines(&h), [HeldStartEnd::NotAllowed.kind()]);
+    assert_eq!(sample_runs_and_kept(&h), (1, 0));
+    assert_eq!(ended_as(&wf, &device), HELD_START_GONE);
+    assert_eq!(ended_as(&wf, &person), HELD_START_STARTED);
+}
