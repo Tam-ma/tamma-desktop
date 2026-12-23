@@ -2225,6 +2225,8 @@ export const en = {
   "prompts.source.builtin": "Built-in",
   "prompts.source.user": "Your edit",
   "prompts.source.project": "This project",
+  "prompts.fallback.refused": "Using the general prompt for this role: this version of Tamma couldn't use this action's prompt from the library. If there's an update for Tamma, please install it. You can also edit it to give this action its own prompt.",
+  "prompts.fallback.downloading": "Using the general prompt for this role: this action's prompt from the library hasn't downloaded yet. Tamma keeps trying.",
   "prompts.projectWins": "This project has its own edit, kept by Tamma (not in the repository).",
   "prompts.version": "Version {version}",
   "prompts.edit": "Edit",

@@ -2226,6 +2226,8 @@ export const ar: Record<MessageKey, string> = {
   "prompts.source.builtin": "مضمّنة",
   "prompts.source.user": "تعديلك",
   "prompts.source.project": "هذا المشروع",
+  "prompts.fallback.refused": "تُستخدم التعليمات العامة لهذا الدور: لم يتمكن هذا الإصدار من Tamma من استخدام تعليمات هذا الإجراء من المكتبة. إن كان هناك تحديث لـ Tamma فثبّته من فضلك. ويمكنك أيضًا تعديلها لتكون لهذا الإجراء تعليماته الخاصة.",
+  "prompts.fallback.downloading": "تُستخدم التعليمات العامة لهذا الدور: لم تُنزَّل تعليمات هذا الإجراء من المكتبة بعد. يواصل Tamma المحاولة.",
   "prompts.projectWins": "لهذا المشروع تعديله الخاص، يحفظه Tamma (وليس في المستودع).",
   "prompts.version": "الإصدار {version}",
   "prompts.edit": "تعديل",
