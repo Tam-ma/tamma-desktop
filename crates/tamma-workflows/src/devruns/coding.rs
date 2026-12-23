@@ -6189,7 +6189,10 @@ mod tests {
         for _ in 0..2 {
             s = s.advance(Some(&benchmark_session(Status::Succeeded)), 0);
         }
-        assert_eq!(s.failures[GREEN], ["red_tests_edited"; 2]);
+        // The budget's own record names the stage (`tdd:`); what leaves the policy (the
+        // rerun reason, a wait's reason code) is the bare code.
+        assert_eq!(s.failures[GREEN], ["tdd:red_tests_edited"; 2]);
+        assert_eq!(rerun(&s).0, Some(RED_TESTS_EDITED));
         s
     }
 
@@ -6234,13 +6237,18 @@ mod tests {
         let s = refused_twice().advance(Some(&benchmark_session(Status::Failed)), 0);
         assert_eq!(
             s.failures[GREEN],
-            ["red_tests_edited", "red_tests_edited", "step_failed"]
+            [
+                "tdd:red_tests_edited",
+                "tdd:red_tests_edited",
+                "tdd:step_failed"
+            ]
         );
         let w = s.pending.as_ref().expect("a decision");
         assert_eq!(
             w.reason_code, RED_TESTS_EDITED,
             "the edit is decided, not debugged"
         );
+        assert!(!w.question.contains("tdd:"), "the card says it in words");
         assert_eq!(s.unreasoned_red_tests_sha256.as_deref(), Some(SHA2));
         // A failed reply whose tests failed is no edit to decide.
         let mut failing = benchmark_session(Status::Failed);
@@ -6295,7 +6303,7 @@ mod tests {
             s = s.advance(Some(&benchmark_session(Status::Failed)), 0);
         }
         assert_eq!(s.red_tests_sha256, None, "red was never judged");
-        assert_eq!(s.failures[GREEN], ["step_failed"; 3]);
+        assert_eq!(s.failures[GREEN], ["tdd:step_failed"; 3]);
         assert_eq!(s.unreasoned_red_tests_sha256, None);
         assert!(
             s.pending.is_none(),
