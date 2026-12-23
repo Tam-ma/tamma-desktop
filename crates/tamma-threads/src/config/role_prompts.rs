@@ -441,8 +441,8 @@ fn summary_of(l: &Layers, p: &RolePrompt) -> Value {
     })
 }
 
-/// One resolved entry with its text (`body`, front matter included), the store's text
-/// (`builtin_body`) and the variables it names, for the prompt editor.
+/// One resolved entry with its text (`body`, front matter included) and the variables it names,
+/// for the prompt editor.
 pub fn detail(l: &Layers, role: &str, action: &str) -> Option<Value> {
     let p = resolve(l, role, action).ok()?;
     if p.system_fallback {
@@ -450,7 +450,6 @@ pub fn detail(l: &Layers, role: &str, action: &str) -> Option<Value> {
     }
     let mut entry = summary_of(l, &p);
     entry["front_matter"] = json!(p.front_matter);
-    entry["builtin_body"] = json!(l.builtin.get(&p.key).cloned().unwrap_or_default());
     entry["body"] = json!(p.raw);
     Some(entry)
 }
@@ -469,7 +468,8 @@ pub fn list_page(l: &Layers, after: Option<&str>, budget: usize) -> (Vec<Value>,
         keys.insert(k.as_str());
     }
     let mut page = Vec::new();
-    let (mut used, mut last) = (0, None);
+    // The list's brackets.
+    let (mut used, mut last) = (2, None);
     for k in keys.into_iter().filter(|k| after.is_none_or(|a| *k > a)) {
         let Some(entry) = parse_key(k).and_then(|(role, action)| summary(l, role, action)) else {
             continue;

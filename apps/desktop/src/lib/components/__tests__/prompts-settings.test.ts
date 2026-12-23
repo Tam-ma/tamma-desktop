@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../App.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { searchSettings } from "../../settings/pages";
-import { humanize, loadLibrary, parseDetail, parsePage, stageEntries } from "../../settings/prompts";
+import { PromptListError, humanize, loadLibrary, parseDetail, parsePage, stageEntries } from "../../settings/prompts";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
 
@@ -71,7 +71,7 @@ describe("Settings → Automation → Prompts", () => {
     expect(review).toHaveTextContent("Review changes");
     expect(within(review).getByTestId("prompt-source")).toHaveTextContent("Built-in");
     expect(within(review).queryByTestId("prompt-reset")).toBeNull();
-    expect(panel).toHaveTextContent("Prompt library version 98f49c762dc3.");
+    expect(panel).toHaveTextContent("Prompt library version 98.");
   });
 
   it("edits into your layer and resets back to the built-in prompt", async () => {
@@ -164,7 +164,7 @@ describe("Settings → Automation → Prompts", () => {
 describe("prompt library helpers", () => {
   it("parses the daemon listing and marks project overrides", () => {
     const lib = parsePage({
-      commit: "abc",
+      seq: 4,
       prompts: [
         { role: "tester", action: "write-tests", source: "project", digest: "d", size: 12, user_override: false, project_override: true, front_matter: { variables: [], maxTokens: 8192 }, stages: ["test"] },
         { role: "architect", action: "plan-system-design", source: "builtin", stages: ["plan"] },
@@ -174,6 +174,7 @@ describe("prompt library helpers", () => {
     });
     expect(lib.prompts).toHaveLength(2);
     expect(lib.nextAfter).toBe("roles/tester/write-tests");
+    expect(lib.seq).toBe(4);
     expect(lib.prompts[0]).toMatchObject({ source: "project", projectOverride: true, userOverride: false, digest: "d", size: 12, frontMatter: { maxTokens: 8192 } });
     expect(lib.prompts[1]).toMatchObject({ projectOverride: false });
     expect(stageEntries(lib.prompts).map((p) => p.action)).toEqual(["plan-system-design", "write-tests"]);
@@ -183,7 +184,7 @@ describe("prompt library helpers", () => {
 
   it("reads one prompt's text only from a reply that has it", () => {
     const entry = { role: "tester", action: "write-tests", source: "user", stages: ["test"] };
-    expect(parseDetail({ ...entry, body: "Mine", builtin_body: "Store" })).toMatchObject({ body: "Mine", builtinBody: "Store", source: "user" });
+    expect(parseDetail({ ...entry, body: "Mine" })).toMatchObject({ body: "Mine", source: "user" });
     expect(parseDetail(entry)).toBeNull();
     expect(parseDetail({ ...entry, body: "  " })).toBeNull();
     expect(parseDetail(null)).toBeNull();
@@ -192,17 +193,37 @@ describe("prompt library helpers", () => {
   it("asks for every page in turn and refuses a cursor that does not move on", async () => {
     const entry = (action: string) => ({ role: "tester", action, source: "builtin", stages: [] });
     const pages: Record<string, unknown> = {
-      "": { commit: "c", prompts: [entry("a")], next_after: "roles/tester/a" },
-      "roles/tester/a": { prompts: [entry("b")], next_after: "roles/tester/b" },
-      "roles/tester/b": { prompts: [entry("c")], next_after: null },
+      "": { seq: 5, prompts: [entry("a")], next_after: "roles/tester/a" },
+      "roles/tester/a": { seq: 5, prompts: [entry("b")], next_after: "roles/tester/b" },
+      "roles/tester/b": { seq: 5, prompts: [entry("c")], next_after: null },
     };
     const asked: (string | undefined)[] = [];
     const lib = await loadLibrary(async (after) => { asked.push(after); return pages[after ?? ""]; });
     expect(asked).toEqual([undefined, "roles/tester/a", "roles/tester/b"]);
-    expect(lib).toMatchObject({ commit: "c" });
+    expect(lib).toMatchObject({ seq: 5 });
     expect(lib.prompts.map((p) => p.action)).toEqual(["a", "b", "c"]);
 
-    const stuck = loadLibrary(async () => ({ prompts: [entry("a")], next_after: "roles/tester/a" }));
-    await expect(stuck).rejects.toThrow("did not move to its next page");
+    const stuck = loadLibrary(async () => ({ seq: 5, prompts: [entry("a")], next_after: "roles/tester/a" }));
+    await expect(stuck).rejects.toBeInstanceOf(PromptListError);
+    await expect(stuck).rejects.toMatchObject({ key: "prompts.listStuck" });
+  });
+
+  it("starts the list over when the store changes between pages, and gives up if it keeps changing", async () => {
+    const entry = (action: string) => ({ role: "tester", action, source: "builtin", stages: [] });
+    // The first read sees version 1 then 2; the second read sees version 2 throughout.
+    const replies = [
+      { seq: 1, prompts: [entry("old")], next_after: "roles/tester/old" },
+      { seq: 2, prompts: [entry("x")], next_after: null },
+      { seq: 2, prompts: [entry("a")], next_after: "roles/tester/a" },
+      { seq: 2, prompts: [entry("b")], next_after: null },
+    ];
+    const lib = await loadLibrary(async () => replies.shift());
+    expect(lib.seq).toBe(2);
+    expect(lib.prompts.map((p) => p.action)).toEqual(["a", "b"]);
+    expect(replies).toHaveLength(0);
+
+    let version = 0;
+    const changing = loadLibrary(async (after) => ({ seq: after ? ++version : version, prompts: [entry("a")], next_after: after ? null : "roles/tester/a" }));
+    await expect(changing).rejects.toMatchObject({ key: "prompts.listChanging" });
   });
 });

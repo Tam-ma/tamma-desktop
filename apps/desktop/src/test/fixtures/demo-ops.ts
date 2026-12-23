@@ -47,7 +47,8 @@ function lineToRow(l: DiffLine): Record<string, unknown> {
 }
 
 interface DemoPrompt { role: string; action: string; body: string; stages: string[] }
-const DEMO_PROMPT_COMMIT = "98f49c762dc363f56b204a7af06128138c36603e";
+/** The demo prompt store's index version. */
+const DEMO_PROMPT_SEQ = 98;
 const demoPrompt = (role: string, action: string, stages: string[], text: string): DemoPrompt => ({
   role,
   action,
@@ -496,7 +497,7 @@ export class DemoOps {
         const rest = sorted.filter((p) => !op.after || p.key > op.after);
         const page = rest.slice(0, DEMO_PROMPT_PAGE);
         const next = rest.length > page.length ? (page.at(-1)?.key ?? null) : null;
-        return { repository: "Tam-ma/tamma", commit: DEMO_PROMPT_COMMIT, prompts: page, next_after: next, stages: [] };
+        return { source: "r2_store", seq: DEMO_PROMPT_SEQ, prompts: page, next_after: next, stages: [] };
       }
       case "config_prompt": {
         const p = DEMO_PROMPTS.find((x) => x.role === op.role && x.action === op.action);
@@ -821,7 +822,6 @@ export class DemoOps {
     return {
       ...this.promptEntry(p, repo),
       body: this.promptText(p, repo).body,
-      builtin_body: p.body,
       front_matter: { variables: ["role"], maxTokens: 8192, version: 1 },
     };
   }

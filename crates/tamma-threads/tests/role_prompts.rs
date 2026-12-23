@@ -799,7 +799,8 @@ fn the_list_carries_no_prompt_text_and_one_prompt_comes_with_its_text() {
         json!({"role": "developer", "action": "implement-fix"}),
     );
     assert!(one["body"] == USER, "the text is your edit");
-    assert!(one["builtin_body"] == *raw, "the store's text");
+    assert!(one.get("builtin_body").is_none(), "one text only");
+    assert_eq!(one["digest"], config::sha256_hex(USER.as_bytes()));
     assert_eq!(one["source"], "user");
     assert_eq!(one["size"], USER.len());
     let store_one = ok(
@@ -856,8 +857,8 @@ fn a_prompt_too_large_to_send_is_refused_by_name() {
     let fx = Fx::new();
     let t = fx.threads();
     let mut loaded = sample_loaded_prompts();
-    // Six bytes each as JSON, sent twice (the text and the store's copy).
-    let huge = stored("tester", "huge", "\u{1}".repeat(100_000));
+    // Six bytes each as JSON: 1.2 MB, more than one frame.
+    let huge = stored("tester", "huge", "\u{1}".repeat(200_000));
     loaded.prompts.insert(huge.key.clone(), huge);
     t.set_store_prompts(loaded);
     let err = t
@@ -871,7 +872,7 @@ fn a_prompt_too_large_to_send_is_refused_by_name() {
     assert_eq!(err.code, tamma_core::ErrorCode::FrameTooLarge);
     assert!(err.message.contains("tester/huge"), "names the prompt");
     let list = ok(&t, "config.prompts", json!({}));
-    assert_eq!(find(&list, "tester", "huge")["size"], 100_000);
+    assert_eq!(find(&list, "tester", "huge")["size"], 200_000);
 }
 
 #[test]
@@ -881,7 +882,8 @@ fn thousands_of_prompts_list_in_pages_under_a_quarter_frame_each() {
     let roles = role_prompts::KNOWN_WIRE_ROLES;
     let mut loaded = LoadedPrompts::default();
     for i in 0..3000 {
-        // The longest names a key may have, so each entry is as large as one can be.
+        // Actions of the longest length a name may have (64 bytes), so the entries are as
+        // large as the store can make them.
         let role = roles[i % roles.len()];
         let action = format!("{i:04}-{}", "a".repeat(59));
         let p = stored(role, &action, format!("Prompt {i}.\n"));
@@ -921,4 +923,108 @@ fn thousands_of_prompts_list_in_pages_under_a_quarter_frame_each() {
     let unique: std::collections::BTreeSet<_> = keys.iter().collect();
     assert_eq!((keys.len(), unique.len()), (3000, 3000), "{pages} pages");
     assert!(pages > 2, "{pages} pages");
+}
+
+fn store_layers(keys: &[&str]) -> Layers {
+    Layers {
+        builtin: keys
+            .iter()
+            .map(|k| (format!("roles/{k}"), format!("Prompt {k}.\n")))
+            .collect(),
+        ..Layers::default()
+    }
+}
+
+fn page_keys(l: &Layers, after: Option<&str>, budget: usize) -> (Vec<String>, Option<String>) {
+    let (page, next) = role_prompts::list_page(l, after, budget);
+    let keys = page
+        .iter()
+        .map(|e| e["key"].as_str().unwrap().to_owned())
+        .collect();
+    (keys, next)
+}
+
+#[test]
+fn a_page_holds_at_least_one_entry_and_names_the_next_page_by_its_last_key() {
+    let l = store_layers(&["tester/a", "tester/b", "tester/c"]);
+    // A budget below one entry still gives one entry a page.
+    let (keys, next) = page_keys(&l, None, 1);
+    assert_eq!(keys, ["roles/tester/a"]);
+    assert_eq!(next.as_deref(), Some("roles/tester/a"));
+    let (keys, next) = page_keys(&l, next.as_deref(), 1);
+    assert_eq!(keys, ["roles/tester/b"]);
+    let (keys, next) = page_keys(&l, next.as_deref(), 1);
+    assert_eq!((keys, next), (vec!["roles/tester/c".to_owned()], None));
+    // A budget that fits everything is one page.
+    let (keys, next) = page_keys(&l, None, usize::MAX);
+    assert_eq!((keys.len(), next), (3, None));
+}
+
+#[test]
+fn an_empty_store_or_a_cursor_past_the_last_key_is_an_empty_last_page() {
+    assert_eq!(page_keys(&Layers::default(), None, 1024), (vec![], None));
+    let l = store_layers(&["tester/a"]);
+    assert_eq!(page_keys(&l, Some("roles/tester/a"), 1024), (vec![], None));
+    assert_eq!(page_keys(&l, Some("zzz"), 1024), (vec![], None));
+}
+
+#[test]
+fn a_cursor_that_is_not_a_key_starts_after_where_it_would_sort() {
+    let l = store_layers(&["developer/a", "tester/a", "tester/c"]);
+    let (keys, next) = page_keys(&l, Some("roles/tester/b"), 1024);
+    assert_eq!((keys, next), (vec!["roles/tester/c".to_owned()], None));
+    let (keys, _) = page_keys(&l, Some("not a key"), 1024);
+    assert_eq!(keys.len(), 3, "it sorts before every key");
+}
+
+#[test]
+fn a_store_that_changes_between_pages_goes_on_after_the_cursor() {
+    let before = store_layers(&["tester/a", "tester/b", "tester/d"]);
+    let (keys, next) = page_keys(&before, None, 1);
+    assert_eq!(keys, ["roles/tester/a"]);
+    // The next page comes from a newer store: one key before the cursor and the cursor itself
+    // gone, one added after it.
+    let after = store_layers(&["developer/a", "tester/b", "tester/c", "tester/d"]);
+    let (keys, next) = page_keys(&after, next.as_deref(), usize::MAX);
+    assert_eq!(keys, ["roles/tester/b", "roles/tester/c", "roles/tester/d"]);
+    assert_eq!(next, None);
+}
+
+#[test]
+fn a_prompt_for_an_alias_role_answered_by_its_system_prompt_is_neither_listed_nor_sent() {
+    let fx = Fx::new();
+    let t = threads_with_store(&fx);
+    // `reviewer` is a Desktop name for `senior_developer`, which has no `write-notes`: the role's
+    // `_system` prompt would answer, which is not this file's text.
+    write(
+        &fx.home
+            .join("templates/prompts/roles/reviewer/write-notes.md"),
+        "Write the notes.\n",
+    );
+    // The file is in your layer (so the key is known) and resolving it falls back.
+    let mut l = builtin();
+    l.user.insert(
+        "roles/reviewer/write-notes".into(),
+        "Write the notes.\n".into(),
+    );
+    assert!(
+        role_prompts::resolve(&l, "reviewer", "write-notes")
+            .unwrap()
+            .system_fallback
+    );
+    assert!(role_prompts::detail(&l, "reviewer", "write-notes").is_none());
+    let list = ok(&t, "config.prompts", json!({}));
+    assert!(list["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["action"] != "write-notes"));
+    assert_eq!(
+        err_code(
+            &t,
+            "config.prompt",
+            json!({"role": "reviewer", "action": "write-notes"})
+        ),
+        "PROMPT.UNKNOWN_ROLE_ACTION"
+    );
 }

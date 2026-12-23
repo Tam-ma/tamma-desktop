@@ -1188,8 +1188,7 @@ async fn a_store_of_thousands_of_prompts_lists_in_pages_that_fit_the_frame() {
 async fn one_prompt_comes_with_its_text_and_one_too_large_to_send_is_refused_by_name() {
     let dir = tempfile::tempdir().unwrap();
     let small = "Write the tests for {{role}}.\n".to_owned();
-    // Each control character is six bytes as JSON: 1.2 MB for the text, as much again for the
-    // store's copy.
+    // Each control character is six bytes as JSON: 1.2 MB for the text.
     let huge = "\u{1}".repeat(200_000);
     let prompts = vec![
         ("tester", "write-tests".to_owned(), small.clone()),
@@ -1205,10 +1204,7 @@ async fn one_prompt_comes_with_its_text_and_one_too_large_to_send_is_refused_by_
         .await
         .unwrap();
     assert!(one["body"] == small.as_str(), "the text differs");
-    assert!(
-        one["builtin_body"] == small.as_str(),
-        "the store text differs"
-    );
+    assert!(one.get("builtin_body").is_none(), "one text only");
     assert_eq!(one["source"], "builtin");
 
     let err = client

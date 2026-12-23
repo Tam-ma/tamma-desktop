@@ -22,8 +22,8 @@ it("keeps explicit tool settings when a restored prompt library is sorted into w
   const row = (role: string, stage: string, enableTools: boolean) => ({ role, action: "write", source: "project", stages: [stage], front_matter: { enableTools } });
   const parsed = parsePage({ prompts: [row("author", "docs", false), row("planner", "plan", true)] });
   expect(stageEntries(parsed.prompts).map(p => [p.role, p.frontMatter.enableTools])).toEqual([["planner", true], ["author", false]]);
-  expect(parsePage(null)).toEqual({ prompts: [], commit: "", nextAfter: null });
-  expect(parsePage({ commit: "old", prompts: "unavailable" })).toEqual({ prompts: [], commit: "old", nextAfter: null });
+  expect(parsePage(null)).toEqual({ prompts: [], seq: null, nextAfter: null });
+  expect(parsePage({ seq: 7, prompts: "unavailable" })).toEqual({ prompts: [], seq: 7, nextAfter: null });
   expect(humanize("_")).toBe("_");
 });
 

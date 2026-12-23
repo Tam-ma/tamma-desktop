@@ -252,7 +252,7 @@ impl Threads {
         }))
     }
 
-    /// One prompt with its text and the store's, for the editor.
+    /// One prompt with its text, for the editor.
     pub(crate) fn config_prompt(&self, raw: Value) -> Result<Value> {
         let p: GetParams = parse(raw)?;
         let repo = repo_of(p.repo_path.as_ref())?;

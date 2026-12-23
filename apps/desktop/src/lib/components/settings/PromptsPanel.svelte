@@ -20,6 +20,7 @@
     loadLibrary,
     parseDetail,
     parseEntry,
+    PromptListError,
     replaceEntry,
     roles,
     stageEntries,
@@ -30,7 +31,7 @@
   const STEPS = "steps";
 
   let prompts = $state<PromptEntry[]>([]);
-  let commit = $state("");
+  let seq = $state<number | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
   let status = $state<string | null>(null);
@@ -74,7 +75,15 @@
       ...p.stages.map((stage) => (STAGE_KEY[stage] ? i18n.t(STAGE_KEY[stage]) : stage)),
       ...(p.frontMatter.version !== undefined ? [i18n.t("prompts.version", { version: p.frontMatter.version })] : []),
     ].join(" · ");
-  const fail = (e: unknown) => (error = toTransportError(e).message);
+  /** The daemon's and the list's own refusals in the person's language; anything else as it came. */
+  const fail = (e: unknown) => {
+    if (e instanceof PromptListError) {
+      error = i18n.t(e.key);
+      return;
+    }
+    const reason = toTransportError(e);
+    error = reason.code === "PROMPT.TOO_LARGE" ? i18n.t("prompts.tooLarge") : reason.message;
+  };
 
   async function load(path: string): Promise<void> {
     const generation = ++loadGeneration;
@@ -86,9 +95,13 @@
       const lib = await loadLibrary((after) => daemon.call({ op: "config_prompts", ...where, ...(after ? { after } : {}) }));
       if (!isCurrent()) return;
       prompts = lib.prompts;
-      commit = lib.commit;
+      seq = lib.seq;
     } catch (e) {
-      if (isCurrent()) fail(e);
+      if (!isCurrent()) return;
+      // The rows on screen belong to the scope before: never leave them under the new one.
+      prompts = [];
+      seq = null;
+      fail(e);
     } finally {
       if (isCurrent()) loading = false;
     }
@@ -142,6 +155,9 @@
     const generation = loadGeneration;
     const path = repoPath;
     const isCurrent = () => generation === loadGeneration && path === repoPath;
+    // A prompt's text still on its way was read before this change: it must not open.
+    openGeneration++;
+    opening = null;
     busy = true;
     error = null;
     status = null;
@@ -248,8 +264,8 @@
         </li>
       {/each}
     </ul>
-    {#if commit}
-      <p class="px-1 text-2xs text-faint">{i18n.t("prompts.pinned", { commit: commit.slice(0, 12) })}</p>
+    {#if seq !== null}
+      <p class="px-1 text-2xs text-faint">{i18n.t("prompts.pinned", { version: seq })}</p>
     {/if}
   {/if}
   {#if status}<p class="px-1 text-xs text-muted" role="status">{status}</p>{/if}

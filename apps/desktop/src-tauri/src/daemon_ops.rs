@@ -5318,7 +5318,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 17] = [
+const SURFACED_CODE_FAMILIES: [&str; 18] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -5343,6 +5343,8 @@ const SURFACED_CODE_FAMILIES: [&str; 17] = [
     "LAWH.HOSTED.",
     // The Overview's status check did not finish: it keeps its last answer and offers a retry.
     "STATUS_ANSWER.",
+    // Settings → Prompts: a prompt too large to send, said in the UI's language.
+    "PROMPT.",
 ];
 
 fn surfaced_code(e: &ClientError) -> Option<String> {
@@ -6663,6 +6665,10 @@ mod tests {
         assert_eq!(
             client_error(rpc(json!({"code": "WORKFLOW.HELD_MESSAGE_GONE"}))).code,
             "WORKFLOW.HELD_MESSAGE_GONE"
+        );
+        assert_eq!(
+            client_error(rpc(json!({"code": "PROMPT.TOO_LARGE"}))).code,
+            "PROMPT.TOO_LARGE"
         );
         assert_eq!(
             client_error(rpc(json!({"code": "LAWH.NOT_FOUND"}))).code,

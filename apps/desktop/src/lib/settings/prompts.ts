@@ -41,13 +41,23 @@ export interface PromptEntry {
 /** One prompt with its text, for the editor (`config.prompt`). */
 export interface PromptDetail extends PromptEntry {
   body: string;
-  builtinBody: string;
 }
 
 export interface PromptLibrary {
-  commit: string;
+  /** The prompt store's index version (`seq`), or `null` before one is downloaded. */
+  seq: number | null;
   prompts: PromptEntry[];
 }
+
+/** Why the list could not be read whole, as a message key for the person's language. */
+export class PromptListError extends Error {
+  constructor(readonly key: MessageKey) {
+    super(key);
+  }
+}
+
+/** How many times the list starts over when the store changes while it is being read. */
+const LIST_ATTEMPTS = 3;
 
 /** One `config.prompts` page, and the cursor of the next (`null` on the last). */
 export interface PromptPage extends PromptLibrary {
@@ -74,7 +84,6 @@ interface RawEntry {
   digest?: unknown;
   size?: unknown;
   body?: unknown;
-  builtin_body?: unknown;
   user_override?: unknown;
   project_override?: unknown;
   front_matter?: RawFrontMatter;
@@ -113,33 +122,43 @@ export function parseDetail(raw: unknown): PromptDetail | null {
   const entry = parseEntry(raw);
   const r = raw as RawEntry | null;
   if (!entry || typeof r?.body !== "string" || !r.body.trim()) return null;
-  return { ...entry, body: r.body, builtinBody: str(r.builtin_body) };
+  return { ...entry, body: r.body };
 }
 
 export function parsePage(raw: unknown): PromptPage {
-  const r = (raw ?? {}) as { commit?: unknown; prompts?: unknown; next_after?: unknown };
+  const r = (raw ?? {}) as { seq?: unknown; prompts?: unknown; next_after?: unknown };
   const prompts = (Array.isArray(r.prompts) ? r.prompts : []).map(parseEntry).filter((p): p is PromptEntry => p !== null);
-  return { commit: str(r.commit), prompts, nextAfter: str(r.next_after) || null };
+  const seq = typeof r.seq === "number" ? r.seq : null;
+  return { seq, prompts, nextAfter: str(r.next_after) || null };
 }
 
 /**
- * Every page of `config.prompts`, asked for through `page(after)`. A cursor
- * that does not move forward would ask for the same page forever, so it is
- * an error.
+ * Every page of `config.prompts`, asked for through `page(after)`. Pages from
+ * two store versions would mix two lists, so a page of another version starts
+ * the list over (a few times, then it is an error). A cursor that does not
+ * move forward would ask for the same page forever, so it is an error.
  */
 export async function loadLibrary(page: (after?: string) => Promise<unknown>): Promise<PromptLibrary> {
+  for (let attempt = 0; attempt < LIST_ATTEMPTS; attempt++) {
+    const read = await readPages(page);
+    if (read) return read;
+  }
+  throw new PromptListError("prompts.listChanging");
+}
+
+/** The whole list from one store version, or `null` when the version changed on the way. */
+async function readPages(page: (after?: string) => Promise<unknown>): Promise<PromptLibrary | null> {
   const first = parsePage(await page());
   const prompts = [...first.prompts];
   let after = first.nextAfter;
   while (after !== null) {
     const next = parsePage(await page(after));
-    if (next.nextAfter !== null && next.nextAfter <= after) {
-      throw new Error("the prompt list did not move to its next page");
-    }
+    if (next.seq !== first.seq) return null;
+    if (next.nextAfter !== null && next.nextAfter <= after) throw new PromptListError("prompts.listStuck");
     prompts.push(...next.prompts);
     after = next.nextAfter;
   }
-  return { commit: first.commit, prompts };
+  return { seq: first.seq, prompts };
 }
 
 /** Replaces one entry after an edit or reset. */

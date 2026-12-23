@@ -12,7 +12,7 @@ const prompt = {
   digest: "d", size: 8, stages: ["release"], front_matter: { version: 2 },
 };
 /** The same prompt as `config.prompt` gives it, with its text. */
-const detail = { ...prompt, body: "Original", builtin_body: "Original" };
+const detail = { ...prompt, body: "Original" };
 
 /** Answers each op with `replies[op]`: a value, or a function of the op. */
 function daemonReplies(replies: Partial<Record<DaemonOp["op"], unknown | ((op: DaemonOp) => unknown)>>) {
@@ -73,6 +73,56 @@ describe("prompt library replies", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("too large to send");
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(screen.queryByTestId("prompt-opening")).toBeNull();
+  });
+
+  it("says a prompt is too large to open in the person's words, from the daemon's code", async () => {
+    daemonReplies({
+      config_prompts: { prompts: [prompt] },
+      config_prompt: () => Promise.reject({ code: "PROMPT.TOO_LARGE", message: "prompt `release_engineer/review-release` is 1200000 bytes to send" }),
+    });
+    render(PromptsPanel);
+    await fireEvent.click(await screen.findByTestId("prompt-edit"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("This prompt is too large to open here.");
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
+  it("does not open the editor on text that was read before a reset", async () => {
+    let finish!: (value: unknown) => void;
+    const late = new Promise((resolve) => { finish = resolve; });
+    const edited = { ...prompt, source: "user", user_override: true };
+    daemonReplies({
+      config_prompts: { prompts: [edited] },
+      config_prompt: () => late,
+      config_prompt_reset: prompt,
+    });
+    render(PromptsPanel);
+    await fireEvent.click(await screen.findByTestId("prompt-edit"));
+    expect(screen.getByTestId("prompt-opening")).toBeInTheDocument();
+    await fireEvent.click(screen.getByTestId("prompt-reset"));
+    expect(await screen.findByRole("status")).toHaveTextContent("Release engineer · review-release");
+    expect(screen.queryByTestId("prompt-opening")).toBeNull();
+    finish({ ...detail, source: "user", user_override: true, body: "Your deleted edit" });
+    await late;
+    await tick();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.getByTestId("prompt-row")).toHaveAttribute("data-source", "builtin");
+  });
+
+  it("shows no rows when a later page fails, not the rows of the scope before", async () => {
+    const second = { ...prompt, action: "sign-release", key: "roles/release_engineer/sign-release" };
+    daemonReplies({
+      config_prompts: (op: DaemonOp) => {
+        if (op.op !== "config_prompts" || !op.repo_path) return { seq: 1, prompts: [prompt, second], next_after: null };
+        if (!op.after) return { seq: 1, prompts: [{ ...prompt, action: "project-action" }], next_after: "roles/release_engineer/project-action" };
+        return Promise.reject(new Error("Second page failed"));
+      },
+    });
+    render(PromptsPanel);
+    expect(await screen.findAllByTestId("prompt-row")).toHaveLength(2);
+    await fireEvent.change(screen.getByTestId("prompts-project"), { target: { value: "/work/example" } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Second page failed");
+    expect(screen.queryByTestId("prompt-row")).toBeNull();
+    expect(screen.queryByText(/Prompt library version/)).toBeNull();
   });
 
   it("opens no editor for a reply without the prompt's text", async () => {
