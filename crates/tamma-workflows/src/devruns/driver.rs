@@ -3686,6 +3686,70 @@ impl Workflows {
         } else {
             checks.to_vec()
         };
+        // Verify compares the tracked tests with the base before anything else, cache
+        // included: an existing test edited and not put back never passes (#1153). The edit is
+        // put back, so the step verify sends the work to starts from the tests as they were.
+        let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+        let refused =
+            super::worktree_floors::existing_tests_floor(&super::worktree_floors::FloorCheck {
+                git: git.as_ref(),
+                root: &root,
+                base_ref: &base_ref,
+                dirty_before: &facts.dirty_before,
+                before_fp: None,
+                after_fp: None,
+                read_only: false,
+                tracked_test_files: &facts.tracked_test_files,
+                base_tracked_snapshot: &facts.base_tracked_snapshot,
+                base_tracked_snapshot_incomplete: facts.base_tracked_snapshot_incomplete,
+            });
+        let found = match refused {
+            Ok(None) => None,
+            Ok(Some(edits)) => {
+                tracked_guard::restore_paths_from_baseline(
+                    git.as_ref(),
+                    &root,
+                    &base_ref,
+                    &facts.base_tracked_snapshot,
+                    facts.base_tracked_snapshot_incomplete,
+                    &edits.files,
+                );
+                Some((
+                    "existing_tests_edited",
+                    format!(
+                        "Verify refused: pre-existing tests were edited ({}). Tamma put them back as they were before the run.",
+                        edits.detail
+                    ),
+                ))
+            }
+            Err(reason) => Some((
+                "floor_unavailable",
+                format!("Verify could not check the pre-existing tests: {reason}"),
+            )),
+        };
+        if let Some((code, note)) = found {
+            facts.verify_cache = None;
+            facts.notes = Some(clip(&note, coding::MAX_NOTES_CHARS));
+            let mut receipt = StepReceipt::with_status(Status::Failed);
+            receipt.tests_passed = Some(false);
+            receipt.notes = Some(code.into());
+            let now_ms = self.now_ms();
+            return self.tx(|tx| {
+                let mut r = store::load(tx, &row.run_id)?;
+                if r.status != status::ACTIVE
+                    || r.phase != phase::STEP
+                    || r.step_seq != row.step_seq
+                {
+                    return Ok(None);
+                }
+                r.pending_receipt = Some(serde_json::to_string(&receipt)?);
+                r.updated_at_ms = now_ms;
+                store::save(tx, &r)?;
+                facts.pending_work_ms = now_ms.saturating_sub(started_ms).max(0);
+                store::save_facts(tx, &row.run_id, &facts)?;
+                Ok(Some(receipt))
+            });
+        }
         let fp_before = super::worktree_floors::worktree_fingerprint(git.as_ref(), &root);
 
         // Reuse cached passing verify_gate result only for checks that are actually configured
@@ -3919,7 +3983,8 @@ impl Workflows {
     /// Runs any declarative local (engine >=3) or Brain 2.0.0 model stage without hardcoding
     /// stage names. Applies the shared worktree safety floors whenever the step actually changed
     /// the worktree (read-only mutation = fail, existing-test guard, unconditional
-    /// new-tests-fail-on-base proof, verify-cache invalidation).
+    /// new-tests-fail-on-base proof, verify-cache invalidation); an editing step that changed
+    /// nothing still gets the existing-test guard, and a refused edit is put back.
     fn devrun_declarative_model_stage(
         &self,
         row: &DevRunRow,
@@ -4354,9 +4419,28 @@ impl Workflows {
                 receipt.notes = Some("read_only_mutated_worktree".into());
                 receipt.worktree_changed = true;
             }
-            super::worktree_floors::FloorOutcome::ExistingTestsEdited { detail, .. } => {
+            super::worktree_floors::FloorOutcome::ExistingTestsEdited { detail, files } => {
                 facts.verify_cache = None;
-                facts.notes = Some(clip(&detail, coding::MAX_NOTES_CHARS));
+                // The refused edit is put back from the pre-run baseline, as the native path
+                // does, so the next attempt starts from the tests as they were and a retry
+                // that changes nothing is never judged on the edit (#1153).
+                let restored = tracked_guard::restore_paths_from_baseline(
+                    git.as_ref(),
+                    &root,
+                    &base_ref,
+                    &facts.base_tracked_snapshot,
+                    facts.base_tracked_snapshot_incomplete,
+                    &files,
+                );
+                let note = if restored.is_empty() {
+                    detail
+                } else {
+                    format!(
+                        "{detail}. Tamma put {} back as it was before the run.",
+                        restored.join(", ")
+                    )
+                };
+                facts.notes = Some(clip(&note, coding::MAX_NOTES_CHARS));
                 receipt.status = Status::NeedsRevision;
                 receipt.notes = Some("existing_tests_edited".into());
                 receipt.worktree_changed = true;

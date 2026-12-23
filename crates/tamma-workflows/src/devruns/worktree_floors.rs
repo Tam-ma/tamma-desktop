@@ -187,6 +187,56 @@ pub enum FloorOutcome {
     Unavailable { reason: String },
 }
 
+/// Pre-existing tracked tests or helpers a step modified or removed: what changed, and the
+/// files.
+pub(crate) struct ExistingTestEdits {
+    pub detail: String,
+    pub files: Vec<String>,
+}
+
+/// The existing-test guard: the tracked tests and helpers compared with the pre-run baseline
+/// ([`tracked_guard::find_base_tracked_edits`]). `Ok(None)` when none was modified or removed;
+/// `Err` when the comparison could not run (fail closed).
+pub(crate) fn existing_tests_floor(
+    check: &FloorCheck<'_>,
+) -> std::result::Result<Option<ExistingTestEdits>, String> {
+    if check.tracked_test_files.is_empty() {
+        return Ok(None);
+    }
+    let edits = tracked_guard::find_base_tracked_edits(
+        check.git,
+        check.root,
+        check.base_ref,
+        check.base_tracked_snapshot,
+        check.base_tracked_snapshot_incomplete,
+        check.tracked_test_files,
+    )
+    .map_err(|why| format!("could not inspect pre-existing tracked tests: {why}"))?;
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ExistingTestEdits {
+        files: edits.iter().map(|e| e.path.clone()).collect(),
+        detail: edits
+            .iter()
+            .map(tracked_guard::TrackedFileChange::summary)
+            .collect::<Vec<_>>()
+            .join("; "),
+    }))
+}
+
+/// [`existing_tests_floor`] as a floor's outcome; `None` when it refused nothing.
+fn existing_tests_outcome(check: &FloorCheck<'_>) -> Option<FloorOutcome> {
+    match existing_tests_floor(check) {
+        Ok(None) => None,
+        Ok(Some(e)) => Some(FloorOutcome::ExistingTestsEdited {
+            detail: e.detail,
+            files: e.files,
+        }),
+        Err(reason) => Some(FloorOutcome::Unavailable { reason }),
+    }
+}
+
 /// Parameters for [`enforce_post_turn_floors`].
 #[derive(Debug)]
 pub struct FloorCheck<'a> {
@@ -203,6 +253,8 @@ pub struct FloorCheck<'a> {
 }
 
 /// Enforces the shared worktree safety floors after any model turn (local engine-3 OR Brain).
+/// A turn that changed nothing gets only the existing-test guard (when it may edit): what an
+/// earlier step left edited still counts.
 ///
 /// `verify_new_tests_fail_on_base` is called ONLY when the turn mutated the worktree AND added
 /// new test markers relative to `base_ref`: it receives the list of changed test files with new
@@ -228,6 +280,14 @@ where
     };
 
     if !worktree_changed {
+        // An editing step that changed nothing still leaves the worktree as the last step did:
+        // an edit of an existing test that was refused, or that no floor saw, stands until it
+        // is put back (#1153). The comparison with the base runs again; it runs no tests.
+        if !check.read_only {
+            if let Some(refused) = existing_tests_outcome(check) {
+                return refused;
+            }
+        }
         return FloorOutcome::Clean {
             worktree_changed: false,
             changed_files: Vec::new(),
@@ -249,31 +309,8 @@ where
 
     // Floor 2: Existing-test guard (additive new tests + safe imports are allowed; modifying or
     // deleting pre-existing tracked tests or tracked helpers fails closed).
-    if !check.tracked_test_files.is_empty() {
-        match tracked_guard::find_base_tracked_edits(
-            check.git,
-            check.root,
-            check.base_ref,
-            check.base_tracked_snapshot,
-            check.base_tracked_snapshot_incomplete,
-            check.tracked_test_files,
-        ) {
-            Ok(edits) if !edits.is_empty() => {
-                let files: Vec<String> = edits.iter().map(|e| e.path.clone()).collect();
-                let detail = edits
-                    .iter()
-                    .map(tracked_guard::TrackedFileChange::summary)
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return FloorOutcome::ExistingTestsEdited { detail, files };
-            }
-            Ok(_) => {}
-            Err(why) => {
-                return FloorOutcome::Unavailable {
-                    reason: format!("could not inspect pre-existing tracked tests: {why}"),
-                };
-            }
-        }
+    if let Some(refused) = existing_tests_outcome(check) {
+        return refused;
     }
 
     // Floor 3: Unconditional new-tests-fail-on-base proof whenever new tests were added.
