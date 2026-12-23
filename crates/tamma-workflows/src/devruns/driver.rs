@@ -8731,7 +8731,9 @@ impl Workflows {
             // went to the person), the person may also continue with a direction (`retry` with
             // their text, the cell's contract too).
             let debug_ended = row.waiting_for == "human";
-            // The person's text is a direction, never the hand-off's root-cause reference.
+            // The person's text is a direction, never a root cause: coding takes one only from
+            // the hand-off (`LocalBackend::respond` goes by `answered_by`). A note that looks
+            // like the hand-off's reference is refused here so the person gets a plain message.
             let has_note = p.note.as_deref().is_some_and(|n| {
                 !n.trim().is_empty() && !n.trim_start().starts_with(coding::ROOT_CAUSE_REF)
             });

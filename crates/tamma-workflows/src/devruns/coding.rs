@@ -1822,9 +1822,25 @@ impl State {
         self
     }
 
-    /// The answer to a `needs_debug` wait: `retry` with the root cause, or `abort`; `None`
-    /// is the wait's expiry.
+    /// The answer to a wait, given by the person or the Orchestrator: its text is a direction,
+    /// never a root cause. `None` is the wait's expiry.
     pub fn apply_human(&self, choice: Option<&str>, answer: Option<&str>, now_ms: i64) -> State {
+        self.apply_answer(choice, answer, false, now_ms)
+    }
+
+    /// The debug hand-off's answer at `needs_debug`: `retry` with the confirmed root cause's
+    /// document reference ([`ROOT_CAUSE_REF`]). Only this sender's answer is a root cause.
+    pub fn apply_handoff(&self, choice: Option<&str>, answer: Option<&str>, now_ms: i64) -> State {
+        self.apply_answer(choice, answer, true, now_ms)
+    }
+
+    fn apply_answer(
+        &self,
+        choice: Option<&str>,
+        answer: Option<&str>,
+        from_handoff: bool,
+        now_ms: i64,
+    ) -> State {
         if self.is_terminal() {
             return self.clone();
         }
@@ -1947,8 +1963,10 @@ impl State {
                 None => next.needs_debug_wait("Going on needs a direction as its answer. "),
                 Some(a) => {
                     // The hand-off's answer names the confirmed root cause's document; any
-                    // other answer is the person's direction (debugging found no root cause).
-                    let mut next = if a.starts_with(ROOT_CAUSE_REF) {
+                    // other sender's answer is a direction (debugging found no root cause),
+                    // whatever its text starts with.
+                    let root_cause = from_handoff && a.starts_with(ROOT_CAUSE_REF);
+                    let mut next = if root_cause {
                         next.retry_green_with_root_cause(format!(
                             "Root cause: {}",
                             truncate(a, MAX_NOTES_CHARS)
@@ -1959,7 +1977,7 @@ impl State {
                             truncate(a, MAX_NOTES_CHARS)
                         ))
                     };
-                    if !a.starts_with(ROOT_CAUSE_REF) {
+                    if !root_cause {
                         if let Some(r) = next.rerun.as_mut() {
                             r.reason = "person_guidance".into();
                         }
@@ -4364,10 +4382,14 @@ mod tests {
         assert!(again.pending.is_some());
         // The hand-off's answer names the root cause's document: green goes on with it.
         let cause = format!("{ROOT_CAUSE_REF}abc");
-        let retry = s.apply_human(Some(CHOICE_RETRY), Some(&cause), 0);
+        let retry = s.apply_handoff(Some(CHOICE_RETRY), Some(&cause), 0);
         assert_eq!((retry.stage.as_str(), retry.debug_rounds), (GREEN, 1));
         assert!(retry.brief().contains(&format!("Root cause: {cause}")));
         assert_eq!(rerun(&retry).0, Some("root_cause_given"));
+        // The same reference from anyone else is a direction, never a root cause.
+        let posing = s.apply_human(Some(CHOICE_RETRY), Some(&cause), 0);
+        assert_eq!(rerun(&posing).0, Some("person_guidance"));
+        assert!(!posing.brief().contains("Root cause:"));
         // Any other text is the person's direction, never taken for a root cause.
         let guided = s.apply_human(
             Some(CHOICE_RETRY),
@@ -4386,6 +4408,45 @@ mod tests {
                 .as_deref(),
             Some(NEEDS_DEBUG)
         );
+    }
+
+    /// At `needs_debug` the sender decides what a root cause is: a well-formed document
+    /// reference from the person, the Orchestrator or an agent is a direction; only the debug
+    /// hand-off's is `root_cause_given`.
+    #[test]
+    fn only_the_debug_hand_off_can_answer_with_a_root_cause() {
+        use super::super::{driver::HANDOFF, DevBackend, Kind, LocalBackend};
+        let backend = LocalBackend {
+            kind: Kind::Coding,
+            wait_secs: 0,
+            review_round_cap: DEFAULT_REVIEW_ROUND_CAP,
+        };
+        let mut s = at_green();
+        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
+            s = s.advance(Some(&green(false, SHA)), 0);
+        }
+        let wait_id = s.pending.clone().expect("needs_debug").wait_id;
+        let token = serde_json::to_string(&s).unwrap();
+        let cause = format!("{ROOT_CAUSE_REF}{}", "a".repeat(64));
+        let after = |by: Option<&str>| -> State {
+            let adv = backend
+                .respond(&token, &wait_id, CHOICE_RETRY, Some(&cause), by, 0)
+                .unwrap();
+            serde_json::from_str(&adv.token).unwrap()
+        };
+        for by in [
+            None,
+            Some(crate::orc::asks::PERSON),
+            Some(crate::orc::asks::BY),
+            Some("agent:local"),
+        ] {
+            let s = after(by);
+            assert_eq!(rerun(&s).0, Some("person_guidance"), "{by:?}");
+            assert!(!s.brief().contains("Root cause:"), "{by:?}");
+        }
+        let s = after(Some(HANDOFF));
+        assert_eq!(rerun(&s).0, Some("root_cause_given"));
+        assert!(s.brief().contains(&format!("Root cause: {cause}")));
     }
 
     #[test]
@@ -4726,7 +4787,7 @@ mod tests {
             s.pending
         );
         let cause = format!("{ROOT_CAUSE_REF}abc");
-        let retried = s.apply_human(Some(CHOICE_RETRY), Some(&cause), 0);
+        let retried = s.apply_handoff(Some(CHOICE_RETRY), Some(&cause), 0);
         assert_eq!(retried.stage, SESSION);
         assert_eq!(rerun(&retried).0, Some("root_cause_given"));
         let guided = s.apply_human(Some(CHOICE_RETRY), Some("null pointer in parser"), 0);
