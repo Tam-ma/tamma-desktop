@@ -11,6 +11,9 @@
 //! output, never a value the model wrote. The gate shows exactly that output. `apply`
 //! recomputes the hash just before it runs, so a saved output that changed after the lock
 //! fires `hash_changed` and the step never runs.
+//!
+//! Which stage locked a hash is kept with the run's saved outputs, so a new driver (as after a
+//! restart) finds it for the `match`.
 
 use super::triage_run::{reply, world, World};
 use serde_json::{json, Value};
@@ -21,7 +24,7 @@ const FLOW: &str = "made-up-engine8";
 /// A hash the model claims in its reply. The receipt must never carry it.
 const MODEL_HASH: &str = "abababababababababababababababababababababababababababababababab";
 
-fn step(stage: &str, role: Role, output: Option<Value>, hash: Value) -> StepDirective {
+fn step(stage: &str, role: Role, output: Option<Value>, hash: Option<Value>) -> StepDirective {
     StepDirective {
         step_id: format!("step-{stage}"),
         step_seq: 0,
@@ -55,7 +58,7 @@ fn step(stage: &str, role: Role, output: Option<Value>, hash: Value) -> StepDire
         approval_policy: None,
         reads_stages: Vec::new(),
         output,
-        hash: Some(hash),
+        hash,
         for_each: None,
         brief_fill: None,
         after_calls: None,
@@ -65,37 +68,43 @@ fn step(stage: &str, role: Role, output: Option<Value>, hash: Value) -> StepDire
     }
 }
 
-fn install_flow(w: &World) {
-    w.mock.set_catalog_flow(
-        FLOW,
-        vec![
-            CatalogStage::Step(Box::new(step(
-                "draft",
-                Role::Planner,
-                Some(json!({"report": {
-                    "kind": {"enum": ["bug", "feature"]},
-                    "files": {"count": true},
-                    "risky": {"bool": true},
-                }})),
-                json!({"lock": "proposal"}),
-            ))),
-            CatalogStage::Gate {
-                stage_id: "confirm".into(),
-                binds: Some("proposal".into()),
-                choices: vec![
-                    ("yes".into(), "Go ahead".into()),
-                    ("edit".into(), "Change it".into()),
-                ],
-                forward: vec!["yes".into()],
-            },
-            CatalogStage::Step(Box::new(step(
-                "apply",
-                Role::Implementer,
-                None,
-                json!({"match": "proposal"}),
-            ))),
+fn draft() -> CatalogStage {
+    CatalogStage::Step(Box::new(step(
+        "draft",
+        Role::Planner,
+        Some(json!({"report": {
+            "kind": {"enum": ["bug", "feature"]},
+            "files": {"count": true},
+            "risky": {"bool": true},
+        }})),
+        Some(json!({"lock": "proposal"})),
+    )))
+}
+
+fn confirm() -> CatalogStage {
+    CatalogStage::Gate {
+        stage_id: "confirm".into(),
+        binds: Some("proposal".into()),
+        choices: vec![
+            ("yes".into(), "Go ahead".into()),
+            ("edit".into(), "Change it".into()),
         ],
-    );
+        forward: vec!["yes".into()],
+    }
+}
+
+fn apply() -> CatalogStage {
+    CatalogStage::Step(Box::new(step(
+        "apply",
+        Role::Implementer,
+        None,
+        Some(json!({"match": "proposal"})),
+    )))
+}
+
+fn install_flow(w: &World) {
+    w.mock
+        .set_catalog_flow(FLOW, vec![draft(), confirm(), apply()]);
 }
 
 fn sha256(text: &str) -> String {
@@ -131,10 +140,14 @@ async fn answer(w: &World, wait: &Value, choice: &str) {
 }
 
 fn start_params() -> tamma_brain_client::RunStartParams {
+    start(true)
+}
+
+fn start(wait: bool) -> tamma_brain_client::RunStartParams {
     serde_json::from_value(json!({
         "workflow_id": FLOW,
         "issue": {"title": "Made-up engine 8 run"},
-        "wait": true,
+        "wait": wait,
     }))
     .unwrap()
 }
@@ -290,4 +303,175 @@ async fn a_report_still_wrong_after_its_repair_turn_is_output_invalid() {
     assert_eq!(turns.len(), 2, "exactly one repair turn");
     assert!(turns[1].input.contains("\"files\" must be a whole number"));
     assert!(turns[1].input.contains("\"risky\" must be true or false"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gate_whose_evidence_already_differs_from_its_bound_hash_refuses_approval() {
+    let w = world().await;
+    // `draft` locks, then `review` (no hash) runs; while it runs, `draft`'s saved output changes,
+    // so the gate opens on evidence that no longer hashes to `binds.sha256`.
+    w.mock.set_catalog_flow(
+        FLOW,
+        vec![
+            draft(),
+            CatalogStage::Step(Box::new(step("review", Role::Reviewer, None, None))),
+            confirm(),
+            apply(),
+        ],
+    );
+    let drafted = json!({"kind": "bug", "files": 1, "risky": false}).to_string();
+    let saved = drafted.clone();
+    w.account.next_turn_from(move |_| reply(saved));
+    let exec = w.executor("acme/ledger#24");
+    let row = exec.workflow.clone().expect("workflow row");
+    let wf = w.wf.clone();
+    let rewrite = row.clone();
+    w.account.next_turn_from(move |req| {
+        let run_id = req.workflow_id.strip_prefix("brain-").unwrap();
+        wf.keep_cloud_output(&rewrite, run_id, "planner", "draft", 1, "changed before the gate")
+            .unwrap();
+        reply("Looks fine.".into())
+    });
+
+    let run = w.svc.run_from_chat(start_params(), exec);
+    let gate = async {
+        let wait = open_wait(&w).await;
+        assert_eq!(wait["stage_id"], "confirm", "{wait}");
+        assert_ne!(
+            wait["plan_body"], "changed before the gate",
+            "the gate never shows unbound content as approvable: {wait}"
+        );
+        let refused = w
+            .svc
+            .run_respond(
+                serde_json::from_value(json!({
+                    "run_id": wait["run_id"], "wait_id": wait["wait_id"],
+                    "choice": "yes", "answered_by": "user",
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert!(refused.is_err(), "approval of mismatched evidence: {refused:?}");
+    };
+    let (result, ()) = tokio::join!(run, gate);
+    let result = result.unwrap();
+    assert_ne!(result["status"], "completed", "{result}");
+    let receipts = w.mock.receipts();
+    assert_eq!(receipts.len(), 2, "apply never ran: {receipts:?}");
+    assert_eq!(w.account.requests().len(), 2, "draft and review only");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gate_whose_evidence_already_differs_takes_a_change_request() {
+    let w = world().await;
+    w.mock.set_catalog_flow(
+        FLOW,
+        vec![
+            draft(),
+            CatalogStage::Step(Box::new(step("review", Role::Reviewer, None, None))),
+            confirm(),
+            apply(),
+        ],
+    );
+    let drafted = json!({"kind": "bug", "files": 1, "risky": false}).to_string();
+    w.account.next_turn_from(move |_| reply(drafted));
+    let exec = w.executor("acme/ledger#25");
+    let row = exec.workflow.clone().expect("workflow row");
+    let wf = w.wf.clone();
+    w.account.next_turn_from(move |req| {
+        let run_id = req.workflow_id.strip_prefix("brain-").unwrap();
+        wf.keep_cloud_output(&row, run_id, "planner", "draft", 1, "changed before the gate")
+            .unwrap();
+        reply("Looks fine.".into())
+    });
+    let run = w.svc.run_from_chat(start_params(), exec);
+    let gate = async {
+        let wait = open_wait(&w).await;
+        answer(&w, &wait, "edit").await;
+    };
+    let (result, ()) = tokio::join!(run, gate);
+    let result = result.unwrap();
+    assert_eq!(result["status"], "escalated", "{result}");
+    assert!(result.to_string().contains("declined"), "{result}");
+    assert_eq!(w.account.requests().len(), 2, "apply never ran");
+}
+
+/// Runs `draft` and opens the gate on the first service, then stops it (its driver and all it
+/// held in memory go) and opens a second one on the same folders and database. `before_answer`
+/// runs at the gate; the person then approves at the cell, and a new driver on the second
+/// service runs the step the cell sends. Returns its outcome, the receipts and the draft.
+async fn approve_after_a_restart(
+    w: &World,
+    reference: &str,
+    before_answer: impl FnOnce(&str, &tamma_workflows::engine::WorkflowRow),
+) -> (tamma_brain_client::RunOutcome, Vec<Value>, String) {
+    install_flow(w);
+    let drafted = json!({"kind": "feature", "files": 2, "risky": false}).to_string();
+    let saved = drafted.clone();
+    w.account.next_turn_from(move |_| reply(saved));
+    let exec = w.executor(reference);
+    let row = exec.workflow.clone().expect("workflow row");
+    w.svc.run_from_chat(start(false), exec).await.unwrap();
+    let wait = open_wait(w).await;
+    assert_eq!(wait["plan_sha256"], sha256(&drafted), "{wait}");
+    let run_id = wait["run_id"].as_str().unwrap().to_owned();
+
+    w.svc.shutdown(std::time::Duration::from_secs(5)).await;
+    let svc = w.reopened_brain().await;
+    before_answer(&run_id, &row);
+
+    let (status, next) = w.mock.answer_catalog_gate(&run_id, "yes");
+    assert_eq!(status, 200, "{next}");
+    let next: tamma_brain_client::protocol::NextStepResponse =
+        serde_json::from_value(next).unwrap();
+    let tamma_brain_client::protocol::Decision::Execute(directive) = next.decision else {
+        panic!("the cell sends the matching step");
+    };
+    assert_eq!(directive.stage_id, "apply");
+    w.account
+        .next_turn_from(|_| reply("Applied the plan.".into()));
+    let driver = svc
+        .driver(
+            w.executor_for(row, reference),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+    let outcome = driver.drive(run_id, next.run_token, directive, 0).await;
+    (outcome, w.mock.receipts(), drafted)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_outlives_its_driver_and_a_new_driver_runs_the_matching_step() {
+    let w = world().await;
+    let (outcome, receipts, drafted) = approve_after_a_restart(&w, "acme/ledger#26", |_, _| {}).await;
+    assert_eq!(outcome.status(), "completed", "{outcome:?} {receipts:?}");
+    assert_eq!(receipts.len(), 2, "{receipts:?}");
+    assert_eq!(receipts[1]["status"], "succeeded", "{receipts:?}");
+    assert_eq!(
+        receipts[1]["hashes"],
+        json!({"proposal": sha256(&drafted)}),
+        "{receipts:?}"
+    );
+    let turns = w.account.requests();
+    assert_eq!(turns.len(), 2, "draft, then apply on the new driver");
+    assert!(turns[1].input.contains("## apply"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_outlives_its_driver_and_changed_output_still_fires_hash_changed() {
+    let w = world().await;
+    let wf = w.wf.clone();
+    let (outcome, receipts, _) = approve_after_a_restart(&w, "acme/ledger#27", |run_id, row| {
+        wf.keep_cloud_output(row, run_id, "planner", "draft", 1, "changed while it waited")
+            .unwrap();
+    })
+    .await;
+    assert_eq!(outcome.status(), "escalated", "{outcome:?} {receipts:?}");
+    assert_eq!(receipts.len(), 2, "{receipts:?}");
+    assert_eq!(
+        receipts[1]["hashes"],
+        json!({"proposal": sha256("changed while it waited")}),
+        "{receipts:?}"
+    );
+    assert_eq!(w.account.requests().len(), 1, "apply never ran");
 }

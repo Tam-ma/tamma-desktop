@@ -411,6 +411,22 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         LocalStageOutput::Missing
     }
 
+    /// Engine 8: keeps, with the run's saved outputs, that hash `name` in `run_id` is of
+    /// `stage_id`'s saved output, so a later `match` step or a gate's `binds` finds it after a
+    /// restart. A later lock of the same name replaces the earlier one. Fails closed by default
+    /// (the locking step then reports no hash: `hash_missing`).
+    fn keep_hash_lock(&self, _run_id: &str, _name: &str, _stage_id: &str) -> BrainResult<()> {
+        Err(BrainClientError::Local(
+            "cannot keep a hash lock without an attached workflow store".into(),
+        ))
+    }
+
+    /// The stage whose saved output hash `name` in `run_id` is of (see
+    /// [`Self::keep_hash_lock`]). Defaults to `None` (fail closed: `hash_missing`).
+    fn hash_lock(&self, _run_id: &str, _name: &str) -> Option<String> {
+        None
+    }
+
     /// Persists the person's free-text answer locally when a wait declares
     /// `answer_stays_local: true`, so later stages can read it on-device without the text ever
     /// crossing `/v1/workflows/respond`. Fails closed by default unless overridden by an

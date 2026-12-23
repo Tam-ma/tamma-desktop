@@ -2186,6 +2186,28 @@ impl ExactCallExecutor for DaemonExecutor {
         tamma_brain_client::LocalStageOutput::Present(step.text)
     }
 
+    fn keep_hash_lock(
+        &self,
+        run_id: &str,
+        name: &str,
+        stage_id: &str,
+    ) -> tamma_brain_client::BrainResult<()> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Err(tamma_brain_client::BrainClientError::Local(
+                "cannot keep a hash lock without an attached workflow store".into(),
+            ));
+        };
+        w.keep_hash_lock(wf, run_id, name, stage_id)
+            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
+    }
+
+    fn hash_lock(&self, run_id: &str, name: &str) -> Option<String> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return None;
+        };
+        w.hash_lock(&wf.workflow_id, run_id, name).ok().flatten()
+    }
+
     fn on_local_wait_answer(
         &self,
         run_id: &str,

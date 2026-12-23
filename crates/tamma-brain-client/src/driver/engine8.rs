@@ -396,6 +396,41 @@ mod tests {
     }
 
     #[test]
+    fn an_app_computed_report_names_its_result_and_an_invalid_one_names_none() {
+        let d = directive(
+            Some(json!({"report": {"outcome": {"enum": ["no-remote", "pushed"]}},
+                        "result_from": "outcome"})),
+            None,
+        );
+        let locks = HashLocks::default();
+        let fake = Fake::default();
+        let e = Engine8::before(&fake, "run", &d, &locks).ok().unwrap();
+        // A non-provider step (git-commit-push's push without a remote) reports `outcome`.
+        let mut r = succeeded();
+        r.report
+            .insert("outcome".into(), ReportValue::Text("no-remote".into()));
+        e.after(&mut r, &fake, "run", "push", None, &locks);
+        assert_eq!(r.result.as_deref(), Some("no-remote"));
+        // With `result_from`, the receipt's result is that field or nothing: an executor's
+        // own result never goes with a report that does not fit.
+        let mut wrong = succeeded();
+        wrong.result = Some("pushed".into());
+        wrong
+            .report
+            .insert("outcome".into(), ReportValue::Text("rebased".into()));
+        e.after(&mut wrong, &fake, "run", "push", None, &locks);
+        assert!(wrong.report.is_empty());
+        assert_eq!(wrong.result, None);
+        let mut other = succeeded();
+        other.result = Some("pushed".into());
+        other
+            .report
+            .insert("outcome".into(), ReportValue::Text("no-remote".into()));
+        e.after(&mut other, &fake, "run", "push", None, &locks);
+        assert_eq!(other.result.as_deref(), Some("no-remote"));
+    }
+
+    #[test]
     fn a_reply_gets_one_repair_turn_and_a_failed_turn_reports_nothing() {
         let d = directive(
             Some(json!({"report": {"verdict": {"enum": ["good", "poor"]}},

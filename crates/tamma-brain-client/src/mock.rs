@@ -387,6 +387,27 @@ impl MockBrain {
             .insert(id.into(), stages);
     }
 
+    /// Answers the open gate of engine 8 catalog run `run_id` with `choice` at the cell, as a
+    /// person on another computer would, and returns the cell's answer (a
+    /// [`NextStepResponse`](crate::protocol::NextStepResponse) on success).
+    pub fn answer_catalog_gate(&self, run_id: &str, choice: &str) -> (u16, Value) {
+        let mut st = self.state.lock().expect("mock state");
+        let Some(r) = st.runs.get(run_id) else {
+            return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+        };
+        let req = RespondRequest {
+            run_token: r.token.clone(),
+            wait_id: r.waiting.as_ref().map(|(id, _)| id.clone()),
+            choice: Some(choice.to_owned()),
+            answer: None,
+            answered_by: Some(crate::protocol::AnsweredBy::User),
+            reason_code: None,
+            resume_state: None,
+            client_request_id: None,
+        };
+        catalog::respond(&mut st, run_id, &req)
+    }
+
     /// Install where a playbook's verify stages send a failure (`verify` → `repair` in
     /// `issue-to-pr`, `check` → `fix` in `bugfix-fast`) and its `max_loops`. A delivery whose
     /// done checks failed is routed by these, as the cell routes it; a playbook without them

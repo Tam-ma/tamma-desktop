@@ -17,6 +17,10 @@ use crate::Workflows;
 
 const SCOPE: &str = "cloud.steps";
 const EVICTED_SCOPE: &str = "cloud.steps.evicted";
+/// Engine 8 hash locks: which stage's saved output each hash name of a run is of.
+const HASH_LOCKS_SCOPE: &str = "cloud.hash_locks";
+/// The most hash locks kept per work run (the newest).
+const MAX_HASH_LOCKS: usize = 64;
 const CUT_MARKER: &str = "\n…[cut]";
 /// The definition the issue-cycle steps are checked and recorded against.
 pub const DEFINITION: &str = "desktop-issue-cycle";
@@ -181,6 +185,14 @@ fn evict_excess(steps: &mut Vec<KeptStep>) -> Vec<(String, String)> {
     evicted
 }
 
+/// One engine 8 hash lock: hash `name` in run `run_id` is of `stage_id`'s saved output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HashLock {
+    run_id: String,
+    name: String,
+    stage_id: String,
+}
+
 /// The plan a planner step produced (its `clarify` step is a summary, not a plan).
 fn is_plan(s: &KeptStep) -> bool {
     s.role == "planner" && s.stage_id != "clarify"
@@ -263,6 +275,51 @@ impl Workflows {
             }
             inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::to_value(&steps)?)
         })
+    }
+
+    /// Keeps, next to the run's saved outputs, that hash `name` in `run_id` is of `stage_id`'s
+    /// saved output (engine 8 `hash.lock`), so a `match` step or a gate's `binds` finds it after
+    /// a restart. A later lock of the same name in the same run replaces the earlier one.
+    pub fn keep_hash_lock(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        name: &str,
+        stage_id: &str,
+    ) -> Result<()> {
+        self.tx(|tx| {
+            let mut locks: Vec<HashLock> = inputs::kept(tx, HASH_LOCKS_SCOPE, &wf.workflow_id)?
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            locks.retain(|l| !(l.run_id == run_id && l.name == name));
+            locks.push(HashLock {
+                run_id: run_id.to_owned(),
+                name: name.to_owned(),
+                stage_id: stage_id.to_owned(),
+            });
+            if locks.len() > MAX_HASH_LOCKS {
+                let extra = locks.len() - MAX_HASH_LOCKS;
+                locks.drain(..extra);
+            }
+            inputs::keep(
+                tx,
+                HASH_LOCKS_SCOPE,
+                &wf.workflow_id,
+                &serde_json::to_value(&locks)?,
+            )
+        })
+    }
+
+    /// The stage whose saved output hash `name` in `run_id` is of ([`Self::keep_hash_lock`]).
+    pub fn hash_lock(&self, workflow_id: &str, run_id: &str, name: &str) -> Result<Option<String>> {
+        let locks: Vec<HashLock> = self
+            .read(|c| inputs::kept(c, HASH_LOCKS_SCOPE, workflow_id))?
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        Ok(locks
+            .into_iter()
+            .find(|l| l.run_id == run_id && l.name == name)
+            .map(|l| l.stage_id))
     }
 
     fn cloud_evicted(
@@ -800,6 +857,33 @@ mod plan_binding_tests {
             updated_at: "2026-01-01T00:00:00Z".into(),
         };
         (dir, w, wf)
+    }
+
+    #[test]
+    fn a_hash_lock_is_kept_per_run_and_name_and_a_later_lock_replaces_it() {
+        let (_dir, w, wf) = test_workflows();
+        assert_eq!(w.hash_lock(&wf.workflow_id, "run-1", "proposal").unwrap(), None);
+        w.keep_hash_lock(&wf, "run-1", "proposal", "draft").unwrap();
+        w.keep_hash_lock(&wf, "run-2", "proposal", "other").unwrap();
+        w.keep_hash_lock(&wf, "run-1", "proposal", "redraft").unwrap();
+        assert_eq!(
+            w.hash_lock(&wf.workflow_id, "run-1", "proposal").unwrap().as_deref(),
+            Some("redraft")
+        );
+        assert_eq!(
+            w.hash_lock(&wf.workflow_id, "run-2", "proposal").unwrap().as_deref(),
+            Some("other")
+        );
+        assert_eq!(w.hash_lock(&wf.workflow_id, "run-1", "plan").unwrap(), None);
+        // The newest locks are kept.
+        for n in 0..MAX_HASH_LOCKS {
+            w.keep_hash_lock(&wf, "run-3", &format!("h{n}"), "s").unwrap();
+        }
+        assert_eq!(w.hash_lock(&wf.workflow_id, "run-1", "proposal").unwrap(), None);
+        assert_eq!(
+            w.hash_lock(&wf.workflow_id, "run-3", "h0").unwrap().as_deref(),
+            Some("s")
+        );
     }
 
     #[test]
