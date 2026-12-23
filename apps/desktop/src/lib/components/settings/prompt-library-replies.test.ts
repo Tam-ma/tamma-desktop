@@ -212,6 +212,30 @@ describe("prompt library replies", () => {
     expect(screen.getAllByTestId("prompt-row").map((r) => r.getAttribute("data-prompt"))).toEqual(["release_engineer/review-release"]);
   });
 
+  it("loads the list again on Retry after a listing timed out", async () => {
+    let finish!: (value: unknown) => void;
+    const retried = new Promise((resolve) => { finish = resolve; });
+    let asked = 0;
+    vi.spyOn(daemon, "call").mockImplementation(async (op) => {
+      if (op.op !== "config_prompts") return null;
+      if (asked++ === 0) throw { code: "DAEMON.TIMEOUT", message: "Tamma took too long to respond" };
+      return retried;
+    });
+    render(PromptsPanel);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Tamma took too long to respond");
+    expect(screen.queryByTestId("prompt-row")).toBeNull();
+    const retry = screen.getByTestId("prompts-retry");
+    expect(retry).toHaveTextContent("Try again");
+    await fireEvent.click(retry);
+    expect(screen.getByTestId("prompts-retry")).toBeDisabled();
+    expect(screen.queryByRole("alert")).toBeNull();
+    finish({ prompts: [prompt], next_after: null });
+    expect((await screen.findAllByTestId("prompt-row")).map((r) => r.getAttribute("data-prompt"))).toEqual(["release_engineer/review-release"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByTestId("prompts-retry")).toBeNull();
+    expect(asked).toBe(2);
+  });
+
   it("retains the draft if a save returns no usable prompt", async () => {
     daemonReplies({ config_prompts: { prompts: [prompt] }, config_prompt: detail, config_prompt_set: null });
     render(PromptsPanel);

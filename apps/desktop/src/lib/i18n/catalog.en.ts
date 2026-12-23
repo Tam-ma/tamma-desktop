@@ -2223,6 +2223,7 @@ export const en = {
   "prompts.loading": "Loading prompts…",
   "prompts.opening": "Opening the prompt…",
   "prompts.openFailed": "Could not open this prompt.",
+  "prompts.retry": "Try again",
   "prompts.tooLarge": "This prompt is too large to open here.",
   "prompts.listStuck": "The prompt list did not move to its next page. Try again.",
   "prompts.listChanging": "The prompt library kept changing while it loaded. Try again.",

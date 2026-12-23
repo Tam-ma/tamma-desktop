@@ -33,6 +33,8 @@
   let prompts = $state<PromptEntry[]>([]);
   let seq = $state<number | null>(null);
   let loading = $state(true);
+  /** The last listing failed: Retry loads this scope again. */
+  let loadFailed = $state(false);
   let error = $state<string | null>(null);
   let status = $state<string | null>(null);
   let view = $state<string>(STEPS);
@@ -96,11 +98,13 @@
       if (!isCurrent()) return;
       prompts = lib.prompts;
       seq = lib.seq;
+      loadFailed = false;
     } catch (e) {
       if (!isCurrent()) return;
       // The rows on screen belong to the scope before: never leave them under the new one.
       prompts = [];
       seq = null;
+      loadFailed = true;
       fail(e);
     } finally {
       if (isCurrent()) loading = false;
@@ -270,4 +274,9 @@
   {/if}
   {#if status}<p class="px-1 text-xs text-muted" role="status">{status}</p>{/if}
   {#if error}<p class="px-1 text-xs text-danger" role="alert">{error}</p>{/if}
+  {#if loadFailed}
+    <div class="px-1">
+      <button type="button" class="btn btn-sm" disabled={loading} onclick={() => void load(repoPath)} data-testid="prompts-retry">{i18n.t("prompts.retry")}</button>
+    </div>
+  {/if}
 </div>

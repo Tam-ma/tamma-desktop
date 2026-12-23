@@ -2224,6 +2224,7 @@ export const ar: Record<MessageKey, string> = {
   "prompts.loading": "جارٍ تحميل التعليمات…",
   "prompts.opening": "جارٍ فتح التعليمات…",
   "prompts.openFailed": "تعذّر فتح هذه التعليمات.",
+  "prompts.retry": "حاول مرة أخرى",
   "prompts.tooLarge": "هذه التعليمات أكبر من أن تُفتح هنا.",
   "prompts.listStuck": "لم تنتقل قائمة التعليمات إلى صفحتها التالية. حاول مرة أخرى.",
   "prompts.listChanging": "ظلت مكتبة التعليمات تتغير أثناء تحميلها. حاول مرة أخرى.",
