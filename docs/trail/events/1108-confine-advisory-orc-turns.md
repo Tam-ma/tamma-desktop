@@ -103,10 +103,16 @@ is needed. git spelled `Git`, `GIT`, `git.exe` or by a path is git to the floor,
 `GIT_DIR`-like variable set before it, through `env`, or by an earlier `export` asks too. The
 chat folder's name carries a short hash of the project id, so `a/b` and `a_b` never share one.
 
-The chat is a read-only step, so a write outside its folder within the dial is refused by the
-Orchestrator with guidance and puts no card; only one above the dial reaches the person. The
-first end-to-end test expected a card for any outside write and failed in CI. It now checks
-the write is never made and, separately, that a write above the dial puts exactly one card.
+A write from the chat outside the project never reaches the person: the owner's own-project
+rule (`own_scope`) refuses it outright at every dial, before any routing, records the refusal
+and tells the driver why. The first end-to-end test expected a card for an outside write, and
+so did its second try with a home-folder path (CI showed `outside_project`, no route). The test
+now checks that refusal; a card is checked with `sudo true`. Read the reason code a failing
+end-to-end test prints before deciding the design is wrong.
+
+On Windows a test's shell line with `C:\...` paths reached the access floor, not the floor
+under test: in a POSIX shell the backslashes are escapes. Shell lines in tests spell paths
+with `/`.
 
 ## Keep doing
 

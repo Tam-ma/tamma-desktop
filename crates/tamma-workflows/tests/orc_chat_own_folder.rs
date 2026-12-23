@@ -1,7 +1,7 @@
 //! The Orchestrator chat of a project outside Git, end to end (`orc_chat` → `HubChat` → the
 //! hub → the live turn): it runs in a folder of its own, where a command runs without a card,
-//! while a write outside that folder is never made (the Orchestrator refuses it, or the person
-//! does), and one above the dial puts a card to the person. When that folder cannot be made
+//! while a write outside that folder is never made: the owner's own-project rule refuses it
+//! outright, recorded and told to the driver. An always-ask command puts a card to the person. When that folder cannot be made
 //! (`orc-chat` is a link), the turn names no folder and every call asks.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tamma_providers::clock::SystemClock;
+use tamma_providers::driver::ApprovalDecision;
 use tamma_providers::drivers::{InteractiveTurn, ScriptedFactory};
 use tamma_providers::turns::{ActiveTurnRegistry, ApprovalChoice};
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderEvent, ProviderHub};
@@ -158,6 +159,17 @@ fn answer_every_card(turns: &ActiveTurnRegistry, stop: &AtomicBool) -> usize {
 }
 
 impl Rig {
+    /// The last decision recorded (`DECISION.AUDIT.MADE`), its payload.
+    fn last_audit(&self) -> Option<Value> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e.event_type == tamma_decide::decision::DECISION_MADE_EVENT)
+            .map(|e| e.payload.clone())
+    }
+
     /// The route codes of the last decision recorded (`DECISION.AUDIT.MADE`): who answered,
     /// by which rule, with which answer, and the reason code. Codes only, for assert messages.
     fn last_route(&self) -> String {
@@ -177,8 +189,7 @@ impl Rig {
     }
 }
 
-/// A file in the home folder that is not there: a write to it is outside the project and
-/// above every dial. Built at run time.
+/// A file in the home folder that is not there: outside the project. Built at run time.
 fn home_target() -> std::path::PathBuf {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -209,9 +220,7 @@ fn in_its_own_folder_the_chat_runs_a_command_and_a_write_outside_it_never_happen
         "its own folder"
     );
 
-    // A write outside it is never made. The chat is a read-only step: the Orchestrator
-    // refuses it with guidance, or it goes to the person, who says no. Either way the
-    // driver is told no.
+    // A write outside it is never made, and the driver is told no.
     let target = outside.path().join("notes.md");
     let cards = rig.chat_asking("Write", json!({"file_path": target, "content": "x"}));
     let route = rig.last_route();
@@ -223,12 +232,41 @@ fn in_its_own_folder_the_chat_runs_a_command_and_a_write_outside_it_never_happen
     assert!(cards <= 1, "{route}, {cards} cards");
 }
 
+/// The owner's own-project rule (`own_scope`): a project's Tamma changes only its own
+/// project, so a write anywhere else is refused at every dial, before any routing. The person
+/// is not asked, because no answer of theirs could allow it: the work belongs in the other
+/// project's own thread. The refusal is recorded (`DECISION.AUDIT.MADE`, `refuse`,
+/// `outside_project`) and the driver is told why.
 #[test]
-fn a_write_from_the_chat_above_the_dial_puts_one_card_and_the_persons_no_reaches_the_driver() {
+fn a_write_from_the_chat_outside_the_project_is_refused_outright_recorded_and_told() {
     let rig = Rig::new(|_| {});
     let account = rig.factory.account("first");
     let target = home_target();
     let cards = rig.chat_asking("Write", json!({"file_path": target, "content": "x"}));
+    let route = rig.last_route();
+    assert!(!target.exists(), "nothing written: {route}");
+    assert_eq!(cards, 0, "no card: {route}");
+    assert_eq!(rig.cards(), 0, "{route}");
+    let audit = rig.last_audit().expect("the refusal is recorded");
+    assert_eq!(audit["outcome"], "refuse", "{route}");
+    assert_eq!(audit["reasonCode"], "outside_project", "{route}");
+    assert_eq!(audit["actionId"], "fs.write.outside", "{route}");
+    match &account.decisions()[0] {
+        ApprovalDecision::Deny { reason } => assert!(
+            reason.starts_with(tamma_providers::turns::OUTSIDE_REFUSAL),
+            "the driver is told the own-project rule refused it: {route}"
+        ),
+        _ => panic!("the driver is told no: {route}"),
+    }
+}
+
+/// An always-ask action that is no write (`sudo`) at the same dial: one card, and the
+/// person's no reaches the driver.
+#[test]
+fn an_always_ask_command_from_the_chat_puts_one_card_and_the_persons_no_reaches_the_driver() {
+    let rig = Rig::new(|_| {});
+    let account = rig.factory.account("first");
+    let cards = rig.chat_asking("Bash", json!({"command": "sudo true"}));
     let route = rig.last_route();
     assert_eq!(cards, 1, "one card: {route}");
     assert_eq!(rig.cards(), 1, "{route}");
@@ -236,7 +274,6 @@ fn a_write_from_the_chat_above_the_dial_puts_one_card_and_the_persons_no_reaches
         !account.decisions()[0].is_allow(),
         "the person's no: {route}"
     );
-    assert!(!target.exists(), "nothing written");
 }
 
 #[cfg(unix)]

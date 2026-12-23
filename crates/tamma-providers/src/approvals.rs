@@ -12791,6 +12791,12 @@ mod ask_reasons {
         }
     }
 
+    /// `path` as a POSIX shell line spells it: with `/`. A backslash there is an escape, so a
+    /// Windows spelling names a path no one can place and the access floor asks first.
+    fn sh(path: &Path) -> String {
+        path.display().to_string().replace('\\', "/")
+    }
+
     /// The Orchestrator chat of a project outside Git runs in a folder of its own (its root)
     /// with a per-turn temp folder as scratch. In that folder a command runs at the dial (and a
     /// write too, when the turn may edit); anything that leaves it asks the person, each for
@@ -12868,29 +12874,31 @@ mod ask_reasons {
                 ask(AskReason::AboveDial),
                 "edits {edits}"
             );
-            // Through a link the rules may name a reason of their own: never a run, never the
-            // read-only step's alone.
-            let outside_read = |got: Baseline| {
-                assert!(
-                    matches!(got, Baseline::Ask(Some(r)) if r != AskReason::ReadOnlyStep),
-                    "edits {edits}: {got:?}"
+            // Through a link out of the folder: the rules place the path outside (a link
+            // escape), so it is the same outside read, by the same reason.
+            #[cfg(unix)]
+            {
+                let got = at(&read(chat.join("link").join("notes.md")));
+                assert_eq!(
+                    got,
+                    ask(AskReason::AboveDial),
+                    "edits {edits}: Read link {got:?}"
                 );
-            };
-            #[cfg(unix)]
-            outside_read(at(&read(chat.join("link").join("notes.md"))));
-            // `cat` of it asks by one reason by its real path or by `..`, and through a link.
-            let cat_real = at(&bash(&format!(
-                "cat {}",
-                project.join("notes.md").display()
-            )));
+            }
+            // `cat` of it: the same reason by its real path, by `..`, and through a link.
+            let cat_real = at(&bash(&format!("cat {}", sh(&project.join("notes.md")))));
             assert_eq!(
-                at(&bash("cat ../../project/notes.md")),
                 cat_real,
-                "edits {edits}"
+                ask(AskReason::AboveDial),
+                "edits {edits}: {cat_real:?}"
             );
-            outside_read(cat_real);
+            let got = at(&bash("cat ../../project/notes.md"));
+            assert_eq!(got, cat_real, "edits {edits}: cat .. {got:?}");
             #[cfg(unix)]
-            outside_read(at(&bash("cat link/notes.md")));
+            {
+                let got = at(&bash("cat link/notes.md"));
+                assert_eq!(got, cat_real, "edits {edits}: cat link {got:?}");
+            }
             let (sudo, install) = if edits {
                 (AskReason::AlwaysAsks, AskReason::AboveDial)
             } else {
@@ -13098,7 +13106,7 @@ mod ask_reasons {
             read_roots: vec![beside.clone()],
             ..policy(75, true)
         };
-        let rr = beside.display();
+        let rr = sh(&beside);
         for command in [
             format!("git -C {rr} log -p"),
             format!("git --no-optional-locks -C {rr} status"),
@@ -13183,12 +13191,12 @@ mod ask_reasons {
         let own = tamma_core::paths::canonicalize(own_dir.path()).unwrap();
         repo_at(&own);
         let elsewhere = parent.join(".git");
-        let e = elsewhere.display();
+        let e = sh(&elsewhere);
         for command in [
             format!("GIT_DIR={e} git log"),
             format!("env GIT_DIR={e} git log"),
             format!("git_dir={e} git log"),
-            format!("GIT_WORK_TREE={} git status", parent.display()),
+            format!("GIT_WORK_TREE={} git status", sh(&parent)),
             format!("export GIT_DIR={e}; git log"),
             format!("export GIT_DIR={e} && git log"),
         ] {

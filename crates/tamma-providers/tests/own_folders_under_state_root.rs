@@ -85,8 +85,8 @@ fn the_chat_reads_its_own_folder_and_its_scratch_but_not_another_projects_folder
         "a read in its scratch"
     );
     // Another folder under the state root, by its real path, by `..` out of the folder, or
-    // through a link in it: each `cat` asks by the reason the real path asks by, and that
-    // reason is the read's own (not the read-only step's, which any write would get too).
+    // through a link in it: each asks by the reason its real path asks by, and that reason is
+    // the read's own (not the read-only step's, which any write would get too).
     let project = folder(&["workflows", "project"]);
     #[cfg(unix)]
     {
@@ -122,24 +122,18 @@ fn the_chat_reads_its_own_folder_and_its_scratch_but_not_another_projects_folder
         for spelled in spellings {
             let by_cat_spelled = at(format!("cat {spelled}"));
             let by_read_spelled = policy.baseline(Some(&chat), &read(chat.join(&spelled)));
-            if spelled.starts_with("..") {
-                // The same path spelled with `..`: the same reason.
-                assert_eq!(by_cat_spelled, Baseline::Ask(Some(by_cat)), "cat {spelled}");
-                assert_eq!(
-                    by_read_spelled,
-                    Baseline::Ask(Some(by_read)),
-                    "Read {spelled}"
-                );
-            } else {
-                // Through a link the rules may name a reason of their own: never a run,
-                // never the read-only step's alone.
-                for got in [by_cat_spelled, by_read_spelled] {
-                    assert!(
-                        matches!(got, Baseline::Ask(Some(r)) if r != AskReason::ReadOnlyStep),
-                        "{spelled}: {got:?}"
-                    );
-                }
-            }
+            // The same file by `..` or through a link: the rules place a link that leaves the
+            // folder by where it lands, so each asks by the real path's reason.
+            assert_eq!(
+                by_cat_spelled,
+                Baseline::Ask(Some(by_cat)),
+                "cat {spelled}: {by_cat_spelled:?}"
+            );
+            assert_eq!(
+                by_read_spelled,
+                Baseline::Ask(Some(by_read)),
+                "Read {spelled}: {by_read_spelled:?}"
+            );
         }
     }
 }
