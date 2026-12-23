@@ -80,3 +80,8 @@ The server's list for tamma #873 settled what counts toward debugging and what d
   only because it set raw text. The receipt now names those items in `na_refused`, which is
   local-only and stripped from the wire. Build policy-test receipts the way the driver
   records them.
+- A restore answer did not mark its result as answered, so an unexplained edit right after
+  it took three more refusals to reach the card again. The restore now arms
+  `answered_result` with `red_tests_edited`, and the attempt right after it asks the card
+  again at once, with no attempt spent (tamma #873). The debug run's own copy of the rule
+  still ends that run, which keeps the pinned tabby fix.

@@ -13921,8 +13921,8 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
     f.runner.push(0, PASS4);
     f.runner.push(101, RED2);
     // Every attempt also loosens the old tracked test, citing nothing: Tamma's guard refuses it.
-    let edit_both = |f: &Fx| {
-        for _ in 0..3 {
+    let edit_both = |f: &Fx, attempts: usize| {
+        for _ in 0..attempts {
             f.agent.on_with_files(
                 Kind::Coding,
                 coding::GREEN,
@@ -13939,7 +13939,7 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
             f.runner.push(0, PASS32);
         }
     };
-    edit_both(&f);
+    edit_both(&f, 3);
     let mut spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
     spec.work_workflow_id = work.clone();
     let id = wf.devrun_start(&spec).unwrap();
@@ -13962,8 +13962,9 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
     let (message_id, ask) = ask_for(&f, &id);
     assert_eq!(ask["options"], json!(["restore_red_tests", "abort"]));
 
-    // Approving is not a choice; the Orchestrator restores, and the same happens again.
-    edit_both(&f);
+    // Approving is not a choice; the Orchestrator restores, and the attempt right after makes
+    // the same edits: the same result after an answer, asked again at once (tamma #873).
+    edit_both(&f, 1);
     orc_says(
         &f,
         "Restore.",
@@ -13994,7 +13995,8 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
             .iter()
             .filter(|c| c.stage == coding::GREEN)
             .count(),
-        6
+        4,
+        "one attempt after the restore"
     );
     assert!(!devruns(&wf).iter().any(|d| d["kind"] == "debug"));
 }
@@ -14243,20 +14245,26 @@ fn a_rejected_review_of_an_approved_edit_sends_green_back_with_red_s_tests() {
 /// Three green attempts that pass but make `edit` to red's tests: the run waits again.
 fn three_more_passing_edits(f: &Fx, edit: &str) {
     for _ in 0..3 {
-        f.agent.on_with_files(
-            Kind::Coding,
-            coding::GREEN,
-            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
-            &[
-                ("tests/greet_test.rs", edit),
-                (
-                    "src/greet.rs",
-                    "pub fn greet() -> &'static str { \"hi\" }\n",
-                ),
-            ],
-        );
-        f.runner.push(0, PASS32);
+        one_more_passing_edit(f, edit);
     }
+}
+
+/// One green attempt that passes but makes `edit` to red's tests: right after a restore, the
+/// run waits again at once.
+fn one_more_passing_edit(f: &Fx, edit: &str) {
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[
+            ("tests/greet_test.rs", edit),
+            (
+                "src/greet.rs",
+                "pub fn greet() -> &'static str { \"hi\" }\n",
+            ),
+        ],
+    );
+    f.runner.push(0, PASS32);
 }
 
 /// The Orchestrator may restore the red tests again while the attempts make a new edit each
@@ -14275,14 +14283,24 @@ fn the_orchestrator_restores_again_only_an_edit_not_restored_before() {
         }))
     };
     const OTHER_EDIT: &str = "#[test]\nfn greets() { assert!(greet().len() > 1); }\n#[test]\nfn greets_twice() { assert_eq!(greet(), greet()); }\n";
-    // The first edit is restored; the attempts then make another edit, new, so the
+    let greens = || {
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.stage == coding::GREEN)
+            .count()
+    };
+    // The first edit is restored; the attempt right after makes another edit, new, so the
+    // card is asked again at once (the same result after an answer, tamma #873) and the
     // Orchestrator may restore that one too.
-    three_more_passing_edits(&f, OTHER_EDIT);
+    one_more_passing_edit(&f, OTHER_EDIT);
     restore(&wf, "Keep greets() exact.").unwrap();
     wf.devrun_drive(&id).unwrap();
-    three_more_passing_edits(&f, OTHER_EDIT);
+    assert_eq!(greens(), 4, "one attempt after the restore");
+    one_more_passing_edit(&f, OTHER_EDIT);
     restore(&wf, "Still exact: return \"hi\".").unwrap();
     wf.devrun_drive(&id).unwrap();
+    assert_eq!(greens(), 5, "one attempt after the restore");
     // The attempts made that same edit again: no progress, so no restore by the Orchestrator,
     // and the run still waits for a decision.
     let r = get(&wf, &id);

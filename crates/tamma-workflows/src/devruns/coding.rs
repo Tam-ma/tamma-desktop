@@ -3145,6 +3145,9 @@ impl State {
                 // The decision settles the refusals; the failing runs Tamma measured stand.
                 self.refusals.clear();
                 self.red_edit_missing = None;
+                // The result answered: an unexplained edit of the red tests right after the
+                // restore is the same result again, asked at once (tamma #873).
+                self.answered_result = Some(RED_TESTS_EDITED.into());
                 self.stage = if self.single_session { SESSION } else { GREEN }.into();
                 self.is_revision = true;
                 self.rerun = Some(Rerun {
@@ -6451,6 +6454,39 @@ mod tests {
         s.apply_human(Some(choice), note, 0)
     }
 
+    /// The person said restore, and the attempt right after it edits the red tests again
+    /// without a reason: the same result right after an answer, so the red-edit card is asked
+    /// again at once (tamma #873), no attempt spent and no refusal counted. Any other result
+    /// after the restore is counted as usual.
+    #[test]
+    fn an_edit_right_after_a_restore_asks_its_card_again_at_once() {
+        for by in [BY_PERSON, BY_ORCHESTRATOR] {
+            let restored = decide(
+                &edited_three_times(),
+                by,
+                CHOICE_RESTORE_RED_TESTS,
+                Some("Keep them."),
+            );
+            assert_eq!(restored.answered_result.as_deref(), Some(RED_TESTS_EDITED));
+            let again = restored.advance(Some(&green(true, SHA2)), 0);
+            let w = again.pending.as_ref().expect("asked again");
+            assert_eq!(w.reason_code, RED_TESTS_EDITED, "{by}");
+            assert!(
+                w.question
+                    .starts_with("The same result again after the answer."),
+                "{by}"
+            );
+            assert_eq!(again.attempts.get(GREEN).copied().unwrap_or(0), 0, "{by}");
+            assert!(again.refusals.is_empty(), "{by}");
+            assert_eq!(again.unreasoned_red_tests_sha256.as_deref(), Some(SHA2));
+            // Failing tests after the restore are a measured failure, green goes again.
+            let failed = restored.advance(Some(&green(false, SHA)), 0);
+            assert!(failed.pending.is_none(), "{by}: {:?}", failed.pending);
+            assert_eq!(failed.measured_failures.len(), 1, "{by}");
+            assert_eq!(failed.answered_result, None, "{by}");
+        }
+    }
+
     #[test]
     fn green_that_passes_but_edits_the_red_tests_asks_for_a_decision_not_debugging() {
         let s = edited_three_times();
@@ -7489,11 +7525,10 @@ mod tests {
         assert!(s.orchestrator_can_settle_red_edit(true));
         assert!(s.orchestrator_can_settle_red_edit(false));
         // It may restore again while the attempts make a new edit each time ...
+        // (an edit right after a restore is asked about at once).
         let restore_then = |by: &str, sha: &str| {
-            let mut again = decide(&s, by, CHOICE_RESTORE_RED_TESTS, Some("d"));
-            for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
-                again = again.advance(Some(&green(true, sha)), 0);
-            }
+            let again = decide(&s, by, CHOICE_RESTORE_RED_TESTS, Some("d"))
+                .advance(Some(&green(true, sha)), 0);
             assert_eq!(
                 again.pending.as_ref().unwrap().reason_code,
                 RED_TESTS_EDITED
