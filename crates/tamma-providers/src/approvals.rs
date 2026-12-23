@@ -188,6 +188,12 @@ pub struct CheckReview {
     pub confirmed: Option<ProjectChecks>,
 }
 
+/// The shortest a held command waits for the person ([`ReadPolicy::held_command_wait`]).
+pub const HELD_COMMAND_WAIT_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest a held command waits for the person, and the default: the longest any approval
+/// waits ([`crate::turns::TurnStartSpec`]'s bound).
+pub const HELD_COMMAND_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(3_600);
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadPolicy {
     pub dial: u8,
@@ -255,6 +261,11 @@ pub struct ReadPolicy {
     /// it, where it starts a step's turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workflow_step: bool,
+    /// How long a workflow step's held command waits for the person's answer in the main chat
+    /// before the agent is told it still waits ([`Self::held_command_wait`]), from the step's
+    /// spec. `None`: the longest, [`HELD_COMMAND_WAIT_MAX`]. The question itself never expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_command_wait_ms: Option<u64>,
     /// The run's own evidence folder under Tamma's data home, when present (also included in
     /// `read_roots` for read access). Stored explicitly so prompt notes never guess by path shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1737,6 +1748,28 @@ impl ReadPolicy {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// How long a workflow step's held command waits for the person in the main chat: the
+    /// spec's bound, at least [`HELD_COMMAND_WAIT_MIN`] and at most [`HELD_COMMAND_WAIT_MAX`].
+    pub fn held_command_wait(&self) -> std::time::Duration {
+        self.held_command_wait_ms
+            .map(std::time::Duration::from_millis)
+            .unwrap_or(HELD_COMMAND_WAIT_MAX)
+            .clamp(HELD_COMMAND_WAIT_MIN, HELD_COMMAND_WAIT_MAX)
+    }
+
+    /// The working folder a request runs in, relative to the run's (or its scratch) folder, as
+    /// its remembered-decision key holds it ([`Self::memory_key`]): empty for the top.
+    pub fn memory_folder(&self, root: Option<&Path>, req: &ApprovalRequest) -> String {
+        use tamma_decide::approval_memory::CwdClass;
+        match self.cwd_place(root, req) {
+            (CwdClass::Run, folder, _) => folder.unwrap_or_default(),
+            (class, folder, _) => match folder {
+                Some(f) => format!("{}/{f}", class.as_str()),
+                None => class.as_str().to_owned(),
+            },
+        }
     }
 
     /// The remembered-decision key of a request this policy classified as `decision_req`

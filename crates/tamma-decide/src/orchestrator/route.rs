@@ -156,6 +156,7 @@ fn route_by_rules(ask: &Ask<'_>) -> Routing {
         answer,
         asked_by: ask.asked_by.clone(),
         judge: None,
+        in_main_chat: false,
         // The kinds the router tells apart by what an ask is; the other rules are the reason.
         kind: match rule {
             RouteRule::AlwaysAsk => Some(RouteKind::AlwaysAsk),
