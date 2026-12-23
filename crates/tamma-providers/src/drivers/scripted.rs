@@ -410,6 +410,19 @@ impl ScriptedAccount {
     }
 }
 
+/// Each entry directly in `dir`, sorted by name, with whether it is an empty real folder.
+fn folder_entries(dir: &std::path::Path) -> Option<Vec<(String, bool)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let empty_dir = entry.file_type().ok()?.is_dir()
+            && std::fs::read_dir(entry.path()).ok()?.next().is_none();
+        out.push((entry.file_name().to_string_lossy().into_owned(), empty_dir));
+    }
+    out.sort();
+    Some(out)
+}
+
 /// What a streaming turn's prepared sandbox confined it to, as the hub handed it over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeenSandbox {
@@ -419,8 +432,9 @@ pub struct SeenSandbox {
     pub scratch: std::path::PathBuf,
     /// The policy's write roots (`None`: unlimited within the run).
     pub write_roots: Option<Vec<std::path::PathBuf>>,
-    /// The turn's working folder existed, and was empty, when the turn started.
-    pub cwd_was_empty: bool,
+    /// What the turn's working folder held when the turn started: each entry's name and
+    /// whether it is an empty folder (`None`: no folder, or it could not be read).
+    pub cwd_entries: Option<Vec<(String, bool)>>,
 }
 
 fn wait_steer(exec: &TurnExecutionContext) -> Result<String, ProviderError> {
@@ -553,11 +567,7 @@ impl ProviderDriver for ScriptedDriver {
                 run_root: prepared.policy.run_root().to_path_buf(),
                 scratch: prepared.policy.scratch().to_path_buf(),
                 write_roots: prepared.policy.write_roots().map(<[_]>::to_vec),
-                cwd_was_empty: ctx
-                    .cwd
-                    .as_deref()
-                    .and_then(|d| std::fs::read_dir(d).ok())
-                    .is_some_and(|mut entries| entries.next().is_none()),
+                cwd_entries: ctx.cwd.as_deref().and_then(folder_entries),
             });
         let (script, streamed) = {
             let mut s = self.account.lock();

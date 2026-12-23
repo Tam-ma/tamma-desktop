@@ -35,7 +35,10 @@ to drop the turn's error, so an unattended deny gave no cause. Only macOS's Seat
 write roots (#895). Linux's backends refuse such a policy (`PolicyNotExpressible`), so on Linux
 with write roots set no Claude turn is confined and every one is refused, with or without a
 folder. The first version of this test expected macOS behaviour everywhere and failed in the
-Linux escape-test job.
+Linux escape-test job. Its second failure was also Linux-only. bwrap keeps a run folder's `.git` read-only, and
+where there is none it mounts an empty read-only one. That leaves an empty `.git` folder in the
+real folder as the mount point, so after the turn's sandbox check a "new, empty" folder holds
+exactly that one entry.
 
 ## Keep doing
 

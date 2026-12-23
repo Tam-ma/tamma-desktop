@@ -287,6 +287,29 @@ fn ran_in_its_own_folder(f: &Folders, seen: &Seen) -> PathBuf {
     cwd
 }
 
+/// The turn starts in an empty folder. On Linux the one thing there is the sandbox's own: bwrap
+/// keeps a run folder's `.git` read-only, and where there is none it mounts an empty read-only
+/// one, which leaves an empty `.git` folder as its mount point (`tamma-sandbox` `linux`
+/// `bwrap_args`); the turn's own sandbox check has run by then. Anything else fails.
+fn starts_empty(confined: &tamma_providers::drivers::SeenSandbox) {
+    let entries = confined
+        .cwd_entries
+        .clone()
+        .expect("the turn's folder is there when it starts");
+    let sandbox_own: &[(String, bool)] = &[(".git".to_owned(), true)];
+    if cfg!(target_os = "linux") {
+        assert!(
+            entries.is_empty() || entries == sandbox_own,
+            "the turn starts in an empty folder: {entries:?}"
+        );
+    } else {
+        assert!(
+            entries.is_empty(),
+            "the turn starts in an empty folder: {entries:?}"
+        );
+    }
+}
+
 fn confined_with_and_without_write_roots(turn: fn() -> TurnSpec) {
     let f = folders();
     let Some(sb) = sandbox(&f) else { return };
@@ -300,7 +323,7 @@ fn confined_with_and_without_write_roots(turn: fn() -> TurnSpec) {
     assert_eq!(confined.run_root, cwd);
     assert_eq!(confined.scratch, cwd, "one folder for both");
     assert_eq!(confined.write_roots, None);
-    assert!(confined.cwd_was_empty, "the turn starts in an empty folder");
+    starts_empty(&confined);
 
     // Write roots set: confined to them where the backend can say so; elsewhere nothing is
     // prepared, so the driver refuses the turn (the case below shows the refusal).
@@ -313,7 +336,7 @@ fn confined_with_and_without_write_roots(turn: fn() -> TurnSpec) {
         assert_eq!(confined.write_roots, Some(vec![f.out.clone()]));
         assert_eq!(confined.run_root, cwd);
         assert_eq!(confined.scratch, cwd, "one folder for both");
-        assert!(confined.cwd_was_empty, "the turn starts in an empty folder");
+        starts_empty(&confined);
     } else {
         assert!(
             with_roots.sandbox.is_none(),
