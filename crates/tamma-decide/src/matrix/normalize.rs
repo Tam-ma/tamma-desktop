@@ -3629,7 +3629,7 @@ struct State {
     /// The functions being run now, so a function that calls itself is read once.
     calling: Vec<String>,
     /// The words a script read by its body was run with, while that body is read and nothing
-    /// in it may change them ([`script_positionals`]): `$1`…`$9` and `"$@"` are those words.
+    /// in it may change them (`script_positionals`): `$1`…`$9` and `"$@"` are those words.
     /// `None` anywhere else (the agent's own line, a function, a `-c` script).
     positional: Option<Vec<String>>,
     /// Set while a loop is read once ahead of its real reading ([`State::unbind_loop`]).
@@ -4904,7 +4904,7 @@ impl State {
     }
 
     /// `$N` (`n` its byte) as written back in a script's body read with the words it was run
-    /// with ([`State::positional`]): `$1`…`$9` as the word (an unset one empty, but never an
+    /// with (`State::positional`): `$1`…`$9` as the word (an unset one empty, but never an
     /// empty word dropped outside quotes), and a whole word `"$@"` as each word in its own
     /// quotes, where words are split. `None` (not known here) for `$0`, `$*`, `$-`, `"$@"` with
     /// no words or inside a longer word, and outside such a body.
@@ -5477,7 +5477,7 @@ impl State {
         // a file the script's output goes to is not one of its body's parts. A script whose
         // body is not read stays as written, and the router puts it to the person.
         // A prefix only the run's own code reads (`DEBUG_RETRIES=1 sh x.sh`) changes no program
-        // the body runs ([`super::command_map::env_name_is_inert`]); its value is not bound.
+        // the body runs (`env_name_is_inert`); its value is not bound.
         let quiet = assigns
             .iter()
             .all(|(n, _)| super::command_map::env_name_is_inert(n))
