@@ -26,7 +26,7 @@ use tamma_providers::sandbox::CommandSandbox;
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderHub};
 use tamma_sandbox::{probe, SandboxConfig};
 
-const TESTS: [&str; 7] = [
+const TESTS: [&str; 8] = [
     "a_judge_turn_with_no_folder_is_confined_to_the_write_roots",
     "a_flow_planner_turn_with_no_folder_is_confined_to_the_write_roots",
     "without_a_sandbox_a_judge_turn_with_write_roots_still_refuses_to_start",
@@ -34,6 +34,7 @@ const TESTS: [&str; 7] = [
     "a_folderless_turn_whose_folder_cannot_be_made_does_not_start",
     "a_turn_naming_only_a_temp_folder_is_confined_there",
     "claude_code_gets_a_launcher_for_a_folderless_turn",
+    "on_any_driver_a_folderless_turn_runs_in_its_own_folder",
 ];
 
 fn main() {
@@ -82,6 +83,10 @@ fn main() {
     if wanted(TESTS[6]) {
         claude_code_gets_a_launcher_for_a_folderless_turn();
         println!("{}: ok", TESTS[6]);
+    }
+    if wanted(TESTS[7]) {
+        on_any_driver_a_folderless_turn_runs_in_its_own_folder();
+        println!("{}: ok", TESTS[7]);
     }
 }
 
@@ -498,6 +503,66 @@ fn a_folderless_turn_whose_folder_cannot_be_made_does_not_start() {
         .unwrap()
         .file_type()
         .is_symlink());
+}
+
+/// A driver that does not wrap its commands in Tamma's sandbox (Codex, ACP, the Agent SDK
+/// transport, the HTTP harness) still never runs a folderless turn in the account's profile
+/// folder: it gets an empty folder of its own, removed after, and never resumes a session the
+/// last attempt on its key made. It is not confined (no such driver takes a launcher).
+fn on_any_driver_a_folderless_turn_runs_in_its_own_folder() {
+    use std::sync::Mutex;
+    let f = folders();
+    let factory = ScriptedFactory::new();
+    let hub = hub(&f.state, factory.clone(), scripted_instance());
+    let account = factory.account("first");
+    account.set_command_sandbox(false);
+    hub.set_sandbox(None);
+    let during: Arc<Mutex<Vec<Vec<PathBuf>>>> = Arc::default();
+    for _ in 0..2 {
+        let (state, during) = (f.state.clone(), during.clone());
+        account.next_turn_from(move |_| {
+            let folders = own_folders(&state);
+            let mut entries: Vec<PathBuf> = folders
+                .iter()
+                .flat_map(|d| std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()))
+                .collect();
+            entries.extend(folders.iter().cloned());
+            during.lock().unwrap().push(entries);
+            serde_json::from_value(json!({"output": "done", "native_thread_id": "s-1"})).unwrap()
+        });
+        let mut turn = judge_turn();
+        turn.workflow_id = "wf-1:settle".into();
+        let exec = TurnExecutionContext::new(Arc::new(NullSink));
+        let v = hub.run_turn_streaming(turn, &exec).unwrap();
+        assert_eq!(v["status"], "completed", "{v}");
+    }
+    let cwd = account.cwd_seen();
+    assert_eq!(cwd.len(), 2);
+    let during = during.lock().unwrap().clone();
+    for (seen, entries) in cwd.iter().zip(&during) {
+        let dir = seen
+            .clone()
+            .expect("the turn is handed a folder of its own");
+        assert!(dir.starts_with(f.state.join("turn-scratch")), "{dir:?}");
+        assert_eq!(
+            entries,
+            &vec![dir.clone()],
+            "while it runs, its folder is the only one there, and empty"
+        );
+        assert!(!dir.exists(), "its folder is removed when the turn ends");
+    }
+    assert_ne!(cwd[0], cwd[1], "each attempt gets a new folder");
+    for r in account.requests() {
+        assert_eq!(
+            r.native_thread_id, None,
+            "an advisory turn never resumes: {r:?}"
+        );
+    }
+    assert!(
+        account.sandbox_seen().iter().all(Option::is_none),
+        "a driver that wraps no commands gets no sandbox"
+    );
+    assert!(own_folders(&f.state).is_empty());
 }
 
 /// The Orchestrator's chat for a project that is not in Git names only its private temp folder

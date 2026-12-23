@@ -46,6 +46,11 @@ fn outcome(model: Option<&str>, usage: TokenUsage, reported: Option<UsageReporte
     }
 }
 
+/// A real folder to name as a turn's own (the scripted driver never writes in it).
+fn project_folder() -> std::path::PathBuf {
+    tamma_core::paths::canonicalize(std::env::temp_dir()).unwrap()
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     hub: Arc<ProviderHub>,
@@ -165,9 +170,11 @@ impl Fixture {
         self.records().pop().unwrap().provider_reported_cost_usd
     }
 
+    /// A turn in a folder: these turns resume their session, and a turn that names no folder
+    /// is advisory and never resumes.
     fn claude_turn_spec(workflow: &str) -> TurnSpec {
         spec(json!({
-            "workflow_id": workflow, "role": "orc", "input": "go",
+            "workflow_id": workflow, "role": "orc", "input": "go", "cwd": project_folder(),
             "model": {"instance_id": "claude-work", "model": "claude-haiku-4-5"},
             "estimated_input_tokens": 10_000, "max_output_tokens": 100
         }))

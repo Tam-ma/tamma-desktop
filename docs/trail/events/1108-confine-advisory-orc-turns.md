@@ -16,17 +16,20 @@ them a plain `git ls-files`) and the visual check's two flow-planner turns (the 
 never tested). These turns send `cwd: None` and a default approval policy. The hub prepares a
 sandbox only for a turn with both a folder and a scratch folder, so it prepared none, and the
 Claude driver correctly refused a turn with write roots and no launcher. The hub now gives a
-streaming turn that names no folder an empty private folder of its own for the attempt, under
+turn that names no folder, on every driver, an empty private folder of its own for the attempt, under
 the sandbox's state root (`turn-scratch/`), as both folder and scratch, and removes it after. A
 failed judge turn's record now carries the cause. At startup, under the single-instance lock and
 before the hub opens, `tammad` clears the `turn-<uuid7>` entries a daemon that stopped mid-turn
-left behind. Folders are removed without following links, and links are unlinked with their
-targets left alone. Review follow-ups: the judge's failure cause goes through the history sanitizer
+left behind, and records the sweep as one `ACT.STATE.REMOVED` with its counts. Folders are
+removed without following links, and links are unlinked with their targets left alone. Review follow-ups: the judge's failure cause goes through the history sanitizer
 (accounts, paths, emails) on one line; a folderless turn never resumes a native session, keeps no
 transcript (`--no-session-persistence`) and is no project for pre-approved reads; a turn naming
 only a temp folder (the Orchestrator chat outside Git) runs there; a folder that cannot be made
 refuses the turn; Windows and hosts without a sandbox still get the private folder, never the
-profile folder; advisory turns get no local servers.
+profile folder; advisory turns get no local servers. A second review widened the folder from
+drivers that wrap their commands (Claude Code's stream-json) to every driver: Codex, ACP, the
+Agent SDK transport and the HTTP harness had all fallen back to the profile folder. Each of them
+takes a folder, so none has to refuse the turn; only the drivers that wrap commands are confined.
 
 ## What we learned
 
@@ -49,6 +52,9 @@ A new folder per attempt has costs beyond the sandbox. Claude Code keys sessions
 a reused route key (`{wf}:fix-size`, `{wf}:settle`) would `--resume` a session from another
 folder. `ctx.cwd.is_some()` was standing in for "has a project folder" in pre-approval and
 setting-source choices, so one flag (`DriverContext::own_folder`) now carries that meaning.
+"Names no folder" is not the same as "advisory": a delegated thread in `scratch` mode
+(`tamma-threads`, `tree.rs`) also sends `cwd: None`, and it is a conversation that resumes. Many
+hub tests also left `cwd` out of work turns that resume; those now name a folder.
 
 ## Keep doing
 
@@ -60,3 +66,10 @@ it was handed.
 
 Write roots on Linux (bwrap / Landlock) are not implemented; until they are, a Linux run with
 TAMMA_SANDBOX_WRITE_ROOTS set refuses every Claude Code turn (TAM-144).
+
+A `scratch` delegated thread now runs each turn in a new folder and no longer resumes its
+session; the proposed fix is a stable per-thread folder (`<threads root>/scratch/<thread>`, which
+the thread's teardown already removes), passed as its `cwd`. Whether Claude Code's `~/.claude.json`
+gains a `projects` entry per turn folder is to be counted on a live run with a throwaway
+`CLAUDE_CONFIG_DIR`. The Agent SDK transport keeps its transcript (its bridge rejects unknown start
+fields, so it is not sent the no-persistence flag).

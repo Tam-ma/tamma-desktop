@@ -76,9 +76,16 @@ fn of_type(events: &Events, ty: &str) -> Vec<Value> {
         .collect()
 }
 
+/// A real folder to name as a work turn's own: a turn that names none is advisory and never
+/// resumes its session. The scripted driver never writes in it.
+fn project_folder() -> std::path::PathBuf {
+    tamma_core::paths::canonicalize(std::env::temp_dir()).unwrap()
+}
+
 fn turn(hub: &ProviderHub, wf: &str, role: &str) -> Value {
     hub.run_turn(spec(json!({
-        "workflow_id": wf, "run_id": wf, "role": role, "task": "work", "input": "do it"
+        "workflow_id": wf, "run_id": wf, "role": role, "task": "work", "input": "do it",
+        "cwd": project_folder()
     })))
     .unwrap()
 }
@@ -86,7 +93,8 @@ fn turn(hub: &ProviderHub, wf: &str, role: &str) -> Value {
 fn review(hub: &ProviderHub, wf: &str, author: &str, model: &str) -> Value {
     hub.run_turn(spec(json!({
         "workflow_id": wf, "run_id": wf, "role": "reviewer", "task": "review",
-        "input": "review it", "review_authors": [author], "review_author_models": [model]
+        "input": "review it", "review_authors": [author], "review_author_models": [model],
+        "cwd": project_folder()
     })))
     .expect("a review never fails for want of a second provider")
 }
@@ -524,7 +532,8 @@ fn review_by(hub: &ProviderHub, wf: &str, authors: &[(&str, &str)]) -> Value {
     let (ids, models): (Vec<&str>, Vec<&str>) = authors.iter().copied().unzip();
     hub.run_turn(spec(json!({
         "workflow_id": wf, "run_id": wf, "role": "reviewer", "task": "review",
-        "input": "review it", "review_authors": ids, "review_author_models": models
+        "input": "review it", "review_authors": ids, "review_author_models": models,
+        "cwd": project_folder()
     })))
     .expect("a review never fails for want of a second provider")
 }
@@ -869,7 +878,7 @@ fn a_reviewer_turn_never_resumes_an_authors_session_even_unnamed() {
     let out = hub
         .run_turn(spec(json!({
             "workflow_id": wf, "run_id": wf, "role": "reviewer", "task": "review",
-            "input": "review it"
+            "input": "review it", "cwd": project_folder()
         })))
         .unwrap();
     assert_eq!(out["status"], "completed", "{out}");
@@ -1533,7 +1542,8 @@ fn a_turn_that_asks_for_a_fresh_session_never_resumes_the_routes_session() {
     let wf = "wf-steps";
     let fresh = |role: &str, input: &str| {
         let mut s: tamma_providers::hub::TurnSpec = spec(json!({
-            "workflow_id": wf, "run_id": wf, "role": role, "task": "step", "input": input
+            "workflow_id": wf, "run_id": wf, "role": role, "task": "step", "input": input,
+            "cwd": project_folder()
         }));
         s.fresh_session = true;
         hub.run_turn(s).unwrap()
@@ -1554,7 +1564,7 @@ fn a_turn_that_asks_for_a_fresh_session_never_resumes_the_routes_session() {
     // The implementer's report follow-up names the session it made and resumes it.
     let mut follow_up: tamma_providers::hub::TurnSpec = spec(json!({
         "workflow_id": wf, "run_id": wf, "role": "implementer", "task": "report",
-        "input": "report"
+        "input": "report", "cwd": project_folder()
     }));
     follow_up.required_session = Some(("claude-1".into(), built_session.clone()));
     let out = hub.run_turn(follow_up).unwrap();

@@ -9426,15 +9426,16 @@ impl ProviderHub {
                 // A turn that names no folder (the Orchestrator's advisory turns: a judge, the
                 // visual check's flow planner, sizing a fix round, a settle vote, a help reply;
                 // and the Orchestrator's chat for a project that is not in Git, which names only
-                // a private temp folder) never runs in the account's profile folder. On a driver
-                // that wraps its commands in Tamma's sandbox it runs in a private folder: the
-                // temp folder it named, or else an empty one made for this attempt and removed
-                // when the attempt ends. That folder is both its folder and its scratch folder,
-                // so where a sandbox confines turns (not Windows) it is confined like any other
-                // turn, `TAMMA_SANDBOX_WRITE_ROOTS` included. A folder that cannot be made
-                // refuses the turn; a turn that then has no sandbox still refuses to start in the
-                // driver when write roots are set.
-                let folderless = cwd.is_none() && caps.supports_command_sandbox;
+                // a private temp folder) never runs in the account's profile folder, on any
+                // driver. It runs in a private folder: the temp folder it named, or else an empty
+                // one made for this attempt and removed when the attempt ends. That folder is
+                // both its folder and its scratch folder, so on a driver that wraps its commands
+                // in Tamma's sandbox, where a sandbox confines turns (not Windows), it is
+                // confined like any other turn, `TAMMA_SANDBOX_WRITE_ROOTS` included. It never
+                // resumes a native session. A folder that cannot be made refuses the turn; a
+                // turn that then has no sandbox still refuses to start in the driver when write
+                // roots are set.
+                let folderless = cwd.is_none();
                 let own_folder = if folderless && scratch_dir.is_none() {
                     match own_turn_folder(&self.own_turn_folders_root()) {
                         Some(folder) => Some(folder),
@@ -9626,8 +9627,8 @@ impl ProviderHub {
                         local_server,
                         &spec.input,
                     ),
-                    // A folderless turn runs in a new folder each attempt, and Claude Code finds a
-                    // session by its folder: it never resumes one.
+                    // A folderless turn is advisory and runs in a new folder each attempt (a
+                    // CLI finds a session by its folder): it never resumes one, on any driver.
                     native_thread_id: handoff
                         .target_native_thread_id
                         .clone()
@@ -12600,6 +12601,12 @@ pub fn sweep_own_turn_folders(state_root: &std::path::Path) -> usize {
             kept,
             "cleared the folders turns left behind when Tamma last stopped"
         );
+        // One act for the whole sweep: the folder and the counts, never the names in it.
+        tamma_core::act_own::record(tamma_core::act_own::OwnAct::state_swept(
+            &root.join(OWN_TURN_FOLDERS),
+            removed,
+            kept,
+        ));
     }
     removed
 }
@@ -12662,6 +12669,52 @@ mod own_turn_folder_tests {
         assert_eq!(sweep_own_turn_folders(&state), 0);
         // No folder at all: nothing to do.
         assert_eq!(sweep_own_turn_folders(&state.join("missing")), 0);
+    }
+
+    /// A sweep that acts is recorded as one `ACT.STATE.REMOVED` with counts only: the
+    /// folder, how many it removed and kept, never the names in it. A sweep with nothing to
+    /// do records nothing.
+    #[test]
+    fn a_sweep_is_recorded_as_one_act_with_its_counts() {
+        use tamma_core::act_events as act;
+        let _lock = tamma_core::act_own::test_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let parent =
+            tamma_core::private_dir::ensure_private_dir(&state, &[OWN_TURN_FOLDERS]).unwrap();
+        let mine = format!("{}\0", parent.to_string_lossy());
+        let (sink, seen) = tamma_core::act_own::collect_where(
+            |id| tamma_decide::matrix::effective_level(id).map(|(level, _)| level),
+            move |a| a.key.starts_with(&mine),
+        );
+        let names = [turn_name(), turn_name()];
+        for name in &names {
+            std::fs::create_dir(parent.join(name)).unwrap();
+        }
+
+        assert_eq!(sweep_own_turn_folders(&state), 2);
+        assert_eq!(sweep_own_turn_folders(&state), 0);
+        assert!(tamma_core::act_own::flush());
+        drop(sink);
+        let events = seen.lock().unwrap().clone();
+        assert_eq!(events.len(), 1, "one act per sweep that acts: {events:?}");
+        let e = &events[0];
+        assert_eq!(e.event_type, act::STATE_REMOVED);
+        let p = &e.payload;
+        assert_eq!(p["actionId"], "fs.delete");
+        assert_eq!(p["status"], "ok");
+        assert_eq!(
+            (p["removed"].as_u64(), p["kept"].as_u64()),
+            (Some(2), Some(0))
+        );
+        let shown = act::shown_path(&parent.to_string_lossy(), None);
+        assert_eq!(p["path"], shown.as_str());
+        let text = p.to_string();
+        assert!(
+            names.iter().all(|n| !text.contains(n.as_str())),
+            "no folder name is in the event: {text}"
+        );
+        assert!(act::content_keys(p).is_empty(), "{text}");
     }
 
     /// A link with a turn folder's name is removed as a link: what it points at stays.

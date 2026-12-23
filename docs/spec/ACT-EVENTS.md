@@ -405,6 +405,13 @@ Storage page is `ACT.STORAGE.CLEARED` instead. It carries `path` and `status` (`
 when the file is still there) as `ACT.STATE.WRITTEN` does, the same ids and gate fields, and
 `actionId` `fs.delete`. It is never folded.
 
+A sweep is one event, not one per entry: at startup Tamma clears the folders turns that name
+no folder were given and left behind (`crates/tamma-providers/src/hub.rs`,
+`sweep_own_turn_folders`, `<state>/turn-scratch/turn-<uuid7>`). Its `path` is that folder,
+and it adds `removed` and `kept` (entries still there after the sweep); `status` is `ok` when
+none was kept, else `failed`. It never names what was in the folder. A sweep with nothing to
+remove records nothing.
+
 ### `ACT.WEB.REQUESTED`
 
 One per request Tamma itself sends to a web host, recorded when it is over. Today that is the
