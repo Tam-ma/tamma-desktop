@@ -432,10 +432,16 @@ fn known_escalation(ask: &Ask<'_>) -> bool {
     if !ask.shell {
         return false;
     }
-    let commands = segments(ask.input).into_iter().flat_map(|seg| match seg {
-        Segment::Runs(commands) => commands,
-        Segment::Hidden => Vec::new(),
-    });
+    // The commands as the engine's parser reads them, as [`runs_unlisted_program`] does: a
+    // quoted `(a|b)` is no command of its own, and the call's folder (`cwd`, `workdir`) is
+    // not a command at all. The text is split only where the parser cannot read it.
+    let commands = super::shell::parsed_segments(ask.input, ask.root)
+        .unwrap_or_else(|| segments(ask.input))
+        .into_iter()
+        .flat_map(|seg| match seg {
+            Segment::Runs(commands) => commands,
+            Segment::Hidden => Vec::new(),
+        });
     let backquoted = super::shell::backquoted(ask.input);
     commands
         .collect::<std::collections::BTreeSet<_>>()
