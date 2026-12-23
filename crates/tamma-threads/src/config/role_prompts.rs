@@ -14,7 +14,7 @@
 //!    downloaded (go online once), this app refused some of its prompt entries (an update may
 //!    be needed), some of its files are still downloading, or the store has no such prompt.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -83,6 +83,11 @@ pub fn wire_role(role: &str) -> Option<&'static str> {
         .filter(|to| KNOWN_WIRE_ROLES.contains(to))
 }
 
+/// The store index's key of a role+action prompt (`<role>/<action>`).
+fn key_of(role: &str, action: &str) -> String {
+    format!("{role}/{action}")
+}
+
 /// The `prompts` key of a role+action entry.
 pub fn key(role: &str, action: &str) -> String {
     format!("roles/{role}/{action}")
@@ -134,16 +139,36 @@ pub struct Layers {
 }
 
 /// What the R2 store's signed index gave this app, beside the prompts in [`Layers::builtin`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Keys are the index's, `<wire role>/<action>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoreStatus {
     /// A signed index is here.
     pub downloaded: bool,
     /// How many prompt entries the index lists.
     pub listed: usize,
-    /// How many of them this app refused.
-    pub refused: usize,
-    /// How many of them are listed but their files are not downloaded yet.
-    pub downloading: usize,
+    /// The entries this app refused.
+    pub refused: BTreeSet<String>,
+    /// The entries whose files are not downloaded yet.
+    pub downloading: BTreeSet<String>,
+}
+
+/// Why a stage uses its role's `_system` prompt for an action the store does list: its entry was
+/// refused, or its file has not downloaded yet. The work goes on; the person is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackReason {
+    Refused,
+    Downloading,
+}
+
+impl FallbackReason {
+    /// The code a log line and Settings carry.
+    pub fn code(self) -> &'static str {
+        match self {
+            FallbackReason::Refused => "refused",
+            FallbackReason::Downloading => "downloading",
+        }
+    }
 }
 
 /// Why no layer answered, as the person is told it.
@@ -221,24 +246,41 @@ impl Layers {
         self
     }
 
-    /// Why the store layer may lack a prompt. Refused entries come first: they are why a store
-    /// that downloaded has nothing to answer with, and "go online" would send the person the
-    /// wrong way.
-    pub fn store_state(&self) -> StoreState {
-        let s = self.store;
-        if s.refused > 0 {
+    /// Why the store layer lacks the prompt of `wire` role (`None`: no such role) and `action`.
+    /// Only an entry this lookup needs, the action's or the role's `_system`, being refused or
+    /// still downloading is reported: an unrelated one would send the person the wrong way.
+    pub fn store_state(&self, wire: Option<&str>, action: &str) -> StoreState {
+        let s = &self.store;
+        if !s.downloaded {
+            return StoreState::NotDownloaded;
+        }
+        let Some(wire) = wire else {
+            return StoreState::Loaded;
+        };
+        let needed = [key_of(wire, action), key_of(wire, SYSTEM_ACTION)];
+        if needed.iter().any(|k| s.refused.contains(k)) {
             StoreState::Refused {
-                refused: s.refused,
+                refused: s.refused.len(),
                 listed: s.listed,
             }
-        } else if !s.downloaded && self.builtin.is_empty() {
-            StoreState::NotDownloaded
-        } else if s.downloading > 0 {
+        } else if needed.iter().any(|k| s.downloading.contains(k)) {
             StoreState::Downloading {
-                missing: s.downloading,
+                missing: s.downloading.len(),
             }
         } else {
             StoreState::Loaded
+        }
+    }
+
+    /// Why the store lacks `wire`/`action` although its index lists it, if it does.
+    pub fn store_gap(&self, wire: &str, action: &str) -> Option<FallbackReason> {
+        let k = key_of(wire, action);
+        if self.store.refused.contains(&k) {
+            Some(FallbackReason::Refused)
+        } else if self.store.downloading.contains(&k) {
+            Some(FallbackReason::Downloading)
+        } else {
+            None
         }
     }
 
@@ -320,6 +362,10 @@ pub struct RolePrompt {
     pub source: Source,
     /// The role's `_system` prompt answered because no layer has the action.
     pub system_fallback: bool,
+    /// With `system_fallback`: the store's index lists the action, and this is why its own
+    /// prompt is not here. Logged and shown in Settings, never quiet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<FallbackReason>,
     /// The full stored text, front matter included.
     pub raw: String,
     pub front_matter: FrontMatter,
@@ -392,11 +438,10 @@ impl std::error::Error for PromptError {}
 
 /// Resolves a role+action prompt through the Tamma-owned layers. `role` may be a Desktop role.
 pub fn resolve(l: &Layers, role: &str, action: &str) -> Result<RolePrompt, PromptError> {
-    let store = l.store_state();
     let not_found = || PromptError::NotFound {
         role: role.to_owned(),
         action: action.to_owned(),
-        store,
+        store: l.store_state(wire_role(role), action),
     };
     let wire = wire_role(role).ok_or_else(not_found)?;
     if !valid_name(action) {
@@ -413,12 +458,14 @@ pub fn resolve(l: &Layers, role: &str, action: &str) -> Result<RolePrompt, Promp
         }
     };
     let (front_matter, _) = split_front_matter(&raw);
+    let fallback = system_fallback.then(|| l.store_gap(wire, action)).flatten();
     Ok(RolePrompt {
         role: wire.to_owned(),
         action: action.to_owned(),
         key: k,
         source,
         system_fallback,
+        fallback,
         digest: super::sha256_hex(raw.as_bytes()),
         raw,
         front_matter,
@@ -483,25 +530,36 @@ pub fn render(l: &Layers, role: &str, action: &str) -> Result<String, PromptErro
     })
 }
 
-/// One resolved entry for Settings → Automation → Prompts.
+/// One resolved entry for Settings → Automation → Prompts. An action that answers with its
+/// role's `_system` prompt is listed only when the store's index lists the action: then it says
+/// so (`fallback`), keyed by the action, so the person can see why and give it their own edit.
 pub fn entry(l: &Layers, role: &str, action: &str) -> Option<Value> {
     let p = resolve(l, role, action).ok()?;
-    if p.system_fallback {
-        return None;
-    }
-    Some(json!({
+    let (key, builtin_body) = match (p.system_fallback, p.fallback) {
+        (false, _) => (
+            p.key.clone(),
+            l.builtin.get(&p.key).cloned().unwrap_or_default(),
+        ),
+        (true, Some(_)) => (key(&p.role, &p.action), String::new()),
+        (true, None) => return None,
+    };
+    let mut entry = json!({
         "role": p.role,
         "action": p.action,
-        "key": p.key,
+        "key": key,
         "source": p.source,
         "front_matter": p.front_matter,
         "body": p.raw,
         "digest": p.digest,
-        "builtin_body": l.builtin.get(&p.key).cloned().unwrap_or_default(),
-        "user_override": l.user.contains_key(&p.key),
-        "project_override": l.project.contains_key(&p.key),
+        "builtin_body": builtin_body,
+        "user_override": l.user.contains_key(&key),
+        "project_override": l.project.contains_key(&key),
         "stages": stages_of(&p.role, &p.action),
-    }))
+    });
+    if let Some(reason) = p.fallback {
+        entry["fallback"] = json!(reason);
+    }
+    Some(entry)
 }
 
 /// Every role+action currently present in the R2 prompt store or local override layers, resolved.
@@ -515,6 +573,16 @@ pub fn list(l: &Layers) -> Vec<Value> {
     {
         keys.insert(k.as_str());
     }
+    // The store's index lists these too, though this app has no usable text for them.
+    let gaps: std::collections::BTreeSet<String> = l
+        .store
+        .refused
+        .iter()
+        .chain(&l.store.downloading)
+        .filter_map(|k| k.split_once('/'))
+        .map(|(role, action)| key(role, action))
+        .collect();
+    keys.extend(gaps.iter().map(String::as_str));
     keys.into_iter()
         .filter_map(parse_key)
         .filter_map(|(role, action)| entry(l, role, action))

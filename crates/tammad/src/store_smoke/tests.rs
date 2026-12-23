@@ -60,8 +60,9 @@ fn a_store_whose_every_prompt_is_taken_and_matches_its_sha256_passes() {
 fn a_store_whose_prompts_were_refused_fails_and_names_each_one() {
     let mut chosen = store_of(&[]);
     chosen.prompts.listed = 2;
-    chosen.prompts.refused = 2;
-    chosen.refused_prompts = ["architect/_system", "architect/plan-system-design"]
+    let keys = ["architect/_system", "architect/plan-system-design"];
+    chosen.prompts.refused = keys.map(str::to_owned).into();
+    chosen.refused_prompts = keys
         .map(|key| RefusedPrompt {
             key: key.into(),
             reason: PromptRefusal::Path,

@@ -209,13 +209,27 @@ impl Publisher {
         };
         let payload = json!({"schema": "tamma.flow-index.v1", "target": "desktop",
             "channel": "production", "seq": seq, "commit": "0", "flows": flows});
-        let payload = serde_json::to_vec(&payload).unwrap();
+        (self.sign(&payload), files)
+    }
+
+    /// An index of no flows and `prompts`, as the index lists them.
+    fn publish_prompts(&self, seq: u64, prompts: Value) -> Vec<u8> {
+        self.sign(
+            &json!({"schema": "tamma.flow-index.v1", "target": "desktop",
+            "channel": "production", "seq": seq, "commit": "0", "flows": {},
+            "prompts": prompts}),
+        )
+    }
+
+    /// The signed envelope of `payload`.
+    fn sign(&self, payload: &Value) -> Vec<u8> {
+        let payload = serde_json::to_vec(payload).unwrap();
         let covered = [b"tamma-flow-index.v1\n".as_slice(), &payload].concat();
         let sig = URL_SAFE_NO_PAD.encode(self.key.sign(&covered).to_bytes());
         let index = json!({"schema": "tamma.signed-flow-index.v1",
             "payload": URL_SAFE_NO_PAD.encode(&payload),
             "signatures": [{"key_id": "test-a", "sig": sig}]});
-        (serde_json::to_vec(&index).unwrap(), files)
+        serde_json::to_vec(&index).unwrap()
     }
 }
 
@@ -459,6 +473,78 @@ async fn a_flow_that_is_off_is_logged_once() {
     let flows = open().await.unwrap();
     assert!(flows.check().await);
     assert_eq!(count(&flows), (0, 0));
+}
+
+/// The 0.1.70 failure through the daemon's own check: a prompt in the hashed path form the live
+/// store uses is downloaded from that path and given to the workflows; one the reader refuses is
+/// never asked for, and its refusal is logged once however many checks see it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hashed_prompt_is_fetched_and_a_refused_one_is_logged_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, p) = (Server::start(), Publisher::new());
+    let text = b"---\nversion: 1\n---\nPlan the work.\n";
+    let path = format!("prompts/architect/plan-work/{}.md", sha(text));
+    let refused_path = format!("prompts/developer/implement/{}.md", sha(b"other"));
+    let index = p.publish_prompts(
+        1,
+        json!({
+            "architect/plan-work": {"path": path, "sha256": sha(text), "size": text.len(),
+                                    "version": 1},
+            "developer/implement": {"path": refused_path, "sha256": sha(text),
+                                    "size": text.len(), "version": 1},
+        }),
+    );
+    server.put("index.json", 200, None, &index);
+    server.put(&path, 200, None, text);
+    server.put(&refused_path, 200, None, text);
+    let wf = workflows(dir.path());
+    let config = p.config(&server.address);
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let flows = flows.await.unwrap();
+
+    assert!(flows.check().await);
+    let asked = server.asked();
+    assert!(asked.contains(&format!("/production/{path}")), "{asked:?}");
+    assert!(!asked.iter().any(|a| a.contains("developer")), "{asked:?}");
+    let loaded = wf.store_prompts();
+    assert_eq!(
+        loaded.prompts["architect/plan-work"].raw.as_bytes(),
+        text.as_slice()
+    );
+    assert_eq!(loaded.listed, 2);
+    assert_eq!(
+        loaded.refused,
+        std::collections::BTreeSet::from(["developer/implement".to_owned()])
+    );
+    // Saved where the index names it, one folder per part on every OS (the path is joined with
+    // `/`, which Windows takes as a separator too).
+    let saved = std::fs::read_dir(dir.path().join("flows")).unwrap();
+    let saved: Vec<_> = saved.flatten().map(|e| e.path()).collect();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let file = saved[0]
+        .join("prompts")
+        .join("architect")
+        .join("plan-work")
+        .join(format!("{}.md", sha(text)));
+    assert_eq!(std::fs::read(&file).unwrap(), text, "{}", file.display());
+
+    // The check logged the refusal: nothing is left to log, after a second check too. As in
+    // `a_flow_that_is_off_is_logged_once`, the log itself is not read (tests in other threads
+    // can switch a log line off).
+    let chosen = flows.with_store(|s| s.choose()).await;
+    assert_eq!(chosen.refused_prompts.len(), 1);
+    assert!(flows.prompts_not_logged(&chosen).is_empty());
+    assert!(flows.check().await);
+    assert!(flows.prompts_not_logged(&chosen).is_empty());
+    // A restart logs it again, once: opening gives the workflows the saved set, and logs it.
+    let again = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let again = again.await.unwrap();
+    let key = (
+        "prompt developer/implement".to_owned(),
+        "path_not_for_key_and_sha256".to_owned(),
+    );
+    assert!(lock(&again.logged).contains(&key));
+    assert!(again.prompts_not_logged(&chosen).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

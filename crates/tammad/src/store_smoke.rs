@@ -186,14 +186,14 @@ pub fn judge_store(chosen: &Chosen) -> Vec<Failure> {
             "the index lists no prompt",
         ));
     }
-    if p.prompts.len() + p.refused != p.listed {
+    if p.prompts.len() + p.refused.len() != p.listed {
         out.push(Failure::new(
             "prompts.not_loaded",
             format!(
                 "{} of {} listed prompts loaded ({} refused, {} downloading)",
                 p.prompts.len(),
                 p.listed,
-                p.refused,
+                p.refused.len(),
                 p.downloading.len()
             ),
         ));
@@ -236,8 +236,8 @@ pub fn expected_role_prompt(
         prompt_layers::StoreStatus {
             downloaded: true,
             listed: chosen.prompts.listed,
-            refused: chosen.prompts.refused,
-            downloading: chosen.prompts.downloading.len(),
+            refused: chosen.prompts.refused.clone(),
+            downloading: chosen.prompts.downloading.clone(),
         },
     );
     let rendered = prompt_layers::render(&layers, stage.role, stage.action)
