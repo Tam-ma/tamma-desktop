@@ -1,0 +1,27 @@
+---
+schema: 1
+kind: pr
+pr: 1113
+title: A choice Tamma makes is its assumption, never the person's answer
+date: 2026-12-23
+session: f9fb8162-7b25-4811-af43-105b404cad23
+agent: claude-code
+---
+
+## What happened
+Benchmark run s1 (0.1.71): the person said "No preference; use your judgment" to four requirements questions. The Orchestrator then answered the held approval with `choice:"change"` and a note of its own about midnight bookings. `requirements.changes` kept that note as a bare string, `asked_sources` turned it into `SourceKind::Answer` (ASK-25..39, "your answer"), and the writer was told "The person asked for this change". AC-8 cited ASK-27, and a test failed on behaviour nobody asked for. The author was in `answeredBy` on the event but was lost before the ledger and the prompts were built.
+
+Now every round and change keeps its author. Tamma's text becomes `SourceKind::Assumption` items, which are never live asks. The prompts say "Tamma assumed …". `workflow.answer` and the writer take a structured `assumptions` contract. Orchestrator `answers` without the person's words are refused. A kept assumption with `keeps_existing` false or unknown keeps the approval with the person on every path. RequirementsCard lists Tamma's assumptions apart from the person's answers.
+
+## What we learned
+- Attribution has to be stored with the text. An `answeredBy` on the event does not reach the ledger, the brief or the writer prompt, which each rebuilt "the person's words" from bare strings.
+- Every approval path (held wait, Orchestrator approve, the dial's auto-approve) already goes through `approval_on_assumptions`. Putting the floor there covered all three without touching each path.
+- `criteria_asks` reads `[asks …]` with `rsplit_once` and trims trailing `]`, so a new tag must go before `[asks …]`, never after.
+- 0.1.70 reads the writer's assumptions as a string or `x["description"]`. Keeping `description` accepted lets the stored flows send one shape to both engines.
+
+## Keep doing
+- Decide attribution in the app from what it recorded (card, verified person message). Never take a step's own label for its text.
+
+## Open
+- ENGINE_API_VERSION is still 3. The contract adds a step-result shape and a `workflow.answer` field, so the supervisor decides the bump.
+- The flows thread is to confirm the criterion source key (`source` for now, `CRITERION_SOURCE_KEY`).
