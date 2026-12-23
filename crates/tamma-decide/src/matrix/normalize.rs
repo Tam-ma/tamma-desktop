@@ -4951,9 +4951,12 @@ impl State {
         }
         let scratch = self.scratch.as_deref().map(Path::new);
         SCRIPT_TRIALS.with(|t| t.set(trials + 1));
+        // A body with no command in it is not read as one that does nothing: a script that
+        // stands for nothing is not the run's own work (`node_modules/.bin/x` that is only a
+        // `#!` line), and stays a path the rules cannot read.
         let read = matches!(
             split_from(&body, scratch, Some(Path::new(cwd)), None, &self.env),
-            Split::Parts(_)
+            Split::Parts(flat) if !flat.parts.is_empty()
         );
         SCRIPT_TRIALS.with(|t| t.set(trials));
         read.then_some(body)
