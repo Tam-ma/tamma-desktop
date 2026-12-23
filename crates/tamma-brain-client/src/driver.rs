@@ -3312,8 +3312,8 @@ impl RemoteRunDriver {
                 || matches!(e, BrainClientError::Transport(_))
                 || matches!(e.http_status(), Some(429 | 500..=599))
         };
-        let listed = self.cancellable(self.brain.active_runs(&ActiveRunsRequest::default()));
-        match listed.await {
+        let all = ActiveRunsRequest::default();
+        match self.cancellable(self.brain.active_runs(&all)).await {
             Ok(list) => {
                 let waits = list.runs.iter().any(|r| {
                     r.run_id == run_id && r.wait.as_ref().is_some_and(|w| w.wait_id == wait_id)
@@ -3339,11 +3339,17 @@ impl RemoteRunDriver {
             client_request_id: None,
         };
         match self.cancellable(self.brain.respond(&req)).await {
-            Ok(resp) => Some(match &resp.decision {
-                Decision::AwaitHuman(w) if w.wait_id == wait_id => CellWait::Open,
-                // The run went on past it: the driver goes on with what the cell gave.
-                _ => CellWait::Moved(resp),
-            }),
+            Ok(resp) => {
+                let waits =
+                    matches!(&resp.decision, Decision::AwaitHuman(w) if w.wait_id == wait_id);
+                // Not waiting on it: the run went on past it, and the driver goes on with what
+                // the cell gave.
+                Some(if waits {
+                    CellWait::Open
+                } else {
+                    CellWait::Moved(resp)
+                })
+            }
             Err(e) if later(&e) => None,
             Err(_) => Some(CellWait::CannotTell),
         }

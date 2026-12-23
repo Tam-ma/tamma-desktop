@@ -1843,7 +1843,7 @@ impl BrainService {
                 token,
                 decision,
                 listed,
-            }) => (client, token, *decision, listed),
+            }) => (*client, token, *decision, listed),
             Ok(Pick::Not) => {
                 release();
                 return Ok(ResumeOutcome::NotResumable);
@@ -1990,8 +1990,8 @@ impl BrainService {
             return Ok(Pick::Later);
         }
         let client = self.client()?;
-        let go = |token, decision, listed| Pick::Go {
-            client: client.clone(),
+        let go = |token: String, decision: Decision, listed: bool| Pick::Go {
+            client: Box::new(client.clone()),
             token,
             decision: Box::new(decision),
             listed,
@@ -2063,7 +2063,7 @@ impl BrainService {
         };
         match client.respond(&req).await {
             Ok(resp) => Ok(Pick::Go {
-                client: client.clone(),
+                client: Box::new(client.clone()),
                 token: resp.run_token,
                 decision: Box::new(resp.decision),
                 listed: false,
@@ -2584,7 +2584,7 @@ enum Pick {
     /// Go on: the client that asked, the token, the decision, and whether the decision was
     /// rebuilt from the open list.
     Go {
-        client: RemoteWorkflowBrain,
+        client: Box<RemoteWorkflowBrain>,
         token: String,
         decision: Box<Decision>,
         listed: bool,
