@@ -3081,3 +3081,219 @@ async fn a_target_list_that_changes_between_answers_stops_the_stage() {
         "only the first answer's child started; none for `gamma`"
     );
 }
+
+/// `made-up-parent` lists in `gather`, starts one child per entry in `parts`, lists in
+/// `gather` again (a revision), then starts one child per entry in `more`; both stages read
+/// `gather`'s list.
+fn install_sibling_for_each_stages(mock: &MockBrain) {
+    let child = tamma_brain_client::mock::MockChildFlow {
+        workflow_id: "made-up-part".into(),
+        inputs: None,
+        reads_stages: Vec::new(),
+        escalates: false,
+        steps: vec![made_up_step(1, "look")],
+    };
+    mock.set_playbook_directives(
+        "made-up-parent",
+        vec![
+            made_up_step(1, "gather"),
+            made_up_step(2, "parts"),
+            made_up_step(3, "gather"),
+            made_up_step(4, "more"),
+        ],
+    );
+    for stage in ["parts", "more"] {
+        mock.set_flow_children(
+            "made-up-parent",
+            stage,
+            tamma_brain_client::mock::MockSubFlowStage {
+                children: vec![child.clone(), child.clone()],
+                continue_on_error: false,
+                for_each: Some(tamma_brain_client::protocol::ForEachSpec {
+                    from_stage: "gather".into(),
+                    max: 10,
+                    mode: tamma_brain_client::protocol::ForEachMode::Parallel,
+                    on_error: tamma_brain_client::protocol::ForEachOnError::Stop,
+                }),
+            },
+        );
+    }
+}
+
+/// Runs [`install_sibling_for_each_stages`] with `lists` handed out in turn; the run, and the
+/// entries its children were linked with.
+async fn run_sibling_stages(lists: Vec<Vec<String>>) -> (serde_json::Value, Vec<String>) {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    install_sibling_for_each_stages(&mock);
+    let dir = tempfile::tempdir().unwrap();
+    let exec = Arc::new(ForEachChildren {
+        lists: Mutex::new(lists.into()),
+        ..Default::default()
+    });
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    svc.set_executor(exec.clone());
+    let v = svc
+        .run_start(start_params("made-up-parent", true))
+        .await
+        .unwrap();
+    let items = exec.items.lock().unwrap().clone();
+    (v, items)
+}
+
+fn entries(list: &[&str]) -> Vec<String> {
+    list.iter().map(|e| (*e).to_owned()).collect()
+}
+
+#[tokio::test]
+async fn a_later_stage_over_a_list_that_changed_since_a_sibling_read_it_stops() {
+    let (v, items) = run_sibling_stages(vec![
+        entries(&["alpha", "beta"]),
+        entries(&["alpha", "gamma"]),
+    ])
+    .await;
+    assert_ne!(v["status"], "completed", "{v}");
+    assert_eq!(v["last_error_code"], "for_each.target_missing", "{v}");
+    assert_eq!(items, ["alpha", "beta"], "no child of `more` started");
+}
+
+#[tokio::test]
+async fn sibling_stages_over_the_same_list_both_run() {
+    let (v, items) = run_sibling_stages(vec![entries(&["alpha", "beta"])]).await;
+    assert_eq!(v["status"], "completed", "{v}");
+    assert_eq!(items, ["alpha", "beta", "alpha", "beta"]);
+}
+
+/// What a child's step does in [`Unlinks`].
+#[derive(Default, Clone, Copy)]
+enum ChildStep {
+    #[default]
+    Done,
+    NoWorkspace,
+    Cancel,
+    Stop,
+}
+
+/// Records which children the driver links and unlinks; a child's step does `step`, and an
+/// unlink fails when `unlink_fails`.
+#[derive(Default)]
+struct Unlinks {
+    inner: Recorder,
+    step: ChildStep,
+    unlink_fails: bool,
+    linked: Mutex<Vec<String>>,
+    unlinked: Mutex<Vec<String>>,
+}
+
+impl ExactCallExecutor for Unlinks {
+    fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+        if ctx.depth == 0 {
+            return self.inner.execute(ctx, call);
+        }
+        match self.step {
+            ChildStep::Done => self.inner.execute(ctx, call),
+            ChildStep::NoWorkspace => CallOutcome::failed("provider_turn.no_workspace"),
+            ChildStep::Cancel => {
+                ctx.cancel.cancel();
+                CallOutcome::failed("cancelled")
+            }
+            ChildStep::Stop => CallOutcome::failed(tamma_brain_client::STOPPING),
+        }
+    }
+
+    fn link_child_reads(
+        &self,
+        _parent_run_id: &str,
+        child_run_id: &str,
+        _stages: &[String],
+        _item: Option<&tamma_brain_client::ChildItem>,
+    ) -> tamma_brain_client::BrainResult<()> {
+        self.linked.lock().unwrap().push(child_run_id.into());
+        Ok(())
+    }
+
+    fn unlink_child(&self, child_run_id: &str) -> tamma_brain_client::BrainResult<()> {
+        self.unlinked.lock().unwrap().push(child_run_id.into());
+        if self.unlink_fails {
+            return Err(BrainClientError::Local("made-up unlink failure".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Runs a caller whose child reads its `gather` (so the driver links it) with `exec`; the
+/// caller's and the child's rows.
+async fn run_linked_child(exec: Arc<Unlinks>) -> (serde_json::Value, serde_json::Value) {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    install_reading_child(&mock, "made-up-parent");
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    svc.set_executor(exec.clone());
+    let _ = svc.run_start(start_params("made-up-parent", true)).await;
+    let runs = svc.run_list(RunListParams::default()).unwrap();
+    let row = |depth: u8| {
+        runs["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["depth"] == depth)
+            .unwrap_or_else(|| panic!("a row at depth {depth}: {runs}"))
+            .clone()
+    };
+    let rows = (row(0), row(1));
+    let linked = exec.linked.lock().unwrap().clone();
+    assert_eq!(linked.len(), 1, "{linked:?}");
+    assert_eq!(
+        *exec.unlinked.lock().unwrap(),
+        linked,
+        "the child it linked is unlinked"
+    );
+    rows
+}
+
+#[tokio::test]
+async fn a_child_that_failed_is_unlinked() {
+    let (parent, _) = run_linked_child(Arc::new(Unlinks {
+        step: ChildStep::NoWorkspace,
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(parent["last_error_code"], "BRAIN.NO_WORKSPACE", "{parent}");
+}
+
+#[tokio::test]
+async fn a_cancelled_child_is_unlinked() {
+    let (parent, child) = run_linked_child(Arc::new(Unlinks {
+        step: ChildStep::Cancel,
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(parent["status"], "cancelled", "{parent}");
+    assert_ne!(child["status"], "completed", "{child}");
+}
+
+/// A run stopped in its children goes on in a fresh run, never this one: its child's link
+/// goes too.
+#[tokio::test]
+async fn a_child_stopped_by_tamma_stopping_is_unlinked() {
+    let (parent, child) = run_linked_child(Arc::new(Unlinks {
+        step: ChildStep::Stop,
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(parent["status"], "interrupted", "{parent}");
+    assert_ne!(child["status"], "completed", "{child}");
+}
+
+#[tokio::test]
+async fn a_failed_unlink_fails_a_stage_whose_children_completed() {
+    let (parent, child) = run_linked_child(Arc::new(Unlinks {
+        unlink_fails: true,
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(child["status"], "completed", "{child}");
+    assert_eq!(parent["status"], "failed", "{parent}");
+    assert_eq!(parent["last_error_code"], "BRAIN.LOCAL_STATE", "{parent}");
+}

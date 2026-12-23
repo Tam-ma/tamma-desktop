@@ -501,8 +501,8 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
     }
 
     /// Drops what [`Self::link_child_reads`] recorded for the child run `child_run_id` once its
-    /// caller's stage is done with it: it ended, or the stage stopped before or after it ran.
-    /// A child stopped by Tamma stopping keeps it.
+    /// caller's stage is done with it: it ended, or the stage stopped before or after it ran,
+    /// Tamma stopping included (a stopped child run is never picked up again).
     fn unlink_child(&self, _child_run_id: &str) -> BrainResult<()> {
         Ok(())
     }
@@ -773,6 +773,29 @@ fn child_item(list: &[String], target: Option<&str>) -> BrainResult<ChildItem> {
         id: id.to_owned(),
         text: text.clone(),
     })
+}
+
+/// The entries of `list` the children of one answer are for, by their target ids, in spawn
+/// order. A target the list does not hold, or one named twice, stops the stage before any
+/// child starts (`for_each.target_missing`).
+fn child_items<'a>(
+    list: &[String],
+    targets: impl IntoIterator<Item = Option<&'a str>>,
+) -> BrainResult<Vec<ChildItem>> {
+    let mut seen = std::collections::BTreeSet::new();
+    targets
+        .into_iter()
+        .map(|target| {
+            let item = child_item(list, target)?;
+            if !seen.insert(item.index) {
+                return Err(BrainClientError::TargetMissing(format!(
+                    "{:?}: named twice in one answer",
+                    item.id
+                )));
+            }
+            Ok(item)
+        })
+        .collect()
 }
 
 fn hash_target_list(targets: &[String]) -> String {
@@ -1806,11 +1829,7 @@ impl RemoteRunDriver {
             Some(spec) => {
                 let list =
                     self.child_target_list(parent_id, &spawn.stage_id, spec, for_each_history)?;
-                let items = spawn
-                    .children
-                    .iter()
-                    .map(|c| child_item(&list, c.target.as_deref()))
-                    .collect::<BrainResult<Vec<_>>>()?;
+                let items = child_items(&list, spawn.children.iter().map(|c| c.target.as_deref()))?;
                 let targets = ChildTargets {
                     total: list.len(),
                     indexes: items.iter().map(|i| i.index).collect(),
@@ -1819,7 +1838,9 @@ impl RemoteRunDriver {
             }
         };
         // Every child linked here is unlinked when the stage is done with it, however it ends,
-        // so a work run never fills its link table; one stopped by Tamma stopping keeps it.
+        // so a work run never fills its link table. One stopped by Tamma stopping too: a run
+        // stopped in its children is never picked up again (it goes on in a fresh run), nor is
+        // a child run.
         let mut linked: Vec<String> = Vec::new();
         let result: BrainResult<StepReceipt> = async {
             let parent_inputs = self.inputs_for(parent_id);
@@ -2005,9 +2026,6 @@ impl RemoteRunDriver {
             })
         }
         .await;
-        if matches!(result, Err(BrainClientError::Stopping)) {
-            return result;
-        }
         let unlinked = linked
             .iter()
             .try_for_each(|child| self.exec.unlink_child(child));
@@ -2016,10 +2034,10 @@ impl RemoteRunDriver {
 
     /// The caller's target list of the `for_each` stage `stage_id`, read from the stage that
     /// made it: `spec.from_stage`, or, when that is an earlier `for_each` stage, the listing
-    /// stage it read. `stage_id` is then indexed as such a stage too, for a later one that
-    /// names it, and for its own later answers. A list with no complete output, or one that
-    /// is no longer the list an earlier stage or answer read, stops the stage
-    /// (`for_each.target_missing`).
+    /// stage it read. The list is recorded under that listing stage, and `stage_id` is
+    /// indexed as a `for_each` stage of it, for a later one that names it. A list with no
+    /// complete output, or one that is no longer the list an earlier stage or answer read
+    /// from it, stops the stage (`for_each.target_missing`).
     fn child_target_list(
         &self,
         parent_id: &str,
@@ -2043,33 +2061,27 @@ impl RemoteRunDriver {
             )));
         };
         let digest = hash_target_list(&targets);
-        let read_before = [prior.as_ref(), for_each_history.get(stage_id)];
-        if read_before
-            .into_iter()
-            .flatten()
-            .any(|h| h.original_count != targets.len() || h.targets_digest != digest)
-        {
+        if prior.is_some_and(|h| h.original_count != targets.len() || h.targets_digest != digest) {
             return Err(missing(format!(
                 "the target list of {listing:?} changed since an earlier stage or answer read it"
             )));
         }
+        let listed = for_each_history
+            .entry(listing.clone())
+            .or_insert_with(|| ForEachStageHistory {
+                original_count: targets.len(),
+                targets_digest: digest,
+                source_listing_stage: listing.clone(),
+                is_for_each_stage_alias: false,
+                prior_outcomes_by_index: vec![Vec::new(); targets.len()],
+            })
+            .clone();
         if stage_id != listing {
-            let alias = for_each_history
-                .get(&listing)
-                .cloned()
-                .or(prior)
-                .unwrap_or_else(|| ForEachStageHistory {
-                    original_count: targets.len(),
-                    targets_digest: hash_target_list(&targets),
-                    source_listing_stage: listing.clone(),
-                    is_for_each_stage_alias: true,
-                    prior_outcomes_by_index: vec![Vec::new(); targets.len()],
-                });
             for_each_history.insert(
                 stage_id.to_owned(),
                 ForEachStageHistory {
                     is_for_each_stage_alias: true,
-                    ..alias
+                    ..listed
                 },
             );
         }
@@ -3360,6 +3372,30 @@ mod tests {
                 "{target:?}: {e}"
             );
         }
+    }
+
+    #[test]
+    fn one_answer_never_starts_two_children_for_the_same_target() {
+        let list = vec!["alpha".to_owned(), "beta".to_owned()];
+        let items = child_items(&list, [Some("target-1"), Some("target-0")]).unwrap();
+        assert_eq!(
+            items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            ["beta", "alpha"]
+        );
+        for targets in [
+            [Some("target-1"), Some("target-1")],
+            [Some("target-0"), Some("target-00")],
+        ] {
+            let e = child_items(&list, targets).unwrap_err();
+            assert_eq!(
+                e.stable_code(),
+                "for_each.target_missing",
+                "{targets:?}: {e}"
+            );
+        }
+        // A target the list does not hold stops it too.
+        let e = child_items(&list, [Some("target-0"), Some("target-2")]).unwrap_err();
+        assert_eq!(e.stable_code(), "for_each.target_missing", "{e}");
     }
 
     #[test]

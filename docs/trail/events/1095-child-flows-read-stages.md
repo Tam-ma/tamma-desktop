@@ -15,7 +15,7 @@ agent: claude-code
   - `ExactCallExecutor::link_child_reads` runs before a child's first step. By default it refuses, so an executor that keeps no outputs never starts such a child: the child row ends `failed`, `BRAIN.LOCAL_STATE`.
   - `ExactCallExecutor::keep_child_result` runs after the fan-in.
   - In `cloud_inputs`: `link_cloud_child` (a persisted `cloud.child_reads` scope) and `keep_cloud_child_result`. It keeps the result under the parent's run id and stage id (role `child_flow`): one child's latest step output, or every child of the spawn in order as `Result of child i of n`, with a missing one marking the result incomplete. Each new spawn of the stage replaces the old result. The link table refuses a new child when full (`INPUTS.CHILD_LINKS_FULL`), and never drops a link.
-  - `check_cloud_reads_stages` and `cloud_turn_inputs` also read the linked caller stages in the caller's run. Each one is named `caller:<stage>` in the input set and shown as "Output of the calling flow's stage '<stage>'".
+  - `check_cloud_reads_stages` and `cloud_turn_inputs` also read the linked caller stages in the caller's run. Each one is named `caller@<stage>` in the input set (a stage id never holds `@`, so it cannot collide with a stage of the child's own run) and shown as "Output of the calling flow's stage '<stage>'".
 - Supervisor addition: each child of a `for_each` stage gets its item.
   - `fan_out` resolves `target-N` as entry N of the caller's list. It uses the same lookup as a for_each work step: `for_each_targets` on `from_stage`. When `from_stage` is an earlier for_each stage, the lookup follows it back to the stage that made the list.
   - Every target is checked before any child starts. A missing one (out of range, or the list stage has no complete output) stops the stage with `for_each.target_missing` (`BrainClientError::TargetMissing`), and no child runs.
@@ -31,9 +31,14 @@ agent: claude-code
   - Every target is labelled `Result of child i of n (target-N)`, even when there is only one. A target with no child yet marks the result incomplete.
 - Second Fable review, fixed:
   - A for_each child's own for_each work step lost the child's item. Now it gets both sections, the child's item first, each under its own heading.
-  - Links were never removed, so after 256 children a work row refused every later child for good. `fan_out` now unlinks each child it linked when the stage is done with it, however it ends (`ExactCallExecutor::unlink_child`, `unlink_cloud_child`). A child stopped by Tamma stopping keeps its link.
+  - Links were never removed, so after 256 children a work row refused every later child for good. `fan_out` now unlinks each child it linked when the stage is done with it, however it ends (`ExactCallExecutor::unlink_child`, `unlink_cloud_child`). A child stopped by Tamma stopping is unlinked too: #1094 never picks up a child run or a run stopped at its children's fan-in (it goes on in a fresh run), so its link would only fill the table.
   - An unreadable `cloud.child_reads` or `cloud.child_results` used to read as empty and was then written over. Now it is an error (`INPUTS.CHILD_STATE_UNREADABLE`) that stops the step. Only the scope and the serde error kind are logged.
   - A child's target list is now checked against the digest an earlier stage or answer recorded (`targets_digest`), as the work step checks it. A changed list stops the stage with `for_each.target_missing`.
+- Third Fable review, fixed:
+  - The list is also recorded under its listing stage, so a sibling stage that reads the same list after a revision reran it stops with `for_each.target_missing` (the check reads only that record now; the per-stage one was redundant).
+  - Driver tests for each unlink path: a failed, a cancelled and a stopped child are unlinked, and a failed unlink fails a stage whose children completed.
+  - One answer that names a target twice is refused before any child starts (`child_items`), and the store refuses a result with a target twice.
+  - Caller stages are named `caller@<stage>` in the input set: stage ids may hold `:`, never `@`.
   - Dead arms removed: after the item check the list is not optional; a result with no children, or a target outside the list, is refused as bad input (tested).
   - The restart tests no longer race a 500 ms sleep against shutdown. The turn waits until the stop has begun.
 - Merging main brought in #1083's own child fan-in, which overlapped this one: it copied parent stages into the child run and kept a joined JSON result through `record_child_fan_in`. It was untested and dropped children that saved nothing. Its stage copies could also come back as a child's "result". One mechanism stays, this PR's. From #1083, two things are kept: the parent's fixed inputs pass to the child, and a child whose last step says `failed`/`blocked` makes the stage's receipt say so (`child_final_status`, now tested, never a person's answer).

@@ -155,10 +155,11 @@ struct Read<'a> {
 }
 
 impl Read<'_> {
-    /// The name the input set records: the caller's stages are `caller:<stage>`.
+    /// The name the input set records: the caller's stages are `caller@<stage>`. A stage id
+    /// never holds `@`, so no stage of the step's own run has that name.
     fn name(&self) -> String {
         if self.callers {
-            format!("caller:{}", self.stage)
+            format!("caller@{}", self.stage)
         } else {
             self.stage.to_owned()
         }
@@ -599,11 +600,15 @@ impl Workflows {
         if children.is_empty() {
             return Err(no_children());
         }
-        if let Some((index, ..)) = children.iter().find(|(i, ..)| *i >= total) {
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some((index, ..)) = children
+            .iter()
+            .find(|(i, ..)| *i >= total || !seen.insert(*i))
+        {
             return Err(crate::error::WorkflowError::coded(
                 tamma_core::ErrorCode::InvalidParams,
                 inputs::INVALID_READS_STAGES,
-                format!("target-{index} is not one of the {total} targets"),
+                format!("target-{index} is not one target of the {total}, or comes twice"),
             ));
         }
         let pairs: Vec<(&str, bool)> = children.iter().map(|(_, c, done)| (*c, *done)).collect();
@@ -1695,6 +1700,7 @@ mod plan_binding_tests {
             (2, &[][..]),
             (2, &[(2, "c0", true)][..]),
             (0, &[(0, "c0", true)][..]),
+            (2, &[(1, "c0", true), (1, "c1", true)][..]),
         ] {
             let err = w
                 .keep_cloud_for_each_child_result(&wf, "p", "bad", 1, total, children)
@@ -1883,6 +1889,31 @@ mod plan_binding_tests {
     }
 
     #[test]
+    fn a_callers_stage_and_a_childs_own_stage_of_the_same_name_are_told_apart() {
+        let (_dir, w, wf) = stored_workflows();
+        // The child's own stage is named `caller:gather`; its caller's stage is `gather`.
+        w.link_cloud_child(&wf, "p", "c", &["gather".into()], None)
+            .unwrap();
+        let own = vec!["caller:gather".to_owned()];
+        let step = CloudStep {
+            reads_stages: &own,
+            ..child_step("c", "look", true)
+        };
+        // Both are missing, and the step names both.
+        for err in [
+            w.check_cloud_reads_stages(&wf, &step).unwrap_err(),
+            w.cloud_turn_inputs(&wf, &step).unwrap_err(),
+        ] {
+            assert_eq!(err.stable_code(), Some(inputs::STAGE_OUTPUT_MISSING));
+            assert!(
+                err.message.contains("(caller:gather, caller@gather)"),
+                "{}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
     fn a_child_step_reads_the_callers_stages_and_stops_closed_without_them() {
         let (_dir, w, wf) = stored_workflows();
         w.keep_cloud_output(&wf, "p", "researcher", "gather", 1, "GATHERED")
@@ -1908,7 +1939,7 @@ mod plan_binding_tests {
                 .unwrap_err(),
         ] {
             assert_eq!(err.stable_code(), Some(inputs::STAGE_OUTPUT_MISSING));
-            assert!(err.message.contains("caller:never"), "{}", err.message);
+            assert!(err.message.contains("caller@never"), "{}", err.message);
         }
 
         // A cut output of the caller stops it too.

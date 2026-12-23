@@ -765,8 +765,8 @@ async fn each_for_each_child_gets_its_entry_fenced_in_every_model_step() {
         );
     }
 
-    // A child still running at a restart keeps its entry: after it, a new executor still
-    // gives the child's step its entry, kept with the child's run on this computer.
+    // A linked child's entry is kept in the local store, not in the executor: after a
+    // restart, a new executor still gives the child's step its entry.
     let running = "run-made-up-running-child";
     w.plain_executor(row.clone())
         .link_child_reads(
