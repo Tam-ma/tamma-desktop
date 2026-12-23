@@ -12,6 +12,9 @@
   import TamStamp from "../primitives/TamStamp.svelte";
   import type { SubThread } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
+  import { ui } from "../../stores/ui.svelte";
+  import { updates } from "../../stores/updates.svelte";
+  import { guidanceFor } from "../../brain/tamma-ai";
   import { dockStatusLabel, isLeadAllDone, plainDockErrorReason } from "../../workflows/completion";
   import VirtualStream from "../primitives/VirtualStream.svelte";
 
@@ -199,8 +202,12 @@
     </span>
   </div>
   {#if sub.failure}
+    {@const needsUpdate = guidanceFor(sub.failure.code) === "updateRequired"}
     <div class="px-4 py-2 text-xs" role="alert">
-      <p>{sub.failure.message}</p>
+      <p>{needsUpdate ? i18n.t("tammaAi.guide.updateRequired") : sub.failure.message}</p>
+      {#if needsUpdate}
+        <button type="button" class="btn btn-sm btn-primary mt-2" data-testid="subthread-update-button" onclick={() => { ui.showSettings("updates"); void updates.check(); }}>{i18n.t("tammaAi.guide.updateButton")}</button>
+      {/if}
       <details><summary aria-label="Details" data-testid="subthread-failure-details">Details</summary><code>{sub.failure.code}</code><pre class="whitespace-pre-wrap">{JSON.stringify(sub.failure.details, null, 2)}</pre></details>
     </div>
   {/if}

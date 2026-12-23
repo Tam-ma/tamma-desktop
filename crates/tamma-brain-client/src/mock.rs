@@ -143,6 +143,11 @@ struct RunState {
     not_delivered_reason: Option<String>,
     /// An engine 8 catalog flow run (see [`MockBrain::set_catalog_flow`]).
     catalog: Option<catalog::CatalogRun>,
+    /// Waits the test scripted (see [`MockBrain::set_playbook_waits`]): `(after stage, wait)`.
+    scripted_waits: VecDeque<(String, AwaitHumanDirective)>,
+    /// The open wait is a scripted one: `respond` takes any choice and goes on with the
+    /// playbook.
+    scripted_open: bool,
 }
 
 impl RunState {
@@ -171,6 +176,8 @@ struct State {
     playbooks: HashMap<String, VecDeque<StepDirective>>,
     /// Engine 8 catalog flows by workflow id (see [`MockBrain::set_catalog_flow`]).
     catalog_flows: HashMap<String, Vec<CatalogStage>>,
+    /// Scripted waits per playbook (see [`MockBrain::set_playbook_waits`]).
+    playbook_waits: HashMap<String, Vec<(String, AwaitHumanDirective)>>,
     routes: HashMap<String, PlaybookRoutes>,
     v1_only: bool,
     gh: GhMock,
@@ -406,6 +413,25 @@ impl MockBrain {
             client_request_id: None,
         };
         catalog::respond(&mut st, run_id, &req)
+    }
+
+    /// Script waits for a playbook: after the receipt of stage `after`, the run asks `wait`
+    /// as given (its `expires_at_ms`, `timeout`, `question_fill`, `questions_from` and
+    /// `reads_stages` untouched; `expires_at_ms: 0` never expires). `/respond` takes any choice,
+    /// or an Engine 9 `answer_not_shown` (`answered_by: auto` with a `reason_code` and no
+    /// choice), and goes on with the playbook's next step, or completes the run.
+    pub fn set_playbook_waits(&self, id: &str, waits: Vec<(&str, AwaitHumanDirective)>) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .playbook_waits
+            .insert(
+                id.into(),
+                waits
+                    .into_iter()
+                    .map(|(after, w)| (after.to_owned(), w))
+                    .collect(),
+            );
     }
 
     /// Install where a playbook's verify stages send a failure (`verify` → `repair` in
@@ -1300,6 +1326,30 @@ fn directive(
 /// then an ordinary failed delivery. Comes with the loops the round costs, as the cell counts
 /// backward jumps: one back from delivery, and one more when the target sits after its verify
 /// stage (a target off the straight path, like `repair`, does), whose pass jumps back to it.
+/// The calls of a repair step: a turn that may edit the change, then its commit.
+fn repair_calls() -> Vec<ExactCall> {
+    vec![
+        ExactCall::ProviderTurn {
+            role: Role::Repairer,
+            tier: ModelTier::Balanced,
+            allowed_tools: vec![
+                "read_file".into(),
+                "search".into(),
+                "edit_file".into(),
+                "run_tests".into(),
+            ],
+            max_turns: Some(40),
+            timeout_ms: None,
+            skill: None,
+        },
+        ExactCall::GitAction {
+            action_key: "commit".into(),
+            base_ref: None,
+            allow_detached: None,
+        },
+    ]
+}
+
 fn checks_failed_route(
     marker: &str,
     r: &RunState,
@@ -1322,8 +1372,9 @@ fn checks_failed_route(
                 .map(|(_, target)| (i, target.clone()))
         })?;
     let target_at = r.playbook.iter().position(|s| s.stage_id == target);
+    // A repair the playbook does not list edits the change, as the cell's repair does.
     let first = target_at.map_or_else(
-        || directive(marker, 0, &target, Role::Repairer, vec![]),
+        || directive(marker, 0, &target, Role::Repairer, repair_calls()),
         |i| r.playbook[i].clone(),
     );
     let loops = if target_at.is_none_or(|i| i > verify_at) {
@@ -1349,6 +1400,35 @@ fn mint(st: &mut State, run_id: &str) -> String {
     String::new()
 }
 
+/// Most `inputs` a start gives (`tamma-brain-protocol` `MAX_START_INPUTS`).
+const MAX_START_INPUTS: usize = 16;
+
+/// A start's `inputs` as the server refuses them (tamma-brain `a475184`): the field is a
+/// string-to-string map, so any other shape fails to parse (`400 bad_request`); then
+/// `inputs_ok` takes at most [`MAX_START_INPUTS`] entries, each name and value an id
+/// (`receipt_result_ok`), and refuses anything else with `400 bad_request` `invalid_inputs`.
+fn start_inputs_refused(inputs: Option<&Value>) -> Option<(u16, Value)> {
+    let inputs = match inputs {
+        None | Some(Value::Null) => return None,
+        Some(Value::Object(m)) if m.values().all(Value::is_string) => m,
+        Some(_) => return Some(err(400, ErrorCode::BadRequest, "inputs: invalid type")),
+    };
+    let id = |s: &str| {
+        let b = s.as_bytes();
+        !b.is_empty()
+            && b.len() <= 32
+            && b[0].is_ascii_lowercase()
+            && b[1..]
+                .iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+    };
+    let ok = inputs.len() <= MAX_START_INPUTS
+        && inputs
+            .iter()
+            .all(|(k, v)| id(k) && v.as_str().is_some_and(id));
+    (!ok).then(|| err(400, ErrorCode::BadRequest, "invalid_inputs"))
+}
+
 fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value) {
     // A v2 server takes `protocol_version` and `run_context` in the body; a v1-only one
     // refuses every field it does not know.
@@ -1363,6 +1443,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             "run_context",
             "capabilities",
             "follow_up_of",
+            "inputs",
         ]
     };
     if body
@@ -1370,6 +1451,9 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
         .is_some_and(|o| o.keys().any(|k| !allowed.contains(&k.as_str())))
     {
         return err(400, ErrorCode::BadRequest, "unknown field");
+    }
+    if let Some(refused) = start_inputs_refused(body.get("inputs")) {
+        return refused;
     }
     let Some(workflow) = body["workflow_id"].as_str() else {
         return err(400, ErrorCode::BadRequest, "workflow_id");
@@ -1437,6 +1521,12 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
     let mut steps = st.playbooks.get(workflow).cloned().unwrap_or_default();
     let playbook: Vec<StepDirective> = steps.iter().cloned().collect();
     let routes = st.routes.get(workflow).cloned().unwrap_or_default();
+    let scripted_waits: VecDeque<(String, AwaitHumanDirective)> = st
+        .playbook_waits
+        .get(workflow)
+        .cloned()
+        .unwrap_or_default()
+        .into();
     let first = steps.pop_front();
     let last_verify = first.as_ref().filter(|s| s.stage_id == "verify").cloned();
     let last_sync = first.as_ref().filter(|s| s.stage_id == "sync").cloned();
@@ -1466,6 +1556,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             review_after_fan_in: coding_child_with_review,
             not_delivered_reason: (workflow == "not-delivered-undo-failed.v2")
                 .then(|| "undo_failed".to_owned()),
+            scripted_waits,
             ..Default::default()
         },
     );
@@ -1589,6 +1680,23 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     if let Some(r) = st.runs.get_mut(&run_id) {
         if r.waiting.is_some() {
             return err(409, ErrorCode::Conflict, "run is waiting for an answer");
+        }
+        if r.scripted_waits
+            .front()
+            .is_some_and(|(after, _)| *after == req.stage_id)
+        {
+            if let Some((_, w)) = r.scripted_waits.pop_front() {
+                r.waiting = Some((w.wait_id.clone(), w.expires_at_ms));
+                r.scripted_open = true;
+                r.event(json!({"kind": "run.awaiting_human", "stage_id": w.stage_id,
+                               "wait_id": w.wait_id}));
+                let token = mint(st, &run_id);
+                let d = Decision::AwaitHuman(w);
+                return (
+                    200,
+                    json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+                );
+            }
         }
         if let (Some(key), Some(out)) = (&req.receipt.action_key, req.receipt.action_outcome) {
             let e = json!({"kind": "action.outcome", "stage_id": req.stage_id,
@@ -1786,46 +1894,6 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             );
         }
     }
-    let complete = |st: &mut State, run_id: &str| {
-        let token = mint(st, run_id);
-        let parent = st.runs.get(run_id).and_then(|r| r.parent.clone());
-        if let Some(r) = st.runs.get_mut(run_id) {
-            r.event(json!({"kind": "run.finished", "outcome": "succeeded"}));
-        }
-        let (outcome, reason_code) = match st
-            .runs
-            .get(run_id)
-            .and_then(|r| r.not_delivered_reason.clone())
-        {
-            Some(code) => (Some(crate::protocol::RunOutcome::NotDelivered), Some(code)),
-            None => (None, None),
-        };
-        let d = Decision::Complete(RunSummary {
-            child_deferrals: Vec::new(),
-            deferral: None,
-            run_id: run_id.to_owned(),
-            parent_run_id: parent,
-            steps_executed: 2,
-            receipt_chain_hash: "c".repeat(64),
-            outcome,
-            reason_code,
-            document: None,
-            assumed: None,
-            next_workflow_id: None,
-            stage_id: None,
-            fix: None,
-            regression_test: None,
-            coding: None,
-            next_flow: None,
-        });
-        if let Some(r) = st.runs.get_mut(run_id) {
-            r.ended = serde_json::to_value(&d).ok();
-        }
-        (
-            200,
-            json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
-        )
-    };
     if req.stage_id == "verify" && req.receipt.status == ReceiptStatus::NeedsRevision {
         if let Some(r) = st.runs.get_mut(&run_id) {
             if r.repair_loops < 1 {
@@ -1838,26 +1906,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         base_seq + 1,
                         "repair",
                         Role::Repairer,
-                        vec![
-                            ExactCall::ProviderTurn {
-                                role: Role::Repairer,
-                                tier: ModelTier::Balanced,
-                                allowed_tools: vec![
-                                    "read_file".into(),
-                                    "search".into(),
-                                    "edit_file".into(),
-                                    "run_tests".into(),
-                                ],
-                                max_turns: Some(40),
-                                timeout_ms: None,
-                                skill: None,
-                            },
-                            ExactCall::GitAction {
-                                action_key: "commit".into(),
-                                base_ref: None,
-                                allow_detached: None,
-                            },
-                        ],
+                        repair_calls(),
                     );
                     verify.step_seq = base_seq + 2;
                     r.steps.push_front(verify);
@@ -1941,7 +1990,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         if let Some(r) = st.runs.get_mut(&run_id) {
             r.phase += 1;
         }
-        return complete(st, &run_id);
+        return complete_run(st, &run_id);
     }
     let coding_child = st.runs.get(&run_id).and_then(|r| r.coding_child.clone());
     if let (0, Some(labels)) = (phase, coding_child) {
@@ -2159,16 +2208,148 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                     json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
                 );
             }
-            complete(st, &run_id)
+            complete_run(st, &run_id)
         }
         2 if st.runs.get(&run_id).is_some_and(|r| r.review_after_fan_in) => {
             if let Some(r) = st.runs.get_mut(&run_id) {
                 r.phase = 3;
             }
-            complete(st, &run_id)
+            complete_run(st, &run_id)
         }
         _ => err(409, ErrorCode::Conflict, "run already complete"),
     }
+}
+
+/// Completes a playbook run: `run.finished`, and a `complete` decision it keeps for a later
+/// cancel.
+fn complete_run(st: &mut State, run_id: &str) -> (u16, Value) {
+    let token = mint(st, run_id);
+    let parent = st.runs.get(run_id).and_then(|r| r.parent.clone());
+    if let Some(r) = st.runs.get_mut(run_id) {
+        r.event(json!({"kind": "run.finished", "outcome": "succeeded"}));
+    }
+    let (outcome, reason_code) = match st
+        .runs
+        .get(run_id)
+        .and_then(|r| r.not_delivered_reason.clone())
+    {
+        Some(code) => (Some(crate::protocol::RunOutcome::NotDelivered), Some(code)),
+        None => (None, None),
+    };
+    let d = Decision::Complete(RunSummary {
+        child_deferrals: Vec::new(),
+        deferral: None,
+        run_id: run_id.to_owned(),
+        parent_run_id: parent,
+        steps_executed: 2,
+        receipt_chain_hash: "c".repeat(64),
+        outcome,
+        reason_code,
+        document: None,
+        assumed: None,
+        next_workflow_id: None,
+        stage_id: None,
+        fix: None,
+        regression_test: None,
+        coding: None,
+        next_flow: None,
+    });
+    if let Some(r) = st.runs.get_mut(run_id) {
+        r.ended = serde_json::to_value(&d).ok();
+    }
+    (
+        200,
+        json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+    )
+}
+
+/// The reason codes a respond may send instead of a choice (tamma-brain `FillReasonCode`).
+const FILL_REASON_CODES: [&str; 3] = [
+    "fill_too_long",
+    "missing_stage_output",
+    "prompt.template_invalid",
+];
+
+/// A respond the server refuses from its body alone (tamma-brain `a475184`, `routes.rs`
+/// `respond` and `backend.rs` `respond`), in its order: a `reason_code` outside
+/// [`FILL_REASON_CODES`] (`invalid_reason_code`, at parse time) and an empty or overlong
+/// `client_request_id`, both before the token is read.
+fn respond_refused_unread(req: &RespondRequest) -> Option<(u16, Value)> {
+    if req
+        .reason_code
+        .as_deref()
+        .is_some_and(|c| !FILL_REASON_CODES.contains(&c))
+    {
+        return Some(err(400, ErrorCode::BadRequest, "invalid_reason_code"));
+    }
+    if req
+        .client_request_id
+        .as_deref()
+        .is_some_and(|c| c.is_empty() || c.len() > 128)
+    {
+        return Some(err(400, ErrorCode::BadRequest, "invalid client_request_id"));
+    }
+    None
+}
+
+/// The server's `is_valid_id`: 1 to [`limits::MAX_ID_CHARS`] of `A-Z a-z 0-9 - _ . :`.
+fn server_id_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= limits::MAX_ID_CHARS
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// The rest of the server's `backend.rs` `respond` checks, in its order, once the run's token
+/// was read: a finished run (`409 conflict`), an answer over its cap, a `reason_code` with a
+/// choice, an answer or a resume state, a resume state with a `wait_id` or a choice, or on a
+/// run that waits (`409`), an answer to a run that does not wait (`409`), and an answer
+/// without its `wait_id`, with neither or both of a choice and a `reason_code`, or whose
+/// `wait_id` or choice is not an id (`400 bad_request`). A resume of a run that does not wait
+/// is not modelled: it is refused as an answer to a run that does not wait.
+fn respond_refused_for(r: &RunState, req: &RespondRequest) -> Option<(u16, Value)> {
+    let bad = |m: &str| Some(err(400, ErrorCode::BadRequest, m));
+    let conflict = |m: &str| Some(err(409, ErrorCode::Conflict, m));
+    if r.ended.is_some() {
+        return conflict("run already finished");
+    }
+    if req
+        .answer
+        .as_deref()
+        .is_some_and(|a| a.chars().count() > limits::MAX_ANSWER_CHARS)
+    {
+        return bad("answer too long");
+    }
+    if req.reason_code.is_some()
+        && (req.choice.is_some() || req.answer.is_some() || req.resume_state.is_some())
+    {
+        return bad(
+            "reason_code is sent instead of choice, never with choice, answer or resume_state",
+        );
+    }
+    let awaiting = r.waiting.is_some();
+    if req.resume_state.is_some() {
+        if req.wait_id.is_some() || req.choice.is_some() {
+            return bad("resume_state must not be combined with wait_id or choice");
+        }
+        if awaiting {
+            return conflict("run is awaiting human response; supply wait_id and choice");
+        }
+    }
+    if !awaiting {
+        return conflict("run is not awaiting human response");
+    }
+    let required = "wait_id and choice are required when answering an active wait";
+    let Some(w) = req.wait_id.as_deref() else {
+        return bad(required);
+    };
+    if req.choice.is_some() == req.reason_code.is_some() {
+        return bad(required);
+    }
+    if !server_id_ok(w) || req.choice.as_deref().is_some_and(|c| !server_id_ok(c)) {
+        return bad("invalid wait_id or choice");
+    }
+    None
 }
 
 /// `POST /v1/workflows/respond`: answers the open wait of the run named by the token.
@@ -2177,12 +2358,8 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         Ok(r) => r,
         Err(_) => return err(400, ErrorCode::BadRequest, "respond"),
     };
-    if req
-        .answer
-        .as_deref()
-        .is_some_and(|a| a.chars().count() > limits::MAX_ANSWER_CHARS)
-    {
-        return err(400, ErrorCode::BadRequest, "answer too long");
+    if let Some(refused) = respond_refused_unread(&req) {
+        return refused;
     }
     let Some(run_id) = st
         .runs
@@ -2192,17 +2369,42 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
-    if st.runs.get(&run_id).is_some_and(|r| r.catalog.is_some()) {
-        return catalog::respond(st, &run_id, &req);
-    }
     let Some(r) = st.runs.get_mut(&run_id) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
+    if let Some(refused) = respond_refused_for(r, &req) {
+        return refused;
+    }
+    if r.catalog.is_some() {
+        return catalog::respond(st, &run_id, &req);
+    }
     let Some((wait_id, _)) = r.waiting.clone() else {
-        return err(409, ErrorCode::Conflict, "run is not waiting");
+        return err(
+            409,
+            ErrorCode::Conflict,
+            "run is not awaiting human response",
+        );
     };
+    // The cell's own check: the answer names the wait the run is on.
     if req.wait_id.as_deref() != Some(wait_id.as_str()) {
         return err(409, ErrorCode::StaleStep, "stale wait");
+    }
+    if r.scripted_open {
+        r.waiting = None;
+        r.scripted_open = false;
+        r.event(
+            json!({"kind": "run.resumed", "wait_id": wait_id, "choice": req.choice,
+                       "reason_code": req.reason_code, "answered_by": req.answered_by}),
+        );
+        let Some(step) = r.steps.pop_front() else {
+            return complete_run(st, &run_id);
+        };
+        let token = mint(st, &run_id);
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION, "run_token": token,
+                   "decision": Decision::Execute(step)}),
+        );
     }
     let choice = req.choice.clone().unwrap_or_default();
     if !matches!(choice.as_str(), "approve" | "reject") {
@@ -2243,7 +2445,8 @@ fn run_events(st: &mut State, body: &Value) -> (u16, Value) {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
     if let Some((wait_id, expires)) = r.waiting.clone() {
-        if now_ms() >= expires {
+        // `expires_at_ms: 0` is a wait with no deadline: the cell never closes it.
+        if expires > 0 && now_ms() >= expires {
             r.waiting = None;
             r.event(json!({"kind": "run.human_wait_expired", "wait_id": wait_id}));
             r.event(json!({"kind": "run.finished", "outcome": "wait_expired"}));

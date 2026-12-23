@@ -44,8 +44,12 @@ describe("Wave 14C Tamma AI normalizers", () => {
     expect(guidanceFor("ENTITLEMENT.TAMMA_AI_REQUIRED")).toBe("entitlement");
     expect(guidanceFor("WORKFLOW.VERSION_RETIRED")).toBe("retired");
     expect(guidanceFor("WORKFLOW.NOT_AVAILABLE")).toBe("notAvailable");
+    expect(guidanceFor("BRAIN.CLIENT_UPDATE_REQUIRED")).toBe("updateRequired");
+    expect(guidanceFor("TAMMA_AI.CLIENT_UPDATE_REQUIRED")).toBe("updateRequired");
+    expect(guidanceFor("PROTOCOL.UPDATE_REQUIRED")).toBe("updateRequired");
     i18n.setLocale("en");
     expect(i18n.t("tammaAi.guide.notAvailable")).toBe("This flow is not available yet.");
+    expect(i18n.t("tammaAi.guide.updateRequired")).toBe("Tamma needs an update to run this workflow. Update Tamma and try again.");
     expect(guidanceFor("CELL.UNAVAILABLE")).toBe("cell");
     expect(guidanceFor("DAEMON.RPC_ERROR")).toBeNull();
     expect(shortThumb("abcdefghijklmnop")).toBe("abcdef…mnop");
@@ -147,5 +151,29 @@ describe("Wave 14C Tamma AI panel", () => {
     await waitFor(() => expect(screen.getByTestId("tamma-ai-pill")).toHaveAttribute("data-mode", "free_basic_local"));
     expect(screen.getByTestId("tamma-ai-pill")).toHaveTextContent("This computer");
     expect(screen.getByRole("button", { name: /Tamma plans on: This computer/ })).toBeInTheDocument();
+  });
+
+  it("shows update guidance with an Update Tamma button on capability/426 refusal", async () => {
+    const { updates } = await import("../../stores/updates.svelte");
+    const { ui } = await import("../../stores/ui.svelte");
+    const checkSpy = vi.spyOn(updates, "check").mockResolvedValue();
+    const settingsSpy = vi.spyOn(ui, "showSettings");
+    render(TammaAiPanel);
+    expect(guidanceFor("client_update_required")).toBe("updateRequired");
+    expect(guidanceFor("PROTOCOL.UPDATE_REQUIRED")).toBe("updateRequired");
+    expect(guidanceFor("TAMMA_AI.CLIENT_UPDATE_REQUIRED")).toBe("updateRequired");
+    tammaAi.failure = {
+      code: "client_update_required",
+      message: "raw server message must not be shown",
+      guidance: guidanceFor("client_update_required"),
+    };
+    const banner = await screen.findByTestId("tamma-ai-guidance");
+    expect(banner).toHaveTextContent("Tamma needs an update to run this workflow. Update Tamma and try again.");
+    expect(banner).not.toHaveTextContent("raw server message");
+    const btn = screen.getByTestId("tamma-ai-update-button");
+    expect(btn).toHaveTextContent("Update Tamma");
+    await userEvent.click(btn);
+    expect(settingsSpy).toHaveBeenCalledWith("updates");
+    expect(checkSpy).toHaveBeenCalled();
   });
 });

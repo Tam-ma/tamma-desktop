@@ -45,16 +45,25 @@ pub fn approval_choices() -> [WaitChoice; 2] {
     ]
 }
 
-/// Whether a wait is the server asking the person to approve a filing: an action approval on
-/// the `file_issue` stage that offers exactly [`approval_choices`].
-pub fn is_approval_wait(w: &ReqWait) -> bool {
+/// Whether a wait is the server asking the person to approve a filing: an action approval that
+/// offers exactly [`approval_choices`] AND targets the legacy `file_issue` stage, carries
+/// `action_key == Some("file_issue")`, or belongs to a step persisted as `is_file_issue`.
+pub fn is_approval_wait_for(w: &ReqWait, step_is_file_issue: bool) -> bool {
     let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
+    let targets_file_issue =
+        w.stage_id == STAGE || w.action_key.as_deref() == Some(ACTION_KEY) || step_is_file_issue;
     w.kind == "action_approval"
-        && w.stage_id == STAGE
+        && targets_file_issue
         && ids.len() == 2
         && approval_choices()
             .iter()
             .all(|c| ids.contains(&c.id.as_str()))
+}
+
+/// Whether a wait is the server asking the person to approve a filing on the default `file_issue`
+/// stage or carrying `action_key == Some("file_issue")`.
+pub fn is_approval_wait(w: &ReqWait) -> bool {
+    is_approval_wait_for(w, false)
 }
 
 fn with_notes(status: Status, notes: &str) -> StepReceipt {
@@ -186,6 +195,12 @@ mod tests {
             STAGE,
             &["approve", "retry"]
         )));
+        // Custom tracker stage names (e.g. `file_debt`) match via `action_key == "file_issue"`
+        // or persisted `step_is_file_issue = true`.
+        let mut custom_stage = wait("action_approval", "file_debt", &["approve", "skip"]);
+        assert!(is_approval_wait_for(&custom_stage, true));
+        custom_stage.action_key = Some(ACTION_KEY.into());
+        assert!(is_approval_wait(&custom_stage));
     }
 
     #[test]

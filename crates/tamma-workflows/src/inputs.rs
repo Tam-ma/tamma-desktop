@@ -35,6 +35,27 @@ pub const INVALID_READS_STAGES: &str = "WORKFLOW.INPUT.INVALID_READS_STAGES";
 pub const WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
 /// Plain message shown when a requested workflow is held back (`WORKFLOW.NOT_AVAILABLE`).
 pub const WORKFLOW_NOT_AVAILABLE_MESSAGE: &str = "This flow is not available yet.";
+/// Stable code when a Brain cell or gateway refuses a start because this app needs updating.
+pub const CLIENT_UPDATE_REQUIRED: &str = "TAMMA_AI.CLIENT_UPDATE_REQUIRED";
+/// Stable code when the Brain gateway refuses a start with HTTP 426 (`PROTOCOL.UPDATE_REQUIRED`).
+pub const PROTOCOL_UPDATE_REQUIRED: &str = "PROTOCOL.UPDATE_REQUIRED";
+/// Plain message shown when a workflow needs a newer version of Tamma Desktop.
+pub const CLIENT_UPDATE_REQUIRED_MESSAGE: &str =
+    "Tamma needs an update to run this workflow. Update Tamma and try again.";
+
+/// Whether `code` indicates that a Brain cell or gateway refused to start because this Desktop
+/// release lacks a required capability or protocol version.
+pub fn is_update_required_code(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some(
+            "client_update_required"
+                | CLIENT_UPDATE_REQUIRED
+                | PROTOCOL_UPDATE_REQUIRED
+                | "BRAIN.CLIENT_UPDATE_REQUIRED"
+        )
+    )
+}
 /// The event that describes one turn's input set.
 pub const EVENT: &str = "WORKFLOW.INPUTS.RECORDED";
 
