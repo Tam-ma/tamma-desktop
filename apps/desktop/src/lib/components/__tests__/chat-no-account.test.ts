@@ -155,7 +155,7 @@ describe("the provider status shows the same state", () => {
     const pop = await screen.findByTestId("provider-health-popover");
     expect(within(pop).getByTestId("provider-health-state")).toHaveTextContent("Payment past due");
     expect(
-      providerHealthText({ event: "cannot_run", code: "billing_past_due", account: { accountId: "claude-Hamza", provider: "claude", account: "Hamza" }, fallback: null }),
+      providerHealthText({ event: "cannot_run", code: "billing_past_due", account: { accountId: "claude-Hamza", provider: "claude", account: "Hamza" }, otherReady: false }),
     ).toContain("a payment is past due");
   });
 });

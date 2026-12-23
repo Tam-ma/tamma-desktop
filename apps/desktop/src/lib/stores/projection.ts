@@ -324,11 +324,30 @@ export function parseQuotaOffer(v: unknown): ChatQuotaOffer | null {
   };
 }
 
-/** An account named in a provider notice (`providerHealth.account` / `fallback` / `to`). */
+/** An account named in a provider notice (`providerHealth.account` / `to`). */
 function healthAccount(v: unknown): string | null {
   if (!v || typeof v !== "object" || Array.isArray(v)) return null;
   const a = v as Payload;
   return formatAccountDisplayName(str(a, "provider"), str(a, "account")) || str(a, "accountId");
+}
+
+/**
+ * The role whose steps a provider notice moved, by its in-sentence name in the person's
+ * language. `""` when the sentence names no role: the Orchestrator's own work, or a role this
+ * Desktop has no name for (never the raw id). `null` when the notice names no role at all.
+ */
+function healthRole(v: Payload): string | null {
+  const role = str(v, "role");
+  if (!role) return null;
+  const key = `roleInline.${role}`;
+  return key in en ? i18n.t(key as MessageKey) : "";
+}
+
+/** Whether a notice's `to` account is its own account (by id). */
+function sameAccount(h: Payload): boolean {
+  const id = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? str(v as Payload, "accountId")?.toLowerCase() : null) ?? null;
+  const from = id(h["account"]);
+  return from !== null && from === id(h["to"]);
 }
 
 /**
@@ -341,10 +360,14 @@ export function providerHealthText(v: unknown): string | null {
   const h = v as Payload;
   const account = healthAccount(h["account"]);
   if (!account) return null;
-  const fallback = healthAccount(h["fallback"]);
+  // Where work really moved, once it did; before that no other account is named.
+  const movedTo = healthAccount(h["to"]);
+  const movedModel = str(h, "toModel");
   const resetsAt = num(h, "resetsAt");
   const event = str(h, "event");
-  const action = (issue: "out" | "sign_in" | "unreachable" | "cannot_run"): string => {
+  // An empty model is the account's default one.
+  const model = (m: string | null) => m ?? i18n.t("providerHealth.chat.defaultModel");
+  const action = (issue: "out" | "sign_in" | "unreachable" | "cannot_run"): string | null => {
     // An account its own tool refused for billing says so, not just "can't run".
     const code = str(h, "code");
     const what =
@@ -353,10 +376,18 @@ export function providerHealthText(v: unknown): string | null {
         : issue === "cannot_run" && (code === "billing_past_due" || code === "subscription_unusable")
           ? i18n.t(`providerHealth.chat.${code}`, { account })
           : i18n.t(`providerHealth.chat.${issue}`, { account });
-    if (fallback) {
-      const key = issue === "out" && resetsAt === null ? "providerHealth.chat.useUntilBack" : "providerHealth.chat.useMeanwhile";
-      return i18n.t(key, { what, fallback });
+    if (movedTo) {
+      const to = movedModel ? `${movedTo} (${movedModel})` : movedTo;
+      // Each ranking orders one role's work: the move is for that role's steps.
+      const role = healthRole(h);
+      if (role === null) return null;
+      const untilBack = issue === "out" && resetsAt === null;
+      if (!role) return i18n.t(untilBack ? "providerHealth.chat.useUntilBack" : "providerHealth.chat.useMeanwhile", { what, to });
+      return i18n.t(untilBack ? "providerHealth.chat.useUntilBackRole" : "providerHealth.chat.useMeanwhileRole", { what, to, role });
     }
+    // Notices stored before 0.1.71 carry a guessed `fallback` account: it is not named.
+    const otherReady = h["otherReady"] === true || healthAccount(h["fallback"]) !== null;
+    if (otherReady) return i18n.t("providerHealth.chat.useAnotherReady", { what });
     return i18n.t(issue === "sign_in" ? "providerHealth.chat.noFallbackSignIn" : "providerHealth.chat.noFallback", { what });
   };
   switch (event) {
@@ -375,14 +406,41 @@ export function providerHealthText(v: unknown): string | null {
     case "switched": {
       const to = healthAccount(h["to"]);
       if (!to) return null;
-      return i18n.t(str(h, "reason") === "preemptive" ? "providerHealth.chat.movedNearly" : "providerHealth.chat.movedErrors", { from: account, to });
+      const nearly = str(h, "reason") === "preemptive";
+      const role = healthRole(h);
+      const toModel = str(h, "toModel");
+      if (sameAccount(h)) {
+        const models = { account, fromModel: model(str(h, "fromModel")), toModel: model(toModel), role: role ?? "" };
+        if (!role) return i18n.t(nearly ? "providerHealth.chat.movedNearlySameAny" : "providerHealth.chat.movedErrorsSameAny", models);
+        return i18n.t(nearly ? "providerHealth.chat.movedNearlySame" : "providerHealth.chat.movedErrorsSame", models);
+      }
+      const toLabel = toModel ? `${to} (${toModel})` : to;
+      // Notices stored before 0.1.71 name no role; the Orchestrator's own work names none either.
+      if (!role) return i18n.t(nearly ? "providerHealth.chat.movedNearly" : "providerHealth.chat.movedErrors", { from: account, to: toLabel });
+      return i18n.t(nearly ? "providerHealth.chat.movedNearlyRole" : "providerHealth.chat.movedErrorsRole", { from: account, to: toLabel, role });
+    }
+    // One model of the account ran out; the account itself still runs.
+    case "model_out": {
+      const to = healthAccount(h["to"]);
+      if (!to) return null;
+      const role = healthRole(h);
+      if (role === null) return null;
+      const fromModel = model(str(h, "fromModel"));
+      const toModel = str(h, "toModel");
+      if (sameAccount(h)) {
+        if (!role) return i18n.t("providerHealth.chat.modelOutSameAny", { account, fromModel, toModel: model(toModel) });
+        return i18n.t("providerHealth.chat.modelOutSame", { account, fromModel, toModel: model(toModel), role });
+      }
+      const toLabel = toModel ? `${to} (${toModel})` : to;
+      if (!role) return i18n.t("providerHealth.chat.modelOutAny", { account, fromModel, to: toLabel });
+      return i18n.t("providerHealth.chat.modelOut", { account, fromModel, to: toLabel, role });
     }
     case "restrictions_skipped": {
       const to = healthAccount(h["to"]);
       if (!to) return null;
       const fromModel = str(h, "fromModel");
       const toModel = str(h, "toModel");
-      const role = str(h, "role");
+      const role = healthRole(h);
       const fromLabel = fromModel ? `${account} (${fromModel})` : account;
       const toLabel = toModel ? `${to} (${toModel})` : to;
       return role
@@ -590,6 +648,8 @@ const ACCOUNT_PREFIX_SEPARATORS = new Set(["-", "_", " ", ":", "/", "("]);
  * Formats a provider + account display name without repeating the provider
  * prefix when `account` already equals `provider` (case-insensitive) or starts
  * with `provider` followed by a separator (`-`, `_`, ` `, `:`, `/`, `(`).
+ * Otherwise it is the provider's account with that label ("GLM account Work"),
+ * never the two run together.
  */
 export function formatAccountDisplayName(
   provider: string | null | undefined,
@@ -608,7 +668,7 @@ export function formatAccountDisplayName(
       return a;
     }
   }
-  return `${p} ${a}`;
+  return i18n.t("account.named", { provider: p, label: a });
 }
 
 /** How a held heavy step leaves the load gate: each ends the wait the run shows. */

@@ -3021,14 +3021,10 @@ impl HubState {
         }
     }
 
-    /// The first ready account ranked after `inst`: chains that rank it, the Chat ranking
-    /// first, then shared rankings before project ones (or every ranking when none ranks
-    /// it). Ready means turned on, able to run and with no [`HubState::health_issue`].
-    fn ready_fallback(
-        &self,
-        inst: &ProviderInstance,
-        now: i64,
-    ) -> Option<crate::health::NamedAccount> {
+    /// Whether another account is ready in a chain that ranks `inst` (or in any chain when
+    /// none ranks it). Ready means turned on, able to run and with no
+    /// [`HubState::health_issue`] that stops work.
+    fn other_ready(&self, inst: &ProviderInstance, now: i64) -> bool {
         let me = inst.instance_id.as_str();
         let ranks_me = |c: &&crate::chains::ProviderChain| {
             c.entries
@@ -3040,25 +3036,17 @@ impl HubState {
         if chains.is_empty() {
             chains = self.chains.chains.values().collect();
         }
-        chains.sort_by_key(|c| {
-            (
-                crate::roles::recorded_role(c.scope.role.as_deref()) != "orchestrator",
-                c.scope.project.is_some(),
-                c.id.clone(),
-            )
-        });
         chains
             .into_iter()
             .flat_map(|c| c.entries.iter())
             .filter(|e| !e.instance_id.eq_ignore_ascii_case(me))
             .filter_map(|e| self.registry.live(&e.instance_id).ok())
-            .find(|other| {
+            .any(|other| {
                 account_can_run(self, other, now)
                     && !self
                         .health_issue(other, now)
                         .is_some_and(crate::health::HealthIssue::blocks_work)
             })
-            .map(named_account)
     }
 
     fn account_status(&self, inst: &ProviderInstance, now: i64) -> &'static str {
@@ -4350,7 +4338,9 @@ impl HubState {
                                             "status": self.status_of(&to.instance_id, now),
                                             "from": from.instance_id, "to": to.instance_id,
                                             "reason": reason.wire(), "kind": reason, "task": e.task,
-                                            "workflowId": wf, "model": to.model,
+                                            "workflowId": wf, "fromModel": from.model, "model": to.model,
+                                            "role": crate::roles::recorded_role(e.role.as_deref()),
+                                            "chainId": e.chain_id, "chainRevision": e.chain_revision,
                                         }),
                                     )
                                     .tag(ev::TAG_WORKFLOW, wf)
@@ -4362,7 +4352,7 @@ impl HubState {
                             out.push(
                                 ProviderEvent::new(
                                     ev::SWITCHBACK_COMPLETED,
-                                    json!({"provider_instance_id": to.instance_id, "status": self.status_of(&to.instance_id, now), "workflowId": wf, "from": from.instance_id, "to": to.instance_id, "model": to.model, "task": e.task, "chainId": e.chain_id, "chainRevision": e.chain_revision}),
+                                    json!({"provider_instance_id": to.instance_id, "status": self.status_of(&to.instance_id, now), "workflowId": wf, "from": from.instance_id, "to": to.instance_id, "model": to.model, "position": to.position, "task": e.task, "chainId": e.chain_id, "chainRevision": e.chain_revision}),
                                 )
                                 .tag(ev::TAG_WORKFLOW, wf)
                                 .tag(ev::TAG_INSTANCE, &to.instance_id),
@@ -4990,6 +4980,11 @@ impl ProviderHub {
 
     fn now(&self) -> i64 {
         self.clock.now_ms()
+    }
+
+    /// The hub's time (its clock), the one its events' reset times are on.
+    pub fn now_ms(&self) -> i64 {
+        self.now()
     }
 
     /// Whether `project_id` has passed its monthly spend limit (B11): a paid action then
@@ -6525,8 +6520,8 @@ impl ProviderHub {
     }
 
     /// One account's health for the person ([`crate::health`]): its issue, when an `out`
-    /// account comes back, and the first ready account ranked after it, which takes its work
-    /// meanwhile. `None` for an unknown or removed account. Takes the hub lock: never call it
+    /// account comes back, and whether another ranked account is ready to take its work.
+    /// `None` for an unknown or removed account. Takes the hub lock: never call it
     /// from the event sink.
     pub fn account_health(&self, id: &str) -> Option<crate::health::AccountHealth> {
         let inner = self.lock();
@@ -6556,9 +6551,8 @@ impl ProviderHub {
             code,
             resets_at_ms,
             // Tamma keeps using an account that hides its tools: nothing takes its work.
-            fallback: issue
-                .filter(|i| i.blocks_work())
-                .and_then(|_| st.ready_fallback(inst, now)),
+            other_ready: issue.is_some_and(crate::health::HealthIssue::blocks_work)
+                && st.other_ready(inst, now),
         })
     }
 

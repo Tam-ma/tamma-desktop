@@ -3,6 +3,7 @@ import { ar } from "../i18n/catalog.ar";
 import { en } from "../i18n/catalog.en";
 import { i18n } from "../i18n/i18n.svelte";
 import type { StoredEvent } from "../ipc/types";
+import { ROLE_IDS } from "../settings/roles";
 import { applyStoredEvents, codingStatusLines, codingWaitText, formatAccountDisplayName, MACHINE_LIMITS, machineLimitText, MAX_DCB_LOG, providerHealthText, runApprovalCount, runChipText, seqGreater, subThreadWaitsOnApproval } from "./projection";
 import { initialDaemonState, type Effect } from "./reducer";
 
@@ -757,10 +758,11 @@ describe("live projection", () => {
     expect(formatAccountDisplayName("claude", "claude:pro")).toBe("claude:pro");
     expect(formatAccountDisplayName("claude", "claude/team")).toBe("claude/team");
     expect(formatAccountDisplayName("claude", "claude(personal)")).toBe("claude(personal)");
-    expect(formatAccountDisplayName("GLM", "Work")).toBe("GLM Work");
-    expect(formatAccountDisplayName("Z.ai", "Team")).toBe("Z.ai Team");
+    // Otherwise the provider's account with that label, never the two run together.
+    expect(formatAccountDisplayName("GLM", "Work")).toBe("GLM account Work");
+    expect(formatAccountDisplayName("Z.ai", "Team")).toBe("Z.ai account Team");
     expect(formatAccountDisplayName("Pi", "")).toBe("Pi");
-    expect(formatAccountDisplayName("pi", "pipeline")).toBe("pi pipeline");
+    expect(formatAccountDisplayName("pi", "pipeline")).toBe("pi account pipeline");
   });
 
   it("shows the Orchestrator's provider notices as normal chat messages in the person's language", () => {
@@ -774,34 +776,145 @@ describe("live projection", () => {
     applyStoredEvents(
       s,
       [
-        notice("m-out", { event: "out", account: kimi, resetsAt: resets, fallback: claude }),
-        notice("m-sign", { event: "sign_in", account: { accountId: "codex", provider: "codex", account: "codex" }, fallback: claude }),
-        notice("m-down", { event: "unreachable", account: { accountId: "gemini", provider: "Gemini", account: "Ultra" }, fallback: null }),
+        notice("m-out", { event: "out", account: kimi, resetsAt: resets, to: claude, toModel: "sonnet", role: "reviewer" }),
+        notice("m-sign", { event: "sign_in", account: { accountId: "codex", provider: "codex", account: "codex" }, otherReady: true }),
+        notice("m-down", { event: "unreachable", account: { accountId: "gemini", provider: "Gemini", account: "Ultra" }, otherReady: false }),
         notice("m-back", { event: "back", account: kimi, switchedBack: true }),
         notice("m-move", { event: "switched", account: kimi, to: claude, reason: "preemptive" }),
+        notice("m-err", { event: "switched", account: kimi, to: claude, reason: "error" }),
         notice("m-new", { event: "from-a-newer-daemon", account: kimi }, "Plain text from the daemon."),
       ],
       false,
       fx,
     );
     const texts = (s.threads["shop"] ?? []).flatMap((i) => (i.kind === "message" && i.role === "orc" ? [i.text] : []));
-    expect(texts[0]).toBe("kimi-code is out until Fri 18 Dec 19:00; I'll use claude-msd meanwhile.");
+    // A role is named in the person's language, as it reads inside a sentence.
+    expect(texts[0]).toBe("kimi-code is out until Fri 18 Dec 19:00; I'll use claude-msd (sonnet) for reviewer steps meanwhile.");
     expect(texts.slice(1)).toEqual([
-      "codex needs sign-in; I'll use claude-msd meanwhile.",
-      "Gemini Ultra isn't responding, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → AI accounts.",
+      "codex needs sign-in; I'll use another ready account if work needs one.",
+      "Gemini account Ultra isn't responding, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → AI accounts.",
       "kimi-code is back; switching back to it.",
+      // Stored before notices named a role.
       "kimi-code is nearly used up, so I moved work to claude-msd.",
+      "kimi-code ran into errors, so I moved work to claude-msd.",
       "Plain text from the daemon.",
     ]);
     expect(fx.filter((e) => e.type === "notice")).toEqual([]);
-    expect(providerHealthText({ event: "out", account: kimi, resetsAt: null, fallback: claude })).toBe("kimi-code is out of usage; I'll use claude-msd until it's back.");
-    expect(providerHealthText({ event: "sign_in", account: kimi, fallback: null })).toMatch(/work waits until you sign in again/);
+    expect(providerHealthText({ event: "out", account: kimi, resetsAt: null, to: claude, toModel: "", role: "developer" })).toBe(
+      "kimi-code is out of usage; I'll use claude-msd for developer steps until it's back.",
+    );
+    // A move names its role; without one the daemon's own text is shown.
+    expect(providerHealthText({ event: "out", account: kimi, resetsAt: null, to: claude, toModel: "" })).toBeNull();
+    expect(providerHealthText({ event: "switched", account: kimi, to: claude, reason: "error", role: "reviewer" })).toBe(
+      "kimi-code ran into errors, so I moved reviewer steps to claude-msd.",
+    );
+    expect(providerHealthText({ event: "switched", account: kimi, to: claude, toModel: "sonnet", reason: "preemptive", role: "reviewer" })).toBe(
+      "kimi-code is nearly used up, so I moved reviewer steps to claude-msd (sonnet).",
+    );
+    // A role this Desktop has no name for is never shown raw: the sentence names no role.
+    expect(providerHealthText({ event: "switched", account: kimi, to: claude, reason: "error", role: "security_auditor" })).toBe(
+      "kimi-code ran into errors, so I moved work to claude-msd.",
+    );
+    // Nor does the Orchestrator's own work ("Tamma steps").
+    expect(providerHealthText({ event: "sign_in", account: kimi, to: claude, toModel: "sonnet", role: "orchestrator" })).toBe(
+      "kimi-code needs sign-in; I'll use claude-msd (sonnet) meanwhile.",
+    );
+    expect(providerHealthText({ event: "out", account: kimi, resetsAt: null, to: claude, toModel: "", role: "orchestrator" })).toBe(
+      "kimi-code is out of usage; I'll use claude-msd until it's back.",
+    );
+    expect(providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: claude, toModel: "opus", role: "orchestrator" })).toBe(
+      "claude-msd's sonnet model is out of usage, so I moved work to its opus model.",
+    );
+    expect(providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: kimi, toModel: "k2", role: "orchestrator" })).toBe(
+      "claude-msd's sonnet model is out of usage, so I moved work to kimi-code (k2).",
+    );
+    expect(providerHealthText({ event: "switched", account: claude, fromModel: "sonnet", to: claude, toModel: "opus", reason: "preemptive", role: "orchestrator" })).toBe(
+      "claude-msd's sonnet model is nearly used up, so I moved work to its opus model.",
+    );
+    expect(providerHealthText({ event: "switched", account: claude, fromModel: "sonnet", to: claude, toModel: "opus", reason: "error", role: "orchestrator" })).toBe(
+      "claude-msd's sonnet model ran into errors, so I moved work to its opus model.",
+    );
+    // A move to another model of the same account names both models.
+    expect(providerHealthText({ event: "switched", account: claude, fromModel: "sonnet", to: claude, toModel: "opus", reason: "preemptive", role: "reviewer" })).toBe(
+      "claude-msd's sonnet model is nearly used up, so I moved reviewer steps to its opus model.",
+    );
+    expect(providerHealthText({ event: "switched", account: claude, fromModel: "sonnet", to: claude, toModel: "", reason: "error", role: "reviewer" })).toBe(
+      "claude-msd's sonnet model ran into errors, so I moved reviewer steps to its default model.",
+    );
+    // One model ran out; the account still runs.
+    expect(providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: claude, toModel: "", role: "reviewer" })).toBe(
+      "claude-msd's sonnet model is out of usage, so I moved reviewer steps to its default model.",
+    );
+    expect(providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: kimi, toModel: "k2", role: "reviewer" })).toBe(
+      "claude-msd's sonnet model is out of usage, so I moved reviewer steps to kimi-code (k2).",
+    );
+    // Two accounts with the same name are still two accounts: the ids tell them apart.
+    const twin = { accountId: "claude-other", provider: "claude", account: "claude-msd" };
+    expect(providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: twin, toModel: "opus", role: "reviewer" })).toBe(
+      "claude-msd's sonnet model is out of usage, so I moved reviewer steps to claude-msd (opus).",
+    );
+    expect(providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: kimi })).toBeNull();
+    expect(providerHealthText({ event: "sign_in", account: kimi, otherReady: false })).toMatch(/work waits until you sign in again/);
+    // An older notice's `fallback` was a guess, not where work went: it is never named.
+    expect(providerHealthText({ event: "sign_in", account: kimi, fallback: { accountId: "claude-3", provider: "claude", account: "claude-3" } })).toBe(
+      "kimi-code needs sign-in; I'll use another ready account if work needs one.",
+    );
     expect(providerHealthText(null)).toBeNull();
     // A provider's own plugin or config hides Tamma's tools: what to check, no fallback.
-    const hidden = providerHealthText({ event: "tools_hidden", account: kimi, fallback: null });
+    const hidden = providerHealthText({ event: "tools_hidden", account: kimi });
     expect(hidden).toMatch(/^kimi-code's own plugins or settings are hiding Tamma's tools from the model/);
     expect(hidden).toMatch(/Tamma doesn't change that tool's own config/);
     expect(providerHealthText({ event: "tools_back", account: kimi })).toBe("Tamma's tools reach kimi-code again.");
+  });
+
+  it("names every canonical role in a provider notice by its in-sentence name, in English and Arabic", () => {
+    const claude = { accountId: "claude", provider: "claude", account: "claude" };
+    const notice = (role: string) => providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: claude, toModel: "opus", role });
+    const named = ROLE_IDS.filter((id) => id !== "orchestrator");
+    expect(named).toHaveLength(14);
+    // Only canonical roles reach a notice (the daemon records the canonical name), so only they
+    // have an in-sentence name.
+    const inline = (catalog: Record<string, string>) => Object.keys(catalog).filter((k) => k.startsWith("roleInline.")).sort();
+    const expected = named.map((id) => `roleInline.${id}`).sort();
+    expect(inline(en)).toEqual(expected);
+    expect(inline(ar)).toEqual(expected);
+    try {
+      for (const locale of ["en", "ar"] as const) {
+        i18n.setExperimental(["arabic"]);
+        i18n.setLocale(locale);
+        const catalog: Record<string, string> = locale === "en" ? en : ar;
+        for (const id of named) {
+          const name = catalog[`roleInline.${id}`];
+          expect(name, id).toBeTruthy();
+          expect(notice(id)).toContain(name);
+        }
+      }
+    } finally {
+      i18n.setLocale("en");
+      i18n.setExperimental([]);
+    }
+    expect(notice("orchestrator")).toBe("claude's sonnet model is out of usage, so I moved work to its opus model.");
+  });
+
+  it("names the role and both models of a provider notice in Arabic too", () => {
+    const claude = { accountId: "claude", provider: "claude", account: "claude" };
+    const kimi = { accountId: "kimi", provider: "kimi", account: "kimi-code" };
+    try {
+      i18n.setExperimental(["arabic"]);
+      i18n.setLocale("ar");
+      expect(providerHealthText({ event: "model_out", account: claude, fromModel: "sonnet", to: claude, toModel: "", role: "reviewer" })).toBe(
+        "نفد استخدام النموذج sonnet في claude، لذا نقلت خطوات المراجع إلى النموذج الافتراضي فيه.",
+      );
+      expect(providerHealthText({ event: "switched", account: claude, fromModel: "sonnet", to: claude, toModel: "opus", reason: "preemptive", role: "developer" })).toBe(
+        "قارب النموذج sonnet في claude على النفاد، لذا نقلت خطوات المطوّر إلى النموذج opus فيه.",
+      );
+      expect(providerHealthText({ event: "sign_in", account: kimi, to: claude, toModel: "sonnet", role: "reviewer" })).toBe(
+        `${ar["providerHealth.chat.sign_in"].replace("{account}", "kimi-code")}؛ سأستخدم claude (sonnet) لخطوات المراجع في الأثناء.`,
+      );
+    } finally {
+      i18n.setLocale("en");
+      i18n.setExperimental([]);
+    }
   });
 
   it.each(["flows.missing", "flows.unusable"] as const)("says %s in the person's language", (kind) => {

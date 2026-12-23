@@ -9238,6 +9238,16 @@
     },
     {
       "count": 1,
+      "events": [
+        "PROVIDER_HEALTH.MOVES.ENDED"
+      ],
+      "file": "crates/tamma-workflows/src/provider_health.rs",
+      "function": "provider_moves_ended",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/repo_files.rs",
       "function": "land",

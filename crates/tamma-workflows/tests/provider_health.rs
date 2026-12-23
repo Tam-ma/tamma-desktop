@@ -10,7 +10,7 @@ use common::Harness;
 use serde_json::json;
 use tamma_providers::health::{AccountHealth, HealthIssue, NamedAccount};
 use tamma_workflows::ports::ChatReply;
-use tamma_workflows::provider_health::ProviderNotice;
+use tamma_workflows::provider_health::{ProviderNotice, ToldNotice, WorkStop};
 use tamma_workflows::Workflows;
 
 fn named(id: &str) -> NamedAccount {
@@ -21,15 +21,19 @@ fn named(id: &str) -> NamedAccount {
     }
 }
 
-fn out(fallback: Option<NamedAccount>) -> ProviderNotice {
-    ProviderNotice::Issue(AccountHealth {
+fn kimi_out() -> AccountHealth {
+    AccountHealth {
         account: named("kimi-code"),
         enabled: true,
         issue: Some(HealthIssue::Out),
         code: None,
         resets_at_ms: Some(1_797_620_400_000),
-        fallback,
-    })
+        other_ready: false,
+    }
+}
+
+fn out() -> ProviderNotice {
+    ProviderNotice::issue(&kimi_out(), HealthIssue::Out)
 }
 
 fn chat(h: &Harness, wf: &Workflows, project: &str) {
@@ -58,19 +62,28 @@ fn health_messages(h: &Harness) -> Vec<serde_json::Value> {
 fn nothing_is_posted_before_the_person_has_chatted() {
     let h = Harness::new();
     let wf = h.open();
-    assert_eq!(wf.post_provider_notice(&out(None)).unwrap(), None);
+    assert_eq!(wf.post_provider_notice(&out()).unwrap(), None);
     assert!(health_messages(&h).is_empty());
 }
 
 #[test]
-fn the_notice_goes_to_the_chat_the_person_last_used_and_names_the_fallback() {
+fn the_notice_goes_to_the_chat_the_person_last_used_and_names_where_work_moved() {
     tamma_providers::limits::set_local_offset_secs(0);
     let h = Harness::new();
     let wf = h.open();
     chat(&h, &wf, "proj-old");
     chat(&h, &wf, "proj-now");
     let id = wf
-        .post_provider_notice(&out(Some(named("claude-msd"))))
+        .post_provider_notice(&ProviderNotice::MovedOff {
+            account: named("kimi-code"),
+            issue: WorkStop::Out,
+            code: None,
+            resets_at_ms: Some(1_797_620_400_000),
+            to: named("claude-msd"),
+            model: "sonnet".into(),
+            role: "reviewer".into(),
+            chain: "reviewer-ranking".into(),
+        })
         .unwrap()
         .expect("posted");
     let msgs = health_messages(&h);
@@ -81,13 +94,15 @@ fn the_notice_goes_to_the_chat_the_person_last_used_and_names_the_fallback() {
     assert_eq!(m["messageId"], id.as_str());
     assert_eq!(
         m["text"],
-        "kimi-code is out until Dec 18 19:00; I'll use claude-msd meanwhile."
+        "kimi-code is out until Dec 18 19:00; I'll use claude-msd (sonnet) for reviewer steps meanwhile."
     );
     assert_eq!(m["providerHealth"]["event"], "out");
-    assert_eq!(m["providerHealth"]["fallback"]["accountId"], "claude-msd");
+    assert_eq!(m["providerHealth"]["to"]["accountId"], "claude-msd");
+    assert_eq!(m["providerHealth"]["toModel"], "sonnet");
+    assert_eq!(m["providerHealth"]["role"], "reviewer");
     assert_eq!(
         wf.provider_notice_last("KIMI-CODE").unwrap().as_deref(),
-        Some("out")
+        Some("out:moved:reviewer:claude-msd:sonnet")
     );
 }
 
@@ -96,11 +111,15 @@ fn the_same_state_is_never_reported_twice_in_a_row() {
     let h = Harness::new();
     let wf = h.open();
     chat(&h, &wf, "proj");
-    assert!(wf.post_provider_notice(&out(None)).unwrap().is_some());
-    assert!(wf
-        .post_provider_notice(&out(Some(named("claude-msd"))))
-        .unwrap()
-        .is_none());
+    assert!(wf.post_provider_notice(&out()).unwrap().is_some());
+    let ready = ProviderNotice::issue(
+        &AccountHealth {
+            other_ready: true,
+            ..kimi_out()
+        },
+        HealthIssue::Out,
+    );
+    assert!(wf.post_provider_notice(&ready).unwrap().is_none());
     let back = ProviderNotice::Back {
         account: named("kimi-code"),
         switched_back: true,
@@ -108,7 +127,7 @@ fn the_same_state_is_never_reported_twice_in_a_row() {
     assert!(wf.post_provider_notice(&back).unwrap().is_some());
     assert!(wf.post_provider_notice(&back).unwrap().is_none());
     // Out again after it was back: news.
-    assert!(wf.post_provider_notice(&out(None)).unwrap().is_some());
+    assert!(wf.post_provider_notice(&out()).unwrap().is_some());
     let texts: Vec<_> = health_messages(&h)
         .iter()
         .map(|m| m["text"].as_str().unwrap().to_owned())
@@ -127,42 +146,66 @@ fn the_dedupe_survives_a_restart() {
     {
         let wf = h.open();
         chat(&h, &wf, "proj");
-        assert!(wf.post_provider_notice(&out(None)).unwrap().is_some());
+        assert!(wf.post_provider_notice(&out()).unwrap().is_some());
     }
     let wf = h.open();
-    assert!(wf.post_provider_notice(&out(None)).unwrap().is_none());
+    assert!(wf.post_provider_notice(&out()).unwrap().is_none());
     assert_eq!(health_messages(&h).len(), 1);
 }
 
 #[test]
-fn the_last_state_of_every_account_is_kept_for_a_restart() {
+fn every_notice_told_is_kept_for_a_restart_in_order_with_its_ranking() {
     let h = Harness::new();
     let wf = h.open();
     assert!(wf.provider_notice_states().unwrap().is_empty());
     chat(&h, &wf, "proj");
-    assert!(wf.post_provider_notice(&out(None)).unwrap().is_some());
+    assert!(wf.post_provider_notice(&out()).unwrap().is_some());
     let back = ProviderNotice::Back {
         account: named("kimi-code"),
         switched_back: false,
     };
     assert!(wf.post_provider_notice(&back).unwrap().is_some());
-    let gemini = ProviderNotice::Issue(AccountHealth {
-        account: named("gemini-ultra"),
-        enabled: true,
-        issue: Some(HealthIssue::Unreachable),
-        code: None,
-        resets_at_ms: None,
-        fallback: None,
-    });
+    let gemini = ProviderNotice::issue(
+        &AccountHealth {
+            account: named("gemini-ultra"),
+            enabled: true,
+            issue: Some(HealthIssue::Unreachable),
+            code: None,
+            resets_at_ms: None,
+            other_ready: false,
+        },
+        HealthIssue::Unreachable,
+    );
     assert!(wf.post_provider_notice(&gemini).unwrap().is_some());
+    let model_out = ProviderNotice::ModelOut {
+        account: named("claude"),
+        from_model: "sonnet".into(),
+        resets_at_ms: Some(1_797_620_400_000),
+        to: named("claude"),
+        to_model: "opus".into(),
+        role: "reviewer".into(),
+        chain: "shop-reviewers".into(),
+    };
+    assert!(wf.post_provider_notice(&model_out).unwrap().is_some());
     let wf = h.open();
-    let mut states = wf.provider_notice_states().unwrap();
-    states.sort();
+    let told = |id: &str, state: &str, chain: Option<&str>, resets: Option<i64>| ToldNotice {
+        account_id: id.into(),
+        state: state.into(),
+        chain: chain.map(str::to_owned),
+        resets_at_ms: resets,
+    };
     assert_eq!(
-        states,
+        wf.provider_notice_states().unwrap(),
         vec![
-            ("gemini-ultra".into(), "unreachable".into()),
-            ("kimi-code".into(), "back".into()),
+            told("kimi-code", "out", None, Some(1_797_620_400_000)),
+            told("kimi-code", "back", None, None),
+            told("gemini-ultra", "unreachable", None, None),
+            told(
+                "claude",
+                "model_out:sonnet:reviewer:claude:opus",
+                Some("shop-reviewers"),
+                Some(1_797_620_400_000)
+            ),
         ]
     );
 }
@@ -229,4 +272,125 @@ fn restrictions_skipped_posts_plain_notice_and_dedupes_across_roles() {
     let text3 = msgs[2]["text"].as_str().unwrap();
     assert!(text3.contains("claude-Hamza (opus)"), "{text3}");
     assert_eq!(msgs[2]["providerHealth"]["toModel"], "opus");
+}
+
+fn model_out(to_model: &str, chain: &str) -> ProviderNotice {
+    ProviderNotice::ModelOut {
+        account: named("claude"),
+        from_model: "sonnet".into(),
+        resets_at_ms: Some(1_797_620_400_000),
+        to: named("claude"),
+        to_model: to_model.into(),
+        role: "reviewer".into(),
+        chain: chain.into(),
+    }
+}
+
+#[test]
+fn a_move_told_again_is_posted_again_for_the_notifier_decides() {
+    let h = Harness::new();
+    let wf = h.open();
+    chat(&h, &wf, "proj");
+    // The same move twice in a row: the notifier found it news again (a new window, or its
+    // ranking ran its first choice since), so the store posts it.
+    assert!(wf
+        .post_provider_notice(&model_out("opus", "shop-reviewers"))
+        .unwrap()
+        .is_some());
+    assert!(wf
+        .post_provider_notice(&model_out("opus", "shop-reviewers"))
+        .unwrap()
+        .is_some());
+    assert_eq!(health_messages(&h).len(), 2);
+    // An issue is still posted once.
+    assert!(wf.post_provider_notice(&out()).unwrap().is_some());
+    assert!(wf.post_provider_notice(&out()).unwrap().is_none());
+}
+
+#[test]
+fn a_restart_reads_each_rankings_last_move_until_it_ran_its_first_choice() {
+    let h = Harness::new();
+    let wf = h.open();
+    chat(&h, &wf, "proj");
+    for n in [
+        model_out("haiku", "shop-reviewers"),
+        model_out("opus", "shop-reviewers"),
+        model_out("opus", "blog-reviewers"),
+    ] {
+        assert!(wf.post_provider_notice(&n).unwrap().is_some());
+    }
+    let chains = |wf: &Workflows| -> Vec<(Option<String>, String)> {
+        wf.provider_notice_states()
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.chain, t.state))
+            .collect()
+    };
+    let opus = "model_out:sonnet:reviewer:claude:opus".to_owned();
+    // Only each ranking's last move.
+    assert_eq!(
+        chains(&h.open()),
+        vec![
+            (Some("shop-reviewers".into()), opus.clone()),
+            (Some("blog-reviewers".into()), opus.clone()),
+        ]
+    );
+    // The shop ranking ran its first choice again: its moves are over, after a restart too.
+    wf.provider_moves_ended("shop-reviewers").unwrap();
+    let ended = h.events_of("PROVIDER_HEALTH.MOVES.ENDED");
+    assert_eq!(ended.len(), 1, "the end of the moves is recorded");
+    assert_eq!(ended[0]["chainId"], "shop-reviewers");
+    assert!(ended[0]["throughSeq"].as_i64().unwrap() > 0, "{}", ended[0]);
+    assert_eq!(
+        chains(&h.open()),
+        vec![(Some("blog-reviewers".into()), opus.clone())]
+    );
+    // A move told after that is current again.
+    assert!(wf
+        .post_provider_notice(&model_out("opus", "shop-reviewers"))
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        chains(&h.open()),
+        vec![
+            (Some("blog-reviewers".into()), opus.clone()),
+            (Some("shop-reviewers".into()), opus),
+        ]
+    );
+}
+
+#[test]
+fn a_restart_keeps_an_accounts_back_after_its_older_moves() {
+    let h = Harness::new();
+    let wf = h.open();
+    chat(&h, &wf, "proj");
+    let moved = ProviderNotice::MovedOff {
+        account: named("kimi-code"),
+        issue: WorkStop::Out,
+        code: None,
+        resets_at_ms: None,
+        to: named("claude"),
+        model: "sonnet".into(),
+        role: "reviewer".into(),
+        chain: "shop-reviewers".into(),
+    };
+    let back = ProviderNotice::Back {
+        account: named("kimi-code"),
+        switched_back: false,
+    };
+    for n in [&moved, &back, &out()] {
+        assert!(wf.post_provider_notice(n).unwrap().is_some());
+    }
+    // The move, then the "back" that ended it, then the newer issue: in that order.
+    let states: Vec<String> = h
+        .open()
+        .provider_notice_states()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.state)
+        .collect();
+    assert_eq!(
+        states,
+        vec!["out:moved:reviewer:claude:sonnet", "back", "out"]
+    );
 }

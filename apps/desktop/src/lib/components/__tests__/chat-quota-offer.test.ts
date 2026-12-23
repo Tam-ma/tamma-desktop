@@ -85,7 +85,7 @@ describe("the chat's account runs out and another ranked account has usage", () 
     render(StatusBar);
     await userEvent.click(screen.getByTestId("provider-health"));
     const pop = await screen.findByTestId("provider-health-popover");
-    expect(within(pop).getByTestId("provider-health-switch")).toHaveTextContent("claude main → claude msd ran out");
+    expect(within(pop).getByTestId("provider-health-switch")).toHaveTextContent("claude account main → claude account msd ran out");
 
     const row = daemon.state.threads["shop"]?.find((r) => r.kind === "message" && r.role === "orc") as MessageItem | undefined;
     expect(row?.text.startsWith(NOTE)).toBe(true);
