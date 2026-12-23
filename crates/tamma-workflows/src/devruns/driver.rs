@@ -6318,7 +6318,13 @@ impl Workflows {
                                     ));
                                     return Ok(());
                                 }
-                                Err(tracked_guard::TrackedGuardError::Refused(refusal)) => {
+                                Err(tracked_guard::TrackedGuardError::Refused {
+                                    note: refusal,
+                                    change,
+                                }) => {
+                                    if !facts.refused_tracked_edits.contains(&change) {
+                                        facts.refused_tracked_edits.push(change);
+                                    }
                                     tracked_refused = true;
                                     refuse_red_change(c, facts, &refusal);
                                     facts.proposed_red_tests_sha256 = None;
@@ -7418,7 +7424,13 @@ impl Workflows {
                     ));
                     return Ok(());
                 }
-                Err(tracked_guard::TrackedGuardError::Refused(refusal)) => {
+                Err(tracked_guard::TrackedGuardError::Refused {
+                    note: refusal,
+                    change,
+                }) => {
+                    if !facts.refused_tracked_edits.contains(&change) {
+                        facts.refused_tracked_edits.push(change);
+                    }
                     tracked_refused = true;
                     refuse_red_change(c, facts, &refusal);
                     facts.proposed_red_tests_sha256 = None;

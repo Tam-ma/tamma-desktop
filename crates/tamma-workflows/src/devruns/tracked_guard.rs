@@ -130,9 +130,11 @@ pub struct AssertionDecision {
 ///   baseline blobs are missing); refuses the change and escalates rather than skipping checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TrackedGuardError {
-    /// Its first line says what was refused and why, naming files and tests only; the lines
-    /// after it tell the agent how to recover (and may quote changed lines).
-    Refused(String),
+    /// `note`'s first line says what was refused and why, naming files and tests only; the lines
+    /// after it tell the agent how to recover (and may quote changed lines). `change` is the
+    /// refused change's key ([`tracked_change_key`]): it is restored, and the same change offered
+    /// again goes to review rather than being restored a second time.
+    Refused { note: String, change: String },
     Unavailable(String),
 }
 
@@ -3004,6 +3006,7 @@ fn validate_citation_for_target(
     corpus_entries: &BTreeMap<String, String>,
     target: &CitationTarget<'_>,
     all_labels: &[&str],
+    restored_before: bool,
 ) -> std::result::Result<(), String> {
     let CitationTarget {
         label: target_label,
@@ -3022,6 +3025,15 @@ fn validate_citation_for_target(
         if let Some(entry_text) = corpus_entries.get(&id) {
             cited_texts.push(entry_text.clone());
         }
+    }
+    // The same change, refused and restored once already, offered again citing a known
+    // requirement by its id and naming this test: review judges it, rather than a second restore.
+    let names_target = !is_named_test
+        || clause
+            .to_ascii_lowercase()
+            .contains(&target_label.to_ascii_lowercase());
+    if restored_before && !cited_texts.is_empty() && names_target {
+        return Ok(());
     }
     let norm_corpus = normalize_ws_lower(corpus);
     for phrase in extract_quoted_phrases(&clause) {
@@ -3353,6 +3365,7 @@ pub(crate) fn validate_assertion_decisions(
             &corpus_entries,
             &target,
             &[],
+            false,
         ) {
             return Err(format!(
                 "Refused `red_review`: approval for `{}` (`{}` in `{}`) failed requirement citation check ({why}).",
@@ -3409,16 +3422,52 @@ pub(crate) fn validate_tracked_test_changes(
     if edits.is_empty() {
         return Ok(ValidatedTrackedEdits::default());
     }
-    validate_edits(&edits, reason, requirements_corpus)
+    let change = tracked_change_key(&edits);
+    let restored_before = facts.refused_tracked_edits.contains(&change);
+    validate_edits(&edits, reason, requirements_corpus, restored_before)
+        .map_err(|note| TrackedGuardError::Refused { note, change })
+}
+
+/// The key of a change to existing tracked tests: a hash of what the edited test blocks, removed
+/// tests and shared parts now hold, never of how a reason words it. The same edit offered again
+/// has the same key.
+pub(crate) fn tracked_change_key(edits: &[TrackedFileChange]) -> String {
+    let mut text = String::new();
+    for edit in edits {
+        text.push_str(&format!("file\0{}\0", edit.path));
+        for (name, _, now) in &edit.changed_tests {
+            text.push_str(&format!("test\0{name}\0{now}\0"));
+        }
+        for name in &edit.removed_tests {
+            text.push_str(&format!("removed\0{name}\0"));
+        }
+        if edit.shared_changed {
+            let now = if edit.is_helper_or_unparsed {
+                edit.now_text.as_deref().unwrap_or("")
+            } else {
+                edit.now_shared.as_str()
+            };
+            text.push_str(&format!("shared\0{now}\0"));
+        }
+        if edit.now_text.is_none() {
+            text.push_str("deleted\0");
+        }
+    }
+    crate::requirements::stages::sha256_hex(text.as_bytes())
 }
 
 /// The checks [`validate_tracked_test_changes`] runs on the edits it found, without git: what
-/// changed against the base, the reason given, and the accepted requirements.
+/// changed against the base, the reason given, and the accepted requirements. `restored_before`:
+/// this very change was refused and restored once already, so a reason that cites a known
+/// requirement by its id and names each changed test sends it to review (the weakening checks,
+/// the base run and `red_review` still judge it); it is never restored a second time for how
+/// the reason relates its requirement. Errs with the refusal's note.
 fn validate_edits(
     edits: &[TrackedFileChange],
     reason: Option<&str>,
     requirements_corpus: &str,
-) -> std::result::Result<ValidatedTrackedEdits, TrackedGuardError> {
+    restored_before: bool,
+) -> std::result::Result<ValidatedTrackedEdits, String> {
     let changed_files: Vec<String> = edits.iter().map(|e| e.path.clone()).collect();
     let listed = changed_files
         .iter()
@@ -3450,9 +3499,9 @@ fn validate_edits(
     let reason = reason.map(str::trim).filter(|r| !r.is_empty());
     let Some(reason) = reason else {
         let details = format_tracked_edits_for_feedback(edits);
-        return Err(TrackedGuardError::Refused(format!(
+        return Err(format!(
             "Refused edit to existing tracked test/helper file(s) {listed}: no `red_change_reason` was given.\n{details}\nTo satisfy this check, restore those pre-existing lines verbatim (appending new tests and adding new imports from the same module is allowed), or supply `red_change_reason` citing the requirement/AC ID or quoted requirement line that requires changing an existing test. Restoring {listed}."
-        )));
+        ));
     };
 
     // First filter: structural / obvious weakening invariants (unconditional, even with an AC).
@@ -3464,16 +3513,16 @@ fn validate_edits(
 
     for edit in edits {
         if edit.now_text.is_none() {
-            return Err(TrackedGuardError::Refused(format!(
+            return Err(format!(
                 "Refused edit to existing tracked test/helper file `{}`: deleting a pre-existing tracked test or helper file is forbidden.\nRestoring `{}`.",
                 edit.path, edit.path
-            )));
+            ));
         }
         if let Some(removed) = edit.removed_tests.first() {
-            return Err(TrackedGuardError::Refused(format!(
+            return Err(format!(
                 "Refused edit to existing tracked test file `{}`: existing test `{removed}` was removed or renamed.\nOnly update the specific superseded expectation without removing existing tests; restoring `{}`.",
                 edit.path, edit.path
-            )));
+            ));
         }
         let base_count = partition_test_file(&edit.base_text).tests.len();
         let now_count = edit
@@ -3483,10 +3532,10 @@ fn validate_edits(
         let file_added_tests = now_count > base_count;
         for (test_name, base_block, now_block) in &edit.changed_tests {
             if let Some(why) = detect_test_weakening(base_block, now_block) {
-                return Err(TrackedGuardError::Refused(format!(
+                return Err(format!(
                     "Refused edit to existing tracked test `{test_name}` in `{}`: {why}.\nRestoring `{}`.",
                     edit.path, edit.path
-                )));
+                ));
             }
             if !is_pure_additive_strengthening(base_block, now_block) {
                 changed_assertions.extend(diff_original_assertions(
@@ -3522,10 +3571,10 @@ fn validate_edits(
                 (edit.base_shared.as_str(), edit.now_shared.as_str())
             };
             if let Some(why) = detect_test_weakening(base_s, now_s) {
-                return Err(TrackedGuardError::Refused(format!(
+                return Err(format!(
                     "Refused edit to existing tracked test/helper `{}`: {why}.\nRestoring `{}`.",
                     edit.path, edit.path
-                )));
+                ));
             }
             helper_or_shared_needs_base_fail = true;
             targets.push((edit.path.as_str(), edit.path.clone(), base_s, now_s, false));
@@ -3553,10 +3602,11 @@ fn validate_edits(
             &corpus_entries,
             &target,
             &all_labels,
+            restored_before,
         ) {
-            return Err(TrackedGuardError::Refused(format!(
+            return Err(format!(
                 "Refused edit to existing tracked test/helper file `{path}`: {why}.\nKeep existing tracked tests unchanged unless the requirements explicitly ask to change that behaviour; restoring `{path}`."
-            )));
+            ));
         }
     }
 
@@ -3694,6 +3744,7 @@ mod tests {
             &entries,
             &target,
             &[],
+            false,
         )
         .is_err());
         assert!(validate_citation_for_target(
@@ -3702,6 +3753,7 @@ mod tests {
             &entries,
             &target,
             &[],
+            false,
         )
         .is_ok());
     }
@@ -3958,7 +4010,7 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
     #[test]
     fn a_requirement_cited_for_the_whole_change_covers_each_test_the_reason_names() {
         let edit = roombook_edit(&roombook_ics_edited());
-        let validated = validate_edits(&[edit], Some(ROOMBOOK_REASON), ROOMBOOK_AC5)
+        let validated = validate_edits(&[edit], Some(ROOMBOOK_REASON), ROOMBOOK_AC5, false)
             .expect("an AC-5 change of both tests, with AC-5 cited, passes the citation check");
         // Both altered tests must still fail on the base implementation.
         assert_eq!(validated.altered_tests_needing_base_fail.len(), 2);
@@ -3975,8 +4027,8 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
         );
         let edit = roombook_edit(&roombook_ics_edited());
         let other_ac = "AC-5 requires escapeText to escape ';' for 'TEXT values are escaped'. The test 'the feed has one event per booking, CRLF line ends and UTC times' follows AC-8.";
-        let Err(TrackedGuardError::Refused(why)) =
-            validate_edits(&[edit.clone()], Some(other_ac), &corpus)
+        let Err(why) =
+            validate_edits(&[edit.clone()], Some(other_ac), &corpus, false)
         else {
             panic!("a test tied only to an unrelated requirement must be refused");
         };
@@ -3985,8 +4037,8 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
             "{why}"
         );
         let one_named = "AC-5 requires escapeText to escape ';' as '\\;'. I changed 'TEXT values are escaped'.";
-        let Err(TrackedGuardError::Refused(why)) =
-            validate_edits(&[edit], Some(one_named), &corpus)
+        let Err(why) =
+            validate_edits(&[edit], Some(one_named), &corpus, false)
         else {
             panic!("a changed test the reason never names must be refused");
         };
@@ -4000,7 +4052,7 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
     #[test]
     fn a_refusal_summary_names_tests_and_never_quotes_their_lines() {
         let edit = roombook_edit(&roombook_ics_edited());
-        let Err(TrackedGuardError::Refused(refusal)) = validate_edits(&[edit], None, ROOMBOOK_AC5)
+        let Err(refusal) = validate_edits(&[edit], None, ROOMBOOK_AC5, false)
         else {
             panic!("an edit with no reason must be refused");
         };
@@ -4010,5 +4062,60 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
             "{summary}"
         );
         assert!(!summary.contains("escapeText("), "the summary quotes a changed line");
+    }
+
+    /// The supervisor's rule: a change restored once is not restored again for how its reason
+    /// relates the requirement. Offered again, unchanged, citing a known criterion by id and
+    /// naming its tests, it goes to review; changed in any way, or citing no known criterion, or
+    /// leaving a test unnamed, it is judged afresh.
+    #[test]
+    fn the_same_change_restored_once_and_offered_again_with_a_criterion_goes_to_review() {
+        let corpus = format!(
+            "{ROOMBOOK_AC5}AC-7: A booking on the night the clocks go back is checked in UTC.\n"
+        );
+        let edit = roombook_edit(&roombook_ics_edited());
+        // AC-7 is a real criterion, but nothing in it relates to these tests: refused once.
+        let reason = "AC-7 asks for the change to 'TEXT values are escaped' and to 'the feed has one event per booking, CRLF line ends and UTC times'.";
+        let Err(why) = validate_edits(&[edit.clone()], Some(reason), &corpus, false) else {
+            panic!("the first offer must be refused");
+        };
+        assert!(why.contains("does not relate"), "{why}");
+        // Restored, then offered again unchanged: review judges it.
+        let validated = validate_edits(&[edit.clone()], Some(reason), &corpus, true)
+            .expect("the same change offered again goes to review");
+        assert_eq!(validated.altered_tests_needing_base_fail.len(), 2);
+        // Never for a criterion the requirements do not have, or a test the reason leaves out.
+        let unknown = reason.replace("AC-7", "AC-70");
+        assert!(validate_edits(&[edit.clone()], Some(&unknown), &corpus, true).is_err());
+        let one = "AC-7 asks for the change to 'TEXT values are escaped'.";
+        assert!(validate_edits(&[edit.clone()], Some(one), &corpus, true).is_err());
+        // The weakening checks still come first.
+        let weakened = diff_tracked_file_against_base(
+            "test/ics.test.js",
+            ROOMBOOK_ICS_BASE.as_bytes(),
+            Some(
+                ROOMBOOK_ICS_BASE
+                    .replace(
+                        r"assert.equal(escapeText('a;b,c\\d\ne'), 'a\;b\\,c\\\\d\\ne');",
+                        "assert.ok(true);",
+                    )
+                    .as_bytes(),
+            ),
+        );
+        assert!(validate_edits(&[weakened], Some(reason), &corpus, true).is_err());
+        // The key is the edited blocks' content: the same edit, the same key; another, another.
+        assert_eq!(
+            tracked_change_key(&[edit.clone()]),
+            tracked_change_key(&[roombook_edit(&roombook_ics_edited())])
+        );
+        let other = roombook_ics_edited().replace("UID:one@roombook", "UID:two@roombook");
+        assert_ne!(
+            tracked_change_key(&[edit]),
+            tracked_change_key(&[diff_tracked_file_against_base(
+                "test/ics.test.js",
+                ROOMBOOK_ICS_BASE.as_bytes(),
+                Some(other.as_bytes()),
+            )])
+        );
     }
 }

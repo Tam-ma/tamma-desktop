@@ -649,6 +649,11 @@ pub struct Facts {
     /// decision on the edit says it, so nobody is asked to approve what cannot be approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub red_edit_refusal: Option<String>,
+    /// The keys ([`super::tracked_guard::tracked_change_key`]) of changes to existing tracked
+    /// tests Tamma's check refused and restored on this run. The same change offered again,
+    /// citing a known criterion and naming its tests, goes to review, never a second restore.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_tracked_edits: Vec<String>,
     /// What the last green or session attempt's edit of the red tests changed, in words, for
     /// the decision on it (see [`RedEditChanges`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]

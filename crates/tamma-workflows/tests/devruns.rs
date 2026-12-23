@@ -13991,9 +13991,12 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
     assert!(!devruns(&wf).iter().any(|d| d["kind"] == "debug"));
 }
 
-/// An ICS test the repository already tracks, and green's edit of its expectation.
+/// An ICS test the repository already tracks.
 const TRACKED_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
-const TRACKED_ICS_EDITED: &str = "test('ics_title', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+/// Green's edit of the tracked test's expectation: `n` makes each attempt's edit its own change.
+fn tracked_ics_edited(n: usize) -> String {
+    format!("test('ics_title', () => {{ assert.equal(ics(), 'a\\\\;b{n}'); }});\n")
+}
 /// A reason that cites a requirement unrelated to the test it changed.
 const UNRELATED_REASON: &str = "AC-8 asks for the new ics_title expectation.";
 /// Why Tamma's guard refuses it, as its refusal names it.
@@ -14020,7 +14023,8 @@ fn green_whose_reason_is_refused_three_times(f: &Fx) -> (Workflows, String) {
     );
     f.runner.push(0, PASS4);
     f.runner.push(101, RED2);
-    for _ in 0..3 {
+    // A different edit each time: the same change offered again would go to review.
+    for n in 0..3 {
         f.agent.on_with_files(
             Kind::Coding,
             coding::GREEN,
@@ -14032,7 +14036,7 @@ fn green_whose_reason_is_refused_three_times(f: &Fx) -> (Workflows, String) {
             }),
             &[
                 ("tests/greet_test.rs", RED_TEST_EDITED),
-                ("tests/ics.test.js", TRACKED_ICS_EDITED),
+                ("tests/ics.test.js", &tracked_ics_edited(n)),
                 ("src/greet.rs", "pub fn greet() -> &'static str { \"hi\" }\n"),
             ],
         );
@@ -14109,6 +14113,113 @@ fn the_next_green_attempt_is_told_why_its_reason_was_refused() {
         assert!(revision.contains(REFUSED_WHY), "{revision}");
         assert!(!revision.contains("without a stated reason"), "{revision}");
     }
+}
+
+/// The supervisor's rule, from the roombook-move run: a criterion-backed change to existing
+/// tests is restored at most once without a review. Green's first offer is refused and restored;
+/// the same edit comes back, citing a criterion and naming the test, and the next step is
+/// `red_review`, not a second restore.
+#[test]
+fn the_same_criterion_backed_change_offered_again_after_a_restore_goes_to_red_review() {
+    const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const EDITED_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const NEW_RED: &str = "test('ac5_escape', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... FAILED\nfailures:\nac5_escape\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+    const BASE_FAILS: &str =
+        "running 1 test\ntest ics_title ... FAILED\nfailures:\nics_title\ntest result: FAILED. 0 passed; 1 failed;\n";
+    // A real criterion whose words share nothing with the test: Tamma's check refuses it once.
+    const REASON: &str = "AC-7 asks for the new ics_title expectation.";
+
+    let f = fx();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "add existing ics test"],
+    );
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    for _ in 0..2 {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({
+                "status": "succeeded",
+                "document": "Edited the tracked test.",
+                "red_change_reason": REASON,
+                "checks": ok_checks_coding(coding::GREEN)
+            }),
+            &[("tests/ics.test.js", EDITED_ICS)],
+        );
+    }
+    f.agent.on(
+        Kind::Coding,
+        coding::RED_REVIEW,
+        json!({"status": "succeeded", "review_approved": false, "document": "Rejected.", "checks": ok_checks_coding(coding::RED_REVIEW)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Fixed the code.", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/ics.test.js", OLD_ICS)],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(0, PASS_OUT); // green 1: refused and restored
+    f.runner.push(0, PASS_OUT); // green 2: the same change
+    f.runner.push(101, BASE_FAILS); // its base run: the edited test fails on the base
+    f.runner.push(0, PASS_OUT); // green 3
+    f.runner.push(0, PASS_OUT); // refactor
+    f.runner.push(0, PASS_OUT); // verify
+
+    let mut spec = coding_spec(&f);
+    spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.\nAC-7: A booking on the night the clocks go back is checked in UTC.".into();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let calls = f.agent.calls();
+    let after_red: Vec<&str> = calls
+        .iter()
+        .map(|c| c.stage.as_str())
+        .skip_while(|s| *s != coding::GREEN)
+        .take(3)
+        .collect();
+    assert_eq!(
+        after_red,
+        [coding::GREEN, coding::GREEN, coding::RED_REVIEW],
+        "{:?}",
+        get(&wf, &id)
+    );
+    let greens: Vec<&str> = calls
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.as_str())
+        .collect();
+    assert!(
+        greens[1].contains("does not relate to what existing test/helper `ics_title` checks"),
+        "the first offer was refused: {}",
+        greens[1]
+    );
+    let review = calls
+        .iter()
+        .find(|c| c.stage == coding::RED_REVIEW)
+        .unwrap();
+    assert!(review.prompt.contains("tests/ics.test.js"), "{}", review.prompt);
 }
 
 #[test]
