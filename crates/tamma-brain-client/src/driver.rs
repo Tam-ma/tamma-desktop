@@ -692,6 +692,15 @@ fn hash_target_list(targets: &[String]) -> String {
     sha256_hex(buf.as_bytes())
 }
 
+/// Choices that turn an approval down: the one automatic answer an approval with a deadline
+/// takes.
+fn is_decline_choice(choice: &str) -> bool {
+    matches!(
+        choice.to_ascii_lowercase().as_str(),
+        "decline" | "reject" | "deny" | "no" | "cancel" | "abort" | "stop"
+    )
+}
+
 /// Choices that reject, cancel, defer, or request edits to a bound plan (always permitted even
 /// when local bound-plan evidence is missing, truncated, or mismatched).
 fn is_plan_rejection_choice(choice: &str) -> bool {
@@ -973,8 +982,9 @@ pub struct PendingHuman {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_key: Option<String>,
     pub expires_at_ms: u64,
-    /// Engine 8: true when `timeout: "none"` was declared — waits until the person answers or
-    /// cancels, and rejects `AnsweredBy::Auto`.
+    /// True when the wait has no deadline (`expires_at_ms` 0): it waits until the person
+    /// answers or cancels, and an automatic answer may pick only an option marked
+    /// `orchestrator`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub requires_user_answer: bool,
     /// Optional local binding key from `AwaitHumanDirective.binds` (e.g. `"plan"`).
@@ -1044,6 +1054,7 @@ impl PendingHuman {
                 .map(|o| WaitOption {
                     label: clip(&o.label, limits::MAX_WAIT_OPTION_LABEL_CHARS),
                     id: o.id,
+                    orchestrator: o.orchestrator,
                 })
                 .collect(),
             action_key: d
@@ -1063,6 +1074,25 @@ impl PendingHuman {
             plan_invalid: false,
             has_structured_bind,
         }
+    }
+
+    /// True when an automatic answer (`answered_by: auto`) may pick `choice`: an option marked
+    /// `orchestrator`, or a decline of an approval that has a deadline. Any other automatic
+    /// answer needs a person instead, so a wait with no deadline takes only marked options.
+    pub fn takes_auto(&self, choice: &str) -> bool {
+        if self
+            .options
+            .iter()
+            .any(|o| o.id == choice && o.orchestrator)
+        {
+            return true;
+        }
+        !self.requires_user_answer
+            && matches!(
+                self.kind,
+                HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
+            )
+            && is_decline_choice(choice)
     }
 
     /// True when this wait carries a structured `{name, sha256}` cell binding whose local plan
@@ -1219,9 +1249,9 @@ impl HumanWaits {
                     answer.choice
                 )));
             }
-            if slot.pending.requires_user_answer && answer.answered_by != AnsweredBy::User {
+            if answer.answered_by != AnsweredBy::User && !slot.pending.takes_auto(&answer.choice) {
                 return Err(BrainClientError::Invalid(
-                    "this wait has no timeout and requires a person to answer".into(),
+                    "only a person may give this answer".into(),
                 ));
             }
             if slot.pending.is_structured_bind_unapprovable()
@@ -3238,10 +3268,12 @@ mod tests {
                     WaitOption {
                         id: "approve".into(),
                         label: "Approve".into(),
+                        orchestrator: false,
                     },
                     WaitOption {
                         id: "not an id".into(),
                         label: "x".into(),
+                        orchestrator: false,
                     },
                 ],
                 action_key: Some("merge".into()),
@@ -3350,10 +3382,12 @@ mod tests {
                     WaitOption {
                         id: "retry".into(),
                         label: "Continue with my answer".into(),
+                        orchestrator: false,
                     },
                     WaitOption {
                         id: "abort".into(),
                         label: "Stop this work".into(),
+                        orchestrator: false,
                     },
                 ],
                 action_key: None,
@@ -3382,6 +3416,7 @@ mod tests {
                 options: vec![WaitOption {
                     id: "approve".into(),
                     label: "Approve".into(),
+                    orchestrator: false,
                 }],
                 action_key: Some("merge".into()),
                 assumed: None,
@@ -3449,6 +3484,7 @@ mod tests {
                 options: vec![WaitOption {
                     id: "approve".into(),
                     label: "Approve".into(),
+                    orchestrator: false,
                 }],
                 action_key: Some("tracker.issue.label".into()),
                 assumed: None,
@@ -3508,6 +3544,7 @@ mod tests {
                 options: vec![WaitOption {
                     id: "approve".into(),
                     label: "Approve".into(),
+                    orchestrator: false,
                 }],
                 action_key: None,
                 assumed: None,
@@ -3601,6 +3638,7 @@ mod tests {
                 options: vec![WaitOption {
                     id: "approve".into(),
                     label: "Approve".into(),
+                    orchestrator: false,
                 }],
                 action_key: None,
                 assumed: None,
@@ -3689,5 +3727,191 @@ mod tests {
         assert_eq!(rejected.plan_body, None);
         assert_eq!(rejected.plan_sha256, None);
         assert!(rejected.plan_invalid);
+    }
+
+    fn answer_rule_wait(
+        kind: HumanWaitKind,
+        expires_at_ms: u64,
+        options: &[(&str, bool)],
+    ) -> AwaitHumanDirective {
+        AwaitHumanDirective {
+            wait_id: "w-rule".into(),
+            step_seq: 4,
+            stage_id: "gate".into(),
+            kind,
+            reason_code: None,
+            question: "Go on?".into(),
+            options: options
+                .iter()
+                .map(|(id, orchestrator)| WaitOption {
+                    id: (*id).into(),
+                    label: (*id).into(),
+                    orchestrator: *orchestrator,
+                })
+                .collect(),
+            action_key: None,
+            assumed: None,
+            assumption_reason: None,
+            expires_at_ms,
+            questions: Vec::new(),
+            timeout: None,
+            binds: None,
+            evidence_stage_id: None,
+            question_fill: None,
+            questions_from: None,
+            reads_stages: Vec::new(),
+            answer_stays_local: None,
+        }
+    }
+
+    /// Answers `choice` as `by`; `Ok(true)` when the answer reached the run, and the wait is
+    /// then closed. A refused answer leaves the wait open.
+    async fn answer_as(d: AwaitHumanDirective, choice: &str, by: AnsweredBy) -> BrainResult<bool> {
+        let waits = HumanWaits::default();
+        let mut rx = waits.register(PendingHuman::from_directive("run-rule", d));
+        let mut answering = tokio::spawn({
+            let waits = waits.clone();
+            let choice = choice.to_owned();
+            async move {
+                waits
+                    .answer(
+                        "run-rule",
+                        HumanAnswer {
+                            wait_id: "w-rule".into(),
+                            choice,
+                            answer: None,
+                            answered_by: by,
+                        },
+                    )
+                    .await
+            }
+        });
+        tokio::select! {
+            got = &mut rx => {
+                let (_, delivered) = got.expect("answer handed to the run");
+                delivered.send(Ok(())).unwrap();
+                answering.await.unwrap().map(|()| true)
+            }
+            res = &mut answering => {
+                // Only a refusal finishes before the run receives the answer.
+                let err = res.unwrap().unwrap_err();
+                assert_eq!(waits.all().len(), 1, "a refused answer leaves the wait open");
+                Err(err)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_with_no_deadline_and_no_marked_option_refuses_every_automatic_answer() {
+        for kind in [
+            HumanWaitKind::ActionApproval,
+            HumanWaitKind::PlanDecision,
+            HumanWaitKind::Question,
+        ] {
+            for choice in ["approve", "reject"] {
+                let d = answer_rule_wait(kind, 0, &[("approve", false), ("reject", false)]);
+                assert!(d.has_no_timeout(), "expires_at_ms 0 is no deadline");
+                let pending = PendingHuman::from_directive("run-rule", d.clone());
+                assert!(pending.requires_user_answer);
+                assert_eq!(pending.expires_at_ms, 0);
+                let e = answer_as(d.clone(), choice, AnsweredBy::Auto)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(e, BrainClientError::Invalid(_)),
+                    "{kind:?} {choice}: {e:?}"
+                );
+                assert!(answer_as(d, choice, AnsweredBy::User).await.unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_leaves_out_its_deadline_waits_for_a_person() {
+        for kind in ["action_approval", "plan_decision", "question"] {
+            let d: AwaitHumanDirective = serde_json::from_value(serde_json::json!({
+                "wait_id": "w-rule", "step_seq": 4, "stage_id": "gate", "kind": kind,
+                "question": "Go on?",
+                "options": [{"id": "approve", "label": "Approve"},
+                            {"id": "reject", "label": "Reject"}]
+            }))
+            .expect("a wait without expires_at_ms parses");
+            assert_eq!(d.expires_at_ms, 0, "{kind}");
+            assert!(d.has_no_timeout(), "{kind}");
+            assert!(
+                PendingHuman::from_directive("run-rule", d.clone()).requires_user_answer,
+                "{kind}"
+            );
+            for choice in ["approve", "reject"] {
+                let e = answer_as(d.clone(), choice, AnsweredBy::Auto)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(e, BrainClientError::Invalid(_)),
+                    "{kind} {choice}: {e:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_with_no_deadline_takes_an_automatic_answer_only_for_its_marked_option() {
+        let d = answer_rule_wait(
+            HumanWaitKind::Question,
+            0,
+            &[("retry", true), ("abort", false)],
+        );
+        assert!(answer_as(d.clone(), "retry", AnsweredBy::Auto)
+            .await
+            .unwrap());
+        let e = answer_as(d.clone(), "abort", AnsweredBy::Auto)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, BrainClientError::Invalid(_)), "{e:?}");
+        assert!(answer_as(d, "abort", AnsweredBy::User).await.unwrap());
+        // The flag reaches the card as the cell sent it, and is left out when false.
+        let shown = serde_json::to_value(PendingHuman::from_directive(
+            "run-rule",
+            answer_rule_wait(
+                HumanWaitKind::Question,
+                0,
+                &[("retry", true), ("abort", false)],
+            ),
+        ))
+        .unwrap();
+        assert_eq!(shown["options"][0]["orchestrator"], true);
+        assert!(shown["options"][1].get("orchestrator").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_approval_with_a_deadline_takes_only_an_automatic_decline() {
+        for kind in [HumanWaitKind::ActionApproval, HumanWaitKind::PlanDecision] {
+            let d = answer_rule_wait(
+                kind,
+                1_900_000_000_000,
+                &[("approve", false), ("reject", false)],
+            );
+            assert!(!d.has_no_timeout());
+            assert!(answer_as(d.clone(), "reject", AnsweredBy::Auto)
+                .await
+                .unwrap());
+            let e = answer_as(d.clone(), "approve", AnsweredBy::Auto)
+                .await
+                .unwrap_err();
+            assert!(matches!(e, BrainClientError::Invalid(_)), "{kind:?}: {e:?}");
+            assert!(answer_as(d, "approve", AnsweredBy::User).await.unwrap());
+        }
+        // A deadline does not open a question to automation: no option of it is a decline.
+        let q = answer_rule_wait(
+            HumanWaitKind::Question,
+            1_900_000_000_000,
+            &[("yes", false), ("no", false)],
+        );
+        for choice in ["yes", "no"] {
+            let e = answer_as(q.clone(), choice, AnsweredBy::Auto)
+                .await
+                .unwrap_err();
+            assert!(matches!(e, BrainClientError::Invalid(_)), "{choice}: {e:?}");
+        }
     }
 }

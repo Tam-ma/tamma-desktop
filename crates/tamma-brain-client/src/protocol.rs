@@ -2243,6 +2243,10 @@ pub enum HumanWaitKind {
 pub struct WaitOption {
     pub id: String,
     pub label: String,
+    /// Engine 15: the Orchestrator may pick this option (`answered_by: auto`). Left out when
+    /// false, and left out means only the person may pick it. Always a JSON boolean.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orchestrator: bool,
 }
 
 /// The question or approval a paused run waits on.
@@ -2263,6 +2267,9 @@ pub struct AwaitHumanDirective {
     pub assumed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assumption_reason: Option<String>,
+    /// When the wait ends without an answer; 0, or left out, means no deadline: only a person
+    /// may answer it (see [`Self::has_no_timeout`]).
+    #[serde(default)]
     pub expires_at_ms: u64,
     /// Questions to answer in one go (`desktop-requirements`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2294,9 +2301,11 @@ pub struct AwaitHumanDirective {
 }
 
 impl AwaitHumanDirective {
-    /// True when the cell declared `timeout: "none"` (no deadline; only `AnsweredBy::User` ends it).
+    /// True when the wait has no deadline: `expires_at_ms` is 0 (how the cell says it), or an
+    /// older `timeout: "none"`. Such a wait never expires and needs a person's answer, except
+    /// an option marked [`WaitOption::orchestrator`].
     pub fn has_no_timeout(&self) -> bool {
-        self.timeout.as_deref() == Some("none")
+        self.expires_at_ms == 0 || self.timeout.as_deref() == Some("none")
     }
 }
 

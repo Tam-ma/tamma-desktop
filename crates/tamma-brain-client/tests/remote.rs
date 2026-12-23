@@ -2714,14 +2714,22 @@ async fn pending_human_attaches_untruncated_local_plan_and_never_sends_it_to_bra
         .as_str()
         .unwrap()
         .to_owned();
-    let auto_resp: RunRespondParams = serde_json::from_value(json!({
-        "run_id": run_auto,
-        "wait_id": wait_auto,
-        "choice": "approve",
-        "answered_by": "auto",
-    }))
-    .unwrap();
-    svc.run_respond(auto_resp).await.unwrap();
+    let auto_resp = |choice: &str| -> RunRespondParams {
+        serde_json::from_value(json!({
+            "run_id": run_auto,
+            "wait_id": wait_auto,
+            "choice": choice,
+            "answered_by": "auto",
+        }))
+        .unwrap()
+    };
+    // Automation may not approve a plan: refused here, before any request, and the run
+    // keeps waiting. It may decline one that has a deadline.
+    let responds = mock.count("/v1/workflows/respond");
+    let e = svc.run_respond(auto_resp("approve")).await.unwrap_err();
+    assert!(matches!(e, BrainClientError::Invalid(_)), "{e:?}");
+    assert_eq!(mock.count("/v1/workflows/respond"), responds);
+    svc.run_respond(auto_resp("reject")).await.unwrap();
     let done_auto = finished(&svc, &run_auto).await;
     assert_eq!(done_auto["status"], "completed", "{done_auto}");
     assert_eq!(

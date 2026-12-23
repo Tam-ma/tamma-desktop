@@ -440,3 +440,127 @@ fn a_respond_is_refused_as_the_server_refuses_it() {
         assert_eq!((status, still_waiting), (200, false));
     }
 }
+
+/// The cell's answer rule: an automatic answer on a catalog flow picks only an option marked
+/// `orchestrator`, or declines an approval that has a deadline; anything else gets
+/// `400 approval_requires_user`, and the run stays at its wait.
+#[test]
+fn an_automatic_answer_the_cell_would_refuse_gets_approval_requires_user() {
+    let ctx = Ctx {
+        ledger: SeatLedger::default(),
+        marker: Arc::new("M".into()),
+        state: Arc::new(Mutex::new(State::default())),
+    };
+    let option = |id: &str, orchestrator: bool| WaitOption {
+        id: id.into(),
+        label: id.into(),
+        orchestrator,
+    };
+    let cases = [
+        // (kind, expires_at_ms, approve marked, choice, by, accepted)
+        (
+            HumanWaitKind::ActionApproval,
+            0,
+            false,
+            "approve",
+            "auto",
+            false,
+        ),
+        (
+            HumanWaitKind::ActionApproval,
+            0,
+            false,
+            "reject",
+            "auto",
+            false,
+        ),
+        (
+            HumanWaitKind::ActionApproval,
+            0,
+            true,
+            "approve",
+            "auto",
+            true,
+        ),
+        (
+            HumanWaitKind::ActionApproval,
+            0,
+            true,
+            "reject",
+            "auto",
+            false,
+        ),
+        (
+            HumanWaitKind::ActionApproval,
+            1_900_000_000_000,
+            false,
+            "reject",
+            "auto",
+            true,
+        ),
+        (
+            HumanWaitKind::ActionApproval,
+            1_900_000_000_000,
+            false,
+            "approve",
+            "auto",
+            false,
+        ),
+        (
+            HumanWaitKind::PlanDecision,
+            1_900_000_000_000,
+            false,
+            "reject",
+            "auto",
+            true,
+        ),
+        (
+            HumanWaitKind::Question,
+            1_900_000_000_000,
+            false,
+            "reject",
+            "auto",
+            false,
+        ),
+        (
+            HumanWaitKind::ActionApproval,
+            0,
+            false,
+            "approve",
+            "user",
+            true,
+        ),
+    ];
+    for (kind, expires, marked, choice, by, accepted) in cases {
+        let mut st = State::default();
+        st.runs.insert(
+            "run".into(),
+            RunState {
+                token: "tok".into(),
+                waiting: Some(("w".into(), expires)),
+                wait_rule: Some((
+                    kind,
+                    vec![option("approve", marked), option("reject", false)],
+                )),
+                ..RunState::default()
+            },
+        );
+        let body = json!({"run_token":"tok","wait_id":"w","choice":choice,"answered_by":by});
+        let (code, reply) = respond(&ctx, &mut st, &body);
+        let case = format!("{kind:?} expires={expires} marked={marked} {choice} by {by}");
+        if accepted {
+            assert_eq!(code, 200, "{case}: {reply}");
+            assert!(st.runs["run"].waiting.is_none(), "{case}");
+        } else {
+            assert_eq!(code, 400, "{case}: {reply}");
+            assert_eq!(
+                reply["message"], "bad request: approval_requires_user",
+                "{case}"
+            );
+            assert!(
+                st.runs["run"].waiting.is_some(),
+                "{case}: the run stays at its wait"
+            );
+        }
+    }
+}

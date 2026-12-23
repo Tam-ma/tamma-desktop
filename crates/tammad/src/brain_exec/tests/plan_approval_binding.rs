@@ -35,10 +35,12 @@ fn make_wait(
             WaitOption {
                 id: "approve".into(),
                 label: "Approve".into(),
+                orchestrator: false,
             },
             WaitOption {
                 id: "reject".into(),
                 label: "Reject".into(),
+                orchestrator: false,
             },
         ],
         action_key: action_key.map(str::to_owned),

@@ -525,10 +525,19 @@ async fn tamma_ai_free_and_paid_flows() {
     )
     .await
     .unwrap_err();
+    // Automation may not approve a plan; it may decline one that has a deadline.
+    c.call(
+        "brain.run.respond",
+        json!({"run_id": paused_id, "wait_id": "wait-1", "choice": "approve",
+               "answer": ANSWER, "answered_by": "auto"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(mock.count("/v1/workflows/respond"), 0);
     let v = c
         .call(
             "brain.run.respond",
-            json!({"run_id": paused_id, "wait_id": "wait-1", "choice": "approve",
+            json!({"run_id": paused_id, "wait_id": "wait-1", "choice": "reject",
                    "answer": ANSWER, "answered_by": "auto"}),
         )
         .await

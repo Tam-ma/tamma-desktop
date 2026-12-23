@@ -124,6 +124,8 @@ struct RunState {
     human_asked: bool,
     /// `(wait_id, expires_at_ms)` of the open wait.
     waiting: Option<(String, u64)>,
+    /// The open wait's kind and options, for the cell's answer rule.
+    wait_rule: Option<(HumanWaitKind, Vec<WaitOption>)>,
     events: Vec<Value>,
     /// Parent only: the human scenario its children run.
     child_human: u8,
@@ -1010,7 +1012,11 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
             let id = cycle_run_of(&st, &body).unwrap_or_default();
             cycle_cancel(&mut st, &id)
         }
-        "/v1/workflows/next-step" => next_step(ctx, &mut st, &body),
+        "/v1/workflows/next-step" => {
+            let out = next_step(ctx, &mut st, &body);
+            note_wait(&mut st, &out);
+            out
+        }
         "/v1/workflows/respond" => respond(ctx, &mut st, &body),
         "/v1/workflows/active" => requirements_active(&st, &body),
         "/v1/workflows/cancel" => requirements_cancel(&mut st, &body),
@@ -1688,10 +1694,12 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             WaitOption {
                                 id: "repair".into(),
                                 label: "Allow one more repair round".into(),
+                                orchestrator: false,
                             },
                             WaitOption {
                                 id: "abort".into(),
                                 label: "Cancel request".into(),
+                                orchestrator: false,
                             },
                         ],
                         action_key: None,
@@ -1745,10 +1753,12 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             WaitOption {
                                 id: "approve".into(),
                                 label: "Approve and run it".into(),
+                                orchestrator: false,
                             },
                             WaitOption {
                                 id: "reject".into(),
                                 label: "Deny (use the fallback)".into(),
+                                orchestrator: false,
                             },
                         ],
                         action_key: req.receipt.action_key.clone(),
@@ -1801,10 +1811,12 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                     WaitOption {
                         id: "approve".into(),
                         label: "Approve".into(),
+                        orchestrator: false,
                     },
                     WaitOption {
                         id: "reject".into(),
                         label: "Reject".into(),
+                        orchestrator: false,
                     },
                 ],
                 action_key: None,
@@ -2152,6 +2164,40 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     }
 }
 
+/// Keeps the kind and options of the wait a run was just sent, for [`respond`]'s answer rule.
+fn note_wait(st: &mut State, out: &(u16, Value)) {
+    let (200, reply) = out else { return };
+    let Ok(Decision::AwaitHuman(w)) = serde_json::from_value::<Decision>(reply["decision"].clone())
+    else {
+        return;
+    };
+    let token = reply["run_token"].as_str().unwrap_or_default();
+    if let Some(r) = st.runs.values_mut().find(|r| r.token == token) {
+        r.wait_rule = Some((w.kind, w.options));
+    }
+}
+
+/// The cell's rule for `answered_by: auto` on a catalog flow: an option marked
+/// `orchestrator`, or a decline of an approval that has a deadline. Anything else needs a
+/// person (`400 approval_requires_user`). An `answer_not_shown` (a reason code, no choice) is
+/// not an answer and is not checked here.
+fn auto_answer_allowed(
+    rule: Option<&(HumanWaitKind, Vec<WaitOption>)>,
+    expires_at_ms: u64,
+    choice: &str,
+) -> bool {
+    let Some((kind, options)) = rule else {
+        return false;
+    };
+    options.iter().any(|o| o.id == choice && o.orchestrator)
+        || (expires_at_ms != 0
+            && matches!(
+                kind,
+                HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
+            )
+            && choice == "reject")
+}
+
 /// Completes a playbook run: `run.finished`, and a `complete` decision it keeps for a later
 /// cancel.
 fn complete_run(st: &mut State, run_id: &str) -> (u16, Value) {
@@ -2307,7 +2353,7 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     if let Some(refused) = respond_refused_for(r, &req) {
         return refused;
     }
-    let Some((wait_id, _)) = r.waiting.clone() else {
+    let Some((wait_id, expires_at_ms)) = r.waiting.clone() else {
         return err(
             409,
             ErrorCode::Conflict,
@@ -2339,7 +2385,18 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     if !matches!(choice.as_str(), "approve" | "reject") {
         return err(400, ErrorCode::BadRequest, "choice");
     }
+    if req.answered_by == Some(crate::protocol::AnsweredBy::Auto)
+        && req.reason_code.is_none()
+        && !auto_answer_allowed(r.wait_rule.as_ref(), expires_at_ms, &choice)
+    {
+        return err(
+            400,
+            ErrorCode::BadRequest,
+            "bad request: approval_requires_user",
+        );
+    }
     r.waiting = None;
+    r.wait_rule = None;
     r.event(
         json!({"kind": "run.resumed", "wait_id": wait_id, "choice": choice,
                    "answered_by": req.answered_by}),
