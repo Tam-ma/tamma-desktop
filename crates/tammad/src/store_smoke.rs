@@ -123,9 +123,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// The home must be one nothing has used: the smoke never runs on a person's Tamma folder.
 pub fn check_fresh(home: &Path) -> Result<(), Failure> {
-    match std::fs::read_dir(home) {
-        Ok(mut entries) if entries.next().is_none() => Ok(()),
-        Ok(_) => Err(Failure::new(
+    match std::fs::read_dir(home).map(|mut entries| entries.next().is_none()) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Failure::new(
             "home.not_fresh",
             "the home folder is not empty; give a new one (mktemp -d)",
         )),
