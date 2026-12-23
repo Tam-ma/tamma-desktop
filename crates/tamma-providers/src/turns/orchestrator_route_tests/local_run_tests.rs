@@ -150,6 +150,9 @@ fn the_persons_answer_covers_the_same_command_only() {
     let push = bash("push", "acme-cloud push --all");
     let key = key_of(&status);
     assert_ne!(key.key, key_of(&push).key, "one key for the whole program");
+    // The same shape (`acme-cloud <1 arg>`), another word: still its own key.
+    let plain_push = bash("push-plain", "acme-cloud push");
+    assert_ne!(key.key, key_of(&plain_push).key, "the words are not pinned");
     let store = Arc::new(CountingMemory::new(vec![(
         key.key.clone(),
         MemorySource::Person,
@@ -173,6 +176,7 @@ fn the_persons_answer_covers_the_same_command_only() {
     assert!(!exec
         .decide(&bash("status-all", "acme-cloud status --all"))
         .is_allow());
+    assert!(!exec.decide(&plain_push).is_allow(), "another word ran");
     assert!(turn.lock().pending.is_empty());
 }
 
