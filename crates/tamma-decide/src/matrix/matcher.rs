@@ -15692,16 +15692,18 @@ fn classify_bash_segment_inner(
     // ([`super::built`]).
     let built_program = !raw_argv0_full.is_empty()
         && !is_trusted_command_path(raw_argv0_full)
+        // The call's own folder: an `env -C` folder is read later, and a program there is not
+        // found here, so it stays a path the rules cannot read.
         && match (
-            eff_ctx.cwd.as_deref().or(eff_ctx.run_root.as_deref()),
-            eff_ctx.run_root.as_deref(),
+            ctx.cwd.as_deref().or(ctx.run_root.as_deref()),
+            ctx.run_root.as_deref(),
         ) {
             (Some(cwd), Some(root)) => super::built::built_in_this_run(
                 raw_argv0_full,
                 cwd,
                 root,
-                eff_ctx.scratch_root.as_deref(),
-                &eff_ctx.inherited_env,
+                ctx.scratch_root.as_deref(),
+                &ctx.inherited_env,
             ),
             _ => false,
         };
