@@ -1341,8 +1341,9 @@ async fn the_store_key_sets_and_every_page_fit_the_frame_with_the_largest_index(
             "sha256": sha256, "size": text.len(), "version": 1,
         });
     }
-    // Then refused entries, each little more than its long key, until the signed index is
-    // within 4 KiB of the largest this app reads.
+    // Then refused entries, each little more than its long key, in batches of 50 (about 17 KiB
+    // of signed index each): the last batch that keeps the index at least 4 KiB under the
+    // largest this app reads, so it ends within about 21 KiB of it.
     let p = Publisher::new();
     let mut refused = 0;
     let index = loop {

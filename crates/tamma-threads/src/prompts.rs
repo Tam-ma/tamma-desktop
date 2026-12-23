@@ -205,11 +205,20 @@ impl Threads {
     /// The Tamma-owned prompt layers for a project (or none): runtime rows for the project,
     /// the user folder, and the verified R2 prompt store. Repository files are not read.
     pub(crate) fn prompt_layers(&self, repo: Option<&Path>) -> Result<role_prompts::Layers> {
+        self.prompt_layers_of(repo, &self.store_prompts())
+    }
+
+    /// [`Self::prompt_layers`] over one snapshot of the store, so a reply built from the same
+    /// snapshot never mixes two store versions.
+    fn prompt_layers_of(
+        &self,
+        repo: Option<&Path>,
+        loaded: &tamma_workflows::flow_store::LoadedPrompts,
+    ) -> Result<role_prompts::Layers> {
         let runtime = match repo {
             Some(repo) => self.inputs(Some(repo))?.runtime,
             None => Vec::new(),
         };
-        let loaded = self.store_prompts();
         let store = role_prompts::StoreStatus {
             downloaded: loaded.seq.is_some(),
             listed: loaded.listed,
@@ -265,8 +274,8 @@ impl Threads {
     pub(crate) fn config_prompts(&self, raw: Value) -> Result<Value> {
         let p: ListParams = parse(raw)?;
         let repo = repo_of(p.repo_path.as_ref())?;
-        let layers = self.prompt_layers(repo.as_deref())?;
         let store = self.store_prompts();
+        let layers = self.prompt_layers_of(repo.as_deref(), &store)?;
         let stages: Vec<Value> = tamma_workflows::role_prompts::STAGE_PROMPTS
             .iter()
             .map(|s| json!({"stage": s.stage, "role": s.role, "action": s.action}))

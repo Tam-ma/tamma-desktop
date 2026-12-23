@@ -44,7 +44,7 @@ export interface PromptEntry {
   frontMatter: PromptFrontMatter;
   /** Workflow stages that use this prompt (`plan`, `implement`, …). */
   stages: string[];
-  /** Set when the action uses its role's general prompt; `body` is that prompt. */
+  /** Set when the action uses its role's general prompt; `config.prompt` gives that prompt's text. */
   fallback?: PromptFallback;
 }
 

@@ -1332,3 +1332,64 @@ fn a_prompt_for_an_alias_role_answered_by_its_system_prompt_is_neither_listed_no
         "PROMPT.UNKNOWN_ROLE_ACTION"
     );
 }
+
+/// The first page carries the store's refused and downloading keys, which a signed index can
+/// make most of a frame: that page's entries get only what they leave, so the whole reply still
+/// fits. Without the cut the page would be the keys plus a full quarter frame of entries.
+#[test]
+fn the_first_page_gives_its_entries_only_what_the_store_keys_leave() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let roles = role_prompts::KNOWN_WIRE_ROLES;
+    let mut loaded = LoadedPrompts {
+        seq: Some(7),
+        ..LoadedPrompts::default()
+    };
+    // About 420 KB of entries: more than a quarter frame.
+    for i in 0..1000 {
+        let role = roles[i % roles.len()];
+        let p = stored(
+            role,
+            &format!("{i:04}-{}", "a".repeat(59)),
+            format!("Prompt {i}.\n"),
+        );
+        loaded.prompts.insert(p.key.clone(), p);
+    }
+    // About 900 KB of refused keys.
+    for i in 0..3600 {
+        loaded
+            .refused
+            .insert(format!("refused-{i:06}-{}", "r".repeat(240)));
+    }
+    loaded.listed = loaded.prompts.len() + loaded.refused.len();
+    t.set_store_prompts(loaded);
+
+    let first = ok(&t, "config.prompts", json!({}));
+    let keys = first["refused"].to_string().len();
+    assert!(keys > 880_000, "{keys} bytes of refused keys");
+    let entries = first["prompts"].to_string().len();
+    // The reply with its envelope, as the router frames it.
+    let bytes = json!({"jsonrpc": "2.0", "id": 1, "result": first})
+        .to_string()
+        .len()
+        + 1;
+    assert!(
+        bytes < tamma_core::MAX_FRAME_BYTES,
+        "page 1 is {bytes} bytes"
+    );
+    assert!(
+        entries < tamma_core::MAX_FRAME_BYTES / 4,
+        "page 1 has {entries} bytes of entries"
+    );
+    assert!(
+        entries > 0 && first["next_after"].is_string(),
+        "page 1 goes on"
+    );
+    // The next page is a full one: no keys, a quarter frame of entries.
+    let next = ok(&t, "config.prompts", json!({"after": first["next_after"]}));
+    assert!(next.get("refused").is_none());
+    assert!(
+        next["prompts"].to_string().len() > entries,
+        "page 2 carries more entries"
+    );
+}
