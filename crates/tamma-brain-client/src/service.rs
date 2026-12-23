@@ -1930,8 +1930,9 @@ impl BrainService {
     /// `brain.run.pending`: the questions and approvals a run (or any descendant run) is
     /// waiting on, or those of every paused run. Memory only; never stored.
     pub fn run_pending(&self, p: RunPendingParams) -> BrainResult<Value> {
+        // A wait held for the Orchestrator is not the person's until it is released.
         let Some(run_id) = p.run_id else {
-            let pending = self.attach_root_ids(self.waits.all());
+            let pending = self.attach_root_ids(self.waits.for_person());
             return Ok(json!({"count": pending.len(), "pending": pending}));
         };
         let r = self
@@ -1940,7 +1941,7 @@ impl BrainService {
             .ok_or_else(|| BrainClientError::NotFound(format!("brain run `{run_id}`")))?;
         let matching: Vec<_> = self
             .waits
-            .all()
+            .for_person()
             .into_iter()
             .filter(|w| w.run_id == r.run_id || self.is_descendant_of(&w.run_id, &r.run_id))
             .collect();
@@ -1951,6 +1952,21 @@ impl BrainService {
             "count": pending.len(),
             "pending": pending,
         }))
+    }
+
+    /// Engine 15: the open wait of `run_id` (or of a run under it) with an option the flow lets
+    /// the Orchestrator pick, held or not. Memory only.
+    pub fn orchestrator_wait(&self, run_id: &str) -> Option<crate::driver::PendingHuman> {
+        self.waits.all().into_iter().find(|w| {
+            w.options.iter().any(|o| o.orchestrator)
+                && (w.run_id == run_id || self.is_descendant_of(&w.run_id, run_id))
+        })
+    }
+
+    /// Holds that wait for the Orchestrator (hidden from `brain.run.pending`) or gives it back
+    /// to the person ([`HumanWaits::set_held`]).
+    pub fn hold_wait(&self, run_id: &str, wait_id: &str, held: bool) -> bool {
+        self.waits.set_held(run_id, wait_id, held)
     }
 
     /// `brain.run.respond`: hands the answer to the paused run, which sends it with

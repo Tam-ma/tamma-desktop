@@ -344,6 +344,53 @@ pub trait CloudPlanner: Send + Sync {
     fn cell_run_presence(&self, _run_id: &str) -> Result<CellRunPresence> {
         Ok(CellRunPresence::Unknown)
     }
+    /// Engine 15: the open wait of `run_id` (or of a run under it) that has an option the
+    /// flow lets the Orchestrator pick, with all its options. `None`: no such wait, and the
+    /// person answers it as before. A planner without Brain waits has none.
+    fn orchestrator_wait(&self, _run_id: &str) -> Result<Option<CloudWait>> {
+        Ok(None)
+    }
+    /// Holds that wait for the Orchestrator (`held`: not shown to the person) or gives it
+    /// back to the person. Returns whether the wait is still open.
+    fn hold_wait(&self, _run_id: &str, _wait_id: &str, _held: bool) -> bool {
+        false
+    }
+    /// Answers that wait as the Orchestrator (`answered_by: auto`) with an option the flow
+    /// flagged. Returns once the Brain took the answer.
+    fn answer_wait(
+        &self,
+        _run_id: &str,
+        _wait_id: &str,
+        _choice: &str,
+        _note: Option<&str>,
+    ) -> Result<()> {
+        Err(WorkflowError::invalid(
+            "This Tamma AI run has no question the Orchestrator can answer.",
+        ))
+    }
+}
+
+/// A Brain run's open wait as [`CloudPlanner::orchestrator_wait`] reads it (memory only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudWait {
+    /// The run that waits (the root run, or a run under it).
+    pub run_id: String,
+    pub wait_id: String,
+    pub stage_id: String,
+    pub question: String,
+    /// Every option, each with the flow's `orchestrator` flag.
+    pub options: Vec<crate::requirements::WaitChoice>,
+}
+
+impl CloudWait {
+    /// The options the flow lets the Orchestrator pick.
+    pub fn orchestrator_options(&self) -> Vec<String> {
+        self.options
+            .iter()
+            .filter(|o| o.orchestrator)
+            .map(|o| o.id.clone())
+            .collect()
+    }
 }
 
 /// What a cancelled debug or coding run wakes: (the work run, the coding run of a hand-off).
@@ -409,6 +456,10 @@ pub struct WorkflowState {
     pub(crate) driving: Mutex<HashMap<String, bool>>,
     /// Signalled whenever a driver releases its claim (synchronous callers wait on it).
     pub(crate) drive_done: Condvar,
+    /// Counts dev-run drive ends and child stops, bumped under `driving` before `drive_done`
+    /// is signalled: a waiter that reads a run with no lock held compares it before it waits,
+    /// so a signal between its read and its wait is not missed (`devrun_run_child`).
+    pub(crate) devrun_signals: std::sync::atomic::AtomicU64,
     /// Cancelled debug and coding runs whose waiter wakes once the run's driver stops: the
     /// driver's run id → (the work run, the coding run) to wake. Changed only under `driving`.
     pub(crate) devrun_wake_on_exit: Mutex<HashMap<String, WakeTargets>>,
@@ -597,6 +648,7 @@ impl Workflows {
             cfg,
             driving: Mutex::new(HashMap::new()),
             drive_done: Condvar::new(),
+            devrun_signals: std::sync::atomic::AtomicU64::new(0),
             devrun_wake_on_exit: Mutex::new(HashMap::new()),
             dev_briefs: Mutex::new(HashMap::new()),
             dev_brain_roles: Mutex::new(HashMap::new()),

@@ -206,6 +206,9 @@ struct State {
     idempotent_start_replay: bool,
     /// Cached `StartRunResponse` per `client_request_id` when `idempotent_start_replay` is enabled.
     start_responses_by_client_request_id: HashMap<String, Value>,
+    /// Engine 15 (see [`MockBrain::set_orchestrator_options`]): option ids every served wait
+    /// flags `orchestrator`. Empty: no flags.
+    orchestrator_options: HashSet<String>,
 }
 
 /// How the cell's compiled workflow leaves the playbook's straight path, as far as the mock
@@ -294,6 +297,15 @@ impl MockBrain {
             stop,
             ledger,
         })
+    }
+
+    /// Engine 15: every wait served from now on flags the options named `ids` as the
+    /// Orchestrator's to pick (`"orchestrator": true`). The cell's answer rule
+    /// ([`answer_refused`]) then reads them as for any marked wait.
+    pub fn set_orchestrator_options(&self, ids: &[&str]) {
+        if let Ok(mut st) = self.state.lock() {
+            st.orchestrator_options = ids.iter().map(|id| (*id).to_owned()).collect();
+        }
     }
 
     /// `http://127.0.0.1:<port>`.
@@ -963,6 +975,45 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         Ok(c) => c,
         Err(e) => return e,
     };
+    let flagged = st.orchestrator_options.clone();
+    let (status, mut out) = route(ctx, &mut st, req, &body, &claims, register_key);
+    if !flagged.is_empty() {
+        flag_options(&mut out, &flagged);
+    }
+    (status, out)
+}
+
+/// Sets `"orchestrator": true` on every wait option in `v` whose id is in `flagged`.
+fn flag_options(v: &mut Value, flagged: &HashSet<String>) {
+    match v {
+        Value::Object(map) => {
+            let is_wait = map.contains_key("wait_id");
+            for (k, child) in map.iter_mut() {
+                if is_wait && k == "options" {
+                    for o in child.as_array_mut().into_iter().flatten() {
+                        if o["id"].as_str().is_some_and(|id| flagged.contains(id)) {
+                            o["orchestrator"] = json!(true);
+                        }
+                    }
+                } else {
+                    flag_options(child, flagged);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|i| flag_options(i, flagged)),
+        _ => {}
+    }
+}
+
+fn route(
+    ctx: &Ctx,
+    st: &mut State,
+    req: &Request,
+    body: &Value,
+    claims: &DpopClaims,
+    register_key: Option<VerifyingKey>,
+) -> (u16, Value) {
+    let body = body.clone();
     match req.path.as_str() {
         "/v1/devices/register" | "/v1/lite/devices/register" => {
             let Some(k) = register_key else {
@@ -999,37 +1050,38 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
                 .headers
                 .get(PROTOCOL_VERSION_HEADER)
                 .is_some_and(|v| v == PROTOCOL_VERSION_V2);
-            start(ctx, &mut st, &body, asked_v2)
+            start(ctx, st, &body, asked_v2)
         }
-        "/v1/workflows/next-step" if req_run_of(&st, &body).is_some() => {
-            requirements_next(ctx, &mut st, &body)
+        "/v1/workflows/next-step" if req_run_of(st, &body).is_some() => {
+            requirements_next(ctx, st, &body)
         }
-        "/v1/workflows/respond" if req_run_of(&st, &body).is_some() => {
-            requirements_respond(ctx, &mut st, &body)
+        "/v1/workflows/respond" if req_run_of(st, &body).is_some() => {
+            requirements_respond(ctx, st, &body)
         }
-        "/v1/workflows/next-step" if dev_run_of(&st, &body).is_some() => {
-            dev_next(ctx, &mut st, &body)
+        "/v1/workflows/next-step" if dev_run_of(st, &body).is_some() => dev_next(ctx, st, &body),
+        "/v1/workflows/respond" if dev_run_of(st, &body).is_some() => dev_respond(ctx, st, &body),
+        "/v1/workflows/cancel" if dev_cancel_target(st, &body).is_some() => {
+            let id = dev_cancel_target(st, &body).unwrap_or_default();
+            dev_cancel(st, &id)
         }
-        "/v1/workflows/respond" if dev_run_of(&st, &body).is_some() => {
-            dev_respond(ctx, &mut st, &body)
-        }
-        "/v1/workflows/cancel" if dev_cancel_target(&st, &body).is_some() => {
-            let id = dev_cancel_target(&st, &body).unwrap_or_default();
-            dev_cancel(&mut st, &id)
-        }
-        "/v1/workflows/cancel" if cycle_run_of(&st, &body).is_some() => {
-            let id = cycle_run_of(&st, &body).unwrap_or_default();
-            cycle_cancel(&mut st, &id)
+        "/v1/workflows/cancel" if cycle_run_of(st, &body).is_some() => {
+            let id = cycle_run_of(st, &body).unwrap_or_default();
+            cycle_cancel(st, &id)
         }
         "/v1/workflows/next-step" => {
-            let out = next_step(ctx, &mut st, &body);
-            note_wait(&mut st, &out);
+            let mut out = next_step(ctx, st, &body);
+            // The flags go on before the wait is noted, so the answer rule sees them.
+            if !st.orchestrator_options.is_empty() {
+                let flagged = st.orchestrator_options.clone();
+                flag_options(&mut out.1, &flagged);
+            }
+            note_wait(st, &out);
             out
         }
-        "/v1/workflows/respond" => respond(ctx, &mut st, &body),
-        "/v1/workflows/active" => requirements_active(&st, &body),
-        "/v1/workflows/cancel" => requirements_cancel(&mut st, &body),
-        "/v1/workflows/events" => run_events(&mut st, &body),
+        "/v1/workflows/respond" => respond(ctx, st, &body),
+        "/v1/workflows/active" => requirements_active(st, &body),
+        "/v1/workflows/cancel" => requirements_cancel(st, &body),
+        "/v1/workflows/events" => run_events(st, &body),
         "/v1/workflows/evaluate" => {
             // Mirrors `BrainCellBridgeService.EvaluateAsync`: any kind other than `ambiguity`
             // requires a receipt before the cell looks up the instance.

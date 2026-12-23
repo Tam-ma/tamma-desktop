@@ -66,6 +66,7 @@ pub struct WaitChoice {
 }
 
 impl WaitChoice {
+    /// A choice only the person may pick.
     pub fn new(id: &str, label: &str) -> Self {
         WaitChoice {
             id: id.into(),
@@ -96,6 +97,43 @@ pub(crate) fn auto_answer_allowed(wait: &ReqWait, choice: &str) -> bool {
             .options
             .iter()
             .any(|o| o.id == choice && o.orchestrator)
+}
+
+/// Whether Tamma itself (the Orchestrator, or a debug hand-off) may pick `choice` on `wait`.
+/// When the flow flagged some options for the Orchestrator, only a flagged option, whatever
+/// the deadline: the flags are the flow's decision of what Tamma may pick. Without flags the
+/// wait is answered as before they existed. The deadline clause of [`auto_answer_allowed`] is
+/// the automation dial's, never Tamma's own answer.
+pub(crate) fn tamma_answer_allowed(wait: &ReqWait, choice: &str) -> bool {
+    !wait.options.iter().any(|o| o.orchestrator)
+        || wait
+            .options
+            .iter()
+            .any(|o| o.id == choice && o.orchestrator)
+}
+
+/// The answer rule for `by` (`person`, `orchestrator`, Tamma's own hand-off, or the
+/// automation dial) picking `choice` on `wait`.
+pub(crate) fn answer_allowed(wait: &ReqWait, by: &str, choice: &str) -> bool {
+    match by {
+        crate::orc::asks::PERSON => true,
+        crate::orc::asks::BY | crate::devruns::driver::HANDOFF => {
+            tamma_answer_allowed(wait, choice)
+        }
+        _ => auto_answer_allowed(wait, choice),
+    }
+}
+
+impl ReqWait {
+    /// The choices the flow lets the Orchestrator pick, in order. Empty: the wait is answered
+    /// as before this flag existed.
+    pub fn orchestrator_options(&self) -> Vec<String> {
+        self.options
+            .iter()
+            .filter(|o| o.orchestrator)
+            .map(|o| o.id.clone())
+            .collect()
+    }
 }
 
 /// What a run waits on from the person.
@@ -375,5 +413,71 @@ impl RequirementsBackend for LocalBackend {
 
     fn cancel(&self, token: &str) -> Result<Advance> {
         Self::advance(Self::load(token)?.cancel())
+    }
+}
+
+#[cfg(test)]
+mod answer_rule_tests {
+    use super::*;
+
+    fn wait(options: &[(&str, bool)], expires_at_ms: Option<i64>) -> ReqWait {
+        ReqWait {
+            wait_id: "w-1".into(),
+            stage_id: "approve".into(),
+            kind: "plan_decision".into(),
+            reason_code: None,
+            question: "Go on?".into(),
+            options: options
+                .iter()
+                .map(|(id, marked)| WaitChoice::new(id, id).for_orchestrator(*marked))
+                .collect(),
+            questions: Vec::new(),
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
+            expires_at_ms,
+        }
+    }
+
+    const ORC: &str = crate::orc::asks::BY;
+    const HANDOFF: &str = crate::devruns::driver::HANDOFF;
+    const DIAL: &str = "automation";
+
+    /// A wait the flow flagged takes only a flagged option from Tamma itself (the
+    /// Orchestrator, or a debug hand-off), with a deadline or without one.
+    #[test]
+    fn a_flagged_wait_takes_only_a_flagged_option_from_tamma_whatever_its_deadline() {
+        for expires in [None, Some(1_900_000_000_000)] {
+            let w = wait(&[("repair", true), ("abort", false)], expires);
+            for by in [ORC, HANDOFF] {
+                assert!(answer_allowed(&w, by, "repair"), "{by} {expires:?}");
+                assert!(!answer_allowed(&w, by, "abort"), "{by} {expires:?}");
+            }
+            assert!(answer_allowed(&w, crate::orc::asks::PERSON, "abort"));
+        }
+    }
+
+    /// The dial's own answer keeps #1096's rule: on a flagged wait it is held to the flags
+    /// only when the wait has no deadline.
+    #[test]
+    fn the_dial_keeps_the_deadline_rule() {
+        let flagged = [("repair", true), ("abort", false)];
+        assert!(!answer_allowed(&wait(&flagged, None), DIAL, "abort"));
+        assert!(answer_allowed(
+            &wait(&flagged, Some(1_900_000_000_000)),
+            DIAL,
+            "abort"
+        ));
+        assert!(answer_allowed(&wait(&flagged, None), DIAL, "repair"));
+    }
+
+    /// Without flags every answerer is answered as before the flags existed.
+    #[test]
+    fn a_wait_without_flags_is_answered_as_before() {
+        let w = wait(&[("approve", false), ("change", false)], None);
+        for by in [ORC, HANDOFF, DIAL, crate::orc::asks::PERSON] {
+            assert!(answer_allowed(&w, by, "approve"), "{by}");
+            assert!(answer_allowed(&w, by, "change"), "{by}");
+        }
     }
 }

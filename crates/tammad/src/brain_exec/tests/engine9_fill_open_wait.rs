@@ -574,6 +574,10 @@ async fn an_open_wait_stays_open_across_many_event_reads_then_takes_the_answer()
         card["requires_user_answer"] == true,
         "the open wait does not require a person's answer"
     );
+    assert!(
+        card.get("held_for_orchestrator").is_none(),
+        "the open wait was held from the person"
+    );
 
     // Many event reads later it is still open, never expired.
     let reads_before = w.mock.count("/v1/workflows/events");

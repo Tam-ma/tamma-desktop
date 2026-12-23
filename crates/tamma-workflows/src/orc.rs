@@ -4797,6 +4797,12 @@ impl Workflows {
             }
             return Ok(json!({"message_id": message_id, "state": "already_handled"}));
         };
+        // A held Tamma AI wait's question is read live, for this turn only: never stored (a
+        // retry below stores `text`, not this).
+        let turn_text = match self.live_brain_wait(&body) {
+            Some(live) => format!("{text}{live}"),
+            None => text.clone(),
+        };
         // Everything after the claim lands in `out`: an error anywhere still records the
         // wake-up's state below and settles what it held, never leaving it `waking`.
         let out = (|| {
@@ -4807,7 +4813,7 @@ impl Workflows {
                 project: project_id,
                 orc_id: &orc_id,
                 message_id,
-                text: &text,
+                text: &turn_text,
                 speaker: speaker
                     .as_deref()
                     .unwrap_or("Wake-up (metadata only; read details with your tools if needed)"),

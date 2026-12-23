@@ -2541,8 +2541,15 @@ impl Workflows {
         let Some(wait) = row.wait.as_ref() else {
             return Ok(false);
         };
-        let Some(wf) =
-            crate::orc::asks::mediating_run(tx, self.has_waker(), row.work_workflow_id.as_deref())?
+        // Options the flow lets the Orchestrator pick: then it is asked first on any run, and
+        // sees only those (plus giving the person the card).
+        let flagged = wait.orchestrator_options();
+        let Some(wf) = crate::orc::asks::mediating_run_for(
+            tx,
+            self.has_waker(),
+            row.work_workflow_id.as_deref(),
+            !flagged.is_empty(),
+        )?
         else {
             return Ok(false);
         };
@@ -2567,7 +2574,12 @@ impl Workflows {
                 reason: Some(wait.kind.as_str()),
                 question: &wait.question,
                 questions: Value::Array(questions),
-                options: wait.options.iter().map(|o| o.id.clone()).collect(),
+                options: if flagged.is_empty() {
+                    wait.options.iter().map(|o| o.id.clone()).collect()
+                } else {
+                    flagged.clone()
+                },
+                flagged: !flagged.is_empty(),
                 note,
                 task: Value::Null,
                 draft_document: draft_document.as_deref(),
@@ -2658,7 +2670,7 @@ impl Workflows {
             if !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
-            if by != crate::orc::asks::PERSON && !super::auto_answer_allowed(&wait, &choice) {
+            if !super::answer_allowed(&wait, by, &choice) {
                 return Err(WorkflowError::invalid(
                     "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator.",
                 ));

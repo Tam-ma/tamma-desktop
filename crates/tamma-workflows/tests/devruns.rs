@@ -1538,6 +1538,11 @@ struct FakeBrain {
     active: Mutex<Active>,
     /// The thread each `/workflows/active` call asked for.
     active_calls: Mutex<Vec<Option<String>>>,
+    /// Engine 15: the options (with the flow's `orchestrator` flags) the server sends on a
+    /// `needs_debug` wait instead of the local policy's.
+    needs_debug_options: Mutex<Option<Vec<tamma_workflows::requirements::WaitChoice>>>,
+    /// The deadline the server gives that wait (none: it has none).
+    needs_debug_deadline: Mutex<Option<i64>>,
     /// The choices this server marks for the Orchestrator (`orchestrator: true`) on its waits.
     marks: Mutex<Vec<&'static str>>,
 }
@@ -1627,6 +1632,8 @@ impl FakeBrain {
                 cancel_hold: Mutex::new(None),
                 active: Mutex::new(Active::Unsupported),
                 active_calls: Mutex::new(Vec::new()),
+                needs_debug_options: Mutex::new(None),
+                needs_debug_deadline: Mutex::new(None),
                 marks: Mutex::new(Vec::new()),
             })
         };
@@ -1642,6 +1649,16 @@ impl FakeBrain {
             let marks = self.marks.lock().unwrap();
             for o in &mut w.options {
                 o.orchestrator = marks.contains(&o.id.as_str());
+            }
+            drop(marks);
+            // The server's own options on a `needs_debug` wait, flags and all.
+            if w.reason_code.as_deref() == Some(coding::NEEDS_DEBUG) {
+                if let Some(options) = self.needs_debug_options.lock().unwrap().clone() {
+                    w.options = options;
+                }
+                if let Some(at) = *self.needs_debug_deadline.lock().unwrap() {
+                    w.expires_at_ms = Some(at);
+                }
             }
         }
         a
@@ -6995,8 +7012,8 @@ fn green_that_passes(agent: &ScriptedDevAgent) {
 /// Skipped in coding, the program stays skipped in the debug hand-off: the person is not asked
 /// again (the debug run, blocked by it under another name, escalates), and every later turn of
 /// the chain is told to report its checks as n/a. The debug run ended without a root cause, so
-/// the coding run escalates with it instead of trying green again the same way (#roombook
-/// v0.1.51: green ⇄ debug went round for 2h18m after a debug run escalated).
+/// the coding run does not try green again the same way (#roombook v0.1.51: green ⇄ debug
+/// went round for 2h18m after a debug run escalated): it waits, and the person stops it.
 #[test]
 fn a_skipped_program_stays_skipped_across_the_debug_hand_off() {
     let f = fx();
@@ -7035,10 +7052,17 @@ fn a_skipped_program_stays_skipped_across_the_debug_hand_off() {
         child["outcome_code"],
         tamma_workflows::devruns::missing_tool::STILL_MISSING
     );
+    let waiting = get(&wf, &coding_id);
+    assert_eq!(waiting["status"], "active", "{waiting}");
+    assert_eq!(
+        waiting["wait"]["reason_code"],
+        coding::NEEDS_DEBUG,
+        "{waiting}"
+    );
+    respond(&wf, &coding_id, coding::CHOICE_ABORT);
     let coding_run = get(&wf, &coding_id);
     assert_eq!(coding_run["status"], "escalated", "{coding_run}");
     assert_eq!(coding_run["outcome_code"], coding::DEBUG_ESCALATED);
-    assert_eq!(coding_run["answered_by"], "debug_handoff");
     // The card says why the change was handed to debugging: here, the tests kept failing.
     assert_eq!(
         coding_run["summary"]["handoff_failure"], "tests_not_passing",
@@ -15768,4 +15792,493 @@ fn an_editing_step_naming_a_stage_with_no_result_does_not_run() {
         last_error.contains("self_review") && last_error.contains("no saved result"),
         "{last_error}"
     );
+}
+
+// --- Engine 15 (coding 2.1.0): a hand-off Tamma does not answer itself asks the Orchestrator ---
+
+/// The server's `needs_debug` wait: `retry` and `redesign` the Orchestrator may pick, `abort`
+/// (it ends the run) the person's only.
+fn flagged_needs_debug(brain: &FakeBrain) {
+    use tamma_workflows::requirements::WaitChoice;
+    *brain.needs_debug_options.lock().unwrap() = Some(vec![
+        WaitChoice::new("retry", "Retry with the root cause").for_orchestrator(true),
+        WaitChoice::new("redesign", "Design it again").for_orchestrator(true),
+        WaitChoice::new("abort", "Stop").for_orchestrator(false),
+    ]);
+}
+
+/// The server halts the hand-off's debug run at its first step: no root cause.
+fn debug_run_finds_nothing(brain: &FakeBrain) {
+    *brain.inject.lock().unwrap() = Some(Inject::decide(
+        tamma_workflows::devruns::DevDecision::Halt {
+            code: "step_failed".into(),
+            message: "The hunt failed.".into(),
+        },
+    ));
+}
+
+/// A person's own work run (it failed at once: only that it exists matters).
+fn persons_run(f: &Fx, wf: &Workflows) -> String {
+    wf.workflow_start(
+        json!({
+            "definition_id": "adl.issue-to-pr",
+            "project_id": "proj",
+            "repo_path": f.repo.to_string_lossy(),
+            "base_ref": "refs/heads/does-not-exist",
+        }),
+        "local:test",
+    )
+    .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// What the coding run sent the server after its hand-off started (answers only).
+fn answers_sent(sent: &Mutex<Vec<String>>) -> Vec<Value> {
+    sent.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.get("choice").is_some() && v.get("answered_by").is_some())
+        .collect()
+}
+
+/// The coding run `id` reached `needs_debug` and its hand-off's debug run ended as `child`
+/// (`halted` or `completed`), and Tamma did not answer the wait itself: nothing was
+/// answered, and the wait was held for the Orchestrator with only the flagged options
+/// (`options`), its question saying `found`. Returns the wake-up's message id.
+fn hand_off_asks_the_orchestrator(
+    f: &Fx,
+    wf: &Workflows,
+    sent: &Mutex<Vec<String>>,
+    woken: &Woken,
+    id: &str,
+    (child_status, found, options): (&str, &str, Value),
+) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let r = get(wf, id);
+        if r["wait"]["reason_code"] == coding::NEEDS_DEBUG && !woken.lock().unwrap().is_empty() {
+            break;
+        }
+        if let Some(child) = devruns(wf)
+            .into_iter()
+            .find(|c| c["parent_run_id"] == id && c["status"] == "active")
+        {
+            let _ = wf.devrun_drive(child["run_id"].as_str().unwrap());
+        } else if r["phase"] == "human" {
+            let _ = wf.devrun_drive(id);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the wait was never held for the Orchestrator"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let child = devruns(wf)
+        .into_iter()
+        .find(|c| c["parent_run_id"] == id)
+        .unwrap();
+    assert_eq!(
+        child["status"], child_status,
+        "the debug child ended other than expected"
+    );
+    assert!(answers_sent(sent).is_empty(), "nothing answered");
+    let r = get(wf, id);
+    assert_eq!(r["status"], "active", "the coding run is no longer active");
+    assert_eq!(r["waiting_for_you"], false, "held, not the person's card");
+    let (message_id, body) = ask_wakes(f).pop().unwrap();
+    assert_eq!(woken.lock().unwrap().last().unwrap().1, message_id);
+    assert_eq!(body["ask"]["kind"], "devrun");
+    assert_eq!(body["ask"]["options"], options);
+    let question = body["ask"]["question"].as_str().unwrap();
+    assert!(
+        question.contains(child["run_id"].as_str().unwrap()) && question.contains(found),
+        "the Orchestrator's question names neither the debug run nor what it found"
+    );
+    message_id
+}
+
+/// [`hand_off_asks_the_orchestrator`] for a debug run that found no root cause.
+fn no_root_cause_asks_the_orchestrator(
+    f: &Fx,
+    wf: &Workflows,
+    sent: &Mutex<Vec<String>>,
+    woken: &Woken,
+    id: &str,
+) -> String {
+    hand_off_asks_the_orchestrator(
+        f,
+        wf,
+        sent,
+        woken,
+        id,
+        (
+            "halted",
+            "without a confirmed root cause",
+            json!(["retry", "redesign", "ask_person"]),
+        ),
+    )
+}
+
+/// The Orchestrator may not stop the run (the person's option), and picks `redesign`: the run
+/// goes on, answered as the Orchestrator's (sent as `auto`, never as the person's).
+fn orchestrator_redesigns(
+    f: &Fx,
+    wf: &Workflows,
+    sent: &Mutex<Vec<String>>,
+    work: &str,
+    message_id: &str,
+) {
+    orc_says(
+        f,
+        "Stopping it.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "abort"}),
+        )],
+    );
+    orc_says(
+        f,
+        "Designing it again.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "redesign", "note": "Keep the greeting in one module."}),
+        )],
+    );
+    orc_says(f, "Done.", vec![]);
+    let out = wf.orc_wake("proj", message_id).unwrap();
+    assert_eq!(
+        out["tool_results"][0]["status"], "failed",
+        "the unflagged answer was not refused"
+    );
+    assert!(
+        out["tool_results"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Only the person can give this answer"),
+        "the unflagged answer was refused for another reason"
+    );
+    assert_eq!(
+        out["tool_results"][1]["status"], "completed",
+        "the flagged answer did not complete"
+    );
+    let answers = answers_sent(sent);
+    assert_eq!(
+        answers.len(),
+        1,
+        "not exactly one answer was sent to Tamma AI"
+    );
+    assert_eq!(answers[0]["choice"], "redesign");
+    assert_eq!(answers[0]["answered_by"], "orchestrator");
+}
+
+/// A coding run of `work` that reaches `needs_debug` on Tamma AI, its hand-off's debug run
+/// finding nothing, the server completing it after the answer. Returns the run.
+fn coding_handoff_on(f: &Fx, brains: &[Arc<FakeBrain>], wf: &Workflows, work: &str) -> String {
+    script_coding_to_handoff(f);
+    debug_run_finds_nothing(&brains[0]);
+    brains[1]
+        .respond_with
+        .lock()
+        .unwrap()
+        .push(tamma_workflows::devruns::DevDecision::Complete { body: json!({}) });
+    let mut spec = coding_spec(f);
+    spec.work_workflow_id = work.to_owned();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    id
+}
+
+#[test]
+fn a_hand_off_without_a_root_cause_asks_the_orchestrator_and_sends_nothing() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let woken = recording_waker(&wf);
+    flagged_needs_debug(&brains[1]);
+    let work = persons_run(&f, &wf);
+    let id = coding_handoff_on(&f, &brains, &wf, &work);
+    no_root_cause_asks_the_orchestrator(&f, &wf, &sent, &woken, &id);
+}
+
+#[test]
+fn the_orchestrator_picks_redesign_after_a_hand_off_without_a_root_cause_and_the_run_goes_on() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let woken = recording_waker(&wf);
+    flagged_needs_debug(&brains[1]);
+    let work = persons_run(&f, &wf);
+    let id = coding_handoff_on(&f, &brains, &wf, &work);
+    let message_id = no_root_cause_asks_the_orchestrator(&f, &wf, &sent, &woken, &id);
+    orchestrator_redesigns(&f, &wf, &sent, &work, &message_id);
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "the coding run did not complete");
+    assert_eq!(
+        r["answered_by"], "orchestrator",
+        "the coding run was not answered by the Orchestrator"
+    );
+}
+
+/// A deadline does not widen what the Orchestrator may pick on a wait the flow flagged: on
+/// its own run (no hold check in front), the dev run's answer rule refuses `abort`.
+#[test]
+fn a_flagged_wait_with_a_deadline_still_takes_only_a_flagged_option_from_the_orchestrator() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let woken = recording_waker(&wf);
+    flagged_needs_debug(&brains[1]);
+    *brains[1].needs_debug_deadline.lock().unwrap() = Some(1_900_000_000_000);
+    let work = orchestrators_run(&f, &wf);
+    let id = coding_handoff_on(&f, &brains, &wf, &work);
+    let message_id = no_root_cause_asks_the_orchestrator(&f, &wf, &sent, &woken, &id);
+    assert!(get(&wf, &id)["wait"]["expires_at_ms"].is_number());
+    orchestrator_redesigns(&f, &wf, &sent, &work, &message_id);
+}
+
+/// The hand-off answers only as the flow lets Tamma: a debug run that found the root cause
+/// would retry, but the flow flags only `redesign`, so the wait goes to the Orchestrator with
+/// what the debug run found, and nothing is sent.
+#[test]
+fn a_hand_off_whose_flow_flags_only_redesign_does_not_retry_on_its_own() {
+    use tamma_workflows::requirements::WaitChoice;
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let woken = recording_waker(&wf);
+    *brains[1].needs_debug_options.lock().unwrap() = Some(vec![
+        WaitChoice::new("retry", "Retry with the root cause"),
+        WaitChoice::new("redesign", "Design it again").for_orchestrator(true),
+        WaitChoice::new("abort", "Stop"),
+    ]);
+    script_coding_to_handoff(&f);
+    script_debug_hunt(&f.agent, "ROOT CAUSE: greet returns the wrong case.");
+    let work = persons_run(&f, &wf);
+    let mut spec = coding_spec(&f);
+    spec.work_workflow_id = work.clone();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    hand_off_asks_the_orchestrator(
+        &f,
+        &wf,
+        &sent,
+        &woken,
+        &id,
+        (
+            "completed",
+            "the flow does not let Tamma answer `retry` on its own",
+            json!(["redesign", "ask_person"]),
+        ),
+    );
+    assert_ne!(get(&wf, &id)["answered_by"], "debug_handoff");
+}
+
+/// On a person's run the Orchestrator answers only the wait held for it with flagged options:
+/// another wait of the same run, given to the person, is refused.
+#[test]
+fn the_orchestrator_answers_only_the_wait_held_for_it_on_a_persons_run() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let woken = recording_waker(&wf);
+    flagged_needs_debug(&brains[1]);
+    let work = persons_run(&f, &wf);
+    let id = coding_handoff_on(&f, &brains, &wf, &work);
+    let message_id = no_root_cause_asks_the_orchestrator(&f, &wf, &sent, &woken, &id);
+    // A second wait of the same run, not flagged: a debug run's question, for the person.
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local",
+            "verdict": "clarify", "questions": [{"text": "Should greet trim spaces?", "options": ["Yes", "No"]}]}),
+    );
+    let mut other = start_spec(&f, Kind::Debug, Some(vec!["cargo".into(), "test".into()]));
+    other.work_workflow_id = work.clone();
+    // A stage of its own: a start for the coding run's stage would return the coding run.
+    other.work_stage = "investigate/devrun".into();
+    let other = wf.devrun_start(&other).unwrap();
+    wf.devrun_drive(&other).unwrap();
+    let before = get(&wf, &other);
+    assert_eq!(
+        before["waiting_for_you"], true,
+        "the second debug run does not wait for the person"
+    );
+    let wait_id = before["wait"]["wait_id"].as_str().unwrap().to_owned();
+    let choice = before["wait"]["options"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    orc_says(
+        &f,
+        "Answering the other question.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "run_id": other, "choice": choice}),
+        )],
+    );
+    orc_says(&f, "Done.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(
+        out["tool_results"][0]["status"], "failed",
+        "the Orchestrator's answer to the other wait was not refused"
+    );
+    assert!(
+        out["tool_results"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("This run is not yours"),
+        "the other wait was refused for another reason"
+    );
+    let after = get(&wf, &other);
+    assert_eq!(after["wait"]["wait_id"], wait_id.as_str());
+    assert_eq!(after["waiting_for_you"], true);
+    assert!(answers_sent(&sent).is_empty());
+}
+
+/// The same, for a coding run an issue cycle on Tamma AI spawned (`run_child`): the cycle's
+/// step waits with the child until the Orchestrator answers, and then the child goes on.
+/// How [`issue_cycle_child_hand_off`] ends the child's wait.
+enum ChildEnd {
+    Redesign,
+    Stop,
+    /// The daemon counts its running work (the quit check) many times while the child waits,
+    /// then the cycle stops.
+    CountWhileWaiting,
+}
+
+fn issue_cycle_child_hand_off(end: ChildEnd) {
+    use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = Arc::new(f.open_on_brain(&brains));
+    let woken = recording_waker(&wf);
+    flagged_needs_debug(&brains[1]);
+    script_coding_to_handoff(&f);
+    debug_run_finds_nothing(&brains[0]);
+    brains[1]
+        .respond_with
+        .lock()
+        .unwrap()
+        .push(DevDecision::Complete { body: json!({}) });
+    let work = persons_run(&f, &wf);
+    let ctx = tamma_workflows::requirements::RunContext {
+        device_id: "d-1".into(),
+        thread_id: "t-1".into(),
+        project_id: None,
+        request_id: None,
+        origin: "issue".into(),
+    };
+    let spawned = brains[1]
+        .start(
+            "srv",
+            &ctx,
+            &tamma_workflows::devruns::StartSpec::default(),
+            0,
+        )
+        .unwrap();
+    let DevDecision::Execute {
+        stage_id,
+        step_seq,
+        brief,
+        ..
+    } = spawned.decision
+    else {
+        panic!("not a step");
+    };
+    let mut start = coding_spec(&f);
+    start.work_workflow_id = work.clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (wf_bg, stop_bg) = (wf.clone(), stop.clone());
+    let child = std::thread::spawn(move || {
+        wf_bg.devrun_run_child(
+            DevChild {
+                start,
+                remote_run_id: "run-1-coding-2".into(),
+                token: spawned.token,
+                stage_id,
+                step_seq,
+                brief,
+                brain_role: None,
+            },
+            &|| stop_bg.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let id = loop {
+        if let Some(r) = devruns(&wf)
+            .into_iter()
+            .find(|r| r["remote_run_id"] == "run-1-coding-2")
+        {
+            break r["run_id"].as_str().unwrap().to_owned();
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let message_id = no_root_cause_asks_the_orchestrator(&f, &wf, &sent, &woken, &id);
+    assert!(
+        !child.is_finished(),
+        "the cycle's step waits with its child"
+    );
+    if let ChildEnd::Redesign = end {
+        orchestrator_redesigns(&f, &wf, &sent, &work, &message_id);
+        let (status, _) = child.join().unwrap().unwrap();
+        assert_eq!(status, "completed");
+        return;
+    }
+    if let ChildEnd::CountWhileWaiting = end {
+        // The waiting step and the quit check take the store and the drive claims in the
+        // same order: counting never hangs while the child waits. Stopping a child that does
+        // not exist wakes the waiting step over and over, so it looks at its child while the
+        // count runs.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let counting = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (wf_count, counting_done) = (wf.clone(), counting.clone());
+        std::thread::spawn(move || {
+            for _ in 0..500 {
+                wf_count.running_workflow_count().unwrap();
+            }
+            counting_done.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = done_tx.send(());
+        });
+        let (wf_wake, work_wake) = (wf.clone(), work.clone());
+        let waker = std::thread::spawn(move || {
+            while counting.load(std::sync::atomic::Ordering::SeqCst) {
+                wf_wake
+                    .devrun_stop_child(&work_wake, "run-9-coding-9")
+                    .unwrap();
+            }
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(20)).is_ok(),
+            "counting running work hung while a cycle's step waited with its child"
+        );
+        waker.join().unwrap();
+        assert!(
+            !child.is_finished(),
+            "the cycle's step still waits with its child"
+        );
+    }
+    // The cycle stops, as its watcher stops the child: the step stops waiting at once.
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    wf.devrun_stop_child(&work, "run-1-coding-2").unwrap();
+    let _ = child.join().unwrap();
+    assert!(answers_sent(&sent).is_empty());
+}
+
+#[test]
+fn an_issue_cycle_childs_hand_off_without_a_root_cause_asks_the_orchestrator_and_sends_nothing() {
+    issue_cycle_child_hand_off(ChildEnd::Stop);
+}
+
+#[test]
+fn counting_running_work_never_hangs_while_a_cycles_step_waits_with_its_child() {
+    issue_cycle_child_hand_off(ChildEnd::CountWhileWaiting);
+}
+
+#[test]
+fn an_issue_cycle_child_goes_on_when_the_orchestrator_picks_redesign() {
+    issue_cycle_child_hand_off(ChildEnd::Redesign);
 }

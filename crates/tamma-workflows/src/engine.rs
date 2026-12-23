@@ -7743,59 +7743,14 @@ impl Workflows {
     }
 
     /// Posts, once per Tamma AI run (not once per wait), the Orchestrator's chat message that the run paused for
-    /// the person's answer. The app shows the run's open questions under this message (by its
-    /// `runId`), answerable there; Settings lists them too. The question itself is not
-    /// repeated here: it is never stored on this computer.
+    /// the person's answer ([`post_cloud_waiting`]).
     fn note_cloud_waiting(&self, wf: &WorkflowRow, run_id: &str) -> Result<()> {
-        const KIND: &str = "tamma_ai.waiting";
-        const TEXT: &str = "Tamma AI paused this work and is waiting for your answer. \
-            Its question is below; the work carries on once you answer it. \
-            (It is also in Settings \u{2192} Tamma AI \u{2192} Runs waiting on an answer.)";
-        let project = if wf.project_id.is_empty() {
-            crate::orc::DEFAULT_PROJECT
-        } else {
-            wf.project_id.as_str()
-        };
-        let posted = |c: &Connection| -> Result<bool> {
-            Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM orc_messages WHERE kind = ?1 AND correlation_id = ?2)",
-                params![KIND, run_id],
-                |r| r.get(0),
-            )?)
-        };
         // Said already (an earlier drive, or before a restart): no write transaction at all.
-        if self.read(posted)? {
+        if self.read(|c| cloud_waiting_posted(c, run_id))? {
             return Ok(());
         }
         let now = self.now();
-        self.tx(|tx| {
-            // Checked again under the write lock, so two drives never both post.
-            if posted(tx)? {
-                return Ok(());
-            }
-            let orc_id = crate::orc::ensure_orc(tx, project, &now)?;
-            let id = crate::orc::record_message(
-                tx,
-                &crate::orc::OrcMessage {
-                    channel: "chat",
-                    direction: "outbound",
-                    project_id: project,
-                    kind: KIND,
-                    body: json!({"text": TEXT, "run_id": run_id, "workflow_id": wf.workflow_id}),
-                    correlation_id: Some(run_id),
-                    causation_id: None,
-                },
-                &now,
-            )?;
-            ev(
-                "ORC.MESSAGE.APPENDED",
-                json!({"projectId": project, "text": TEXT, "author": "orc", "messageId": id,
-                    "kind": KIND, "runId": run_id, "workflowId": wf.workflow_id}),
-            )
-            .tag("projectId", project)
-            .tag("orcId", &orc_id)
-            .emit(tx)
-        })
+        self.tx(|tx| post_cloud_waiting(tx, wf, run_id, &now))
     }
 
     /// Posts a non-delivering Tamma AI playbook's final redacted result for `run_id` to the
@@ -8109,7 +8064,19 @@ impl Workflows {
                     // The question lives with the Tamma AI run (memory only), not in this
                     // run's tasks: say once in the chat that the work waits for the person,
                     // so a paused run is never a silent one.
-                    if status == "awaiting_human" && noted_waiting_for.as_deref() != Some(&id) {
+                    // A wait with options the flow lets the Orchestrator pick goes to it first
+                    // (on any run): nothing is said to the person while it is held.
+                    let held = status == "awaiting_human"
+                        && self
+                            .brain_wait_to_orchestrator(cloud.as_ref(), wf, &id)
+                            .unwrap_or_else(|e| {
+                                tracing::warn!(error = %e, "could not hold a Tamma AI question for the Orchestrator");
+                                false
+                            });
+                    if status == "awaiting_human"
+                        && !held
+                        && noted_waiting_for.as_deref() != Some(&id)
+                    {
                         noted_waiting_for = Some(id.clone());
                         // Warned once per drive; a later drive tries again.
                         if let Err(e) = self.note_cloud_waiting(wf, &id) {
@@ -12635,6 +12602,7 @@ impl Workflows {
                             question: &summary,
                             questions: json!([]),
                             options: vec!["request_revision".into(), "reject".into()],
+                            flagged: false,
                             note: &note,
                             task,
                             draft_document: None,
@@ -13497,6 +13465,62 @@ impl Drop for AfterDrive<'_> {
             ),
         }
     }
+}
+
+const CLOUD_WAITING_KIND: &str = "tamma_ai.waiting";
+
+fn cloud_waiting_posted(c: &Connection, run_id: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orc_messages WHERE kind = ?1 AND correlation_id = ?2)",
+        params![CLOUD_WAITING_KIND, run_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Posts, once per Tamma AI run (not once per wait), the Orchestrator's chat message that the
+/// run paused for the person's answer. The app shows the run's open questions under this
+/// message (by its `runId`), answerable there; Settings lists them too. The question itself is
+/// not repeated here: it is never stored on this computer. Checked under the write lock, so two
+/// drives never both post.
+pub(crate) fn post_cloud_waiting(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    run_id: &str,
+    now: &str,
+) -> Result<()> {
+    const TEXT: &str = "Tamma AI paused this work and is waiting for your answer. \
+        Its question is below; the work carries on once you answer it. \
+        (It is also in Settings \u{2192} Tamma AI \u{2192} Runs waiting on an answer.)";
+    if cloud_waiting_posted(tx, run_id)? {
+        return Ok(());
+    }
+    let project = if wf.project_id.is_empty() {
+        crate::orc::DEFAULT_PROJECT
+    } else {
+        wf.project_id.as_str()
+    };
+    let orc_id = crate::orc::ensure_orc(tx, project, now)?;
+    let id = crate::orc::record_message(
+        tx,
+        &crate::orc::OrcMessage {
+            channel: "chat",
+            direction: "outbound",
+            project_id: project,
+            kind: CLOUD_WAITING_KIND,
+            body: json!({"text": TEXT, "run_id": run_id, "workflow_id": wf.workflow_id}),
+            correlation_id: Some(run_id),
+            causation_id: None,
+        },
+        now,
+    )?;
+    ev(
+        "ORC.MESSAGE.APPENDED",
+        json!({"projectId": project, "text": TEXT, "author": "orc", "messageId": id,
+            "kind": CLOUD_WAITING_KIND, "runId": run_id, "workflowId": wf.workflow_id}),
+    )
+    .tag("projectId", project)
+    .tag("orcId", &orc_id)
+    .emit(tx)
 }
 
 #[cfg(test)]

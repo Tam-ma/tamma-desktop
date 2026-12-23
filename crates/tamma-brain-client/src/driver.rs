@@ -1041,6 +1041,10 @@ pub struct PendingHuman {
     /// `orchestrator`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub requires_user_answer: bool,
+    /// Held for the Orchestrator ([`HumanWaits::set_held`]): not shown to the person until it
+    /// is released. Local only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub held_for_orchestrator: bool,
     /// Optional local binding key from `AwaitHumanDirective.binds` (e.g. `"plan"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binds: Option<String>,
@@ -1116,6 +1120,7 @@ impl PendingHuman {
                 .filter(|k| is_delivery_action(k) || is_wire_id(k)),
             expires_at_ms: d.expires_at_ms,
             requires_user_answer: no_timeout,
+            held_for_orchestrator: false,
             binds: d
                 .binds
                 .as_ref()
@@ -1130,17 +1135,27 @@ impl PendingHuman {
         }
     }
 
+    /// The options the flow lets the Orchestrator pick (`answered_by: auto`), in order.
+    pub fn orchestrator_options(&self) -> Vec<String> {
+        self.options
+            .iter()
+            .filter(|o| o.orchestrator)
+            .map(|o| o.id.clone())
+            .collect()
+    }
+
     /// True when an automatic answer (`answered_by: auto`) may pick `choice`: one of the
-    /// wait's options, and either marked `orchestrator` or the `decline` option of an
-    /// approval that has a deadline (names compared exactly, as the cell names them). Any
-    /// other automatic answer needs a person instead, so a wait with no deadline takes only
-    /// marked options.
+    /// wait's options, and either marked `orchestrator` or, on a wait with no marked option,
+    /// the `decline` option of an approval that has a deadline (names compared exactly, as the
+    /// cell names them). Any other automatic answer needs a person instead: a wait with marks
+    /// or with no deadline takes only marked options, as the cell's rule does.
     pub fn takes_auto(&self, choice: &str) -> bool {
         let Some(option) = self.options.iter().find(|o| o.id == choice) else {
             return false;
         };
         option.orchestrator
-            || (!self.requires_user_answer
+            || (!self.options.iter().any(|o| o.orchestrator)
+                && !self.requires_user_answer
                 && matches!(
                     self.kind,
                     HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
@@ -1264,6 +1279,33 @@ impl HumanWaits {
             ))
         });
         v
+    }
+
+    /// Every open wait the person is shown: [`Self::all`] without the ones held for the
+    /// Orchestrator.
+    pub fn for_person(&self) -> Vec<PendingHuman> {
+        let mut v = self.all();
+        v.retain(|w| !w.held_for_orchestrator);
+        v
+    }
+
+    /// Holds the open wait `wait_id` of `run_id` for the Orchestrator (`held`), or gives it
+    /// back to the person. Only a wait with an option the flow flagged can be held. Returns
+    /// whether that wait is open (and, to hold it, holdable).
+    pub fn set_held(&self, run_id: &str, wait_id: &str, held: bool) -> bool {
+        let Ok(mut g) = self.0.lock() else {
+            return false;
+        };
+        match g.get_mut(run_id) {
+            Some(slot)
+                if slot.pending.wait_id == wait_id
+                    && (!held || slot.pending.options.iter().any(|o| o.orchestrator)) =>
+            {
+                slot.pending.held_for_orchestrator = held;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Hands the answer to the paused run and waits until `respond` was sent (or failed).
@@ -3682,6 +3724,85 @@ mod tests {
         assert!(waits.all().is_empty());
     }
 
+    fn flagged_wait(run_id: &str) -> PendingHuman {
+        let opt = |id: &str, orchestrator: bool| WaitOption {
+            id: id.into(),
+            label: id.into(),
+            orchestrator,
+        };
+        PendingHuman::from_directive(
+            run_id,
+            AwaitHumanDirective {
+                wait_id: "w-orc".into(),
+                step_seq: 4,
+                stage_id: "verify".into(),
+                kind: HumanWaitKind::Escalation,
+                reason_code: Some("stage_exhausted".into()),
+                question: "What now?".into(),
+                options: vec![opt("repair", true), opt("abort", false)],
+                action_key: None,
+                assumed: None,
+                assumption_reason: None,
+                expires_at_ms: 9_999_999,
+                questions: Vec::new(),
+                binds: None,
+                question_fill: None,
+                questions_from: None,
+                reads_stages: Vec::new(),
+                answer_stays_local: None,
+            },
+        )
+    }
+
+    fn by(choice: &str, answered_by: AnsweredBy) -> HumanAnswer {
+        HumanAnswer {
+            wait_id: "w-orc".into(),
+            choice: choice.into(),
+            answer: None,
+            answered_by,
+        }
+    }
+
+    /// The person may still pick any option, flagged or not.
+    #[tokio::test]
+    async fn the_person_answers_any_option() {
+        let waits = HumanWaits::default();
+        let rx = waits.register(flagged_wait("run-p"));
+        let task = tokio::spawn({
+            let waits = waits.clone();
+            async move { waits.answer("run-p", by("abort", AnsweredBy::User)).await }
+        });
+        let (got, delivered) = rx.await.unwrap();
+        assert_eq!(got.choice, "abort");
+        delivered.send(Ok(())).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    /// A wait held for the Orchestrator is not listed for the person until it is released;
+    /// only a wait with a flagged option can be held.
+    #[test]
+    fn a_held_wait_is_hidden_from_the_person_until_released() {
+        let waits = HumanWaits::default();
+        let _rx = waits.register(flagged_wait("run-h"));
+        assert!(!waits.set_held("run-h", "w-other", true), "wrong wait");
+        assert!(waits.set_held("run-h", "w-orc", true));
+        assert!(waits.for_person().is_empty());
+        let held = waits.all();
+        assert_eq!(held.len(), 1);
+        assert!(held[0].held_for_orchestrator);
+        assert!(waits.set_held("run-h", "w-orc", false));
+        assert_eq!(waits.for_person().len(), 1);
+
+        let mut unflagged = flagged_wait("run-u");
+        unflagged
+            .options
+            .iter_mut()
+            .for_each(|o| o.orchestrator = false);
+        let _rx2 = waits.register(unflagged);
+        assert!(!waits.set_held("run-u", "w-orc", true), "nothing to hold");
+        assert_eq!(waits.for_person().len(), 2);
+    }
+
     #[test]
     fn pending_human_shows_full_untruncated_redacted_plan_and_hides_body_from_debug() {
         // Construct a synthetic credential token at runtime (never a literal secret).
@@ -3997,6 +4118,26 @@ mod tests {
             assert!(matches!(e, BrainClientError::Invalid(_)), "{kind:?}: {e:?}");
             assert!(answer_as(d, "approve", AnsweredBy::User).await.unwrap());
         }
+    }
+
+    /// A wait the flow marked for the Orchestrator takes only its marked options from an
+    /// automatic answer, even the `decline` of an approval with a deadline, as the cell's
+    /// rule does for a marked wait.
+    #[tokio::test]
+    async fn a_marked_approval_with_a_deadline_refuses_an_unmarked_automatic_decline() {
+        let d = answer_rule_wait(
+            HumanWaitKind::ActionApproval,
+            1_900_000_000_000,
+            &[("approve", true), ("decline", false)],
+        );
+        let e = answer_as(d.clone(), "decline", AnsweredBy::Auto)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, BrainClientError::Invalid(_)), "{e:?}");
+        assert!(answer_as(d.clone(), "approve", AnsweredBy::Auto)
+            .await
+            .unwrap());
+        assert!(answer_as(d, "decline", AnsweredBy::User).await.unwrap());
     }
 
     #[tokio::test]
