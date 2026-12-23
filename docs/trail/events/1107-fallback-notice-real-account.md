@@ -1,0 +1,20 @@
+---
+schema: 1
+kind: pr
+pr: 1107
+title: Provider notices name the account and model work really moved to, never a guess
+date: 2026-12-23
+session: 6f168edb-f68b-4158-b7e2-eedee6f744df
+agent: claude-code
+---
+
+## What happened
+In benchmark run s1 (orch-claude-opus), the chat said "kimi-code needs sign-in; I'll use claude-3 meanwhile", but the review ran on `claude` with Sonnet. `ProviderHub::account_health` named a fallback through `ready_fallback`: the first ready entry over all stored chains, Chat ranking first. It ignored the turn's role and ranking, and every chain started with `claude-3`. The issue notice was posted (event 31732) before the real `FAILOVER.SWITCHED` (31734). `decide()` then dropped the switch, because an issue notice was assumed to say where the work went. Now the hub reports only `other_ready`. The issue notice names no other account. A switch off an account with an issue posts `MovedOff`, with the switch's own account and model, as the state `<issue>:moved:<to>:<model>`.
+
+## What we learned
+- Account health is per account, but which account takes a turn depends on its role and ranking. Only a real switch event knows the answer, so any name chosen from account health alone is a guess.
+- The notice store dedupes on the last state per account, and restarts restore the issue from that state. A new notice about an account with an issue must keep the issue readable in its state, or "back" is lost after a restart.
+- Notices stored with the old `fallback` field are still rendered from the event log. The Desktop treats that field as "another account is ready" and never shows the name.
+
+## Keep doing
+- Put an account in a chat message only when an event says work actually ran there, and take the model from that event.
