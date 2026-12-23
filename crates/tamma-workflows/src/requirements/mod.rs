@@ -302,6 +302,13 @@ pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
     fn active(&self, _thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
         Ok(None)
     }
+    /// Whether the server ended the run `token` names, asked of the run itself: a run left out
+    /// of [`Self::active`] may only be one the server could not read. `Some(true)`: it ended
+    /// there, or the server no longer knows it. `None`: it cannot tell now, and the run is
+    /// kept as it is.
+    fn ended(&self, _token: &str) -> Result<Option<bool>> {
+        Ok(None)
+    }
 }
 
 /// The policy on this computer. The token is the policy state itself.

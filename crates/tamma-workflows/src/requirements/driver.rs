@@ -2971,13 +2971,22 @@ impl Workflows {
                         }
                     }
                     // A device-wide list is bounded, so a run missing from it may only have
-                    // been left out: ask for its own thread before ending anything.
+                    // been left out: ask for its own thread before ending anything. Missing
+                    // from that too is still no ending (the server leaves out a run it cannot
+                    // read): only the run itself, asked, says it ended.
                     for row in missing {
-                        let gone = wire_thread.is_some()
+                        let unlisted = wire_thread.is_some()
                             || matches!(
                                 backend.as_ref().map(|b| b.active(Some(&row.wire_thread_id))),
                                 Ok(Ok(Some(list))) if !list.iter().any(|a| Some(a.remote_run_id.as_str()) == row.remote_run_id.as_deref())
                             );
+                        let gone = unlisted
+                            && row.bookmark_token.as_deref().is_some_and(|token| {
+                                matches!(
+                                    backend.as_ref().map(|b| b.ended(token)),
+                                    Ok(Ok(Some(true)))
+                                )
+                            });
                         if gone {
                             ended.push((
                                 row.run_id.clone(),

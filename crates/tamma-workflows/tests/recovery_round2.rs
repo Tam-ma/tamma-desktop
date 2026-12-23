@@ -117,6 +117,10 @@ impl RequirementsBackend for Directory {
             vec![]
         }))
     }
+    /// The run missing from both lists ended on the server.
+    fn ended(&self, _token: &str) -> Result<Option<bool>> {
+        Ok(Some(true))
+    }
 }
 
 fn resumed_directory() -> Harness {

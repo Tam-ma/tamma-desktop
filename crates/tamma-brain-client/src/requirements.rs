@@ -7,9 +7,9 @@
 use crate::engine::{Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
-    ActiveRunsRequest, ActiveRunsResponse, AnsweredBy, CancelRunRequest, IssueContext,
-    NextStepRequest, NextStepResponse, RespondRequest, RunContext, StartRunRequest,
-    StartRunResponse, PROTOCOL_VERSION_V2,
+    ActiveRunsRequest, ActiveRunsResponse, AnsweredBy, CancelRunRequest, ErrorCode, IssueContext,
+    NextStepRequest, NextStepResponse, RespondRequest, RunContext, RunEventsRequest,
+    StartRunRequest, StartRunResponse, PROTOCOL_VERSION_V2,
 };
 use crate::service::BrainService;
 
@@ -143,6 +143,36 @@ impl BrainService {
                 run_token: run_token.to_owned(),
             })
             .await
+    }
+
+    /// Whether the cell ended a run, from its events: `true` when they hold `run.finished`, or
+    /// when the cell no longer knows the run; `false` while it is still open there. A cell
+    /// that cannot be asked now is an error (nothing is decided from it).
+    pub async fn requirements_ended(&self, run_token: &str) -> BrainResult<bool> {
+        self.check_can_use(Engine::Full)?;
+        let req = RunEventsRequest {
+            run_token: run_token.to_owned(),
+            after_seq: 0,
+        };
+        match self.client()?.run_events(&req).await {
+            Ok(page) => Ok(page
+                .events
+                .iter()
+                .any(|e| e.kind == crate::protocol::event_kind::RUN_FINISHED)),
+            Err(e)
+                if matches!(
+                    e.code(),
+                    Some(
+                        ErrorCode::UnknownInstance
+                            | ErrorCode::NotFound
+                            | ErrorCode::InstanceFinished
+                    )
+                ) =>
+            {
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// `POST /v1/workflows/active`: the seat's unfinished root runs, narrowed by the filters.

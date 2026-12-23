@@ -492,6 +492,19 @@ impl RequirementsBackend for BrainRequirements {
         }
     }
 
+    fn ended(&self, token: &str) -> Result<Option<bool>> {
+        match self.block(self.service.requirements_ended(token)) {
+            Ok(ended) => Ok(Some(ended)),
+            Err(e) => {
+                tracing::info!(
+                    error_code = %e.stable_code(),
+                    "could not ask Tamma AI whether a requirements run ended"
+                );
+                Ok(None)
+            }
+        }
+    }
+
     fn active(&self, thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
         let req = ActiveRunsRequest {
             device_id: Some(self.device_id()?),

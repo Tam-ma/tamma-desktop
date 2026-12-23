@@ -4212,11 +4212,15 @@ fn seed_requirements_wait(h: &Harness, id: &str, thread: &str) {
 }
 
 #[test]
-fn expired_remote_requirements_persists_local_engine_on_reopen() {
+/// A run missing from the server's lists (the device's and its own thread's) is not ended
+/// for that alone: the server leaves out a run it cannot read. Only the run itself, asked,
+/// ends it here, onto local recovery. Live on the server, or when the server cannot tell,
+/// it keeps its server run, its question and the person's request.
+fn a_run_missing_from_the_server_lists_goes_local_only_when_the_server_ended_it() {
     use tamma_workflows::requirements::LocalBackend;
 
     #[derive(Debug)]
-    struct EmptyDirectory(LocalBackend);
+    struct EmptyDirectory(LocalBackend, Option<bool>);
     impl RequirementsBackend for EmptyDirectory {
         fn workflow_id(&self) -> &'static str {
             "desktop-requirements"
@@ -4267,24 +4271,47 @@ fn expired_remote_requirements_persists_local_engine_on_reopen() {
         {
             Ok(Some(vec![]))
         }
+        fn ended(&self, token: &str) -> tamma_workflows::Result<Option<bool>> {
+            assert_eq!(token, "saved-token");
+            Ok(self.1)
+        }
     }
 
-    let h = Harness::new();
-    let wf = h.open();
-    seed_requirements_wait(&h, "req-expired", "expired");
-    wf.set_requirements_brain(Arc::new(EmptyDirectory(LocalBackend::default())));
-    wf.set_kicker(Arc::new(|_| {}));
-    wf.requirements_resume(json!({"project_id": "shop"}))
-        .unwrap();
-    drop(wf);
+    for (ended, local) in [(Some(true), true), (Some(false), false), (None, false)] {
+        let h = Harness::new();
+        let wf = h.open();
+        seed_requirements_wait(&h, "req-expired", "expired");
+        wf.set_requirements_brain(Arc::new(EmptyDirectory(LocalBackend::default(), ended)));
+        wf.set_kicker(Arc::new(|_| {}));
+        wf.requirements_resume(json!({"project_id": "shop"}))
+            .unwrap();
+        drop(wf);
 
-    let saved = h
-        .open()
-        .requirements_get(json!({"run_id": "req-expired"}))
-        .unwrap();
-    assert_eq!(saved["engine"], "local");
-    assert!(saved["wait"].is_null());
-    assert_eq!(saved["status"], "active");
+        let saved = h
+            .open()
+            .requirements_get(json!({"run_id": "req-expired"}))
+            .unwrap();
+        assert_eq!(saved["status"], "active", "{ended:?}: {saved}");
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        let (remote, request): (Option<String>, String) = db
+            .query_row(
+                "SELECT r.remote_run_id, d.request FROM requirements_runs r
+                 JOIN requirements_data d ON d.run_id = r.run_id WHERE r.run_id = 'req-expired'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(request, "Export invoices", "the request is kept: {ended:?}");
+        if local {
+            assert_eq!(saved["engine"], "local", "{saved}");
+            assert!(saved["wait"].is_null(), "{saved}");
+            assert_eq!(remote, None);
+        } else {
+            assert_eq!(saved["engine"], "brain", "{ended:?}: {saved}");
+            assert_eq!(saved["wait"]["wait_id"], "wait-1", "{ended:?}: {saved}");
+            assert_eq!(remote.as_deref(), Some("req-expired"), "{ended:?}");
+        }
+    }
 }
 
 #[test]
