@@ -124,8 +124,10 @@ pub fn route(ask: &Ask<'_>) -> Routing {
     }
     // A form matched but a `when` fact of its action did not hold: the rules could not settle
     // what the call does. The person answers, as for a script the rules cannot read; the model
-    // never maps it.
-    if routing.to == RouteTo::Judge && when_fact_failed(ask) {
+    // never maps it. Not when the folder a `cd` goes back to is unknown: every word's facts
+    // then fail for that alone, and the model sees the whole call told the folder is unknown,
+    // while the engine reads each word itself (recorded ask 38).
+    if routing.to == RouteTo::Judge && !unknown_folder_only(ask) && when_fact_failed(ask) {
         routing.to = RouteTo::Person;
         routing.rule = RouteRule::AlwaysAsk;
         routing.kind = Some(RouteKind::AlwaysAsk);
