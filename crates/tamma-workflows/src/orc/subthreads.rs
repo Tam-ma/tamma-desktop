@@ -1442,28 +1442,22 @@ mod tests {
         );
         coding_run(&wfs, &long);
         let text = prompt(&wfs);
-        let line = text
-            .lines()
-            .find(|l| l.starts_with("- run wf-coding (adl.issue-to-pr):"))
-            .unwrap();
         let kept: String = long.chars().take(MAX_QUEST_RESULT_SNIPPET_CHARS).collect();
         let more: String = long
             .chars()
             .take(MAX_QUEST_RESULT_SNIPPET_CHARS + 1)
             .collect();
-        assert!(line.contains(&kept), "{line}");
+        // The cut is fenced as untrusted data (its own lines), and the pointer follows the fence.
+        let entry = format!(
+            "latest results: <untrusted_issue_data>\n{kept}… (truncated; {} chars total)\n\
+             </untrusted_issue_data> (read them all with workflow.status, workflow_id wf-coding)",
+            long.chars().count()
+        );
+        let at = text
+            .find("- run wf-coding (adl.issue-to-pr):")
+            .expect("the run is in the prompt");
+        assert!(text[at..].contains(&entry), "{}", &text[at..]);
         assert!(!text.contains(&more), "more than the cut is in the prompt");
-        assert!(
-            text.contains(&format!(
-                "(truncated; {} chars total)",
-                long.chars().count()
-            )),
-            "{text}"
-        );
-        assert!(
-            text.contains("(read them all with workflow.status, workflow_id wf-coding)"),
-            "{text}"
-        );
         // A short result is whole, and says nothing about reading more.
         let dir = tempfile::tempdir().unwrap();
         let wfs = service(dir.path());
