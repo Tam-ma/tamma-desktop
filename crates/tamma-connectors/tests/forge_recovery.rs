@@ -275,3 +275,24 @@ fn restack_previews_a_leg_with_a_missing_parent_using_its_recorded_base() {
     assert!(preview["dry_run"] == true && preview["plan"].as_array().is_some_and(Vec::is_empty));
     assert_eq!(common::rev(&repo, "feat-a"), tip);
 }
+
+/// A merge reply that says nothing merged is a refusal: the cache never marks the pull request
+/// merged and the call does not report success.
+#[test]
+fn a_merge_reply_that_did_not_merge_is_refused_and_leaves_the_pull_request_open() {
+    let fx = project();
+    let pr = fx.call("forge.pr.create", create());
+    let number = pr["pr"]["number"].as_u64().unwrap();
+    fx.fake
+        .gh_add_check(REPO, HEAD, "build", Some("success"), true, "");
+    fx.fake.gh_merge_answers_unmerged(true);
+    let err = fx.err("forge.pr.merge", merge(number));
+    assert_eq!(
+        err.stable_code(),
+        Some(tamma_connectors::error::codes::NOT_MERGEABLE),
+        "{err:?}"
+    );
+    fx.fake.set_offline(true);
+    let cached = fx.call("forge.pr.read", json!({"repo":REPO,"number":number}));
+    assert!(cached["pr"]["merged"] != true, "{cached}");
+}

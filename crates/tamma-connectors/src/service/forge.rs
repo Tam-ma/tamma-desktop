@@ -1378,6 +1378,14 @@ impl Connectors {
             },
             move || {
                 let outcome = self.with_api(account, None, |api| forge.merge(api, &repo_s, number, &expected, strategy))?;
+                // Only the provider's own "merged" counts: an answer that merged nothing is a
+                // refusal, never a settled merge.
+                if !outcome.merged {
+                    return Err(ConnectorError::conflict(
+                        codes::NOT_MERGEABLE,
+                        "the provider answered without merging the pull request",
+                    ));
+                }
                 if self.faults().hit(fault_point) {
                     return Err(ConnectorError::coded(
                         tamma_core::ErrorCode::Internal,

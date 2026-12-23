@@ -257,6 +257,11 @@ impl FakeProviders {
             .refuse_label_removal(repo, number, label, times);
     }
 
+    /// The merge endpoint answers `200` with `"merged": false` and merges nothing.
+    pub fn gh_merge_answers_unmerged(&self, on: bool) {
+        self.lock().gh.merge_answers_unmerged = on;
+    }
+
     /// A snapshot of one pull request.
     pub fn gh_pr(&self, repo: &str, number: u64) -> Option<GhPr> {
         self.lock().gh.pr(repo, number)

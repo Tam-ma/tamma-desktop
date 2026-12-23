@@ -91,6 +91,8 @@ pub(super) struct GitHub {
     checks: Vec<(String, GhCheck)>,
     next_check: u64,
     projects: HashMap<String, Project>,
+    /// The merge endpoint answers `200` with `"merged": false` and merges nothing.
+    pub(super) merge_answers_unmerged: bool,
 }
 
 fn pr_json(repo: &str, p: &GhPr) -> Value {
@@ -554,6 +556,9 @@ pub(super) fn handle_rest(
                     409,
                     "Head branch was modified. Review and try the merge again.",
                 );
+            }
+            if gh.merge_answers_unmerged {
+                return json_resp(200, &json!({"merged": false, "message": "Not merged"}));
             }
             let sha = fake_sha(&format!("{repo}#{}:{}", p.number, p.head_sha));
             p.open = false;
