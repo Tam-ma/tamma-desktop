@@ -78,6 +78,8 @@ pub struct DevReply {
     pub models: crate::ports::TurnModels,
     /// The shell commands the turn ran (see [`super::shell`]).
     pub shell: super::shell::ShellTally,
+    /// The calls the turn held for the person (see [`super::held`]).
+    pub held: Vec<super::held::HeldCommand>,
 }
 
 /// Runs a stage turn.
@@ -151,6 +153,8 @@ pub struct ScriptedTurn {
     pub error: Option<PortError>,
     /// The shell commands the turn reports it ran.
     pub shell: super::shell::ShellTally,
+    /// The calls the turn reports it held for the person.
+    pub held: Vec<super::held::HeldCommand>,
 }
 
 /// The scripted agent's approvals listener (a closure has no `Debug`).
@@ -292,6 +296,36 @@ impl ScriptedDevAgent {
                     .collect(),
                 error: None,
                 shell: super::shell::ShellTally::default(),
+                held: Vec::new(),
+            });
+    }
+
+    /// The next turn of `stage` replies with `reply` after its calls of `commands` were held
+    /// for the person: each with the remembered-decision key a real turn gives it.
+    pub fn on_with_held(
+        &self,
+        kind: Kind,
+        stage: &str,
+        reply: Value,
+        commands: &[(&str, tamma_decide::approval_memory::ShapeKey)],
+    ) {
+        lock(&self.queues)
+            .entry((kind.as_str().to_owned(), stage.to_owned()))
+            .or_default()
+            .push_back(ScriptedTurn {
+                reply,
+                files: Vec::new(),
+                error: None,
+                shell: super::shell::ShellTally::default(),
+                held: commands
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (command, key))| super::held::HeldCommand {
+                        request_id: format!("held-{i}"),
+                        command: (*command).to_owned(),
+                        key: key.clone(),
+                    })
+                    .collect(),
             });
     }
 
@@ -321,6 +355,7 @@ impl ScriptedDevAgent {
                         })
                         .collect(),
                 },
+                held: Vec::new(),
             });
     }
 
@@ -334,6 +369,7 @@ impl ScriptedDevAgent {
                 files: Vec::new(),
                 error: Some(error),
                 shell: super::shell::ShellTally::default(),
+                held: Vec::new(),
             });
     }
 
@@ -410,6 +446,7 @@ impl DevAgent for ScriptedDevAgent {
             native_thread_id,
             models: Default::default(),
             shell: next.shell,
+            held: next.held,
         })
     }
 }

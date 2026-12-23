@@ -220,6 +220,46 @@ fn the_persons_answer_covers_the_same_command_only() {
     assert!(turn.lock().pending.is_empty());
 }
 
+/// A step's call of an unlisted program is held for the person with its exact key, for the
+/// run to wait on (`tamma_workflows::devruns::held`): no card, no model allow. One that can
+/// never be remembered (a pipe) is refused and not held.
+#[test]
+fn a_steps_unlisted_program_is_held_for_the_person_with_its_exact_key() {
+    let run = Run::new();
+    let policy = crate::approvals::ReadPolicy {
+        dial: 75,
+        worktree_edits: true,
+        sandbox_verified: true,
+        scratch_dir: Some(run.scratch.path().to_path_buf()),
+        workflow_step: true,
+        ..Default::default()
+    };
+    let push = bash("held-push", "acme-cloud push --all");
+    let classified = policy.classify("proj", "wf-held", Some(run.root.path()), &push);
+    let key = policy
+        .memory_key(Some(run.root.path()), &push, &classified.request)
+        .expect("rememberable");
+    let judge = FakeJudge::new(LOCAL_RUN);
+    run.judged_by(judge.clone(), Duration::from_secs(5));
+    let (turn, exec) = run.workflow_step_with_memory(
+        "wf-held",
+        "implement",
+        true,
+        75,
+        ApprovalMemory::new(Some(Arc::new(CountingMemory::new(Vec::new())))),
+    );
+    assert!(!exec.decide(&push).is_allow());
+    assert!(!exec
+        .decide(&bash("held-pipe", "acme-cloud push --all | tee out.txt"))
+        .is_allow());
+    assert!(turn.lock().pending.is_empty(), "a card in the agent's chat");
+    let held = turn.lock().held.clone();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0].request_id, "held-push");
+    assert_eq!(held[0].command, "acme-cloud push --all");
+    assert_eq!(held[0].key, key);
+}
+
 /// An unlisted program's remembered answer pins every word and value in order: commands that
 /// share a shape and their words get keys of their own. A pipe, joined command, redirect or
 /// substitution brings in what the program acts on from outside its words, and is never

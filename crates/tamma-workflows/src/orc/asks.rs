@@ -453,6 +453,8 @@ pub(crate) enum PersonReplyIntent {
     StopRun,
     /// Retrying after a person-only stop (`shell::CANNOT_RUN_COMMANDS` / `base_verification_unavailable`).
     RetryRun,
+    /// Allowing a step's held command (`devruns::held::HELD_COMMAND` `allow`).
+    AllowCommand,
 }
 
 impl PersonReplyIntent {
@@ -734,6 +736,24 @@ fn matches_person_reply_intent(text: &str, intent: PersonReplyIntent) -> bool {
                 | "fixed, retry"
                 | "i fixed it, try again"
                 | "أعد المحاولة"
+        ),
+        PersonReplyIntent::AllowCommand => matches!(
+            norm.as_str(),
+            "allow"
+                | "allow it"
+                | "allow this command"
+                | "allow the command"
+                | "yes, allow it"
+                | "yes allow it"
+                | "yes, run it"
+                | "yes run it"
+                | "run it"
+                | "go ahead and run it"
+                | "approve"
+                | "approved"
+                | "i approve"
+                | "اسمح"
+                | "موافق"
         ),
     }
 }

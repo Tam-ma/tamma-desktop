@@ -222,6 +222,7 @@ impl DevAgent for ActionAgent {
             native_thread_id: None,
             models: Default::default(),
             shell: Default::default(),
+            held: Vec::new(),
         })
     }
 }
