@@ -116,7 +116,9 @@ pub fn parse(v: &Value) -> Result<Vec<Entry>> {
             .as_object()
             .ok_or_else(|| refused(format!("entry {n} is neither text nor an object")))?;
         for key in obj.keys().filter(|k| !KNOWN.contains(&k.as_str())) {
-            tracing::info!(entry = n, key = %key, "assumption key not in the contract; left out");
+            // The model chose the key: logged clipped and escaped, never its value.
+            let key: String = key.chars().take(64).collect();
+            tracing::info!(entry = n, key = %key.escape_debug(), "assumption key not in the contract; left out");
         }
         let text = |k: &str| {
             obj.get(k)
@@ -225,12 +227,27 @@ pub(crate) fn persons_words(words: &str, answer: &str, options: &[String]) -> bo
         return false;
     }
     let said = plain(words);
-    if format!(" {said} ").contains(&format!(" {answer} ")) {
-        return true;
+    // An answer that is one of the options is theirs only when they gave that whole option
+    // ("not CSV" does not pick "CSV"), by its text or its number.
+    if let Some(n) = options.iter().position(|o| plain(o) == answer) {
+        return said == answer || number(&said) == Some(n + 1);
     }
-    options.iter().enumerate().any(|(n, option)| {
-        let option = plain(option);
-        !option.is_empty() && option == answer && (said == option || said == (n + 1).to_string())
+    format!(" {said} ").contains(&format!(" {answer} "))
+}
+
+/// `s` as a whole number written in ASCII or Arabic-Indic digits (`2`, `٢`, `۲`).
+fn number(s: &str) -> Option<usize> {
+    if s.is_empty() || s.chars().count() > 3 {
+        return None;
+    }
+    s.chars().try_fold(0usize, |n, c| {
+        let d = match c {
+            '0'..='9' => c as u32 - '0' as u32,
+            '\u{0660}'..='\u{0669}' => c as u32 - 0x0660,
+            '\u{06F0}'..='\u{06F9}' => c as u32 - 0x06F0,
+            _ => return None,
+        };
+        Some(n * 10 + d as usize)
     })
 }
 
@@ -253,9 +270,67 @@ fn plain(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whether `by` is the person: only then are an answer's words theirs.
-pub(crate) fn is_person(by: Option<&str>) -> bool {
-    matches!(by, None | Some(crate::orc::asks::PERSON))
+/// What an unreadable kept list is read as: one assumption nobody can say keeps existing
+/// behaviour, so the approval waits for the person (never an empty list).
+pub const UNREADABLE: &str = "unreadable";
+
+/// A run's kept assumptions, as [`crate::inputs::kept`] gave them. Fails closed: a value that
+/// does not read as the list is one [`UNREADABLE`] assumption.
+pub(crate) fn read_kept(v: Option<Value>) -> Vec<Assumed> {
+    match v {
+        None => Vec::new(),
+        Some(v) => serde_json::from_value(v).unwrap_or_else(|_| {
+            vec![Assumed {
+                about: String::new(),
+                chose: String::new(),
+                keeps_existing: None,
+                why: None,
+                ask_id: None,
+                changes: None,
+                by: "tamma".into(),
+                from: UNREADABLE.into(),
+                source: None,
+            }]
+        }),
+    }
+}
+
+/// Whether Tamma's assumptions keep a requirements approval with the person, whatever the
+/// dial and however the questions were settled: one may change existing behaviour, or the
+/// document states assumptions and none of them was kept (a run written before they were).
+pub(crate) fn hold_for_person(assumed: &[Assumed], document_states_assumptions: bool) -> bool {
+    assumed.iter().any(Assumed::may_change_existing)
+        || (document_states_assumptions && !assumed.iter().any(|a| a.from == DOCUMENT))
+}
+
+/// A change asked for at approval, with who asked for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum KeptChange {
+    /// Kept before the author was: the person's (only the person's changes were kept then
+    /// as theirs, and so they stay).
+    Legacy(String),
+    Authored {
+        text: String,
+        /// `None` is the person; otherwise who made it (`orchestrator`, …).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+}
+
+impl KeptChange {
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            KeptChange::Legacy(t) | KeptChange::Authored { text: t, .. } => t,
+        }
+    }
+
+    pub(crate) fn by_person(&self) -> bool {
+        match self {
+            KeptChange::Legacy(_) => true,
+            KeptChange::Authored { by, .. } => by.is_none(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -349,17 +424,97 @@ mod tests {
     }
 
     #[test]
-    fn a_picked_option_is_the_persons_answer() {
-        let options = vec!["Admins".to_owned(), "Everyone".to_owned()];
-        // The person sent the option's text, or its number, and typed nothing else.
-        assert!(persons_words("Admins", "Admins", &options));
-        assert!(persons_words("2", "Everyone", &options));
-        assert!(!persons_words("2", "Admins", &options));
-        assert!(!persons_words("3", "Everyone", &options));
+    fn a_picked_option_is_the_persons_answer_only_as_a_whole() {
+        let options = vec!["CSV".to_owned(), "PDF".to_owned()];
+        // The whole option, by its text or its number in ASCII or Arabic-Indic digits.
+        assert!(persons_words("CSV", "CSV", &options));
+        assert!(persons_words("2", "PDF", &options));
+        assert!(persons_words("٢", "PDF", &options));
+        assert!(persons_words("۲", "PDF", &options));
+        assert!(!persons_words("2", "CSV", &options));
+        assert!(!persons_words("3", "PDF", &options));
+        // Containing an option is not picking it.
+        assert!(!persons_words("not CSV", "CSV", &options));
+        assert!(!persons_words("CSV please", "CSV", &options));
         // An option they did not pick is not theirs.
-        assert!(!persons_words("Admins", "Everyone", &options));
+        assert!(!persons_words("CSV", "PDF", &options));
         let arabic = vec!["المسؤولون".to_owned(), "الجميع".to_owned()];
-        assert!(persons_words("1", "المسؤولون", &arabic));
+        assert!(persons_words("١", "المسؤولون", &arabic));
+        assert!(persons_words("الجميع", "الجميع", &arabic));
+        assert!(!persons_words("ليس الجميع", "الجميع", &arabic));
+    }
+
+    #[test]
+    fn an_unreadable_kept_list_waits_for_the_person() {
+        assert!(read_kept(None).is_empty());
+        let bad = read_kept(Some(json!({"not": "a list"})));
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].from, UNREADABLE);
+        assert!(hold_for_person(&bad, false));
+        let good = read_kept(Some(
+            json!([{"chose": "Keep", "keeps_existing": true, "by": "orchestrator", "from": "assumptions"}]),
+        ));
+        assert!(!hold_for_person(&good, false));
+    }
+
+    #[test]
+    fn a_document_stating_assumptions_none_of_which_was_kept_waits_for_the_person() {
+        // Written before the assumptions were kept: nothing says they keep existing behaviour.
+        assert!(hold_for_person(&[], true));
+        assert!(!hold_for_person(&[], false));
+        let kept = Assumed::of_entry(
+            Entry::Named(Assumption {
+                about: "a".into(),
+                chose: "b".into(),
+                keeps_existing: true,
+                why: "c".into(),
+                ask_id: None,
+                changes: None,
+            }),
+            "tamma",
+            DOCUMENT,
+        );
+        assert!(!hold_for_person(&[kept.clone()], true));
+        // An Orchestrator entry alone does not say what the document's assumptions keep.
+        let orc = Assumed {
+            from: "assumptions".into(),
+            ..kept
+        };
+        assert!(hold_for_person(&[orc], true));
+    }
+
+    #[test]
+    fn a_change_kept_before_its_author_was_is_the_persons() {
+        let old: Vec<KeptChange> = serde_json::from_value(json!(["Also export as PDF."])).unwrap();
+        assert_eq!(old[0], KeptChange::Legacy("Also export as PDF.".into()));
+        assert!(old[0].by_person());
+        assert_eq!(old[0].text(), "Also export as PDF.");
+        let new: Vec<KeptChange> = serde_json::from_value(json!([
+            {"text": "Mine."}, {"text": "Tamma's.", "by": "orchestrator"}
+        ]))
+        .unwrap();
+        assert!(new[0].by_person());
+        assert!(!new[1].by_person());
+    }
+
+    #[test]
+    fn a_line_says_it_changes_existing_behaviour_even_without_what() {
+        let line = |changes: Option<&str>| {
+            Entry::Named(Assumption {
+                about: "Midnight".into(),
+                chose: "Allowed".into(),
+                keeps_existing: false,
+                why: "w".into(),
+                ask_id: None,
+                changes: changes.map(str::to_owned),
+            })
+            .line()
+        };
+        assert_eq!(line(None), "Midnight: Allowed (changes existing behaviour)");
+        assert_eq!(
+            line(Some("Ends at 00:00")),
+            "Midnight: Allowed (changes existing behaviour: Ends at 00:00)"
+        );
     }
 
     #[test]

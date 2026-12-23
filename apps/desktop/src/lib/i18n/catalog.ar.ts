@@ -2371,6 +2371,7 @@ export const ar: Record<MessageKey, string> = {
   "requirements.assumptions.changesExistingWhat": "يغيّر السلوك الحالي: {changes}",
   "requirements.assumptions.mayChangeExisting": "لم يذكر Tamma هل يُبقي هذا على السلوك الحالي",
   "requirements.assumptions.why": "السبب: {why}",
+  "requirements.assumptions.unreadable": "تعذّرت قراءة افتراضات Tamma لهذه المتطلبات، لذا تعود الموافقة عليها إليك.",
   "requirements.answerLabel": "إجابتك عن: {question}",
   "requirements.suggestedLabel": "استخدم الإجابة المقترحة: {option}",
   "requirements.note": "أي شيء آخر (اختياري)",

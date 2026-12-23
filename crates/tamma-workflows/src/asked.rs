@@ -378,7 +378,14 @@ fn push_item(
     role: Role,
 ) -> Option<String> {
     let key = normal(&quote);
-    if ledger.items.iter().any(|i| normal(&i.quote) == key) {
+    if let Some(item) = ledger.items.iter_mut().find(|i| normal(&i.quote) == key) {
+        // The person says what Tamma assumed: it is theirs now.
+        if item.kind == SourceKind::Assumption && kind != SourceKind::Assumption {
+            item.kind = kind;
+            item.source = source.to_owned();
+            item.role = role;
+            return Some(item.id.clone());
+        }
         return None;
     }
     let id = next_id(ledger);
@@ -3576,6 +3583,42 @@ mod tests {
             kind: SourceKind::Message,
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn the_person_saying_what_tamma_assumed_makes_it_theirs() {
+        let src = |id: &str, kind, text: &str| Source {
+            id: id.into(),
+            kind,
+            text: text.into(),
+        };
+        let l = build(&[
+            src(
+                "run:change1",
+                SourceKind::Assumption,
+                "Bookings may cross midnight.",
+            ),
+            src(
+                "run:change2",
+                SourceKind::Answer,
+                "Bookings may cross midnight.",
+            ),
+        ]);
+        assert_eq!(l.items.len(), 1);
+        assert_eq!(l.items[0].kind, SourceKind::Answer);
+        assert_eq!(l.items[0].source, "run:change2");
+        assert!(l.items[0].live());
+        // Tamma repeating the person's words leaves them the person's.
+        let l = build(&[
+            src("m1", SourceKind::Message, "Bookings may cross midnight."),
+            src(
+                "run:change1",
+                SourceKind::Assumption,
+                "Bookings may cross midnight.",
+            ),
+        ]);
+        assert_eq!(l.items[0].kind, SourceKind::Message);
+        assert_eq!(l.items[0].source, "m1");
     }
 
     #[test]

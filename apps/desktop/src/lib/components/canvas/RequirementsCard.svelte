@@ -388,7 +388,7 @@
               {:else if a.from === "change"}
                 <p class="text-2xs font-medium text-muted">{i18n.t("requirements.assumptions.change")}</p>
               {/if}
-              <p class="mt-0.5 whitespace-pre-wrap break-words text-xs text-fg">{a.chose}</p>
+              <p class="mt-0.5 whitespace-pre-wrap break-words text-xs text-fg">{a.from === "unreadable" ? i18n.t("requirements.assumptions.unreadable") : a.chose}</p>
               {#if a.keepsExisting === false}
                 <p class="mt-1 text-2xs font-medium text-warn" data-testid="requirements-assumption-changes">
                   {a.changes ? i18n.t("requirements.assumptions.changesExistingWhat", { changes: a.changes }) : i18n.t("requirements.assumptions.changesExisting")}

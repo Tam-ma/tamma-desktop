@@ -67,6 +67,7 @@ function approvalRun() {
         by: "orchestrator",
         from: "assumptions",
       },
+      { about: "", chose: "", by: "tamma", from: "unreadable" },
     ],
     held_messages: [],
   };
@@ -85,7 +86,9 @@ describe("RequirementsCard: Tamma's assumptions are never the person's answers",
     const section = await screen.findByTestId("requirements-assumptions");
     expect(section).toHaveTextContent("Tamma's assumptions");
     const items = screen.getAllByTestId("requirements-assumption");
-    expect(items.map((i) => i.getAttribute("data-keeps"))).toEqual(["false", "true", "unknown", "false"]);
+    expect(items.map((i) => i.getAttribute("data-keeps"))).toEqual(["false", "true", "unknown", "false", "unknown"]);
+    // An unreadable list still shows, and says why the person approves.
+    expect(items[4]).toHaveTextContent("could not be read");
     // The change at approval: named as Tamma's change, with the callout.
     expect(items[0]).toHaveTextContent("A change Tamma made to the requirements");
     expect(items[0]).toHaveTextContent(MIDNIGHT);

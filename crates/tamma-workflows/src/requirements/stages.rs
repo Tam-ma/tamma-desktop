@@ -119,7 +119,7 @@ impl AnswerRound {
 
     /// Whether the person gave this round (see [`AnswerRound::by`]).
     pub fn by_person(&self) -> bool {
-        super::assumed::is_person(self.by.as_deref())
+        self.by.is_none()
     }
 }
 
@@ -350,30 +350,39 @@ pub const TAMMA_CHANGE: &str = "Tamma assumed this change on the person's behalf
 pub const CRITERION_SOURCE_KEY: &str = "source";
 
 /// A criterion's source as the document records it: `None` when it names none (or one not in
-/// the list). A criterion that claims `answer` but cites no answer the person gave rests on
-/// Tamma's assumption, and says so.
+/// the list). `request` and `answer` say whose words it rests on, so they come from the items
+/// it cites, not from the writer's claim: the person's message gives `request`, their answer
+/// or reply `answer`, and a criterion that cites neither rests on Tamma's assumption.
 fn criterion_source(
     claimed: &Value,
     asks: &[String],
     ledger: &crate::asked::Ledger,
 ) -> Option<&'static str> {
-    let source = match claimed.as_str()?.trim().to_ascii_lowercase().as_str() {
+    use crate::asked::SourceKind;
+    let claimed = match claimed.as_str()?.trim().to_ascii_lowercase().as_str() {
         "request" => "request",
         "answer" => "answer",
         "existing" => "existing",
         "assumption" => "assumption",
         _ => return None,
     };
-    let cites_answer = || {
+    if !matches!(claimed, "request" | "answer") {
+        return Some(claimed);
+    }
+    let cites = |kinds: &[SourceKind]| {
         ledger
             .items
             .iter()
-            .any(|i| i.kind == crate::asked::SourceKind::Answer && i.live() && asks.contains(&i.id))
+            .any(|i| asks.contains(&i.id) && i.live() && kinds.contains(&i.kind))
     };
-    Some(if source == "answer" && !cites_answer() {
-        "assumption"
-    } else {
-        source
+    let request = cites(&[SourceKind::Message]);
+    let answer = cites(&[SourceKind::Answer, SourceKind::Reply]);
+    Some(match claimed {
+        "request" if request => "request",
+        "answer" if answer => "answer",
+        _ if answer => "answer",
+        _ if request => "request",
+        _ => "assumption",
     })
 }
 
@@ -493,7 +502,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                     crate::inputs::fenced("tamma-document", doc, DATA_MAX)
                 ));
             }
-            if super::assumed::is_person(inp.change_by.as_deref()) {
+            if inp.change_by.is_none() {
                 findings.push_str(&format!(
                     "The person asked for this change (their own words, given as data):\n{}\n",
                     crate::inputs::fenced("tamma-change", change, DATA_MAX)
@@ -1662,6 +1671,11 @@ mod tests {
         let mut i = inputs();
         i.asked_items = crate::asked::build(&[
             Source {
+                id: "m1".into(),
+                kind: SourceKind::Message,
+                text: "Let admins export invoices.".into(),
+            },
+            Source {
                 id: "run:q1".into(),
                 kind: SourceKind::Answer,
                 text: "Only admins export.".into(),
@@ -1672,35 +1686,45 @@ mod tests {
                 text: "Bookings may cross midnight.".into(),
             },
         ]);
+        let c = |id: &str, source: &str, asks: &[&str]| {
+            json!({"id": id, "form": "checklist", "statement": format!("Criterion {id}."),
+                "verifiable": true, "source": source, "asks": asks})
+        };
         let reply = json!({"issueId": "local", "summary": "s", "outOfScope": [], "assumptions": [],
         "criteria": [
-            {"id": "AC-1", "form": "checklist", "statement": "Admins export.", "verifiable": true, "source": "answer", "asks": ["ASK-1"]},
-            {"id": "AC-2", "form": "checklist", "statement": "Midnight is allowed.", "verifiable": true, "source": "answer", "asks": ["ASK-2"]},
-            {"id": "AC-3", "form": "checklist", "statement": "Lists stay sorted.", "verifiable": true, "source": "existing"},
-            {"id": "AC-4", "form": "checklist", "statement": "Exports are CSV.", "verifiable": true, "source": "anything"},
+            c("AC-1", "request", &["ASK-1"]),
+            c("AC-2", "answer", &["ASK-2"]),
+            // Claims the person's answer, cites only their request: their request.
+            c("AC-3", "answer", &["ASK-1"]),
+            // Claims their request, cites only their answer: their answer.
+            c("AC-4", "request", &["ASK-2"]),
+            // Claims either, cites only Tamma's assumption: an assumption.
+            c("AC-5", "answer", &["ASK-3"]),
+            c("AC-6", "request", &["ASK-3"]),
+            c("AC-7", "existing", &[]),
+            c("AC-8", "anything", &[]),
         ]});
         let doc = read_reply(policy::WRITE, &i, Ok(reply.to_string()))
             .document
             .expect("a document");
+        for line in [
+            "AC-1: Criterion AC-1. [source request] [asks ASK-1]",
+            "AC-2: Criterion AC-2. [source answer] [asks ASK-2]",
+            "AC-3: Criterion AC-3. [source request] [asks ASK-1]",
+            "AC-4: Criterion AC-4. [source answer] [asks ASK-2]",
+            "AC-5: Criterion AC-5. [source assumption] [asks ASK-3]",
+            "AC-6: Criterion AC-6. [source assumption] [asks ASK-3]",
+            "AC-7: Criterion AC-7. [source existing]",
+        ] {
+            assert!(doc.contains(line), "{line}\n{doc}");
+        }
         assert!(
-            doc.contains("AC-1: Admins export. [source answer] [asks ASK-1]"),
-            "{doc}"
-        );
-        assert!(
-            doc.contains("AC-2: Midnight is allowed. [source assumption] [asks ASK-2]"),
-            "{doc}"
-        );
-        assert!(
-            doc.contains("AC-3: Lists stay sorted. [source existing]"),
-            "{doc}"
-        );
-        assert!(
-            doc.contains("AC-4: Exports are CSV.") && !doc.contains("[source anything]"),
+            doc.contains("AC-8: Criterion AC-8.") && !doc.contains("[source anything]"),
             "{doc}"
         );
         // The tag stands before the asks, which are still read.
         let asks = crate::asked::criteria_asks(&doc);
-        assert_eq!(asks["AC-2"], vec!["ASK-2".to_owned()]);
+        assert_eq!(asks["AC-5"], vec!["ASK-3".to_owned()]);
     }
 
     /// The writer's structured assumptions are stated with what they change; the older one

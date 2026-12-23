@@ -2370,6 +2370,7 @@ export const en = {
   "requirements.assumptions.changesExistingWhat": "Changes existing behaviour: {changes}",
   "requirements.assumptions.mayChangeExisting": "Tamma did not say whether this keeps existing behaviour",
   "requirements.assumptions.why": "Why: {why}",
+  "requirements.assumptions.unreadable": "Tamma's assumptions for these requirements could not be read, so you approve them.",
   "requirements.answerLabel": "Your answer to: {question}",
   "requirements.suggestedLabel": "Use the suggested answer: {option}",
   "requirements.note": "Anything else (optional)",

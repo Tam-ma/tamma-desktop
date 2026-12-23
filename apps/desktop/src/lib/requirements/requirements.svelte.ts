@@ -204,7 +204,8 @@ export function normalizeDetail(v: unknown): RequirementsDetail | null {
           from: s(a["from"]),
         };
       })
-      .filter((a) => a.chose.trim().length > 0)
+      // An unreadable kept list is one entry with no text: still listed, so the person sees why.
+      .filter((a) => a.chose.trim().length > 0 || a.from === "unreadable")
       .slice(0, 64),
     heldMessages: uniqueBy(
       arr(o["held_messages"])

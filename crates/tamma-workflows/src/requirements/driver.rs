@@ -624,9 +624,12 @@ fn approval_on_assumptions(
             .document
             .as_deref()
             .is_some_and(|d| !stages::open_points(d).is_empty())
-        // An assumption of Tamma's that changes what the system does today: the person
+        // An assumption of Tamma's that may change what the system does today: the person
         // approves, whatever the dial and however the questions were settled.
-        || data.assumed.iter().any(super::assumed::Assumed::may_change_existing)
+        || super::assumed::hold_for_person(
+            &data.assumed,
+            data.document.as_deref().is_some_and(stages::states_assumptions),
+        )
 }
 
 /// Shared safety check used by both automated approval and orchestrator approval
@@ -751,35 +754,7 @@ const CHANGES_SCOPE: &str = "requirements.changes";
 /// [`MAX_LATE_CHANGES`]).
 const LATE_SCOPE: &str = "requirements.late";
 
-/// A change asked for at approval, with who asked for it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-enum KeptChange {
-    /// Kept before the author was: the person's (only the person's changes were kept then
-    /// as theirs, and so they stay).
-    Legacy(String),
-    Authored {
-        text: String,
-        /// `None` is the person; otherwise who made it (`orchestrator`, …).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        by: Option<String>,
-    },
-}
-
-impl KeptChange {
-    fn text(&self) -> &str {
-        match self {
-            KeptChange::Legacy(t) | KeptChange::Authored { text: t, .. } => t,
-        }
-    }
-
-    fn by_person(&self) -> bool {
-        match self {
-            KeptChange::Legacy(_) => true,
-            KeptChange::Authored { by, .. } => super::assumed::is_person(by.as_deref()),
-        }
-    }
-}
+use super::assumed::KeptChange;
 
 /// The changes asked for at approval of requirements run `run_id`, oldest first.
 fn changes(conn: &Connection, run_id: &str) -> Result<Vec<KeptChange>> {
@@ -2768,7 +2743,6 @@ impl Workflows {
             }
             let rounds = choice == policy::CHOICE_ANSWER || choice == "retry";
             let author = tamma_by.as_deref().unwrap_or(crate::orc::asks::BY);
-            let named = !assumptions.is_empty();
             let mut assumed: Vec<super::assumed::Assumed> = assumptions
                 .into_iter()
                 .map(|e| super::assumed::Assumed::of_entry(e, author, "assumptions"))
@@ -2785,28 +2759,13 @@ impl Workflows {
                     })
                 })
                 .collect();
-            if let Some(tamma) = tamma_by.as_deref().filter(|_| !named) {
-                let of = |from: &str, chose: &str, source: String| super::assumed::Assumed {
-                    about: String::new(),
-                    chose: chose.to_owned(),
-                    keeps_existing: None,
-                    why: None,
-                    ask_id: None,
-                    changes: None,
-                    by: tamma.to_owned(),
-                    from: from.to_owned(),
-                    source: Some(source),
-                };
-                if let Some(n) = note.as_deref().filter(|_| rounds) {
-                    assumed.push(of("note", n, format!("{run_id}:r{}:note", row.round)));
-                }
-                if let Some(c) = change.as_deref().filter(|_| choice == policy::CHOICE_CHANGE) {
-                    let n = changes(tx, run_id)?.len() + 1;
-                    let mut e = of("change", c, format!("{run_id}:change{n}"));
-                    // A change to the written requirements changes them.
-                    e.keeps_existing = Some(false);
-                    assumed.push(e);
-                }
+            // The person asks for a change having seen Tamma's assumptions on the approval: their
+            // change replaces Tamma's earlier choices, and the rewrite states its own.
+            if by == crate::orc::asks::PERSON
+                && row.stage == APPROVE
+                && choice == policy::CHOICE_CHANGE
+            {
+                data.assumed.retain(|a| a.from == super::assumed::DOCUMENT);
             }
             data.assumed.extend(assumed);
             if automated_only && choice == policy::CHOICE_APPROVE {
@@ -2911,21 +2870,55 @@ impl Workflows {
             }
             let approve_note = note.clone();
             let count = answers.len() + tamma_answers.len() + usize::from(note.is_some());
-            if (choice == policy::CHOICE_ANSWER || choice == "retry")
-                && (!answers.is_empty() || note.is_some())
-            {
+            // The free text the Orchestrator gives (a note, a change) is its own: also when it
+            // passes on a message of the person's, unless that message says it. Then the
+            // person's text is their message's own words, and the Orchestrator's is its
+            // assumption, which keeps the approval with the person.
+            let theirs = |t: &str| {
+                person_words
+                    .as_deref()
+                    .is_some_and(|w| super::assumed::persons_words(w, t, &[]))
+            };
+            let tammas = |t: Option<&str>| {
+                t.filter(|t| tamma_by.is_some() || (person_message_id.is_some() && !theirs(t)))
+                    .map(str::to_owned)
+            };
+            let tamma_note = tammas(note.as_deref()).filter(|_| rounds);
+            let tamma_change =
+                tammas(change.as_deref()).filter(|_| choice == policy::CHOICE_CHANGE);
+            let person_note = match (&tamma_by, &tamma_note) {
+                (Some(_), _) => None,
+                (None, Some(_)) => person_words.clone(),
+                (None, None) => note,
+            };
+            let mut assumed = Vec::new();
+            let tamma = |from: &str, chose: &str, source: String| super::assumed::Assumed {
+                about: String::new(),
+                chose: chose.to_owned(),
+                keeps_existing: None,
+                why: None,
+                ask_id: None,
+                changes: None,
+                by: author.to_owned(),
+                from: from.to_owned(),
+                source: Some(source),
+            };
+            if rounds && (!answers.is_empty() || person_note.is_some()) {
                 data.answers.push(AnswerRound {
                     round: row.round,
                     answers,
-                    note,
-                    by: tamma_by.clone(),
+                    note: person_note,
                     ..AnswerRound::default()
                 });
             }
-            if !tamma_answers.is_empty() {
+            if let Some(n) = &tamma_note {
+                assumed.push(tamma("note", n, format!("{run_id}:r{}:note", row.round)));
+            }
+            if !tamma_answers.is_empty() || tamma_note.is_some() {
                 data.answers.push(AnswerRound {
                     round: row.round,
                     answers: tamma_answers,
+                    note: tamma_note,
                     by: Some(author.to_owned()),
                     ..AnswerRound::default()
                 });
@@ -2963,17 +2956,40 @@ impl Workflows {
                 }
             }
             if choice == policy::CHOICE_CHANGE {
-                if let Some(text) = &change {
-                    let mut all = changes(tx, run_id)?;
-                    all.push(KeptChange::Authored {
-                        text: text.clone(),
-                        by: tamma_by.clone(),
-                    });
-                    crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
+                let mut all = changes(tx, run_id)?;
+                match (&tamma_change, &change) {
+                    (Some(text), _) => {
+                        // The person's message, when one was passed on, is theirs.
+                        if let Some(words) = person_words.as_deref().filter(|w| !w.trim().is_empty()) {
+                            all.push(KeptChange::Authored {
+                                text: words.to_owned(),
+                                by: None,
+                            });
+                        }
+                        all.push(KeptChange::Authored {
+                            text: text.clone(),
+                            by: Some(author.to_owned()),
+                        });
+                        // A change to the written requirements changes them, whether or not
+                        // its author named other assumptions.
+                        let mut e = tamma("change", text, format!("{run_id}:change{}", all.len()));
+                        e.keeps_existing = Some(false);
+                        assumed.push(e);
+                        data.change_by = Some(author.to_owned());
+                    }
+                    (None, Some(text)) => {
+                        all.push(KeptChange::Authored {
+                            text: text.clone(),
+                            by: None,
+                        });
+                        data.change_by = None;
+                    }
+                    (None, None) => {}
                 }
+                crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
                 data.change_request = change;
-                data.change_by = tamma_by.clone();
             }
+            data.assumed.extend(assumed);
             if let Some(message_id) = held {
                 take_held(&mut data, message_id);
             }

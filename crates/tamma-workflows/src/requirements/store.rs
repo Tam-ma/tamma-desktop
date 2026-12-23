@@ -484,9 +484,8 @@ pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
     let mut d = local_data(conn, run_id)?;
     d.change_by = crate::inputs::kept(conn, CHANGE_BY_SCOPE, run_id)?
         .and_then(|v| v.as_str().map(str::to_owned));
-    d.assumed = crate::inputs::kept(conn, super::assumed::SCOPE, run_id)?
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    d.assumed =
+        super::assumed::read_kept(crate::inputs::kept(conn, super::assumed::SCOPE, run_id)?);
     Ok(d)
 }
 
@@ -547,7 +546,9 @@ pub(crate) fn save_data(conn: &Connection, run_id: &str, d: &LocalData) -> Resul
         Some(by) => crate::inputs::keep(conn, CHANGE_BY_SCOPE, run_id, &Value::from(by))?,
         None => crate::inputs::forget(conn, CHANGE_BY_SCOPE, run_id)?,
     }
-    if !d.assumed.is_empty() {
+    if d.assumed.is_empty() {
+        crate::inputs::forget(conn, super::assumed::SCOPE, run_id)?;
+    } else {
         crate::inputs::keep(
             conn,
             super::assumed::SCOPE,

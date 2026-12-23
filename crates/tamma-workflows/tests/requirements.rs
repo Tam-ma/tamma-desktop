@@ -5086,7 +5086,9 @@ fn questions_settled_in_chat_are_not_asked_again_and_the_dial_approves_the_requi
     model.push(
         "write",
         written_with(
-            json!(["Error cells sort after booleans, before empty cells."]),
+            json!([{"about": "Where do error cells sort?",
+                    "chose": "Error cells sort after booleans, before empty cells.",
+                    "keeps_existing": true, "why": "The grid already puts them there"}]),
             json!([]),
         ),
     );
@@ -5129,6 +5131,28 @@ fn questions_settled_in_chat_are_not_asked_again_and_the_dial_approves_the_requi
     assert!(model
         .last_prompt("write")
         .contains("already answered Tamma's questions in chat"));
+
+    // What the chat settled hands Tamma only what keeps existing behaviour: an assumption that
+    // changes it, or does not say (the older one-line shape), waits for the person.
+    for assumption in [
+        json!("Error cells sort after booleans, before empty cells."),
+        json!({"about": "Where do error cells sort?", "chose": "Error cells sort first.",
+               "keeps_existing": false, "changes": "Error cells move to the top",
+               "why": "No preference in chat"}),
+    ] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 1);
+        set_dial(&wf, 75);
+        model.push("assess", edge_cases());
+        model.push("write", written_with(json!([assumption]), json!([])));
+        let work = settled_in_chat_then_started(&h, &wf, start_work());
+        let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+        let r = get(&wf, &run);
+        assert_eq!(r["status"], "active", "{r}");
+        assert_eq!(r["stage"], "approve", "{r}");
+        assert_eq!(r["waiting_for_you"], true, "{r}");
+    }
 }
 
 /// What still goes to the person: a point the writer cannot decide (an open point), and any
@@ -7277,7 +7301,8 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
             args: json!({
                 "workflow_id": work,
                 "choice": "answer",
-                "answers": [{"question_id": qid, "answer": "CSV"}],
+                // The person's own words: "CSV please" is not the whole option "CSV".
+                "answers": [{"question_id": qid, "answer": "CSV please"}],
                 "person_message_id": reply_msg_id
             }),
         }],
@@ -8098,7 +8123,7 @@ fn an_orchestrator_change_is_tammas_assumption_and_its_approval_goes_to_the_pers
 }
 
 /// The Orchestrator names an assumption that changes existing behaviour beside an approval:
-/// the approval is refused, and the person sees it.
+/// the approval is refused, nothing it named is kept, and the run still waits.
 #[test]
 fn an_orchestrator_approval_naming_a_change_to_existing_behaviour_is_refused() {
     let h = Harness::new();
@@ -8207,6 +8232,19 @@ fn the_orchestrators_answers_in_a_round_are_tammas_assumptions() {
             assert_eq!(i["kind"], "assumption", "{i}");
         }
     }
+    // Its note did not say whether it keeps existing behaviour: naming another assumption
+    // beside it does not hand the approval over, so the person approves.
+    assert!(
+        r["assumptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["from"] == "note" && a["keeps_existing"].is_null()),
+        "{r}"
+    );
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(r["held_for"].is_null(), "{r}");
 }
 
 /// The person's own answer on the card is still theirs.
@@ -8384,4 +8422,148 @@ fn the_orchestrators_arabic_choice_stays_its_assumption() {
         .cloned()
         .unwrap_or_else(|| panic!("{ledger}"));
     assert_eq!(item["kind"], "assumption", "{item}");
+}
+
+/// A clean draft for the invoice export, with the writer's `assumptions`.
+fn export_draft(assumptions: Value) -> Value {
+    json!({"issueId": "local", "criteria": [
+        {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
+        "summary": "Invoice export.", "outOfScope": [], "assumptions": assumptions})
+}
+
+/// Benchmark run s1's shape: the approval is with the person, who says they have no
+/// preference; the Orchestrator passes that message on with a `change` of its own words. The
+/// person's message is theirs; the change is Tamma's assumption, which may change existing
+/// behaviour, so the rewritten draft waits for the person even at a dial that would approve a
+/// clean one. The work run and the requirements run.
+fn forwarded_change(
+    h: &Harness,
+    model: &Arc<Model>,
+    wf: &Workflows,
+    person: &str,
+    orc: &str,
+) -> (String, String) {
+    set_dial(wf, 75);
+    wf.set_waker(Arc::new(|_, _| {}));
+    model.push(
+        "write",
+        export_draft(json!(["Totals round half up to the cent."])),
+    );
+    let (work, run) = start(
+        wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    let r = get(wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert!(r["held_for"].is_null(), "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+
+    tamma_says(h, "Any preference on bookings that cross midnight?", vec![]);
+    let msg = person_says(wf, person)["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The rewrite states no assumption of its own: only Tamma's change can keep it waiting.
+    model.push("write", export_draft(json!([])));
+    tamma_says(
+        h,
+        "Passing it on.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "change", "note": orc,
+                "person_message_id": msg}),
+        }],
+    );
+    tamma_says(h, "Done.", vec![]);
+    let out = person_says(wf, "Thanks");
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+
+    let incorporate = model.last_prompt("incorporate");
+    assert!(
+        incorporate.contains(tamma_workflows::requirements::stages::TAMMA_CHANGE)
+            && incorporate.contains(orc),
+        "{incorporate}"
+    );
+    assert!(
+        !incorporate.contains("The person asked for this change"),
+        "{incorporate}"
+    );
+
+    // The person's words are their answer; the Orchestrator's change is Tamma's assumption.
+    let ledger = asked_ledger(h, &work);
+    let items = ledger["items"].as_array().unwrap();
+    // Each is listed sentence by sentence, under its own source.
+    let kinds = |source: String| -> Vec<Value> {
+        items
+            .iter()
+            .filter(|i| i["source"] == source.as_str())
+            .map(|i| i["kind"].clone())
+            .collect()
+    };
+    let theirs = kinds(format!("{run}:change1"));
+    assert!(
+        !theirs.is_empty() && theirs.iter().all(|k| k == "answer"),
+        "the person's words are their answer: {ledger}"
+    );
+    let tammas = kinds(format!("{run}:change2"));
+    assert!(
+        !tammas.is_empty() && tammas.iter().all(|k| k == "assumption"),
+        "the change is Tamma's assumption: {ledger}"
+    );
+
+    let r = get(wf, &run);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    let assumed = r["assumptions"].as_array().unwrap();
+    assert!(
+        assumed.iter().any(|a| a["from"] == "change"
+            && a["chose"] == orc
+            && a["by"] == "orchestrator"
+            && a["keeps_existing"] == false),
+        "{r}"
+    );
+    (work, run)
+}
+
+#[test]
+fn a_forwarded_no_preference_keeps_the_orchestrators_change_its_assumption() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (_, run) = forwarded_change(
+        &h,
+        &model,
+        &wf,
+        "No preference; the ticket doesn't specify that. Use your judgment and keep to the original request.",
+        ORC_MIDNIGHT_CHANGE,
+    );
+
+    // The person's own change at approval replaces Tamma's: the rewrite states its own
+    // assumptions (none here), and a clean draft is approved at this dial.
+    model.push("write", export_draft(json!([])));
+    let wait = get(&wf, &run)["wait"]["wait_id"].clone();
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": wait, "choice": "change",
+            "change": "Keep midnight bookings as they are today."}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &run);
+    assert!(r["assumptions"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(r["status"], "completed", "{r}");
+}
+
+#[test]
+fn a_forwarded_arabic_no_preference_keeps_the_orchestrators_change_its_assumption() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    forwarded_change(
+        &h,
+        &model,
+        &wf,
+        "لا تفضيل لدي؛ التذكرة لا تحدد ذلك. استخدم حكمك والتزم بالطلب الأصلي.",
+        "(٢) في لندن، يُسمح بأي حجز يتجاوز منتصف الليل ما دام ضمن ساعات العمل.",
+    );
 }
