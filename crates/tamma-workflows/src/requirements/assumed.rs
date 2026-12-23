@@ -486,7 +486,7 @@ mod tests {
             "tamma",
             DOCUMENT,
         );
-        assert!(!hold_for_person(&[kept.clone()], true));
+        assert!(!hold_for_person(std::slice::from_ref(&kept), true));
         // An Orchestrator entry alone does not say what the document's assumptions keep.
         let orc = Assumed {
             from: "assumptions".into(),
