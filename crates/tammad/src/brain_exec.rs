@@ -1533,20 +1533,24 @@ Return a JSON object with:
                     }
                 }
                 Some("failed") => {
-                    if in_worktree {
+                    if in_worktree && !ctx.cancel.is_cancelled() {
                         delivery.invalidate_verification();
                     }
                     CallOutcome::failed("provider_turn.failed")
                 }
                 _ => {
-                    if in_worktree {
+                    if in_worktree && !ctx.cancel.is_cancelled() {
                         delivery.invalidate_verification();
                     }
                     CallOutcome::blocked("provider_turn.no_route")
                 }
             },
             Err(e) => {
-                if in_worktree {
+                // A turn cut off by a stop or a cancel never finished: what it changed in the
+                // checkout is the floors' to judge (above), and the restart's check that the
+                // checkout still holds the change. Only a turn that ended on its own, failing,
+                // drops the change's checks.
+                if in_worktree && !ctx.cancel.is_cancelled() {
                     delivery.invalidate_verification();
                 }
                 match e

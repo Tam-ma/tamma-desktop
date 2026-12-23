@@ -874,10 +874,8 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
             git(&checkout, &["commit", "-m", "another change"]);
         }
         Lost::Removed | Lost::Gone => {
-            git(
-                &repo,
-                &["worktree", "remove", "--force", checkout.to_str().unwrap()],
-            );
+            // As a person loses it: the folder deleted, Git's locked entry for it left.
+            std::fs::remove_dir_all(&checkout).unwrap();
         }
     }
     if lost == Lost::Gone {

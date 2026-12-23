@@ -678,10 +678,8 @@ fn a_lost_checkout_is_found_changed_made_again_or_lost() {
     // Removed, its branch left: made again at its path, on its branch, holding the change.
     let run = Run::new(false);
     let branch = git(&run.tree, &["symbolic-ref", "HEAD"]).trim().to_owned();
-    git(
-        &run.repo,
-        &["worktree", "remove", "--force", run.tree.to_str().unwrap()],
-    );
+    // Lost as a person loses it: the folder deleted, Git's (locked) entry for it left.
+    std::fs::remove_dir_all(&run.tree).unwrap();
     assert!(!run.tree.exists());
     assert_eq!(
         run.wf.cloud_checkout_restore(&run.row, &run.change),
@@ -695,13 +693,22 @@ fn a_lost_checkout_is_found_changed_made_again_or_lost() {
     assert!(run.wf.cloud_checkout_matches(&run.row, &run.change));
     assert_eq!(run.wf.cloud_worktree(&run.row).unwrap(), run.tree);
 
+    // Removed through Git (unlocked, then removed): made again the same way.
+    let run = Run::new(false);
+    let tree = run.tree.to_str().unwrap();
+    git(&run.repo, &["worktree", "unlock", tree]);
+    git(&run.repo, &["worktree", "remove", "-f", "-f", tree]);
+    assert_eq!(
+        run.wf.cloud_checkout_restore(&run.row, &run.change),
+        Some(CheckoutRestored::MadeAgain(run.tree.clone()))
+    );
+    assert!(run.wf.cloud_checkout_matches(&run.row, &run.change));
+
     // Removed with its branch, the commit still there: made again from the commit.
     let run = Run::new(false);
     let branch = git(&run.tree, &["symbolic-ref", "HEAD"]).trim().to_owned();
-    git(
-        &run.repo,
-        &["worktree", "remove", "--force", run.tree.to_str().unwrap()],
-    );
+    // Lost as a person loses it: the folder deleted, Git's (locked) entry for it left.
+    std::fs::remove_dir_all(&run.tree).unwrap();
     git(&run.repo, &["update-ref", "-d", &branch]);
     assert_eq!(
         run.wf.cloud_checkout_restore(&run.row, &run.change),
@@ -713,10 +720,8 @@ fn a_lost_checkout_is_found_changed_made_again_or_lost() {
 
     // The change gone, its branch left: made again from the branch, not holding the change.
     let run = Run::new(false);
-    git(
-        &run.repo,
-        &["worktree", "remove", "--force", run.tree.to_str().unwrap()],
-    );
+    // Lost as a person loses it: the folder deleted, Git's (locked) entry for it left.
+    std::fs::remove_dir_all(&run.tree).unwrap();
     let mut gone = run.change.clone();
     gone["head"] = json!("0".repeat(40));
     assert_eq!(
@@ -728,10 +733,8 @@ fn a_lost_checkout_is_found_changed_made_again_or_lost() {
     // Nothing left: lost, and the run can make a new checkout, which never holds the change.
     let run = Run::new(false);
     let branch = git(&run.tree, &["symbolic-ref", "HEAD"]).trim().to_owned();
-    git(
-        &run.repo,
-        &["worktree", "remove", "--force", run.tree.to_str().unwrap()],
-    );
+    // Lost as a person loses it: the folder deleted, Git's (locked) entry for it left.
+    std::fs::remove_dir_all(&run.tree).unwrap();
     git(&run.repo, &["update-ref", "-d", &branch]);
     let mut change = run.change.clone();
     change["head"] = json!("0".repeat(40));

@@ -1316,11 +1316,7 @@ impl Workspace {
                 "Nothing is left to make the run's checkout from".into(),
             ));
         }
-        // Git still lists a checkout whose folder was deleted; forget only such entries.
-        self.git
-            .cmd(&rec.repo_common_dir)
-            .args(["worktree", "prune"])
-            .run()?;
+        self.forget_stale_entry(&rec)?;
         let add = self.git.cmd(&rec.repo_common_dir).args([
             "worktree",
             "add",
@@ -1392,15 +1388,29 @@ impl Workspace {
                 "Something is at the run's checkout path".into(),
             ));
         }
-        self.git
-            .cmd(&rec.repo_common_dir)
-            .args(["worktree", "prune"])
-            .run()?;
+        self.forget_stale_entry(&rec)?;
         self.mutate(|m| {
             m.worktrees.retain(|w| w.worktree_id != worktree_id);
             m.repo_states.remove(worktree_id);
             Ok(())
         })
+    }
+
+    /// Git still lists a checkout whose folder was deleted, and Tamma's `tamma-op` lock on it
+    /// keeps `git worktree prune` from forgetting it: unlock that one entry (its folder is
+    /// gone, checked by the caller), then prune entries whose folders are gone.
+    fn forget_stale_entry(&self, rec: &WorktreeRecord) -> Result<()> {
+        // Refused when Git lists no such entry, or it is not locked: nothing to unlock then.
+        self.git
+            .cmd(&rec.repo_common_dir)
+            .args(["worktree", "unlock", "--end-of-options"])
+            .arg(&rec.worktree_path)
+            .run_allow_fail()?;
+        self.git
+            .cmd(&rec.repo_common_dir)
+            .args(["worktree", "prune"])
+            .run()?;
+        Ok(())
     }
 
     /// Recreate the same checkout and index when a failed workflow is resumed.
