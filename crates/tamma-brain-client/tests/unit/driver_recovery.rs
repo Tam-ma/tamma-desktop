@@ -16,6 +16,7 @@ async fn discontinued_waits_never_acknowledge_an_answer() {
         action_key: None,
         expires_at_ms: 0,
         requires_user_answer: false,
+        person_only: false,
         binds: None,
         plan_stage_id: None,
         plan_body: None,

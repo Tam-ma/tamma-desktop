@@ -889,6 +889,14 @@
       "site": "Ok(self.lock()?.execute("
     },
     {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/store.rs",
+      "function": "keep_wait_for_person",
+      "kind": "durable_state",
+      "site": "self.lock()?.execute("
+    },
+    {
       "count": 2,
       "events": [],
       "file": "crates/tamma-brain-client/src/store.rs",

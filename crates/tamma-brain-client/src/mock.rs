@@ -145,6 +145,9 @@ struct RunState {
     /// The open wait is a scripted one: `respond` takes any choice and goes on with the
     /// playbook.
     scripted_open: bool,
+    /// Its start declared `marked_answers`: only then does the cell send its waits' marks,
+    /// and an engine-20 cell ([`MockBrain::marks_only_cell`]) hold it to them.
+    marked_answers: bool,
 }
 
 impl RunState {
@@ -175,11 +178,22 @@ struct State {
     playbook_waits: HashMap<String, Vec<(String, AwaitHumanDirective)>>,
     /// Approvals come from flow versions without routes (see [`MockBrain::unrouted_flows`]).
     unrouted_flows: bool,
+    /// Every scripted wait takes an automatic answer only for a marked option (see
+    /// [`MockBrain::marks_only_cell`]).
+    marks_only: bool,
+    /// An engine-20 cell for `desktop-debug` and `desktop-coding` (see
+    /// [`MockBrain::marks_only_dev_cell`]).
+    dev_marks_only: bool,
+    /// A Lite cell (see [`MockBrain::lite_cell`]).
+    lite: bool,
     routes: HashMap<String, PlaybookRoutes>,
     v1_only: bool,
     gh: GhMock,
     /// `desktop-requirements` runs (see [`requirements_next`]).
     req_runs: HashMap<String, ReqRun>,
+    /// An engine-20 cell for `desktop-requirements` (see [`MockBrain::marked_answers_cell`]);
+    /// `None` is an older cell, which sends no marks and takes every answer.
+    marked_cell: Option<MarkedCell>,
     /// `run_context` of every v2 start, by run id.
     run_contexts: HashMap<String, Value>,
     /// The policy behind `desktop-debug` and `desktop-coding` (see [`DevPolicy`]).
@@ -398,6 +412,33 @@ impl MockBrain {
                     .map(|(after, w)| (after.to_owned(), w))
                     .collect(),
             );
+    }
+
+    /// A cell stricter than the client's own rules: every scripted wait takes an automatic
+    /// answer only for an option it marked `orchestrator: true`, as an engine-20 cell does for
+    /// a client that declared `marked_answers`, and refuses any other with
+    /// `400 approval_requires_user`.
+    pub fn marks_only_cell(&self) {
+        self.state.lock().expect("mock state").marks_only = true;
+    }
+
+    /// `desktop-debug` and `desktop-coding` runs from now on are on an engine-20 cell: a run
+    /// whose start declared `marked_answers` takes an answer not the person's only for an
+    /// option its wait marks `orchestrator: true`; any other is refused with
+    /// `400 approval_requires_user`, and the wait stays open.
+    pub fn marks_only_dev_cell(&self) {
+        self.state.lock().expect("mock state").dev_marks_only = true;
+    }
+
+    /// A Lite cell: it sends no marks on `desktop-requirements` waits, whatever the client
+    /// declared, and on every run (requirements, debug, coding) refuses an answer that is
+    /// not the person's to approve, deny, use the fallback or abort, and on a playbook run any
+    /// answer not the person's to a wait whose run would complete with open findings
+    /// (`done_checks_failed`, `review_approval_unknown`, `change_unverified`), with the body a
+    /// Lite cell sends, `400 {"code":"bad_request","message":"bad request: approval_requires_user"}`,
+    /// the wait staying open.
+    pub fn lite_cell(&self) {
+        self.state.lock().expect("mock state").lite = true;
     }
 
     /// Approvals from now on come from flow versions without routes, in runs the client
@@ -999,7 +1040,14 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
                 .headers
                 .get(PROTOCOL_VERSION_HEADER)
                 .is_some_and(|v| v == PROTOCOL_VERSION_V2);
-            start(ctx, &mut st, &body, asked_v2)
+            let declared = body["capabilities"]
+                .as_array()
+                .is_some_and(|c| c.contains(&json!(crate::protocol::CAPABILITY_MARKED_ANSWERS)));
+            let out = start(ctx, &mut st, &body, asked_v2);
+            if let Some(r) = out.1["run_id"].as_str().and_then(|id| st.runs.get_mut(id)) {
+                r.marked_answers = declared;
+            }
+            out
         }
         "/v1/workflows/next-step" if req_run_of(&st, &body).is_some() => {
             requirements_next(ctx, &mut st, &body)
@@ -1022,7 +1070,8 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
             cycle_cancel(&mut st, &id)
         }
         "/v1/workflows/next-step" => {
-            let out = next_step(ctx, &mut st, &body);
+            let mut out = next_step(ctx, &mut st, &body);
+            unmark_for_older_clients(&st, &mut out);
             note_wait(&mut st, &out);
             out
         }
@@ -2183,6 +2232,29 @@ enum AnswerRule {
     Orchestrator,
 }
 
+/// A client that did not declare `marked_answers` is sent no marks: the cell takes its waits'
+/// answers by the older rules.
+fn unmark_for_older_clients(st: &State, out: &mut (u16, Value)) {
+    let token = out.1["run_token"].as_str().unwrap_or_default();
+    let declared = st
+        .runs
+        .values()
+        .find(|r| r.token == token)
+        .is_some_and(|r| r.marked_answers);
+    if declared {
+        return;
+    }
+    for o in out.1["decision"]["body"]["options"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(o) = o.as_object_mut() {
+            o.remove("orchestrator");
+        }
+    }
+}
+
 /// Saves who may answer the wait a run was just sent, as the cell does when it asks.
 fn note_wait(st: &mut State, out: &(u16, Value)) {
     let (200, reply) = out else { return };
@@ -2194,7 +2266,19 @@ fn note_wait(st: &mut State, out: &(u16, Value)) {
         w.kind,
         HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
     );
-    let rule = if w.options.iter().any(|o| o.orchestrator) {
+    let token = reply["run_token"].as_str().unwrap_or_default();
+    let declared = st
+        .runs
+        .values()
+        .find(|r| r.token == token)
+        .is_some_and(|r| r.marked_answers);
+    let open_findings = w
+        .reason_code
+        .as_deref()
+        .is_some_and(|c| LITE_OPEN_FINDINGS.contains(&c));
+    let rule = if st.lite && open_findings {
+        AnswerRule::PersonOnly
+    } else if (st.marks_only && declared) || w.options.iter().any(|o| o.orchestrator) {
         AnswerRule::Orchestrator
     } else if approval && st.unrouted_flows {
         AnswerRule::Unrouted
@@ -2203,7 +2287,6 @@ fn note_wait(st: &mut State, out: &(u16, Value)) {
     } else {
         AnswerRule::PersonOnly
     };
-    let token = reply["run_token"].as_str().unwrap_or_default();
     if let Some(r) = st.runs.values_mut().find(|r| r.token == token) {
         r.wait_rule = (rule, w.options);
     }
@@ -2528,6 +2611,11 @@ struct ReqRun {
     document: Option<Value>,
     /// `assess` reported a bug whose cause is unknown: `complete` names `desktop-debug`.
     cause_unknown: bool,
+    /// The run started on an engine-20 cell and declared `marked_answers`: its waits mark
+    /// options, and an automatic answer to any other is `400 approval_requires_user`.
+    marked: bool,
+    /// The options the open wait marked `orchestrator: true`.
+    wait_marks: Vec<String>,
     finished: bool,
     /// The run's terminal decision once it ended. A later cancel answers with it.
     ended: Option<Value>,
@@ -2535,6 +2623,64 @@ struct ReqRun {
     spent: Vec<String>,
     started_at_ms: u64,
     updated_at_ms: u64,
+}
+
+/// The reasons of a wait a Lite cell (tamma-brain #130) takes only the person's answer to:
+/// the run would complete with open findings.
+const LITE_OPEN_FINDINGS: [&str; 3] = [
+    "done_checks_failed",
+    "review_approval_unknown",
+    "change_unverified",
+];
+
+/// Choices a Lite cell takes only from the person, whatever the wait (its other refusals
+/// depend on the wait's reason: `retry` on a spent limit, `repair`, `reverify`).
+const LITE_PERSON_ONLY: [&str; 4] = ["approve", "deny", "use_fallback", "abort"];
+
+/// The marks an engine-20 cell puts on the waits of `desktop-requirements` runs, wait by wait.
+#[derive(Debug, Default)]
+struct MarkedCell {
+    /// The marked option ids of the next waits, in order.
+    marks: VecDeque<Vec<String>>,
+    /// The marks of the last wait, for every wait after the list ran out.
+    last: Vec<String>,
+}
+
+impl MarkedCell {
+    fn next(&mut self) -> Vec<String> {
+        if let Some(m) = self.marks.pop_front() {
+            self.last.clone_from(&m);
+            return m;
+        }
+        self.last.clone()
+    }
+}
+
+impl MockBrain {
+    /// Makes this an engine-20 cell (tamma #867) for `desktop-requirements`: a run whose start
+    /// declares `marked_answers` gets `orchestrator: true` on the options its waits mark, the
+    /// `n`th wait sent (over all runs) marking `marks[n]` (the last entry for every wait
+    /// after), and any answer but the person's to an option the open wait did not mark is
+    /// `400 approval_requires_user`, the wait staying open. Without this call the mock is an
+    /// older cell: no marks, and every answer is taken.
+    pub fn marked_answers_cell(&self, marks: &[&[&str]]) {
+        let marks = marks
+            .iter()
+            .map(|m| m.iter().map(|id| (*id).to_owned()).collect())
+            .collect();
+        self.state.lock().expect("mock state").marked_cell = Some(MarkedCell {
+            marks,
+            last: Vec::new(),
+        });
+    }
+}
+
+/// The marks the next wait of `r` carries: none unless the run is on an engine-20 cell.
+fn next_marks(cell: Option<&mut MarkedCell>, r: &ReqRun) -> Vec<String> {
+    match cell {
+        Some(cell) if r.marked => cell.next(),
+        _ => Vec::new(),
+    }
 }
 
 fn req_run_of(st: &State, body: &Value) -> Option<String> {
@@ -2594,8 +2740,25 @@ fn req_wait_shape(stage: &str) -> (&'static str, &'static str, Value) {
     }
 }
 
-fn req_wait(r: &mut ReqRun, run_id: &str, stage: &str, questions: Vec<Value>) -> (u16, Value) {
-    let (kind, question, options) = req_wait_shape(stage);
+fn req_wait(
+    r: &mut ReqRun,
+    run_id: &str,
+    stage: &str,
+    questions: Vec<Value>,
+    marks: Vec<String>,
+) -> (u16, Value) {
+    let (kind, question, mut options) = req_wait_shape(stage);
+    if let Some(options) = options.as_array_mut() {
+        for o in options {
+            if o["id"]
+                .as_str()
+                .is_some_and(|id| marks.contains(&id.to_owned()))
+            {
+                o["orchestrator"] = json!(true);
+            }
+        }
+    }
+    r.wait_marks = marks;
     let wait_id = format!("{run_id}-w{}", r.step_seq + 1);
     r.stage = stage.to_owned();
     r.waiting = Some((wait_id.clone(), stage.to_owned(), questions.clone()));
@@ -2649,9 +2812,13 @@ fn requirements_start(ctx: &Ctx, st: &mut State, body: &Value, v2: bool) -> (u16
     }
     st.next_run += 1;
     let run_id = format!("run-{}", st.next_run);
+    let declares_marks = body["capabilities"]
+        .as_array()
+        .is_some_and(|c| c.contains(&json!("marked_answers")));
     let mut r = ReqRun {
         client_request_id: client_request_id.to_owned(),
         context: body["run_context"].clone(),
+        marked: st.marked_cell.is_some() && declares_marks,
         stage: "assess".into(),
         step_seq: 1,
         started_at_ms: now_ms(),
@@ -2741,7 +2908,8 @@ fn requirements_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                     .get_or_insert_with(|| "no_new_questions".into());
                 return req_execute(ctx, r, &run_id, "write");
             }
-            req_wait(r, &run_id, "ask", questions)
+            let marks = next_marks(st.marked_cell.as_mut(), r);
+            req_wait(r, &run_id, "ask", questions, marks)
         }
         "incorporate" => {
             r.new_questions = rq.new_questions == Some(true);
@@ -2752,7 +2920,8 @@ fn requirements_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 return err(400, ErrorCode::BadRequest, "write reports the document");
             };
             r.document = Some(json!(doc));
-            req_wait(r, &run_id, "approve", Vec::new())
+            let marks = next_marks(st.marked_cell.as_mut(), r);
+            req_wait(r, &run_id, "approve", Vec::new(), marks)
         }
         _ => err(409, ErrorCode::StaleStep, "stage"),
     }
@@ -2766,6 +2935,7 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
     let Some(run_id) = req_run_of(st, body) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
+    let lite = st.lite;
     let Some(r) = st.req_runs.get_mut(&run_id) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
@@ -2776,6 +2946,20 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
         return err(409, ErrorCode::StaleStep, "stale wait");
     }
     let choice = req.choice.unwrap_or_default();
+    let automatic = req.answered_by != Some(crate::protocol::AnsweredBy::User);
+    // The engine-20 rule: only a marked option takes an answer that is not the person's.
+    // The Lite rule: no answer but the person's approves, denies, uses the fallback or
+    // aborts.
+    if automatic
+        && ((r.marked && !r.wait_marks.contains(&choice))
+            || (lite && LITE_PERSON_ONLY.contains(&choice.as_str())))
+    {
+        return err(
+            400,
+            ErrorCode::BadRequest,
+            "bad request: approval_requires_user",
+        );
+    }
     r.waiting = None;
     match (stage.as_str(), choice.as_str()) {
         ("ask", "answer") => req_execute(ctx, r, &run_id, "incorporate"),
@@ -2978,6 +3162,8 @@ struct DevRun {
     last: Value,
     /// `completed`, `escalated` or `halted` once it ended.
     finished: Option<&'static str>,
+    /// Its start declared `marked_answers`.
+    marked: bool,
     /// Tokens the run held before its current one: a repeat cancel of an ended run may carry
     /// one (its answer to the first cancel was lost).
     spent: Vec<String>,
@@ -3175,9 +3361,13 @@ fn dev_start(ctx: &Ctx, st: &mut State, body: &Value, workflow: &str, v2: bool) 
         return err(404, ErrorCode::NotFound, "workflow");
     };
     st.run_contexts.insert(run_id.clone(), context);
+    let marked = body["capabilities"]
+        .as_array()
+        .is_some_and(|c| c.contains(&json!("marked_answers")));
     let Some(r) = st.dev_runs.get_mut(&run_id) else {
         return err(500, ErrorCode::Internal, "run");
     };
+    r.marked = marked;
     let wire = dev_wire(ctx, r, &run_id, decision);
     let token = dev_mint(r, &run_id);
     (
@@ -3257,11 +3447,31 @@ fn dev_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     let (Some(run_id), Some(policy)) = (dev_run_of(st, body), st.dev_policy.clone()) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
+    let marks_only = st.dev_marks_only;
+    let lite = st.lite;
     let Some(r) = st.dev_runs.get_mut(&run_id) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
     if r.finished.is_some() {
         return err(409, ErrorCode::InstanceFinished, "run finished");
+    }
+    let choice = req.choice.as_deref().unwrap_or_default();
+    let marked_choice = r.last["body"]["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|o| o["id"] == choice && o["orchestrator"] == true);
+    // The engine-20 rule for a run that declared `marked_answers`, and the Lite rule.
+    let automatic = req.answered_by != Some(crate::protocol::AnsweredBy::User);
+    if automatic
+        && ((marks_only && r.marked && !marked_choice)
+            || (lite && LITE_PERSON_ONLY.contains(&choice)))
+    {
+        return err(
+            400,
+            ErrorCode::BadRequest,
+            "bad request: approval_requires_user",
+        );
     }
     let (state, decision) = policy.respond(
         &r.workflow,

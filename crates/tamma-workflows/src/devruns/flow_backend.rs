@@ -236,6 +236,7 @@ impl DeclarativeFlowBackend {
             action_key: None,
             assumed: false,
             assumption_reason: None,
+            person_only: false,
             expires_at_ms: Some(
                 now_ms.saturating_add((self.wait_secs as i64).saturating_mul(1_000)),
             ),

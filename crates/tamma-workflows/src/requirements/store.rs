@@ -609,6 +609,11 @@ pub(crate) fn save(conn: &Connection, r: &RequirementsRunRow) -> Result<()> {
             r.engine,
         ],
     )?;
+    // An answer is taken back only while it waits on Tamma AI: a run out of `respond` (moved
+    // on, or ended) keeps nothing to take back.
+    if r.phase != phase::RESPOND {
+        crate::inputs::forget(conn, crate::inputs::REQUIREMENTS_ANSWER_UNDO, &r.run_id)?;
+    }
     Ok(())
 }
 

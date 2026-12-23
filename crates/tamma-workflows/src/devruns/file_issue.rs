@@ -208,6 +208,7 @@ mod tests {
             action_key: None,
             assumed: false,
             assumption_reason: None,
+            person_only: false,
             expires_at_ms: None,
         };
         assert!(is_approval_wait(&wait(

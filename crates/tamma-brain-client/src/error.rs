@@ -24,6 +24,10 @@ pub const WORKFLOW_NOT_AVAILABLE_MESSAGE: &str = "This flow is not available yet
 /// (matches [`ErrorCode::ClientUpdateRequired::stable`]).
 pub const CLIENT_UPDATE_REQUIRED: &str = "BRAIN.CLIENT_UPDATE_REQUIRED";
 
+/// Stable code when a cell refused an automatic answer (`400 approval_requires_user`): the wait
+/// stays open there, and only the person may answer it.
+pub const APPROVAL_REQUIRES_USER: &str = "BRAIN.APPROVAL_REQUIRES_USER";
+
 /// Stable code when the Brain gateway refuses a start with HTTP 426 (`PROTOCOL.UPDATE_REQUIRED`).
 pub const PROTOCOL_UPDATE_REQUIRED: &str = "PROTOCOL.UPDATE_REQUIRED";
 
@@ -103,6 +107,7 @@ impl BrainClientError {
             BrainClientError::ConsentRequired => "BRAIN.CONSENT_REQUIRED".to_owned(),
             BrainClientError::NotSignedIn => "BRAIN.NOT_SIGNED_IN".to_owned(),
             BrainClientError::DeviceNotRegistered => "BRAIN.DEVICE_NOT_REGISTERED".to_owned(),
+            e if e.is_approval_requires_user() => APPROVAL_REQUIRES_USER.to_owned(),
             BrainClientError::Api { code: Some(c), .. } => c.stable(),
             BrainClientError::Api { status, .. } => match status {
                 401 => "BRAIN.UNAUTHORIZED".to_owned(),
@@ -126,6 +131,25 @@ impl BrainClientError {
             BrainClientError::BorrowedSeat => BORROWED_SEAT.to_owned(),
             BrainClientError::KeychainUnavailable => KEYCHAIN_UNAVAILABLE.to_owned(),
         }
+    }
+
+    /// Whether a cell refused an answer because only the person may give it: `400` with the
+    /// cell's code `approval_requires_user` (or `accept_requires_user`, the issue cycle's final
+    /// acceptance) as the message, as `bad request: approval_requires_user`. The cell keeps the
+    /// wait open.
+    pub fn is_approval_requires_user(&self) -> bool {
+        let BrainClientError::Api {
+            status: 400,
+            code: None | Some(ErrorCode::BadRequest),
+            message,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let code = message.trim();
+        let code = code.rsplit(": ").next().unwrap_or(code);
+        matches!(code, "approval_requires_user" | "accept_requires_user")
     }
 
     /// Whether the Brain refused the request because this app needs updating (HTTP 426
@@ -273,5 +297,68 @@ mod tests {
         };
         assert!(gw_426_untyped.is_update_required());
         assert_eq!(gw_426_untyped.stable_code(), PROTOCOL_UPDATE_REQUIRED);
+    }
+
+    /// The bytes a cell sends (Lite, and Full through the gateway): the top-level code is the
+    /// generic `bad_request`; the refusal is named at the end of the message.
+    #[test]
+    fn a_cells_refusal_body_on_the_wire_is_approval_requires_user() {
+        for body in [
+            br#"{"code":"bad_request","message":"bad request: approval_requires_user"}"#.as_slice(),
+            br#"{"code":"bad_request","message":"bad request: accept_requires_user"}"#.as_slice(),
+        ] {
+            let e = crate::client::api_error(400, body);
+            assert!(e.is_approval_requires_user());
+            assert_eq!(e.stable_code(), APPROVAL_REQUIRES_USER);
+        }
+        let other = crate::client::api_error(
+            400,
+            br#"{"code":"bad_request","message":"bad request: invalid_choice"}"#,
+        );
+        assert!(!other.is_approval_requires_user());
+        assert_ne!(other.stable_code(), APPROVAL_REQUIRES_USER);
+    }
+
+    #[test]
+    fn only_a_400_naming_a_person_answer_is_approval_requires_user() {
+        let api = |status: u16, code: Option<ErrorCode>, message: &str| BrainClientError::Api {
+            status,
+            code,
+            message: message.into(),
+            retry_after_ms: None,
+        };
+        for refused in [
+            api(
+                400,
+                Some(ErrorCode::BadRequest),
+                "bad request: approval_requires_user",
+            ),
+            api(400, None, "approval_requires_user"),
+            api(
+                400,
+                Some(ErrorCode::BadRequest),
+                "bad request: accept_requires_user",
+            ),
+        ] {
+            assert!(refused.is_approval_requires_user());
+            assert_eq!(refused.stable_code(), APPROVAL_REQUIRES_USER);
+        }
+        for other in [
+            api(400, Some(ErrorCode::BadRequest), "bad request: respond"),
+            api(
+                409,
+                Some(ErrorCode::Conflict),
+                "bad request: approval_requires_user",
+            ),
+            api(
+                400,
+                Some(ErrorCode::InvalidReasonCode),
+                "approval_requires_user",
+            ),
+            BrainClientError::Invalid("approval_requires_user".into()),
+        ] {
+            assert!(!other.is_approval_requires_user());
+            assert_ne!(other.stable_code(), APPROVAL_REQUIRES_USER);
+        }
     }
 }

@@ -551,6 +551,11 @@ pub const CAPABILITY_SEATS: &str = "seats";
 /// `render_template` to `role`/`action` parts, applies `brief_fill` only to `step` parts, and
 /// reports `prompt.template_invalid` on template failure. Declared to both Full and Lite.
 pub const CAPABILITY_STAGE_PROMPTS: &str = "stage_prompts";
+/// Engine 20 (tamma #867): the client reads `orchestrator: true` on each wait's options and
+/// answers with `answered_by: auto` only where its own rules or that mark allow; a cell that
+/// has this capability refuses any other automatic answer with `400 approval_requires_user`,
+/// and the client then gives the wait to the person for good. Older cells ignore it.
+pub const CAPABILITY_MARKED_ANSWERS: &str = "marked_answers";
 /// Failure reason code reported when a stage prompt template is invalid or cannot be rendered.
 pub const PROMPT_TEMPLATE_INVALID: &str = "prompt.template_invalid";
 /// Maximum parts allowed in `StagePrompt.parts` (Engine 13 contract).
@@ -562,10 +567,11 @@ pub const MAX_STAGE_PROMPT_TOTAL_BYTES: usize = 131_072;
 /// Comma-separated client capabilities advertised in [`CLIENT_CAPABILITIES_HEADER`] on every
 /// start and catalog request.
 pub const HEADER_CLIENT_CAPABILITIES: &str =
-    "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts";
+    "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts,marked_answers";
 
 /// The capabilities a v2 start body declares: `file_issue`, `optional_max_turns`,
-/// `reads_stages`, `for_each`, `calls_and_fill`, `seats`, and `stage_prompts` on v2 runs only
+/// `reads_stages`, `for_each`, `calls_and_fill`, `seats`, `stage_prompts` and `marked_answers`
+/// on v2 runs only
 /// (a v1 start body never sends the v2 `capabilities` field so strict v1-only servers still
 /// accept it; every start also advertises [`HEADER_CLIENT_CAPABILITIES`] via
 /// [`CLIENT_CAPABILITIES_HEADER`]).
@@ -579,6 +585,7 @@ pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
             CAPABILITY_CALLS_AND_FILL.to_owned(),
             CAPABILITY_SEATS.to_owned(),
             CAPABILITY_STAGE_PROMPTS.to_owned(),
+            CAPABILITY_MARKED_ANSWERS.to_owned(),
         ]
     })
 }
@@ -3500,7 +3507,12 @@ mod tests {
                 CAPABILITY_CALLS_AND_FILL.to_owned(),
                 CAPABILITY_SEATS.to_owned(),
                 CAPABILITY_STAGE_PROMPTS.to_owned(),
+                "marked_answers".to_owned(),
             ])
+        );
+        assert_eq!(
+            HEADER_CLIENT_CAPABILITIES,
+            "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts,marked_answers"
         );
         assert_eq!(capabilities_for(Some("v1")), None);
         assert_eq!(capabilities_for(None), None);
@@ -3519,7 +3531,12 @@ mod tests {
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(
             v["capabilities"],
-            json!(["file_issue", "optional_max_turns", "reads_stages"])
+            json!([
+                "file_issue",
+                "optional_max_turns",
+                "reads_stages",
+                "marked_answers"
+            ])
         );
         assert!(v.get("follow_up_of").is_none());
     }

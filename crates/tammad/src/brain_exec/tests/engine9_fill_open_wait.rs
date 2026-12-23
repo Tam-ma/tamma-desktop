@@ -25,7 +25,7 @@ const PLAN_REPLY: &str = r#"Plan ready.
 {"files": 3, "title": "Tidy the parser", "questions": ["Keep the old API?", "keep the old api?", "Split the module?"]}
 ```"#;
 
-fn step(seq: u32, stage: &str, role: Role, calls: Vec<ExactCall>) -> StepDirective {
+pub(super) fn step(seq: u32, stage: &str, role: Role, calls: Vec<ExactCall>) -> StepDirective {
     StepDirective {
         step_id: format!("step-{stage}-{seq}"),
         step_seq: seq,
@@ -63,7 +63,7 @@ fn step(seq: u32, stage: &str, role: Role, calls: Vec<ExactCall>) -> StepDirecti
     }
 }
 
-fn turn(role: Role) -> ExactCall {
+pub(super) fn turn(role: Role) -> ExactCall {
     ExactCall::ProviderTurn {
         role,
         tier: ModelTier::Balanced,
@@ -74,11 +74,11 @@ fn turn(role: Role) -> ExactCall {
     }
 }
 
-fn plan_step() -> StepDirective {
+pub(super) fn plan_step() -> StepDirective {
     step(1, "plan", Role::Planner, vec![turn(Role::Planner)])
 }
 
-fn wait(wait_id: &str, stage: &str, question: &str) -> AwaitHumanDirective {
+pub(super) fn wait(wait_id: &str, stage: &str, question: &str) -> AwaitHumanDirective {
     AwaitHumanDirective {
         wait_id: wait_id.into(),
         step_seq: 2,
@@ -111,7 +111,7 @@ fn wait(wait_id: &str, stage: &str, question: &str) -> AwaitHumanDirective {
     }
 }
 
-fn in_ten_minutes() -> u64 {
+pub(super) fn in_ten_minutes() -> u64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();
@@ -119,7 +119,7 @@ fn in_ten_minutes() -> u64 {
 }
 
 /// Every provider turn's input, in order; each turn answers with the next reply.
-fn script_turns(w: &World, replies: &[&str]) -> Arc<Mutex<Vec<String>>> {
+pub(super) fn script_turns(w: &World, replies: &[&str]) -> Arc<Mutex<Vec<String>>> {
     let seen = Arc::new(Mutex::new(Vec::new()));
     for r in replies {
         let (seen, r) = (Arc::clone(&seen), (*r).to_owned());
@@ -131,7 +131,7 @@ fn script_turns(w: &World, replies: &[&str]) -> Arc<Mutex<Vec<String>>> {
     seen
 }
 
-fn start_params(workflow_id: &str, wait: bool) -> tamma_brain_client::RunStartParams {
+pub(super) fn start_params(workflow_id: &str, wait: bool) -> tamma_brain_client::RunStartParams {
     serde_json::from_value(json!({
         "workflow_id": workflow_id,
         "issue": {"title": "Made-up engine 9 run"},
@@ -142,7 +142,7 @@ fn start_params(workflow_id: &str, wait: bool) -> tamma_brain_client::RunStartPa
 }
 
 /// The bodies the mock received on `path`.
-fn bodies(w: &World, path: &str) -> Vec<Value> {
+pub(super) fn bodies(w: &World, path: &str) -> Vec<Value> {
     w.mock
         .requests()
         .into_iter()
@@ -153,7 +153,7 @@ fn bodies(w: &World, path: &str) -> Vec<Value> {
 
 /// `r`'s value. A failure panics with `what` only: errors from the service or the server are
 /// never printed.
-fn ok<T, E>(r: Result<T, E>, what: &str) -> T {
+pub(super) fn ok<T, E>(r: Result<T, E>, what: &str) -> T {
     match r {
         Ok(v) => v,
         Err(_) => panic!("{what} failed"),
@@ -162,7 +162,7 @@ fn ok<T, E>(r: Result<T, E>, what: &str) -> T {
 
 /// Whether the provider turn at `index` ran with the brief of stage `stage` (its unfilled
 /// brief, which only that step carries).
-fn turn_ran(seen: &Mutex<Vec<String>>, index: usize, stage: &str) -> bool {
+pub(super) fn turn_ran(seen: &Mutex<Vec<String>>, index: usize, stage: &str) -> bool {
     let brief = format!("Unfilled brief of {stage}.");
     seen.lock()
         .unwrap()
@@ -172,7 +172,7 @@ fn turn_ran(seen: &Mutex<Vec<String>>, index: usize, stage: &str) -> bool {
 
 /// Starts `p` as Desktop starts a run it can run engine 9 on: v2, with its capabilities
 /// (`calls_and_fill` among them) and a run context.
-async fn start_v2(
+pub(super) async fn start_v2(
     w: &World,
     p: tamma_brain_client::RunStartParams,
     exec: Arc<DaemonExecutor>,
@@ -213,7 +213,7 @@ async fn start_v2(
     out
 }
 
-async fn pending_of(svc: &BrainService, run_id: &str) -> Vec<Value> {
+pub(super) async fn pending_of(svc: &BrainService, run_id: &str) -> Vec<Value> {
     svc.run_pending(RunPendingParams {
         run_id: Some(run_id.to_owned()),
     })
@@ -221,7 +221,7 @@ async fn pending_of(svc: &BrainService, run_id: &str) -> Vec<Value> {
     .unwrap_or_default()
 }
 
-async fn until_pending(svc: &BrainService, run_id: &str) -> Value {
+pub(super) async fn until_pending(svc: &BrainService, run_id: &str) -> Value {
     for _ in 0..400 {
         if let Some(p) = pending_of(svc, run_id).await.into_iter().next() {
             return p;
@@ -231,7 +231,7 @@ async fn until_pending(svc: &BrainService, run_id: &str) -> Value {
     panic!("the run never showed its wait");
 }
 
-fn status_of(svc: &BrainService, run_id: &str) -> String {
+pub(super) fn status_of(svc: &BrainService, run_id: &str) -> String {
     let v = ok(
         svc.run_status(RunIdParams {
             run_id: run_id.to_owned(),
@@ -241,7 +241,7 @@ fn status_of(svc: &BrainService, run_id: &str) -> String {
     v["status"].as_str().unwrap_or_default().to_owned()
 }
 
-async fn until_status(svc: &BrainService, run_id: &str, want: &str) {
+pub(super) async fn until_status(svc: &BrainService, run_id: &str, want: &str) {
     for _ in 0..400 {
         if status_of(svc, run_id) == want {
             return;

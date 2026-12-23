@@ -609,6 +609,14 @@ enum ApprovalBlock {
 
 /// Whether the document rests on assumptions (from local state, Brain's wait flag, or the
 /// document text) or leaves points open that only the person can settle.
+///
+/// When the document states assumptions, Tamma's kept assumptions alone decide
+/// ([`super::assumed::hold_for_person`]), whether or not the person skipped the questions or
+/// settled them in chat: one that keeps existing behaviour (`keeps_existing: true`) leaves the
+/// approval to the dial, and one that may change it, or does not say, keeps it with the
+/// person. Only the run's own assumed flag, with no stated assumption, is settled by the
+/// person's skip or chat answers. Open points and changes not known to be the person's
+/// always keep it with them.
 fn approval_on_assumptions(
     conn: &Connection,
     row: &RequirementsRunRow,
@@ -620,22 +628,22 @@ fn approval_on_assumptions(
         .assumption_reason
         .as_deref()
         .or(wait.assumption_reason.as_deref());
-    let assumes = assumed
-        || data
-            .document
-            .as_deref()
-            .is_some_and(stages::states_assumptions);
-    (assumes && !stages::decides_open_points(reason))
+    let states = data
+        .document
+        .as_deref()
+        .is_some_and(stages::states_assumptions);
+    // When the document states its assumptions, they alone decide, whether or not the
+    // questions were skipped: one that keeps existing behaviour may be approved at the dial
+    // that allows it, one that may change it (or says neither) is the person's. With none
+    // stated, the run-level flag keeps its rule.
+    (!states && assumed && !stages::decides_open_points(reason))
         || data
             .document
             .as_deref()
             .is_some_and(|d| !stages::open_points(d).is_empty())
         // An assumption of Tamma's that may change what the system does today: the person
         // approves, whatever the dial and however the questions were settled.
-        || super::assumed::hold_for_person(
-            &data.assumed,
-            data.document.as_deref().is_some_and(stages::states_assumptions),
-        )
+        || super::assumed::hold_for_person(&data.assumed, states)
         // A change asked for at approval that is not known to be the person's (Tamma's, or
         // one kept before changes named their author) may change what the system does today;
         // a list that cannot be read is not known either.
@@ -766,6 +774,106 @@ const CHANGES_SCOPE: &str = "requirements.changes";
 const LATE_SCOPE: &str = "requirements.late";
 
 use super::assumed::KeptChange;
+
+/// What an answer not given by the person (the Orchestrator's, the dial's, a late change)
+/// added to a run's local data at one wait: kept until Tamma AI takes or refuses that answer,
+/// and forgotten once the run leaves `respond` ([`store::save`]). Only what that answer added
+/// is kept, so taking it back leaves what the person did meanwhile (a message routed as an
+/// answer while the run was in `respond`). Only the person's own answers take a held message
+/// or settle Tamma's assumptions, so neither is ever taken back here.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnswerUndo {
+    wait_id: String,
+    /// The answer rounds it added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rounds: Vec<AnswerRound>,
+    /// The changes it appended to the run's change list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    changes: Vec<KeptChange>,
+    /// Tamma's assumptions it recorded (its named ones, its note's, its change's).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    assumed: Vec<super::assumed::Assumed>,
+    /// The run's change request before it, and as it set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change_request: Option<(Option<String>, Option<String>)>,
+    /// Who the change request was by, before it and as it set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change_by: Option<(Option<String>, Option<String>)>,
+    /// A late change: the run's late-change count before it, and the answer rounds whose late
+    /// messages it took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    late: Option<LateUndo>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LateUndo {
+    count: u64,
+    rounds: Vec<usize>,
+}
+
+/// Keeps `undo`, written in the same transaction as the answer it takes back.
+fn keep_undo(tx: &Connection, run_id: &str, undo: &AnswerUndo) -> Result<()> {
+    crate::inputs::keep(
+        tx,
+        crate::inputs::REQUIREMENTS_ANSWER_UNDO,
+        run_id,
+        &serde_json::to_value(undo)?,
+    )
+}
+
+/// Takes the last of `items` equal to each of `added` out of it, newest first.
+fn take_out<T: PartialEq>(items: &mut Vec<T>, added: &[T]) {
+    for a in added.iter().rev() {
+        if let Some(i) = items.iter().rposition(|x| x == a) {
+            items.remove(i);
+        }
+    }
+}
+
+/// Tamma AI never took the refused answer at `wait_id`: what it added to the local data is
+/// taken out again, so nothing of it stays recorded as an answer, a change or an assumption.
+/// What the person added meanwhile stays. Nothing to undo when the person's answer was the
+/// one sent.
+fn undo_refused_answer(tx: &Connection, run_id: &str, wait_id: &str) -> Result<()> {
+    let scope = crate::inputs::REQUIREMENTS_ANSWER_UNDO;
+    let Some(raw) = crate::inputs::kept(tx, scope, run_id)? else {
+        return Ok(());
+    };
+    crate::inputs::forget(tx, scope, run_id)?;
+    let undo: AnswerUndo = serde_json::from_value(raw)?;
+    if undo.wait_id != wait_id {
+        return Ok(());
+    }
+    let mut data = store::data(tx, run_id)?;
+    take_out(&mut data.answers, &undo.rounds);
+    take_out(&mut data.assumed, &undo.assumed);
+    if let Some((before, after)) = undo.change_request {
+        if data.change_request == after {
+            data.change_request = before;
+        }
+    }
+    if let Some((before, after)) = undo.change_by {
+        if data.change_by == after {
+            data.change_by = before;
+        }
+    }
+    if let Some(late) = &undo.late {
+        for &i in &late.rounds {
+            if let Some(r) = data.answers.get_mut(i) {
+                r.unwritten = true;
+            }
+        }
+        crate::inputs::keep(tx, LATE_SCOPE, run_id, &json!({"count": late.count}))?;
+    }
+    store::save_data(tx, run_id, &data)?;
+    if !undo.changes.is_empty() {
+        let mut all = changes(tx, run_id)?;
+        take_out(&mut all, &undo.changes);
+        crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
+    }
+    Ok(())
+}
 
 /// The changes asked for at approval of requirements run `run_id`, oldest first.
 /// A kept list that cannot be read fails here: read as empty, it would lose the person's
@@ -1377,6 +1485,15 @@ impl Workflows {
                         }
                     }
                 }
+                // Tamma AI kept the wait for the person: it goes back to them, never sent again.
+                Err(e)
+                    if row.phase == phase::RESPOND
+                        && row.answered_by.as_deref() != Some(crate::orc::asks::PERSON)
+                        && e.stable_code() == Some(crate::inputs::APPROVAL_REQUIRES_USER) =>
+                {
+                    self.requirements_answer_refused(&row)?;
+                    return Ok(row.status);
+                }
                 Err(e) if e.stable_code() == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE) => {
                     self.requirements_apply(
                         run_id,
@@ -1413,6 +1530,63 @@ impl Workflows {
                 }
             }
         }
+    }
+
+    /// Tamma AI refused the answer this run sent for the person (`400 approval_requires_user`)
+    /// and keeps its wait open. The wait is the person's for good
+    /// ([`super::ReqWait::person_only`], kept in the store): the run waits for them again and
+    /// their card shows, with no word of the refusal. The refusal goes only to the log and the
+    /// run's events, as the wait's id and a stable code.
+    fn requirements_answer_refused(&self, row: &RequirementsRunRow) -> Result<()> {
+        let now = self.now();
+        let now_ms = self.now_ms();
+        let sent = row.wait.as_ref().map(|w| w.wait_id.clone());
+        let kept = self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            let open = r.status == status::ACTIVE
+                && r.phase == phase::RESPOND
+                && r.wait.as_ref().map(|w| &w.wait_id) == sent.as_ref();
+            let Some(wait) = r.wait.as_mut().filter(|_| open) else {
+                return Ok(None);
+            };
+            wait.person_only = true;
+            let wait_id = wait.wait_id.clone();
+            undo_refused_answer(tx, &r.run_id, &wait_id)?;
+            r.phase = phase::HUMAN.into();
+            r.waiting_for = "human".into();
+            r.pending_choice = None;
+            r.choice_at_ms = None;
+            r.choice_command_id = None;
+            r.answered_by = None;
+            r.answered_on_device_id = None;
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)?;
+            event(
+                tx,
+                "REQUIREMENTS.RUN.ANSWER_REFUSED",
+                &r,
+                json!({"waitId": wait_id, "code": crate::inputs::APPROVAL_REQUIRES_USER}),
+            )?;
+            let unwritten = store::data(tx, &r.run_id)?.answers.iter().any(|a| a.unwritten);
+            let note = if r.stage == APPROVE && unwritten {
+                "The requirements have been written, but a message you sent while they were being written may be missing. Check them, then approve the requirements or ask for a change."
+            } else if r.stage == APPROVE {
+                "The requirements have been written. Approve them or ask for a change."
+            } else {
+                "Tamma has a question before planning."
+            };
+            release_held(tx, &r.run_id, &wait_id, note, &now)?;
+            Ok(Some(wait_id))
+        })?;
+        if let Some(wait_id) = kept {
+            tracing::warn!(
+                run_id = %row.run_id,
+                wait_id = %wait_id,
+                code = crate::inputs::APPROVAL_REQUIRES_USER,
+                "Tamma AI kept this wait for the person"
+            );
+        }
+        Ok(())
     }
 
     /// Counts a step's outcome in the run's trouble with it ([`store::StageTrouble`], kept
@@ -2051,6 +2225,8 @@ impl Workflows {
                 }
                 ReqDecision::Await(mut w) => {
                     let fresh = row.wait.as_ref().map(|x| x.wait_id.as_str()) != Some(w.wait_id.as_str());
+                    // The same wait again: one Tamma AI kept for the person stays theirs.
+                    w.person_only |= !fresh && row.wait.as_ref().is_some_and(|x| x.person_only);
                     if fresh && w.stage_id == ASK {
                         row.round += 1;
                         // The round keeps only the questions its wait shows: one the policy
@@ -2207,22 +2383,41 @@ impl Workflows {
                         // The late messages, as the change the writer applies. When the late
                         // rewrite budget is spent (`unwritten && !late`), keep `unwritten` set
                         // so neither automation nor the orchestrator can approve without them.
+                        let rounds: Vec<usize> = data
+                            .answers
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, r)| r.unwritten.then_some(i))
+                            .collect();
                         let notes: Vec<String> = data
                             .answers
                             .iter_mut()
                             .filter_map(|r| std::mem::take(&mut r.unwritten).then(|| r.note.clone()).flatten())
                             .collect();
                         crate::inputs::keep(tx, LATE_SCOPE, run_id, &json!({"count": late_used + 1}))?;
+                        let change_by_before = data.change_by.clone();
                         // The late messages are the person's own; beside an earlier change they
                         // are no more theirs than it was.
                         if data.change_request.is_none() {
                             data.change_by = Some(crate::orc::asks::PERSON.to_owned());
                         }
-                        let change = match data.change_request.take() {
+                        let before = data.change_request.take();
+                        let change = match &before {
                             Some(c) if !c.trim().is_empty() => format!("{c}\n{}", notes.join("\n")),
                             _ => notes.join("\n"),
                         };
                         data.change_request = Some(clip(&change, MAX_ANSWER_CHARS));
+                        keep_undo(
+                            tx,
+                            run_id,
+                            &AnswerUndo {
+                                wait_id: wait_id.clone(),
+                                change_request: Some((before, data.change_request.clone())),
+                                change_by: Some((change_by_before, data.change_by.clone())),
+                                late: Some(LateUndo { count: late_used, rounds }),
+                                ..AnswerUndo::default()
+                            },
+                        )?;
                         row.phase = phase::RESPOND.into();
                         row.pending_choice = Some(policy::CHOICE_CHANGE.into());
                         row.choice_at_ms = Some(now_ms);
@@ -2816,6 +3011,9 @@ impl Workflows {
                     })
                 })
                 .collect();
+            // Where this answer's additions start, so a refused one is taken back exactly.
+            let assumed_before = data.assumed.len();
+            let rounds_before = data.answers.len();
             data.assumed.extend(assumed);
             if automated_only && choice == policy::CHOICE_APPROVE {
                 match evaluate_approval_policy(tx, &row, &data, &wait)? {
@@ -2930,6 +3128,9 @@ impl Workflows {
                     )?;
                 }
             }
+            let change_request_before = data.change_request.clone();
+            let change_by_before = data.change_by.clone();
+            let mut added_changes = Vec::new();
             let approve_note = note.clone();
             let count = answers.len() + tamma_answers.len() + usize::from(note.is_some());
             // The free text the Orchestrator gives (a note, a change) is its own: also when it
@@ -3098,6 +3299,7 @@ impl Workflows {
                     person_words.as_deref().unwrap_or(text)
                 };
                 let mut all = changes(tx, run_id)?;
+                let changes_before = all.len();
                 if tamma_change {
                     // The person's message, when one was passed on, is theirs.
                     if let Some(words) = &person_words {
@@ -3127,11 +3329,30 @@ impl Workflows {
                     super::assumed::after_persons_change(&mut data.assumed);
                 }
                 crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
+                added_changes = all.split_off(changes_before);
                 data.change_request = Some(text.to_owned());
             }
             data.assumed.extend(assumed);
             if let Some(message_id) = held {
                 take_held(&mut data, message_id);
+            }
+            if by != crate::orc::asks::PERSON {
+                let changed = |before: &Option<String>, after: &Option<String>| {
+                    (before != after).then(|| (before.clone(), after.clone()))
+                };
+                keep_undo(
+                    tx,
+                    run_id,
+                    &AnswerUndo {
+                        wait_id: wait_id.to_owned(),
+                        rounds: data.answers.get(rounds_before..).unwrap_or_default().to_vec(),
+                        changes: added_changes,
+                        assumed: data.assumed.get(assumed_before..).unwrap_or_default().to_vec(),
+                        change_request: changed(&change_request_before, &data.change_request),
+                        change_by: changed(&change_by_before, &data.change_by),
+                        late: None,
+                    },
+                )?;
             }
             row.phase = phase::RESPOND.into();
             row.pending_choice = Some(choice.clone());

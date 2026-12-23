@@ -78,6 +78,8 @@ pub fn start_request(
             crate::protocol::CAPABILITY_FILE_ISSUE.to_owned(),
             crate::protocol::CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
             crate::protocol::CAPABILITY_READS_STAGES.to_owned(),
+            // Its waits mark the options Tamma may pick (`orchestrator: true`).
+            crate::protocol::CAPABILITY_MARKED_ANSWERS.to_owned(),
         ]),
         follow_up_of: None,
         client_facts: None,
@@ -455,7 +457,7 @@ impl BrainService {
             answered_by: Some(answered_by),
             reason_code: None,
             resume_state: None,
-            client_request_id: Some(format!("{wait_id}:{choice}")),
+            client_request_id: Some(devrun_respond_request_id(wait_id, choice, answered_by)),
         };
         self.check_can_run()?;
         self.client()?.respond(&req).await
@@ -477,10 +479,31 @@ impl BrainService {
     }
 }
 
+/// The idempotency key of a devrun's `respond`: an answer not the person's has a key of its
+/// own, so the person's answer after Tamma AI refused it is a new request, never its replay.
+fn devrun_respond_request_id(wait_id: &str, choice: &str, answered_by: AnsweredBy) -> String {
+    match answered_by {
+        AnsweredBy::User => format!("{wait_id}:{choice}"),
+        AnsweredBy::Auto => format!("{wait_id}:{choice}:auto"),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_persons_devrun_answer_after_a_refused_automatic_one_is_a_new_request() {
+        assert_eq!(
+            devrun_respond_request_id("w-1", "abort", AnsweredBy::User),
+            "w-1:abort"
+        );
+        assert_eq!(
+            devrun_respond_request_id("w-1", "abort", AnsweredBy::Auto),
+            "w-1:abort:auto"
+        );
+    }
     use crate::protocol::{Decision, RunOrigin, StepReceipt};
     use serde_json::json;
 

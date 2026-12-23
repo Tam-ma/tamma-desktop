@@ -192,6 +192,42 @@ fn is_plan(s: &KeptStep) -> bool {
 }
 
 impl Workflows {
+    /// Tamma AI refused an answer given on the person's behalf at `wait_id` of cloud run
+    /// `run_id` (`400 approval_requires_user`): the answer text kept here for `stage_id`
+    /// (`answer_stays_local`) is dropped, so no later step reads it as the person's, and the
+    /// run's events say so with the wait's id and a stable code only.
+    pub fn cloud_answer_refused(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        stage_id: &str,
+        wait_id: &str,
+    ) -> Result<()> {
+        self.tx(|tx| {
+            let mut steps: Vec<KeptStep> = inputs::kept(tx, SCOPE, &wf.workflow_id)?
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let before = steps.len();
+            steps.retain(|s| {
+                !(s.run_id == run_id
+                    && s.stage_id == stage_id
+                    && s.step_seq == 0
+                    && s.role == "user")
+            });
+            if steps.len() != before {
+                inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::to_value(&steps)?)?;
+            }
+            crate::events::ev(
+                "BRAIN.RUN.ANSWER_REFUSED",
+                serde_json::json!({"runId": run_id, "waitId": wait_id,
+                    "code": crate::inputs::APPROVAL_REQUIRES_USER}),
+            )
+            .tag("runId", run_id)
+            .tag("workflowId", &wf.workflow_id)
+            .emit(tx)
+        })
+    }
+
     /// Keeps one step's output (the text the server only has a hash of) for later steps.
     pub fn keep_cloud_output(
         &self,

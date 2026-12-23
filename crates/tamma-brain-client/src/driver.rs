@@ -460,6 +460,19 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         }
     }
 
+    /// Tamma AI refused an answer given on the person's behalf at `wait_id` of `run_id`'s
+    /// stage `stage_id` (`400 approval_requires_user`): an executor with a local store drops
+    /// what it kept of that answer ([`Self::on_local_wait_answer`]) and records the refusal as
+    /// the wait's id and a stable code.
+    fn on_wait_kept_for_person(
+        &self,
+        _run_id: &str,
+        _stage_id: &str,
+        _wait_id: &str,
+    ) -> BrainResult<()> {
+        Ok(())
+    }
+
     /// Drives a child run it takes to its end (blocking) and returns how it ended with its
     /// final token as the completion proof. The directive is moved in and dropped there.
     fn run_child(
@@ -1041,6 +1054,10 @@ pub struct PendingHuman {
     /// `orchestrator`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub requires_user_answer: bool,
+    /// Tamma AI refused an automatic answer to this wait (`400 approval_requires_user`): it is
+    /// the person's for good, and no automatic answer is taken again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub person_only: bool,
     /// Optional local binding key from `AwaitHumanDirective.binds` (e.g. `"plan"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binds: Option<String>,
@@ -1116,6 +1133,7 @@ impl PendingHuman {
                 .filter(|k| is_delivery_action(k) || is_wire_id(k)),
             expires_at_ms: d.expires_at_ms,
             requires_user_answer: no_timeout,
+            person_only: false,
             binds: d
                 .binds
                 .as_ref()
@@ -1134,8 +1152,11 @@ impl PendingHuman {
     /// wait's options, and either marked `orchestrator` or the `decline` option of an
     /// approval that has a deadline (names compared exactly, as the cell names them). Any
     /// other automatic answer needs a person instead, so a wait with no deadline takes only
-    /// marked options.
+    /// marked options. A wait the cell kept for the person ([`Self::person_only`]) takes none.
     pub fn takes_auto(&self, choice: &str) -> bool {
+        if self.person_only {
+            return false;
+        }
         let Some(option) = self.options.iter().find(|o| o.id == choice) else {
             return false;
         };
@@ -2964,9 +2985,11 @@ impl RemoteRunDriver {
             (None, None) => None,
         };
         let evidence = self.exec.wait_plan_evidence(run_id, &wait);
-        let pending = PendingHuman::from_directive(run_id, wait)
+        let mut pending = PendingHuman::from_directive(run_id, wait)
             .with_local_note(note.as_deref())
             .with_plan_evidence(evidence);
+        // A wait Tamma AI kept for the person before (also before a restart) stays theirs.
+        pending.person_only = self.store.wait_kept_for_person(run_id, &pending.wait_id)?;
         let wait_id = pending.wait_id.clone();
         let wait_kind = pending.kind;
         let bind_unapprovable = pending.is_structured_bind_unapprovable();
@@ -2978,6 +3001,8 @@ impl RemoteRunDriver {
             plan_truncated: pending.plan_truncated,
             plan_invalid: pending.plan_invalid,
         };
+        let mut person_only = pending.clone();
+        person_only.person_only = true;
         let mut rx = self.waits.register(pending);
         let _guard = WaitGuard {
             waits: &self.waits,
@@ -3023,7 +3048,37 @@ impl RemoteRunDriver {
                         HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
                     ) && answer.answered_by == AnsweredBy::User
                         && answer.choice == "approve";
+                    let automatic = answer.answered_by != AnsweredBy::User;
                     let res = self.send_answer(run_id, run_token, answer).await;
+                    // The cell kept the wait for the person: it is theirs from now on, with no
+                    // second automatic try. The answerer hears why; the person just sees the
+                    // card again.
+                    if automatic
+                        && res
+                            .as_ref()
+                            .is_err_and(BrainClientError::is_approval_requires_user)
+                    {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            wait_id = %wait_id,
+                            code = crate::error::APPROVAL_REQUIRES_USER,
+                            "Tamma AI kept this wait for the person"
+                        );
+                        let kept = self
+                            .store
+                            .keep_wait_for_person(run_id, &wait_id)
+                            .and_then(|()| {
+                                self.exec
+                                    .on_wait_kept_for_person(run_id, &wait_stage_id, &wait_id)
+                            });
+                        if let Err(err) = kept {
+                            let _ = delivered.send(Err(err.clone()));
+                            return Err(err);
+                        }
+                        rx = self.waits.register(person_only.clone());
+                        let _ = delivered.send(res.map(|_| ()));
+                        continue;
+                    }
                     if res.is_ok() && record_approval {
                         self.exec.on_wait_approved(run_id, &wait_binding);
                     }
@@ -3070,7 +3125,14 @@ impl RemoteRunDriver {
         answer: HumanAnswer,
     ) -> BrainResult<NextStepResponse> {
         // Retries of the same answer replay instead of answering twice.
-        let cid = sha256_hex(format!("respond\0{run_id}\0{}", answer.wait_id).as_bytes());
+        // An answer on the person's behalf has a key of its own: when Tamma AI refuses it, the
+        // person's answer to the same wait is a new request, never a replay of the refusal.
+        let by = if answer.answered_by == AnsweredBy::User {
+            ""
+        } else {
+            "\0auto"
+        };
+        let cid = sha256_hex(format!("respond\0{run_id}\0{}{by}", answer.wait_id).as_bytes());
         let mut req = RespondRequest {
             run_token: run_token.to_owned(),
             wait_id: Some(answer.wait_id.clone()),

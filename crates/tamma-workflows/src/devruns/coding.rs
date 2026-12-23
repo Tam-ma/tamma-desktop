@@ -1124,6 +1124,7 @@ impl State {
                 action_key: None,
                 assumed: false,
                 assumption_reason: None,
+                person_only: false,
                 expires_at_ms: (w.expires_at_ms > 0).then_some(w.expires_at_ms),
             });
         }

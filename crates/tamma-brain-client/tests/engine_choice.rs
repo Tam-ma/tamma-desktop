@@ -856,7 +856,8 @@ async fn plain_full_and_lite_starts_including_chat_advertise_optional_max_turns_
 #[tokio::test]
 async fn requirements_debug_and_coding_declare_reads_stages_in_header_and_body() {
     use tamma_brain_client::protocol::{
-        RunContext, RunOrigin, CAPABILITY_READS_STAGES, CLIENT_CAPABILITIES_HEADER,
+        RunContext, RunOrigin, CAPABILITY_MARKED_ANSWERS, CAPABILITY_READS_STAGES,
+        CLIENT_CAPABILITIES_HEADER,
     };
 
     let s = seat("pro", Engine::Full).await;
@@ -927,6 +928,21 @@ async fn requirements_debug_and_coding_declare_reads_stages_in_header_and_body()
                 .split(',')
                 .any(|c| c.trim() == CAPABILITY_READS_STAGES),
             "specialized start #{idx} reads_stages in header: {caps_hdr}"
+        );
+        // Engine 20: their waits mark the options Tamma may pick.
+        assert_eq!(
+            body_caps
+                .iter()
+                .filter(|c| c.as_str() == Some(CAPABILITY_MARKED_ANSWERS))
+                .count(),
+            1,
+            "specialized start #{idx} declares marked_answers once in its body"
+        );
+        assert!(
+            caps_hdr
+                .split(',')
+                .any(|c| c.trim() == CAPABILITY_MARKED_ANSWERS),
+            "specialized start #{idx} declares marked_answers in its header"
         );
     }
 }

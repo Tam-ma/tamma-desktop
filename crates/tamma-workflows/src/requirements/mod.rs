@@ -90,7 +90,13 @@ impl WaitChoice {
 /// rule on the run path instead (`HumanWaits::answer`). What still holds here: a wait with no
 /// deadline whose options Tamma AI marked for the Orchestrator takes an automatic answer only
 /// for a marked option (this computer's own waits mark nothing).
+///
+/// A wait Tamma AI kept for the person after refusing an automatic answer
+/// ([`ReqWait::person_only`]) takes no answer but the person's.
 pub(crate) fn auto_answer_allowed(wait: &ReqWait, choice: &str) -> bool {
+    if wait.person_only {
+        return false;
+    }
     !wait.options.iter().any(|o| o.orchestrator)
         || wait.expires_at_ms.is_some()
         || wait
@@ -121,6 +127,11 @@ pub struct ReqWait {
     pub assumption_reason: Option<String>,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
+    /// Tamma AI refused an answer given on the person's behalf (`400 approval_requires_user`):
+    /// the wait is the person's for good. Kept with the run's wait in the local store, so a
+    /// restart never tries the automatic answer again. Never from the wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person_only: bool,
 }
 
 /// The document's digest: the only part of it that leaves this computer.
