@@ -111,12 +111,20 @@ fn orchestrators_run(h: &Harness, wf: &Workflows) -> String {
         )
         .unwrap();
     let id = started["workflow_id"].as_str().unwrap().to_owned();
-    sql(h)
-        .execute(
-            "UPDATE workflows SET status = 'running' WHERE workflow_id = ?1",
-            [&id],
-        )
-        .unwrap();
+    let conn = sql(h);
+    conn.execute(
+        "UPDATE workflows SET status = 'running' WHERE workflow_id = ?1",
+        [&id],
+    )
+    .unwrap();
+    // The scripted start leaves the run's own question open (its completion check found the
+    // plan not done). A run at a step has none: with it open, the person's reply in chat could
+    // answer either, and no chat reply answers an ambiguous question.
+    conn.execute(
+        "UPDATE bookmarks SET closed_at = '2026-01-01T00:00:00Z' WHERE workflow_id = ?1",
+        [&id],
+    )
+    .unwrap();
     id
 }
 

@@ -1063,7 +1063,11 @@ fn private_index_until(
     if !run_cmd_until(&mut read_tree, deadline)?.status.success() {
         return None;
     }
-    let mut ls_cmd = safe_git_command(root, &["ls-files", "--stage", "-z"], raw_env)?;
+    let mut ls_cmd = safe_git_command(
+        root,
+        &["-c", "core.fsmonitor=false", "ls-files", "--stage", "-z"],
+        raw_env,
+    )?;
     ls_cmd.env("GIT_INDEX_FILE", &index);
     let entries = run_cmd_until(&mut ls_cmd, deadline)?;
     if !entries.status.success()
@@ -1158,7 +1162,59 @@ fn capture_checkout_baseline_until(
         return None;
     }
     // 1. Refuse before running `git status` if any clean/process filter or fsmonitor hook exists.
-    let allowed_filters = inspect_git_filters_until(root, raw_env, deadline)?;
+    // 2. Verify `HEAD` equals `expected_head`.
+    // 3. Reject any `assume-unchanged` (lowercase letter) or `skip-worktree` (`S`) index entry.
+    //    `git ls-files -v -z` reads only `.git/index` and never runs filters.
+    // For a check by content, the private index is read from the base as well. None of these
+    // runs a program the repository names (no filter, each with the fsmonitor hook off), and
+    // `git status` waits for all of them, so they run side by side: one Git start's time.
+    let (allowed_filters, head_bytes, ls_bytes, content_index) = std::thread::scope(|s| {
+        let filters = s.spawn(|| inspect_git_filters_until(root, raw_env, deadline));
+        let head = s.spawn(|| {
+            safe_git_output_until(
+                root,
+                &[
+                    "--no-replace-objects",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.untrackedCache=false",
+                    "rev-parse",
+                    "--verify",
+                    "HEAD",
+                ],
+                &[0],
+                raw_env,
+                deadline,
+            )
+        });
+        let flags = s.spawn(|| {
+            safe_git_output_until(
+                root,
+                &[
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.untrackedCache=false",
+                    "ls-files",
+                    "-v",
+                    "-z",
+                ],
+                &[0],
+                raw_env,
+                deadline,
+            )
+        });
+        let index = (reviewed.is_none() && by_content)
+            .then(|| s.spawn(|| private_index_until(root, expected_head, raw_env, deadline)));
+        (
+            filters.join().ok().flatten(),
+            head.join().ok().flatten(),
+            flags.join().ok().flatten(),
+            index.map(|i| i.join().ok().flatten()),
+        )
+    });
+    let allowed_filters = allowed_filters?;
     if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
         return None;
     }
@@ -1187,43 +1243,11 @@ fn capture_checkout_baseline_until(
             return None;
         }
     }
-    // 2. Verify `HEAD` equals `expected_head`.
-    let (_, head_bytes) = safe_git_output_until(
-        root,
-        &[
-            "--no-replace-objects",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
-            "rev-parse",
-            "--verify",
-            "HEAD",
-        ],
-        &[0],
-        raw_env,
-        deadline,
-    )?;
+    let (_, head_bytes) = head_bytes?;
     if std::str::from_utf8(&head_bytes).ok()?.trim() != expected_head {
         return None;
     }
-    // 3. Reject any `assume-unchanged` (lowercase letter) or `skip-worktree` (`S`) index entry.
-    //    `git ls-files -v -z` reads only `.git/index` and never runs filters.
-    let (_, ls_bytes) = safe_git_output_until(
-        root,
-        &[
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
-            "ls-files",
-            "-v",
-            "-z",
-        ],
-        &[0],
-        raw_env,
-        deadline,
-    )?;
+    let (_, ls_bytes) = ls_bytes?;
     for entry in ls_bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         if !entry.starts_with(b"H ") {
             return None;
@@ -1284,8 +1308,8 @@ fn capture_checkout_baseline_until(
             raw_env,
             deadline,
         )?)
-    } else if by_content {
-        Some(private_index_until(root, expected_head, raw_env, deadline)?)
+    } else if let Some(index) = content_index {
+        Some(index?)
     } else {
         None
     };
@@ -1324,13 +1348,9 @@ fn capture_checkout_baseline_until(
     );
     let status_refs: Vec<&str> = status_owned.iter().map(String::as_str).collect();
     let status_bytes = if let Some(dir) = &review_index {
+        // The private index holds no gitlink ([`private_index_until`] refused one), so no
+        // repository nested in it is tracked: nothing in there to ask about.
         let index_path = dir.path().join("index");
-        let git = tamma_git::Git::system().ok()?.with_deadline(deadline);
-        if tamma_git::nested::has_changes_in_index(&git, root, Some(&index_path), true)
-            .unwrap_or(true)
-        {
-            return None;
-        }
         let mut cmd = safe_git_command(root, &status_refs, raw_env)?;
         cmd.args(["--no-renames", "--ignore-submodules=dirty"])
             .env("GIT_INDEX_FILE", &index_path);
