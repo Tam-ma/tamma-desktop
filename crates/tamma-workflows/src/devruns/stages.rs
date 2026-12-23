@@ -227,13 +227,19 @@ impl ScriptedDevAgent {
             if until(self) {
                 return true;
             }
-            let guard = lock(&self.activity);
-            if *guard == seen {
-                drop(
-                    self.activity_changed
-                        .wait_timeout(guard, left)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
+            // A wake with nothing changed (a condition variable may wake spuriously, as
+            // Windows does) waits again: `until` is looked at again only after a change.
+            let mut guard = lock(&self.activity);
+            while *guard == seen {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                guard = self
+                    .activity_changed
+                    .wait_timeout(guard, left)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
             }
         }
     }
@@ -1651,6 +1657,51 @@ mod tests {
 
     /// A change that never woke the wait is not counted at the backstop, so a test whose
     /// agent forgot to wake it fails instead of passing late.
+    /// #1077: a condition variable may wake with nothing changed (Windows does). Such a wake
+    /// goes back to waiting: the condition is checked again only after the activity changed, so
+    /// a change nobody announced is still found only by the backstop.
+    #[test]
+    fn a_wake_with_no_activity_goes_back_to_waiting() {
+        let agent = ScriptedDevAgent::new();
+        let came = std::sync::atomic::AtomicBool::new(false);
+        let (first_look, looked) = std::sync::mpsc::channel::<()>();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let woken = std::sync::atomic::AtomicUsize::new(0);
+        let waited = std::thread::scope(|s| {
+            let (agent_ref, done_ref, woken_ref) = (&agent, &done, &woken);
+            s.spawn(move || {
+                // Wake the waiter again and again without any activity, until it returns. A
+                // wait that ended before its first look (or never looked) leaves nothing to wake.
+                if looked
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_err()
+                {
+                    return;
+                }
+                while !done_ref.load(std::sync::atomic::Ordering::SeqCst) {
+                    agent_ref.activity_changed.notify_all();
+                    woken_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+            let waited = agent.wait_until(std::time::Duration::from_millis(200), |_| {
+                let _ = first_look.send(());
+                came.swap(true, std::sync::atomic::Ordering::SeqCst)
+            });
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            waited
+        });
+        // The test only shows something if the waiter was woken while it waited.
+        assert!(
+            woken.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the waiter was never woken without activity"
+        );
+        assert!(
+            !waited,
+            "a wake with no activity checked the condition again"
+        );
+    }
+
     #[test]
     fn a_wait_never_woken_fails_at_the_backstop_though_its_change_came() {
         let agent = ScriptedDevAgent::new();
