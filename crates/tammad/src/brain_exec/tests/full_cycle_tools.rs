@@ -1527,6 +1527,9 @@ fn a_pinned_check_on_a_15k_checkout_fails_closed_past_its_deadline_and_holds_wit
     let mut walk = Duration::MAX;
     let mut content = Duration::MAX;
     let mut start_git = Duration::MAX;
+    // Not part of the bound: how long finding `git` on `PATH` takes, for the message.
+    let mut find_git = Duration::MAX;
+    let env: Vec<(String, String)> = std::env::vars().collect();
     let mut took = Duration::MAX;
     let (mut classify, mut gate) = (Duration::MAX, Duration::MAX);
     for _ in 0..5 {
@@ -1542,6 +1545,10 @@ fn a_pinned_check_on_a_15k_checkout_fails_closed_past_its_deadline_and_holds_wit
             .output()
             .expect("git");
         start_git = start_git.min(started.elapsed());
+        let started = Instant::now();
+        let found = tamma_providers::detect::resolve_executable_in_env("git", &env, cfg!(windows));
+        find_git = find_git.min(started.elapsed());
+        assert!(found.is_some(), "git is on PATH");
         assert!(version.status.success(), "git starts");
         let started = Instant::now();
         let (generous, c, g) =
@@ -1559,7 +1566,8 @@ fn a_pinned_check_on_a_15k_checkout_fails_closed_past_its_deadline_and_holds_wit
         took <= content + start_git * GIT_CALLS + walk * MAX_WALKS,
         "the gate on the 15k checkout took {took:?}, more than Git's content comparison of it \
          ({content:?}), {GIT_CALLS} starts of Git ({start_git:?} each) and {MAX_WALKS} walks of \
-         it ({walk:?} each): classification {classify:?}, the gate's decision {gate:?}"
+         it ({walk:?} each): classification {classify:?}, the gate's decision {gate:?}; finding \
+         git on PATH {find_git:?}"
     );
 }
 

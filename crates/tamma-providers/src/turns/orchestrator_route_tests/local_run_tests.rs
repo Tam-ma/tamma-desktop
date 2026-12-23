@@ -381,12 +381,7 @@ fn everyday_runs_never_ask_at_the_default_dial() {
             let stage = if edits { "implement" } else { "verify" };
             let (turn, decision, a) = ask_in(&run, &workflow, stage, edits, &req);
             if decision != ApprovalDecision::AllowOnce || carded(&turn, &id) {
-                asked.push((
-                    *command,
-                    edits,
-                    a["action_id"].clone(),
-                    a["routing"].clone(),
-                ));
+                asked.push((*command, edits, a["actionId"].clone(), a["routing"].clone()));
             }
         }
         assert_eq!(judge.calls(), 0, "the model was asked about {command}");

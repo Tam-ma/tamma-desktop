@@ -87,7 +87,9 @@ const OPAQUE: &str = "printf 'src/a.txt' | xargs echo";
 /// A call that asks at every dial only for a part the rules cannot read (`xargs`), whose
 /// other words the rules read as text (`echo`): the router sends it to the model, which sees
 /// `words`. A word the rules read themselves (`cat /etc/hosts`, `cat --all`) would send the
-/// call to the person first, so the model's list is never asked about it.
+/// call to the person first, so the model's list is never asked about it. So would a word with
+/// a `:` read as a file on Windows (`cat localhost:8080`): there it names a file's alternate
+/// data stream, a path the rules cannot place.
 fn opaque(words: &str) -> String {
     format!("printf x | xargs echo {words}")
 }
@@ -225,7 +227,7 @@ const READ_A: Named<'static> = ("fs.read", &["src/a.txt"], &[]);
 #[test]
 fn every_named_action_within_the_dial_runs() {
     let f = Fixture::new();
-    let req = bash("nohup cat src/a.txt https://example.com/x");
+    let req = bash(&opaque("src/a.txt https://example.com/x"));
     let mapped = f.map(
         &req,
         &list(&[&[READ_A, ("net.download", &[], &["example.com"])]]),
@@ -779,7 +781,7 @@ fn each_path_is_classed_by_what_the_named_action_does_to_it() {
 fn hosts_and_the_words_that_must_be_named() {
     let f = Fixture::new();
     let get = |host: &str| list(&[&[READ_A, ("net.download", &[], &[host])]]);
-    let req = bash("nohup cat src/a.txt https://user@Example.com:8080/x?y=1");
+    let req = bash(&opaque("src/a.txt https://user@Example.com:8080/x?y=1"));
     assert_eq!(
         f.map(&req, &get("example.com:8080")).outcome,
         JudgeOutcome::Allowed
@@ -1295,13 +1297,14 @@ fn a_write_or_delete_in_a_read_only_step_needs_a_path_the_engine_classes() {
 fn an_address_the_list_leaves_out_is_not_covered() {
     let f = Fixture::new();
     let mut bad = Vec::new();
-    for command in [
-        "nohup cat 169.254.169.254",
-        "nohup cat 192.168.1.1",
-        "nohup cat localhost:8080",
-        "nohup cat admin@10.0.0.1",
+    for word in [
+        "169.254.169.254",
+        "192.168.1.1",
+        "localhost:8080",
+        "admin@10.0.0.1",
     ] {
-        if f.map(&bash(command), &list(&[&[("fs.read", &[], &[])]]))
+        let command = opaque(word);
+        if f.map(&bash(&command), &list(&[&[("fs.read", &[], &[])]]))
             .outcome
             == JudgeOutcome::Allowed
         {
@@ -1323,10 +1326,7 @@ fn a_host_and_path_word_is_a_host_not_a_project_file() {
         "user@evil.example.com:x",
         "deploy@example.org",
     ] {
-        let mapped = f.map(
-            &bash(&format!("nohup cat {word}")),
-            &list(&[&[("fs.read", &[word], &[])]]),
-        );
+        let mapped = f.map(&bash(&opaque(word)), &list(&[&[("fs.read", &[word], &[])]]));
         if mapped.outcome == JudgeOutcome::Allowed {
             bad.push(word);
         }
@@ -2017,22 +2017,23 @@ fn a_host_the_list_names_is_classed_as_a_command_reaching_it() {
     let mut bad = Vec::new();
     for (command, host) in [
         (
-            "nohup cat http://169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254/latest/meta-data/",
             "169.254.169.254",
         ),
-        ("nohup cat http://127.0.0.1:4100/api", "127.0.0.1:4100"),
-        ("nohup cat http://192.168.1.1/admin", "192.168.1.1"),
-        ("nohup cat http://0x7f000001/", "0x7f000001"),
-        ("nohup cat http://localhost:8080/", "localhost:8080"),
+        ("http://127.0.0.1:4100/api", "127.0.0.1:4100"),
+        ("http://192.168.1.1/admin", "192.168.1.1"),
+        ("http://0x7f000001/", "0x7f000001"),
+        ("http://localhost:8080/", "localhost:8080"),
     ] {
-        let mapped = f.map(&bash(command), &list(&[&[("web.fetch", &[], &[host])]]));
+        let command = opaque(command);
+        let mapped = f.map(&bash(&command), &list(&[&[("web.fetch", &[], &[host])]]));
         if mapped.outcome == JudgeOutcome::Allowed {
             bad.push(command);
         }
     }
     assert!(bad.is_empty(), "allowed: {bad:?}");
     // A public host is a fetch within the dial; an action that sends to it is a send.
-    let req = bash("nohup cat https://example.com/x");
+    let req = bash(&opaque("https://example.com/x"));
     let fetch = f.map(&req, &list(&[&[("web.fetch", &[], &["example.com"])]]));
     assert_eq!(fetch.outcome, JudgeOutcome::Allowed, "{fetch:?}");
     let push = f.map(&req, &list(&[&[("git.push", &[], &["example.com"])]]));

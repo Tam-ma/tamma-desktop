@@ -581,7 +581,7 @@ fn safe_git_command(
     env.push((tamma_core::tool_path::NO_CWD_EXE_SEARCH.into(), "1".into()));
     let mut full_args = vec!["--no-optional-locks".to_owned()];
     full_args.extend(args.iter().map(|a| (*a).to_owned()));
-    let mut cmd = crate::detect::build_command_no_window("git", &full_args, &env).ok()?;
+    let mut cmd = crate::detect::build_git_command_no_window(&full_args, &env).ok()?;
     cmd.env_clear()
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .current_dir(cwd)

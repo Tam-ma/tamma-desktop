@@ -25056,6 +25056,52 @@ mod tests {
         }
     }
 
+    /// A Bazel target (`//...`, `//src:app`) is a label, not a path: on Windows a word that
+    /// starts `//` is also a network path, which would make an everyday build ask. The build and
+    /// the test are local runs (their forms) on every OS.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_bazel_target_is_a_label_on_every_os() {
+        let root = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(root.path()).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dropped: Vec<_> = CommandMap::builtin_ref()
+            .dropped_forms()
+            .iter()
+            .filter_map(|d| d.form_id.as_deref())
+            .filter(|id| id.starts_with("bazel"))
+            .collect();
+        assert!(dropped.is_empty(), "dropped at load: {dropped:?}");
+        for (i, command) in [
+            "bazel build //...",
+            "bazel test //...",
+            "bazel build //src:app",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ctx = MatchContext::for_run(&root)
+                .with_scratch_root(scratch.path())
+                .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+                .with_log_fallbacks(false);
+            let call = ToolCall::Bash {
+                command: command.into(),
+            };
+            let cls = classify_call_with_map(
+                shipped_matrix(),
+                &ctx,
+                &call,
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            );
+            assert_eq!(
+                cls.action_id, "shell.run.local",
+                "case {i}: {} {} {:?}",
+                cls.action_id, cls.level, cls.matched_by
+            );
+        }
+    }
+
     /// A program the project built in this run, run by its path, is a local run (the app
     /// running, as `cargo run` runs it); an untracked binary that is not in a build folder, one
     /// git tracks, or a script there, is a path the rules cannot read.
