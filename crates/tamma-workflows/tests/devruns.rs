@@ -15948,22 +15948,21 @@ fn restarting_work_while_coding_is_still_off_waits_again_on_the_same_request() {
 fn an_answered_escalation_is_kept_while_coding_is_off_and_never_asked_again() {
     let f = fx();
     let wf = f.open();
-    // Coding runs are driven in the background, as in the daemon.
-    wf.set_kicker(Arc::new(|_: String| {}));
     script_coding_design_red(&f.agent);
-    script_coding_rest(&f.agent, 1);
     f.runner.push(0, PASS4);
     f.runner.push(101, RED2);
+    // Green fails its budget on a failure debugging cannot reproduce (the step itself failed):
+    // the coding run stops on purpose (`non_debuggable_failure`), and the person decides.
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "failed", "document": "The change does not build."}),
+        );
+    }
     let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
-    let first = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
-    // The coding run stopped on purpose: the person decides whether it goes on.
-    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
-    db.execute(
-        "UPDATE dev_runs SET status = 'escalated', outcome_code = 'needs_person' WHERE run_id = ?1",
-        [&first],
-    )
-    .unwrap();
-    wf.drive(&work).unwrap();
+    let stopped = run_of(&wf, "coding");
+    assert_eq!(stopped["status"], "escalated", "{stopped}");
     let task = pending_task(&wf, &work);
     assert_eq!(task["kind"], "escalation", "{task}");
     // Coding is turned off before the continuation the answer asks for starts.
