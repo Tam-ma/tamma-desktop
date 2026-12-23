@@ -432,8 +432,10 @@ impl MockBrain {
 
     /// A Lite cell: it sends no marks on `desktop-requirements` waits, whatever the client
     /// declared, and on every run (requirements, debug, coding) refuses an answer that is
-    /// not the person's to approve, deny, use the fallback or abort with the body a Lite cell
-    /// sends, `400 {"code":"bad_request","message":"bad request: approval_requires_user"}`,
+    /// not the person's to approve, deny, use the fallback or abort, and on a playbook run any
+    /// answer not the person's to a wait whose run would complete with open findings
+    /// (`done_checks_failed`, `review_approval_unknown`, `change_unverified`), with the body a
+    /// Lite cell sends, `400 {"code":"bad_request","message":"bad request: approval_requires_user"}`,
     /// the wait staying open.
     pub fn lite_cell(&self) {
         self.state.lock().expect("mock state").lite = true;
@@ -2270,7 +2272,13 @@ fn note_wait(st: &mut State, out: &(u16, Value)) {
         .values()
         .find(|r| r.token == token)
         .is_some_and(|r| r.marked_answers);
-    let rule = if (st.marks_only && declared) || w.options.iter().any(|o| o.orchestrator) {
+    let open_findings = w
+        .reason_code
+        .as_deref()
+        .is_some_and(|c| LITE_OPEN_FINDINGS.contains(&c));
+    let rule = if st.lite && open_findings {
+        AnswerRule::PersonOnly
+    } else if (st.marks_only && declared) || w.options.iter().any(|o| o.orchestrator) {
         AnswerRule::Orchestrator
     } else if approval && st.unrouted_flows {
         AnswerRule::Unrouted
@@ -2616,6 +2624,14 @@ struct ReqRun {
     started_at_ms: u64,
     updated_at_ms: u64,
 }
+
+/// The reasons of a wait a Lite cell (tamma-brain #130) takes only the person's answer to:
+/// the run would complete with open findings.
+const LITE_OPEN_FINDINGS: [&str; 3] = [
+    "done_checks_failed",
+    "review_approval_unknown",
+    "change_unverified",
+];
 
 /// Choices a Lite cell takes only from the person, whatever the wait (its other refusals
 /// depend on the wait's reason: `retry` on a spent limit, `repair`, `reverify`).

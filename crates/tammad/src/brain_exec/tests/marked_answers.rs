@@ -229,6 +229,90 @@ async fn a_refused_automatic_answer_leaves_the_wait_to_the_person_for_good() {
     assert!(!kept_step_texts(&w).iter().any(|t| t.contains(AUTO_NOTE)));
 }
 
+/// tamma-brain #130 (live on Lite): an automatic answer that would complete a run with open
+/// findings is refused with the recorded `400 {"code":"bad_request","message":"bad request:
+/// approval_requires_user"}`. The same path as any refusal: the wait reopens for the person,
+/// the card comes back as theirs alone, no second automatic answer is sent, and the person's
+/// answer finishes the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lite_refusal_to_complete_with_failed_done_checks_reopens_the_wait_for_the_person() {
+    let w = world_with_event_poll(Duration::from_millis(20)).await;
+    w.mock.lite_cell();
+    let mut checks = wait(
+        "wait-checks",
+        "verify",
+        "The done checks failed. Repair, or complete anyway?",
+    );
+    checks.reason_code = Some("done_checks_failed".into());
+    checks.options = vec![option("repair", false), option("complete", false)];
+    install(&w, vec![("plan", checks)]);
+    script_turns(&w, &["Planned.", "Applied.", "Finished."]);
+    let run_id = started(&w, "acme/app#25").await;
+    let card = until_pending(&w.svc, &run_id).await;
+    assert_eq!(card["wait_id"], "wait-checks");
+    assert_eq!(card["person_only"], Value::Null);
+
+    let refused = w
+        .svc
+        .run_respond(answer(&run_id, "wait-checks", "complete", "auto"))
+        .await;
+    assert!(
+        refused.is_err(),
+        "the refused automatic answer reported success"
+    );
+    assert_eq!(
+        w.mock
+            .seen()
+            .iter()
+            .filter(|s| s.path == RESPOND && s.status == 400)
+            .count(),
+        1
+    );
+    assert!(w
+        .svc
+        .store()
+        .wait_kept_for_person(&run_id, "wait-checks")
+        .unwrap());
+    let refusals = outbox(&w, "BRAIN.RUN.ANSWER_REFUSED");
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0]["waitId"], "wait-checks");
+    assert_eq!(refusals[0]["code"], "TAMMA_AI.APPROVAL_REQUIRES_USER");
+
+    // The wait reopens, and its card is back, the person's alone.
+    assert_eq!(status_of(&w.svc, &run_id), "awaiting_human");
+    let card = the_card(&w, &run_id).await;
+    assert_eq!(card["wait_id"], "wait-checks");
+    assert_eq!(card["person_only"], true);
+    let ids: Vec<&str> = card["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["repair", "complete"]);
+    assert!(w
+        .svc
+        .run_respond(answer(&run_id, "wait-checks", "complete", "auto"))
+        .await
+        .is_err());
+    assert_eq!(answers(&w).len(), 1);
+
+    ok(
+        w.svc
+            .run_respond(answer(&run_id, "wait-checks", "complete", "user"))
+            .await,
+        "the person's answer",
+    );
+    until_status(&w.svc, &run_id, "completed").await;
+    assert_eq!(
+        answers(&w),
+        vec![
+            sent("wait-checks", "complete", "auto"),
+            sent("wait-checks", "complete", "user"),
+        ]
+    );
+}
+
 const AUTO_NOTE: &str = "AUTO-NOTE-never-the-persons";
 const PERSON_NOTE: &str = "PERSON-NOTE-their-own-words";
 
