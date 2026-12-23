@@ -1632,4 +1632,29 @@ mod resume_tests {
         ));
         assert!(!refused(json!({"code": not_done})));
     }
+
+    /// "Approve as described" (the option the Orchestrator offers in chat) approves only as
+    /// the whole message: a negation, a question or a change never reads as approval as-is.
+    #[test]
+    fn approve_as_written_approves_only_as_the_whole_message() {
+        let approves =
+            |t: &str| matches_person_reply_intent(t, PersonReplyIntent::RequirementsApprove);
+        for yes in [
+            "Approve as described",
+            "approve as written.",
+            "  Approve as Written! ",
+        ] {
+            assert!(approves(yes), "{yes}");
+        }
+        for no in [
+            "don't approve as written",
+            "do not approve as described",
+            "approve as written? not yet",
+            "approve but change X",
+            "approve as written but change the time zone",
+            "1. Approve as described\n2. Use UTC",
+        ] {
+            assert!(!approves(no), "{no}");
+        }
+    }
 }
