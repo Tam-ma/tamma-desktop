@@ -209,10 +209,10 @@ fn cancel_keeps_a_checkout_with_an_unverifiable_nested_repository_and_names_it()
 
 /// A `scratch` thread names no project folder, but it is a conversation, not an advisory turn:
 /// it works in a folder of its own, `<threads root>/scratch/<thread>` (`0700`), the same one
-/// every turn, so its second turn resumes the first one's session there. Ending the thread
-/// removes the folder.
+/// every turn, so its second turn resumes the first one's session there. The folder stays when
+/// the thread completes (a cancel of a finished thread does nothing).
 #[test]
-fn a_scratch_thread_resumes_in_its_own_folder_and_ending_it_removes_the_folder() {
+fn a_scratch_thread_resumes_in_its_own_folder() {
     let fx = Fx::new();
     let t = fx.threads();
     let parent = root(&fx, &t, false);
@@ -256,10 +256,52 @@ fn a_scratch_thread_resumes_in_its_own_folder_and_ending_it_removes_the_folder()
         assert_eq!(mode & 0o777, 0o700);
     }
     assert_eq!(state(&t, &child), "completed");
+    assert!(folder.is_dir());
+}
+
+/// Cancelling a `scratch` thread that is still working removes its folder (`cleanup_workspace`):
+/// here it is stopped between its first turn, which made the folder, and its second.
+#[test]
+fn cancelling_a_working_scratch_thread_removes_its_folder() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, false);
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "planner", "task": "Plan the migration"}),
+    );
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    assert_eq!(d["thread"]["workspace_mode"], "scratch");
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": child, "text": "Then estimate effort"}),
+    );
+    let folder = fx.home.join("threads").join("scratch").join(&child);
+    // Each attempt reads agent messaging before it commits. Once the first turn has made the
+    // folder, the next attempt stops after it commits and before its turn, as at a crash.
+    let (faults, seen, armed) = (
+        fx.faults.clone(),
+        folder.clone(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    fx.faults.on(
+        "messaging.after_read",
+        std::sync::Arc::new(move || {
+            if seen.is_dir() && !armed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                faults.arm("drive.before_turn", 1);
+            }
+        }),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(fx.factory.account("claude-work").requests().len(), 1);
+    assert_eq!(state(&t, &child), "working");
+    assert!(folder.is_dir(), "the first turn made the thread's folder");
 
     let c = ok(&t, "thread.cancel", json!({"thread_id": child}));
     assert_eq!(c["outcomes"][0]["outcome"], "removed", "{c}");
-    assert!(!folder.exists(), "ending the thread removes its folder");
+    assert!(!folder.exists(), "cancelling the thread removes its folder");
 }
 
 /// A `scratch` thread whose folder cannot be made (here `scratch` is a link out of the threads
