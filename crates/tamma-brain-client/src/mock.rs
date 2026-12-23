@@ -48,12 +48,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device::{access_hash, b64d, now_ms, sha256_hex, DpopClaims};
 use crate::protocol::{
-    limits, ActionOutcome, AnsweredBy, AwaitHumanDirective, ChildOutcome, ChildRunSummary,
-    Decision, ErrorCode, EscalationDirective, ExactCall, HumanWaitKind, ModelTier, NextStepRequest,
-    ReceiptStatus, RespondRequest, Role, RunSummary, SpawnSubWorkflows, StepDirective,
-    SubWorkflowSpawn, WaitOption, WorkflowCatalogEntry, WorkflowCatalogResponse,
-    WorkflowCatalogTier, DPOP_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
-    PROTOCOL_VERSION_V2,
+    limits, ActionOutcome, AwaitHumanDirective, ChildOutcome, ChildRunSummary, Decision, ErrorCode,
+    EscalationDirective, ExactCall, HumanWaitKind, ModelTier, NextStepRequest, ReceiptStatus,
+    RespondRequest, Role, RunSummary, SpawnSubWorkflows, StepDirective, SubWorkflowSpawn,
+    WaitOption, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowCatalogTier, DPOP_HEADER,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -2196,18 +2195,52 @@ fn complete_run(st: &mut State, run_id: &str) -> (u16, Value) {
     )
 }
 
+/// The reason codes a respond may send instead of a choice (tamma-brain `FillReasonCode`).
+const FILL_REASON_CODES: [&str; 3] = [
+    "fill_too_long",
+    "missing_stage_output",
+    "prompt.template_invalid",
+];
+
+/// A respond refused as the server refuses it (tamma-brain `a475184`), before it looks at the
+/// run: a `reason_code` outside [`FILL_REASON_CODES`] (`400 bad_request`
+/// `invalid_reason_code`, at parse time), an answer over its cap, and a `reason_code` sent with
+/// a choice, an answer or a resume state (`400 bad_request`).
+fn respond_refused(req: &RespondRequest) -> Option<(u16, Value)> {
+    if req
+        .reason_code
+        .as_deref()
+        .is_some_and(|c| !FILL_REASON_CODES.contains(&c))
+    {
+        return Some(err(400, ErrorCode::BadRequest, "invalid_reason_code"));
+    }
+    if req
+        .answer
+        .as_deref()
+        .is_some_and(|a| a.chars().count() > limits::MAX_ANSWER_CHARS)
+    {
+        return Some(err(400, ErrorCode::BadRequest, "answer too long"));
+    }
+    if req.reason_code.is_some()
+        && (req.choice.is_some() || req.answer.is_some() || req.resume_state.is_some())
+    {
+        return Some(err(
+            400,
+            ErrorCode::BadRequest,
+            "reason_code is sent instead of choice, never with choice, answer or resume_state",
+        ));
+    }
+    None
+}
+
 /// `POST /v1/workflows/respond`: answers the open wait of the run named by the token.
 fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     let req: RespondRequest = match serde_json::from_value(body.clone()) {
         Ok(r) => r,
         Err(_) => return err(400, ErrorCode::BadRequest, "respond"),
     };
-    if req
-        .answer
-        .as_deref()
-        .is_some_and(|a| a.chars().count() > limits::MAX_ANSWER_CHARS)
-    {
-        return err(400, ErrorCode::BadRequest, "answer too long");
+    if let Some(refused) = respond_refused(&req) {
+        return refused;
     }
     let Some(run_id) = st
         .runs
@@ -2227,11 +2260,14 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         return err(409, ErrorCode::StaleStep, "stale wait");
     }
     if r.scripted_open {
-        let not_shown = req.choice.is_none()
-            && req.answered_by == Some(AnsweredBy::Auto)
-            && req.reason_code.is_some();
-        if req.choice.is_none() && !not_shown {
-            return err(400, ErrorCode::BadRequest, "choice");
+        // One of a choice or a reason the client could not show the wait (never both, as
+        // [`respond_refused`] already checked).
+        if req.choice.is_none() && req.reason_code.is_none() {
+            return err(
+                400,
+                ErrorCode::BadRequest,
+                "wait_id and choice are required when answering an active wait",
+            );
         }
         r.waiting = None;
         r.scripted_open = false;

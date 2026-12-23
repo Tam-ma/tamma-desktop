@@ -266,13 +266,17 @@ fn nothing_local_on_the_wire(w: &World, local: &[&str]) {
     }
 }
 
-/// The one answer the server received: `(wait_id, choice, answered_by, reason_code)`, each
-/// `None` when absent.
+/// The one answer the server received, which carries no answer text: `(wait_id, choice,
+/// answered_by, reason_code)`, each `None` when absent.
 fn the_answer(w: &World) -> [Option<String>; 4] {
     let answers = bodies(w, "/v1/workflows/respond");
     assert!(
         answers.len() == 1,
         "expected exactly one answer to the server"
+    );
+    assert!(
+        answers[0].get("answer").is_none_or(Value::is_null),
+        "the answer to the server carries answer text"
     );
     let field = |k: &str| answers[0][k].as_str().map(str::to_owned);
     [

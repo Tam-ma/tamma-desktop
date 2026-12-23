@@ -309,3 +309,73 @@ fn start_inputs_are_refused_as_the_server_refuses_them() {
         assert_eq!((status, runs), (200, 1));
     }
 }
+
+/// A respond to a scripted wait is refused as the server refuses it: a `reason_code` outside
+/// the fill codes, or one sent with a choice, an answer or a resume state. A plain
+/// `answer_not_shown` and a plain choice are taken.
+#[test]
+fn a_respond_with_a_reason_code_is_refused_as_the_server_refuses_it() {
+    let ctx = Ctx {
+        ledger: SeatLedger::default(),
+        marker: Arc::new("M".into()),
+        state: Arc::new(Mutex::new(State::default())),
+    };
+    let answer = |extra: Value| {
+        let mut st = State::default();
+        st.runs.insert(
+            "run-1".into(),
+            RunState {
+                token: "tok-1".into(),
+                waiting: Some(("wait-1".into(), 0)),
+                scripted_open: true,
+                ..Default::default()
+            },
+        );
+        let mut body = json!({"run_token": "tok-1", "wait_id": "wait-1", "answered_by": "auto"});
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            body[k] = v;
+        }
+        let (status, v) = respond(&ctx, &mut st, &body);
+        let still_waiting = st.runs["run-1"].waiting.is_some();
+        (
+            status,
+            v["code"].clone(),
+            v["message"].clone(),
+            still_waiting,
+        )
+    };
+    let refused = |m: &str| (400, json!("bad_request"), json!(m), true);
+    let not_alone =
+        refused("reason_code is sent instead of choice, never with choice, answer or resume_state");
+    assert_eq!(
+        answer(json!({"reason_code": "missing_stage_output", "answer": "text"})),
+        not_alone
+    );
+    assert_eq!(
+        answer(json!({"reason_code": "missing_stage_output", "choice": "yes"})),
+        not_alone
+    );
+    assert_eq!(
+        answer(json!({"reason_code": "missing_stage_output", "resume_state": "interrupted"})),
+        not_alone
+    );
+    for bad in ["Some free text", "stage_missing", "FILL_TOO_LONG", ""] {
+        assert_eq!(
+            answer(json!({"reason_code": bad})),
+            refused("invalid_reason_code")
+        );
+    }
+    assert_eq!(
+        answer(json!({})),
+        refused("wait_id and choice are required when answering an active wait")
+    );
+    for ok in [
+        json!({"reason_code": "missing_stage_output"}),
+        json!({"reason_code": "fill_too_long"}),
+        json!({"reason_code": "prompt.template_invalid"}),
+        json!({"choice": "yes", "answered_by": "user"}),
+    ] {
+        let (status, _, _, still_waiting) = answer(ok);
+        assert_eq!((status, still_waiting), (200, false));
+    }
+}
