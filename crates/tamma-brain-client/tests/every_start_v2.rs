@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 use tamma_brain_client::mock::MockBrain;
 use tamma_brain_client::protocol::{
     AwaitHumanDirective, ExactCall, HumanWaitKind, ModelTier, Role, RunContext, RunOrigin,
-    WaitOption, CAPABILITY_CALLS_AND_FILL, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
-    START_CAPABILITIES,
+    WaitOption, CAPABILITY_CALLS_AND_FILL, DEVRUN_CAPABILITIES, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V2, REQUIREMENTS_CAPABILITIES, START_CAPABILITIES,
 };
 use tamma_brain_client::service::RunPendingParams;
 use tamma_brain_client::{
@@ -264,10 +264,12 @@ fn approval() -> AwaitHumanDirective {
             WaitOption {
                 id: "approve".into(),
                 label: "Approve".into(),
+                orchestrator: false,
             },
             WaitOption {
                 id: "deny".into(),
                 label: "Deny".into(),
+                orchestrator: false,
             },
         ],
         action_key: Some("push".into()),
@@ -275,9 +277,7 @@ fn approval() -> AwaitHumanDirective {
         assumption_reason: None,
         expires_at_ms: 0,
         questions: Vec::new(),
-        timeout: None,
         binds: None,
-        evidence_stage_id: None,
         question_fill: None,
         questions_from: None,
         reads_stages: Vec::new(),
