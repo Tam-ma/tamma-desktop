@@ -23,12 +23,19 @@ Fixes #1153 for 0.1.71, stacked on #1135.
   - `max_rounds` when the flow routes `needs_revision` back by name;
   - `flow_escalated` once the stage's attempts are spent.
 
+- The proof run (the tests alone, before the fixes) showed a worse bug: the flow path never recorded the pre-run baseline (`dirty_before` and the snapshot of files already changed).
+  - The existing-test guard compared with the commit, so the person's own uncommitted change to a test read as the run's edit, and this PR's restore overwrote it.
+  - Flow runs now record the base commit, the changed files and their snapshot once, before the first model turn or verify, as the native path does before red.
+  - With no base commit, an editing step's floors and verify fail closed, as #1135 rules. HEAD is no stand-in.
+
 ## What we learned
 - A floor that runs only when the worktree changed misses what an earlier step left behind. A refusal that doesn't put the change back must be checked again on the next turn.
 - The native and flow paths had different floors for the same rule. When one path gets a guard, check the other.
 - The flow path has no way to approve an edit to an existing test. That approval belongs in the flow (#1149's `refusal_routes`), not in code.
 
+- Before adding a step that writes files back, check where its baseline comes from on every path. A restore built on a missing baseline erases the person's work.
 - Every refusal code needs the same check: does a no-change retry clear it, and does verify measure it again?
 
 ## Open
+- A flow run started before this version records its baseline at its next turn, so an edit an earlier version left behind counts as the person's.
 - Verify's new-test proof runs a base checkout on every verify that has new tests, cache hit or not. It could be cached by worktree fingerprint later.
