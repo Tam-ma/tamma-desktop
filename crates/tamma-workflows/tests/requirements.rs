@@ -8595,20 +8595,17 @@ fn an_excerpted_change_is_tammas_not_the_persons() {
     );
 }
 
-/// "not CSV" contains "CSV": an excerpted answer may be passed on, but the person's whole
-/// message is kept beside it as their note, and a whole option they did not pick is refused.
-#[test]
-fn an_excerpted_answer_keeps_the_persons_whole_message() {
-    let h = Harness::new();
-    let model = Model::new();
-    let wf = open(&h, &model, None, 3);
+/// An Orchestrator-started run at dial 75 whose round `questions` are with the person in chat.
+/// The work run, the requirements run and the round's question ids.
+fn asked_in_chat(
+    model: &Arc<Model>,
+    wf: &Workflows,
+    questions: Value,
+) -> (String, String, Vec<String>) {
     wf.set_waker(Arc::new(|_, _| {}));
-    set_dial(&wf, 75);
+    set_dial(wf, 75);
     model.push("assess", vague());
-    model.push(
-        "ask",
-        json!({"phase": "questions", "questions": [{"text": "Which export format?", "options": ["CSV export", "PDF export"]}]}),
-    );
+    model.push("ask", json!({"phase": "questions", "questions": questions}));
     let started = wf
         .workflow_start(
             json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Invoice export",
@@ -8619,38 +8616,205 @@ fn an_excerpted_answer_keeps_the_persons_whole_message() {
         )
         .unwrap();
     let work = started["workflow_id"].as_str().unwrap().to_owned();
-    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
-    let r = get(&wf, &run);
+    let run = run_of(wf, &work)["run_id"].as_str().unwrap().to_owned();
+    let r = get(wf, &run);
     assert_eq!(r["stage"], "ask", "{r}");
-    let qid = r["wait"]["questions"][0]["id"].as_str().unwrap().to_owned();
+    assert!(r["held_for"].is_null(), "{r}");
+    let ids = r["wait"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["id"].as_str().unwrap().to_owned())
+        .collect();
+    (work, run, ids)
+}
 
-    tamma_says(&h, "Thanks.", vec![]);
-    let msg = person_says(&wf, "not CSV")["message_id"]
+/// The person writes `said`; the Orchestrator passes on each of `calls` with that message's
+/// id. The tool results.
+fn passed_on(
+    h: &Harness,
+    wf: &Workflows,
+    said: &str,
+    calls: impl Fn(&str) -> Vec<ToolCall>,
+) -> Vec<Value> {
+    tamma_says(h, "Thanks.", vec![]);
+    let msg = person_says(wf, said)["message_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let forward = |answer: &str| ToolCall {
-        tool: "workflow.answer".into(),
-        args: json!({"workflow_id": work, "choice": "answer",
-            "answers": [{"question_id": qid, "answer": answer}], "person_message_id": msg}),
-    };
-    tamma_says(
-        &h,
-        "Passing it on.",
-        vec![forward("CSV export"), forward("CSV")],
-    );
-    tamma_says(&h, "Done.", vec![]);
-    let out = person_says(&wf, "Thanks");
-    let results = out["tool_results"].as_array().unwrap();
-    assert_ne!(results[0]["status"], "completed", "{out}");
-    assert_eq!(results[1]["status"], "completed", "{out}");
+    tamma_says(h, "Passing it on.", calls(&msg));
+    tamma_says(h, "Done.", vec![]);
+    person_says(wf, "Thanks")["tool_results"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
 
+fn forward_answers(work: &str, msg: &str, answers: Value) -> ToolCall {
+    ToolCall {
+        tool: "workflow.answer".into(),
+        args: json!({"workflow_id": work, "choice": "answer", "answers": answers,
+            "person_message_id": msg}),
+    }
+}
+
+/// "not CSV" contains "CSV": an answer passed on is the person's only as the whole option they
+/// picked or their whole message. A wrong answer is worse than one more click: an excerpt is
+/// refused, for an option and for free text alike, and the person's own spelling is kept.
+#[test]
+fn an_excerpted_answer_is_not_the_persons() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, ids) = asked_in_chat(
+        &model,
+        &wf,
+        json!([{"text": "Which export format?", "options": ["CSV export", "PDF export"]}]),
+    );
+    let results = passed_on(&h, &wf, "not CSV", |msg| {
+        ["CSV export", "CSV", "not CSV export"]
+            .iter()
+            .map(|a| forward_answers(&work, msg, json!([{"question_id": ids[0], "answer": a}])))
+            .collect()
+    });
+    assert_eq!(results.len(), 3, "{results:?}");
+    for r in &results {
+        assert_ne!(r["status"], "completed", "{results:?}");
+    }
+    assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+
+    // Free text: an excerpt is refused; the whole message is theirs, as they wrote it.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, ids) = asked_in_chat(
+        &model,
+        &wf,
+        json!([{"text": "Who can export invoices?", "options": []}]),
+    );
+    let said = "Admins only, not accountants.";
+    let results = passed_on(&h, &wf, said, |msg| {
+        ["accountants", "admins only not accountants"]
+            .iter()
+            .map(|a| forward_answers(&work, msg, json!([{"question_id": ids[0], "answer": a}])))
+            .collect()
+    });
+    assert_ne!(results[0]["status"], "completed", "{results:?}");
+    assert_eq!(results[1]["status"], "completed", "{results:?}");
     let r = get(&wf, &run);
     let round = &r["answers"][0];
     assert!(round["by"].is_null(), "{r}");
-    assert_eq!(round["note"], "not CSV", "{r}");
+    assert_eq!(round["answers"][0]["answer"], said, "{r}");
     let incorporate = model.last_prompt("incorporate");
-    assert!(incorporate.contains("not CSV"), "{incorporate}");
+    assert!(
+        incorporate.contains(&format!("Answer: {said}")),
+        "{incorporate}"
+    );
+}
+
+/// The person answers one of two questions ("2" picks the second option of the first); the
+/// Orchestrator passes on that one. Their message is kept, but it settles only the question
+/// answered: the other is still asked.
+#[test]
+fn a_message_passed_on_with_one_answer_settles_only_that_question() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, ids) = asked_in_chat(
+        &model,
+        &wf,
+        json!([{"text": "Who can export invoices?", "options": ["Admins", "Everyone"]},
+               {"text": "Which date range can be exported?", "options": ["This month", "Any"]}]),
+    );
+    // The date range is still open after the answers: another round asks it, in new words
+    // (a question already asked is never asked again in the same words). Settled by the
+    // message "2", no round would follow.
+    model.push(
+        "incorporate",
+        json!({"phase": "resolution", "clarifiedRequirement": "Everyone can export invoices.",
+               "remainingAmbiguities": ["Which date range can be exported?"]}),
+    );
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "For which period may invoices be exported?", "options": ["This month", "Any"]}]}),
+    );
+    let results = passed_on(&h, &wf, "2", |msg| {
+        vec![forward_answers(
+            &work,
+            msg,
+            json!([{"question_id": ids[0], "answer": "Everyone"}]),
+        )]
+    });
+    assert_eq!(results[0]["status"], "completed", "{results:?}");
+    let r = get(&wf, &run);
+    let round = &r["answers"][0];
+    assert_eq!(round["answers"][0]["answer"], "Everyone", "{r}");
+    assert_eq!(round["note"], "2", "{r}");
+    assert_eq!(round["informs_only"], true, "{r}");
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["round"], 2, "{r}");
+    assert_eq!(
+        r["wait"]["questions"][0]["text"], "For which period may invoices be exported?",
+        "{r}"
+    );
+}
+
+/// Assumptions go in before an approval, never beside it; and one naming a question that is
+/// not open is refused.
+#[test]
+fn the_orchestrators_assumptions_must_name_an_open_question_and_never_ride_an_approval() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    set_dial(&wf, 100);
+    allow_resolve_ambiguity(&wf);
+    model.push("assess", vague());
+    let (work, run) = start(&wf, "Let people export invoices");
+    let (wake, _) = ask_wakes(&h).pop().unwrap();
+    tamma_says(
+        &h,
+        "Answering.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer", "assumptions": [
+                {"about": "Who can export?", "chose": "Admins only", "keeps_existing": true,
+                 "why": "Only admins see invoices today", "ask_id": "r9q9"}]}),
+        }],
+    );
+    tamma_says(&h, "Answered.", vec![]);
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+
+    // A held clean approval: even an assumption that keeps existing behaviour is refused
+    // beside the approval.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 50);
+    let (work, run) = held_approval(&h, &model, &wf, &[]);
+    set_dial(&wf, 100);
+    let (wake, _) = ask_wakes(&h).pop().unwrap();
+    tamma_says(
+        &h,
+        "Approving.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "approve", "assumptions": [
+                {"about": "Who can export?", "chose": "Admins only", "keeps_existing": true,
+                 "why": "Only admins see invoices today"}]}),
+        }],
+    );
+    tamma_says(&h, "Done.", vec![]);
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(approvals_by_orchestrator(&h), 0);
+    assert_eq!(get(&wf, &run)["stage"], "approve");
 }
 
 /// At a dial that keeps resolving ambiguity for the person, the Orchestrator cannot answer the
@@ -8918,29 +9082,32 @@ fn an_unreadable_changes_list_is_not_written_over() {
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "approve", "{r}");
     let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
-    let corrupt = |db: &rusqlite::Connection| {
+    let corrupt = |db: &rusqlite::Connection, value: &str| {
         db.execute(
-            "UPDATE receipts SET response = '\"broken\"' WHERE scope = 'inputs.kept.requirements.changes' AND command_id = ?1",
-            [&run],
+            "UPDATE receipts SET response = ?2 WHERE scope = 'inputs.kept.requirements.changes' AND command_id = ?1",
+            rusqlite::params![run, value],
         )
         .unwrap()
     };
-    assert_eq!(corrupt(&db), 1);
-    let err = wf
-        .requirements_respond(
-            json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "change",
-                "change": "And a PDF export."}),
-            "local:test",
-        )
-        .unwrap_err();
-    assert!(err.message.contains("could not be read"), "{}", err.message);
-    let kept: String = db
-        .query_row(
-            "SELECT response FROM receipts WHERE scope = 'inputs.kept.requirements.changes' AND command_id = ?1",
-            [&run],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(kept, "\"broken\"");
-    assert_eq!(get(&wf, &run)["stage"], "approve");
+    // JSON that is not the list, and text that is not JSON at all.
+    for broken in ["\"broken\"", "not json"] {
+        assert_eq!(corrupt(&db, broken), 1);
+        let err = wf
+            .requirements_respond(
+                json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "change",
+                    "change": "And a PDF export."}),
+                "local:test",
+            )
+            .unwrap_err();
+        assert!(err.message.contains("could not be read"), "{}", err.message);
+        let kept: String = db
+            .query_row(
+                "SELECT response FROM receipts WHERE scope = 'inputs.kept.requirements.changes' AND command_id = ?1",
+                [&run],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, broken);
+        assert_eq!(get(&wf, &run)["stage"], "approve");
+    }
 }

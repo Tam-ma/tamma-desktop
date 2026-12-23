@@ -760,13 +760,15 @@ use super::assumed::KeptChange;
 /// A kept list that cannot be read fails here: read as empty, it would lose the person's
 /// changes and be written over by the next.
 fn changes(conn: &Connection, run_id: &str) -> Result<Vec<KeptChange>> {
-    match crate::inputs::kept(conn, CHANGES_SCOPE, run_id)? {
+    let unreadable = || {
+        WorkflowError::internal(
+            "The changes asked for at approval of these requirements could not be read.",
+        )
+    };
+    match crate::inputs::kept_strict(conn, CHANGES_SCOPE, run_id)? {
         None => Ok(Vec::new()),
-        Some(v) => serde_json::from_value(v).map_err(|_| {
-            WorkflowError::internal(
-                "The changes asked for at approval of these requirements could not be read.",
-            )
-        }),
+        Some(Ok(v)) => serde_json::from_value(v).map_err(|_| unreadable()),
+        Some(Err(_)) => Err(unreadable()),
     }
 }
 
@@ -918,16 +920,8 @@ fn asked_sources(
             });
         }
         if let Some(note) = &round.note {
-            // Several busy notes can share a round: each keeps its own id, and Tamma's note
-            // beside the person's in the same round has its own.
             out.push(Source {
-                id: if round.busy {
-                    format!("{}:r{}:note{n}", row.run_id, round.round)
-                } else if round.by_person() {
-                    format!("{}:r{}:note", row.run_id, round.round)
-                } else {
-                    format!("{}:r{}:tamma-note", row.run_id, round.round)
-                },
+                id: note_id(&row.run_id, round, n),
                 kind,
                 text: note.clone(),
             });
@@ -941,6 +935,19 @@ fn asked_sources(
         });
     }
     out
+}
+
+/// The asked-items id of the note of `round`, the `n`th round kept: several busy notes can
+/// share a round, so each keeps its own id, and Tamma's note beside the person's in the same
+/// round has its own.
+fn note_id(run_id: &str, round: &AnswerRound, n: usize) -> String {
+    if round.busy {
+        format!("{run_id}:r{}:note{n}", round.round)
+    } else if round.by_person() {
+        format!("{run_id}:r{}:note", round.round)
+    } else {
+        format!("{run_id}:r{}:tamma-note", round.round)
+    }
 }
 
 /// What the earlier run in the same thread left (see [`store::earlier_in_thread`]).
@@ -2673,7 +2680,7 @@ impl Workflows {
     ) -> Result<(Value, bool, Option<String>)> {
         let AnswerInput {
             choice,
-            answers,
+            mut answers,
             note,
             change,
             by,
@@ -2752,6 +2759,25 @@ impl Workflows {
             }
             let rounds = choice == policy::CHOICE_ANSWER || choice == "retry";
             let author = tamma_by.as_deref().unwrap_or(crate::orc::asks::BY);
+            // An approval is the person's to give over what is written: Tamma's assumptions
+            // go in before it (with an answer or a change), never beside it.
+            if choice == policy::CHOICE_APPROVE && !assumptions.is_empty() {
+                return Err(WorkflowError::invalid(
+                    "An approval takes no assumptions: name them with an answer or a change, so the person sees them before approving.",
+                ));
+            }
+            let unknown_ask = |e: &super::assumed::Entry| match e {
+                super::assumed::Entry::Named(a) => a
+                    .ask_id
+                    .as_deref()
+                    .is_some_and(|q| !wait.questions.iter().any(|w| w.id == q)),
+                super::assumed::Entry::Unknown(_) => false,
+            };
+            if assumptions.iter().any(unknown_ask) {
+                return Err(WorkflowError::invalid(
+                    "An assumption names an ask_id that is not one of the open questions.",
+                ));
+            }
             let assumed: Vec<super::assumed::Assumed> = assumptions
                 .into_iter()
                 .map(|e| super::assumed::Assumed::of_entry(e, author, "assumptions"))
@@ -2761,9 +2787,8 @@ impl Workflows {
                 .iter()
                 .filter(|_| rounds)
                 .filter_map(|a| {
-                    let q = a.ask_id.as_deref()?;
-                    wait.questions.iter().any(|w| w.id == q).then(|| Answer {
-                        question_id: q.to_owned(),
+                    Some(Answer {
+                        question_id: a.ask_id.clone()?,
                         answer: clip(&a.chose, MAX_ANSWER_CHARS),
                     })
                 })
@@ -2842,7 +2867,8 @@ impl Workflows {
                     intent,
                     required_doc_sha.as_deref(),
                 )?;
-                // What is passed on as the person's answer must be their words.
+                // What is passed on as the person's answer must be their words: the whole
+                // option they picked or their whole message, kept as they wrote it.
                 let options = |q: &str| {
                     wait.questions
                         .iter()
@@ -2850,10 +2876,14 @@ impl Workflows {
                         .map(|w| w.options.clone())
                         .unwrap_or_default()
                 };
-                if answers.iter().any(|a| {
-                    !super::assumed::persons_words(&words, &a.answer, &options(&a.question_id))
-                }) {
-                    return Err(WorkflowError::invalid(NOT_THE_PERSONS_ANSWER));
+                for a in &mut answers {
+                    a.answer = super::assumed::persons_answer(
+                        &words,
+                        &a.answer,
+                        &options(&a.question_id),
+                    )
+                    .map(|t| clip(&t, MAX_ANSWER_CHARS))
+                    .ok_or_else(|| WorkflowError::invalid(NOT_THE_PERSONS_ANSWER))?;
                 }
                 person_words = Some(words);
             } else if by == crate::orc::asks::PERSON {
@@ -2893,13 +2923,18 @@ impl Workflows {
                 crate::orc::asks::person_only(tx, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
             }
             // A message passed on is kept whole as the person's note whenever what was passed
-            // on beside it is not that whole message (an excerpted answer, Tamma's note).
-            let person_note = match (&tamma_by, &person_words) {
-                (Some(_), _) => None,
-                (None, Some(words)) => (note.is_some()
-                    || answers.iter().any(|a| !theirs(&a.answer)))
-                .then(|| words.clone()),
-                (None, None) => note,
+            // on beside it is not that whole message (an option they picked by its number,
+            // Tamma's note). It is their reply to the round only when it is the note itself,
+            // with no answers: beside answers, or Tamma's note, it informs the document and
+            // settles only the questions answered (they may have answered one of two).
+            let (person_note, informs_only) = match (&tamma_by, &person_words) {
+                (Some(_), _) => (None, false),
+                (None, Some(words)) => {
+                    let reply = answers.is_empty() && note.as_deref().is_some_and(theirs);
+                    let kept = reply || note.is_some() || answers.iter().any(|a| !theirs(&a.answer));
+                    (kept.then(|| words.clone()), !reply)
+                }
+                (None, None) => (note, false),
             };
             let mut assumed = Vec::new();
             let tamma = |from: &str, chose: &str| super::assumed::Assumed {
@@ -2916,6 +2951,7 @@ impl Workflows {
                 data.answers.push(AnswerRound {
                     round: row.round,
                     answers,
+                    informs_only: informs_only && person_note.is_some(),
                     note: person_note,
                     ..AnswerRound::default()
                 });
@@ -2965,6 +3001,13 @@ impl Workflows {
                 }
             }
             if let Some(text) = change.as_deref().filter(|_| choice == policy::CHOICE_CHANGE) {
+                // The person's change as they wrote it: the whole message passed on, or the
+                // card's. Tamma's in its own words.
+                let text = if tamma_change {
+                    text
+                } else {
+                    person_words.as_deref().unwrap_or(text)
+                };
                 let mut all = changes(tx, run_id)?;
                 if tamma_change {
                     // The person's message, when one was passed on, is theirs.
@@ -3842,6 +3885,7 @@ impl Workflows {
                     answers: Vec::new(),
                     note: Some(clipped.clone()),
                     busy: true,
+                    informs_only: false,
                     unwritten,
                     // The person's own held message: `requirements_route` refuses an agent.
                     by: None,
@@ -4258,5 +4302,27 @@ struct TurnTemp {
 impl Drop for TurnTemp {
     fn drop(&mut self) {
         crate::evidence::remove_run_temp_dir(&self.dir, &self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_persons_note_and_tammas_in_one_round_have_their_own_ids() {
+        let note = |by: Option<&str>, busy: bool| AnswerRound {
+            round: 1,
+            note: Some("A note.".into()),
+            busy,
+            by: by.map(str::to_owned),
+            ..AnswerRound::default()
+        };
+        let theirs = note_id("run-1", &note(None, false), 0);
+        let tammas = note_id("run-1", &note(Some("orchestrator"), false), 1);
+        assert_eq!(theirs, "run-1:r1:note");
+        assert_eq!(tammas, "run-1:r1:tamma-note");
+        assert_ne!(theirs, tammas);
+        assert_eq!(note_id("run-1", &note(None, true), 2), "run-1:r1:note2");
     }
 }

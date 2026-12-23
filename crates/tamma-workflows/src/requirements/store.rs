@@ -482,18 +482,22 @@ pub(crate) fn release_trouble(conn: &Connection, workflow_id: &str) -> Result<us
 
 pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
     let mut d = local_data(conn, run_id)?;
-    d.change_by = change_author(crate::inputs::kept(conn, CHANGE_BY_SCOPE, run_id)?);
-    d.assumed =
-        super::assumed::read_kept(crate::inputs::kept(conn, super::assumed::SCOPE, run_id)?);
+    d.change_by = change_author(crate::inputs::kept_strict(conn, CHANGE_BY_SCOPE, run_id)?);
+    d.assumed = super::assumed::read_kept(crate::inputs::kept_strict(
+        conn,
+        super::assumed::SCOPE,
+        run_id,
+    )?);
     Ok(d)
 }
 
 /// Who asked for the run's change, as kept: `None` is the person. Kept but not a name is an
 /// author this build cannot read, never the person.
-fn change_author(kept: Option<Value>) -> Option<String> {
+fn change_author<E>(kept: Option<std::result::Result<Value, E>>) -> Option<String> {
     kept.map(|v| {
-        v.as_str()
-            .map_or_else(|| super::assumed::UNREADABLE.to_owned(), str::to_owned)
+        v.ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| super::assumed::UNREADABLE.to_owned())
     })
 }
 
@@ -614,16 +618,21 @@ mod tests {
 
     #[test]
     fn a_change_author_that_is_not_a_name_is_never_the_person() {
-        assert_eq!(change_author(None), None);
+        assert_eq!(change_author::<()>(None), None);
         assert_eq!(
-            change_author(Some(json!("orchestrator"))).as_deref(),
+            change_author::<()>(Some(Ok(json!("orchestrator")))).as_deref(),
             Some("orchestrator")
         );
         for unreadable in [json!(42), json!(null), json!({"by": "person"})] {
             assert_eq!(
-                change_author(Some(unreadable)).as_deref(),
+                change_author::<()>(Some(Ok(unreadable))).as_deref(),
                 Some(super::super::assumed::UNREADABLE)
             );
         }
+        // Kept text that is not JSON at all.
+        assert_eq!(
+            change_author(Some(serde_json::from_str::<Value>("not json"))).as_deref(),
+            Some(super::super::assumed::UNREADABLE)
+        );
     }
 }

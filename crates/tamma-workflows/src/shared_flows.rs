@@ -77,8 +77,8 @@ pub const OWN_RUN: &str = "own_run";
 /// The engine API version: it rises whenever the engine adds or changes an action, a node
 /// kind, an event shape or the definition schema. A definition names the lowest it needs
 /// (`requires.engine`), and a newer one than this engine is refused.
-/// 4 (0.1.71): structured requirements `assumptions`, a criterion's `source`, `workflow.answer`'s
-/// `assumptions`, the step report and hash locks, and `restates`.
+/// 4 (0.1.71): structured requirements `assumptions`, a criterion's `source` and
+/// `workflow.answer`'s `assumptions` (other 0.1.71 changes add theirs under the same number).
 pub const ENGINE_API_VERSION: u32 = 4;
 
 /// Prompt cell named by a `kind: "model"` stage in an engine >=3 local flow.

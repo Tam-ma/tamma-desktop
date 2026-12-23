@@ -100,6 +100,11 @@ pub struct AnswerRound {
     /// questions (a skipped question stays open).
     #[serde(default, skip_serializing_if = "is_false")]
     pub busy: bool,
+    /// The note is the person's whole message passed on beside the answers taken from it (or
+    /// beside Tamma's note): the next steps read it, but it settles only the questions those
+    /// answers name (they may have answered one of two).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub informs_only: bool,
     /// A busy note the current document was written without: the run writes the document
     /// again before the person is asked to approve it.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -112,9 +117,12 @@ pub struct AnswerRound {
 }
 
 impl AnswerRound {
-    /// The note when it is the reply to the whole round (never a busy note).
+    /// The note when it is the reply to the whole round (never a busy note, nor a message
+    /// that only informs the document).
     pub fn round_reply(&self) -> Option<&str> {
-        self.note.as_deref().filter(|_| !self.busy)
+        self.note
+            .as_deref()
+            .filter(|_| !self.busy && !self.informs_only)
     }
 
     /// Whether the person gave this round (see [`AnswerRound::by`]).
@@ -420,6 +428,11 @@ pub fn qa_text(asked: &[ReqQuestion], answers: &[AnswerRound]) -> String {
                     "The person added while Tamma worked (round {}): {note}\n",
                     round.round
                 ));
+            } else if round.informs_only {
+                out.push_str(&format!(
+                    "The person's message for round {} (their own words; it answers only the questions answered above): {note}\n",
+                    round.round
+                ));
             } else {
                 out.push_str(&format!(
                     "The person's reply to round {}: {note}\n",
@@ -583,7 +596,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             if !inp.asked.is_empty() || answered {
                 // With the answers: a question already answered in other words is not asked
                 // again.
-                findings.push_str("Already asked, with the person's answers (do not ask again, in any wording):\n");
+                findings.push_str("Already asked, with the person's answers and Tamma's assumptions (do not ask again, in any wording):\n");
                 findings.push_str(&asked_with_answers());
             }
             contract.push_str(&format!(
@@ -972,7 +985,9 @@ fn read_incorporate(inp: &StageInputs, body: &Value, stop: Option<String>) -> St
     else {
         return StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
     };
-    // Only a question the person answered is settled: one left blank stays open.
+    // Only a question answered is settled (by the person, or by Tamma where the dial lets it
+    // resolve the ambiguity, which keeps any approval that may change behaviour with the
+    // person): one left blank stays open.
     let answered: std::collections::BTreeSet<String> = inp
         .asked
         .iter()
@@ -1001,7 +1016,8 @@ fn read_incorporate(inp: &StageInputs, body: &Value, stop: Option<String>) -> St
     out
 }
 
-/// Whether the person answered `q`: an answer with text, or a reply to its whole round.
+/// Whether `q` was answered, by the person or as Tamma's assumption: an answer with text, or
+/// a reply to its whole round.
 fn answered_question(inp: &StageInputs, q: &ReqQuestion) -> bool {
     inp.answers.iter().any(|round| {
         round

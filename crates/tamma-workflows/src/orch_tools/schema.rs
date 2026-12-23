@@ -457,7 +457,7 @@ pub fn existing_tool_schema(name: &str) -> Option<Value> {
                 ),
                 (
                     "assumptions",
-                    json!({"type": "array", "description": "Your own choices, shown as Tamma's assumptions: [{about, chose, keeps_existing, why, ask_id?, changes?}]. keeps_existing is false when the choice changes what the system does today; ask_id names the question it answers."}),
+                    json!({"type": "array", "description": "Your own choices, shown as Tamma's assumptions: [{about, chose, keeps_existing, why, ask_id?, changes?}]. keeps_existing is false when the choice changes what the system does today; ask_id names an open question it answers. Given with an answer or a change, never with approve."}),
                 ),
                 ("note", str_prop("Optional plain-language guidance.")),
             ],

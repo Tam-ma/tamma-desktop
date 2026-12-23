@@ -86,7 +86,7 @@ export interface RequirementsAssumption {
   keepsExisting: boolean | null;
   changes: string | null;
   why: string | null;
-  /** `assumptions`, `document`, `answer`, `note` or `change`. */
+  /** `assumptions`, `document`, `note`, `change` or `unreadable` (a kept list that could not be read). */
   from: string;
 }
 

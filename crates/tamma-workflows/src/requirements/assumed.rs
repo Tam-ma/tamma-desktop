@@ -115,10 +115,14 @@ pub fn parse(v: &Value) -> Result<Vec<Entry>> {
         let obj = entry
             .as_object()
             .ok_or_else(|| refused(format!("entry {n} is neither text nor an object")))?;
-        for key in obj.keys().filter(|k| !KNOWN.contains(&k.as_str())) {
-            // The model chose the key: logged clipped and escaped, never its value.
-            let key: String = key.chars().take(64).collect();
-            tracing::info!(entry = n, key = %key.escape_debug(), "assumption key not in the contract; left out");
+        let unknown = obj.keys().filter(|k| !KNOWN.contains(&k.as_str())).count();
+        if unknown > 0 {
+            // The model chose the keys: only how many are logged, never their text or values.
+            tracing::info!(
+                entry = n,
+                unknown,
+                "assumption keys not in the contract; left out"
+            );
         }
         let text = |k: &str| {
             obj.get(k)
@@ -162,8 +166,8 @@ pub struct Assumed {
     pub about: String,
     pub chose: String,
     /// `Some(false)` when it changes existing behaviour; `None` when its author did not say
-    /// (a plain answer the Orchestrator gave without naming its assumptions, or the older
-    /// one-line shape), which counts as one that may change it.
+    /// (the Orchestrator's note, the older one-line shape, or an unreadable kept list), which
+    /// counts as one that may change it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keeps_existing: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,7 +179,8 @@ pub struct Assumed {
     /// Who chose it (`orchestrator`, …): never the person.
     pub by: String,
     /// What it came from: `assumptions` (named by the Orchestrator), `document` (the
-    /// requirements writer's), or an Orchestrator's `answer`, `note` or `change`.
+    /// requirements writer's), the Orchestrator's `note` or `change`, or [`UNREADABLE`] (a
+    /// kept list that could not be read).
     pub from: String,
 }
 
@@ -213,26 +218,39 @@ impl Assumed {
     }
 }
 
-/// Whether `answer`, passed on as the person's answer to a question with `options`, is what
-/// their message `words` says: its letters and digits appear in their words, in order (any
-/// script, case ignored, combining marks such as Arabic harakat left out; nothing is folded to
-/// ASCII), or the person picked the option it names, by its text or its number.
-pub(crate) fn persons_words(words: &str, answer: &str, options: &[String]) -> bool {
-    let answer = plain(answer);
-    if answer.is_empty() {
-        return false;
+/// What the person answered, in their own spelling, when `answer` (passed on for them) is
+/// theirs: the whole option they picked, by its text or (only when no option's text is what
+/// they said) its number in ASCII or Arabic-Indic digits, or their whole message. `None` when
+/// it is neither: an excerpt can say the opposite of what they meant ("CSV" out of "not CSV").
+pub(crate) fn persons_answer(words: &str, answer: &str, options: &[String]) -> Option<String> {
+    let said = words.trim();
+    if plain(answer).is_empty() || plain(said).is_empty() {
+        return None;
     }
-    let said = plain(words);
-    // An answer that is one of the options is theirs only when they gave that whole option
-    // ("not CSV" does not pick "CSV"), by its text or its number.
-    if let Some(n) = options.iter().position(|o| plain(o) == answer) {
-        return said == answer || number(&said) == Some(n + 1);
+    let same = |a: &str, b: &str| a.trim() == b.trim() || plain(a) == plain(b);
+    // Their exact text first; in another spelling only when one option alone reads so
+    // ("-5" and "5" are one to `plain`).
+    let spelled: Vec<&String> = options.iter().filter(|o| plain(o) == plain(said)).collect();
+    let picked = options
+        .iter()
+        .find(|o| o.trim() == said)
+        .or_else(|| (spelled.len() == 1).then(|| spelled[0]))
+        .or_else(|| {
+            spelled
+                .is_empty()
+                .then(|| number(&plain(said)))
+                .flatten()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| options.get(i))
+        });
+    if let Some(option) = picked {
+        return same(option, answer).then(|| option.clone());
     }
-    format!(" {said} ").contains(&format!(" {answer} "))
+    whole_message(said, answer).then(|| said.to_owned())
 }
 
 /// Whether `text` is the person's whole message `words` (letters and digits compared as
-/// [`persons_words`] does): an excerpt can say the opposite of what they meant ("allow
+/// [`persons_answer`] does): an excerpt can say the opposite of what they meant ("allow
 /// bookings that cross midnight" out of "Do not allow bookings that cross midnight"), so only
 /// the whole message counts as theirs.
 pub(crate) fn whole_message(words: &str, text: &str) -> bool {
@@ -279,23 +297,26 @@ fn plain(s: &str) -> String {
 /// behaviour, so the approval waits for the person (never an empty list).
 pub const UNREADABLE: &str = "unreadable";
 
-/// A run's kept assumptions, as [`crate::inputs::kept`] gave them. Fails closed: a value that
-/// does not read as the list is one [`UNREADABLE`] assumption.
-pub(crate) fn read_kept(v: Option<Value>) -> Vec<Assumed> {
+/// A run's kept assumptions, as [`crate::inputs::kept_strict`] gave them. Fails closed: a
+/// kept value that is not JSON, or does not read as the list, is one [`UNREADABLE`]
+/// assumption.
+pub(crate) fn read_kept<E>(v: Option<std::result::Result<Value, E>>) -> Vec<Assumed> {
+    let unreadable = || {
+        vec![Assumed {
+            about: String::new(),
+            chose: String::new(),
+            keeps_existing: None,
+            why: None,
+            ask_id: None,
+            changes: None,
+            by: "tamma".into(),
+            from: UNREADABLE.into(),
+        }]
+    };
     match v {
         None => Vec::new(),
-        Some(v) => serde_json::from_value(v).unwrap_or_else(|_| {
-            vec![Assumed {
-                about: String::new(),
-                chose: String::new(),
-                keeps_existing: None,
-                why: None,
-                ask_id: None,
-                changes: None,
-                by: "tamma".into(),
-                from: UNREADABLE.into(),
-            }]
-        }),
+        Some(Ok(v)) => serde_json::from_value(v).unwrap_or_else(|_| unreadable()),
+        Some(Err(_)) => unreadable(),
     }
 }
 
@@ -418,54 +439,90 @@ mod tests {
 
     #[test]
     fn the_persons_words_match_in_any_script_and_never_fold_to_nothing() {
-        assert!(persons_words("CSV please", "csv", &[]));
-        assert!(!persons_words("CSV please", "CSV only", &[]));
-        // Arabic: the same answer, with or without harakat and tatweel.
-        assert!(persons_words(
-            "المسؤولون فقط، من فضلك",
-            "المسؤولون فقط",
-            &[]
-        ));
-        assert!(persons_words("المسؤولُون فقط", "المسـؤولون فقط", &[]));
-        // A different Arabic answer is not the person's.
-        assert!(!persons_words("المسؤولون فقط", "الجميع", &[]));
-        assert!(!persons_words("المسؤولون فقط", "المسؤولون والمحاسبون", &[]));
+        let theirs = |w: &str, a: &str| persons_answer(w, a, &[]);
+        // Free text: only their whole message, in their spelling.
+        assert_eq!(
+            theirs("CSV please", "csv please").as_deref(),
+            Some("CSV please")
+        );
+        assert_eq!(theirs("CSV please", "csv"), None);
+        assert_eq!(theirs("not CSV", "CSV"), None);
+        assert_eq!(theirs(" -5 ", "5").as_deref(), Some("-5"));
+        // Arabic: the same message, with or without harakat and tatweel.
+        assert_eq!(
+            theirs("المسؤولُون فقط", "المسـؤولون فقط").as_deref(),
+            Some("المسؤولُون فقط")
+        );
+        assert_eq!(theirs("المسؤولون فقط، من فضلك", "المسؤولون فقط"), None);
+        assert_eq!(theirs("المسؤولون فقط", "الجميع"), None);
         // Text with no letters or digits never matches, in any script.
-        assert!(!persons_words("المسؤولون فقط", "؟", &[]));
-        assert!(!persons_words("", "", &[]));
+        assert_eq!(theirs("المسؤولون فقط", "؟"), None);
+        assert_eq!(theirs("؟", "؟"), None);
+        assert_eq!(theirs("", ""), None);
     }
 
     #[test]
     fn a_picked_option_is_the_persons_answer_only_as_a_whole() {
-        let options = vec!["CSV".to_owned(), "PDF".to_owned()];
-        // The whole option, by its text or its number in ASCII or Arabic-Indic digits.
-        assert!(persons_words("CSV", "CSV", &options));
-        assert!(persons_words("2", "PDF", &options));
-        assert!(persons_words("٢", "PDF", &options));
-        assert!(persons_words("۲", "PDF", &options));
-        assert!(!persons_words("2", "CSV", &options));
-        assert!(!persons_words("3", "PDF", &options));
-        // Containing an option is not picking it.
-        assert!(!persons_words("not CSV", "CSV", &options));
-        assert!(!persons_words("CSV please", "CSV", &options));
+        let options = vec!["CSV export".to_owned(), "PDF export".to_owned()];
+        let pick = |w: &str, a: &str| persons_answer(w, a, &options);
+        // The whole option, by its text or its number in ASCII or Arabic-Indic digits, kept
+        // as the option reads.
+        assert_eq!(
+            pick("csv export", "CSV export").as_deref(),
+            Some("CSV export")
+        );
+        assert_eq!(pick("2", "PDF export").as_deref(), Some("PDF export"));
+        assert_eq!(pick("٢", "pdf export").as_deref(), Some("PDF export"));
+        assert_eq!(pick("۲", "PDF export").as_deref(), Some("PDF export"));
+        assert_eq!(pick("2", "CSV export"), None);
+        assert_eq!(pick("3", "PDF export"), None);
+        // Containing an option, or part of one, is not picking it.
+        assert_eq!(pick("not CSV", "CSV"), None);
+        assert_eq!(pick("not CSV", "CSV export"), None);
+        assert_eq!(pick("CSV export please", "CSV export"), None);
         // An option they did not pick is not theirs.
-        assert!(!persons_words("CSV", "PDF", &options));
+        assert_eq!(pick("CSV export", "PDF export"), None);
         let arabic = vec!["المسؤولون".to_owned(), "الجميع".to_owned()];
-        assert!(persons_words("١", "المسؤولون", &arabic));
-        assert!(persons_words("الجميع", "الجميع", &arabic));
-        assert!(!persons_words("ليس الجميع", "الجميع", &arabic));
+        assert_eq!(
+            persons_answer("١", "المسؤولون", &arabic).as_deref(),
+            Some("المسؤولون")
+        );
+        assert_eq!(
+            persons_answer("الجميع", "الجميع", &arabic).as_deref(),
+            Some("الجميع")
+        );
+        assert_eq!(persons_answer("ليس الجميع", "الجميع", &arabic), None);
+    }
+
+    #[test]
+    fn an_option_that_is_a_number_is_picked_by_its_text_first() {
+        let options = vec!["2".to_owned(), "1".to_owned()];
+        // "1" is the option "1", not the first option.
+        assert_eq!(persons_answer("1", "1", &options).as_deref(), Some("1"));
+        assert_eq!(persons_answer("1", "2", &options), None);
+        // Signs are not letters or digits: the exact option wins, and an option another
+        // spelling could be is not guessed.
+        let signed = vec!["-5".to_owned(), "5".to_owned()];
+        assert_eq!(persons_answer("-5", "5", &signed).as_deref(), Some("-5"));
+        assert_eq!(persons_answer("5", "-5", &signed).as_deref(), Some("5"));
+        // Neither option exactly: their own words are kept, as they wrote them.
+        assert_eq!(persons_answer("+5", "5", &signed).as_deref(), Some("+5"));
     }
 
     #[test]
     fn an_unreadable_kept_list_waits_for_the_person() {
-        assert!(read_kept(None).is_empty());
-        let bad = read_kept(Some(json!({"not": "a list"})));
+        assert!(read_kept::<()>(None).is_empty());
+        let bad = read_kept::<()>(Some(Ok(json!({"not": "a list"}))));
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].from, UNREADABLE);
         assert!(hold_for_person(&bad, false));
-        let good = read_kept(Some(
+        // Kept text that is not JSON at all is no less unreadable.
+        let not_json = read_kept(Some(serde_json::from_str::<Value>("not json")));
+        assert_eq!(not_json.len(), 1);
+        assert_eq!(not_json[0].from, UNREADABLE);
+        let good = read_kept::<()>(Some(Ok(
             json!([{"chose": "Keep", "keeps_existing": true, "by": "orchestrator", "from": "assumptions"}]),
-        ));
+        )));
         assert!(!hold_for_person(&good, false));
     }
 
