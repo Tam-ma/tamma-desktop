@@ -38,8 +38,9 @@ impl World {
 }
 
 /// Workflows whose cloud runs go through a real [`ChatPlanner`] and [`BrainService`] to the
-/// loopback mock Brain. `tamma-ai.issue-to-pr` runs one stage with no calls and does not
-/// deliver changes.
+/// loopback mock Brain. `tamma-ai.issue-to-pr` runs one stage, one planner turn, and does not
+/// deliver changes. With no repo path and no hub that turn has no workspace, so a run that
+/// reaches it fails with `TAMMA_AI.NO_WORKSPACE` after its step's receipt is sent.
 async fn world() -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
@@ -153,7 +154,8 @@ async fn a_chat_continuation_rebinds_its_row_to_the_run_it_started() {
 /// The whole loop: a `tamma-ai.issue-to-pr` row drives run A, the cell no longer has A at
 /// its first step (`404 unknown_instance`, so A is `expired` here), and the engine's own
 /// continuation starts run B through the planner. B replaces A on the row: the row ends bound
-/// to B, after exactly two starts.
+/// to B, after exactly two starts. B's one planner turn has no workspace here, so the work
+/// itself fails with `TAMMA_AI.NO_WORKSPACE`; the rebind is what this test is about.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_engine_restarts_an_expired_chat_run_and_binds_the_row_to_the_new_one() {
     let w = world().await;
@@ -176,11 +178,17 @@ async fn the_engine_restarts_an_expired_chat_run_and_binds_the_row_to_the_new_on
         .await
         .expect("the drive did not end")
         .unwrap();
-    // B finished and the row's run is done here: the drive itself succeeded.
+    // B's planner turn has no workspace: the drive ends with the row failed, not an error.
     match driven {
-        Ok(status) => assert_eq!(status, "completed", "the work did not complete"),
+        Ok(status) => assert_eq!(status, "failed", "the work did not end failed"),
         Err(e) => panic!("the drive failed: {:?}", e.code),
     }
+    let row = w.wf.workflow_row(&id).unwrap();
+    assert_eq!(
+        row.escalation.as_ref().and_then(|e| e["code"].as_str()),
+        Some("TAMMA_AI.NO_WORKSPACE"),
+        "the row did not fail for want of a workspace"
+    );
     let started = w.started();
     assert_eq!(started.len(), 2, "expected exactly two starts");
     assert_ne!(started[0], started[1], "the continuation replayed run A");
