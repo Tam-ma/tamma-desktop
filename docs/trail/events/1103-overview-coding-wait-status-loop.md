@@ -36,6 +36,5 @@ Use a recorded wait that really waits on the person as the counter-case. Here th
 
 ## Open
 Backend: `workflow_status_answer` still stores a full run for every check, even when nothing
-changed. An ephemeral run, or skipping storage when the inputs match the last check, needs an
-input fingerprint in tammad and changes to `workflow_start`'s stored run. That is left for a
-follow-up.
+changed. That moved out of this PR's scope, to a separate PR that also keeps status checks out
+of the Orchestrator prompt.
