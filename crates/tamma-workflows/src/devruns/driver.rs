@@ -8881,7 +8881,7 @@ impl Workflows {
         }) else {
             return Ok(false);
         };
-        crate::orc::asks::settled(tx, crate::orc::asks::DEVRUN, run_id)?;
+        crate::orc::asks::released(tx, crate::orc::asks::DEVRUN, run_id)?;
         devrun_event(
             tx,
             "DEVRUN.RUN.WAITING",

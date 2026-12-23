@@ -1172,6 +1172,12 @@ pub(crate) fn open_person_questions(conn: &Connection, workflow_id: &str) -> Res
     Ok(out)
 }
 
+/// Drops the hold on `(kind, id)` when it goes to the person on its card: it is not answered,
+/// so its first showing stays (a decision from chat is the first reply after it).
+pub(crate) fn released(conn: &Connection, kind: &str, id: &str) -> Result<()> {
+    crate::inputs::forget(conn, SCOPE, &key(kind, id))
+}
+
 /// Drops the hold on `(kind, id)`: it was answered.
 pub(crate) fn settled(conn: &Connection, kind: &str, id: &str) -> Result<()> {
     let k = key(kind, id);

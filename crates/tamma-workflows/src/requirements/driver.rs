@@ -483,7 +483,7 @@ pub(crate) fn release_held(
     }) else {
         return Ok(false);
     };
-    crate::orc::asks::settled(tx, crate::orc::asks::REQUIREMENTS, run_id)?;
+    crate::orc::asks::released(tx, crate::orc::asks::REQUIREMENTS, run_id)?;
     event(
         tx,
         "REQUIREMENTS.RUN.WAITING",
