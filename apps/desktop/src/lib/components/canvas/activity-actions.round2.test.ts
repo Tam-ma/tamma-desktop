@@ -216,7 +216,7 @@ it("says why work waits for a flow store flow, and only lets the person cancel i
     currentStageId: null,
     stages: {},
     updatedAt: 1,
-    waitingForFlow: { run: "coding", unreadable: true },
+    waitingForFlow: { run: "coding", store: "unreadable" },
   };
   const item = { id: "row", kind: "activity" as const, projectId: "repo", label: "Build", proposalId: null, runId: "wf", at: 1, details: [] };
   const { unmount } = render(OrcRow, { item });
@@ -227,7 +227,20 @@ it("says why work waits for a flow store flow, and only lets the person cancel i
   expect(call).toHaveBeenCalledWith({ op: "workflow_cancel", workflow_id: "wf" });
   unmount();
 
-  daemon.state.workflowRuns["wf"] = { ...daemon.state.workflowRuns["wf"]!, waitingForFlow: { run: "debug", unreadable: false } };
+  // A store address that can't be used: never "keeps trying", it says what would end it.
+  for (const [store, says] of [
+    ["address", "The flow store address Tamma was started with can't be used"],
+    ["client", "Tamma couldn't set up its connection to the flow store"],
+  ] as const) {
+    daemon.state.workflowRuns["wf"] = { ...daemon.state.workflowRuns["wf"]!, waitingForFlow: { run: "coding", store } };
+    const shown = render(OrcRow, { item });
+    expect(screen.getByTestId("run-waiting-flow")).toHaveTextContent(says);
+    expect(screen.getByTestId("run-waiting-flow")).not.toHaveTextContent("keeps trying");
+    expect(screen.getByTestId("run-waiting-flow-cancel")).toBeInTheDocument();
+    shown.unmount();
+  }
+
+  daemon.state.workflowRuns["wf"] = { ...daemon.state.workflowRuns["wf"]!, waitingForFlow: { run: "debug" } };
   render(OrcRow, { item });
   expect(screen.getByTestId("run-waiting-flow")).toHaveTextContent("Debugging is switched off in Tamma's flow store at the moment.");
   cleanup();

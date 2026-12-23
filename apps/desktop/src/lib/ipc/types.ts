@@ -564,10 +564,11 @@ export interface WorkflowRunState {
   waitingForMachine?: { limits: string[]; shown?: string };
   /**
    * Waiting to start its next coding or debug run (`run`) because Tamma's flow store turned a
-   * flow it needs off, or (`unreadable`) because the store cannot be read, so whether it is on
-   * again is not known. It goes on by itself; the person can only cancel it.
+   * flow it needs off, or (`store`) because the store cannot be read (`unreadable`: Tamma keeps
+   * trying), its address cannot be used (`address`), or Tamma could not connect to it at all
+   * (`client`), so whether the flow is on again is not known. The person can cancel it.
    */
-  waitingForFlow?: { run: "coding" | "debug"; unreadable: boolean };
+  waitingForFlow?: { run: "coding" | "debug"; store?: "unreadable" | "address" | "client" };
   /** Waiting for an account's usage to reset (every account for the step is out). */
   waitingForLimits?: { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean };
   /**

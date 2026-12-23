@@ -85,8 +85,8 @@ downloaded and kept, so:
   "flow_turned_off"`, `turned_off` naming the flow, and `why` (`turned off in the flow store`).
 - A start is refused the same way, before any step runs, when any flow in its `requires.flows`
   tree is off, at any depth; `turned_off` names that flow, and `why` says a flow it starts is
-  turned off without naming it. The walk follows each flow once (flows
-  that start each other end it) and goes at most `tamma_core::MAX_WORKFLOW_DEPTH` (3) levels
+  turned off without naming it. Flows that start each other never load (a
+  flow starts at most one other, and a cycle through it is refused), and the walk goes at most `tamma_core::MAX_WORKFLOW_DEPTH` (3) levels
   down, the depth a run may start child runs to; a deeper tree answers
   `reason: "flow_too_deep"`.
 - Runs already going finish on the version they started with, and resume after a restart.
@@ -135,14 +135,18 @@ refuses: it fails closed. The built-in path does not run in its place.
 - It fails closed. With a flow store in use but no index of it readable (none saved, a damaged
   one, one signed by a key this app no longer trusts, an address or HTTP client it cannot use),
   whether the tree is on again is not known, so the work stays waiting: its escalation gains
-  `"unreadable": true`, and it says so once (`WORKFLOW.RUN.WAITING` and a `run.paused` note,
-  `reason: "flow_store_unreadable"`: the store cannot be read, Tamma keeps trying, the person
-  can cancel). The last good index saved on this computer is used first, with no network, so
+  `"store": "<reason>"`, and it says so once (`WORKFLOW.RUN.WAITING` and a `run.paused` note).
+  With `reason: "flow_store_unreadable"` the line says the store cannot be read and Tamma keeps
+  trying. A store Tamma never asks in this session says what would end the wait instead:
+  `flow_store_address_unusable` (the address it was started with, `TAMMA_FLOWS_URL`, can't be
+  used: start it with a usable one; there is no Settings field for it) and
+  `flow_store_client_unusable` (no HTTP client: restart). The person can cancel in each case. The last good index saved on this computer is used first, with no network, so
   that holds only when there is none. Tamma keeps checking on its own (at start, then about
-  every hour, sooner after a failure), and the first check that reads an index publishes it
+  every hour, sooner after a failure, and at once when a connection comes back), and the first check that reads an index publishes it
   and releases the work if its tree is on, with no restart or click; an index with the flow
-  still off says that again. An address the app cannot use is never fetched: there Cancel, or
-  a restart with a usable one, ends the wait. With no flow store in use at all, nothing can be
+  still off says that again. A sign-in to Tamma AI, or hosted Lawh online again, checks the
+  store at once. An address or client the app cannot use is never fetched: there Cancel, or a
+  restart that can read the store, ends the wait. With no flow store in use at all, nothing can be
   off, and the work goes on.
 - Only work already waiting fails closed. A new start with no readable index is not refused:
   it runs as it always did. A flow whose entry is gone, or broken

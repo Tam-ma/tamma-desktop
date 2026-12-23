@@ -253,12 +253,16 @@ describe("live projection", () => {
       applyStoredEvents(s, [ev("WORKFLOW.RUN.WAITING", { workflow_id: "wf-1", project_id: "shop", status: "waiting", stage_id: "implement", gate: "flow_off", ...p })], false, fx);
     applyStoredEvents(s, [ev("WORKFLOW.RUN.STARTED", { workflow_id: "wf-1", project_id: "shop", status: "running" })], false, fx);
     wait({ run: "debug", reason: "flow_turned_off", bookmark_id: "adl.debug" });
-    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "debug", unreadable: false });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "debug" });
     wait({ run: "coding", reason: "flow_store_unreadable" });
-    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding", unreadable: true });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding", store: "unreadable" });
+    wait({ run: "coding", reason: "flow_store_address_unusable" });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding", store: "address" });
+    wait({ run: "coding", reason: "flow_store_client_unusable" });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding", store: "client" });
     // An event from before the run was named: coding, the run work waits on most.
     wait({ reason: "flow_turned_off", bookmark_id: "adl.coding" });
-    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding", unreadable: false });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding" });
     applyStoredEvents(s, [ev("WORKFLOW.RUN.RESUMED", { workflow_id: "wf-1", project_id: "shop", status: "running", stage_id: "implement", resumed_by: "flow_on" })], false, fx);
     expect(s.workflowRuns["wf-1"]!.waitingForFlow).toBeUndefined();
     // Another wait is not a flow wait.

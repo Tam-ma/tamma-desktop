@@ -912,6 +912,11 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         ),
         _ => None,
     };
+    // Hosted Lawh online again is a connection back: the flow store is checked at once.
+    if let Some(hosted) = &server_state.lawh_hosted {
+        let connected = server_state.flow_store_connected.clone();
+        hosted.on_online(Arc::new(move || connected.notify_one()));
+    }
     // The public device id (no keychain read): an installation that has never made one has
     // none to register yet.
     if let Some(device_id) = server_state.brain.as_ref().and_then(|b| b.device_id()) {
@@ -1033,7 +1038,8 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             let saved = config.state_root.path().join("flows");
             let store = config.flow_store.as_ref().map(|store| (store, saved));
             let stop = shutdown.clone();
-            Some(start_workflow_background(wf, store, config.schedule_tick, stop).await)
+            let connected = state.flow_store_connected.clone();
+            Some(start_workflow_background(wf, store, config.schedule_tick, connected, stop).await)
         }
         None => None,
     };
@@ -1855,6 +1861,7 @@ pub(crate) async fn start_workflow_background(
     wf: Arc<tamma_workflows::Workflows>,
     store: Option<(&crate::flow_store::FlowStoreConfig, PathBuf)>,
     tick: Option<Duration>,
+    connected: Arc<tokio::sync::Notify>,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     // The saved flows are in place before the workflows recover: a recovery may start one.
@@ -1872,7 +1879,7 @@ pub(crate) async fn start_workflow_background(
             let _ = recovery.await;
         });
     };
-    let checks = flows.map(|flows| flows.start(shutdown.clone()));
+    let checks = flows.map(|flows| flows.start(shutdown.clone(), connected));
     let ticks = async move {
         let _ = recovery.await;
         // A shutdown that came while recovery ran stops here: no tick after it.

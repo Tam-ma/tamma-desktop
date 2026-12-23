@@ -16263,7 +16263,7 @@ fn a_daemon_start_that_reads_no_index_keeps_parked_work_waiting_until_one_loads(
     assert_eq!(
         parked["escalation"],
         json!({"flow_off": {"run": "coding", "flow_id": coding::LOCAL_WORKFLOW_ID,
-                            "unreadable": true}})
+                            "store": "flow_store_unreadable"}})
     );
     // Said once, with what is wrong: the store cannot be read, and Tamma keeps trying.
     let said = f.h.events_of("WORKFLOW.RUN.WAITING");
@@ -16296,6 +16296,75 @@ fn a_daemon_start_that_reads_no_index_keeps_parked_work_waiting_until_one_loads(
     wf.drive(&work).unwrap();
     assert_past_implement(&wf, &work);
     assert_eq!(devruns(&wf).len(), 1);
+}
+
+/// A store this Tamma never asks in this session (`why`: its address or its HTTP client
+/// cannot be used), with no index.
+fn never_asked(why: &'static str) -> tamma_workflows::shared_flows::Loaded {
+    tamma_workflows::shared_flows::Loaded {
+        no_index: true,
+        never_asked: Some(why),
+        ..Default::default()
+    }
+}
+
+const ADDRESS_UNUSABLE_TEXT: &str = "The flow store address Tamma was started with can't be \
+     used, so it can't tell whether this work may go on yet. Your request is kept: it goes on \
+     once Tamma is started with a usable address (TAMMA_FLOWS_URL). You can cancel it.";
+
+const CLIENT_UNUSABLE_TEXT: &str = "Tamma couldn't set up its connection to the flow store, so \
+     it can't tell whether this work may go on yet. Your request is kept: restart Tamma and it \
+     goes on once the store can be read. You can cancel it.";
+
+/// #1116 review: a store Tamma never asks (an address it cannot use, or no HTTP client) keeps
+/// parked work waiting with its own line, never "Tamma keeps trying", and nothing in the
+/// session releases it. Started again with a store it can read, it goes on, with no click.
+#[test]
+fn a_store_that_is_never_asked_keeps_parked_work_waiting_and_says_what_would_end_it() {
+    for (why, text) in [
+        (
+            tamma_workflows::devruns::FLOW_STORE_ADDRESS_UNUSABLE,
+            ADDRESS_UNUSABLE_TEXT,
+        ),
+        (
+            tamma_workflows::devruns::FLOW_STORE_CLIENT_UNUSABLE,
+            CLIENT_UNUSABLE_TEXT,
+        ),
+    ] {
+        let f = fx();
+        let wf = f.open();
+        let work = waiting_on_coding_off(&f, &wf);
+        drop(wf);
+        // A daemon start that could not open its store.
+        let wf = f.open();
+        wf.set_shared_flows(never_asked(why));
+        wf.recover().unwrap();
+        assert_eq!(work_status(&wf, &work), "waiting", "{why}");
+        assert_eq!(
+            status(&wf, &work)["escalation"]["flow_off"]["store"],
+            why,
+            "{why}"
+        );
+        let said = f.h.events_of("WORKFLOW.RUN.WAITING");
+        let said = said.last().unwrap();
+        assert_eq!(said["reason"], why);
+        assert_eq!(said["message"], text, "{why}");
+        // Nothing in this session ends it: drives and checks leave it, saying nothing new.
+        for _ in 0..2 {
+            assert!(wf.resume_flow_off_waits().unwrap().is_empty(), "{why}");
+            wf.drive(&work).unwrap();
+        }
+        assert_eq!(work_status(&wf, &work), "waiting", "{why}");
+        assert_eq!(flow_off_said(&f.h, &work), (2, 2), "{why}");
+        assert!(devruns(&wf).is_empty(), "{why}");
+        drop(wf);
+        // Started with a store it can read, coding on: it goes on.
+        let wf = f.open();
+        wf.set_shared_flows(turned_off(&[]));
+        wf.recover().unwrap();
+        assert_past_implement(&wf, &work);
+        assert_eq!(devruns(&wf).len(), 1, "{why}");
+    }
 }
 
 /// #1116 review, M3: with no flow store in use at all (nothing published), there is nothing

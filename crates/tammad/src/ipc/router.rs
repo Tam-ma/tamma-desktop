@@ -107,6 +107,9 @@ pub struct ServerState {
     /// Hosted Lawh transport (seat-authenticated mirror on Tamma's Cloudflare); `None` when no
     /// hosted origin is configured, Lawh failed to open or the Tamma AI client is unavailable.
     pub lawh_hosted: Option<Arc<super::lawh_hosted::HostedSync>>,
+    /// Told when a connection this app uses comes back (a sign-in to Tamma AI, hosted Lawh
+    /// online again): the flow store is checked at once.
+    pub flow_store_connected: Arc<tokio::sync::Notify>,
     /// Lawh only for people signed in with a Tamma account (`DaemonConfig::lawh_sign_in_required`).
     pub lawh_sign_in_required: bool,
     /// Tamma Saqr secure remote access: pairing, devices, Noise sessions, offline envelopes,
@@ -216,6 +219,7 @@ impl ServerState {
             threads: None,
             lawh: None,
             lawh_hosted: None,
+            flow_store_connected: Arc::new(tokio::sync::Notify::new()),
             lawh_sign_in_required: false,
             saqr: None,
             native: None,

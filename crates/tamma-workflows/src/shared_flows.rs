@@ -644,6 +644,10 @@ pub struct Loaded {
     pub downloading: std::collections::BTreeSet<String>,
     /// No flow index was ever taken on this computer: every flow is missing, not one.
     pub no_index: bool,
+    /// With `no_index`: the store is never asked in this session, and why
+    /// ([`crate::devruns::FLOW_STORE_ADDRESS_UNUSABLE`] or
+    /// [`crate::devruns::FLOW_STORE_CLIENT_UNUSABLE`]). `None`: Tamma keeps asking it.
+    pub never_asked: Option<&'static str>,
     /// Flows the flow store turned off (`"enabled": false`). Their definitions stay loaded, so
     /// runs already going finish and resume on them; no new run starts.
     pub turned_off: std::collections::BTreeSet<String>,
@@ -745,11 +749,11 @@ impl Loaded {
 
     /// Why a new start of `id` runs nothing before any step runs: the flow store turned it off,
     /// or a flow its steps start, at any depth of `requires.flows` (named), or they nest deeper
-    /// than [`tamma_core::MAX_WORKFLOW_DEPTH`], the depth a run may start child runs to. A flow
-    /// met again (flows that start each other) is followed once. A flow that is not here is
-    /// passed over: its step says why when it runs.
+    /// than [`tamma_core::MAX_WORKFLOW_DEPTH`], the depth a run may start child runs to. Flows
+    /// that start each other never load ([`refuse_cycles`], with one leftovers step a flow and
+    /// every `requires.flows` entry started by one), and the depth limit ends the walk anyway.
+    /// A flow that is not here is passed over: its step says why when it runs.
     pub fn start_refused(&self, id: &str) -> Option<Refusal> {
-        let mut seen = std::collections::BTreeSet::from([id.to_owned()]);
         // Breadth first, so each flow is met at its shallowest depth.
         let mut next = std::collections::VecDeque::from([(id.to_owned(), 0usize)]);
         while let Some((at, depth)) = next.pop_front() {
@@ -760,9 +764,6 @@ impl Loaded {
                 continue;
             };
             for child in flow.requires.flows.keys() {
-                if !seen.insert(child.clone()) {
-                    continue;
-                }
                 if depth >= usize::from(tamma_core::MAX_WORKFLOW_DEPTH) {
                     return Some(Refusal::TooDeep);
                 }
@@ -2680,22 +2681,6 @@ mod tests {
         // A flow its steps start that is not here is its step's to tell.
         let missing = tree(&[("s.root", &["s.gone"])], &[]);
         assert_eq!(missing.start_refused("s.root"), None);
-    }
-
-    #[test]
-    fn flows_that_start_each_other_are_followed_once() {
-        let cycle: &[(&str, &[&str])] = &[
-            ("s.a", &["s.b"]),
-            ("s.b", &["s.a", "s.c"]),
-            ("s.c", &["s.b"]),
-        ];
-        assert_eq!(tree(cycle, &[]).start_refused("s.a"), None);
-        assert_eq!(
-            tree(cycle, &["s.c"]).start_refused("s.a"),
-            Some(Refusal::TurnedOff("s.c".into()))
-        );
-        // A flow starting itself ends the walk too.
-        assert_eq!(tree(&[("s.a", &["s.a"])], &[]).start_refused("s.a"), None);
     }
 
     /// #1116 review, L3: a debug or coding tree nested too deep to start is held as off (fail

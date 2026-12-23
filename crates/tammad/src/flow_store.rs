@@ -338,17 +338,37 @@ impl std::fmt::Debug for Flows {
 impl Flows {
     /// Opens the saved flows under `root` and gives them to `workflows`. No network. A store
     /// that cannot be opened (an address or an HTTP client this app cannot use) gives them a
-    /// store with no index: a store is in use, and none of it can be read, so work waiting on
-    /// a flow it turned off stays waiting (it fails closed) and the person can cancel it.
+    /// store with no index that is never asked, and why: a store is in use and none of it can
+    /// be read, so work waiting on a flow it turned off stays waiting (it fails closed) and the
+    /// person is told what would end it, or can cancel it.
     pub async fn open(
         config: &FlowStoreConfig,
         root: PathBuf,
         workflows: Arc<Workflows>,
     ) -> Option<Arc<Flows>> {
-        let unreadable = |workflows: Arc<Workflows>| {
+        let http = || {
+            Client::builder()
+                .user_agent(concat!("Tamma Desktop/", env!("CARGO_PKG_VERSION")))
+                .redirect(redirect::Policy::none())
+                .timeout(config.request_timeout)
+                .build()
+                .map_err(|e| e.to_string())
+        };
+        Self::open_with(config, root, workflows, http).await
+    }
+
+    /// [`Self::open`] with the HTTP client `http` makes.
+    async fn open_with(
+        config: &FlowStoreConfig,
+        root: PathBuf,
+        workflows: Arc<Workflows>,
+        http: impl FnOnce() -> Result<Client, String>,
+    ) -> Option<Arc<Flows>> {
+        let never_asked = |workflows: Arc<Workflows>, why: &'static str| {
             blocking(move || {
                 workflows.set_shared_flows(tamma_workflows::shared_flows::Loaded {
                     no_index: true,
+                    never_asked: Some(why),
                     ..Default::default()
                 });
             })
@@ -357,20 +377,17 @@ impl Flows {
             Ok(parsed) => parsed,
             Err(reason) => {
                 tracing::error!(reason, "the flow store address is not usable; no flows");
-                unreadable(workflows).await;
+                let why = tamma_workflows::devruns::FLOW_STORE_ADDRESS_UNUSABLE;
+                never_asked(workflows, why).await;
                 return None;
             }
         };
-        let http = Client::builder()
-            .user_agent(concat!("Tamma Desktop/", env!("CARGO_PKG_VERSION")))
-            .redirect(redirect::Policy::none())
-            .timeout(config.request_timeout)
-            .build();
-        let http = match http {
+        let http = match http() {
             Ok(http) => http,
-            Err(e) => {
-                tracing::error!(error = %e, "no HTTP client for the flow store; no flows");
-                unreadable(workflows).await;
+            Err(error) => {
+                tracing::error!(%error, "no HTTP client for the flow store; no flows");
+                let why = tamma_workflows::devruns::FLOW_STORE_CLIENT_UNUSABLE;
+                never_asked(workflows, why).await;
                 return None;
             }
         };
@@ -390,7 +407,13 @@ impl Flows {
 
     /// Checks now, then about every hour until `shutdown`; sooner after a failure. The task
     /// ends once nothing here writes any more.
-    pub fn start(self: Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()> {
+    /// A connection coming back (`connected`: a sign-in to Tamma AI, hosted Lawh online again)
+    /// checks at once instead of at the next one due.
+    pub fn start(
+        self: Arc<Self>,
+        shutdown: CancellationToken,
+        connected: Arc<tokio::sync::Notify>,
+    ) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut failures = 0;
             loop {
@@ -404,6 +427,7 @@ impl Flows {
                     biased;
                     () = shutdown.cancelled() => break,
                     () = tokio::time::sleep(wait_after(failures, random())) => {}
+                    () = connected.notified() => {}
                 }
             }
             self.work.close();

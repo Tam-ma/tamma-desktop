@@ -207,6 +207,13 @@ export const PROJECTED_TYPES = [
 export const MAX_DCB_LOG = 500;
 
 /** Compare decimal seq strings without losing precision. */
+/** Why work waiting on a flow (`gate: "flow_off"`) waits on the store itself, by the event's `reason`. */
+const FLOW_STORE_WAITS: Record<string, "unreadable" | "address" | "client"> = {
+  flow_store_unreadable: "unreadable",
+  flow_store_address_unusable: "address",
+  flow_store_client_unusable: "client",
+};
+
 export function seqGreater(a: string, b: string): boolean {
   const x = a.replace(/^0+(?=\d)/, "");
   const y = b.replace(/^0+(?=\d)/, "");
@@ -2571,10 +2578,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         delete run.waitingForLimits;
       }
       if (p["gate"] === "flow_off") {
-        run.waitingForFlow = {
-          run: p["run"] === "debug" ? "debug" : "coding",
-          unreadable: p["reason"] === "flow_store_unreadable",
-        };
+        const store = FLOW_STORE_WAITS[str(p, "reason") ?? ""];
+        run.waitingForFlow = { run: p["run"] === "debug" ? "debug" : "coding", ...(store ? { store } : {}) };
       } else {
         delete run.waitingForFlow;
       }

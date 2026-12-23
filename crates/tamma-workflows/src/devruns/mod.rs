@@ -60,6 +60,14 @@ pub const FLOW_OFF_GATE: &str = "flow_off";
 /// trusts, an address it cannot use), so whether the flow is on again is not known. It fails
 /// closed: the work goes on once an index loads, which Tamma keeps trying on its own.
 pub const FLOW_STORE_UNREADABLE: &str = "flow_store_unreadable";
+/// Why work already waiting on [`FLOW_OFF_GATE`] stays waiting: the flow store address this
+/// Tamma was started with cannot be used, so the store is never asked. Nothing retries: the
+/// work goes on once Tamma starts with a usable address, or the person cancels it.
+pub const FLOW_STORE_ADDRESS_UNUSABLE: &str = "flow_store_address_unusable";
+/// Why work already waiting on [`FLOW_OFF_GATE`] stays waiting: Tamma could not set up its
+/// connection to the flow store in this session, so the store is never asked. The work goes on
+/// once a restart sets it up, or the person cancels it.
+pub const FLOW_STORE_CLIENT_UNUSABLE: &str = "flow_store_client_unusable";
 
 /// The flow that keeps a new `kind` run on this computer from starting: the first one the flow
 /// store turned off in its tree, as a shared flow's start walks `requires.flows`. A coding run

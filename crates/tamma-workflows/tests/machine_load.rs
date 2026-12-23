@@ -792,26 +792,29 @@ fn checks_that_stop_leftovers_with_each_other_are_refused() {
     }
 }
 
-/// #1116 review, L5: loading refuses a cycle only through the first `load.leftovers` start,
-/// but `requires.flows` may list a flow no step starts, so flows can still name each other
-/// there after loading. A start of either follows each flow once and ends.
+/// #1116 review, L5: no flow that starts another in a cycle gets past loading, so a start's walk
+/// of `requires.flows` never meets one. A flow starts at most one other: a second
+/// `load.leftovers` step is refused, and so is a `requires.flows` entry no step starts. The
+/// cycle through the one step left is refused by `refuse_cycles` (the test above).
 #[test]
-fn flows_that_name_each_other_in_requires_flows_still_load_and_a_start_ends() {
+fn a_flow_cannot_name_a_second_flow_to_start() {
     let other = "sample.other.check";
-    // The check stops leftovers with the stop flow and also lists `other`, unused.
-    let mut one = check_starting(CHECK_FLOW, STOP_FLOW);
-    one["requires"]["flows"][other] = json!("^1.0");
-    // `other` stops leftovers with the check.
-    let two = check_starting(other, CHECK_FLOW);
-    let stop = common::sample_stop().to_string();
-    let loaded = load(&[
-        (CHECK_FLOW, &one.to_string()),
-        (other, &two.to_string()),
-        (STOP_FLOW, &stop),
-    ]);
-    assert!(loaded.broken.is_empty(), "{:?}", loaded.broken);
-    assert_eq!(loaded.start_refused(CHECK_FLOW), None);
-    assert_eq!(loaded.start_refused(other), None);
+    // A second leftovers step, starting another flow.
+    let mut twice = check_starting(CHECK_FLOW, STOP_FLOW);
+    twice["requires"]["flows"][other] = json!("^1.0");
+    let mut again = twice["stages"][2].clone();
+    again["stage_id"] = json!("leftovers_again");
+    again["params"]["flow"] = json!(other);
+    twice["stages"].as_array_mut().unwrap().insert(3, again);
+    let loaded = load(&[(CHECK_FLOW, &twice.to_string())]);
+    let why = refused(&loaded, CHECK_FLOW);
+    assert!(why.contains("is already a step of this flow"), "{why}");
+    // Listed in `requires.flows`, started by no step.
+    let mut unused = check_starting(CHECK_FLOW, STOP_FLOW);
+    unused["requires"]["flows"][other] = json!("^1.0");
+    let loaded = load(&[(CHECK_FLOW, &unused.to_string())]);
+    let why = refused(&loaded, CHECK_FLOW);
+    assert!(why.contains("no step starts"), "{why}");
 }
 
 #[test]

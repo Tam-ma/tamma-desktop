@@ -1008,7 +1008,9 @@ fn the_saved_flows_are_set_before_the_workflows_recover() {
     runtime.block_on(async {
         let shutdown = CancellationToken::new();
         let store = Some((&config, saved));
-        let recovery = crate::daemon::start_workflow_background(wf, store, None, shutdown);
+        let connected = Arc::default();
+        let recovery =
+            crate::daemon::start_workflow_background(wf, store, None, connected, shutdown);
         recovery.await.await.unwrap();
     });
     let counts = lock(&clock.counts).clone();
@@ -1034,7 +1036,9 @@ async fn a_shutdown_stops_the_checks_and_waits_for_the_work_that_is_running() {
     let hour = Some(Duration::from_secs(3600));
     let store = Some((&config, saved));
     let wf = workflows(dir.path());
-    let background = crate::daemon::start_workflow_background(wf, store, hour, shutdown.clone());
+    let connected = Arc::default();
+    let background =
+        crate::daemon::start_workflow_background(wf, store, hour, connected, shutdown.clone());
     let mut background = background.await;
     // The other end opens only once the check reads.
     let mut options = std::fs::OpenOptions::new();
@@ -1463,6 +1467,10 @@ async fn a_store_with_no_readable_index_is_published_as_none_until_a_check_reads
         .await
         .is_none());
     assert!(wf.shared_flows().no_index);
+    assert_eq!(
+        wf.shared_flows().never_asked,
+        Some(tamma_workflows::devruns::FLOW_STORE_ADDRESS_UNUSABLE)
+    );
 
     // A good check saves the index; a new daemon uses it before asking anything, even with
     // the store unreachable.
@@ -1473,9 +1481,11 @@ async fn a_store_with_no_readable_index_is_published_as_none_until_a_check_reads
         server.put(path, 200, None, bytes);
     }
     let config = p.config(&server.address);
+    // Started again with a usable address: what it reads is published, and it is asked.
     let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
     assert!(flows.await.unwrap().check().await);
     assert!(!wf.shared_flows().no_index);
+    assert_eq!(wf.shared_flows().never_asked, None);
     wf.set_shared_flows(Default::default());
     *lock(&server.fail_unasked) = true;
     server.asked();
@@ -1505,4 +1515,68 @@ async fn a_store_with_no_readable_index_is_published_as_none_until_a_check_reads
     assert!(flows.check().await);
     assert!(!wf.shared_flows().no_index);
     assert_eq!(running(&wf), ["1.0.0"]);
+}
+
+/// #1116 review: no HTTP client for the store means it is never asked in this session: it is
+/// published as having no index, and why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_without_an_http_client_is_published_as_never_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let wf = workflows(dir.path());
+    let (server, p) = (Server::start(), Publisher::new());
+    let config = p.config(&server.address);
+    let no_client = || Err("no TLS backend".to_owned());
+    let flows = Flows::open_with(&config, dir.path().join("flows"), wf.clone(), no_client);
+    assert!(flows.await.is_none());
+    let published = wf.shared_flows();
+    assert!(published.no_index);
+    assert_eq!(
+        published.never_asked,
+        Some(tamma_workflows::devruns::FLOW_STORE_CLIENT_UNUSABLE)
+    );
+    assert!(server.asked().is_empty());
+}
+
+/// #1116 review: a connection coming back (a sign-in, hosted Lawh online) checks the store at
+/// once, not at the next check due (a minute or more after a failure), and what it reads is
+/// published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_back_checks_the_store_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let wf = workflows(dir.path());
+    let (server, p) = (Server::start(), Publisher::new());
+    *lock(&server.fail_unasked) = true;
+    let config = p.config(&server.address);
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let flows = flows.await.unwrap();
+    let (shutdown, connected) = (
+        CancellationToken::new(),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let task = flows.start(shutdown.clone(), connected.clone());
+    // The first check fails: the next one is a minute or more away.
+    let started = std::time::Instant::now();
+    while server.asked().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(30), "never checked");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(wf.shared_flows().no_index);
+    *lock(&server.fail_unasked) = false;
+    let (index, files) = p.publish(1, &["1.0.0"]);
+    server.put("index.json", 200, None, &index);
+    for (path, bytes) in &files {
+        server.put(path, 200, None, bytes);
+    }
+    connected.notify_one();
+    let started = std::time::Instant::now();
+    while wf.shared_flows().no_index {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "not checked on reconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(running(&wf), ["1.0.0"]);
+    shutdown.cancel();
+    task.await.unwrap();
 }

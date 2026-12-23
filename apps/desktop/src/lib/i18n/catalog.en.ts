@@ -1355,6 +1355,8 @@ export const en = {
   "run.flowOff.coding": "Coding is switched off in Tamma's flow store at the moment. Your request is kept: it goes on by itself once coding is switched back on.",
   "run.flowOff.debug": "Debugging is switched off in Tamma's flow store at the moment. Your request is kept: it goes on by itself once debugging is switched back on.",
   "run.flowOff.unreadable": "Tamma can't read its flow store right now, so it can't tell whether this work may go on yet. Your request is kept, and Tamma keeps trying: it goes on by itself once the store can be read.",
+  "run.flowOff.address": "The flow store address Tamma was started with can't be used, so it can't tell whether this work may go on yet. Your request is kept: it goes on once Tamma is started with a usable address (TAMMA_FLOWS_URL).",
+  "run.flowOff.client": "Tamma couldn't set up its connection to the flow store, so it can't tell whether this work may go on yet. Your request is kept: restart Tamma and it goes on once the store can be read.",
   "run.flowOff.cancel": "Cancel",
   "run.flowOff.cancelFailed": "Could not cancel this work. Try again.",
   "tammaAi.run.escalatedNotice": "This request needs your input. Refresh to check its progress.",

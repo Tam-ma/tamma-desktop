@@ -2184,8 +2184,19 @@ const FLOW_STORE_UNREADABLE_TEXT: &str = "Tamma can't read its flow store right 
      tell whether this work may go on yet. Your request is kept, and Tamma keeps trying: it goes \
      on by itself once the store can be read. You can cancel it.";
 
+/// The same, when the store address Tamma was started with cannot be used: nothing retries.
+const FLOW_STORE_ADDRESS_UNUSABLE_TEXT: &str = "The flow store address Tamma was started with \
+     can't be used, so it can't tell whether this work may go on yet. Your request is kept: it \
+     goes on once Tamma is started with a usable address (TAMMA_FLOWS_URL). You can cancel it.";
+
+/// The same, when Tamma could not set up its connection to the store in this session.
+const FLOW_STORE_CLIENT_UNUSABLE_TEXT: &str = "Tamma couldn't set up its connection to the flow \
+     store, so it can't tell whether this work may go on yet. Your request is kept: restart \
+     Tamma and it goes on once the store can be read. You can cancel it.";
+
 /// Says again why work waiting on `flow_off` for a new `run` (its kind) waits, now `reason`
-/// ([`crate::shared_flows::TURNED_OFF`] or [`crate::devruns::FLOW_STORE_UNREADABLE`]): its
+/// ([`crate::shared_flows::TURNED_OFF`], or one of the store's: `FLOW_STORE_*` in
+/// [`crate::devruns`]): its
 /// `WORKFLOW.RUN.WAITING` and its thread note.
 fn say_flow_off(
     tx: &Connection,
@@ -2194,10 +2205,11 @@ fn say_flow_off(
     reason: &str,
     now: &str,
 ) -> Result<()> {
-    let text = if reason == crate::devruns::FLOW_STORE_UNREADABLE {
-        FLOW_STORE_UNREADABLE_TEXT
-    } else {
-        flow_off_text(run)
+    let text = match reason {
+        crate::devruns::FLOW_STORE_UNREADABLE => FLOW_STORE_UNREADABLE_TEXT,
+        crate::devruns::FLOW_STORE_ADDRESS_UNUSABLE => FLOW_STORE_ADDRESS_UNUSABLE_TEXT,
+        crate::devruns::FLOW_STORE_CLIENT_UNUSABLE => FLOW_STORE_CLIENT_UNUSABLE_TEXT,
+        _ => flow_off_text(run),
     };
     let stage = wf.graph.get(wf.stage_index).map(StageDef::id);
     wf_event(
@@ -4841,7 +4853,11 @@ impl Workflows {
         if crate::devruns::DevBackend::engine(&*self.dev_backend_for_new(kind)) != "local" {
             None
         } else if flows.no_index {
-            Some(crate::devruns::FLOW_STORE_UNREADABLE)
+            Some(
+                flows
+                    .never_asked
+                    .unwrap_or(crate::devruns::FLOW_STORE_UNREADABLE),
+            )
         } else {
             crate::devruns::flow_off(flows, kind).map(|_| crate::shared_flows::TURNED_OFF)
         }
@@ -4866,7 +4882,7 @@ impl Workflows {
         let released = self.tx(|tx| {
             let mut stmt = tx.prepare(
                 "SELECT workflow_id, json_extract(escalation, '$.flow_off.run'),
-                        COALESCE(json_extract(escalation, '$.flow_off.unreadable'), 0)
+                        json_extract(escalation, '$.flow_off.store')
                  FROM workflows
                  WHERE status = 'waiting' AND json_extract(escalation, '$.flow_off') IS NOT NULL
                  ORDER BY workflow_id",
@@ -4876,13 +4892,13 @@ impl Workflows {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
-                        r.get::<_, bool>(2)?,
+                        r.get::<_, Option<String>>(2)?,
                     ))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             drop(stmt);
             let mut released = Vec::new();
-            for (id, run, unreadable) in rows {
+            for (id, run, store) in rows {
                 match hold_of(&run) {
                     None => {
                         tx.execute(
@@ -4895,14 +4911,16 @@ impl Workflows {
                         released.push(id);
                     }
                     Some(reason) => {
-                        let now_unreadable = reason == crate::devruns::FLOW_STORE_UNREADABLE;
-                        if now_unreadable != unreadable {
+                        // Why it waits, when that is about the store, not the flow.
+                        let now_store =
+                            (reason != crate::shared_flows::TURNED_OFF).then_some(reason);
+                        if now_store != store.as_deref() {
                             tx.execute(
-                                "UPDATE workflows SET updated_at = ?3, escalation = CASE WHEN ?2
-                                     THEN json_set(escalation, '$.flow_off.unreadable', json('true'))
-                                     ELSE json_remove(escalation, '$.flow_off.unreadable') END
+                                "UPDATE workflows SET updated_at = ?3, escalation = CASE
+                                     WHEN ?2 IS NULL THEN json_remove(escalation, '$.flow_off.store')
+                                     ELSE json_set(escalation, '$.flow_off.store', ?2) END
                                  WHERE workflow_id = ?1",
-                                params![id, now_unreadable, now],
+                                params![id, now_store, now],
                             )?;
                             let wf = load_workflow(tx, &id)?;
                             say_flow_off(tx, &wf, &run, reason, &now)?;

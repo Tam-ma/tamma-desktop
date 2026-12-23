@@ -266,6 +266,8 @@ pub(crate) async fn dispatch(
     // may now start its run on Tamma AI, where that store has no say (#1116). Checked off the
     // async threads; the drive of each run checks again.
     if r.is_ok() && may_sign_in(method) {
+        // A connection back: the flow store is checked at once too.
+        state.flow_store_connected.notify_one();
         if let Some(w) = state.workflows.clone() {
             drop(tokio::task::spawn_blocking(move || {
                 if let Err(e) = w.resume_flow_off_waits() {
