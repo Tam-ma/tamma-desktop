@@ -55,6 +55,9 @@ use crate::protocol::{
     PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 
+mod catalog;
+pub use catalog::CatalogStage;
+
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_SKEW_MS: u64 = 60_000;
 
@@ -138,6 +141,8 @@ struct RunState {
     spent: Vec<String>,
     /// Optional `not_delivered` reason_code to emit on terminal `Complete` (Engine 9 test hook).
     not_delivered_reason: Option<String>,
+    /// An engine 8 catalog flow run (see [`MockBrain::set_catalog_flow`]).
+    catalog: Option<catalog::CatalogRun>,
 }
 
 impl RunState {
@@ -164,6 +169,8 @@ struct State {
     request_paths: Vec<String>,
     request_headers: Vec<HashMap<String, String>>,
     playbooks: HashMap<String, VecDeque<StepDirective>>,
+    /// Engine 8 catalog flows by workflow id (see [`MockBrain::set_catalog_flow`]).
+    catalog_flows: HashMap<String, Vec<CatalogStage>>,
     routes: HashMap<String, PlaybookRoutes>,
     v1_only: bool,
     gh: GhMock,
@@ -367,6 +374,17 @@ impl MockBrain {
             .expect("mock state")
             .playbooks
             .insert(id.into(), steps.into());
+    }
+
+    /// Install an engine 8 catalog flow for `id`: steps with `output` and `hash`, and gates
+    /// that `binds` a hash with their own choices, judged by the cell's rules (see
+    /// [`CatalogStage`]).
+    pub fn set_catalog_flow(&self, id: &str, stages: Vec<CatalogStage>) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .catalog_flows
+            .insert(id.into(), stages);
     }
 
     /// Install where a playbook's verify stages send a failure (`verify` → `repair` in
@@ -1356,6 +1374,28 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
     let protocol_v2 = asked_v2 && !st.v1_only;
     st.next_run += 1;
     let run_id = format!("run-{}", st.next_run);
+    if let Some(stages) = st.catalog_flows.get(workflow).cloned() {
+        st.runs.insert(
+            run_id.clone(),
+            RunState {
+                protocol_v2,
+                catalog: Some(catalog::CatalogRun::new(stages)),
+                ..Default::default()
+            },
+        );
+        if let Some(r) = st.runs.get_mut(&run_id) {
+            r.event(json!({"kind": "run.started"}));
+        }
+        let (status, mut out) = catalog::issue(st, &run_id);
+        if let Some(directive) = out["decision"]["body"].as_object().cloned() {
+            out = json!({
+                "protocol_version": PROTOCOL_VERSION, "run_id": run_id,
+                "pack_version": directive["pack_version"], "workflow_version": directive["workflow_version"],
+                "run_token": out["run_token"], "directive": directive,
+            });
+        }
+        return (status, out);
+    }
     let child_human = match workflow {
         "await-human-child.v1" => 1,
         "await-human-child-expire.v1" => 2,
@@ -1518,6 +1558,9 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         Some(r) => (r.phase, r.scenario_full, r.parent.clone()),
         None => return err(401, ErrorCode::InvalidRunToken, "invalid run token"),
     };
+    if st.runs.get(&run_id).is_some_and(|r| r.catalog.is_some() && r.waiting.is_none()) {
+        return catalog::next(st, &run_id, &req, body);
+    }
     if let Some(r) = st.runs.get_mut(&run_id) {
         if r.waiting.is_some() {
             return err(409, ErrorCode::Conflict, "run is waiting for an answer");
@@ -2124,6 +2167,9 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
+    if st.runs.get(&run_id).is_some_and(|r| r.catalog.is_some()) {
+        return catalog::respond(st, &run_id, &req);
+    }
     let Some(r) = st.runs.get_mut(&run_id) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };

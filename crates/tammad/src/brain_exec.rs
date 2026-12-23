@@ -8208,6 +8208,7 @@ mod tests {
     mod seats;
     mod sec816_gap;
     mod shell_approvals;
+    mod step_report_hash;
     mod tracker_file_issue;
     mod triage_run;
     mod verify_optional_checks;
