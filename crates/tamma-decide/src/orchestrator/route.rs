@@ -169,7 +169,7 @@ fn unsettled_beyond_targets(part: &PartDecision) -> bool {
     forms
         .iter()
         .filter(|f| {
-            part.subcommand.as_deref().map_or(true, |sub| {
+            part.subcommand.as_deref().is_none_or(|sub| {
                 f.subcommand.first().map(String::as_str) == Some(sub)
                     || f.subcommand.join(" ") == sub
             })

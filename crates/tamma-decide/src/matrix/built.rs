@@ -76,7 +76,7 @@ pub(crate) fn built_in_this_run(
     let Ok(meta) = super::host_disk::symlink_metadata(&full) else {
         return false;
     };
-    if !meta.is_file() || meta.modified().map_or(true, |m| m < started) {
+    if !meta.is_file() || !meta.modified().is_ok_and(|m| m >= started) {
         return false;
     }
     if !super::host_disk::read_head(&full, 4).is_ok_and(|h| compiled(&h)) {
