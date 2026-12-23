@@ -15870,21 +15870,24 @@ fn hand_off_asks_the_orchestrator(
         } else if r["phase"] == "human" {
             let _ = wf.devrun_drive(id);
         }
-        assert!(std::time::Instant::now() < deadline, "never held: {r}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the wait was never held for the Orchestrator"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     let child = devruns(wf)
         .into_iter()
         .find(|c| c["parent_run_id"] == id)
         .unwrap();
-    assert_eq!(child["status"], child_status, "{child}");
+    assert_eq!(
+        child["status"], child_status,
+        "the debug child ended other than expected"
+    );
     assert!(answers_sent(sent).is_empty(), "nothing answered");
     let r = get(wf, id);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(
-        r["waiting_for_you"], false,
-        "held, not the person's card: {r}"
-    );
+    assert_eq!(r["status"], "active", "the coding run is no longer active");
+    assert_eq!(r["waiting_for_you"], false, "held, not the person's card");
     let (message_id, body) = ask_wakes(f).pop().unwrap();
     assert_eq!(woken.lock().unwrap().last().unwrap().1, message_id);
     assert_eq!(body["ask"]["kind"], "devrun");
@@ -15892,7 +15895,7 @@ fn hand_off_asks_the_orchestrator(
     let question = body["ask"]["question"].as_str().unwrap();
     assert!(
         question.contains(child["run_id"].as_str().unwrap()) && question.contains(found),
-        "{question}"
+        "the Orchestrator's question names neither the debug run nor what it found"
     );
     message_id
 }
@@ -15946,17 +15949,27 @@ fn orchestrator_redesigns(
     );
     orc_says(f, "Done.", vec![]);
     let out = wf.orc_wake("proj", message_id).unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["status"], "failed",
+        "the unflagged answer was not refused"
+    );
     assert!(
         out["tool_results"][0]["reason"]
             .as_str()
             .unwrap()
             .contains("Only the person can give this answer"),
-        "{out}"
+        "the unflagged answer was refused for another reason"
     );
-    assert_eq!(out["tool_results"][1]["status"], "completed", "{out}");
+    assert_eq!(
+        out["tool_results"][1]["status"], "completed",
+        "the flagged answer did not complete"
+    );
     let answers = answers_sent(sent);
-    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(
+        answers.len(),
+        1,
+        "not exactly one answer was sent to Tamma AI"
+    );
     assert_eq!(answers[0]["choice"], "redesign");
     assert_eq!(answers[0]["answered_by"], "orchestrator");
 }
@@ -16002,8 +16015,11 @@ fn the_orchestrator_picks_redesign_after_a_hand_off_without_a_root_cause_and_the
     let message_id = no_root_cause_asks_the_orchestrator(&f, &wf, &sent, &woken, &id);
     orchestrator_redesigns(&f, &wf, &sent, &work, &message_id);
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "completed", "{r}");
-    assert_eq!(r["answered_by"], "orchestrator", "{r}");
+    assert_eq!(r["status"], "completed", "the coding run did not complete");
+    assert_eq!(
+        r["answered_by"], "orchestrator",
+        "the coding run was not answered by the Orchestrator"
+    );
 }
 
 /// A deadline does not widen what the Orchestrator may pick on a wait the flow flagged: on
@@ -16081,10 +16097,15 @@ fn the_orchestrator_answers_only_the_wait_held_for_it_on_a_persons_run() {
     );
     let mut other = start_spec(&f, Kind::Debug, Some(vec!["cargo".into(), "test".into()]));
     other.work_workflow_id = work.clone();
+    // A stage of its own: a start for the coding run's stage would return the coding run.
+    other.work_stage = "investigate/devrun".into();
     let other = wf.devrun_start(&other).unwrap();
     wf.devrun_drive(&other).unwrap();
     let before = get(&wf, &other);
-    assert_eq!(before["waiting_for_you"], true, "{before}");
+    assert_eq!(
+        before["waiting_for_you"], true,
+        "the second debug run does not wait for the person"
+    );
     let wait_id = before["wait"]["wait_id"].as_str().unwrap().to_owned();
     let choice = before["wait"]["options"][0]["id"]
         .as_str()
@@ -16100,13 +16121,16 @@ fn the_orchestrator_answers_only_the_wait_held_for_it_on_a_persons_run() {
     );
     orc_says(&f, "Done.", vec![]);
     let out = wf.orc_wake("proj", &message_id).unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["status"], "failed",
+        "the Orchestrator's answer to the other wait was not refused"
+    );
     assert!(
         out["tool_results"][0]["reason"]
             .as_str()
             .unwrap()
             .contains("This run is not yours"),
-        "{out}"
+        "the other wait was refused for another reason"
     );
     let after = get(&wf, &other);
     assert_eq!(after["wait"]["wait_id"], wait_id.as_str());

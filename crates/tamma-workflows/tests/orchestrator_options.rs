@@ -217,9 +217,12 @@ fn an_issue_cycle_wait_with_a_flagged_option_asks_the_orchestrator_first() {
     // Held for the Orchestrator: hidden from the person, no "waiting for you" note, and the
     // Orchestrator of the run's project is woken with only the flagged option.
     assert_eq!(brain.holds()[0], (CHILD.into(), WAIT.into(), true));
-    assert!(waiting_notes(&h).is_empty(), "{:?}", waiting_notes(&h));
+    assert!(
+        waiting_notes(&h).is_empty(),
+        "a held wait left a waiting-for-you note"
+    );
     let wakes = ask_wakes(&h);
-    assert_eq!(wakes.len(), 1, "held once, not once per poll: {wakes:?}");
+    assert_eq!(wakes.len(), 1, "held once, not once per poll");
     let (message_id, body) = &wakes[0];
     assert_eq!(
         woken.lock().unwrap().as_slice(),
@@ -232,12 +235,18 @@ fn an_issue_cycle_wait_with_a_flagged_option_asks_the_orchestrator_first() {
     assert_eq!(ask["options"], json!(["repair", "ask_person"]));
     assert_eq!(ask["flagged"], true);
     let text = body["text"].as_str().unwrap();
-    assert!(text.contains("Allow one more repair round"), "{text}");
+    assert!(
+        text.contains("Allow one more repair round"),
+        "the card does not show the flagged option"
+    );
     assert!(
         !text.contains("Cancel request"),
-        "an unflagged option is not offered: {text}"
+        "an unflagged option is not offered"
     );
-    assert!(text.contains("pick only these options: repair"), "{text}");
+    assert!(
+        text.contains("pick only these options: repair"),
+        "the Orchestrator is not told it may pick only the flagged option"
+    );
 
     // An unflagged option is refused; the flagged one is sent as the Orchestrator's answer.
     orc_says(&h, "Stopping it.", vec![answer(&work, "abort")]);
@@ -245,16 +254,25 @@ fn an_issue_cycle_wait_with_a_flagged_option_asks_the_orchestrator_first() {
     orc_says(&h, "Done.", vec![]);
     let out = wf.orc_wake("shop", message_id).unwrap();
     let results = out["tool_results"].as_array().unwrap();
-    assert_eq!(results[0]["status"], "failed", "{out}");
+    assert_eq!(
+        results[0]["status"], "failed",
+        "the unflagged answer was not refused"
+    );
     assert!(
         results[0]["reason"]
             .as_str()
             .unwrap()
             .contains("Only the person can give this answer"),
-        "{out}"
+        "the unflagged answer was refused for another reason"
     );
-    assert_eq!(results[1]["status"], "completed", "{out}");
-    assert_eq!(results[1]["result"]["answered_by"], "orchestrator", "{out}");
+    assert_eq!(
+        results[1]["status"], "completed",
+        "the flagged answer did not complete"
+    );
+    assert_eq!(
+        results[1]["result"]["answered_by"], "orchestrator",
+        "the flagged answer was not recorded as the Orchestrator's"
+    );
     assert_eq!(
         brain.answers.lock().unwrap().as_slice(),
         [(
@@ -282,10 +300,13 @@ fn the_orchestrator_can_give_the_person_the_card_with_every_option() {
     );
     orc_says(&h, "I gave it to you.", vec![]);
     let out = wf.orc_wake("shop", &message_id).unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["status"], "completed",
+        "ask_person did not complete"
+    );
     assert_eq!(
         out["tool_results"][0]["result"]["questions_given_to_person"], 1,
-        "{out}"
+        "ask_person did not give the person the question"
     );
     // Shown again, with the note that the run waits for them; nothing was answered.
     assert_eq!(
@@ -324,13 +345,16 @@ fn on_its_own_run_the_orchestrator_still_picks_only_a_flagged_option_of_a_brain_
     orc_says(&h, "Done.", vec![]);
     let out = wf.orc_wake("shop", &message_id).unwrap();
     let results = out["tool_results"].as_array().unwrap();
-    assert_eq!(results[0]["status"], "failed", "{out}");
+    assert_eq!(
+        results[0]["status"], "failed",
+        "the unflagged answer was not refused"
+    );
     assert!(
         results[0]["reason"]
             .as_str()
             .unwrap()
             .contains("Only the person can give this answer"),
-        "{out}"
+        "the unflagged answer was refused for another reason"
     );
     assert!(brain.answers.lock().unwrap().is_empty());
 }
@@ -354,13 +378,16 @@ fn a_persons_chat_reply_is_not_passed_on_to_a_brain_wait() {
     orc_says(&h, "Done.", vec![]);
     let out = wf.orc_wake("shop", &message_id).unwrap();
     let results = out["tool_results"].as_array().unwrap();
-    assert_eq!(results[0]["status"], "failed", "{out}");
+    assert_eq!(
+        results[0]["status"], "failed",
+        "the chat reply was not refused"
+    );
     assert!(
         results[0]["reason"]
             .as_str()
             .unwrap()
             .contains("answered on its card by the person"),
-        "{out}"
+        "the chat reply was refused for another reason"
     );
     assert!(brain.answers.lock().unwrap().is_empty());
 }
