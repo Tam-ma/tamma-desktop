@@ -13,6 +13,7 @@
   import { toTransportError } from "../../ipc/transport";
   import { daemon } from "../../stores/daemon.svelte";
   import {
+    FALLBACK_KEY,
     SOURCE_KEY,
     STAGE_KEY,
     humanize,
@@ -193,6 +194,9 @@
               {/if}
             </div>
           </div>
+          {#if p.fallback}
+            <p class="text-2xs text-warn" data-testid="prompt-fallback" data-reason={p.fallback}>{i18n.t(FALLBACK_KEY[p.fallback])}</p>
+          {/if}
           {#if p.source === "project"}
             <p class="text-2xs text-muted">{i18n.t("prompts.projectWins")}</p>
           {/if}

@@ -20,7 +20,8 @@ use std::time::Duration;
 use reqwest::{header, redirect, Client, Error as HttpError, Response, StatusCode};
 use tamma_core::act_own::{self, OwnAct, WebOutcome};
 use tamma_workflows::flow_store::{
-    built_in_keys, Chosen, FlowStore, Refused, Skipped, TrustedKey, CHANNELS, MAX_PROMPT_BYTES,
+    built_in_keys, log_refused_prompts, Chosen, FlowStore, Refused, RefusedPrompt, Skipped,
+    TrustedKey, CHANNELS, MAX_PROMPT_BYTES,
 };
 use tamma_workflows::flow_tooling::{MAX_INDEX_BYTES, MAX_VERSION_BYTES};
 use tamma_workflows::shared_flows::Broken;
@@ -523,6 +524,24 @@ impl Flows {
             // Escaped, as every flow id logged from the index.
             tracing::info!(flow = ?id, "a flow is turned off in the flow store");
         }
+        let refused = self.prompts_not_logged(chosen);
+        if !refused.is_empty() {
+            log_refused_prompts(
+                &refused,
+                chosen.prompts.refused.len(),
+                chosen.prompts.listed,
+            );
+        }
+    }
+
+    /// The refused prompt entries this has not returned before, so an hourly check of the same
+    /// index does not log all of them again.
+    fn prompts_not_logged<'c>(&self, chosen: &'c Chosen) -> Vec<&'c RefusedPrompt> {
+        let mut logged = lock(&self.logged);
+        let refused = chosen.refused_prompts.iter();
+        refused
+            .filter(|r| logged.insert((format!("prompt {}", r.key), r.reason.code().to_owned())))
+            .collect()
     }
 
     /// The versions passed over, the flows that are off, and the flows the store turned off,

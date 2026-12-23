@@ -1169,3 +1169,364 @@ fn a_flow_the_store_turns_off_is_kept_and_listed_but_never_started() {
     let started = start(ONE);
     assert_eq!(started["skipped"], false, "{started}");
 }
+
+// Prompts. The live production index (seq 96, 2026-12-23) lists every prompt in the hashed form
+// STORE.md names; 0.1.70 took only the flat form, dropped all 403 without a log line, and told
+// the person to go online. `LIVE_*` is one entry copied from that index, unchanged. Its text is
+// not in this repository (prompts live only in Tam-ma/flows), so its bytes are never fetched here.
+
+const LIVE_KEY: &str = "architect/_system";
+const LIVE_PATH: &str =
+    "prompts/architect/_system/f98eb676c24fd00c2ad153a640b8f43409b602066dc4b33b89454c1e57231f27.md";
+const LIVE_SHA256: &str = "f98eb676c24fd00c2ad153a640b8f43409b602066dc4b33b89454c1e57231f27";
+const LIVE_SIZE: u64 = 2380;
+
+fn live_entry() -> Value {
+    json!({"path": LIVE_PATH, "sha256": LIVE_SHA256, "size": LIVE_SIZE, "version": 5})
+}
+
+/// A made-up prompt text and its entry in `form` ("hashed" or "flat").
+fn prompt_entry(key: &str, text: &[u8], form: &str) -> Value {
+    let sha256 = sha(text);
+    let path = match form {
+        "hashed" => format!("prompts/{key}/{sha256}.md"),
+        _ => format!("prompts/{key}.md"),
+    };
+    json!({"path": path, "sha256": sha256, "size": text.len(), "version": 1,
+           "variables": ["items"]})
+}
+
+fn prompt_files(root: &Path) -> BTreeSet<String> {
+    fn walk(dir: &Path, base: &Path, out: &mut BTreeSet<String>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                walk(&e.path(), base, out);
+            } else {
+                let rel = e.path().strip_prefix(base).unwrap().to_owned();
+                out.insert(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    let base = saved(root);
+    walk(&base.join("prompts"), &base, &mut out);
+    out
+}
+
+#[test]
+fn prompt_entries_in_the_live_hashed_form_and_the_flat_form_are_taken() {
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::new();
+    let (plan, review) = (b"---\nversion: 1\n---\nPlan {{items}}.\n", b"Review it.\n");
+    p.payload["prompts"] = json!({
+        LIVE_KEY: live_entry(),
+        "architect/plan-work": prompt_entry("architect/plan-work", plan, "hashed"),
+        "senior_developer/code-review": prompt_entry("senior_developer/code-review", review, "flat"),
+    });
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+
+    let chosen = store.choose();
+    assert!(
+        chosen.refused_prompts.is_empty(),
+        "{:?}",
+        chosen.refused_prompts
+    );
+    assert_eq!(
+        (chosen.prompts.listed, chosen.prompts.refused.len()),
+        (3, 0)
+    );
+    let wanted: BTreeMap<_, _> = chosen
+        .wanted_prompts
+        .iter()
+        .map(|w| (w.key.as_str(), w))
+        .collect();
+    // The live entry is wanted at the path the index names, with its sha256 and size.
+    let live = wanted[LIVE_KEY];
+    assert_eq!(live.path, LIVE_PATH);
+    assert_eq!((live.sha256.as_str(), live.size), (LIVE_SHA256, LIVE_SIZE));
+    assert_eq!(
+        wanted["architect/plan-work"].path,
+        format!("prompts/architect/plan-work/{}.md", sha(plan))
+    );
+    assert_eq!(
+        wanted["senior_developer/code-review"].path,
+        "prompts/senior_developer/code-review.md"
+    );
+
+    // Bytes other than the entry's are refused; the right ones load, in both forms.
+    let plan_wanted = wanted["architect/plan-work"].clone();
+    assert_eq!(
+        store.take_prompt(&plan_wanted, b"other text"),
+        Err(Refused::WrongBytes)
+    );
+    store.take_prompt(&plan_wanted, plan).unwrap();
+    store
+        .take_prompt(wanted["senior_developer/code-review"], review)
+        .unwrap();
+    let chosen = store.choose();
+    let roles = chosen.prompts.to_role_map();
+    assert_eq!(
+        roles["roles/architect/plan-work"].as_bytes(),
+        plan.as_slice()
+    );
+    assert_eq!(
+        roles["roles/senior_developer/code-review"].as_bytes(),
+        review.as_slice()
+    );
+    assert_eq!(
+        chosen.prompts.prompts["architect/plan-work"].variables,
+        ["items"]
+    );
+    assert_eq!(
+        chosen.prompts.downloading,
+        BTreeSet::from([LIVE_KEY.to_owned()])
+    );
+
+    // A new text of a prompt is a new object beside the old one; pruning keeps only the one in
+    // use, and the flat file too.
+    let plan2 = b"Plan {{items}} again.\n";
+    p.payload["prompts"]["architect/plan-work"] =
+        prompt_entry("architect/plan-work", plan2, "hashed");
+    p.payload["seq"] = json!(6);
+    store.take_index(&p.index(), None).unwrap();
+    let wanted = store.choose().wanted_prompts;
+    let next = wanted
+        .iter()
+        .find(|w| w.key == "architect/plan-work")
+        .unwrap();
+    store.take_prompt(next, plan2).unwrap();
+    let chosen = store.choose();
+    let old = format!("prompts/architect/plan-work/{}.md", sha(plan));
+    let new = format!("prompts/architect/plan-work/{}.md", sha(plan2));
+    let flat = "prompts/senior_developer/code-review.md".to_owned();
+    assert_eq!(
+        prompt_files(root.path()),
+        BTreeSet::from([old, new.clone(), flat.clone()])
+    );
+    store.prune(&chosen, &BTreeSet::new());
+    assert_eq!(prompt_files(root.path()), BTreeSet::from([new, flat]));
+
+    // After a restart the same prompts load from disk.
+    let again = open(root.path(), &p).choose();
+    assert_eq!(again.prompts.to_role_map(), chosen.prompts.to_role_map());
+}
+
+#[test]
+fn a_prompt_entry_whose_path_is_not_built_from_its_key_and_sha256_is_refused_with_its_reason() {
+    use tamma_workflows::flow_store::PromptRefusal as R;
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::new();
+    let text = b"A prompt.\n";
+    let good = sha(text);
+    let other = sha(b"another text");
+    let entry = |path: String| json!({"path": path, "sha256": good, "size": text.len()});
+    p.payload["prompts"] = json!({
+        "architect/ok": entry(format!("prompts/architect/ok/{good}.md")),
+        // The path's sha256 is not the entry's.
+        "architect/other-sha": entry(format!("prompts/architect/other-sha/{other}.md")),
+        // The path's role or action is not the key's.
+        "architect/role": entry(format!("prompts/developer/role/{good}.md")),
+        "architect/action": entry(format!("prompts/architect/plan-work/{good}.md")),
+        // Climbing out, extra segments, absolute or missing paths.
+        "architect/dots": entry(format!("prompts/architect/../dots/{good}.md")),
+        "architect/extra": entry(format!("prompts/architect/extra/more/{good}.md")),
+        "architect/absolute": entry(format!("/prompts/architect/absolute/{good}.md")),
+        "architect/no-md": entry(format!("prompts/architect/no-md/{good}")),
+        "architect/no-path": {"sha256": good, "size": text.len()},
+        // The key itself.
+        "architect/sub/action": entry(format!("prompts/architect/sub/action/{good}.md")),
+        "Architect/upper": entry(format!("prompts/Architect/upper/{good}.md")),
+        "../escape": entry(format!("prompts/../escape/{good}.md")),
+        // Names Windows keeps for devices, as role or action.
+        "con/plan-work": entry(format!("prompts/con/plan-work/{good}.md")),
+        "architect/nul": entry(format!("prompts/architect/nul/{good}.md")),
+        "architect/com1": entry(format!("prompts/architect/com1/{good}.md")),
+        "lpt9/review": entry(format!("prompts/lpt9/review/{good}.md")),
+        // Only a single digit 1-9 makes a device name.
+        "architect/com10": entry(format!("prompts/architect/com10/{good}.md")),
+        "architect/lpt0": entry(format!("prompts/architect/lpt0/{good}.md")),
+        // The other fields.
+        "architect/upper-sha": {"path": format!("prompts/architect/upper-sha/{}.md",
+                                good.to_uppercase()), "sha256": good.to_uppercase(), "size": 10},
+        "architect/empty": {"path": format!("prompts/architect/empty/{good}.md"),
+                            "sha256": good, "size": 0},
+    });
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = store.choose();
+
+    let refused: BTreeMap<_, _> = chosen
+        .refused_prompts
+        .iter()
+        .map(|r| (r.key.as_str(), r.reason))
+        .collect();
+    let want = BTreeMap::from([
+        ("../escape", R::Key),
+        ("Architect/upper", R::Key),
+        ("architect/absolute", R::Path),
+        ("architect/com1", R::Key),
+        ("architect/action", R::Path),
+        ("architect/dots", R::Path),
+        ("architect/empty", R::Size),
+        ("architect/extra", R::Path),
+        ("architect/no-md", R::Path),
+        ("architect/no-path", R::Path),
+        ("architect/nul", R::Key),
+        ("architect/other-sha", R::Path),
+        ("architect/role", R::Path),
+        ("architect/sub/action", R::Key),
+        ("architect/upper-sha", R::Sha256),
+        ("con/plan-work", R::Key),
+        ("lpt9/review", R::Key),
+    ]);
+    assert_eq!(refused, want);
+    assert_eq!(
+        (chosen.prompts.listed, chosen.prompts.refused.len()),
+        (20, 17)
+    );
+    // Only the good one is wanted; a refused one is never downloaded or offered.
+    let wanted: Vec<_> = chosen
+        .wanted_prompts
+        .iter()
+        .map(|w| w.key.as_str())
+        .collect();
+    assert_eq!(
+        wanted,
+        ["architect/com10", "architect/lpt0", "architect/ok"]
+    );
+}
+
+#[test]
+fn prompts_that_are_not_an_object_are_one_refusal_and_a_missing_one_is_none() {
+    use tamma_workflows::flow_store::PromptRefusal as R;
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::new();
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = store.choose();
+    assert!(chosen.refused_prompts.is_empty());
+    assert_eq!(
+        (chosen.prompts.listed, chosen.prompts.refused.len()),
+        (0, 0)
+    );
+
+    p.payload["prompts"] = json!([live_entry()]);
+    p.payload["seq"] = json!(6);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = store.choose();
+    let refused: Vec<_> = chosen
+        .refused_prompts
+        .iter()
+        .map(|r| (r.key.as_str(), r.reason))
+        .collect();
+    assert_eq!(refused, [("*", R::NotAnObject)]);
+    assert_eq!(chosen.prompts.refused, BTreeSet::from(["*".to_owned()]));
+}
+
+/// Each refused entry is logged by key and reason code, then one line with the count; never a
+/// prompt's text or a file's bytes.
+#[test]
+fn refused_prompt_entries_are_logged_by_name_and_reason_with_a_count() {
+    use std::sync::{Arc, Mutex};
+    use tamma_workflows::flow_store::log_refused_prompts;
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::new();
+    let secret_text = b"THE PROMPT TEXT ITSELF\n";
+    let mut flat_with_wrong_sha = prompt_entry("developer/implement", secret_text, "hashed");
+    flat_with_wrong_sha["path"] =
+        json!(format!("prompts/developer/implement/{}.md", sha(b"other")));
+    p.payload["prompts"] = json!({
+        LIVE_KEY: live_entry(),
+        "developer/implement": flat_with_wrong_sha,
+        "developer/../x": prompt_entry("developer/x", secret_text, "hashed"),
+    });
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = store.choose();
+    assert_eq!(
+        (chosen.prompts.listed, chosen.prompts.refused.len()),
+        (3, 2)
+    );
+
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let each: Vec<_> = chosen.refused_prompts.iter().collect();
+        log_refused_prompts(&each, chosen.prompts.refused.len(), chosen.prompts.listed);
+    });
+    let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<_> = logs.lines().collect();
+    assert_eq!(lines.len(), 3, "{logs}");
+    let line = |key: &str| lines.iter().find(|l| l.contains(&format!("prompt={key} ")));
+    assert!(
+        line("developer/../x").is_some_and(|l| l.contains("reason=\"key_not_role_action\"")),
+        "{logs}"
+    );
+    assert!(
+        line("developer/implement")
+            .is_some_and(|l| l.contains("reason=\"path_not_for_key_and_sha256\"")),
+        "{logs}"
+    );
+    // The count comes last, once.
+    assert!(
+        lines[2].contains("refused=2") && lines[2].contains("listed=3"),
+        "{logs}"
+    );
+    assert!(line(LIVE_KEY).is_none(), "{logs}");
+    assert!(lines.iter().all(|l| l.contains("WARN")), "{logs}");
+    assert!(!logs.contains("THE PROMPT TEXT"), "{logs}");
+    assert!(!logs.contains(&sha(secret_text)), "{logs}");
+}
+
+/// A folder of the saved store that is a link is never followed by pruning, so nothing outside
+/// the store is deleted, also one level deeper for the hashed prompt form.
+#[cfg(unix)]
+#[test]
+fn pruning_never_follows_a_linked_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("action")).unwrap();
+    let kept = [
+        outside.path().join("1.0.0.json"),
+        outside.path().join("plan.md"),
+        outside
+            .path()
+            .join("action")
+            .join(format!("{}.md", sha(b"x"))),
+    ];
+    for file in &kept {
+        std::fs::write(file, b"not the store's").unwrap();
+    }
+    let p = Publisher::with(&[(ONE, "1.0.0")]);
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    let saved = saved(root.path());
+    std::fs::create_dir_all(saved.join("prompts")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), saved.join("prompts").join("linked")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), saved.join("flows").join("linked.flow")).unwrap();
+    store.prune(&chosen, &BTreeSet::new());
+    for file in &kept {
+        assert!(file.exists(), "{}", file.display());
+    }
+    // What the store uses is still there.
+    assert!(saved.join("flows").join(ONE).join("1.0.0.json").exists());
+}
