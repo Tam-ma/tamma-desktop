@@ -2202,11 +2202,11 @@ const FILL_REASON_CODES: [&str; 3] = [
     "prompt.template_invalid",
 ];
 
-/// A respond refused as the server refuses it (tamma-brain `a475184`), before it looks at the
-/// run: a `reason_code` outside [`FILL_REASON_CODES`] (`400 bad_request`
-/// `invalid_reason_code`, at parse time), an answer over its cap, and a `reason_code` sent with
-/// a choice, an answer or a resume state (`400 bad_request`).
-fn respond_refused(req: &RespondRequest) -> Option<(u16, Value)> {
+/// A respond the server refuses from its body alone (tamma-brain `a475184`, `routes.rs`
+/// `respond` and `backend.rs` `respond`), in its order: a `reason_code` outside
+/// [`FILL_REASON_CODES`] (`invalid_reason_code`, at parse time) and an empty or overlong
+/// `client_request_id`, both before the token is read.
+fn respond_refused_unread(req: &RespondRequest) -> Option<(u16, Value)> {
     if req
         .reason_code
         .as_deref()
@@ -2215,20 +2215,71 @@ fn respond_refused(req: &RespondRequest) -> Option<(u16, Value)> {
         return Some(err(400, ErrorCode::BadRequest, "invalid_reason_code"));
     }
     if req
+        .client_request_id
+        .as_deref()
+        .is_some_and(|c| c.is_empty() || c.len() > 128)
+    {
+        return Some(err(400, ErrorCode::BadRequest, "invalid client_request_id"));
+    }
+    None
+}
+
+/// The server's `is_valid_id`: 1 to [`limits::MAX_ID_CHARS`] of `A-Z a-z 0-9 - _ . :`.
+fn server_id_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= limits::MAX_ID_CHARS
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// The rest of the server's `backend.rs` `respond` checks, in its order, once the run's token
+/// was read: a finished run (`409 conflict`), an answer over its cap, a `reason_code` with a
+/// choice, an answer or a resume state, a resume state with a `wait_id` or a choice, or on a
+/// run that waits (`409`), an answer to a run that does not wait (`409`), and an answer
+/// without its `wait_id`, with neither or both of a choice and a `reason_code`, or whose
+/// `wait_id` or choice is not an id (`400 bad_request`). A resume of a run that does not wait
+/// is not modelled: it is refused as an answer to a run that does not wait.
+fn respond_refused_for(r: &RunState, req: &RespondRequest) -> Option<(u16, Value)> {
+    let bad = |m: &str| Some(err(400, ErrorCode::BadRequest, m));
+    let conflict = |m: &str| Some(err(409, ErrorCode::Conflict, m));
+    if r.ended.is_some() {
+        return conflict("run already finished");
+    }
+    if req
         .answer
         .as_deref()
         .is_some_and(|a| a.chars().count() > limits::MAX_ANSWER_CHARS)
     {
-        return Some(err(400, ErrorCode::BadRequest, "answer too long"));
+        return bad("answer too long");
     }
     if req.reason_code.is_some()
         && (req.choice.is_some() || req.answer.is_some() || req.resume_state.is_some())
     {
-        return Some(err(
-            400,
-            ErrorCode::BadRequest,
+        return bad(
             "reason_code is sent instead of choice, never with choice, answer or resume_state",
-        ));
+        );
+    }
+    let awaiting = r.waiting.is_some();
+    if req.resume_state.is_some() {
+        if req.wait_id.is_some() || req.choice.is_some() {
+            return bad("resume_state must not be combined with wait_id or choice");
+        }
+        if awaiting {
+            return conflict("run is awaiting human response; supply wait_id and choice");
+        }
+    }
+    if !awaiting {
+        return conflict("run is not awaiting human response");
+    }
+    let required = "wait_id and choice are required when answering an active wait";
+    let Some(w) = req.wait_id.as_deref() else {
+        return bad(required);
+    };
+    if req.choice.is_some() == req.reason_code.is_some() {
+        return bad(required);
+    }
+    if !server_id_ok(w) || req.choice.as_deref().is_some_and(|c| !server_id_ok(c)) {
+        return bad("invalid wait_id or choice");
     }
     None
 }
@@ -2239,7 +2290,7 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         Ok(r) => r,
         Err(_) => return err(400, ErrorCode::BadRequest, "respond"),
     };
-    if let Some(refused) = respond_refused(&req) {
+    if let Some(refused) = respond_refused_unread(&req) {
         return refused;
     }
     let Some(run_id) = st
@@ -2253,22 +2304,21 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     let Some(r) = st.runs.get_mut(&run_id) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
+    if let Some(refused) = respond_refused_for(r, &req) {
+        return refused;
+    }
     let Some((wait_id, _)) = r.waiting.clone() else {
-        return err(409, ErrorCode::Conflict, "run is not waiting");
+        return err(
+            409,
+            ErrorCode::Conflict,
+            "run is not awaiting human response",
+        );
     };
+    // The cell's own check: the answer names the wait the run is on.
     if req.wait_id.as_deref() != Some(wait_id.as_str()) {
         return err(409, ErrorCode::StaleStep, "stale wait");
     }
     if r.scripted_open {
-        // One of a choice or a reason the client could not show the wait (never both, as
-        // [`respond_refused`] already checked).
-        if req.choice.is_none() && req.reason_code.is_none() {
-            return err(
-                400,
-                ErrorCode::BadRequest,
-                "wait_id and choice are required when answering an active wait",
-            );
-        }
         r.waiting = None;
         r.scripted_open = false;
         r.event(

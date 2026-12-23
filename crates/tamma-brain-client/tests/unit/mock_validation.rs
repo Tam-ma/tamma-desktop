@@ -310,24 +310,28 @@ fn start_inputs_are_refused_as_the_server_refuses_them() {
     }
 }
 
-/// A respond to a scripted wait is refused as the server refuses it: a `reason_code` outside
-/// the fill codes, or one sent with a choice, an answer or a resume state. A plain
+/// A respond to a scripted wait is refused as the server refuses it (tamma-brain `a475184`
+/// `backend.rs` `respond`), and the wait stays open: a `reason_code` outside the fill codes, or
+/// one sent with a choice, an answer or a resume state; a resume state with a `wait_id` or a
+/// choice, or on a run that waits; no `wait_id`; neither a choice nor a reason; ids that are
+/// not ids; a bad `client_request_id`; a run that does not wait or has finished. A plain
 /// `answer_not_shown` and a plain choice are taken.
 #[test]
-fn a_respond_with_a_reason_code_is_refused_as_the_server_refuses_it() {
+fn a_respond_is_refused_as_the_server_refuses_it() {
     let ctx = Ctx {
         ledger: SeatLedger::default(),
         marker: Arc::new("M".into()),
         state: Arc::new(Mutex::new(State::default())),
     };
-    let answer = |extra: Value| {
+    let answer_on = |extra: Value, waiting: bool, ended: bool| {
         let mut st = State::default();
         st.runs.insert(
             "run-1".into(),
             RunState {
                 token: "tok-1".into(),
-                waiting: Some(("wait-1".into(), 0)),
-                scripted_open: true,
+                waiting: waiting.then(|| ("wait-1".to_owned(), 0)),
+                scripted_open: waiting,
+                ended: ended.then(|| json!({"kind": "complete"})),
                 ..Default::default()
             },
         );
@@ -344,9 +348,13 @@ fn a_respond_with_a_reason_code_is_refused_as_the_server_refuses_it() {
             still_waiting,
         )
     };
+    let answer = |extra: Value| answer_on(extra, true, false);
     let refused = |m: &str| (400, json!("bad_request"), json!(m), true);
     let not_alone =
         refused("reason_code is sent instead of choice, never with choice, answer or resume_state");
+    let required = refused("wait_id and choice are required when answering an active wait");
+
+    // A reason code stands alone, and is one of the fill codes.
     assert_eq!(
         answer(json!({"reason_code": "missing_stage_output", "answer": "text"})),
         not_alone
@@ -365,15 +373,68 @@ fn a_respond_with_a_reason_code_is_refused_as_the_server_refuses_it() {
             refused("invalid_reason_code")
         );
     }
+
+    // A resume never answers a wait.
     assert_eq!(
-        answer(json!({})),
-        refused("wait_id and choice are required when answering an active wait")
+        answer(json!({"choice": "yes", "answered_by": "user", "resume_state": "interrupted"})),
+        refused("resume_state must not be combined with wait_id or choice")
     );
+    assert_eq!(
+        answer(json!({"resume_state": "interrupted"})),
+        refused("resume_state must not be combined with wait_id or choice")
+    );
+    assert_eq!(
+        answer(json!({"wait_id": null, "resume_state": "suspended"})),
+        (
+            409,
+            json!("conflict"),
+            json!("run is awaiting human response; supply wait_id and choice"),
+            true
+        )
+    );
+
+    // An answer names its wait and carries one of a choice or a reason, each an id.
+    assert_eq!(answer(json!({})), required);
+    assert_eq!(
+        answer(json!({"wait_id": null, "choice": "yes", "answered_by": "user"})),
+        required
+    );
+    assert_eq!(
+        answer(json!({"choice": "not an id", "answered_by": "user"})),
+        refused("invalid wait_id or choice")
+    );
+    for cid in [String::new(), "c".repeat(129)] {
+        assert_eq!(
+            answer(json!({"choice": "yes", "answered_by": "user", "client_request_id": cid})),
+            refused("invalid client_request_id")
+        );
+    }
+
+    // Only a run that waits takes an answer.
+    assert_eq!(
+        answer_on(
+            json!({"choice": "yes", "answered_by": "user"}),
+            false,
+            false
+        ),
+        (
+            409,
+            json!("conflict"),
+            json!("run is not awaiting human response"),
+            false
+        )
+    );
+    assert_eq!(
+        answer_on(json!({"choice": "yes", "answered_by": "user"}), true, true),
+        (409, json!("conflict"), json!("run already finished"), true)
+    );
+
     for ok in [
         json!({"reason_code": "missing_stage_output"}),
         json!({"reason_code": "fill_too_long"}),
         json!({"reason_code": "prompt.template_invalid"}),
         json!({"choice": "yes", "answered_by": "user"}),
+        json!({"choice": "yes", "answered_by": "user", "client_request_id": "respond-1"}),
     ] {
         let (status, _, _, still_waiting) = answer(ok);
         assert_eq!((status, still_waiting), (200, false));
