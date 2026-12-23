@@ -959,6 +959,13 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost) {
     let branches_before = run_branches();
     set_rules(&home, json!([implement, repair, approve]));
     let since = mock.requests().len();
+    // The cell cannot be asked at the first try: the run is restored twice, and the second
+    // restore must find what the first one did (a checkout it made again is no person's).
+    mock.inject(
+        "/v1/workflows/active",
+        503,
+        tamma_brain_client::protocol::ErrorCode::Unavailable,
+    );
     let (d, mut c) = boot(&home, &mock).await;
     // The person is told what happened, before anything runs again.
     let notice = notice_of(&mut c, &workflow).await;

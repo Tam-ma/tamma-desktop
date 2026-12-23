@@ -643,6 +643,10 @@ impl DaemonExecutor {
         if holds_change {
             *self.kept_delivery.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept);
         }
+        // What this restore found is kept at once, before the run goes on: a resume tried
+        // again later restores from it, and never reads a checkout this one made again as
+        // one a person changed (that would drop a lost change and check the base instead).
+        self.keep_delivery(run_id);
     }
 
     /// Clears the run's notice once its change is checked again.
