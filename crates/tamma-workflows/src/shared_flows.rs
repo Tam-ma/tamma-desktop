@@ -338,7 +338,7 @@ impl SharedFlow {
             description: self.description.clone(),
             stages: self.stages.clone(),
             deliverable_stage: self.deliverable.clone(),
-            hidden_from_orchestrator: false,
+            status_check: false,
         }
     }
 }

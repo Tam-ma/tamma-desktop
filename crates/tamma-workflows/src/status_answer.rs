@@ -84,7 +84,7 @@ pub const SHARED_FLOW_ID: &str = "status.report";
 /// status step of the built-in definition), whatever its flow is called. The gather leaves
 /// status runs out: their own rows and events would answer the question with itself. The ids
 /// are constants without quotes, so they are safe as literals.
-fn status_run_sql(table: &str) -> String {
+pub(crate) fn status_run_sql(table: &str) -> String {
     let ids = OWN_IDS
         .iter()
         .map(|id| format!("'{id}'"))
@@ -319,7 +319,7 @@ pub fn definition() -> WorkflowDefinition {
             step("fix-stale", LocalOp::StatusFixStale),
         ],
         deliverable_stage: Some("answer".into()),
-        hidden_from_orchestrator: true,
+        status_check: true,
     }
 }
 

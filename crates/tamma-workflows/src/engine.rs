@@ -544,18 +544,18 @@ pub struct WorkflowDefinition {
     /// deliverable verified by Tamma's completion check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliverable_stage: Option<String>,
-    /// Runs of this flow, and the events tagged with them, never go into the Orchestrator's
-    /// prompt (its recent events, sub-agents and their tasks, and its count of active runs).
-    /// A flow that checks the project on its own (the Overview's status checks) sets it, so
-    /// its runs never crowd out real work. Carried onto each run's params as
-    /// [`HIDDEN_FROM_ORCHESTRATOR`].
+    /// The flow's runs read how the project stands; they are not work. Their runs, and the
+    /// events tagged with them, never go into the Orchestrator's prompt (its recent events,
+    /// sub-agents and their tasks, and its count of active runs), and Desktop leaves them out
+    /// of the Overview and the project's status. Carried onto each run's params and its
+    /// `WORKFLOW.RUN.STARTED` as [`STATUS_CHECK`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub hidden_from_orchestrator: bool,
+    pub status_check: bool,
 }
 
-/// The run param (and flow key) that keeps a run out of the Orchestrator's prompt
-/// ([`WorkflowDefinition::hidden_from_orchestrator`]).
-pub const HIDDEN_FROM_ORCHESTRATOR: &str = "hidden_from_orchestrator";
+/// The flow key, run param and `WORKFLOW.RUN.STARTED` field that marks a status check
+/// ([`WorkflowDefinition::status_check`]).
+pub const STATUS_CHECK: &str = "status_check";
 
 fn lc(
     stage: &str,
@@ -765,7 +765,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             .chain(delivery())
             .collect(),
             deliverable_stage: None,
-            hidden_from_orchestrator: false,
+            status_check: false,
         },
         WorkflowDefinition {
             id: SPEC.into(),
@@ -782,7 +782,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             .chain(delivery())
             .collect(),
             deliverable_stage: None,
-            hidden_from_orchestrator: false,
+            status_check: false,
         },
         WorkflowDefinition {
             id: "adl.plan".into(),
@@ -791,7 +791,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             description: "Research → ambiguity → reviewed plan (read-only).".into(),
             stages: vec![research, ambiguity, plan],
             deliverable_stage: Some("plan".into()),
-            hidden_from_orchestrator: false,
+            status_check: false,
         },
         WorkflowDefinition {
             id: "adl.triage".into(),
@@ -800,7 +800,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             description: "Classify and route one issue (read-only).".into(),
             stages: vec![lc("triage", K::TriageDecision, "orchestrator", "triage-issue", "Classify the issue and decide its disposition.", &[], 0)],
             deliverable_stage: Some("triage".into()),
-            hidden_from_orchestrator: false,
+            status_check: false,
         },
         crate::repo_hygiene::definition(),
         crate::git_commit_push::definition(),
@@ -895,7 +895,7 @@ pub fn definition(id: &str) -> Option<WorkflowDefinition> {
                 playbook: playbook.into(),
             }],
             deliverable_stage: None,
-            hidden_from_orchestrator: false,
+            status_check: false,
         });
     }
     catalog().into_iter().find(|d| d.id == id)
@@ -2993,8 +2993,8 @@ impl Workflows {
             if fast_path_active {
                 params["fast_path"] = json!(true);
             }
-            if def.hidden_from_orchestrator {
-                params[HIDDEN_FROM_ORCHESTRATOR] = json!(true);
+            if def.status_check {
+                params[STATUS_CHECK] = json!(true);
             }
             let initial_status = if requirements_run.is_some() { "waiting" } else { "running" };
             tx.execute(
@@ -3037,6 +3037,8 @@ impl Workflows {
             if let Some(record) = &design_skip {
                 started["design_step"] = record.clone();
             }
+            // Always said, so Desktop trusts the mark over the flow id for every new run.
+            started[STATUS_CHECK] = json!(def.status_check);
             // The folders only: where the run's commands may write.
             if let Some(roots) = &write_roots {
                 started["sandbox_write_roots"] =

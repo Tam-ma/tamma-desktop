@@ -152,22 +152,22 @@ fn row_limit(chars: usize) -> i64 {
 const TAGGED_PROJECT: &str = "EXISTS (SELECT 1 FROM json_each(outbox.tags) t
      WHERE json_extract(t.value, '$[0]') = 'projectId' AND json_extract(t.value, '$[1]') = ?1)";
 
-/// A `workflows` row whose flow keeps it out of the Orchestrator's prompt
-/// ([`crate::engine::WorkflowDefinition::hidden_from_orchestrator`]), as SQL.
-pub(crate) fn hidden_run_sql(table: &str) -> String {
+/// A `workflows` row that is a status check, kept out of the Orchestrator's prompt
+/// ([`crate::engine::WorkflowDefinition::status_check`]), as SQL.
+pub(crate) fn status_check_sql(table: &str) -> String {
     format!(
         "json_extract({table}.params, '$.{}') = 1",
-        crate::engine::HIDDEN_FROM_ORCHESTRATOR
+        crate::engine::STATUS_CHECK
     )
 }
 
-/// An outbox row tagged with a run whose flow keeps it out of the Orchestrator's prompt.
-fn tagged_hidden_run() -> String {
+/// An outbox row tagged with a status check's run.
+fn tagged_status_check() -> String {
     format!(
         "EXISTS (SELECT 1 FROM json_each(outbox.tags) t JOIN workflows h
            ON h.workflow_id = json_extract(t.value, '$[1]')
          WHERE json_extract(t.value, '$[0]') = 'workflowId' AND {})",
-        hidden_run_sql("h")
+        status_check_sql("h")
     )
 }
 
@@ -261,7 +261,7 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
          WHERE {TAGGED_PROJECT} AND event_type NOT LIKE 'ORC.MESSAGE.%'
            AND event_type NOT IN ('{CONTEXT_READ}', '{PROMPT_SIZED}') AND NOT {}
          ORDER BY id DESC LIMIT ?2",
-        tagged_hidden_run()
+        tagged_status_check()
     );
     let mut stmt = conn.prepare(&sql)?;
     let events: Vec<String> = stmt
@@ -298,7 +298,7 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
          FROM workflows WHERE project_id = ?1 AND NOT COALESCE({}, 0)
          ORDER BY CASE WHEN status IN ('running', 'waiting') THEN 0 ELSE 1 END,
                   updated_at DESC, created_at DESC, workflow_id DESC LIMIT ?2",
-        hidden_run_sql("workflows")
+        status_check_sql("workflows")
     ))?;
     let runs = stmt
         .query_map(params![project, row_limit(share(1))], |r| {

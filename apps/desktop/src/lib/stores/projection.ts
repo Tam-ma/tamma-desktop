@@ -918,9 +918,11 @@ function ensureWorkflowRun(
       ? "tamma_ai"
       : "local";
   const origin = runOrigin(p["origin"]) ?? existing?.origin;
+  const statusCheck = typeof p["status_check"] === "boolean" ? p["status_check"] : existing?.statusCheck;
   if (existing) {
     existing.updatedAt = at(ev);
     existing.definitionId = definitionId;
+    if (statusCheck !== undefined) existing.statusCheck = statusCheck;
     existing.issueId = str(p, "issue_id") ?? existing.issueId;
     existing.source = source;
     if (origin) existing.origin = origin;
@@ -931,6 +933,7 @@ function ensureWorkflowRun(
     projectId,
     definitionId,
     issueId: str(p, "issue_id"),
+    ...(statusCheck !== undefined ? { statusCheck } : {}),
     source,
     ...(origin ? { origin } : {}),
     status: fallbackStatus,

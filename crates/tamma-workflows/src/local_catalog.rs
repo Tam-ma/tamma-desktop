@@ -133,7 +133,7 @@ pub fn coding() -> WorkflowDefinition {
             ),
         ],
         deliverable_stage: Some("self_review".into()),
-        hidden_from_orchestrator: false,
+        status_check: false,
     }
 }
 
@@ -187,7 +187,7 @@ pub fn debug() -> WorkflowDefinition {
             ),
         ],
         deliverable_stage: Some("verify".into()),
-        hidden_from_orchestrator: false,
+        status_check: false,
     }
 }
 
@@ -225,7 +225,7 @@ pub fn bisect() -> WorkflowDefinition {
             ),
         ],
         deliverable_stage: Some("culprit-report".into()),
-        hidden_from_orchestrator: false,
+        status_check: false,
     }
 }
 
@@ -263,7 +263,7 @@ pub fn flake_hunt() -> WorkflowDefinition {
             ),
         ],
         deliverable_stage: Some("prove-zero-flakes".into()),
-        hidden_from_orchestrator: false,
+        status_check: false,
     }
 }
 
@@ -317,7 +317,7 @@ pub fn test_authoring() -> WorkflowDefinition {
             ),
         ],
         deliverable_stage: Some("review".into()),
-        hidden_from_orchestrator: false,
+        status_check: false,
     }
 }
 
@@ -371,7 +371,7 @@ pub fn refactor() -> WorkflowDefinition {
             ),
         ],
         deliverable_stage: Some("review".into()),
-        hidden_from_orchestrator: false,
+        status_check: false,
     }
 }
 
@@ -417,7 +417,7 @@ pub fn ux_design() -> WorkflowDefinition {
             ),
         ],
         deliverable_stage: Some("review".into()),
-        hidden_from_orchestrator: false,
+        status_check: false,
     }
 }
 
@@ -463,7 +463,7 @@ pub fn research() -> WorkflowDefinition {
             ),
         ],
         deliverable_stage: Some("summarize".into()),
-        hidden_from_orchestrator: false,
+        status_check: false,
     }
 }
 
@@ -501,7 +501,7 @@ pub fn requirements() -> WorkflowDefinition {
             ),
         ],
         deliverable_stage: Some("acceptance-criteria".into()),
-        hidden_from_orchestrator: false,
+        status_check: false,
     }
 }
 
@@ -555,7 +555,7 @@ pub fn new_project() -> WorkflowDefinition {
             ),
         ],
         deliverable_stage: Some("review".into()),
-        hidden_from_orchestrator: false,
+        status_check: false,
     }
 }
 

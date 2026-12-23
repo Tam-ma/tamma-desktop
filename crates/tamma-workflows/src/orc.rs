@@ -2473,7 +2473,7 @@ impl Workflows {
                 &format!(
                     "SELECT COUNT(*) FROM workflows WHERE project_id = ?1 AND status IN ('running','waiting')
                        AND NOT COALESCE({}, 0)",
-                    subthreads::hidden_run_sql("workflows")
+                    subthreads::status_check_sql("workflows")
                 ),
                 [project],
                 |r| r.get(0),
