@@ -90,10 +90,10 @@ pub use matcher::{
 pub use normalize::assignment_is_local as is_safe_local_var_name;
 pub use risky_services::{
     classify_tcp_listener, classify_unidentified_port, classify_unix_socket, is_container_exe,
-    is_relay_or_tunnel_exe, is_tamma_executable, match_control_socket, match_risky_by_exe,
-    match_risky_by_port, ListenerFacts, LocalServiceClass, NetTargetEvent, PortClass, PortRange,
-    RiskyKind, RiskyServiceEntry, TammaEndpoints, CONTAINER_EXECUTABLES, RELAY_TUNNEL_EXECUTABLES,
-    RISKY_SERVICES,
+    is_managed_worktree_under_state_root, is_relay_or_tunnel_exe, is_tamma_executable,
+    match_control_socket, match_risky_by_exe, match_risky_by_port, ListenerFacts,
+    LocalServiceClass, NetTargetEvent, PortClass, PortRange, RiskyKind, RiskyServiceEntry,
+    TammaEndpoints, CONTAINER_EXECUTABLES, RELAY_TUNNEL_EXECUTABLES, RISKY_SERVICES,
 };
 
 /// Embedded shipped v2 action matrix TOML.

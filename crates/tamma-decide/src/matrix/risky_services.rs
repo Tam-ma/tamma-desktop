@@ -1079,7 +1079,35 @@ fn looks_like_repo_parent_dir(candidate: &Path, first_id: &str) -> bool {
 /// `<state_root>/worktrees/setup-logs`, `<state_root>/worktrees/registry.json`, dot-prefixed
 /// entries (`.tmp`), production `<repo_id>` parent dirs, nested checkout containers, regular
 /// files, and any other subdirectory of `state_root` (such as `workflows`, `accounts`, `config`).
+///
+/// Also a turn's own folder Tamma made for it ([`is_managed_own_folder_under_state_root`]).
 pub(crate) fn is_managed_run_root_under_state_root(run_root: &Path, state_root: &Path) -> bool {
+    is_managed_worktree_under_state_root(run_root, state_root)
+        || is_managed_own_folder_under_state_root(run_root, state_root)
+}
+
+/// Returns `true` only when `run_root` is a non-symlink-aliased per-project or per-thread
+/// folder of its own Tamma made for a turn with no checkout, strictly inside `state_root`:
+/// - `<state_root>/workflows/orc-chat/<project>` (the Orchestrator chat of a project outside
+///   Git), or
+/// - `<state_root>/threads/scratch/<thread_id>` (a delegated `scratch` thread).
+///
+/// Rejects `orc-chat` and `scratch` themselves, any deeper folder, a `..` or symlink alias,
+/// and a regular file.
+pub(crate) fn is_managed_own_folder_under_state_root(run_root: &Path, state_root: &Path) -> bool {
+    is_strict_managed_subdir_under_state_root(run_root, state_root, |segs| {
+        segs.len() == 3
+            && is_plain_managed_segment(segs[2])
+            && ((super::plat_path::part_is(segs[0], "workflows")
+                && super::plat_path::part_is(segs[1], "orc-chat"))
+                || (super::plat_path::part_is(segs[0], "threads")
+                    && super::plat_path::part_is(segs[1], "scratch")))
+    })
+}
+
+/// [`is_managed_run_root_under_state_root`]'s managed worktree layouts only: a checkout
+/// `tamma-git` made (`<state_root>/worktrees/<id>` or `<state_root>/worktrees/<repo_id>/<wf>`).
+pub fn is_managed_worktree_under_state_root(run_root: &Path, state_root: &Path) -> bool {
     is_strict_managed_subdir_under_state_root(run_root, state_root, |segs| {
         if !segs
             .first()
@@ -1466,6 +1494,88 @@ fn classify_unix_socket_with_reader(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A turn's own folder (`workflows/orc-chat/<project>`, `threads/scratch/<thread>`) is a
+    /// managed run root, never a managed worktree; nothing above, below or beside it is, and no
+    /// `..` or symlink spelling of it is.
+    #[test]
+    fn a_turns_own_folder_is_a_managed_run_root_and_nothing_near_it_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = std::fs::canonicalize(tmp.path()).unwrap().join("state");
+        let chat = state
+            .join("workflows")
+            .join("orc-chat")
+            .join("proj-1a2b3c4d");
+        let other_chat = state
+            .join("workflows")
+            .join("orc-chat")
+            .join("other-5e6f7a8b");
+        let thread = state.join("threads").join("scratch").join("th-1");
+        for dir in [&chat, &other_chat, &thread] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for own in [&chat, &other_chat, &thread] {
+            assert!(
+                is_managed_run_root_under_state_root(own, &state),
+                "own folder"
+            );
+            assert!(
+                !is_managed_worktree_under_state_root(own, &state),
+                "not a worktree"
+            );
+        }
+        let file = state.join("workflows").join("orc-chat").join("file");
+        std::fs::write(&file, "x").unwrap();
+        for bad in [
+            state.clone(),
+            state.join("workflows"),
+            state.join("workflows").join("orc-chat"),
+            state.join("threads").join("scratch"),
+            chat.join("deeper"),
+            state.join("workflows").join("orc-chat").join(".hidden"),
+            chat.join("..").join("other-5e6f7a8b"),
+            thread
+                .join("..")
+                .join("..")
+                .join("..")
+                .join("workflows")
+                .join("orc-chat")
+                .join("proj-1a2b3c4d"),
+            state.join("workflows").join("other").join("proj-1a2b3c4d"),
+            state.join("threads").join("other").join("th-1"),
+            file,
+        ] {
+            assert!(
+                !is_managed_run_root_under_state_root(&bad, &state),
+                "not a run root"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = std::fs::canonicalize(tmp.path()).unwrap().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let orc_chat = state.join("workflows").join("orc-chat");
+            symlink(&chat, orc_chat.join("alias")).unwrap();
+            symlink(&outside, orc_chat.join("away")).unwrap();
+            for bad in [orc_chat.join("alias"), orc_chat.join("away")] {
+                assert!(
+                    !is_managed_run_root_under_state_root(&bad, &state),
+                    "a link"
+                );
+            }
+            // `orc-chat` itself a link: nothing under it is a run root.
+            let linked_state = std::fs::canonicalize(tmp.path()).unwrap().join("linked");
+            std::fs::create_dir_all(linked_state.join("workflows")).unwrap();
+            std::fs::create_dir_all(outside.join("proj")).unwrap();
+            symlink(&outside, linked_state.join("workflows").join("orc-chat")).unwrap();
+            let through = linked_state.join("workflows").join("orc-chat").join("proj");
+            assert!(
+                !is_managed_run_root_under_state_root(&through, &linked_state),
+                "via a link"
+            );
+        }
+    }
 
     #[test]
     fn generic_dev_ports_never_appear_in_risky_table() {

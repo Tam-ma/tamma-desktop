@@ -745,6 +745,7 @@ impl ScriptedDriver {
         let thread = {
             let mut s = self.account.lock();
             s.requests.push(req.clone());
+            s.cwd_seen.push(ctx.cwd.clone());
             check_restrictions(&s.capabilities, req)?;
             // A tool call costs one model turn and the final answer another (enforced only when
             // the scripted account declares native `enforces_max_turns`).

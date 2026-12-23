@@ -319,11 +319,11 @@ fn dispatch_via(
     };
     std::env::remove_var(ENV);
     let v = result.unwrap();
-    assert_eq!(v["status"], "completed", "{v}");
+    assert_eq!(v["status"], "completed", "status {}", v["status"]);
     let seen = account.sandbox_seen();
-    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen.len(), 1, "one sandbox");
     let cwd = account.cwd_seen();
-    assert_eq!(cwd.len(), 1, "{cwd:?}");
+    assert_eq!(cwd.len(), 1, "one folder");
     Seen {
         sandbox: seen[0].clone(),
         cwd: cwd[0].clone(),
@@ -341,7 +341,10 @@ fn ran_in_its_own_folder(f: &Folders, seen: &Seen) -> PathBuf {
         .cwd
         .clone()
         .expect("the turn is handed a folder of its own");
-    assert!(cwd.starts_with(f.state.join("turn-scratch")), "{cwd:?}");
+    assert!(
+        cwd.starts_with(f.state.join("turn-scratch")),
+        "its own folder"
+    );
     assert!(
         !cwd.exists(),
         "the turn's folder is removed when the turn ends"
@@ -457,13 +460,16 @@ fn without_a_sandbox_a_judge_turn_with_write_roots_still_refuses_to_start() {
     std::env::remove_var(ENV);
     let text = match result {
         Ok(v) => {
-            assert_ne!(v["status"], "completed", "{v}");
+            assert_ne!(v["status"], "completed", "status {}", v["status"]);
             v.to_string()
         }
         Err(e) => e.message,
     };
-    assert!(text.contains(ENV), "{text}");
-    assert!(text.contains("could not be confined"), "{text}");
+    assert!(text.contains(ENV), "the refusal names the variable");
+    assert!(
+        text.contains("could not be confined"),
+        "the refusal says the turn could not be confined"
+    );
     assert!(own_folders(&f.state).is_empty());
 }
 
@@ -494,12 +500,12 @@ fn a_folderless_turn_never_resumes_a_native_session() {
     for _ in 0..2 {
         let exec = TurnExecutionContext::new(Arc::new(NullSink));
         let v = hub.run_turn_streaming(turn(), &exec).unwrap();
-        assert_eq!(v["status"], "completed", "{v}");
+        assert_eq!(v["status"], "completed", "status {}", v["status"]);
     }
     let requests = account.requests();
     assert_eq!(requests.len(), 2);
     for r in &requests {
-        assert_eq!(r.native_thread_id, None, "{r:?}");
+        assert_eq!(r.native_thread_id, None, "an advisory turn never resumes");
         assert!(!r.fork_session);
     }
     let cwd = account.cwd_seen();
@@ -507,7 +513,10 @@ fn a_folderless_turn_never_resumes_a_native_session() {
     let (a, b) = (cwd[0].clone().unwrap(), cwd[1].clone().unwrap());
     assert_ne!(a, b, "each attempt gets a new folder");
     for d in [&a, &b] {
-        assert!(d.starts_with(f.state.join("turn-scratch")), "{d:?}");
+        assert!(
+            d.starts_with(f.state.join("turn-scratch")),
+            "its own folder"
+        );
         assert!(!d.exists());
     }
 }
@@ -532,7 +541,10 @@ fn a_folderless_turn_whose_folder_cannot_be_made_does_not_start() {
         let result = hub.run_turn_streaming(judge_turn(), &exec);
         std::env::remove_var(ENV);
         let err = result.expect_err("a turn whose folder cannot be made does not start");
-        assert!(err.message.contains("did not start"), "{}", err.message);
+        assert!(
+            err.message.contains("did not start"),
+            "the refusal says it did not start"
+        );
     }
     assert_eq!(account.counters().turns, 0, "no driver ran");
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
@@ -571,7 +583,7 @@ fn on_any_driver_a_folderless_turn_runs_in_its_own_folder() {
         turn.workflow_id = "wf-1:settle".into();
         let exec = TurnExecutionContext::new(Arc::new(NullSink));
         let v = hub.run_turn_streaming(turn, &exec).unwrap();
-        assert_eq!(v["status"], "completed", "{v}");
+        assert_eq!(v["status"], "completed", "status {}", v["status"]);
     }
     let cwd = account.cwd_seen();
     assert_eq!(cwd.len(), 2);
@@ -580,7 +592,10 @@ fn on_any_driver_a_folderless_turn_runs_in_its_own_folder() {
         let dir = seen
             .clone()
             .expect("the turn is handed a folder of its own");
-        assert!(dir.starts_with(f.state.join("turn-scratch")), "{dir:?}");
+        assert!(
+            dir.starts_with(f.state.join("turn-scratch")),
+            "its own folder"
+        );
         assert_eq!(
             entries,
             &vec![dir.clone()],
@@ -590,10 +605,7 @@ fn on_any_driver_a_folderless_turn_runs_in_its_own_folder() {
     }
     assert_ne!(cwd[0], cwd[1], "each attempt gets a new folder");
     for r in account.requests() {
-        assert_eq!(
-            r.native_thread_id, None,
-            "an advisory turn never resumes: {r:?}"
-        );
+        assert_eq!(r.native_thread_id, None, "an advisory turn never resumes");
     }
     assert!(
         account.sandbox_seen().iter().all(Option::is_none),
@@ -707,7 +719,7 @@ fn claude_code_gets_a_launcher_for_a_folderless_turn() {
     let v = hub.run_turn_streaming(judge_turn(), &exec);
     assert!(
         v.as_ref().map_or(true, |v| v["status"] != "completed"),
-        "the stand-in never answers: {v:?}"
+        "the stand-in never answers"
     );
     let text = std::fs::read_to_string(&log).unwrap_or_default();
     let turn = text
@@ -717,18 +729,27 @@ fn claude_code_gets_a_launcher_for_a_folderless_turn() {
                 .nth(2)
                 .is_some_and(|args| args.split(' ').any(|a| a == "-p"))
         })
-        .unwrap_or_else(|| panic!("Claude Code was started for the turn: {text:?}"));
+        .expect("Claude Code was started for the turn");
     let parts: Vec<&str> = turn.splitn(3, '|').collect();
     let (prefix, cwd, args) = (parts[0], Path::new(parts[1]), parts[2]);
     assert!(
         Path::new(prefix).starts_with(&f.state),
-        "the sandbox launcher is the shell prefix: {turn:?}"
+        "the sandbox launcher is the shell prefix"
     );
-    assert!(cwd.starts_with(f.state.join("turn-scratch")), "{turn:?}");
+    assert!(
+        cwd.starts_with(f.state.join("turn-scratch")),
+        "it runs in its own folder"
+    );
     let args: Vec<&str> = args.split(' ').collect();
-    assert!(args.contains(&"--no-session-persistence"), "{args:?}");
-    assert!(!args.iter().any(|a| a.starts_with("--resume")), "{args:?}");
-    assert!(args.contains(&"--setting-sources="), "{args:?}");
+    assert!(
+        args.contains(&"--no-session-persistence"),
+        "no session is kept"
+    );
+    assert!(
+        !args.iter().any(|a| a.starts_with("--resume")),
+        "no session is resumed"
+    );
+    assert!(args.contains(&"--setting-sources="), "no setting sources");
     assert!(
         own_folders(&f.state).is_empty(),
         "removed after the attempt"

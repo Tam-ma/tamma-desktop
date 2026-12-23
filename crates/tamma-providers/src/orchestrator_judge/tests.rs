@@ -672,19 +672,19 @@ fn no_reply_by_the_deadline_a_failed_turn_or_no_judge_goes_to_the_person() {
     let reason = record.reason.unwrap();
     assert!(
         reason.starts_with("the judge turn failed: could not read "),
-        "{reason}"
+        "the reason names the failed turn"
     );
-    assert!(!reason.contains(&*home.to_string_lossy()), "{reason}");
-    assert!(!reason.contains(&email), "{reason}");
+    assert!(!reason.contains(&*home.to_string_lossy()), "no home folder");
+    assert!(!reason.contains(&email), "no email");
     assert!(
         reason.contains(tamma_core::redact::LOCAL_PATH_REDACTED),
-        "{reason}"
+        "the path is redacted"
     );
     assert!(
         reason.contains(tamma_core::redact::EMAIL_REDACTED),
-        "{reason}"
+        "the email is redacted"
     );
-    assert!(!reason.contains(['\n', '\t']), "{reason}");
+    assert!(!reason.contains(['\n', '\t']), "one line");
 
     let record = run(None, &ask, "p", &|| false);
     assert_eq!(record.outcome, JudgeOutcome::Unavailable);

@@ -320,7 +320,9 @@ pub fn replay(
     })
 }
 
-/// How much of a failed judge turn's error its record keeps.
+/// How much of a failed judge turn's error its record keeps: a redaction safety floor, not a
+/// policy. A provider's error text is not ours, so the record never keeps more than this of it,
+/// even after redaction.
 const JUDGE_FAILURE_BUDGET: usize = 300;
 
 /// A failed judge turn's error as its record keeps it, on one line: an account list, a local or

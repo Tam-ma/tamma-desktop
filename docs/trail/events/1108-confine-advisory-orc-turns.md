@@ -84,6 +84,16 @@ It now runs in a folder of its own, `<workflows>/orc-chat/<project>` (`0700`, ke
 and resumes as it did before. Any turn sent with no folder (the shape of an advisory turn) is
 also planned as one that resumes nothing, which is how this showed up.
 
+A folder of its own only works if the rules treat it as one. Under Tamma's state folder, the
+state floor asked for every read in it, so in the real layout `cat notes.md` in the chat's
+folder asked. `workflows/orc-chat/<project>` and `threads/scratch/<thread>` are now managed run
+roots (real folders only, no `..` or link spelling, never a neighbour's folder); the chat's
+`workflows/runs/<id>/tmp` scratch already was one. A test in its own binary pins the state root
+to that layout. A folder that is not in Git can still sit under one that is, and git climbs:
+`git log -p` there would read the parent repository. A git command now asks (`GitOutsideRun`)
+unless its run root is a repository's top or a checkout Tamma made. The chat folder's name
+carries a short hash of the project id, so `a/b` and `a_b` never share one.
+
 ## Keep doing
 
 Look for the place that decides confinement before patching each caller. Replay the exact

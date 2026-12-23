@@ -300,7 +300,11 @@ fn cancelling_a_working_scratch_thread_removes_its_folder() {
     assert!(folder.is_dir(), "the first turn made the thread's folder");
 
     let c = ok(&t, "thread.cancel", json!({"thread_id": child}));
-    assert_eq!(c["outcomes"][0]["outcome"], "removed", "{c}");
+    assert_eq!(
+        c["outcomes"][0]["outcome"], "removed",
+        "outcome {}",
+        c["outcomes"][0]["outcome"]
+    );
     assert!(!folder.exists(), "cancelling the thread removes its folder");
 }
 
@@ -330,10 +334,15 @@ fn a_scratch_thread_whose_folder_cannot_be_made_runs_no_turn() {
         "no turn ran"
     );
     let got = get(&t, &child);
-    assert_eq!(got["thread"]["work_state"], "failed", "{got}");
+    assert_eq!(
+        got["thread"]["work_state"], "failed",
+        "state {}",
+        got["thread"]["work_state"]
+    );
     assert_eq!(
         got["thread"]["last_error_code"], "THREAD.WORKSPACE_UNAVAILABLE",
-        "{got}"
+        "code {}",
+        got["thread"]["last_error_code"]
     );
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
@@ -1732,7 +1741,7 @@ fn a_project_thread_without_its_worktree_runs_no_turn_until_it_is_attached() {
         .expect("the worktree is attached again")
         .to_owned();
     let requests = account.requests();
-    assert_eq!(requests.len(), 1, "{got}");
+    assert_eq!(requests.len(), 1, "one turn ran");
     assert!(requests[0].input.contains("Summarize the plan"));
     assert_eq!(
         account.cwd_seen(),

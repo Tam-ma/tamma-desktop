@@ -600,8 +600,12 @@ fn the_chat_of_a_project_outside_git_resumes_its_session_in_a_folder_of_its_own(
         "the second turn resumes the first one's session"
     );
     // Both ran in the same private folder of the chat's own, not one made per attempt.
-    let folder = tamma_core::paths::canonicalize(state.join("orc-chat").join("proj")).unwrap();
+    let folder = turns[0].1.clone().expect("the chat has a folder");
     assert!(turns.iter().all(|(_, cwd)| cwd.as_ref() == Some(&folder)));
+    let chats = tamma_core::paths::canonicalize(state.join("orc-chat")).unwrap();
+    assert_eq!(folder.parent(), Some(chats.as_path()), "under orc-chat");
+    let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("proj-"), "named for its project");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

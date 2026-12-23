@@ -3293,6 +3293,14 @@ impl ReadPolicy {
                     None => return false,
                 }
             };
+            // Safety floor: git finds a repository by climbing from the folder it starts in. A
+            // run root that is not a repository's top (a turn's own folder, or a project that
+            // is not in Git, under a folder that is) would have git read the repository above
+            // it: its history, its other files and their changes. That asks, unless the root is
+            // a checkout Tamma made ([`run_root_is_repo_top`]).
+            if !in_read_root && !run_root_is_repo_top(eff_root) {
+                return true;
+            }
             let programs = extra.git_programs(&eff_cwd);
             if programs.other {
                 return true;
@@ -6760,6 +6768,45 @@ fn git_chdir_target<'a>(
         }
     }
     None
+}
+
+/// Whether git started in `root` stays in `root`'s own repository: `root` is no folder, is in
+/// no repository, is the top of the one git finds from it (its own checkout, or a linked
+/// worktree's), or is a checkout Tamma made under its state folder. `false` when git finds a
+/// repository whose top is a folder above `root`, or cannot tell.
+fn run_root_is_repo_top(root: &Path) -> bool {
+    // git cannot start in a folder that is not there, so it climbs nowhere.
+    if !root.is_dir() {
+        return true;
+    }
+    let Some((code, stdout)) = git_preflight_output(
+        root,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--show-toplevel",
+        ],
+        // 128: not in a repository (or inside a `.git` folder, which has no top).
+        &[0, 128],
+    ) else {
+        return false;
+    };
+    if code != 0 {
+        return true;
+    }
+    let raw = String::from_utf8_lossy(&stdout).trim().to_owned();
+    let same = |a: &Path, b: &Path| match (
+        tamma_core::paths::canonicalize(a),
+        tamma_core::paths::canonicalize(b),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    (!raw.is_empty() && same(Path::new(&raw), root))
+        || tamma_decide::env_floor::state_root()
+            .is_some_and(|sr| tamma_decide::matrix::is_managed_worktree_under_state_root(root, &sr))
 }
 
 /// Canonical git common dir for `dir`, or `None` when `dir` is not inside a git repository.
@@ -12644,10 +12691,12 @@ mod ask_reasons {
     }
 
     /// The Orchestrator chat of a project outside Git runs in a folder of its own (its root)
-    /// with a per-turn temp folder as scratch. A command inside that folder runs at the dial; a
-    /// write anywhere else (the project's own folder, the home folder) still asks the person.
+    /// with a per-turn temp folder as scratch. In that folder a command runs at the dial (and a
+    /// write too, when the turn may edit); anything that leaves it asks the person, each for
+    /// its own reason. Run once with edits allowed and once with the chat's real policy, which
+    /// is read-only (`worktree_edits: false`).
     #[test]
-    fn the_chat_in_its_own_folder_still_asks_for_a_write_outside_it() {
+    fn the_chat_in_its_own_folder_still_asks_for_anything_outside_it() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let chat = base.join("orc-chat").join("proj");
@@ -12657,34 +12706,113 @@ mod ask_reasons {
         for dir in [&chat, &scratch, &project, &home] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        let in_chat = ReadPolicy {
-            scratch_dir: Some(scratch),
-            ..policy(75, true)
-        };
-        let write =
-            |path: std::path::PathBuf| tool("Write", json!({"file_path": path, "content": "x"}));
-        assert_eq!(
-            in_chat.baseline(Some(&chat), &bash("echo scripted")),
-            Baseline::Run,
-            "a command in the chat's own folder runs"
-        );
-        for (outside, file) in [("the project", &project), ("the home folder", &home)] {
-            let b = in_chat.baseline(Some(&chat), &write(file.join("notes.md")));
-            assert!(
-                matches!(b, Baseline::Ask(_)),
-                "a write into {outside} must ask the person"
+        std::fs::write(project.join("notes.md"), "x").unwrap();
+        std::fs::write(chat.join("notes.md"), "x").unwrap();
+        let write = |path: PathBuf| tool("Write", json!({"file_path": path, "content": "x"}));
+        let read = |path: PathBuf| tool("Read", json!({"file_path": path}));
+        let escaped = chat.join("..").join("..").join("project").join("notes.md");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&project, chat.join("link")).unwrap();
+        for edits in [true, false] {
+            let in_chat = ReadPolicy {
+                scratch_dir: Some(scratch.clone()),
+                ..policy(75, edits)
+            };
+            let at = |req: &ApprovalRequest| in_chat.baseline(Some(&chat), req);
+            // A write's reason: outside the folder when the turn may edit, else a read-only step.
+            let write_out = if edits {
+                AskReason::OutsideCheckout
+            } else {
+                AskReason::ReadOnlyStep
+            };
+            let ask = |r| Baseline::Ask(Some(r));
+            assert_eq!(at(&bash("echo scripted")), Baseline::Run, "edits {edits}");
+            assert_eq!(at(&bash("cat notes.md")), Baseline::Run, "edits {edits}");
+            let in_folder = if edits {
+                Baseline::Run
+            } else {
+                ask(AskReason::ReadOnlyStep)
+            };
+            assert_eq!(
+                at(&write(chat.join("notes.md"))),
+                in_folder,
+                "edits {edits}"
             );
+            assert_eq!(
+                at(&write(project.join("notes.md"))),
+                ask(write_out),
+                "edits {edits}"
+            );
+            assert_eq!(
+                at(&write(home.join("notes.md"))),
+                ask(write_out),
+                "edits {edits}"
+            );
+            assert_eq!(at(&write(escaped.clone())), ask(write_out), "edits {edits}");
             #[cfg(unix)]
-            {
-                let b = in_chat.baseline(
-                    Some(&chat),
-                    &bash(&format!("echo x > {}", file.join("notes.md").display())),
-                );
-                assert!(
-                    matches!(b, Baseline::Ask(_)),
-                    "a shell write into {outside} must ask the person"
-                );
-            }
+            assert_eq!(
+                at(&write(chat.join("link").join("notes.md"))),
+                ask(write_out),
+                "edits {edits}"
+            );
+            // A read outside the folder is an outside read (above the default dial).
+            assert_eq!(
+                at(&read(project.join("notes.md"))),
+                ask(AskReason::AboveDial),
+                "edits {edits}"
+            );
+            let (sudo, install) = if edits {
+                (AskReason::AlwaysAsks, AskReason::AboveDial)
+            } else {
+                (AskReason::ReadOnlyStep, AskReason::ReadOnlyStep)
+            };
+            assert_eq!(at(&bash("sudo true")), ask(sudo), "edits {edits}");
+            assert_eq!(at(&bash("brew install jq")), ask(install), "edits {edits}");
+        }
+    }
+
+    /// A run root that is not a repository's top (a non-Git folder under a folder that is in
+    /// Git): git climbs to the repository above it, so every git command asks for that reason.
+    /// In a repository's own top, git reads run.
+    #[test]
+    fn git_in_a_root_under_another_repository_asks_and_in_its_own_repository_runs() {
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.email=t@e", "-c", "user.name=t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        let repo = |dir: &Path| {
+            git(dir, &["init", "-q", "-b", "main"]);
+            std::fs::write(dir.join("history.txt"), "x").unwrap();
+            git(dir, &["add", "."]);
+            git(dir, &["commit", "-qm", "first"]);
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        repo(&parent);
+        let root = parent.join("orc-chat").join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        for command in ["git log -p", "git diff", "git status", "git ls-files"] {
+            assert_eq!(
+                policy(75, true).baseline(Some(&root), &bash(command)),
+                Baseline::Ask(Some(AskReason::GitOutsideRun)),
+                "{command}"
+            );
+        }
+        let own_dir = tempfile::tempdir().unwrap();
+        let own = tamma_core::paths::canonicalize(own_dir.path()).unwrap();
+        repo(&own);
+        for command in ["git status", "git log --oneline", "git diff --stat"] {
+            assert_eq!(
+                policy(75, true).baseline(Some(&own), &bash(command)),
+                Baseline::Run,
+                "{command}"
+            );
         }
     }
 

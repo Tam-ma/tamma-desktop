@@ -9431,8 +9431,8 @@ impl ProviderHub {
                 let caps = driver.capabilities(&ctx);
                 // A turn that names no folder (the Orchestrator's advisory turns: a judge, the
                 // visual check's flow planner, sizing a fix round, a settle vote, a help reply;
-                // and the Orchestrator's chat for a project that is not in Git, which names only
-                // a private temp folder) never runs in the account's profile folder, on any
+                // and the Orchestrator's chat when its own folder could not be made, which names
+                // only a private temp folder) never runs in the account's profile folder, on any
                 // driver. It runs in a private folder: the temp folder it named, or else an empty
                 // one made for this attempt and removed when the attempt ends. That folder is
                 // both its folder and its scratch folder, so on a driver that wraps its commands
