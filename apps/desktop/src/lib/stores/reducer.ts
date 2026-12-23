@@ -333,13 +333,14 @@ export type RepoDiscoveryState = { workflowId: string; status: string; failed: b
  * yet ("not_fetched"), its version is still downloading ("downloading"), or it did not load
  * ("disabled"). About the computer, so it holds for every project.
  */
-export type RepoSearchOff = "" | "unavailable" | "not_fetched" | "downloading" | "disabled";
+export type RepoSearchOff = "" | "unavailable" | "not_fetched" | "downloading" | "disabled" | "turned_off";
 
 /** The reasons `workflow.shared.run` gives when there is no flow to start. */
 const SEARCH_OFF: Record<string, RepoSearchOff> = {
   flow_unavailable: "unavailable",
   flows_not_fetched: "not_fetched",
   flow_downloading: "downloading",
+  flow_turned_off: "turned_off",
 };
 
 /**

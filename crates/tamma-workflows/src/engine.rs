@@ -3474,7 +3474,14 @@ impl Workflows {
                 .chain(as_runs.map(crate::shared_flows::SharedFlow::definition))
                 .map(|d| json!({"id": d.id, "version": d.version, "title": d.title, "description": d.description, "stages": d.stages.iter().map(StageDef::id).collect::<Vec<_>>()}))
                 .collect();
-            Ok(json!({"workflows": rows, "definitions": definitions}))
+            // The provided flows a start cannot run, each with why: broken (`flow_disabled`)
+            // and turned off in the flow store (`flow_turned_off`) are told apart.
+            let unavailable: Vec<Value> = shared
+                .unavailable()
+                .into_iter()
+                .map(|u| json!({"id": u.id, "version": u.version, "reason": u.reason, "text": u.text}))
+                .collect();
+            Ok(json!({"workflows": rows, "definitions": definitions, "unavailable": unavailable}))
         })
     }
 

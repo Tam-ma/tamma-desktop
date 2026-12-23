@@ -512,24 +512,34 @@ impl Flows {
     }
 
     fn log(&self, chosen: &Chosen) {
-        let (skipped, broken) = self.not_logged(chosen);
+        let (skipped, broken, turned_off) = self.not_logged(chosen);
         for s in skipped {
             tracing::info!(flow = %s.id, version = %s.version, sha256 = %s.sha256, reason = %s.reason, "a flow version was passed over");
         }
         for b in broken {
             tracing::warn!(flow = %b.id, reason = %b.reason, "a flow is off");
         }
+        for id in turned_off {
+            // Escaped, as every flow id logged from the index.
+            tracing::info!(flow = ?id, "a flow is turned off in the flow store");
+        }
     }
 
-    /// The versions passed over and the flows that are off that this has not returned before.
-    fn not_logged<'c>(&self, chosen: &'c Chosen) -> (Vec<&'c Skipped>, Vec<&'c Broken>) {
+    /// The versions passed over, the flows that are off, and the flows the store turned off,
+    /// that this has not returned before.
+    fn not_logged<'c>(
+        &self,
+        chosen: &'c Chosen,
+    ) -> (Vec<&'c Skipped>, Vec<&'c Broken>, Vec<&'c String>) {
         let mut logged = lock(&self.logged);
         let mut first = |id: &str, what: &str| logged.insert((id.to_owned(), what.to_owned()));
         let skipped = chosen.skipped.iter();
         let skipped = skipped.filter(|s| first(&s.id, &s.sha256)).collect();
         let broken = chosen.loaded.broken.iter();
         let broken = broken.filter(|b| first(&b.id, &b.reason)).collect();
-        (skipped, broken)
+        let turned_off = chosen.loaded.turned_off.iter();
+        let turned_off = turned_off.filter(|id| first(id, "turned_off")).collect();
+        (skipped, broken, turned_off)
     }
 
     /// Deletes the versions nothing uses any more. New runs already start on the chosen ones.

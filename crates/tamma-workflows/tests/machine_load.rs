@@ -593,6 +593,39 @@ fn a_person_request_stops_leftovers() {
     assert_eq!(checked["trigger"], "person-request");
 }
 
+/// The flow store turns the stop flow off while a check runs: the check's leftovers step
+/// starts nothing and says why, and the next check, which would start it, runs no step at all.
+#[test]
+fn a_stop_flow_turned_off_mid_run_refuses_at_the_step_and_then_up_front() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let os = Os::with(&[(RECORDED, 111)]);
+    use_os(&wf, &os);
+    gate(&wf, Machine::new(calm()), flows());
+    recorded(&wf, "proj", "run-gone", RECORDED);
+    let ask = json!({"flow_id": CHECK_FLOW, "project_id": "proj", "trigger": "person-request",
+                     "wait": false});
+    let started = wf.shared_flow_run(ask.clone(), "local:test").unwrap();
+    let id = started["workflow_id"].as_str().unwrap().to_owned();
+    let mut off = flows();
+    off.turned_off.insert(STOP_FLOW.to_owned());
+    wf.set_shared_flows(off);
+    let run = common::drive_to_end(&wf, &id);
+    assert_eq!(run["outputs"]["leftovers"]["outcome"], "unavailable");
+    assert_eq!(run["outputs"]["leftovers"]["reason"], "flow_turned_off");
+    assert!(h.events_of(STOPPED_EVENT).is_empty());
+    assert_eq!(os.seen(RECORDED), Seen::Alive(111));
+    let refused = wf.shared_flow_run(ask, "local:test").unwrap();
+    assert_eq!(
+        refused,
+        json!({"flow_id": CHECK_FLOW, "skipped": true, "reason": "flow_turned_off",
+               "turned_off": STOP_FLOW,
+               "why": format!("it needs {STOP_FLOW}, which is turned off in the flow store"),
+               "workflow_id": null})
+    );
+    assert_eq!(h.events_of(CHECKED_EVENT).len(), 1);
+}
+
 #[test]
 fn a_status_or_chat_request_only_reports_leftovers() {
     let h = Harness::new();

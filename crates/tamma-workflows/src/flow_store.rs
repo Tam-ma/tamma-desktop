@@ -138,6 +138,9 @@ struct Listed {
 struct Entry {
     active: FlowVersion,
     versions: BTreeMap<FlowVersion, Listed>,
+    /// The store's on/off switch for the whole flow (`enabled`, not per version). Off, no new
+    /// run starts; its version is still chosen and kept, so runs already going finish.
+    enabled: bool,
 }
 
 /// One published prompt as the index lists it (`prompts["<role>/<action>"]`).
@@ -511,7 +514,12 @@ impl FlowStore {
         out.prompts.seq = Some(index.seq);
         for (id, entry) in &index.flows {
             match entry {
-                Some(entry) => self.choose_one(id, entry, &mut out),
+                Some(entry) => {
+                    if !entry.enabled {
+                        out.loaded.turned_off.insert(id.clone());
+                    }
+                    self.choose_one(id, entry, &mut out);
+                }
                 None => out.loaded.broken.push(Broken {
                     id: id.clone(),
                     version: None,
@@ -894,9 +902,18 @@ fn entry(id: &str, e: &Value) -> Option<Entry> {
         );
     }
     let active = version(e["active"].as_str()?)?;
-    versions
-        .contains_key(&active)
-        .then_some(Entry { active, versions })
+    // A JSON boolean; one not written counts as on. Anything else is not the contract's, and
+    // never turns a flow on.
+    let enabled = match e.get("enabled") {
+        None => true,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return None,
+    };
+    versions.contains_key(&active).then_some(Entry {
+        active,
+        versions,
+        enabled,
+    })
 }
 
 /// One prompt's entry in the signed index (`prompts["<role>/<action>"]`), or `None` if malformed.

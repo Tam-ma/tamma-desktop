@@ -1031,3 +1031,85 @@ fn malformed_min_desktop_is_skipped_and_falls_back_to_active() {
         chosen.skipped
     );
 }
+
+/// `enabled`, the store's switch for a whole flow: `false` turns it off, `true` or none written
+/// is on, and anything else makes the entry unusable. Off is not broken: its version is still
+/// downloaded and loaded, a start runs nothing and says so, and the list shows why. Keys this
+/// app does not know yet are not read.
+#[test]
+fn a_flow_the_store_turns_off_is_kept_and_listed_but_never_started() {
+    const THREE: &str = "sample.three";
+    const FOUR: &str = "sample.four";
+    let root = tempfile::tempdir().unwrap();
+    let h = Harness::new();
+    let wf = h.open();
+    let folder = h.base.join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    wf.set_registered_project_folder(std::sync::Arc::new(move |_| Ok(Some(folder.clone()))));
+    let start = |id: &str| {
+        let ask = json!({"flow_id": id, "project_id": "proj", "trigger": "person-request"});
+        wf.shared_flow_run(ask, "local:test").unwrap()
+    };
+    let mut p = Publisher::with(&[
+        (ONE, "1.0.0"),
+        (TWO, "1.0.0"),
+        (THREE, "1.0.0"),
+        (FOUR, "1.0.0"),
+    ]);
+    p.payload["flows"][ONE]["enabled"] = json!(false);
+    p.payload["flows"][TWO]["enabled"] = json!(true);
+    p.payload["flows"][TWO]["added_later"] = json!({"any": "thing"});
+    p.payload["flows"][FOUR]["enabled"] = json!("false");
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    assert_eq!(
+        versions(&chosen),
+        ["sample.one@1.0.0", "sample.three@1.0.0", "sample.two@1.0.0"]
+    );
+    assert_eq!(chosen.loaded.turned_off, BTreeSet::from([ONE.to_owned()]));
+    assert!(chosen.loaded.broken(ONE).is_none());
+    assert_eq!(
+        chosen.loaded.broken(FOUR).unwrap().reason,
+        "its entry in the flow index is not usable"
+    );
+    wf.set_shared_flows(chosen.loaded);
+    assert_eq!(
+        start(ONE),
+        json!({"flow_id": ONE, "skipped": true, "reason": "flow_turned_off", "turned_off": ONE,
+               "why": "turned off in the flow store", "workflow_id": null})
+    );
+    for id in [TWO, THREE] {
+        let started = start(id);
+        assert_eq!(started["skipped"], false, "{id}: {started}");
+    }
+    let list = wf.workflow_list(json!({})).unwrap();
+    let listed: Vec<&str> = list["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    assert!(
+        !listed.contains(&ONE) && listed.contains(&TWO) && listed.contains(&THREE),
+        "{listed:?}"
+    );
+    assert_eq!(
+        list["unavailable"],
+        json!([
+            {"id": FOUR, "version": null, "reason": "flow_disabled",
+             "text": "its entry in the flow index is not usable"},
+            {"id": ONE, "version": "1.0.0", "reason": "flow_turned_off",
+             "text": "turned off in the flow store"},
+        ])
+    );
+    // Turned on again, the next start runs it.
+    p.payload["flows"][ONE]["enabled"] = json!(true);
+    let p = p.seq(6);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    assert!(chosen.loaded.turned_off.is_empty());
+    wf.set_shared_flows(chosen.loaded);
+    let started = start(ONE);
+    assert_eq!(started["skipped"], false, "{started}");
+}

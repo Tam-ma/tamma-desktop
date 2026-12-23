@@ -2267,6 +2267,7 @@ export const en = {
   "repos.scanNotFetched": "The repository search isn't downloaded yet. Tamma keeps trying while this computer is online. You can also add repositories by path.",
   "repos.scanDownloading": "The repository search is still downloading. Try again in a few minutes, or add repositories by path.",
   "repos.scanDisabled": "Searching for repositories is off: its definition on this computer could not be used. Add them by path.",
+  "repos.scanTurnedOff": "Searching for repositories is turned off in the flow store. Add them by path.",
   "repos.waiting": "The search is waiting for your answer in Needs you.",
   "repos.running": "A search is already running. Its result shows here when it ends.",
   "repos.remove": "Remove",

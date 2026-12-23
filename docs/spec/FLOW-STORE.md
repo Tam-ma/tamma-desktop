@@ -70,6 +70,30 @@ started with it.
 | More than eight signatures | Only the first eight are looked at |
 | The ETag cannot be saved | The index is taken; the next check asks without one |
 | One flow's entry in the index is not usable | That flow is off |
+| An entry's `enabled` is there and is not a JSON boolean | The entry is not usable |
+
+## Turned off in the store
+
+Each flow's entry carries `enabled`, a JSON boolean for the whole flow (not per version). The
+store always writes it; an entry without one counts as on. Other keys an entry gains later are
+not read. (Lite packs list `workflows.<id>.enabled`; the Desktop index has no `workflows`.)
+
+A flow that is `false` is turned off. That is not broken: its version is still chosen,
+downloaded and kept, so:
+
+- No new run of it starts. `workflow.shared.run` answers `skipped: true`, `reason:
+  "flow_turned_off"`, `turned_off` naming the flow, and `why` (`turned off in the flow store`).
+- A start is refused the same way, before any step runs, when any flow in its `requires.flows`
+  tree is off, at any depth; `turned_off` names that flow. The walk follows each flow once (flows
+  that start each other end it) and goes at most 3 levels down, the depth a run may start child
+  runs to; a deeper tree answers `reason: "flow_too_deep"`.
+- Runs already going finish on the version they started with, and resume after a restart.
+- A step that starts a flow turned off after its run started (`load.leftovers`) refuses with
+  `reason: "flow_turned_off"`, as one whose definition did not load refuses with
+  `flow_disabled`.
+- `workflow.list` lists it under `unavailable` with `reason` (`flow_turned_off`, `flow_too_deep`,
+  or `flow_disabled` for a broken one) and a plain `text`, never under `definitions`.
+- Turned on again, the next start runs it.
 
 ## Which version runs
 
@@ -96,6 +120,8 @@ A run keeps its steps, and the version and sha256 it started with. A version tha
 | `flows_not_fetched` | No usable index on this computer |
 | `flow_downloading` | The version to run is not here yet |
 | `flow_unavailable` | The store has no such flow |
+| `flow_turned_off` | The store turned it, or a flow it starts, off ([above](#turned-off-in-the-store)) |
+| `flow_too_deep` | The flows it starts nest more than 3 levels down |
 
 A failed check goes to the log only. With no flow to run at all, the Orchestrator also says why,
 in the chat the person last used. Each message is said once, also across restarts, until a check

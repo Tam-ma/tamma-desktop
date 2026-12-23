@@ -449,16 +449,30 @@ async fn a_flow_that_is_off_is_logged_once() {
     let chosen = flows.with_store(|s| s.choose()).await;
     // What is logged is what this gives; the log itself is not read, as tests in other threads
     // can switch a log line off.
-    let count = |flows: &Flows| {
-        let (skipped, off) = flows.not_logged(&chosen);
-        (skipped.len(), off.len())
+    let count = |flows: &Flows, chosen: &Chosen| {
+        let (skipped, off, turned_off) = flows.not_logged(chosen);
+        (skipped.len(), off.len(), turned_off.len())
     };
-    assert_eq!(count(&flows), (1, 1));
-    assert_eq!(count(&flows), (0, 0));
+    assert_eq!(count(&flows, &chosen), (1, 1, 0));
+    assert_eq!(count(&flows, &chosen), (0, 0, 0));
+    // A flow the store turned off is logged once too, apart from one that is broken.
+    let mut turned_off = Chosen::default();
+    turned_off.loaded.turned_off.insert(ONE.to_owned());
+    assert_eq!(count(&flows, &turned_off), (0, 0, 1));
+    assert_eq!(count(&flows, &turned_off), (0, 0, 0));
     // A check logs them: after it there is nothing left to log.
     let flows = open().await.unwrap();
     assert!(flows.check().await);
-    assert_eq!(count(&flows), (0, 0));
+    assert_eq!(count(&flows, &chosen), (0, 0, 0));
+}
+
+/// A start follows `requires.flows` as deep as a run may start child runs, and no deeper.
+#[test]
+fn the_flow_depth_a_start_checks_is_the_child_run_depth() {
+    assert_eq!(
+        tamma_workflows::shared_flows::MAX_FLOW_DEPTH,
+        usize::from(tamma_brain_client::protocol::limits::MAX_WORKFLOW_DEPTH)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
