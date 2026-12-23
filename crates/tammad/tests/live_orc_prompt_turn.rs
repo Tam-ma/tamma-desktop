@@ -23,10 +23,11 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::Instant;
 
 use serde_json::{json, Value};
+use tamma_core::process::Cmd;
 use tamma_core::{StateRoot, UserSessionAuth};
 use tammad::Client;
 
@@ -59,7 +60,7 @@ impl Env {
             })?,
             label: var("TAMMA_E2E_LABEL").unwrap_or_else(|| "run".into()),
         };
-        let status = Command::new("claude")
+        let status = Cmd::new("claude")
             .args(["auth", "status"])
             .env("CLAUDE_CONFIG_DIR", &env.account)
             .output()
@@ -248,7 +249,7 @@ impl Daemon {
         StateRoot::open(home).unwrap();
         tamma_workflows::tutorial::testing::seed_finished(&home.join("workflows")).unwrap();
         let log = std::fs::File::create(home.with_extension("daemon.log")).unwrap();
-        let mut child = Command::new(tammad)
+        let mut child = Cmd::new(tammad)
             .args(["run", "--user-session-stdin", "--home"])
             .arg(home)
             .env_remove("TAMMA_HOME")
@@ -291,7 +292,7 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = Command::new(&self.tammad)
+        let _ = Cmd::new(&self.tammad)
             .args(["stop", "--home"])
             .arg(&self.home)
             .status();
@@ -330,7 +331,7 @@ async fn all_events(c: &mut Client) -> Vec<Value> {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = Cmd::new("git")
         .current_dir(dir)
         .args([
             "-c",
