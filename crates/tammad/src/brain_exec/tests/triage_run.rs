@@ -197,6 +197,7 @@ async fn world_built(
     std::fs::create_dir_all(&checkout).unwrap();
     std::fs::create_dir_all(&worktree).unwrap();
     std::fs::write(checkout.join("README.md"), "person's file\n").unwrap();
+    let brain_dir = dir.path().join("brain");
     World {
         _dir: dir,
         workflows_db,
@@ -206,7 +207,7 @@ async fn world_built(
         issues,
         mock,
         svc,
-        brain_dir: dir.path().join("brain"),
+        brain_dir,
         checkout: tamma_core::paths::canonicalize(checkout).unwrap(),
         worktree: tamma_core::paths::canonicalize(worktree).unwrap(),
         pids,
