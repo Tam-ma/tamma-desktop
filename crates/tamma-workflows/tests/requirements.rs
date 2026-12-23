@@ -8095,9 +8095,9 @@ fn orc_chat_rows(h: &Harness) -> Vec<(String, String)> {
         )
         .unwrap();
     let rows = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .unwrap()
-        .map(Result::unwrap)
+        .map(|row| row.unwrap())
         .collect();
     rows
 }
