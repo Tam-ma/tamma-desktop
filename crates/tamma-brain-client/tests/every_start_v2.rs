@@ -244,6 +244,7 @@ fn approval() -> AwaitHumanDirective {
         question_fill: None,
         questions_from: None,
         reads_stages: Vec::new(),
+        answer_stays_local: None,
     }
 }
 
