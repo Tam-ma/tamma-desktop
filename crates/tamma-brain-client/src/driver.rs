@@ -1041,6 +1041,10 @@ pub struct PendingHuman {
     /// `orchestrator`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub requires_user_answer: bool,
+    /// Tamma AI refused an automatic answer to this wait (`400 approval_requires_user`): it is
+    /// the person's for good, and no automatic answer is taken again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub person_only: bool,
     /// Optional local binding key from `AwaitHumanDirective.binds` (e.g. `"plan"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binds: Option<String>,
@@ -1116,6 +1120,7 @@ impl PendingHuman {
                 .filter(|k| is_delivery_action(k) || is_wire_id(k)),
             expires_at_ms: d.expires_at_ms,
             requires_user_answer: no_timeout,
+            person_only: false,
             binds: d
                 .binds
                 .as_ref()
@@ -1134,8 +1139,11 @@ impl PendingHuman {
     /// wait's options, and either marked `orchestrator` or the `decline` option of an
     /// approval that has a deadline (names compared exactly, as the cell names them). Any
     /// other automatic answer needs a person instead, so a wait with no deadline takes only
-    /// marked options.
+    /// marked options. A wait the cell kept for the person ([`Self::person_only`]) takes none.
     pub fn takes_auto(&self, choice: &str) -> bool {
+        if self.person_only {
+            return false;
+        }
         let Some(option) = self.options.iter().find(|o| o.id == choice) else {
             return false;
         };
@@ -2978,6 +2986,8 @@ impl RemoteRunDriver {
             plan_truncated: pending.plan_truncated,
             plan_invalid: pending.plan_invalid,
         };
+        let mut person_only = pending.clone();
+        person_only.person_only = true;
         let mut rx = self.waits.register(pending);
         let _guard = WaitGuard {
             waits: &self.waits,
@@ -3023,7 +3033,26 @@ impl RemoteRunDriver {
                         HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
                     ) && answer.answered_by == AnsweredBy::User
                         && answer.choice == "approve";
+                    let automatic = answer.answered_by != AnsweredBy::User;
                     let res = self.send_answer(run_id, run_token, answer).await;
+                    // The cell kept the wait for the person: it is theirs from now on, with no
+                    // second automatic try. The answerer hears why; the person just sees the
+                    // card again.
+                    if automatic
+                        && res
+                            .as_ref()
+                            .is_err_and(BrainClientError::is_approval_requires_user)
+                    {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            wait_id = %wait_id,
+                            code = crate::error::APPROVAL_REQUIRES_USER,
+                            "Tamma AI kept this wait for the person"
+                        );
+                        rx = self.waits.register(person_only.clone());
+                        let _ = delivered.send(res.map(|_| ()));
+                        continue;
+                    }
                     if res.is_ok() && record_approval {
                         self.exec.on_wait_approved(run_id, &wait_binding);
                     }

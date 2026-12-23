@@ -175,11 +175,17 @@ struct State {
     playbook_waits: HashMap<String, Vec<(String, AwaitHumanDirective)>>,
     /// Approvals come from flow versions without routes (see [`MockBrain::unrouted_flows`]).
     unrouted_flows: bool,
+    /// Every scripted wait takes an automatic answer only for a marked option (see
+    /// [`MockBrain::marks_only_cell`]).
+    marks_only: bool,
     routes: HashMap<String, PlaybookRoutes>,
     v1_only: bool,
     gh: GhMock,
     /// `desktop-requirements` runs (see [`requirements_next`]).
     req_runs: HashMap<String, ReqRun>,
+    /// An engine-20 cell for `desktop-requirements` (see [`MockBrain::marked_answers_cell`]);
+    /// `None` is an older cell, which sends no marks and takes every answer.
+    marked_cell: Option<MarkedCell>,
     /// `run_context` of every v2 start, by run id.
     run_contexts: HashMap<String, Value>,
     /// The policy behind `desktop-debug` and `desktop-coding` (see [`DevPolicy`]).
@@ -398,6 +404,14 @@ impl MockBrain {
                     .map(|(after, w)| (after.to_owned(), w))
                     .collect(),
             );
+    }
+
+    /// A cell stricter than the client's own rules: every scripted wait takes an automatic
+    /// answer only for an option it marked `orchestrator: true`, as an engine-20 cell does for
+    /// a client that declared `marked_answers`, and refuses any other with
+    /// `400 approval_requires_user`.
+    pub fn marks_only_cell(&self) {
+        self.state.lock().expect("mock state").marks_only = true;
     }
 
     /// Approvals from now on come from flow versions without routes, in runs the client
@@ -2194,7 +2208,7 @@ fn note_wait(st: &mut State, out: &(u16, Value)) {
         w.kind,
         HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
     );
-    let rule = if w.options.iter().any(|o| o.orchestrator) {
+    let rule = if st.marks_only || w.options.iter().any(|o| o.orchestrator) {
         AnswerRule::Orchestrator
     } else if approval && st.unrouted_flows {
         AnswerRule::Unrouted
@@ -2528,6 +2542,11 @@ struct ReqRun {
     document: Option<Value>,
     /// `assess` reported a bug whose cause is unknown: `complete` names `desktop-debug`.
     cause_unknown: bool,
+    /// The run started on an engine-20 cell and declared `marked_answers`: its waits mark
+    /// options, and an automatic answer to any other is `400 approval_requires_user`.
+    marked: bool,
+    /// The options the open wait marked `orchestrator: true`.
+    wait_marks: Vec<String>,
     finished: bool,
     /// The run's terminal decision once it ended. A later cancel answers with it.
     ended: Option<Value>,
@@ -2535,6 +2554,52 @@ struct ReqRun {
     spent: Vec<String>,
     started_at_ms: u64,
     updated_at_ms: u64,
+}
+
+/// The marks an engine-20 cell puts on the waits of `desktop-requirements` runs, wait by wait.
+#[derive(Debug, Default)]
+struct MarkedCell {
+    /// The marked option ids of the next waits, in order.
+    marks: VecDeque<Vec<String>>,
+    /// The marks of the last wait, for every wait after the list ran out.
+    last: Vec<String>,
+}
+
+impl MarkedCell {
+    fn next(&mut self) -> Vec<String> {
+        if let Some(m) = self.marks.pop_front() {
+            self.last.clone_from(&m);
+            return m;
+        }
+        self.last.clone()
+    }
+}
+
+impl MockBrain {
+    /// Makes this an engine-20 cell (tamma #867) for `desktop-requirements`: a run whose start
+    /// declares `marked_answers` gets `orchestrator: true` on the options its waits mark, the
+    /// `n`th wait sent (over all runs) marking `marks[n]` (the last entry for every wait
+    /// after), and any answer but the person's to an option the open wait did not mark is
+    /// `400 approval_requires_user`, the wait staying open. Without this call the mock is an
+    /// older cell: no marks, and every answer is taken.
+    pub fn marked_answers_cell(&self, marks: &[&[&str]]) {
+        let marks = marks
+            .iter()
+            .map(|m| m.iter().map(|id| (*id).to_owned()).collect())
+            .collect();
+        self.state.lock().expect("mock state").marked_cell = Some(MarkedCell {
+            marks,
+            last: Vec::new(),
+        });
+    }
+}
+
+/// The marks the next wait of `r` carries: none unless the run is on an engine-20 cell.
+fn next_marks(cell: Option<&mut MarkedCell>, r: &ReqRun) -> Vec<String> {
+    match cell {
+        Some(cell) if r.marked => cell.next(),
+        _ => Vec::new(),
+    }
 }
 
 fn req_run_of(st: &State, body: &Value) -> Option<String> {
@@ -2594,8 +2659,25 @@ fn req_wait_shape(stage: &str) -> (&'static str, &'static str, Value) {
     }
 }
 
-fn req_wait(r: &mut ReqRun, run_id: &str, stage: &str, questions: Vec<Value>) -> (u16, Value) {
-    let (kind, question, options) = req_wait_shape(stage);
+fn req_wait(
+    r: &mut ReqRun,
+    run_id: &str,
+    stage: &str,
+    questions: Vec<Value>,
+    marks: Vec<String>,
+) -> (u16, Value) {
+    let (kind, question, mut options) = req_wait_shape(stage);
+    if let Some(options) = options.as_array_mut() {
+        for o in options {
+            if o["id"]
+                .as_str()
+                .is_some_and(|id| marks.iter().any(|m| m == id))
+            {
+                o["orchestrator"] = json!(true);
+            }
+        }
+    }
+    r.wait_marks = marks;
     let wait_id = format!("{run_id}-w{}", r.step_seq + 1);
     r.stage = stage.to_owned();
     r.waiting = Some((wait_id.clone(), stage.to_owned(), questions.clone()));
@@ -2649,9 +2731,13 @@ fn requirements_start(ctx: &Ctx, st: &mut State, body: &Value, v2: bool) -> (u16
     }
     st.next_run += 1;
     let run_id = format!("run-{}", st.next_run);
+    let declares_marks = body["capabilities"]
+        .as_array()
+        .is_some_and(|c| c.iter().any(|v| v == "marked_answers"));
     let mut r = ReqRun {
         client_request_id: client_request_id.to_owned(),
         context: body["run_context"].clone(),
+        marked: st.marked_cell.is_some() && declares_marks,
         stage: "assess".into(),
         step_seq: 1,
         started_at_ms: now_ms(),
@@ -2741,7 +2827,8 @@ fn requirements_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                     .get_or_insert_with(|| "no_new_questions".into());
                 return req_execute(ctx, r, &run_id, "write");
             }
-            req_wait(r, &run_id, "ask", questions)
+            let marks = next_marks(st.marked_cell.as_mut(), r);
+            req_wait(r, &run_id, "ask", questions, marks)
         }
         "incorporate" => {
             r.new_questions = rq.new_questions == Some(true);
@@ -2752,7 +2839,8 @@ fn requirements_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 return err(400, ErrorCode::BadRequest, "write reports the document");
             };
             r.document = Some(json!(doc));
-            req_wait(r, &run_id, "approve", Vec::new())
+            let marks = next_marks(st.marked_cell.as_mut(), r);
+            req_wait(r, &run_id, "approve", Vec::new(), marks)
         }
         _ => err(409, ErrorCode::StaleStep, "stage"),
     }
@@ -2776,6 +2864,17 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
         return err(409, ErrorCode::StaleStep, "stale wait");
     }
     let choice = req.choice.unwrap_or_default();
+    // The engine-20 rule: only a marked option takes an answer that is not the person's.
+    if r.marked
+        && req.answered_by != Some(crate::protocol::AnsweredBy::User)
+        && !r.wait_marks.iter().any(|m| *m == choice)
+    {
+        return err(
+            400,
+            ErrorCode::BadRequest,
+            "bad request: approval_requires_user",
+        );
+    }
     r.waiting = None;
     match (stage.as_str(), choice.as_str()) {
         ("ask", "answer") => req_execute(ctx, r, &run_id, "incorporate"),

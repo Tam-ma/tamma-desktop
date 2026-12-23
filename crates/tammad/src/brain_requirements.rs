@@ -255,6 +255,7 @@ pub(crate) fn wait(a: &AwaitHumanDirective) -> ReqWait {
         action_key: a.action_key.clone(),
         assumed: a.assumed == Some(true),
         assumption_reason: a.assumption_reason.clone(),
+        person_only: false,
         expires_at_ms: (a.expires_at_ms > 0)
             .then(|| i64::try_from(a.expires_at_ms).ok())
             .flatten(),
@@ -277,6 +278,7 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
         action_key: a.action_key.clone(),
         assumed: a.assumed == Some(true),
         assumption_reason: a.assumption_reason.clone(),
+        person_only: false,
         expires_at_ms: a
             .expires_at_ms
             .filter(|v| *v > 0)

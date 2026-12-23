@@ -1310,6 +1310,14 @@ impl Workflows {
                         }
                     }
                 }
+                // Tamma AI kept the wait for the person: it goes back to them, never sent again.
+                Err(e)
+                    if row.phase == phase::RESPOND
+                        && e.stable_code() == Some(crate::inputs::APPROVAL_REQUIRES_USER) =>
+                {
+                    self.requirements_answer_refused(&row)?;
+                    return Ok(row.status);
+                }
                 Err(e) if e.stable_code() == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE) => {
                     self.requirements_apply(
                         run_id,
@@ -1346,6 +1354,59 @@ impl Workflows {
                 }
             }
         }
+    }
+
+    /// Tamma AI refused the answer this run sent for the person (`400 approval_requires_user`)
+    /// and keeps its wait open. The wait is the person's for good
+    /// ([`super::ReqWait::person_only`], kept in the store): the run waits for them again and
+    /// their card shows, with no word of the refusal. The refusal goes only to the log and the
+    /// run's events, as the wait's id and a stable code.
+    fn requirements_answer_refused(&self, row: &RequirementsRunRow) -> Result<()> {
+        let now = self.now();
+        let now_ms = self.now_ms();
+        let sent = row.wait.as_ref().map(|w| w.wait_id.clone());
+        let kept = self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            let open = r.status == status::ACTIVE
+                && r.phase == phase::RESPOND
+                && r.wait.as_ref().map(|w| &w.wait_id) == sent.as_ref();
+            let Some(wait) = r.wait.as_mut().filter(|_| open) else {
+                return Ok(None);
+            };
+            wait.person_only = true;
+            let wait_id = wait.wait_id.clone();
+            r.phase = phase::HUMAN.into();
+            r.waiting_for = "human".into();
+            r.pending_choice = None;
+            r.choice_at_ms = None;
+            r.choice_command_id = None;
+            r.answered_by = None;
+            r.answered_on_device_id = None;
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)?;
+            event(
+                tx,
+                "REQUIREMENTS.RUN.ANSWER_REFUSED",
+                &r,
+                json!({"waitId": wait_id, "code": crate::inputs::APPROVAL_REQUIRES_USER}),
+            )?;
+            let note = if r.stage == APPROVE {
+                "The requirements have been written. Approve them or ask for a change."
+            } else {
+                "Tamma has a question before planning."
+            };
+            release_held(tx, &r.run_id, &wait_id, note, &now)?;
+            Ok(Some(wait_id))
+        })?;
+        if let Some(wait_id) = kept {
+            tracing::warn!(
+                run_id = %row.run_id,
+                wait_id = %wait_id,
+                code = crate::inputs::APPROVAL_REQUIRES_USER,
+                "Tamma AI kept this wait for the person"
+            );
+        }
+        Ok(())
     }
 
     /// Counts a step's outcome in the run's trouble with it ([`store::StageTrouble`], kept
@@ -1975,6 +2036,8 @@ impl Workflows {
                 }
                 ReqDecision::Await(mut w) => {
                     let fresh = row.wait.as_ref().map(|x| x.wait_id.as_str()) != Some(w.wait_id.as_str());
+                    // The same wait again: one Tamma AI kept for the person stays theirs.
+                    w.person_only |= !fresh && row.wait.as_ref().is_some_and(|x| x.person_only);
                     if fresh && w.stage_id == ASK {
                         row.round += 1;
                     }

@@ -28,6 +28,8 @@ const REQUEST: &str = "ZEBRA-REQUEST: export invoices from src/billing/export_se
 #[derive(Debug, Default)]
 struct Model {
     prompts: std::sync::Mutex<Vec<(String, String)>>,
+    /// The document states an assumption that changes existing behaviour.
+    assumes: bool,
 }
 
 impl Model {
@@ -59,7 +61,8 @@ impl RequirementsModel for Model {
                 "remainingAmbiguities": [], "resolved": true}),
             _ => json!({"issueId": "x", "criteria": [
                 {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC admins can export.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
-                "summary": "KIWI-DOC export.", "outOfScope": [], "assumptions": []}),
+                "summary": "KIWI-DOC export.", "outOfScope": [],
+                "assumptions": if self.assumes { json!(["Exports now get a header row they never had."]) } else { json!([]) }}),
         }
         .to_string())
     }
@@ -612,4 +615,294 @@ async fn restart_above_threshold_keeps_active_action_key_and_auto_approves_with_
     );
     assert_private(&mock);
     d.shutdown().await;
+}
+
+// ── Who may answer a wait (`marked_answers`, tamma #867) ──────────────────────────────────
+
+/// `(choice, answered_by)` of every answer the server received, in order.
+fn answers_sent(mock: &MockBrain) -> Vec<(String, String)> {
+    mock.requests()
+        .into_iter()
+        .filter(|(p, _)| p == "/v1/workflows/respond")
+        .map(|(_, b)| {
+            (
+                b["choice"].as_str().unwrap_or_default().to_owned(),
+                b["answered_by"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn pair(choice: &str, by: &str) -> (String, String) {
+    (choice.to_owned(), by.to_owned())
+}
+
+async fn events_of(c: &mut Client) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut after = json!("0");
+    loop {
+        let page = c
+            .call("events.replay", json!({"after_seq": after, "limit": 128}))
+            .await
+            .unwrap();
+        out.extend(page["events"].as_array().cloned().unwrap_or_default());
+        if page["has_more"] != true {
+            break;
+        }
+        after = page["next_after_seq"].clone();
+    }
+    out
+}
+
+/// Signed in at dial 75, where the dial approves the requirements on the person's behalf.
+async fn at_dial_75(home: &Home, mock: &MockBrain, model: &Arc<Model>) -> (RunningDaemon, Client) {
+    let chat = ScriptedChat::new();
+    let d = daemon(home, mock, &chat, model).await;
+    let mut c = client(&d).await;
+    sign_in(&mut c, home).await;
+    c.call("governance.dial.set", json!({"value": 75}))
+        .await
+        .unwrap();
+    (d, c)
+}
+
+async fn completed(c: &mut Client) -> Value {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(r) = runs(c).await.into_iter().next() {
+                if r["status"] == "completed" {
+                    return r;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// Waits until the server has refused `n` answers in all.
+async fn refused(mock: &MockBrain, n: usize) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while mock
+            .seen()
+            .iter()
+            .filter(|s| s.path == "/v1/workflows/respond" && s.status == 400)
+            .count()
+            < n
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the server refused the automatic answer");
+}
+
+/// An older cell sends no marks and takes the dial's approval as 0.1.70 did; the
+/// Orchestrator's answer goes as `auto`, the person's as `user`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_cell_takes_the_dial_s_approval_sent_as_auto() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let home = Home::new();
+    home.seed_finished_tutorial();
+    let model = Arc::new(Model::default());
+    let (d, mut c) = at_dial_75(&home, &mock, &model).await;
+    let _work = start_issue_work(&mut c).await;
+    let asked = waiting_at(&mut c, "ask").await;
+    answer(&mut c, &asked).await;
+    completed(&mut c).await;
+    assert_eq!(
+        answers_sent(&mock),
+        vec![pair("answer", "user"), pair("approve", "auto")]
+    );
+    d.shutdown().await;
+}
+
+/// An engine-20 cell that marks nothing refuses the dial's approval: the run goes on waiting,
+/// the person sees the approval card with no word of the refusal, and their answer finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unmarked_approval_refused_by_the_cell_goes_back_to_the_person() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    mock.marked_answers_cell(&[&[]]);
+    let home = Home::new();
+    home.seed_finished_tutorial();
+    let model = Arc::new(Model::default());
+    let (d, mut c) = at_dial_75(&home, &mock, &model).await;
+    let _work = start_issue_work(&mut c).await;
+    let asked = waiting_at(&mut c, "ask").await;
+    answer(&mut c, &asked).await;
+    refused(&mock, 1).await;
+
+    let run = waiting_at(&mut c, "approve").await;
+    assert_eq!(run["status"], "active");
+    assert_eq!(run["waiting_for"], "human");
+    assert_eq!(run["wait"]["person_only"], true);
+    assert_eq!(
+        answers_sent(&mock),
+        vec![pair("answer", "user"), pair("approve", "auto")]
+    );
+
+    // The refusal is in the run's events as the wait's id and a stable code, and nowhere else.
+    let events = events_of(&mut c).await;
+    let refusals: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "REQUIREMENTS.RUN.ANSWER_REFUSED")
+        .collect();
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0]["payload"]["waitId"], run["wait"]["wait_id"]);
+    assert_eq!(
+        refusals[0]["payload"]["code"],
+        "TAMMA_AI.APPROVAL_REQUIRES_USER"
+    );
+    let reopened = events
+        .iter()
+        .filter(|e| {
+            e["type"] == "REQUIREMENTS.RUN.WAITING"
+                && e["payload"]["waitId"] == run["wait"]["wait_id"]
+        })
+        .count();
+    assert_eq!(reopened, 2, "the approval card did not show again");
+    let notes: Vec<String> = events
+        .iter()
+        .filter(|e| e["type"] == "ORC.MESSAGE.APPENDED")
+        .map(|e| {
+            e["payload"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+        })
+        .collect();
+    for (i, word) in ["refus", "requires_user", "could not take"]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            !notes.iter().any(|n| n.contains(word)),
+            "a chat note speaks of the refusal (word #{i})"
+        );
+    }
+
+    c.call(
+        "requirements.respond",
+        json!({"run_id": run["run_id"], "wait_id": run["wait"]["wait_id"], "choice": "approve"}),
+    )
+    .await
+    .unwrap();
+    completed(&mut c).await;
+    assert_eq!(
+        answers_sent(&mock),
+        vec![
+            pair("answer", "user"),
+            pair("approve", "auto"),
+            pair("approve", "user")
+        ]
+    );
+    assert_private(&mock);
+    d.shutdown().await;
+}
+
+/// After the refusal, a restart picks the run up from the server and never sends the
+/// automatic answer again: the wait stays the person's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_after_the_refusal_never_sends_the_automatic_answer_again() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    mock.marked_answers_cell(&[&[]]);
+    let home = Home::new();
+    home.seed_finished_tutorial();
+    let model = Arc::new(Model::default());
+    let chat = ScriptedChat::new();
+    let d = daemon(&home, &mock, &chat, &model).await;
+    let mut c = client(&d).await;
+    sign_in(&mut c, &home).await;
+    c.call("governance.dial.set", json!({"value": 75}))
+        .await
+        .unwrap();
+    let _work = start_issue_work(&mut c).await;
+    let asked = waiting_at(&mut c, "ask").await;
+    answer(&mut c, &asked).await;
+    refused(&mock, 1).await;
+    waiting_at(&mut c, "approve").await;
+
+    let (d, mut c) = restart(d, &home, &mock, &chat, &model, true).await;
+    let run = waiting_at(&mut c, "approve").await;
+    assert_eq!(run["wait"]["person_only"], true);
+    // Give the recovered run time to act; it must not answer for the person.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let run = waiting_at(&mut c, "approve").await;
+    assert_eq!(run["status"], "active");
+    assert_eq!(
+        answers_sent(&mock),
+        vec![pair("answer", "user"), pair("approve", "auto")]
+    );
+    d.shutdown().await;
+}
+
+/// An engine-20 cell that marks `approve` takes the dial's approval, sent as `auto`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_marked_approval_is_sent_as_auto_and_taken() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    mock.marked_answers_cell(&[&[], &["approve"]]);
+    let home = Home::new();
+    home.seed_finished_tutorial();
+    let model = Arc::new(Model::default());
+    let (d, mut c) = at_dial_75(&home, &mock, &model).await;
+    let _work = start_issue_work(&mut c).await;
+    let asked = waiting_at(&mut c, "ask").await;
+    answer(&mut c, &asked).await;
+    completed(&mut c).await;
+    assert_eq!(
+        answers_sent(&mock),
+        vec![pair("answer", "user"), pair("approve", "auto")]
+    );
+    assert!(
+        !mock
+            .seen()
+            .iter()
+            .any(|s| s.path == "/v1/workflows/respond" && s.status == 400),
+        "a marked answer was refused"
+    );
+    d.shutdown().await;
+}
+
+/// Floor (b) on both kinds of cell: requirements that state an assumption changing existing
+/// behaviour are approved only by the person, whatever the dial, even where the cell marked
+/// `approve` for the Orchestrator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_assumption_that_changes_behaviour_keeps_the_approval_for_the_person() {
+    for engine_20 in [false, true] {
+        let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+        if engine_20 {
+            mock.marked_answers_cell(&[&[], &["approve"]]);
+        }
+        let home = Home::new();
+        home.seed_finished_tutorial();
+        let model = Arc::new(Model {
+            assumes: true,
+            ..Model::default()
+        });
+        let (d, mut c) = at_dial_75(&home, &mock, &model).await;
+        let _work = start_issue_work(&mut c).await;
+        let asked = waiting_at(&mut c, "ask").await;
+        answer(&mut c, &asked).await;
+        let run = waiting_at(&mut c, "approve").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            answers_sent(&mock),
+            vec![pair("answer", "user")],
+            "engine 20: {engine_20}"
+        );
+        c.call(
+            "requirements.respond",
+            json!({"run_id": run["run_id"], "wait_id": run["wait"]["wait_id"], "choice": "approve"}),
+        )
+        .await
+        .unwrap();
+        completed(&mut c).await;
+        assert_eq!(
+            answers_sent(&mock),
+            vec![pair("answer", "user"), pair("approve", "user")],
+            "engine 20: {engine_20}"
+        );
+        d.shutdown().await;
+    }
 }

@@ -78,6 +78,8 @@ pub fn start_request(
             crate::protocol::CAPABILITY_FILE_ISSUE.to_owned(),
             crate::protocol::CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
             crate::protocol::CAPABILITY_READS_STAGES.to_owned(),
+            // Its waits mark the options Tamma may pick (`orchestrator: true`).
+            crate::protocol::CAPABILITY_MARKED_ANSWERS.to_owned(),
         ]),
         follow_up_of: None,
         client_facts: None,

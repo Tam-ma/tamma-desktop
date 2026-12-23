@@ -35,6 +35,9 @@ pub const INVALID_READS_STAGES: &str = "WORKFLOW.INPUT.INVALID_READS_STAGES";
 pub const WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
 /// Plain message shown when a requested workflow is held back (`WORKFLOW.NOT_AVAILABLE`).
 pub const WORKFLOW_NOT_AVAILABLE_MESSAGE: &str = "This flow is not available yet.";
+/// Stable code when Tamma AI refused an answer given on the person's behalf
+/// (`400 approval_requires_user`): the wait stays open there, and only the person may answer it.
+pub const APPROVAL_REQUIRES_USER: &str = "TAMMA_AI.APPROVAL_REQUIRES_USER";
 /// Stable code when a Brain cell or gateway refuses a start because this app needs updating.
 pub const CLIENT_UPDATE_REQUIRED: &str = "TAMMA_AI.CLIENT_UPDATE_REQUIRED";
 /// Stable code when the Brain gateway refuses a start with HTTP 426 (`PROTOCOL.UPDATE_REQUIRED`).

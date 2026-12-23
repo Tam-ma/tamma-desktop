@@ -13153,6 +13153,7 @@ fn file_issue_approval(step_seq: u32) -> tamma_workflows::devruns::DevDecision {
         action_key: None,
         assumed: false,
         assumption_reason: None,
+        person_only: false,
         expires_at_ms: None,
     })
 }
@@ -14394,6 +14395,7 @@ fn workflow_not_available_halts_devrun_without_retrying_on_resume() {
                             action_key: None,
                             assumed: false,
                             assumption_reason: None,
+                            person_only: false,
                             expires_at_ms: None,
                         },
                     ),

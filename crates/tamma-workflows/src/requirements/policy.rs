@@ -183,6 +183,7 @@ impl State {
                 action_key: w.action_key.clone(),
                 assumed: w.assumed,
                 assumption_reason: w.assumption_reason.clone(),
+                person_only: false,
                 expires_at_ms: Some(w.expires_at_ms),
             });
         }

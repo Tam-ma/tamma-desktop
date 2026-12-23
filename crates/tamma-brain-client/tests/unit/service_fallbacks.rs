@@ -146,6 +146,7 @@ fn run_pending_attaches_root_run_id_for_child_waits_and_omits_it_for_root_waits(
         action_key: None,
         expires_at_ms: 0,
         requires_user_answer: false,
+        person_only: false,
         binds: None,
         plan_stage_id: None,
         plan_body: None,

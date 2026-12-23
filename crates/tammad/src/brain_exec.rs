@@ -8886,6 +8886,7 @@ mod tests {
     mod full_cycle_tools;
     mod held_inherited_env;
     mod held_secret_write;
+    mod marked_answers;
     mod matrix_tool_resolution;
     mod out_of_time;
     mod plan_approval_binding;

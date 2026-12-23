@@ -2010,6 +2010,14 @@ impl Workflows {
                     return Ok(row.status);
                 }
                 Ok(advance) => self.devrun_apply(run_id, advance)?,
+                // Tamma AI kept the wait for the person: it goes back to them, never sent again.
+                Err(e)
+                    if row.phase == phase::RESPOND
+                        && e.stable_code() == Some(crate::inputs::APPROVAL_REQUIRES_USER) =>
+                {
+                    self.devrun_answer_refused(&row)?;
+                    return Ok(row.status);
+                }
                 Err(e) if e.stable_code() == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE) => {
                     self.devrun_apply(
                         run_id,
@@ -2046,6 +2054,61 @@ impl Workflows {
                 }
             }
         }
+    }
+
+    /// Tamma AI refused the answer this run sent for the person (`400 approval_requires_user`)
+    /// and keeps its wait open. The wait is the person's for good
+    /// ([`crate::requirements::ReqWait::person_only`], kept in the store): the run waits for
+    /// them again and their card shows, with no word of the refusal. The refusal goes only to
+    /// the log and the run's events, as the wait's id and a stable code.
+    fn devrun_answer_refused(&self, row: &DevRunRow) -> Result<()> {
+        let now = self.now();
+        let now_ms = self.now_ms();
+        let sent = row.wait.as_ref().map(|w| w.wait_id.clone());
+        let kept = self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            let open = r.status == status::ACTIVE
+                && r.phase == phase::RESPOND
+                && r.wait.as_ref().map(|w| &w.wait_id) == sent.as_ref();
+            let Some(wait) = r.wait.as_mut().filter(|_| open) else {
+                return Ok(None);
+            };
+            wait.person_only = true;
+            let wait_id = wait.wait_id.clone();
+            r.phase = phase::HUMAN.into();
+            r.waiting_for = "human".into();
+            r.pending_choice = None;
+            r.pending_answer = None;
+            r.choice_at_ms = None;
+            r.choice_command_id = None;
+            r.answered_by = None;
+            r.answered_on_device_id = None;
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)?;
+            devrun_event(
+                tx,
+                "DEVRUN.RUN.ANSWER_REFUSED",
+                &r,
+                json!({"waitId": wait_id, "code": crate::inputs::APPROVAL_REQUIRES_USER}),
+            )?;
+            self.devrun_release_held(
+                tx,
+                &r.run_id,
+                &wait_id,
+                "Tamma needs your answer to go on.",
+                &now,
+            )?;
+            Ok(Some(wait_id))
+        })?;
+        if let Some(wait_id) = kept {
+            tracing::warn!(
+                run_id = %row.run_id,
+                wait_id = %wait_id,
+                code = crate::inputs::APPROVAL_REQUIRES_USER,
+                "Tamma AI kept this wait for the person"
+            );
+        }
+        Ok(())
     }
 
     fn devrun_error(&self, row: &DevRunRow, e: &WorkflowError) -> Result<()> {
@@ -2110,9 +2173,11 @@ impl Workflows {
         let Some(wait) = row.wait.clone() else {
             return Ok(false);
         };
+        // A wait Tamma AI kept for the person is theirs: no hand-off answers it.
         if kind_of(row) != Kind::Coding
             || wait.reason_code.as_deref() != Some(coding::NEEDS_DEBUG)
             || row.pending_choice.is_some()
+            || wait.person_only
         {
             return Ok(false);
         }
@@ -5516,6 +5581,7 @@ impl Workflows {
                 action_key: None,
                 assumed: false,
                 assumption_reason: None,
+                person_only: false,
                 expires_at_ms: None,
             });
             r.updated_at_ms = now_ms;
@@ -5590,6 +5656,7 @@ impl Workflows {
                 action_key: None,
                 assumed: false,
                 assumption_reason: None,
+                person_only: false,
                 expires_at_ms: None,
             });
             r.updated_at_ms = now_ms;
@@ -8001,6 +8068,8 @@ impl Workflows {
                     }
                     data.facts.retry_after_ms = None;
                     let fresh = row.wait.as_ref().map(|x| x.wait_id.as_str()) != Some(w.wait_id.as_str());
+                    // The same wait again: one Tamma AI kept for the person stays theirs.
+                    w.person_only |= !fresh && row.wait.as_ref().is_some_and(|x| x.person_only);
                     for q in &mut w.questions {
                         if let Some(l) = data.facts.questions.iter().find(|l| l.id == q.id) {
                             q.text.clone_from(&l.text);
@@ -11795,6 +11864,7 @@ mod tests {
             action_key: None,
             assumed: false,
             assumption_reason: None,
+            person_only: false,
             expires_at_ms: None,
         }
     }
