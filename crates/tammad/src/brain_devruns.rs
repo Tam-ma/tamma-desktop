@@ -594,6 +594,7 @@ mod tests {
     /// `failed`, and Tamma's measured `tests_passed` goes as it is.
     #[test]
     fn a_refused_na_goes_as_an_evidence_gap_and_a_real_failure_as_failed() {
+        // Hex digits only: a digest reference is `sha256:<64 hex>`.
         let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
         let mut r = StepReceipt::with_status(Status::Succeeded);
         r.tests_measured = true;
@@ -613,7 +614,7 @@ mod tests {
                 CodingCheck {
                     id: "logs".into(),
                     status: "done".into(),
-                    evidence: digest('l'),
+                    evidence: digest('e'),
                 },
             ]),
             na_refused: Some(vec!["data".into()]),
