@@ -1299,21 +1299,20 @@ fn a_timed_out_pinned_check_names_time_not_project_files_changed() {
     assert_eq!(held, out_of_time_refusal(check));
 }
 
-/// A command whose form matched but whose action's `when` facts did not hold (`docker compose
-/// up` with a privileged service) is neither refused as out of the step's bounds nor run: the
-/// person sees the command and answers, on a step that writes and on one that does not.
+/// A command whose form matched but whose action's `when` facts the rules could not settle
+/// (`sqlite3` running SQL from a file they do not read, so what it does to the database is
+/// unknown) is neither refused as out of the step's bounds nor run: the person sees the
+/// command and answers, on a step that writes and on one that does not. (A compose file that
+/// reaches the host is settled: `container.run.host`, on every OS.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_whose_when_fact_fails_is_put_to_a_person_not_refused() {
     let w = world().await;
     let (_dir, repo) = node_repo();
-    std::fs::write(
-        repo.join("compose.yaml"),
-        "services:\n  web:\n    image: nginx\n    privileged: true\n",
-    )
-    .unwrap();
+    std::fs::write(repo.join("app.db"), "").unwrap();
+    std::fs::write(repo.join("seed.sql"), "DELETE FROM t;\n").unwrap();
     let run = run_with(&w, None);
     let workflow_id = run.workflow_id.clone();
-    let call = bash("docker compose up");
+    let call = bash("sqlite3 app.db \".read seed.sql\"");
     for (i, writes) in [true, false].into_iter().enumerate() {
         let step = with_budget(step(&w, &repo, Some(run.clone())), ALL_THE_TIME);
         let step = if writes { step } else { read_only(step) };
@@ -1351,6 +1350,9 @@ async fn a_command_whose_when_fact_fails_is_put_to_a_person_not_refused() {
         .collect();
     assert_eq!(held.len(), 2, "{held:?}");
     for card in &held {
-        assert_eq!(card["subject"]["command"], "docker compose up", "{card}");
+        assert_eq!(
+            card["subject"]["command"], "sqlite3 app.db \".read seed.sql\"",
+            "{card}"
+        );
     }
 }
