@@ -2851,7 +2851,8 @@ async fn the_driver_links_a_child_before_it_runs_and_keeps_its_result_under_the_
     install_reading_child(&mock, "made-up-parent");
     let dir = tempfile::tempdir().unwrap();
     let exec = Arc::new(ChildLinks::default());
-    let svc = paid(dir.path(), &mock, fixture, exec.clone()).await;
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    svc.set_executor(exec.clone());
 
     let v = svc
         .run_start(start_params("made-up-parent", true))
