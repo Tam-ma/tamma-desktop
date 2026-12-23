@@ -72,6 +72,8 @@ pub(crate) const TYPES: &[&str] = &[
     "ORC.TOOL.FAILED",
     // What a switched Orchestrator read before it acted (`tamma_workflows::orc::subthreads`).
     "ORC.CONTEXT.READ",
+    // How big each section of an Orchestrator turn's prompt was (sizes only).
+    "ORC.PROMPT.SIZED",
     "REQUIREMENTS.RUN.STARTED",
     "REQUIREMENTS.RUN.STEPPED",
     "REQUIREMENTS.RUN.WAITING",
@@ -332,6 +334,20 @@ pub struct Turn {
     pub ms: i64,
     /// Set for a repair round or a retry: the violation codes or the failure.
     pub repair: Option<String>,
+    /// An Orchestrator turn's prompt, section by section (`ORC.PROMPT.SIZED`: the newest the
+    /// project recorded at or before the turn started). Sizes only; `None` for other turns
+    /// and for turns recorded before prompts were sized.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_sections: Option<Vec<PromptSection>>,
+}
+
+/// One section of an Orchestrator turn's prompt: what it is, how many entries, how many
+/// characters.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PromptSection {
+    pub item: String,
+    pub entries: u64,
+    pub chars: u64,
 }
 
 /// A turn's provider CLI as its session start recorded it.
@@ -440,6 +456,15 @@ fn clip(code: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
         .take(MAX_CODE_CHARS)
         .collect()
+}
+
+/// The sections of the newest Orchestrator prompt project `project` sized at or before `at`.
+fn prompt_sections_at(evs: &[Ev], project: Option<&str>, at: i64) -> Option<Vec<PromptSection>> {
+    let sized = evs
+        .iter()
+        .filter(|e| e.ty == "ORC.PROMPT.SIZED" && e.e.tag("projectId") == project && e.ms <= at)
+        .max_by_key(|e| (e.ms, e.seq))?;
+    serde_json::from_value(sized.p.get("sections")?.clone()).ok()
 }
 
 fn u64_at(v: &Value, key: &str) -> Option<u64> {
@@ -1233,6 +1258,11 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         if chat {
             chat_turns += 1;
         }
+        let prompt_sections = if chat {
+            prompt_sections_at(&evs, run_project, t_start)
+        } else {
+            None
+        };
         let finish = finishes.get(turn_id.as_str()).copied();
         let role_ev = finish.and_then(|f| {
             evs.iter().find(|r| {
@@ -1427,6 +1457,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             started_at_ms: t_start,
             ms: duration,
             repair: None,
+            prompt_sections,
         });
         turn_intervals.push((t_start, at, stage));
     }

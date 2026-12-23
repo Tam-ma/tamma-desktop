@@ -1884,3 +1884,58 @@ fn an_erroring_or_panicking_side_quest_still_frees_its_live_slot() {
     assert_eq!(after["tool_results"][0]["status"], "completed", "{after}");
     assert_eq!(after["tool_results"][0]["result"]["state"], "running");
 }
+
+/// Every Orchestrator turn records how big each section of its prompt was, sizes only: one
+/// `ORC.PROMPT.SIZED` whose sections add up to the prompt the model got, with none of its text.
+#[test]
+fn every_orchestrator_turn_records_the_size_of_each_prompt_section_and_no_text() {
+    let (h, repo) = common::Harness::new().with_git();
+    let wf = h.open();
+    let root = Some(("proj".to_owned(), repo.to_string_lossy().into_owned()));
+    for text in ["Remember the plum sentence.", "And the quince one."] {
+        wf.orc_project_chat(
+            json!({"project_id": "proj", "text": text}),
+            "local:test",
+            root.clone(),
+        )
+        .unwrap();
+    }
+    let sized = stored(&h, "ORC.PROMPT.SIZED");
+    let calls = h.chat.calls();
+    assert_eq!(sized.len(), 2, "one record per turn");
+    assert_eq!(calls.len(), 2);
+    for ((payload, tags), call) in sized.iter().zip(&calls) {
+        assert!(has_tag(tags, "projectId", "proj"), "{tags:?}");
+        let sections = payload["sections"].as_array().unwrap();
+        let items: Vec<&str> = sections
+            .iter()
+            .map(|s| s["item"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            items,
+            ["context", "history", "events", "sub_agents", "tasks", "other"]
+        );
+        let sum: u64 = sections.iter().map(|s| s["chars"].as_u64().unwrap()).sum();
+        let total = call.prompt.chars().count() as u64;
+        assert_eq!(payload["totalChars"].as_u64(), Some(total));
+        assert_eq!(sum, total, "the sections add up to the prompt");
+        assert!(sections[0]["chars"].as_u64().unwrap() > 0, "{payload}");
+        // Sizes only: nothing the person wrote, nor any of the prompt's own text.
+        let raw = payload.to_string();
+        for text in ["plum", "quince", "You are Tamma"] {
+            assert!(!raw.contains(text), "the record holds prompt text");
+        }
+    }
+    // The second turn's history holds the first message: its section grew.
+    let entries = |i: usize, item: &str| {
+        sized[i].0["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["item"] == item)
+            .unwrap()["entries"]
+            .as_u64()
+            .unwrap()
+    };
+    assert!(entries(1, "history") > entries(0, "history"));
+}

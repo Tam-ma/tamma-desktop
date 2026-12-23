@@ -155,6 +155,7 @@ pub fn definition() -> WorkflowDefinition {
             step("report", LocalOp::CommitReport),
         ],
         deliverable_stage: None,
+        hidden_from_orchestrator: false,
     }
 }
 

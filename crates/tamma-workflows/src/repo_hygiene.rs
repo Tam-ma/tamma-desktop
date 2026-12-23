@@ -120,6 +120,7 @@ pub fn definition() -> WorkflowDefinition {
             step("report", LocalOp::HygieneReport),
         ],
         deliverable_stage: None,
+        hidden_from_orchestrator: false,
     }
 }
 

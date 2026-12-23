@@ -544,7 +544,18 @@ pub struct WorkflowDefinition {
     /// deliverable verified by Tamma's completion check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliverable_stage: Option<String>,
+    /// Runs of this flow, and the events tagged with them, never go into the Orchestrator's
+    /// prompt (its recent events, sub-agents and their tasks, and its count of active runs).
+    /// A flow that checks the project on its own (the Overview's status checks) sets it, so
+    /// its runs never crowd out real work. Carried onto each run's params as
+    /// [`HIDDEN_FROM_ORCHESTRATOR`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden_from_orchestrator: bool,
 }
+
+/// The run param (and flow key) that keeps a run out of the Orchestrator's prompt
+/// ([`WorkflowDefinition::hidden_from_orchestrator`]).
+pub const HIDDEN_FROM_ORCHESTRATOR: &str = "hidden_from_orchestrator";
 
 fn lc(
     stage: &str,
@@ -754,6 +765,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             .chain(delivery())
             .collect(),
             deliverable_stage: None,
+            hidden_from_orchestrator: false,
         },
         WorkflowDefinition {
             id: SPEC.into(),
@@ -770,6 +782,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             .chain(delivery())
             .collect(),
             deliverable_stage: None,
+            hidden_from_orchestrator: false,
         },
         WorkflowDefinition {
             id: "adl.plan".into(),
@@ -778,6 +791,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             description: "Research → ambiguity → reviewed plan (read-only).".into(),
             stages: vec![research, ambiguity, plan],
             deliverable_stage: Some("plan".into()),
+            hidden_from_orchestrator: false,
         },
         WorkflowDefinition {
             id: "adl.triage".into(),
@@ -786,6 +800,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             description: "Classify and route one issue (read-only).".into(),
             stages: vec![lc("triage", K::TriageDecision, "orchestrator", "triage-issue", "Classify the issue and decide its disposition.", &[], 0)],
             deliverable_stage: Some("triage".into()),
+            hidden_from_orchestrator: false,
         },
         crate::repo_hygiene::definition(),
         crate::git_commit_push::definition(),
@@ -880,6 +895,7 @@ pub fn definition(id: &str) -> Option<WorkflowDefinition> {
                 playbook: playbook.into(),
             }],
             deliverable_stage: None,
+            hidden_from_orchestrator: false,
         });
     }
     catalog().into_iter().find(|d| d.id == id)
@@ -2976,6 +2992,9 @@ impl Workflows {
             }
             if fast_path_active {
                 params["fast_path"] = json!(true);
+            }
+            if def.hidden_from_orchestrator {
+                params[HIDDEN_FROM_ORCHESTRATOR] = json!(true);
             }
             let initial_status = if requirements_run.is_some() { "waiting" } else { "running" };
             tx.execute(

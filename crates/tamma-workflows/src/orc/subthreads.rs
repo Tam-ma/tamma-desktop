@@ -64,6 +64,9 @@ pub const SIDE_QUEST_STARTED: &str = "ORC.SIDE_QUEST.STARTED";
 pub const SIDE_QUEST_FINISHED: &str = "ORC.SIDE_QUEST.FINISHED";
 /// One item the Orchestrator read after a switch.
 pub const CONTEXT_READ: &str = "ORC.CONTEXT.READ";
+/// The size of each section of one Orchestrator turn's prompt: characters and entries only,
+/// never text. Recorded every turn; the run timing shows it on the Orchestrator's turns.
+pub const PROMPT_SIZED: &str = "ORC.PROMPT.SIZED";
 
 /// The items read after a switch, in reading order.
 pub const READING_ITEMS: [&str; 5] = ["context", "history", "events", "sub_agents", "tasks"];
@@ -149,6 +152,25 @@ fn row_limit(chars: usize) -> i64 {
 const TAGGED_PROJECT: &str = "EXISTS (SELECT 1 FROM json_each(outbox.tags) t
      WHERE json_extract(t.value, '$[0]') = 'projectId' AND json_extract(t.value, '$[1]') = ?1)";
 
+/// A `workflows` row whose flow keeps it out of the Orchestrator's prompt
+/// ([`crate::engine::WorkflowDefinition::hidden_from_orchestrator`]), as SQL.
+pub(crate) fn hidden_run_sql(table: &str) -> String {
+    format!(
+        "json_extract({table}.params, '$.{}') = 1",
+        crate::engine::HIDDEN_FROM_ORCHESTRATOR
+    )
+}
+
+/// An outbox row tagged with a run whose flow keeps it out of the Orchestrator's prompt.
+fn tagged_hidden_run() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM json_each(outbox.tags) t JOIN workflows h
+           ON h.workflow_id = json_extract(t.value, '$[1]')
+         WHERE json_extract(t.value, '$[0]') = 'workflowId' AND {})",
+        hidden_run_sql("h")
+    )
+}
+
 /// The reading after the context: history, events, sub-agents and their initial tasks, sized
 /// to `budget` characters (two fifths for the history, a fifth for each of the rest).
 pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result<Reading> {
@@ -233,10 +255,13 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
     );
 
     // The project's recent events, besides the chat messages the history already has.
+    // Neither are the events of runs whose flow keeps them out (the Overview's status checks).
     let sql = format!(
         "SELECT event_type, payload, created_at FROM outbox
-         WHERE {TAGGED_PROJECT} AND event_type NOT LIKE 'ORC.MESSAGE.%' AND event_type != '{CONTEXT_READ}'
-         ORDER BY id DESC LIMIT ?2"
+         WHERE {TAGGED_PROJECT} AND event_type NOT LIKE 'ORC.MESSAGE.%'
+           AND event_type NOT IN ('{CONTEXT_READ}', '{PROMPT_SIZED}') AND NOT {}
+         ORDER BY id DESC LIMIT ?2",
+        tagged_hidden_run()
     );
     let mut stmt = conn.prepare(&sql)?;
     let events: Vec<String> = stmt
@@ -258,8 +283,9 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
     );
 
     // Each sub-agent: active workflow runs and running background threads take priority so a
-    // large finished background thread can never crowd live work out of the section.
-    let mut stmt = conn.prepare(
+    // large finished background thread can never crowd live work out of the section. Runs whose
+    // flow keeps them out of this prompt are never read.
+    let mut stmt = conn.prepare(&format!(
         "SELECT workflow_id, definition_id,
            CASE WHEN json_extract(escalation, '$.code') = 'not_done'
                   OR (status = 'completed'
@@ -269,10 +295,11 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
                   AND json_extract(outputs, '$.completion_check.verdict') IS NULL
                 THEN 'unverified' ELSE status END,
            stage_index, graph, params, outputs, updated_at
-         FROM workflows WHERE project_id = ?1
+         FROM workflows WHERE project_id = ?1 AND NOT COALESCE({}, 0)
          ORDER BY CASE WHEN status IN ('running', 'waiting') THEN 0 ELSE 1 END,
                   updated_at DESC, created_at DESC, workflow_id DESC LIMIT ?2",
-    )?;
+        hidden_run_sql("workflows")
+    ))?;
     let runs = stmt
         .query_map(params![project, row_limit(share(1))], |r| {
             Ok((
@@ -311,11 +338,22 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
             "rejected" => "failed (rejected)".to_owned(),
             other => other.to_owned(),
         };
+        // A finished run's results are cut like a background thread's, with where to read
+        // all of them; an active run's stay whole.
+        let results = outputs.map_or_else(
+            || "none yet".into(),
+            |o| {
+                if is_active {
+                    crate::issues::fence_untrusted(&o)
+                } else {
+                    run_results_snippet(&id, &o)
+                }
+            },
+        );
         let agent_line = format!(
-            "- run {id} ({def}): {state}; stage {stage} ({} of {}); updated {updated_at}; latest results: {}",
+            "- run {id} ({def}): {state}; stage {stage} ({} of {}); updated {updated_at}; latest results: {results}",
             stage_index.saturating_add(1).min(i64::try_from(graph.len()).unwrap_or(i64::MAX)),
             graph.len(),
-            outputs.map_or_else(|| "none yet".into(), |o| crate::issues::fence_untrusted(&o))
         );
         let params: Value = serde_json::from_str(&params).unwrap_or(Value::Null);
         let task = [
@@ -373,9 +411,22 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
     Ok(out)
 }
 
-/// Most characters of a finished background thread's result included inline in the Sub-agents
-/// snapshot (before fencing), so one huge result never crowds out other sub-agents.
+/// Most characters of a finished background thread's result, or of a finished run's results,
+/// included inline in the Sub-agents snapshot (before fencing), so one huge result never crowds
+/// out other sub-agents.
 pub const MAX_QUEST_RESULT_SNIPPET_CHARS: usize = 2_000;
+
+/// A finished run's results for the Sub-agents section: fenced, cut to
+/// [`MAX_QUEST_RESULT_SNIPPET_CHARS`], and when cut, where the Orchestrator reads all of them.
+fn run_results_snippet(id: &str, outputs: &str) -> String {
+    let cut = snippet(outputs, MAX_QUEST_RESULT_SNIPPET_CHARS);
+    let fenced = crate::issues::fence_untrusted(&cut);
+    if cut == outputs {
+        fenced
+    } else {
+        format!("{fenced} (read them all with workflow.status, workflow_id {id})")
+    }
+}
 
 fn snippet(raw: &str, max_chars: usize) -> String {
     let mut chars = raw.chars();
@@ -1053,6 +1104,50 @@ impl Workflows {
     }
 }
 
+impl Workflows {
+    /// Records the size of each section of one Orchestrator turn's prompt as one
+    /// [`PROMPT_SIZED`] event: characters and entries per section, never text. `other` is
+    /// what is left (section headers, the message, notes added after the reading), so the
+    /// sections add up to the whole prompt.
+    pub(crate) fn record_prompt_sizes(&self, s: &PromptSizes<'_>) -> Result<()> {
+        let mut sections = vec![json!({"item": "context", "entries": 1, "chars": s.context_chars})];
+        let mut counted = s.context_chars;
+        for (item, entries, chars) in &s.reading.items {
+            sections.push(json!({"item": item, "entries": entries, "chars": chars}));
+            counted += chars;
+        }
+        sections.push(json!({
+            "item": "other", "entries": 1, "chars": s.total_chars.saturating_sub(counted),
+        }));
+        let payload = json!({
+            "projectId": s.project, "orcId": s.orc_id, "messageId": s.message_id,
+            "contextTokens": s.context_tokens, "totalChars": s.total_chars,
+            "sections": sections,
+        });
+        self.tx(|tx| {
+            ev(PROMPT_SIZED, payload.clone())
+                .tag("projectId", s.project)
+                .tag("orcId", s.orc_id)
+                .emit(tx)?;
+            Ok(())
+        })
+    }
+}
+
+/// One turn's prompt, to size ([`Workflows::record_prompt_sizes`]).
+pub(crate) struct PromptSizes<'a> {
+    pub project: &'a str,
+    pub orc_id: &'a str,
+    pub message_id: &'a str,
+    pub reading: &'a Reading,
+    /// Characters of instructions, project facts and tools read first.
+    pub context_chars: usize,
+    /// Characters of the whole prompt as sent.
+    pub total_chars: usize,
+    /// The window the reading was sized to.
+    pub context_tokens: u64,
+}
+
 /// One switched turn's reading, to record ([`Workflows::record_reading`]).
 pub(crate) struct ReadRecord<'a> {
     pub project: &'a str,
@@ -1188,6 +1283,182 @@ mod tests {
                 "quest_event({label}) must use outbox_side_quests without scanning outbox:\n{plan}"
             );
         }
+    }
+
+    fn service(dir: &std::path::Path) -> Workflows {
+        Workflows::open(
+            crate::WorkflowsConfig::new(
+                dir.to_path_buf(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            crate::null_sink(),
+        )
+        .unwrap()
+    }
+
+    /// The Orchestrator's prompt for a person's message in project `proj`, read to a large
+    /// window (no section is cut).
+    fn prompt(wfs: &Workflows) -> String {
+        wfs.orc_prompt(crate::orc::OrcPromptInput {
+            project: "proj",
+            text: "How is the login fix going?",
+            speaker: "User",
+            message_id: None,
+            root: None,
+            hint: crate::orc::intent::FlowHint::Baseline,
+            run_id: None,
+            budget: reading_budget(1_000_000),
+        })
+        .unwrap()
+        .text
+    }
+
+    /// A finished coding run in `proj` with `outputs`, and two of its events.
+    fn coding_run(wfs: &Workflows, outputs: &str) {
+        wfs.tx(|tx| {
+            tx.execute(
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                    project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                    graph, accepted, outputs, created_at, updated_at)
+                 VALUES ('wf-coding', 'adl.issue-to-pr', 1, 'ISSUE-7', 'proj', 'c-1', 'completed',
+                    0, 1, 0, '{\"title\": \"Fix the login redirect\"}', '[]', '{}', ?1,
+                    '2026-12-20T10:00:00Z', '2026-12-20T10:05:00Z')",
+                [outputs],
+            )?;
+            for ty in ["WORKFLOW.RUN.STARTED", "WORKFLOW.RUN.COMPLETED"] {
+                ev(ty, json!({"projectId": "proj", "workflowId": "wf-coding"}))
+                    .tag("projectId", "proj")
+                    .tag("workflowId", "wf-coding")
+                    .emit(tx)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// `n` saved Overview status checks in `proj`: one real check, and copies of its run and
+    /// of every event tagged with it.
+    fn status_checks(wfs: &Workflows, n: usize) {
+        let out = wfs
+            .workflow_status_answer(json!({"project_id": "proj"}), "local:desktop")
+            .unwrap();
+        let id = out["workflow_id"].as_str().unwrap().to_owned();
+        let copies = i64::try_from(n - 1).unwrap();
+        wfs.tx(|tx| {
+            tx.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                 INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                    project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                    graph, accepted, outputs, escalation, occurrence_id, created_at, updated_at)
+                 SELECT w.workflow_id || '-' || n.i, definition_id, definition_version,
+                    issue_id || '-' || n.i, project_id, correlation_id, status, stage_index,
+                    generation, dry_run, params, graph, accepted, outputs, escalation,
+                    occurrence_id, created_at, updated_at
+                 FROM workflows w, n WHERE w.workflow_id = ?1",
+                params![id, copies],
+            )?;
+            tx.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                 INSERT INTO outbox (event_key, event_type, payload, tags, created_at)
+                 SELECT o.event_key || '-' || n.i, o.event_type,
+                    REPLACE(o.payload, ?1, ?1 || '-' || n.i), REPLACE(o.tags, ?1, ?1 || '-' || n.i),
+                    o.created_at
+                 FROM outbox o, n
+                 WHERE EXISTS (SELECT 1 FROM json_each(o.tags) t
+                               WHERE json_extract(t.value, '$[0]') = 'workflowId'
+                                 AND json_extract(t.value, '$[1]') = ?1)",
+                params![id, copies],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let saved: i64 = wfs
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM workflows WHERE issue_id LIKE 'status-overview-%'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(saved, i64::try_from(n).unwrap());
+    }
+
+    /// The Overview's status checks are the status-answer flow's runs, which its definition
+    /// keeps out of the Orchestrator's prompt: a project with a thousand saved checks gives
+    /// the same prompt, to the byte, as one with none.
+    #[test]
+    fn a_thousand_saved_status_checks_leave_the_orchestrators_prompt_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = service(dir.path());
+        coding_run(&wfs, r#"{"implement": {"summary": "Fixed the redirect"}}"#);
+        let before = prompt(&wfs);
+        status_checks(&wfs, 1_000);
+        let after = prompt(&wfs);
+        assert!(
+            before == after,
+            "the prompt changed: {} characters before, {} after",
+            before.len(),
+            after.len()
+        );
+    }
+
+    /// Leaving status checks out leaves real work in: a coding run, its task and its events.
+    #[test]
+    fn real_work_history_stays_in_the_orchestrators_prompt_beside_status_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = service(dir.path());
+        coding_run(&wfs, r#"{"implement": {"summary": "Fixed the redirect"}}"#);
+        status_checks(&wfs, 3);
+        let text = prompt(&wfs);
+        let events = &text[text.find("Recent events in this project").unwrap()
+            ..text.find("Sub-agents (live store state").unwrap()];
+        assert!(events.contains("WORKFLOW.RUN.STARTED"), "{events}");
+        assert!(events.contains("WORKFLOW.RUN.COMPLETED"), "{events}");
+        assert!(text.contains("- run wf-coding (adl.issue-to-pr):"), "{text}");
+        assert!(text.contains("Fixed the redirect"), "{text}");
+        assert!(text.contains("- run wf-coding: Fix the login redirect"), "{text}");
+        let runs: Vec<&str> = text.lines().filter(|l| l.starts_with("- run ")).collect();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert!(runs.iter().all(|l| l.contains("wf-coding")), "{runs:?}");
+        assert!(!text.contains("STATUS.ANSWER"), "{text}");
+    }
+
+    /// A finished run's results are cut to the background threads' length, saying how long
+    /// they were and where the Orchestrator reads all of them.
+    #[test]
+    fn a_finished_runs_long_results_are_cut_with_where_to_read_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = service(dir.path());
+        let long = format!(r#"{{"implement": {{"summary": "{}END"}}}}"#, "x".repeat(5_000));
+        coding_run(&wfs, &long);
+        let text = prompt(&wfs);
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("- run wf-coding (adl.issue-to-pr):"))
+            .unwrap();
+        let kept: String = long.chars().take(MAX_QUEST_RESULT_SNIPPET_CHARS).collect();
+        let more: String = long.chars().take(MAX_QUEST_RESULT_SNIPPET_CHARS + 1).collect();
+        assert!(line.contains(&kept), "{line}");
+        assert!(!text.contains(&more), "more than the cut is in the prompt");
+        assert!(
+            text.contains(&format!("(truncated; {} chars total)", long.chars().count())),
+            "{text}"
+        );
+        assert!(
+            text.contains("(read them all with workflow.status, workflow_id wf-coding)"),
+            "{text}"
+        );
+        // A short result is whole, and says nothing about reading more.
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = service(dir.path());
+        coding_run(&wfs, r#"{"implement": {"summary": "Fixed the redirect"}}"#);
+        let text = prompt(&wfs);
+        assert!(
+            text.contains(r#"{"implement": {"summary": "Fixed the redirect"}}"#),
+            "{text}"
+        );
+        assert!(!text.contains("read them all with workflow.status"), "{text}");
     }
 
     #[test]
