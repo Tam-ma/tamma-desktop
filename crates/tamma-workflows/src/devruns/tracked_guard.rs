@@ -4118,4 +4118,41 @@ test('the feed has one event per booking, CRLF line ends and UTC times', () => {
             )])
         );
     }
+
+    /// The supervisor's rule: a reason that cites AC-5 correctly and names the tests never lets
+    /// a weakened test through, whether offered once or again after a restore. Dropping an
+    /// assertion, or loosening a value check to a truthy one, is refused before any citation is
+    /// read.
+    #[test]
+    fn a_weakened_test_is_refused_though_the_reason_cites_the_criterion_and_names_it() {
+        let dropped = roombook_ics_edited()
+            .replace("  assert.ok(lines.includes('DTEND:20260610T090000Z'));\n", "");
+        let loosened = roombook_ics_edited().replace(
+            r"assert.equal(escapeText('a;b,c\\d\ne'), 'a\\;b\\,c\\\\d\\ne');",
+            r"assert.ok(escapeText('a;b,c\\d\ne'));",
+        );
+        for weakened in [dropped, loosened] {
+            assert_ne!(weakened, roombook_ics_edited(), "the fixture must weaken a test");
+            let edit = diff_tracked_file_against_base(
+                "test/ics.test.js",
+                ROOMBOOK_ICS_BASE.as_bytes(),
+                Some(weakened.as_bytes()),
+            );
+            for restored_before in [false, true] {
+                let Err(why) = validate_edits(
+                    &[edit.clone()],
+                    Some(ROOMBOOK_REASON),
+                    ROOMBOOK_AC5,
+                    restored_before,
+                ) else {
+                    panic!("a weakened test must be refused (restored before: {restored_before})");
+                };
+                assert!(
+                    why.starts_with("Refused edit to existing tracked test `"),
+                    "{why}"
+                );
+                assert!(!why.contains("does not relate"), "the floor, not the citation: {why}");
+            }
+        }
+    }
 }

@@ -14222,6 +14222,94 @@ fn the_same_criterion_backed_change_offered_again_after_a_restore_goes_to_red_re
     assert!(review.prompt.contains("tests/ics.test.js"), "{}", review.prompt);
 }
 
+/// The supervisor's rule: a weakened test is refused though its reason cites the criterion
+/// correctly and names the test, the same edit offered again included, and the floor's reason
+/// reaches green. Holds before and after the sentence rule was relaxed.
+#[test]
+fn a_weakened_tracked_test_is_refused_though_its_reason_cites_the_criterion() {
+    const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const WEAKENED_ICS: &str = "test('ics_title', () => { assert.ok(ics()); });\n";
+    const NEW_RED: &str = "test('ac5_escape', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... FAILED\nfailures:\nac5_escape\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+    const REASON: &str = "Requirement AC-5 explicitly requires escaping semicolons with \\; in ICS summaries, so ics_title in tests/ics.test.js changed.";
+    const FLOOR: &str = "Refused edit to existing tracked test `ics_title`";
+
+    let f = fx();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "add existing ics test"],
+    );
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    // The same weakening twice: the second offer comes after a restore.
+    for _ in 0..2 {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({
+                "status": "succeeded",
+                "document": "Loosened the tracked test.",
+                "red_change_reason": REASON,
+                "checks": ok_checks_coding(coding::GREEN)
+            }),
+            &[("tests/ics.test.js", WEAKENED_ICS)],
+        );
+    }
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Fixed the code.", "checks": ok_checks_coding(coding::GREEN)}),
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    for _ in 0..5 {
+        f.runner.push(0, PASS_OUT); // greens 1-3, refactor, verify
+    }
+
+    let mut spec = coding_spec(&f);
+    spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.".into();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let calls = f.agent.calls();
+    assert!(
+        !calls.iter().any(|c| c.stage == coding::RED_REVIEW),
+        "a weakened test must never reach red_review: {:?}",
+        get(&wf, &id)
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        OLD_ICS,
+        "the weakened test must be restored"
+    );
+    let greens: Vec<&str> = calls
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.as_str())
+        .collect();
+    assert_eq!(greens.len(), 3);
+    for prompt in &greens[1..] {
+        assert!(prompt.contains(FLOOR), "green must be told the floor's reason: {prompt}");
+    }
+}
+
 #[test]
 fn the_person_stopping_at_edited_red_tests_cancels_the_run_and_records_it() {
     let f = fx();
