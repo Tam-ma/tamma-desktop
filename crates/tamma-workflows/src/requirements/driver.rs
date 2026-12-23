@@ -2670,7 +2670,7 @@ impl Workflows {
             if !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
-            if by != crate::orc::asks::PERSON && !super::auto_answer_allowed(&wait, &choice) {
+            if !super::answer_allowed(&wait, by, &choice) {
                 return Err(WorkflowError::invalid(
                     "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator.",
                 ));

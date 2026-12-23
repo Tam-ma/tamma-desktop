@@ -1145,16 +1145,17 @@ impl PendingHuman {
     }
 
     /// True when an automatic answer (`answered_by: auto`) may pick `choice`: one of the
-    /// wait's options, and either marked `orchestrator` or the `decline` option of an
-    /// approval that has a deadline (names compared exactly, as the cell names them). Any
-    /// other automatic answer needs a person instead, so a wait with no deadline takes only
-    /// marked options.
+    /// wait's options, and either marked `orchestrator` or, on a wait with no marked option,
+    /// the `decline` option of an approval that has a deadline (names compared exactly, as the
+    /// cell names them). Any other automatic answer needs a person instead: a wait with marks
+    /// or with no deadline takes only marked options, as the cell's rule does.
     pub fn takes_auto(&self, choice: &str) -> bool {
         let Some(option) = self.options.iter().find(|o| o.id == choice) else {
             return false;
         };
         option.orchestrator
-            || (!self.requires_user_answer
+            || (!self.options.iter().any(|o| o.orchestrator)
+                && !self.requires_user_answer
                 && matches!(
                     self.kind,
                     HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
@@ -4117,6 +4118,26 @@ mod tests {
             assert!(matches!(e, BrainClientError::Invalid(_)), "{kind:?}: {e:?}");
             assert!(answer_as(d, "approve", AnsweredBy::User).await.unwrap());
         }
+    }
+
+    /// A wait the flow marked for the Orchestrator takes only its marked options from an
+    /// automatic answer, even the `decline` of an approval with a deadline, as the cell's
+    /// rule does for a marked wait.
+    #[tokio::test]
+    async fn a_marked_approval_with_a_deadline_refuses_an_unmarked_automatic_decline() {
+        let d = answer_rule_wait(
+            HumanWaitKind::ActionApproval,
+            1_900_000_000_000,
+            &[("approve", true), ("decline", false)],
+        );
+        let e = answer_as(d.clone(), "decline", AnsweredBy::Auto)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, BrainClientError::Invalid(_)), "{e:?}");
+        assert!(answer_as(d.clone(), "approve", AnsweredBy::Auto)
+            .await
+            .unwrap());
+        assert!(answer_as(d, "decline", AnsweredBy::User).await.unwrap());
     }
 
     #[tokio::test]

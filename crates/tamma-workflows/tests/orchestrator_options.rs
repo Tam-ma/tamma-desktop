@@ -109,19 +109,7 @@ impl CloudPlanner for Brain {
         choice: &str,
         note: Option<&str>,
     ) -> Result<()> {
-        // The brain client's answer rule: this wait has no deadline, so an automatic answer
-        // takes only a flagged option (`PendingHuman::takes_auto`).
-        let flagged = self
-            .wait
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|w| w.options.iter().any(|o| o.id == choice && o.orchestrator));
-        if !flagged {
-            return Err(tamma_workflows::WorkflowError::invalid(
-                "only a person may give this answer",
-            ));
-        }
+        // Takes every answer: what is refused is refused by the code under test.
         self.answers.lock().unwrap().push((
             run_id.into(),
             wait_id.into(),
@@ -141,6 +129,16 @@ fn start(
     repo: &std::path::Path,
     brain: Arc<Brain>,
 ) -> (Workflows, String, Woken) {
+    start_as(h, repo, brain, "local:test")
+}
+
+/// [`start`] by `principal`.
+fn start_as(
+    h: &common::Harness,
+    repo: &std::path::Path,
+    brain: Arc<Brain>,
+    principal: &str,
+) -> (Workflows, String, Woken) {
     let wf = h.open();
     let woken: Woken = Arc::default();
     let sink = woken.clone();
@@ -153,7 +151,7 @@ fn start(
     let _ = wf.workflow_start(
         json!({"definition_id":"tamma-ai.issue-to-pr","repo_path":repo,
             "project_id":"shop","brief":"Add the invoice export.","test_command":["cargo","test"]}),
-        "local:test",
+        principal,
     );
     let id = brain
         .started
@@ -252,7 +250,7 @@ fn an_issue_cycle_wait_with_a_flagged_option_asks_the_orchestrator_first() {
         results[0]["reason"]
             .as_str()
             .unwrap()
-            .contains("only a person may give this answer"),
+            .contains("Only the person can give this answer"),
         "{out}"
     );
     assert_eq!(results[1]["status"], "completed", "{out}");
@@ -312,4 +310,57 @@ fn a_wait_without_a_flagged_option_goes_to_the_person_as_before() {
     assert!(woken.lock().unwrap().is_empty());
     assert!(brain.holds().is_empty());
     assert_eq!(waiting_notes(&h), [RUN]);
+}
+
+/// On the Orchestrator's own run nothing checks a hold in front: the Brain wait's own check
+/// (`brain_answer`, re-read live) refuses an option the flow did not flag, and nothing is sent.
+#[test]
+fn on_its_own_run_the_orchestrator_still_picks_only_a_flagged_option_of_a_brain_wait() {
+    let (h, repo) = common::Harness::new().with_git();
+    let brain = Brain::new(&["repair"]);
+    let (wf, work, _) = start_as(&h, &repo, brain.clone(), "orc:shop:orc-test");
+    let (message_id, _) = ask_wakes(&h).remove(0);
+    orc_says(&h, "Stopping it.", vec![answer(&work, "abort")]);
+    orc_says(&h, "Done.", vec![]);
+    let out = wf.orc_wake("shop", &message_id).unwrap();
+    let results = out["tool_results"].as_array().unwrap();
+    assert_eq!(results[0]["status"], "failed", "{out}");
+    assert!(
+        results[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Only the person can give this answer"),
+        "{out}"
+    );
+    assert!(brain.answers.lock().unwrap().is_empty());
+}
+
+/// A person's chat reply is not passed on to a Tamma AI run's wait: that is answered on its
+/// card.
+#[test]
+fn a_persons_chat_reply_is_not_passed_on_to_a_brain_wait() {
+    let (h, repo) = common::Harness::new().with_git();
+    let brain = Brain::new(&["repair"]);
+    let (wf, work, _) = start(&h, &repo, brain.clone());
+    let (message_id, _) = ask_wakes(&h).remove(0);
+    orc_says(
+        &h,
+        "Passing their answer on.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "repair", "person_message_id": "m-person-1"}),
+        }],
+    );
+    orc_says(&h, "Done.", vec![]);
+    let out = wf.orc_wake("shop", &message_id).unwrap();
+    let results = out["tool_results"].as_array().unwrap();
+    assert_eq!(results[0]["status"], "failed", "{out}");
+    assert!(
+        results[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("answered on its card by the person"),
+        "{out}"
+    );
+    assert!(brain.answers.lock().unwrap().is_empty());
 }
