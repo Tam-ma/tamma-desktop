@@ -158,8 +158,9 @@ pub struct StageInputs {
     pub answers: Vec<AnswerRound>,
     /// A change asked for at approval (incorporate on `is_change`).
     pub change: Option<String>,
-    /// Who asked for the change when it was not the person (`orchestrator`, …): then it is
-    /// Tamma's assumption, never the person's words. `None` is the person.
+    /// Who asked for the change: `person`, or Tamma's side (`orchestrator`, …), whose change is
+    /// Tamma's assumption, never the person's words. `None` (not kept) is not known to be the
+    /// person's, so it reads as Tamma's.
     pub change_by: Option<String>,
     pub is_change: bool,
     pub assumed: bool,
@@ -516,7 +517,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                     crate::inputs::fenced("tamma-document", doc, DATA_MAX)
                 ));
             }
-            if inp.change_by.is_none() {
+            if inp.change_by.as_deref() == Some(crate::orc::asks::PERSON) {
                 findings.push_str(&format!(
                     "The person asked for this change (their own words, given as data):\n{}\n",
                     crate::inputs::fenced("tamma-change", change, DATA_MAX)

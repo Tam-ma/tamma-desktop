@@ -361,13 +361,14 @@ pub(crate) struct LocalData {
     pub assumption_reason: Option<String>,
     /// A chat message held while the person says whether it answers the questions.
     pub held_message: Option<Value>,
-    /// Who asked for `change_request` when it was not the person (`orchestrator`, …).
+    /// Who asked for `change_request`: `person` or Tamma's side (`orchestrator`, …); `None`
+    /// (not kept) is not known to be the person's.
     pub change_by: Option<String>,
     /// Tamma's assumptions, with who made each (see [`super::assumed`]).
     pub assumed: Vec<super::assumed::Assumed>,
 }
 
-/// Where who asked for a run's current change is kept, when it was not the person.
+/// Where who asked for a run's current change is kept.
 const CHANGE_BY_SCOPE: &str = "requirements.change_by";
 
 /// How long after an earlier run stopped a follow-up in the same thread still inherits it.
@@ -491,8 +492,8 @@ pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
     Ok(d)
 }
 
-/// Who asked for the run's change, as kept: `None` is the person. Kept but not a name is an
-/// author this build cannot read, never the person.
+/// Who asked for the run's change, as kept: `None` when nothing is kept (not known to be the
+/// person's). Kept but not a name is an author this build cannot read, never the person.
 fn change_author<E>(kept: Option<std::result::Result<Value, E>>) -> Option<String> {
     kept.map(|v| {
         v.ok()

@@ -4996,6 +4996,24 @@ fn a_busy_note_settles_no_question_of_its_round() {
     brain.offline.store(false, Ordering::SeqCst);
     wf.requirements_resume(json!({})).unwrap();
     assert!(write_prompts(&model).last().unwrap().contains(LATE));
+    // The busy round is the person's own, told to the writer as added while Tamma worked.
+    let r = get(&wf, &run);
+    let busy = r["answers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["busy"] == true)
+        .cloned()
+        .unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(busy["by"], "person", "{busy}");
+    assert!(
+        write_prompts(&model)
+            .last()
+            .unwrap()
+            .contains("The person added while Tamma worked"),
+        "{:?}",
+        write_prompts(&model).last()
+    );
     respond(&wf, &run, "approve");
     assert_eq!(get(&wf, &run)["status"], "completed");
     wf.drive(&work).unwrap();
@@ -8117,7 +8135,12 @@ fn an_orchestrator_change_is_tammas_assumption_and_its_approval_goes_to_the_pers
     );
     tamma_says(&h, "Only you can approve these.", vec![]);
     let out = person_says(&wf, "How is it going?");
-    assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["reason"],
+        "These requirements state assumptions or leave open points, so only the person can approve them.",
+        "{out}"
+    );
     assert_eq!(approvals_by_orchestrator(&h), 0);
     assert_eq!(get(&wf, &run)["stage"], "approve");
 }
@@ -8145,7 +8168,12 @@ fn an_orchestrator_approval_naming_a_change_to_existing_behaviour_is_refused() {
     );
     tamma_says(&h, "Done.", vec![]);
     let out = wf.orc_wake("proj", &wake).unwrap();
-    assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["reason"],
+        "An approval takes no assumptions: name them with an answer or a change, so the person sees them before approving.",
+        "{out}"
+    );
     assert_eq!(approvals_by_orchestrator(&h), 0);
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "approve", "{r}");
@@ -8200,7 +8228,8 @@ fn the_orchestrators_answers_in_a_round_are_tammas_assumptions() {
     );
     tamma_says(&h, "Answered.", vec![]);
     let out = wf.orc_wake("proj", &wake).unwrap();
-    assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(out["tool_results"][0]["reason"], NOT_THEIRS, "{out}");
     assert_eq!(out["tool_results"][1]["status"], "completed", "{out}");
     let incorporate = model.last_prompt("incorporate");
     assert!(!incorporate.contains("The person's reply"), "{incorporate}");
@@ -8326,7 +8355,8 @@ fn an_arabic_option_the_person_picked_in_chat_is_their_answer() {
     tamma_says(&h, "تم.", vec![]);
     let out = person_says(&wf, "تابع من فضلك");
     let results = out["tool_results"].as_array().unwrap();
-    assert_ne!(results[0]["status"], "completed", "{out}");
+    assert_eq!(results[0]["status"], "failed", "{out}");
+    assert_eq!(results[0]["reason"], NOT_THEIRS, "{out}");
     assert_eq!(results[1]["status"], "completed", "{out}");
     assert_eq!(results[1]["result"]["answered_by"], "person", "{out}");
 
@@ -8893,7 +8923,12 @@ fn the_orchestrator_cannot_answer_the_rest_of_a_round_the_person_is_given() {
     );
     tamma_says(&h, "Done.", vec![]);
     let out = person_says(&wf, "Thanks");
-    assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["reason"],
+        "Only the person can decide this: their settings keep it for them. Give them the question with workflow.ask_person.",
+        "{out}"
+    );
     assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "ask", "{r}");
@@ -9127,8 +9162,8 @@ fn an_unreadable_changes_list_is_not_written_over() {
     }
 }
 
-/// One message is one answer: passing "Yes, both may export." on as the answer to two
-/// questions is refused.
+/// One message is one answer: the person's "Yes" is an option of both questions, but passed on
+/// as the answer to both it is refused, and no round is kept.
 #[test]
 fn one_message_answers_one_question() {
     let h = Harness::new();
@@ -9140,7 +9175,7 @@ fn one_message_answers_one_question() {
         json!([{"text": "May admins export?", "options": ["Yes", "No"]},
                {"text": "May accountants export?", "options": ["Yes", "No"]}]),
     );
-    let results = passed_on(&h, &wf, "Yes, both may export.", |msg| {
+    let results = passed_on(&h, &wf, "Yes", |msg| {
         vec![forward_answers(
             &work,
             msg,
@@ -9216,6 +9251,9 @@ fn the_persons_exact_words_are_kept() {
             )]
         });
         assert_eq!(results[0]["status"], "completed", "{results:?}");
+        // The tool receipt shows the sanitized copy: no local path.
+        let receipt = results[0]["result"]["person_words"].as_str().unwrap();
+        assert!(!receipt.contains("/srv/exports/invoices"), "{receipt}");
         let r = get(&wf, &run);
         assert_eq!(r["answers"][0]["answers"][0]["answer"], said.as_str());
     }
@@ -9326,6 +9364,82 @@ fn a_kept_change_with_no_author_keeps_the_approval_with_the_person() {
         } else {
             assert_eq!(result["status"], "completed", "{out}");
             assert_eq!(get(&wf, &run)["status"], "completed");
+        }
+    }
+}
+
+/// A whole message passed on as the note to a round of ONE question is the person's reply to
+/// it: it settles that question.
+#[test]
+fn a_whole_message_note_to_a_one_question_round_settles_it() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, _) = asked_in_chat(
+        &model,
+        &wf,
+        json!([{"text": "Who can export invoices?", "options": ["Admins", "Everyone"]}]),
+    );
+    let said = "Admins only, never accountants.";
+    let results = passed_on(&h, &wf, said, |msg| {
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer", "note": said,
+                "person_message_id": msg}),
+        }]
+    });
+    assert_eq!(results[0]["status"], "completed", "{results:?}");
+    let r = get(&wf, &run);
+    let round = &r["answers"][0];
+    assert_eq!(round["by"], "person", "{r}");
+    assert_eq!(round["note"], said, "{r}");
+    assert!(round["informs_only"].is_null(), "{r}");
+    assert!(
+        model
+            .last_prompt("incorporate")
+            .contains(&format!("The person's reply to round 1: {said}")),
+        "{}",
+        model.last_prompt("incorporate")
+    );
+}
+
+/// The person replies in the run's own thread to a round of two questions. "2" answers
+/// neither: it informs the document only. A whole option of exactly one question answers that
+/// one.
+#[test]
+fn a_direct_reply_to_a_round_of_two_questions_settles_only_an_option_it_names() {
+    for (said, expect) in [("2", None), ("Everyone", Some("Everyone"))] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        set_dial(&wf, 100);
+        model.push("assess", vague());
+        model.push(
+            "ask",
+            json!({"phase": "questions", "questions": [
+                {"text": "Who can export invoices?", "options": ["Admins", "Everyone"]},
+                {"text": "Which date range can be exported?", "options": ["This month", "Any"]}]}),
+        );
+        let run = start_from_chat(&h, &wf, "Started.", vec![]);
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "ask", "{r}");
+        let first = r["wait"]["questions"][0]["id"].clone();
+        let routed = person_says_on(&wf, &thread_of(&wf, &run), said);
+        assert_eq!(routed["requirements"]["route"], "answer", "{routed}");
+        let r = get(&wf, &run);
+        let round = &r["answers"][0];
+        assert_eq!(round["by"], "person", "{r}");
+        match expect {
+            None => {
+                assert_eq!(round["note"], said, "{r}");
+                assert_eq!(round["informs_only"], true, "{r}");
+                assert!(round["answers"].as_array().unwrap().is_empty(), "{r}");
+            }
+            Some(option) => {
+                assert!(round["note"].is_null(), "{r}");
+                assert_eq!(round["answers"][0]["question_id"], first, "{r}");
+                assert_eq!(round["answers"][0]["answer"], option, "{r}");
+            }
         }
     }
 }

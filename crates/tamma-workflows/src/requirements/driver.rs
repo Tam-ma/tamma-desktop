@@ -341,11 +341,11 @@ fn current_document_sha256(data: &store::LocalData) -> Option<String> {
         .map(|d| stages::sha256_hex(d.as_bytes()))
 }
 
-/// Why an answer with words the person did not give is refused.
 /// Refusal for routing a held message the person did not write as an answer or a change.
 const HELD_NOT_THE_PERSONS: &str =
     "That message is not the person's own, so it cannot answer their questions or change their requirements.";
 
+/// Why an answer with words the person did not give is refused.
 const NOT_THE_PERSONS_ANSWER: &str = "`answers` carry only the person's own words, passed on with person_message_id. Give your own choices in `assumptions` ({about, chose, keeps_existing, why}, with ask_id set to the question id): Tamma shows them as its assumptions, never as the person's answers.";
 
 /// What the Orchestrator's `workflow.answer` gives a requirements wait.
@@ -2205,6 +2205,11 @@ impl Workflows {
                             .filter_map(|r| std::mem::take(&mut r.unwritten).then(|| r.note.clone()).flatten())
                             .collect();
                         crate::inputs::keep(tx, LATE_SCOPE, run_id, &json!({"count": late_used + 1}))?;
+                        // The late messages are the person's own; beside an earlier change they
+                        // are no more theirs than it was.
+                        if data.change_request.is_none() {
+                            data.change_by = Some(crate::orc::asks::PERSON.to_owned());
+                        }
                         let change = match data.change_request.take() {
                             Some(c) if !c.trim().is_empty() => format!("{c}\n{}", notes.join("\n")),
                             _ => notes.join("\n"),
@@ -2888,12 +2893,12 @@ impl Workflows {
                 }
                 // What is passed on as the person's answer must be their words: the whole
                 // option they picked or their whole message, kept as they wrote it.
-                let options = |q: &str| {
+                let options = |q: &str| -> Vec<String> {
                     wait.questions
                         .iter()
-                        .find(|w| w.id == q)
-                        .map(|w| w.options.clone())
-                        .unwrap_or_default()
+                        .filter(|w| w.id == q)
+                        .flat_map(|w| w.options.iter().cloned())
+                        .collect()
                 };
                 for a in &mut answers {
                     a.answer = super::assumed::persons_answer(
@@ -2953,10 +2958,40 @@ impl Workflows {
                     let reply = answers.is_empty()
                         && wait.questions.len() == 1
                         && note.as_deref().is_some_and(theirs);
-                    let kept = reply || note.is_some() || answers.iter().any(|a| !theirs(&a.answer));
+                    let kept = note.is_some() || answers.iter().any(|a| !theirs(&a.answer));
                     (kept.then(|| words.clone()), !reply)
                 }
-                (None, None) => (note, false),
+                // The person's own note (on the card, or their chat message routed here) to a
+                // round of several questions settles none of them: it informs the document,
+                // and alone it answers one only when it is the whole option of exactly that one.
+                (None, None) => match note {
+                    Some(n) if rounds && wait.questions.len() > 1 && !answers.is_empty() => {
+                        (Some(n), true)
+                    }
+                    Some(n) if rounds && wait.questions.len() > 1 => {
+                        let picks: Vec<(&str, &str)> = wait
+                            .questions
+                            .iter()
+                            .filter_map(|q| {
+                                q.options
+                                    .iter()
+                                    .find(|o| super::assumed::picks_option(&n, o))
+                                    .map(|o| (q.id.as_str(), o.as_str()))
+                            })
+                            .collect();
+                        match picks.as_slice() {
+                            [(question, option)] => {
+                                answers.push(Answer {
+                                    question_id: (*question).to_owned(),
+                                    answer: (*option).to_owned(),
+                                });
+                                (None, false)
+                            }
+                            _ => (Some(n), true),
+                        }
+                    }
+                    note => (note, false),
+                },
             };
             let mut assumed = Vec::new();
             let tamma = |from: &str, chose: &str| super::assumed::Assumed {
@@ -3055,7 +3090,7 @@ impl Workflows {
                         text: text.to_owned(),
                         by: Some(crate::orc::asks::PERSON.to_owned()),
                     });
-                    data.change_by = None;
+                    data.change_by = Some(crate::orc::asks::PERSON.to_owned());
                     // The person's own change settles what of Tamma's keeps existing
                     // behaviour; the rest stays until they approve it.
                     super::assumed::after_persons_change(&mut data.assumed);

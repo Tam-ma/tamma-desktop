@@ -257,38 +257,60 @@ pub(crate) fn persons_answer(words: &str, answer: &str, options: &[String]) -> O
     whole_message(said, answer).then(|| said.to_owned())
 }
 
-/// The option the person picked by its number, when `said` is only a number (a trailing full
-/// stop aside) and that number is not also a word of another option ("2" is no pick between
-/// "2 weeks" and "1 week").
-fn by_number<'a>(said: &str, options: &'a [String]) -> Option<&'a String> {
-    let n = number(&folded(said))?;
-    let i = n.checked_sub(1)?;
-    let option = options.get(i)?;
-    let elsewhere = options
-        .iter()
-        .enumerate()
-        .any(|(k, o)| k != i && plain(o).split_whitespace().any(|w| number(w) == Some(n)));
-    (!elsewhere).then_some(option)
+/// Whether the person's message `said` is the whole option `option`, as it reads or in a
+/// spelling that cannot change its meaning ([`folded`]); a question is never a pick.
+pub(crate) fn picks_option(said: &str, option: &str) -> bool {
+    let said = said.trim();
+    !said.contains('?')
+        && !said.contains('\u{061F}')
+        && !plain(said).is_empty()
+        && (option.trim() == said || folded(option) == folded(said))
 }
 
-/// `s` with only what cannot change its meaning folded: NFKC, case, whitespace (around it, and
-/// runs of it as one space), combining marks such as Arabic harakat, the tatweel, quotes
-/// around it and one trailing full stop. Every other symbol counts.
+/// The option the person picked by its number, when `said` is only a number (a trailing full
+/// stop aside) and no option has a digit of its own ("2" is no pick among "2GB" and "1GB", or
+/// "2 weeks" and "1 week").
+fn by_number<'a>(said: &str, options: &'a [String]) -> Option<&'a String> {
+    if options.iter().any(|o| o.chars().any(char::is_numeric)) {
+        return None;
+    }
+    options.get(number(&folded(said))?.checked_sub(1)?)
+}
+
+/// `s` with only what cannot change its meaning folded: canonical composition (NFC, so an
+/// alef with its hamza or madda is one letter however it was typed), case, whitespace (around
+/// it, and runs of it as one space), the Arabic harakat (U+064B to U+0652, U+0670) and the
+/// tatweel, one matched pair of quotes around it and one trailing full stop. Every other mark
+/// and symbol counts: "ดู" is not "ดี", "कि" is not "की", "2⁵" is not "25", and `5"` is not 5.
 fn folded(s: &str) -> String {
-    use unicode_normalization::char::is_combining_mark;
     use unicode_normalization::UnicodeNormalization;
-    const QUOTES: &[char] = &[
-        '"', '\'', '\u{201C}', '\u{201D}', '\u{2018}', '\u{2019}', '\u{00AB}', '\u{00BB}',
+    const PAIRS: &[(char, char)] = &[
+        ('"', '"'),
+        ('\'', '\''),
+        ('\u{201C}', '\u{201D}'),
+        ('\u{2018}', '\u{2019}'),
+        ('\u{00AB}', '\u{00BB}'),
     ];
+    let harakat = |c: char| matches!(c, '\u{064B}'..='\u{0652}' | '\u{0670}' | '\u{0640}');
     let s: String = s
-        .nfkc()
-        .filter(|c| !is_combining_mark(*c) && *c != '\u{0640}')
+        .nfc()
+        .filter(|c| !harakat(*c))
         .flat_map(char::to_lowercase)
         .collect();
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let s = s.trim_matches(QUOTES).trim();
-    let s = s.strip_suffix('.').map_or(s, str::trim_end);
-    s.trim_matches(QUOTES).trim().to_owned()
+    let unquote = |s: &str| -> String {
+        let mut chars = s.chars();
+        match (chars.next(), chars.next_back()) {
+            (Some(a), Some(b)) if PAIRS.contains(&(a, b)) => chars.as_str().trim().to_owned(),
+            _ => s.to_owned(),
+        }
+    };
+    let s = unquote(&s);
+    let s = s
+        .strip_suffix('.')
+        .map_or(s.as_str(), str::trim_end)
+        .to_owned();
+    unquote(&s)
 }
 
 /// Whether `text` is the person's whole message `words` (letters and digits compared as
@@ -564,6 +586,55 @@ mod tests {
             persons_answer("2.", "PDF", &formats).as_deref(),
             Some("PDF")
         );
+    }
+
+    #[test]
+    fn a_number_picks_nothing_when_an_option_has_digits_of_its_own() {
+        for options in [
+            &["2GB", "1GB"][..],
+            &["2x", "1x"],
+            &["24h", "12h", "2h"],
+            &["H2", "H1"],
+            &["2 weeks", "1 week"],
+        ] {
+            let options: Vec<String> = options.iter().map(|o| (*o).to_owned()).collect();
+            for answer in &options {
+                assert_eq!(persons_answer("2", answer, &options), None, "{options:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_arabic_harakat_tatweel_case_spacing_paired_quotes_and_a_full_stop_fold() {
+        // Other scripts' marks, superscripts and a lone quote all count.
+        for (a, b) in [
+            ("ดู", "ดี"),
+            ("कि", "की"),
+            ("2⁵", "25"),
+            ("5\"", "5"),
+            ("5'", "5"),
+        ] {
+            assert_ne!(folded(a), folded(b), "{a} {b}");
+        }
+        // An alef with its madda, typed whole or as alef plus madda, is one letter.
+        assert_eq!(folded("\u{0627}\u{0653}"), folded("\u{0622}"));
+        assert_eq!(folded("«PDF»"), "pdf");
+        assert_eq!(folded("«PDF\""), "«pdf\"");
+    }
+
+    #[test]
+    fn a_question_picks_no_option_even_one_that_is_a_question() {
+        let options = vec!["Why not?".to_owned(), "No".to_owned()];
+        // Not the option: their own words are kept.
+        assert_eq!(
+            persons_answer("why not?", "Why not?", &options).as_deref(),
+            Some("why not?")
+        );
+        assert_eq!(
+            persons_answer("why not\u{061F}", "Why not?", &options).as_deref(),
+            Some("why not\u{061F}")
+        );
+        assert_eq!(persons_answer("No", "No", &options).as_deref(), Some("No"));
     }
 
     #[test]
