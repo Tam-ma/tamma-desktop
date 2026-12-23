@@ -815,8 +815,7 @@ pub struct BrainWorkflowStart<'a> {
 pub const CLOUD_PREFIX: &str = "tamma-ai.";
 
 /// Escalation `reason_code` of a Tamma AI run the cell could not answer about after a restart,
-/// [`CLOUD_RESUME_TRIES`] times in a row, or that was stopped again that often in a row before
-/// it ran a full poll after going on.
+/// [`CLOUD_RESUME_TRIES`] times in a row.
 pub const RESUME_TRIES_SPENT: &str = "resume_tries_spent";
 /// How often in a row a resume the cell could not answer is tried before the person is asked:
 /// with [`cloud_backoff_ms`], about 18.5 minutes. "In a row" counts the cell's failures only:
@@ -824,9 +823,6 @@ pub const RESUME_TRIES_SPENT: &str = "resume_tries_spent";
 /// counts nor breaks the row, and any answer of the cell's starts it again. A safety floor
 /// until a flow sets the bound (TAM-155: an inline `cloud.resume {max_tries}` step).
 pub(crate) const CLOUD_RESUME_TRIES: u64 = 12;
-/// How often the cloud loop reads a running Tamma AI run's status, and the least time between
-/// a resume that went on and the next resume of the same run in the same drive.
-const CLOUD_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 /// The first wait before a Tamma AI run is asked about again; each try doubles it.
 const CLOUD_BACKOFF_BASE_MS: i64 = 1_000;
 /// The longest wait between two tries.
@@ -7852,21 +7848,23 @@ impl Workflows {
         };
         let tries = field("resume_retries");
         let cell_tries = field("cell_resume_tries") + u64::from(cell);
-        self.save_cloud_binding_state(
-            &wf.workflow_id,
-            playbook,
-            &json!({
-                "run_id": run_id,
-                "playbook": playbook,
-                "continuations": field("continuations"),
-                "consecutive_restarts": field("consecutive_restarts"),
-                "resume_retries": tries + 1,
-                "cell_resume_tries": cell_tries,
-                "retry_after_ms": self.now_ms().saturating_add(cloud_backoff_ms(tries)),
-            }),
-            None,
-        )?;
-        if cell && cell_tries >= CLOUD_RESUME_TRIES {
+        let spent = cell && cell_tries >= CLOUD_RESUME_TRIES;
+        let mut binding = json!({
+            "run_id": run_id,
+            "playbook": playbook,
+            "continuations": field("continuations"),
+            "consecutive_restarts": field("consecutive_restarts"),
+            "resume_retries": tries + 1,
+            "cell_resume_tries": cell_tries,
+        });
+        // The person asked once the tries are spent is not made to wait: their go-on asks the
+        // cell at once, so no wait is set for it.
+        if !spent {
+            binding["retry_after_ms"] =
+                json!(self.now_ms().saturating_add(cloud_backoff_ms(tries)));
+        }
+        self.save_cloud_binding_state(&wf.workflow_id, playbook, &binding, None)?;
+        if spent {
             return Ok(Step::CloudEscalated {
                 run_id: run_id.to_owned(),
                 reason: Some(RESUME_TRIES_SPENT.to_owned()),
@@ -8231,10 +8229,6 @@ impl Workflows {
         // while this drive still watches it is a new stop, picked up again the same way, never
         // continued by a fresh run.
         let mut resume_tried_for: Option<String> = None;
-        // When a resume in this drive last went on, while the run has not yet run a full poll
-        // since; and how often in a row it was stopped again before it did (see below).
-        let mut went_on_at: Option<std::time::Instant> = None;
-        let mut quick_stops: u64 = 0;
         loop {
             let active = self.read(|c| {
                 Ok(matches!(
@@ -8289,10 +8283,7 @@ impl Workflows {
                     }
                     consecutive_restarts = 0;
                     restarts_this_drive = 0;
-                    std::thread::sleep(CLOUD_POLL);
-                    // It ran a full poll since it went on: a later stop is no quick one.
-                    quick_stops = 0;
-                    went_on_at = None;
+                    std::thread::sleep(std::time::Duration::from_millis(250))
                 }
                 "cancelled" => {
                     return Ok(Step::Rejected {
@@ -8302,20 +8293,10 @@ impl Workflows {
                 "interrupted" if resume_tried_for.as_deref() != Some(&id) => {
                     // Tamma stopped while the run was live: the same run goes on where the
                     // cell says it is, before any fresh run would repeat its finished steps.
+                    // While this process is stopping (from `close_load_gate`), no resume is
+                    // asked: the run stays bound, picked up once Tamma starts again.
+                    self.unless_shutting_down()?;
                     resume_tried_for = Some(id.clone());
-                    // A run that went on and is stopped again before it ran a full poll is
-                    // asked again at least a poll after it went on, never in a tight loop,
-                    // and only so often in a row: then the person is asked.
-                    if let Some(at) = went_on_at {
-                        quick_stops += 1;
-                        if quick_stops >= CLOUD_RESUME_TRIES {
-                            return Ok(Step::CloudEscalated {
-                                run_id: id,
-                                reason: Some(RESUME_TRIES_SPENT.to_owned()),
-                            });
-                        }
-                        std::thread::sleep(CLOUD_POLL.saturating_sub(at.elapsed()));
-                    }
                     let said = match cloud.resume(wf, &id) {
                         Ok(crate::service::CloudResume::Resumed) => Some(None),
                         Ok(crate::service::CloudResume::Ended { reason }) => Some(Some(reason)),
@@ -8329,10 +8310,11 @@ impl Workflows {
                         Ok(crate::service::CloudResume::Finished) => {
                             self.cloud_resume_answered(wf, playbook)?;
                             resume_tried_for = None;
-                            went_on_at = Some(std::time::Instant::now());
                             None
                         }
+                        // The cell answered: its tries are forgotten, as on any answer.
                         Ok(crate::service::CloudResume::Escalated { reason }) => {
+                            self.cloud_resume_answered(wf, playbook)?;
                             return Ok(Step::CloudEscalated {
                                 run_id: id,
                                 reason: Some(reason),
@@ -8357,10 +8339,8 @@ impl Workflows {
                     if said.is_some() {
                         self.cloud_resume_answered(wf, playbook)?;
                         resume_tried_for = None;
-                        went_on_at = Some(std::time::Instant::now());
                     }
-                    // Said once for a run of quick stops, not at every one.
-                    if let Some(ended) = said.filter(|_| quick_stops == 0) {
+                    if let Some(ended) = said {
                         if let Err(e) = self.note_cloud_resumed(wf, &id, ended.as_deref()) {
                             tracing::warn!(
                                 code = e.stable_code().unwrap_or("unknown"),

@@ -570,11 +570,9 @@ impl DaemonExecutor {
         else {
             return Ok(());
         };
-        let kept = serde_json::from_value::<KeptDelivery>(kept)
-            .map_err(|_| NotRestored::Unusable(KEPT_DELIVERY_UNUSABLE))?;
-        if kept.run_id != run_id {
+        let Some(kept) = kept_delivery_of(kept, run_id)? else {
             return Ok(());
-        }
+        };
         // The checkout still holding the kept change is the one the run goes on in: a review
         // after the restart reads the change from it, and nothing asks to create it again.
         let held_in = kept
@@ -2590,16 +2588,33 @@ impl DaemonExecutor {
 
 /// The escalation codes Tamma itself gives a Tamma AI run (the cell's own reasons are its own,
 /// TAM-154): each goes with the escalation to the person, who reads it in their language.
-const TAMMA_ESCALATIONS: [&str; 4] = [
+const TAMMA_ESCALATIONS: [&str; 5] = [
     tamma_brain_client::service::HISTORY_INCOMPLETE,
     tamma_brain_client::service::RESUME_REFUSED,
     tamma_brain_client::service::ENDED_ON_CELL,
+    tamma_brain_client::service::RUN_TOKEN_NOT_KEPT,
     KEPT_DELIVERY_UNUSABLE,
 ];
 
 /// Escalation code of a run whose kept delivery state was read back after a restart and no
 /// longer parses: reading it again gives the same, and the run never goes on without it.
 pub(crate) const KEPT_DELIVERY_UNUSABLE: &str = "kept_delivery_unusable";
+
+/// The delivery state kept for `run_id`, from what the workflow kept: `None` when it is
+/// another run's leftover (its `run_id` read first, so a leftover that no longer parses is
+/// ignored too). One that does not say whose it is, or that is this run's and no longer
+/// parses, cannot be used.
+fn kept_delivery_of(
+    kept: Value,
+    run_id: &str,
+) -> Result<Option<KeptDelivery>, tamma_brain_client::NotRestored> {
+    let unusable = tamma_brain_client::NotRestored::Unusable(KEPT_DELIVERY_UNUSABLE);
+    match kept.get("run_id").and_then(Value::as_str) {
+        None => Err(unusable),
+        Some(whose) if whose != run_id => Ok(None),
+        Some(_) => serde_json::from_value(kept).map(Some).map_err(|_| unusable),
+    }
+}
 
 /// What the person is told when a restart finds a run's checkout no longer holding its
 /// change: still there with other content, made again from the run's branch, or lost.
@@ -8042,6 +8057,27 @@ mod tests {
 
     /// A run's kept delivery that its store cannot give back now is tried again: the run never
     /// goes on without it, and asking again may read it.
+    #[test]
+    fn another_runs_kept_delivery_is_ignored_even_when_it_no_longer_parses() {
+        use tamma_brain_client::NotRestored;
+        let unusable = Err(NotRestored::Unusable(KEPT_DELIVERY_UNUSABLE));
+        assert_eq!(
+            kept_delivery_of(json!({"run_id": "run-old"}), "run-1").map(|k| k.is_some()),
+            Ok(false),
+            "another run's leftover"
+        );
+        assert_eq!(
+            kept_delivery_of(json!({"run_id": "run-1"}), "run-1").map(|k| k.is_some()),
+            unusable,
+            "this run's, no longer parsing"
+        );
+        assert_eq!(
+            kept_delivery_of(json!({"run_id": 5}), "run-1").map(|k| k.is_some()),
+            unusable,
+            "whose it is cannot be read"
+        );
+    }
+
     #[test]
     fn a_kept_delivery_the_store_cannot_give_back_is_tried_again() {
         let dir = tempfile::tempdir().unwrap();

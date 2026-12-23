@@ -1414,6 +1414,7 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.escalated.resumeRefused": "لم يسمح Tamma AI لهذا العمل بالاستمرار بعد إعادة تشغيل Tamma. لم يُكرَّر شيء. ابدأه من جديد إن كنت ما زلت تريده.",
   "tammaAi.escalated.endedOnCell": "انتهى هذا العمل على Tamma AI بينما كان Tamma متوقّفًا، ولا يعرف Tamma كيف انتهى. لم يُكرَّر شيء. راجع النتيجة، وابدأه من جديد إن كنت ما زلت تريده.",
   "tammaAi.escalated.keptDeliveryUnusable": "لم يتمكّن Tamma من قراءة ما وصل إليه هذا العمل قبل توقّفه، لذا لم يستمر. لم يُسلَّم شيء. ابدأه من جديد إن كنت ما زلت تريده.",
+  "tammaAi.escalated.runTokenNotKept": "لم يتمكّن Tamma من حفظ ما يحتاجه لمتابعة هذا العمل بعد إعادة تشغيله، لذا لم يستمر. لم يُكرَّر شيء. ابدأه من جديد إن كنت ما زلت تريده.",
   "tammaAi.run.status.halted": "متوقف مؤقتًا",
   "tammaAi.run.status.retired": "يحتاج إلى الإصدار الحالي من مسار العمل",
   "tammaAi.run.status.failed": "يحتاج إلى متابعة",

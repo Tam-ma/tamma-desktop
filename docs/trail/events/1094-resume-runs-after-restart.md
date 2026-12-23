@@ -32,6 +32,10 @@ A graceful stop cancelled every live Brain run (the driver read Tamma's own shut
 - A try that finds another try driving the run, or that finds Tamma stopping, must say so and nothing else: "already driven" read as "went on" posts a chat line for a run this try never touched.
 - A restart test that drops "the change" must name every commit the run keeps for it: the commit step makes its own commit of the same tree, so deleting only the implement commit left the delivered one, and the checkout was made again holding it.
 - A guard that allows one try per drive must be re-armed once the try succeeds. The engine tried a resume once per run per drive, so a run that went on and was stopped again while the same drive still watched it fell through to the fresh-continuation arm during shutdown, and that start's `cancelled` failed the work. A second stop is a new stop.
+- "Stopping" starts when the first part of the shutdown starts, not when the last part does. The load gate closed up to 30 s before the brain service was cancelled, and in that window each step was turned away as stopping and then resumed again. One process-wide flag, set at the first shutdown step and read before a resume, closes the window. It also made a bound written for that window unreachable, so the bound was deleted.
+- Keep a value the remote side has rotated in the same breath as the call that rotated it, before any check that can end the try. If it cannot be kept, stop for good: the old value is spent.
+- A refusal from a list endpoint is about the list, not the item. Ask the item itself before you act on it.
+- A wait saved before an escalation outlives the escalation: the person's go-on then waits it out. The step that hands over to the person must not leave one.
 
 ## Keep doing
 - Test restarts through the real daemon with `MockBrain` holding a step, and mutation-check the guard (with the ledger check off, the push test never finishes).

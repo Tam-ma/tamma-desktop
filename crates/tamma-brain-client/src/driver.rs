@@ -1416,9 +1416,11 @@ impl HumanWaits {
 }
 
 /// The most doublings of the poll between two asks whether a run still waits
-/// ([`RemoteRunDriver::wait_closed_by_cell`]): 64 polls.
+/// ([`RemoteRunDriver::wait_closed_by_cell`]): 64 polls. A safety floor until a flow sets the
+/// bound (TAM-155).
 const STILL_OPEN_ASK_DOUBLINGS: u32 = 6;
-/// How long the cancel of a run escalated mid-wait waits for the cell.
+/// The longest the cancel of a run escalated mid-wait waits for the cell (never longer than
+/// one event poll). A safety floor until a flow sets the bound (TAM-155).
 const CANCEL_ON_CELL_WAIT: Duration = Duration::from_secs(10);
 
 /// How often the run is asked whether it still waits while its history stays incomplete.
@@ -3356,12 +3358,26 @@ impl RemoteRunDriver {
 
     /// Cancels `run_id` on the cell, once and without waiting long: a run whose wait nothing
     /// here can read any more is escalated, and its run on the cell would otherwise stay open
-    /// with nothing to drive it (a wait with no deadline never closes by itself).
+    /// with nothing to drive it (a wait with no deadline never closes by itself). Tamma
+    /// stopping ends the wait at once: the escalation is not held up by it.
     async fn cancel_on_cell(&self, run_id: &str, run_token: &str) {
         let req = crate::protocol::CancelRunRequest {
             run_token: run_token.to_owned(),
         };
-        match tokio::time::timeout(CANCEL_ON_CELL_WAIT, self.brain.cancel_run(&req)).await {
+        let stopping = async {
+            match &self.stopping {
+                Some(t) => t.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        let sent = tokio::select! {
+            _ = stopping => return,
+            sent = tokio::time::timeout(
+                CANCEL_ON_CELL_WAIT.min(self.event_poll),
+                self.brain.cancel_run(&req),
+            ) => sent,
+        };
+        match sent {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => tracing::info!(
                 run_id,
@@ -3390,11 +3406,7 @@ impl RemoteRunDriver {
         run_token: &str,
         wait_id: &str,
     ) -> Option<CellWait> {
-        let definite = |e: &BrainClientError| {
-            matches!(e, BrainClientError::Api { .. })
-                && !e.cell_may_answer_later()
-                && !e.this_computer_can_fix()
-        };
+        let definite = BrainClientError::cells_answer_for_good;
         let all = ActiveRunsRequest::default();
         match self.cancellable(self.brain.active_runs(&all)).await {
             Ok(list) => {
@@ -3405,8 +3417,9 @@ impl RemoteRunDriver {
                     return Some(CellWait::Open);
                 }
             }
-            Err(e) if e.http_status() == Some(404) => {}
-            Err(e) if definite(&e) => return Some(CellWait::CannotTell),
+            // The list's own refusal (Lite has none, `404`; a `400`, `403` or `422`) says
+            // nothing of the run: the run itself is asked.
+            Err(e) if e.http_status() == Some(404) || definite(&e) => {}
             Err(_) => return None,
         }
         let req = RespondRequest {

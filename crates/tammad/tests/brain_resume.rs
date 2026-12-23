@@ -875,7 +875,7 @@ async fn notice_of(c: &mut Client, workflow_id: &str) -> String {
         if let Some(n) = shown["notice"].as_str() {
             return n.to_owned();
         }
-        assert!(Instant::now() < deadline, "no notice: {shown}");
+        assert!(Instant::now() < deadline, "no notice: {}", shown["status"]);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
@@ -1028,7 +1028,7 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost, again: bool) {
     }
     // The next try is a second away.
     let tried = status(&mut c, &workflow).await;
-    assert!(tried["notice"].is_null(), "{tried}");
+    assert!(tried["notice"].is_null());
     if lost != Lost::Changed {
         assert!(!checkout.exists(), "nothing was made again");
     }
@@ -1066,7 +1066,7 @@ async fn stopped_before_push_and_checkout_lost(lost: Lost, again: bool) {
         // it made again is no person's change, and is said no differently.
         let (d, mut c) = boot(&home, &mock).await;
         let shown = status(&mut c, &workflow).await;
-        assert_eq!(shown["notice_code"], code, "{shown}");
+        assert_eq!(shown["notice_code"], code);
         assert_eq!(worktrees(&repo), before, "the same checkout");
         assert!(checkout.join("change.txt").exists(), "with the change");
         (d, c)
@@ -1195,6 +1195,8 @@ async fn a_kept_delivery_that_no_longer_parses_asks_the_person() {
         drive_cards(&mut c, &mock, &workflow, || mock.held_hits() == 1).await;
         let kept = status(&mut c, &workflow).await["outputs"]["cloud_delivery"].clone();
         assert!(kept.is_object(), "a delivery is kept before the stop");
+        // The review ran once before the stop: what the delivery was kept from.
+        assert_eq!(turns_for(&home, "review"), 1);
         d.shutdown().await;
 
         let db = rusqlite::Connection::open(home.root.path().join("workflows/workflows.sqlite"))
@@ -1227,7 +1229,7 @@ async fn a_kept_delivery_that_no_longer_parses_asks_the_person() {
         assert_eq!(brain["escalation_code"], "kept_delivery_unusable");
         assert!(brain["last_error_code"].is_null());
         assert_eq!(mock.count("/v1/workflows/start"), 1, "no fresh run");
-        assert_eq!(turns_for(&home, "review"), 0, "nothing ran again");
+        assert_eq!(turns_for(&home, "review"), 1, "nothing ran again");
         assert_eq!(
             push_effects(&mut c, &workflow).await,
             0,

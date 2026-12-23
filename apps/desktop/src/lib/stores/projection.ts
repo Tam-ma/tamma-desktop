@@ -289,6 +289,8 @@ function tammaAiEscalationText(code: string | null): string | null {
       return i18n.t("tammaAi.escalated.endedOnCell");
     case "kept_delivery_unusable":
       return i18n.t("tammaAi.escalated.keptDeliveryUnusable");
+    case "run_token_not_kept":
+      return i18n.t("tammaAi.escalated.runTokenNotKept");
     default:
       return null;
   }

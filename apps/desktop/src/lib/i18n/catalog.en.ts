@@ -1359,6 +1359,7 @@ export const en = {
   "tammaAi.escalated.resumeRefused": "Tamma AI would not let this work go on after Tamma restarted. Nothing was done twice. Start it again if you still want it.",
   "tammaAi.escalated.endedOnCell": "This work ended on Tamma AI while Tamma was stopped, and Tamma cannot tell how. Nothing was done twice. Check the result, and start it again if you still want it.",
   "tammaAi.escalated.keptDeliveryUnusable": "Tamma could not read back what this work had reached before it stopped, so it did not go on. Nothing was delivered. Start it again if you still want it.",
+  "tammaAi.escalated.runTokenNotKept": "Tamma could not save what it needs to go on with this work after it restarted, so it did not go on. Nothing was done twice. Start it again if you still want it.",
   "tammaAi.run.status.halted": "Paused",
   "tammaAi.run.status.retired": "Needs the current workflow version",
   "tammaAi.run.status.failed": "Needs attention",

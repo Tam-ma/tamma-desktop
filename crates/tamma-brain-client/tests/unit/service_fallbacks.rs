@@ -166,3 +166,36 @@ fn run_pending_attaches_root_run_id_for_child_waits_and_omits_it_for_root_waits(
     assert_eq!(child_entry["root_run_id"], "root-run", "{child_entry}");
     Ok(())
 }
+
+/// A resume try that failed on this computer (its store, its input, its Brain URL) is not the
+/// cell's answer: it is tried again and counted (`CellLater`), never refused for good and
+/// never left uncounted. A refusal of the cell's own asks the person; what only this
+/// computer can put right waits uncounted.
+#[test]
+fn a_resume_try_that_failed_here_is_tried_again_and_counted() {
+    for here in [
+        BrainClientError::Local(String::new()),
+        BrainClientError::Invalid(String::new()),
+        BrainClientError::InvalidUrl(String::new()),
+    ] {
+        assert!(
+            matches!(failed_try(&here), Pick::CellLater),
+            "{}",
+            here.stable_code()
+        );
+    }
+    let refused = BrainClientError::Api {
+        status: 403,
+        code: Some(crate::protocol::ErrorCode::Forbidden),
+        message: String::new(),
+        retry_after_ms: None,
+    };
+    assert!(matches!(
+        failed_try(&refused),
+        Pick::Escalate(RESUME_REFUSED)
+    ));
+    assert!(matches!(
+        failed_try(&BrainClientError::NotSignedIn),
+        Pick::Later
+    ));
+}

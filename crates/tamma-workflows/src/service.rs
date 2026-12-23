@@ -381,8 +381,9 @@ pub enum CloudResume {
     Finished,
     /// The person is asked, for `reason`: nothing tells where the run stopped
     /// (`history_incomplete`), the cell refused the resume for good (`resume_refused`), it
-    /// finished in a way Tamma cannot end it with (`ended_on_cell`), or what it had reached
-    /// here cannot be used (`kept_delivery_unusable`). It is neither redone nor skipped.
+    /// finished in a way Tamma cannot end it with (`ended_on_cell`), what it had reached here
+    /// cannot be used (`kept_delivery_unusable`), or the new run token the cell gave it could
+    /// not be kept (`run_token_not_kept`). It is neither redone nor skipped.
     Escalated { reason: String },
     /// The run had ended on the cell while Tamma was stopped, for `reason` (`wait_expired`,
     /// `run_expired`): it ends here the same way.
@@ -502,6 +503,9 @@ pub struct WorkflowState {
     pub(crate) process_control: Mutex<Option<Arc<dyn crate::processes::ProcessControl>>>,
     /// The gate before heavy steps; off until the host turns it on.
     pub(crate) load_gate: Mutex<Option<Arc<crate::machine::LoadGate>>>,
+    /// Set once this process stops ([`Workflows::close_load_gate`]), with or without a gate:
+    /// from then on no step is let in and no interrupted run is resumed.
+    pub(crate) stopping: std::sync::atomic::AtomicBool,
     /// Held while a shared flow's start checks for a run and starts one: two triggers at once
     /// start one run.
     pub(crate) shared_flow_starts: Mutex<()>,
@@ -667,6 +671,7 @@ impl Workflows {
             thread_states: Mutex::new(None),
             process_control: Mutex::new(None),
             load_gate: Mutex::new(None),
+            stopping: std::sync::atomic::AtomicBool::new(false),
             shared_flow_starts: Mutex::new(()),
             stop_reruns: Mutex::default(),
             left_processes_due: std::sync::atomic::AtomicBool::default(),

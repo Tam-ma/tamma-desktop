@@ -207,6 +207,27 @@ impl BrainClientError {
         ) || (self.http_status() == Some(401) && self.code() == Some(ErrorCode::Unauthorized))
     }
 
+    /// A refusal that is the cell's own answer for good: a structured answer of the cell's that
+    /// it may not answer otherwise later and that this computer cannot put right. Anything
+    /// that failed here (a cancel, a stop, the local store, an answer that cannot be read) is
+    /// not.
+    pub(crate) fn cells_answer_for_good(&self) -> bool {
+        matches!(self, BrainClientError::Api { .. })
+            && !self.cell_may_answer_later()
+            && !self.this_computer_can_fix()
+    }
+
+    /// A try that failed on this computer, before or after the cell was asked (its local state,
+    /// its input, its Brain URL): not the cell's answer, and nothing the person can put right.
+    pub(crate) fn failed_here(&self) -> bool {
+        matches!(
+            self,
+            BrainClientError::Local(_)
+                | BrainClientError::Invalid(_)
+                | BrainClientError::InvalidUrl(_)
+        )
+    }
+
     /// The seat is not (or no longer) authorized: bearer rejected or device revoked.
     pub fn is_unauthorized(&self) -> bool {
         matches!(self.http_status(), Some(401))
@@ -304,5 +325,63 @@ mod tests {
         };
         assert!(gw_426_untyped.is_update_required());
         assert_eq!(gw_426_untyped.stable_code(), PROTOCOL_UPDATE_REQUIRED);
+    }
+
+    fn api(status: u16, code: Option<ErrorCode>) -> BrainClientError {
+        BrainClientError::Api {
+            status,
+            code,
+            message: String::new(),
+            retry_after_ms: None,
+        }
+    }
+
+    /// Only a structured refusal of the cell's that asking again would repeat is its answer
+    /// for good; a cancel, a stop, this computer's own failures and an unreadable answer are
+    /// not, and neither is a refusal the cell may lift or this computer can put right.
+    #[test]
+    fn only_the_cells_own_lasting_refusal_is_its_answer_for_good() {
+        for answer in [
+            api(400, Some(ErrorCode::BadRequest)),
+            api(403, Some(ErrorCode::Forbidden)),
+            api(422, None),
+        ] {
+            assert!(answer.cells_answer_for_good(), "{}", answer.stable_code());
+        }
+        for not in [
+            BrainClientError::Cancelled,
+            BrainClientError::Stopping,
+            BrainClientError::Local(String::new()),
+            BrainClientError::Invalid(String::new()),
+            BrainClientError::InvalidUrl(String::new()),
+            BrainClientError::Protocol(String::new()),
+            BrainClientError::Transport(String::new()),
+            BrainClientError::NotSignedIn,
+            api(401, Some(ErrorCode::Unauthorized)),
+            api(429, None),
+            api(503, Some(ErrorCode::Unavailable)),
+        ] {
+            assert!(!not.cells_answer_for_good(), "{}", not.stable_code());
+        }
+    }
+
+    /// What failed on this computer: its store, its input, its Brain URL; nothing else.
+    #[test]
+    fn a_failure_here_is_this_computers_state_input_or_url() {
+        for here in [
+            BrainClientError::Local(String::new()),
+            BrainClientError::Invalid(String::new()),
+            BrainClientError::InvalidUrl(String::new()),
+        ] {
+            assert!(here.failed_here(), "{}", here.stable_code());
+        }
+        for not in [
+            BrainClientError::Cancelled,
+            BrainClientError::Protocol(String::new()),
+            BrainClientError::Transport(String::new()),
+            api(403, Some(ErrorCode::Forbidden)),
+        ] {
+            assert!(!not.failed_here(), "{}", not.stable_code());
+        }
     }
 }

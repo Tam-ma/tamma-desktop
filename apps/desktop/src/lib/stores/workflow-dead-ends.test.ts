@@ -217,6 +217,7 @@ describe("WORKFLOW.RUN.* and WORKFLOW.STAGE.* projection", () => {
       ["resume_refused", "tammaAi.escalated.resumeRefused"],
       ["ended_on_cell", "tammaAi.escalated.endedOnCell"],
       ["kept_delivery_unusable", "tammaAi.escalated.keptDeliveryUnusable"],
+      ["run_token_not_kept", "tammaAi.escalated.runTokenNotKept"],
     ] as const) {
       try {
         i18n.setLocale("en");

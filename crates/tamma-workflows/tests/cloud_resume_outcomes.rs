@@ -205,6 +205,30 @@ fn a_resume_while_tamma_stops_again_leaves_the_same_run_for_the_next_restart() {
     assert_eq!(again.resumes(), 1);
 }
 
+/// Between closing the load gate and cancelling the brain service, Tamma is already stopping:
+/// a run read `interrupted` then is never asked to resume (no `respond {resume_state}`), its
+/// drive ends `DAEMON_STOPPING`, and it stays bound for the restart.
+#[test]
+fn a_run_read_interrupted_while_tamma_stops_is_not_resumed_and_waits_for_the_restart() {
+    let (h, id) = interrupted();
+    let planner = Restarted::new([]);
+    let next = restarted(&h, &planner);
+    next.close_load_gate();
+    assert_eq!(
+        next.drive(&id).unwrap_err().stable_code(),
+        Some(tamma_workflows::ports::DAEMON_STOPPING)
+    );
+    assert_eq!(planner.resumes(), 0);
+    let saved = common::status(&h.open(), &id);
+    assert_eq!(saved["status"], "running");
+    assert_eq!(saved["outputs"]["cloud_binding"]["run_id"], "server-run");
+    assert!(chat_lines(&h).is_empty());
+
+    let again = Restarted::new([CloudResume::Resumed]);
+    assert_eq!(restarted(&h, &again).drive(&id).unwrap(), "escalated");
+    assert_eq!(again.resumes(), 1);
+}
+
 #[test]
 fn a_run_that_ran_past_its_time_while_tamma_was_stopped_says_so_in_the_chat() {
     let (h, id) = interrupted();
@@ -352,12 +376,23 @@ fn a_run_another_try_drives_is_left_to_it() {
 #[test]
 fn a_run_nothing_tells_where_it_stopped_asks_the_person_saying_why() {
     let (h, id) = interrupted();
-    let planner = Restarted::new([CloudResume::Escalated {
-        reason: "history_incomplete".into(),
-    }]);
+    let planner = Restarted::new([
+        CloudResume::CellUnavailable,
+        CloudResume::Escalated {
+            reason: "history_incomplete".into(),
+        },
+    ]);
     let next = restarted(&h, &planner);
+    // One try the cell could not answer, so there is a count to forget.
+    assert_eq!(next.drive(&id).unwrap(), "waiting");
+    h.clock.advance(1_000);
+    assert!(next.resume_cloud_backoff(&id).unwrap());
     assert_eq!(next.drive(&id).unwrap(), "escalated");
     assert_eq!(escalation(&next, &id)["reason_code"], "history_incomplete");
+    // The cell answered: a person's go-on counts afresh.
+    let binding = common::status(&next, &id)["outputs"]["cloud_binding"].clone();
+    assert!(binding.get("cell_resume_tries").is_none());
+    assert!(binding.get("resume_retries").is_none());
     assert_eq!(
         h.events_of("WORKFLOW.RUN.ESCALATED").last().unwrap()["reason_code"],
         "history_incomplete"
@@ -389,8 +424,8 @@ fn a_run_the_cell_had_finished_ends_as_it_ended_and_says_nothing_went_on() {
 }
 
 /// Once the person was asked after the tries were spent, their go-on asks the cell again at
-/// once: the wait set before the last try is not waited out. (The count is not started again:
-/// a cell that still cannot answer asks them again at once, rather than for another round.)
+/// once: no wait is left from the last try. (The count is not started again: a cell that still
+/// cannot answer asks them again at once, rather than for another round.)
 #[test]
 fn a_person_going_on_after_the_tries_were_spent_asks_the_cell_again_at_once() {
     let (h, id) = interrupted();
@@ -399,10 +434,12 @@ fn a_person_going_on_after_the_tries_were_spent_asks_the_cell_again_at_once() {
     let planner = Restarted::new(outcomes);
     let next = restarted(&h, &planner);
     assert_eq!(tries_until_asked(&h, &next, &id), 12);
-    let due = common::status(&next, &id)["outputs"]["cloud_binding"]["retry_after_ms"]
-        .as_i64()
-        .unwrap();
-    assert!(due > h.clock_now(), "a wait was set before the last try");
+    assert!(
+        common::status(&next, &id)["outputs"]["cloud_binding"]
+            .get("retry_after_ms")
+            .is_none(),
+        "no wait is left for the person's go-on"
+    );
     next.workflow_resume(json!({"workflow_id": id}), "local:test")
         .unwrap();
     assert_eq!(planner.resumes(), 13, "asked again at once");
@@ -584,67 +621,5 @@ fn a_second_stop_while_the_same_drive_watches_the_run_leaves_it_for_the_restart(
     assert_eq!(
         chat_lines(&h),
         ["Tamma restarted, and this work went on from where it stopped."]
-    );
-}
-
-/// Goes on at every resume, and is stopped again at once every time.
-#[derive(Default)]
-struct StoppedAtOnce {
-    resumed_at: Mutex<Vec<std::time::Instant>>,
-}
-
-impl CloudPlanner for StoppedAtOnce {
-    fn enabled(&self) -> Result<bool> {
-        Ok(true)
-    }
-    fn validate_request(&self, _: &str) -> Result<()> {
-        Ok(())
-    }
-    fn start(&self, _: &WorkflowRow, _: &str) -> Result<String> {
-        panic!("started a fresh run in place of the stopped one")
-    }
-    fn status(&self, _: &str) -> Result<String> {
-        Ok("interrupted".into())
-    }
-    fn cancel(&self, _: &str) -> Result<()> {
-        panic!("cancelled the stopped run")
-    }
-    fn resume(&self, _: &WorkflowRow, _: &str) -> Result<CloudResume> {
-        self.resumed_at
-            .lock()
-            .unwrap()
-            .push(std::time::Instant::now());
-        Ok(CloudResume::Resumed)
-    }
-}
-
-/// A run that goes on and is stopped again before it ran a full poll, over and over in one
-/// drive, is asked again at least a poll apart, never in a tight loop; twelve times in a row
-/// (the code's floor) and the person is asked, as when the cell cannot answer.
-#[test]
-fn a_run_stopped_again_at_once_every_time_is_asked_a_poll_apart_then_the_person_is_asked() {
-    let (h, id) = interrupted();
-    let planner = Arc::new(StoppedAtOnce::default());
-    let next = h.open();
-    next.set_cloud_planner(planner.clone());
-    assert_eq!(next.drive(&id).unwrap(), "escalated");
-    let at = planner.resumed_at.lock().unwrap().clone();
-    assert_eq!(at.len(), 12, "the first resume, then eleven quick stops");
-    for pair in at.windows(2) {
-        assert!(
-            pair[1] - pair[0] >= std::time::Duration::from_millis(250),
-            "a poll apart"
-        );
-    }
-    let asked = escalation(&next, &id);
-    assert_eq!(
-        asked["reason_code"],
-        tamma_workflows::engine::RESUME_TRIES_SPENT
-    );
-    assert_eq!(asked["run_id"], "server-run");
-    assert_eq!(
-        chat_lines(&h),
-        ["Tamma restarted, and this work went on from where it stopped."],
-        "said once"
     );
 }

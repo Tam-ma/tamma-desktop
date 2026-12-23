@@ -69,6 +69,10 @@ pub const RESUME_REFUSED: &str = "resume_refused";
 /// an ending such as `completed` read from its events without the run's receipt): it is
 /// neither started afresh nor ended on a guess, and the person is asked.
 pub const ENDED_ON_CELL: &str = "ended_on_cell";
+/// Escalation code of a run the cell moved to a new run token at its resume when this computer
+/// could not keep that token: the old one is spent on the cell, so going on (or asking again
+/// later) with it cannot work, and the person is asked.
+pub const RUN_TOKEN_NOT_KEPT: &str = "run_token_not_kept";
 
 /// Brain client settings.
 #[derive(Debug, Clone)]
@@ -1902,19 +1906,6 @@ impl BrainService {
                 | Decision::NotDelivered(_)
                 | Decision::Escalate(_)
         );
-        // The cell's answer may have moved the run to a new token (a resume at its step):
-        // kept first, so a try that stops below asks again with the token the cell knows,
-        // never with the one it moved on from.
-        if let Err(e) = self.store.update_run(
-            run_id,
-            &RunUpdate {
-                run_token: Some(&token),
-                ..Default::default()
-            },
-        ) {
-            release();
-            return Err(e);
-        }
         // What the run had reached on this computer comes back before it goes on: a run the
         // cell ended needs none of it (nothing is made again, nothing is said about it). What
         // cannot be read now is never gone on without: the run waits to be tried again. What
@@ -2147,6 +2138,23 @@ impl BrainService {
             Ok(resp) => {
                 if resp.ended_by_cell {
                     tracing::info!(run_id, "the cell had ended the brain run itself");
+                }
+                // The cell may have moved the run to a new token: kept at once, before anything
+                // that can stop this try (a shutdown included), so the next try asks with the
+                // token the cell knows. One that cannot be kept is never gone on with.
+                if let Err(e) = self.store.update_run(
+                    run_id,
+                    &RunUpdate {
+                        run_token: Some(&resp.run_token),
+                        ..Default::default()
+                    },
+                ) {
+                    tracing::warn!(
+                        run_id,
+                        code = %e.stable_code(),
+                        "could not keep the brain run's new token"
+                    );
+                    return Ok(AtStep::Picked(Pick::Escalate(RUN_TOKEN_NOT_KEPT)));
                 }
                 Ok(AtStep::Picked(Pick::Go {
                     client: Box::new(client.clone()),
@@ -2720,12 +2728,14 @@ enum AtStep {
 
 /// A try to resume that failed with `e`: [`Pick::Later`] when only this computer can put it
 /// right ([`BrainClientError::this_computer_can_fix`], never counted), [`Pick::CellLater`]
-/// when the cell could not answer now (counted), and otherwise the cell's own answer, which
-/// asking again would only repeat: the person is asked ([`RESUME_REFUSED`]).
+/// when the cell could not answer now or the try failed on this computer
+/// ([`BrainClientError::failed_here`]): tried again and counted, so it too ends at the
+/// engine's bound. Otherwise it is the cell's own answer, which asking again would only
+/// repeat: the person is asked ([`RESUME_REFUSED`]).
 fn failed_try(e: &BrainClientError) -> Pick {
     if e.this_computer_can_fix() {
         Pick::Later
-    } else if e.cell_may_answer_later() {
+    } else if e.cell_may_answer_later() || e.failed_here() {
         Pick::CellLater
     } else {
         Pick::Escalate(RESUME_REFUSED)
