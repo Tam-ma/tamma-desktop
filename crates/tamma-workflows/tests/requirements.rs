@@ -1600,19 +1600,34 @@ fn automation_approves_only_requirements_without_assumptions_unless_the_person_s
     assert_eq!(r["waiting_for_you"], true, "{r}");
     assert_eq!(work_status(&wf, &work), "waiting");
 
-    // The person skips the questions: their choice, so automation approves.
-    let h = Harness::new();
-    let model = Model::new();
-    let wf = open(&h, &model, None, 3);
-    set_dial(&wf, 100);
-    model.push("assess", vague());
-    model.push("write", written(json!(["Admins only."])));
-    let (_, run) = start(&wf, "Let people export invoices");
-    assert_eq!(get(&wf, &run)["stage"], "ask");
-    respond(&wf, &run, "proceed");
-    let r = get(&wf, &run);
-    assert_eq!(r["assumption_reason"], "user_skipped", "{r}");
-    assert_eq!(r["status"], "completed", "{r}");
+    // The person skips the questions: the open points are Tamma's to settle, so automation
+    // approves an assumption that keeps existing behaviour. One that changes it, or does not
+    // say (the older one-line shape), is not handed over by a skip: the person approves.
+    let skipped = |assumption: Value| {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        set_dial(&wf, 100);
+        model.push("assess", vague());
+        model.push("write", written(json!([assumption])));
+        let (_, run) = start(&wf, "Let people export invoices");
+        assert_eq!(get(&wf, &run)["stage"], "ask");
+        respond(&wf, &run, "proceed");
+        let r = get(&wf, &run);
+        assert_eq!(r["assumption_reason"], "user_skipped", "{r}");
+        r
+    };
+    let keeps = skipped(json!({"about": "Who can export?", "chose": "Admins only.",
+        "keeps_existing": true, "why": "Only admins see invoices today"}));
+    assert_eq!(keeps["status"], "completed", "{keeps}");
+    let unknown = skipped(json!("Admins only."));
+    let changes = skipped(json!({"about": "Who can export?", "chose": "Everyone.",
+        "keeps_existing": false, "changes": "Non-admins see invoices", "why": "No preference"}));
+    for r in [unknown, changes] {
+        assert_eq!(r["status"], "active", "{r}");
+        assert_eq!(r["stage"], "approve", "{r}");
+        assert_eq!(r["waiting_for_you"], true, "{r}");
+    }
 }
 
 /// More decisions than one round can ask: the rest get a round of their own even when the
