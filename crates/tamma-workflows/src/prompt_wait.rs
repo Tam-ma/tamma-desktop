@@ -376,7 +376,7 @@ impl Workflows {
     fn say_prompt_line(&self, project_id: &str, link: PromptStoreLink) {
         let mut said = lock(&self.prompt_waits.said);
         let entry = (project_id.to_owned(), link);
-        if project_id.is_empty() || said.contains(&entry) {
+        if said.contains(&entry) {
             return;
         }
         match self.say_line(project_id, link.kind(), link.text()) {
@@ -536,9 +536,7 @@ impl Workflows {
                 }
                 Err(e) => tracing::warn!(flow = %flow, error = %e, "a kept flow start failed"),
             }
-            if !project.is_empty() {
-                self.say_line(&project, end.kind(), end.text())?;
-            }
+            self.say_line(&project, end.kind(), end.text())?;
         }
         Ok(())
     }

@@ -413,7 +413,11 @@ fn a_coding_run_started_during_the_download_waits_then_goes_on_by_itself() {
     assert_eq!(common::prompt_lines(&h), downloading);
 
     store.arrive(&wf, &keys);
-    assert_eq!(common::drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
+    // The coding run goes on, then the work run it belongs to is driven on its result.
+    assert_eq!(
+        common::drive_kicked(&wf, &kicks),
+        [id.clone(), "wf-single".to_owned()]
+    );
     let turns = agent.turns();
     assert_eq!(turns.len(), 1);
     assert!(

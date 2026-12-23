@@ -96,13 +96,33 @@ fn assert_waits(h: &Harness, wf: &Workflows, id: &str) {
     assert!(wf.waits_for_prompts());
 }
 
-/// Run `id` went on, once, on its own prompt, and finished its plan.
+/// How the same plan ends when its prompts are here from the start: the status a plan that
+/// waited must end with too.
+fn status_with_prompts_here() -> Value {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let kicks = record_kicks(&wf);
+    DownloadingStore::install(&wf, &OTHERS);
+    let id = plan(&wf, &repo);
+    drive_kicked(&wf, &kicks);
+    assert_eq!(
+        plan_turns(&h),
+        [Some("ROLE PROMPT architect/plan-system-design".to_owned())]
+    );
+    status(&wf, &id)
+}
+
+/// Run `id` went on, once, on its own prompt, and ended as the same plan ends with its prompts
+/// here from the start.
 fn assert_went_on(h: &Harness, wf: &Workflows, id: &str) {
     assert_eq!(
         plan_turns(h),
         [Some("ROLE PROMPT architect/plan-system-design".to_owned())]
     );
-    assert_eq!(status(wf, id), "completed");
+    let run = wf.workflow_status(json!({"workflow_id": id})).unwrap();
+    assert_eq!(run["status"], status_with_prompts_here(), "{run}");
     assert_eq!(h.events_of("WORKFLOW.RUN.FAILED"), Vec::<Value>::new());
     assert_eq!(wf.wanted_prompts(), BTreeSet::new());
     assert!(!wf.waits_for_prompts());
@@ -265,6 +285,9 @@ fn planning_before_the_index_came_waits_for_it_then_for_its_prompts() {
 #[test]
 fn a_prompt_the_index_stops_listing_while_a_run_waits_fails_it_with_its_real_error() {
     let (h, wf, store, id, kicks) = waiting_plan();
+    // Its role's `_system` prompt came; the action's own prompt is no longer listed.
+    store.arrive(&wf, &PLAN_KEYS[1..]);
+    assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
     store.unlist(&wf, &PLAN_KEYS[..1]);
     assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
     assert_eq!(status(&wf, &id), "failed");
@@ -321,7 +344,7 @@ fn a_second_wait_in_the_same_project_is_told_again() {
     assert_eq!(prompt_lines(&h), std::slice::from_ref(&downloading));
     store.arrive(&wf, &PLAN_KEYS);
     assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&first));
-    assert_eq!(status(&wf, &first), "completed");
+    assert_eq!(status(&wf, &first), status_with_prompts_here());
 
     // A new index lists the plan's prompts again, still to come: the next plan waits.
     store.relist(&wf, &PLAN_KEYS);
@@ -347,9 +370,10 @@ fn a_second_wait_in_the_same_project_is_told_again() {
     assert_eq!(prompt_lines(&h), [downloading.clone(), downloading]);
 }
 
-/// Review of #1124: a run of no project waits as any other, and no chat is told.
+/// Review of #1124: a run started with no project belongs to the `default` project, as every
+/// classic run without one does: it waits as any other, and that project's chat is told.
 #[test]
-fn a_run_of_no_project_waits_without_a_line() {
+fn a_run_started_with_no_project_is_told_in_the_default_projects_chat() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
     wf.governance_dial_set(json!({"value": 90}), "local:test")
@@ -371,8 +395,13 @@ fn a_run_of_no_project_waits_without_a_line() {
     assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
     assert_waits(&h, &wf, &id);
     wf.set_prompt_store_link(PromptStoreLink::Offline);
-    assert_eq!(prompt_lines(&h), Vec::<(String, String)>::new());
-    assert_eq!(h.events_of("ORC.MESSAGE.APPENDED"), Vec::<Value>::new());
+    assert_eq!(prompt_lines(&h), [line(PromptStoreLink::Offline)]);
+    let said: Vec<Value> = h
+        .events_of("ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .map(|p| p["projectId"].clone())
+        .collect();
+    assert_eq!(said, [json!("default")]);
     store.arrive(&wf, &PLAN_KEYS);
     assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
     assert_went_on(&h, &wf, &id);

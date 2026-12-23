@@ -1431,9 +1431,13 @@ fn pruning_never_follows_a_linked_folder() {
 
 const OWN: &str = "sample.own";
 
+/// What a flow whose starts are each their own run requires (`each_start_runs` is engine 2).
+const OWN_REQUIRES: &str = ">=2";
+
 /// A flow each start of which is its own run, with its own input.
 fn own_run_flow(version: &str) -> Value {
     let mut doc = flow(OWN, version);
+    doc["requires"]["engine"] = json!(OWN_REQUIRES);
     doc["triggers"] = json!({"person-request": {"each_start_runs": true}});
     doc
 }
@@ -1488,7 +1492,7 @@ fn kept_flow_starts_run_once_each_across_a_restart_and_a_cancelled_one_never() {
         OWN,
         "1.0.0",
         &own_run_flow("1.0.0"),
-        json!({"engine": ">=1"}),
+        json!({"engine": OWN_REQUIRES}),
     );
     let mut store = open(root.path(), &p);
     let kept = |wf: &tamma_workflows::Workflows, q: &str| {
@@ -1590,7 +1594,7 @@ impl Kept {
             OWN,
             "1.0.0",
             &own_run_flow("1.0.0"),
-            json!({"engine": ">=1"}),
+            json!({"engine": OWN_REQUIRES}),
         );
         let mut store = open(root.path(), &p);
         store.take_index(&p.index(), None).unwrap();
