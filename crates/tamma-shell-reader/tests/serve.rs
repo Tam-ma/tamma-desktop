@@ -207,7 +207,7 @@ fn judge_prompt_is_the_587_prompt_or_why_the_person_answers() {
         "{prompt}"
     );
     assert!(
-        prompt.contains("1: cat (structural_disqualifier)"),
+        prompt.contains("1: cat (map.structural_disqualifier)"),
         "{prompt}"
     );
     assert!(
