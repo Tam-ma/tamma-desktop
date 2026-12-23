@@ -7794,6 +7794,44 @@ impl Workflows {
         })
     }
 
+    /// Says in the project's chat, in one line, that the Tamma AI run `run_id` went on after
+    /// Tamma restarted. It asks nothing: the run just goes on (an open question shows again
+    /// under the waiting message, which is not posted twice).
+    fn note_cloud_resumed(&self, wf: &WorkflowRow, run_id: &str) -> Result<()> {
+        const KIND: &str = "tamma_ai.resumed";
+        const TEXT: &str = "Tamma restarted, and this work went on from where it stopped.";
+        let project = if wf.project_id.is_empty() {
+            crate::orc::DEFAULT_PROJECT
+        } else {
+            wf.project_id.as_str()
+        };
+        let now = self.now();
+        self.tx(|tx| {
+            let orc_id = crate::orc::ensure_orc(tx, project, &now)?;
+            let id = crate::orc::record_message(
+                tx,
+                &crate::orc::OrcMessage {
+                    channel: "chat",
+                    direction: "outbound",
+                    project_id: project,
+                    kind: KIND,
+                    body: json!({"text": TEXT, "run_id": run_id, "workflow_id": wf.workflow_id}),
+                    correlation_id: Some(run_id),
+                    causation_id: None,
+                },
+                &now,
+            )?;
+            ev(
+                "ORC.MESSAGE.APPENDED",
+                json!({"projectId": project, "text": TEXT, "author": "orc", "messageId": id,
+                    "kind": KIND, "runId": run_id, "workflowId": wf.workflow_id}),
+            )
+            .tag("projectId", project)
+            .tag("orcId", &orc_id)
+            .emit(tx)
+        })
+    }
+
     /// Posts a non-delivering Tamma AI playbook's final redacted result for `run_id` to the
     /// project's chat thread once per run and marks `outputs.cloud_runs[run_id].result_shown`.
     /// Reads strictly from `run_id`'s own recorded result (never an earlier run's).
@@ -8071,6 +8109,8 @@ impl Workflows {
         // The run this drive already tried to say is waiting (posted, found posted, or failed):
         // one attempt per run per drive, so a long wait never polls the store for it.
         let mut noted_waiting_for: Option<String> = None;
+        // The run this drive already tried to pick up again after a restart: once per run.
+        let mut resume_tried_for: Option<String> = None;
         loop {
             let active = self.read(|c| {
                 Ok(matches!(
@@ -8120,6 +8160,23 @@ impl Workflows {
                     return Ok(Step::Rejected {
                         reason: "cancelled by person".into(),
                     });
+                }
+                "interrupted" if resume_tried_for.as_deref() != Some(&id) => {
+                    // Tamma stopped while the run was live: the same run goes on where the
+                    // cell says it is, before any fresh run would repeat its finished steps.
+                    resume_tried_for = Some(id.clone());
+                    match cloud.resume(wf, &id) {
+                        Ok(crate::service::CloudResume::Resumed) => {
+                            if let Err(e) = self.note_cloud_resumed(wf, &id) {
+                                tracing::warn!(error = %e, "could not say that Tamma AI went on");
+                            }
+                        }
+                        Ok(crate::service::CloudResume::Stopping) => {
+                            return Err(crate::machine::shutting_down())
+                        }
+                        Ok(crate::service::CloudResume::NotResumable) => {}
+                        Err(e) => tracing::warn!(error = %e, "could not resume the Tamma AI run"),
+                    }
                 }
                 _ => {
                     // Unfinished or retention-expired cloud run: continue automatically in a
@@ -10353,6 +10410,46 @@ impl Workflows {
                     Ok(())
                 })
             }
+        }
+    }
+
+    /// What a Tamma AI delivery step already did for this run's recorded change before Tamma
+    /// stopped: the stored result of its `stage_name` effect (`push`, `pr` or `merge`, as
+    /// [`Self::cloud_deliver_effects`] names them) in the run's current generation, read from
+    /// the effect ledger. `None` when that effect never finished or the checkout no longer holds
+    /// the change, so the step runs (and asks) as usual.
+    pub fn cloud_already_delivered(
+        &self,
+        wf: &WorkflowRow,
+        stage_name: &str,
+    ) -> Result<Option<Value>> {
+        let fresh = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+        let Some(change) = fresh.outputs.get("implement") else {
+            return Ok(None);
+        };
+        let Some(head) = change["head"].as_str() else {
+            return Ok(None);
+        };
+        if !self.cloud_checkout_matches(&fresh, change) {
+            return Ok(None);
+        }
+        let key = format!(
+            "{}:cloud-{stage_name}-{head}:g{}",
+            wf.workflow_id, fresh.generation
+        );
+        let row: Option<(String, Option<String>)> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT state, result FROM effects WHERE effect_key = ?1",
+                [&key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })?;
+        match row {
+            Some((state, Some(result))) if state == "done" => {
+                Ok(Some(serde_json::from_str(&result)?))
+            }
+            _ => Ok(None),
         }
     }
 

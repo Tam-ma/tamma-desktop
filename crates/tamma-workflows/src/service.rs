@@ -341,6 +341,23 @@ pub trait CloudPlanner: Send + Sync {
     fn cell_run_presence(&self, _run_id: &str) -> Result<CellRunPresence> {
         Ok(CellRunPresence::Unknown)
     }
+    /// Picks `run_id` up again after Tamma's stop or restart left it `interrupted`, in
+    /// `workflow`'s checkout, from where the cell says it is. A planner with no such remote
+    /// resumes nothing.
+    fn resume(&self, _workflow: &crate::engine::WorkflowRow, _run_id: &str) -> Result<CloudResume> {
+        Ok(CloudResume::NotResumable)
+    }
+}
+
+/// What [`CloudPlanner::resume`] did with an `interrupted` remote run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudResume {
+    /// The same run goes on (or was already going on).
+    Resumed,
+    /// It cannot go on: a fresh run continues the work.
+    NotResumable,
+    /// Tamma is stopping: the restart picks it up.
+    Stopping,
 }
 
 /// What a cancelled debug or coding run wakes: (the work run, the coding run of a hand-off).

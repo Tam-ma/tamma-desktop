@@ -199,6 +199,38 @@ fn undelivered(
     }
 }
 
+/// How a delivery step `key` already ended, from the stored results of the effects it runs
+/// (`done(stage)`: `push`, `pr` or `merge`, as `cloud_deliver_effects` records them), the way
+/// that dispatch would have reported it. `None` when the step's delivery never finished.
+fn already_delivered(
+    key: &str,
+    done: impl Fn(&str) -> Option<Value>,
+) -> Option<tamma_workflows::engine::CloudDelivered> {
+    use tamma_workflows::engine::CloudDelivered;
+    match key {
+        "push" => done("push").map(|r| {
+            if r["mode"] == "local" {
+                CloudDelivered::DeliveredNoRemote
+            } else {
+                CloudDelivered::Delivered
+            }
+        }),
+        "merge" => done("merge").map(|_| CloudDelivered::Delivered),
+        "open_pull_request" => match done("pr") {
+            Some(pr) if pr["mode"] != "local" => Some(CloudDelivered::Delivered),
+            Some(_) => done("merge").map(|m| match (&m["mode"], &m["merged"]) {
+                (mode, merged) if mode == "local" && merged == true => {
+                    CloudDelivered::DeliveredLocalMerge
+                }
+                (mode, _) if mode == "local" => CloudDelivered::DeliveredLocalReady,
+                _ => CloudDelivered::Delivered,
+            }),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
 /// Upper bound for one verification command.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -1783,12 +1815,39 @@ Return a JSON object with:
         }
     }
 
+    /// A delivery step run again after a restart (this executor ran none of the run's steps:
+    /// it holds no change and no verification) that already pushed, opened its pull request or
+    /// merged before Tamma stopped: what it did then, from the effect ledger, so it is never
+    /// done twice. `None` when nothing was delivered yet: the step then runs, and asks, as usual.
+    fn delivered_before_restart(&self, key: &str, delivery: &mut Delivery) -> Option<CallOutcome> {
+        if delivery.change.is_some() || delivery.verified {
+            return None;
+        }
+        let (w, wf) = (self.workflows.upgrade()?, self.workflow.as_ref()?);
+        let done = |stage: &str| match w.cloud_already_delivered(wf, stage) {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read what this run already delivered");
+                None
+            }
+        };
+        let delivered = already_delivered(key, done)?;
+        let change = w
+            .workflow_row(&wf.workflow_id)
+            .ok()
+            .and_then(|fresh| fresh.outputs.get("implement").cloned())?;
+        Some(undelivered(&w, wf, &change, delivery, Ok(delivered)))
+    }
+
     fn git_action(&self, ctx: &StepContext<'_>, key: &str, delivery: &mut Delivery) -> CallOutcome {
         if key == "sync" {
             return self.sync_branch(ctx, delivery);
         }
         if matches!(key, "push" | "merge" | "open_pull_request") {
             delivery.done_checks = None;
+            if let Some(done) = self.delivered_before_restart(key, delivery) {
+                return done;
+            }
         }
         if matches!(key, "push" | "merge") {
             return self.deliver_stage(ctx, key, delivery);
@@ -3238,7 +3297,13 @@ Return a JSON object with:
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
             ExactCall::FileIssue(f) => self.file_issue(ctx, f),
         };
-        if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+        // A call cut off by a stop or a cancel has no outcome, as it sends no receipt: after a
+        // restart the step runs again, and that run's outcome is the one recorded.
+        let stopped = ctx.cancel.is_cancelled()
+            || outcome.note.as_deref() == Some(tamma_brain_client::STOPPING);
+        if let (Some(w), Some(wf), false) =
+            (self.workflows.upgrade(), self.workflow.as_ref(), stopped)
+        {
             let status_str = match outcome.status {
                 CallStatus::Succeeded => "succeeded",
                 CallStatus::NeedsRevision => "needs_revision",
@@ -4291,9 +4356,11 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
         {
             return Ok("awaiting_human".to_owned());
         }
+        // Left by Tamma's own stop: the run goes on after the restart (`resume`), whatever
+        // code the stop recorded.
         if !matches!(
             status,
-            "running" | "awaiting_children" | "awaiting_human" | "completed"
+            "running" | "awaiting_children" | "awaiting_human" | "completed" | "interrupted"
         ) {
             if let Some(code) = run["last_error_code"].as_str() {
                 if code == "BRAIN.UNKNOWN_INSTANCE" {
@@ -4337,6 +4404,33 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             tamma_brain_client::CellRunPresence::Unknown => {
                 tamma_workflows::service::CellRunPresence::Unknown
             }
+        })
+    }
+
+    fn resume(
+        &self,
+        workflow: &tamma_workflows::engine::WorkflowRow,
+        run_id: &str,
+    ) -> tamma_workflows::Result<tamma_workflows::service::CloudResume> {
+        use tamma_brain_client::ResumeOutcome;
+        use tamma_workflows::service::CloudResume;
+        // The same executor a start builds: the run's own checkout and workflow row, so the
+        // step runs again on the work already there.
+        let exec = Arc::new(DaemonExecutor::new(
+            self.hub.clone(),
+            workflow.params["repo_path"].as_str().map(PathBuf::from),
+            self.workflows.clone(),
+            Some(workflow.clone()),
+            self.agent_pids.clone(),
+        ));
+        let outcome = self
+            .runtime
+            .block_on(self.service.resume_run(run_id, exec))
+            .map_err(workflow_error)?;
+        Ok(match outcome {
+            ResumeOutcome::Resumed | ResumeOutcome::AlreadyDriven => CloudResume::Resumed,
+            ResumeOutcome::NotResumable => CloudResume::NotResumable,
+            ResumeOutcome::Stopping => CloudResume::Stopping,
         })
     }
 }
@@ -7604,6 +7698,77 @@ mod tests {
         assert!(
             logs.contains("the done checks failed before delivery but left no repair note"),
             "{logs}"
+        );
+    }
+
+    /// A delivery step run again after a restart reports what its effects already did, as the
+    /// dispatch would have, and nothing when they never finished.
+    #[test]
+    fn a_delivery_done_before_a_restart_is_reported_as_it_ended() {
+        use tamma_workflows::engine::CloudDelivered as D;
+        let ledger = |entries: &'static [(&'static str, Value)]| {
+            move |stage: &str| {
+                entries
+                    .iter()
+                    .find(|(s, _)| *s == stage)
+                    .map(|(_, v)| v.clone())
+            }
+        };
+        let none: &[(&str, Value)] = &[];
+        for key in ["push", "merge", "open_pull_request", "commit"] {
+            assert_eq!(super::already_delivered(key, ledger(none)), None, "{key}");
+        }
+        let remote = Box::leak(Box::new([
+            ("push", json!({"mode": "remote"})),
+            ("pr", json!({"mode": "remote"})),
+            ("merge", json!({"mode": "remote"})),
+        ]));
+        assert_eq!(
+            super::already_delivered("push", ledger(remote)),
+            Some(D::Delivered)
+        );
+        assert_eq!(
+            super::already_delivered("merge", ledger(remote)),
+            Some(D::Delivered)
+        );
+        assert_eq!(
+            super::already_delivered("open_pull_request", ledger(remote)),
+            Some(D::Delivered)
+        );
+        let local_push = Box::leak(Box::new([("push", json!({"mode": "local"}))]));
+        assert_eq!(
+            super::already_delivered("push", ledger(local_push)),
+            Some(D::DeliveredNoRemote)
+        );
+        // A pull request that stayed local went on to its merge effect.
+        let pushed_only = Box::leak(Box::new([("pr", json!({"mode": "local"}))]));
+        assert_eq!(
+            super::already_delivered("open_pull_request", ledger(pushed_only)),
+            None
+        );
+        let merged = Box::leak(Box::new([
+            ("pr", json!({"mode": "local"})),
+            ("merge", json!({"mode": "local", "merged": true})),
+        ]));
+        assert_eq!(
+            super::already_delivered("open_pull_request", ledger(merged)),
+            Some(D::DeliveredLocalMerge)
+        );
+        let ready = Box::leak(Box::new([
+            ("pr", json!({"mode": "local"})),
+            ("merge", json!({"mode": "local", "merged": false})),
+        ]));
+        assert_eq!(
+            super::already_delivered("open_pull_request", ledger(ready)),
+            Some(D::DeliveredLocalReady)
+        );
+        let merged_remote = Box::leak(Box::new([
+            ("pr", json!({"mode": "local"})),
+            ("merge", json!({"mode": "remote"})),
+        ]));
+        assert_eq!(
+            super::already_delivered("open_pull_request", ledger(merged_remote)),
+            Some(D::Delivered)
         );
     }
 

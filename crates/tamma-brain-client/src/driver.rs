@@ -1292,6 +1292,9 @@ pub struct RemoteRunDriver {
     event_poll: Duration,
     /// Per-run start inputs kept in RAM for Engine 9 local `{input.<name>}` template filling.
     run_inputs: Arc<Mutex<HashMap<String, BTreeMap<String, ReportValue>>>>,
+    /// Cancelled when Tamma stops: a run `cancel` stops then is left `interrupted` for the
+    /// restart to pick up, never `cancelled` as a person's cancel leaves it.
+    stopping: Option<CancellationToken>,
 }
 
 impl std::fmt::Debug for RemoteRunDriver {
@@ -1318,7 +1321,15 @@ impl RemoteRunDriver {
             waits: HumanWaits::default(),
             event_poll: DEFAULT_EVENT_POLL,
             run_inputs: Arc::new(Mutex::new(HashMap::new())),
+            stopping: None,
         }
+    }
+
+    /// The token Tamma cancels when it stops (the parent of this driver's `cancel`): a run it
+    /// stops is left `interrupted`, as a hard stop leaves it.
+    pub fn with_stopping(mut self, stopping: CancellationToken) -> Self {
+        self.stopping = Some(stopping);
+        self
     }
 
     /// Supplies closed start inputs for `run_id` when driving a run directly without calling
@@ -1414,11 +1425,28 @@ impl RemoteRunDriver {
         directive: StepDirective,
         depth: u8,
     ) -> BoxFut<'_, RunOutcome> {
+        self.drive_from(run_id, run_token, Decision::Execute(directive), depth)
+    }
+
+    /// [`Self::drive`] from any decision: a run picked up again after a restart goes on from
+    /// the decision the cell gives back (the step it is at, or its open wait).
+    pub fn drive_from(
+        &self,
+        run_id: String,
+        run_token: String,
+        decision: Decision,
+        depth: u8,
+    ) -> BoxFut<'_, RunOutcome> {
         Box::pin(async move {
-            let result = self.drive_inner(&run_id, run_token, directive, depth).await;
+            let result = self.drive_inner(&run_id, run_token, decision, depth).await;
             if let Ok(mut g) = self.run_inputs.lock() {
                 g.remove(&run_id);
             }
+            let stopping = self.stopping.as_ref().is_some_and(|t| t.is_cancelled());
+            let result = match result {
+                Err(BrainClientError::Cancelled) if stopping => Err(BrainClientError::Stopping),
+                other => other,
+            };
             match result {
                 Ok(outcome) => outcome,
                 Err(e) => {
@@ -1447,7 +1475,7 @@ impl RemoteRunDriver {
         &self,
         run_id: &str,
         mut run_token: String,
-        first: StepDirective,
+        first: Decision,
         depth: u8,
     ) -> BrainResult<RunOutcome> {
         let workflow_id = self
@@ -1457,7 +1485,7 @@ impl RemoteRunDriver {
             .unwrap_or_default();
         let is_triage = workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID;
         let mut for_each_history: HashMap<String, ForEachStageHistory> = HashMap::new();
-        let mut decision = Decision::Execute(first);
+        let mut decision = first;
         loop {
             if self.cancel.is_cancelled() {
                 return Err(BrainClientError::Cancelled);

@@ -36,8 +36,9 @@ use crate::engine::{token_engine, Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
 use crate::oidc::{IssuerClient, IssuerVault};
 use crate::protocol::{
-    limits, AnsweredBy, AutonomyLevel, ErrorCode, EvaluateKind, EvaluateRequest, IssueContext,
-    RunEvent, RunEventsRequest, SeatTier, StartRunRequest, WorkflowCatalogResponse,
+    limits, ActiveWait, AnsweredBy, AutonomyLevel, AwaitHumanDirective, Decision, ErrorCode,
+    EvaluateKind, EvaluateRequest, HaltCode, HaltReason, IssueContext, RunEvent, RunEventsRequest,
+    SeatTier, StartRunRequest, WaitingFor, WorkflowCatalogResponse,
 };
 use crate::scrub::scrub_request_text;
 use crate::seat_vault::SeatVault;
@@ -1705,7 +1706,8 @@ impl BrainService {
         let driver = RemoteRunDriver::new(self.client()?, self.store.clone(), exec, cancel.clone())
             .with_retry(self.cfg.retry)
             .with_human_waits(self.waits.clone())
-            .with_event_poll(self.cfg.event_poll);
+            .with_event_poll(self.cfg.event_poll)
+            .with_stopping(self.shutdown.clone());
         let (started, inserted, route) = match pinned {
             Some(route) => driver
                 .start_on(route, &req)
@@ -1785,6 +1787,183 @@ impl BrainService {
             out["delivers_changes"] = json!(dc);
         }
         Ok(out)
+    }
+
+    /// Picks up again a root run that Tamma's stop or restart left `interrupted`, from where the
+    /// cell says it is: its open question (shown again as the cell lists it), or the step it is
+    /// at (run again with what this computer already has). Steps the run finished are never run
+    /// again: the cell gives back only the current one.
+    ///
+    /// A run is driven once: a run already being driven (or picked up by another call) is
+    /// [`ResumeOutcome::AlreadyDriven`] and nothing else happens. A run the cell cannot resume
+    /// (it waits on child runs, the cell no longer has it, the seat cannot continue it) is
+    /// [`ResumeOutcome::NotResumable`] and stays `interrupted`. A wait that expired while Tamma
+    /// was stopped ends the run as the cell ended it.
+    pub async fn resume_run(
+        &self,
+        run_id: &str,
+        exec: Arc<dyn ExactCallExecutor>,
+    ) -> BrainResult<ResumeOutcome> {
+        let cancel = self.shutdown.child_token();
+        {
+            let mut a = self
+                .active
+                .lock()
+                .map_err(|_| BrainClientError::Local("active runs lock poisoned".into()))?;
+            if a.contains_key(run_id) {
+                return Ok(ResumeOutcome::AlreadyDriven);
+            }
+            if self.shutdown.is_cancelled() {
+                return Ok(ResumeOutcome::Stopping);
+            }
+            a.insert(run_id.to_owned(), cancel.clone());
+        }
+        let picked = self.resume_decision(run_id).await;
+        let (token, decision) = match picked {
+            Ok(Some(found)) => found,
+            other => {
+                if let Ok(mut a) = self.active.lock() {
+                    a.remove(run_id);
+                }
+                return match other {
+                    Ok(_) if self.shutdown.is_cancelled() => Ok(ResumeOutcome::Stopping),
+                    Ok(_) => Ok(ResumeOutcome::NotResumable),
+                    Err(e) => Err(e),
+                };
+            }
+        };
+        let resumed_status = match &decision {
+            Decision::AwaitHuman(_) => status::AWAITING_HUMAN,
+            _ => status::RUNNING,
+        };
+        if let Err(e) = self.store.update_run(
+            run_id,
+            &RunUpdate {
+                status: Some(resumed_status),
+                run_token: Some(&token),
+                ..Default::default()
+            },
+        ) {
+            if let Ok(mut a) = self.active.lock() {
+                a.remove(run_id);
+            }
+            return Err(e);
+        }
+        let driver = RemoteRunDriver::new(self.client()?, self.store.clone(), exec, cancel)
+            .with_retry(self.cfg.retry)
+            .with_human_waits(self.waits.clone())
+            .with_event_poll(self.cfg.event_poll)
+            .with_stopping(self.shutdown.clone());
+        let active = self.active.clone();
+        let id = run_id.to_owned();
+        self.tasks.spawn(async move {
+            let outcome = driver.drive_from(id.clone(), token, decision, 0).await;
+            if let Ok(mut a) = active.lock() {
+                a.remove(&id);
+            }
+            outcome
+        });
+        tracing::info!(run_id, "brain run picked up again after a restart");
+        Ok(ResumeOutcome::Resumed)
+    }
+
+    /// The token and decision to go on with for an `interrupted` root run, or `None` when the
+    /// run cannot go on here.
+    async fn resume_decision(&self, run_id: &str) -> BrainResult<Option<(String, Decision)>> {
+        let Some(record) = self.store.run(run_id)? else {
+            return Ok(None);
+        };
+        let Some(token) = record.run_token.clone() else {
+            return Ok(None);
+        };
+        if record.status != status::INTERRUPTED || record.depth != 0 {
+            return Ok(None);
+        }
+        if self.check_can_continue(Some(&token)).is_err() {
+            return Ok(None);
+        }
+        let client = self.client()?;
+        // What the cell says the run waits for. Lite (and an older cell) has no such list: the
+        // run then resumes at its step, and the cell refuses that for a run that waits.
+        let listed = client
+            .active_runs(&crate::protocol::ActiveRunsRequest::default())
+            .await
+            .ok()
+            .map(|r| r.runs.into_iter().find(|r| r.run_id == run_id));
+        match listed {
+            Some(Some(run)) => match (run.waiting_for, run.wait) {
+                (WaitingFor::Human, Some(wait)) => Ok(Some((
+                    token,
+                    Decision::AwaitHuman(resumed_wait(wait, record.step_seq)),
+                ))),
+                (WaitingFor::Step, _) => self.resume_at_step(&client, token).await,
+                // A run at its children's fan-in, or a listed wait without its question.
+                _ => Ok(None),
+            },
+            // The cell no longer lists it: it ended while Tamma was stopped.
+            Some(None) => Ok(self
+                .ended_on_cell(&client, &token)
+                .await
+                .map(|halt| (token, Decision::Halt(halt)))),
+            None => self.resume_at_step(&client, token).await,
+        }
+    }
+
+    /// `respond {run_token, resume_state: interrupted}`: the step the run is at.
+    async fn resume_at_step(
+        &self,
+        client: &RemoteWorkflowBrain,
+        token: String,
+    ) -> BrainResult<Option<(String, Decision)>> {
+        let req = crate::protocol::RespondRequest {
+            run_token: token,
+            wait_id: None,
+            choice: None,
+            answer: None,
+            answered_by: None,
+            reason_code: None,
+            resume_state: Some(crate::protocol::ResumeState::Interrupted),
+            client_request_id: None,
+        };
+        match client.respond(&req).await {
+            Ok(resp) => Ok(Some((resp.run_token, resp.decision))),
+            Err(e) => {
+                tracing::info!(
+                    error_code = %e.stable_code(),
+                    "the cell did not resume the brain run"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// How the cell ended a run that it no longer lists, from its events: only an ending the
+    /// cell itself makes (an expired wait or run) is followed here.
+    async fn ended_on_cell(&self, client: &RemoteWorkflowBrain, token: &str) -> Option<HaltReason> {
+        let page = client
+            .run_events(&RunEventsRequest {
+                run_token: token.to_owned(),
+                after_seq: 0,
+            })
+            .await
+            .ok()?;
+        let finished = page
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.kind == crate::protocol::event_kind::RUN_FINISHED)?;
+        let (code, message) = match finished.outcome.as_deref()? {
+            "wait_expired" => (
+                HaltCode::WaitExpired,
+                "Nobody answered before the wait expired.",
+            ),
+            "run_expired" => (HaltCode::RunExpired, "The run ran past its time limit."),
+            _ => return None,
+        };
+        Some(HaltReason {
+            code,
+            message: message.into(),
+        })
     }
 
     fn run_json(&self, r: &RunRecord) -> Value {
@@ -2147,6 +2326,47 @@ impl BrainService {
             }
             Err(_) => Ok(CellRunPresence::Unknown),
         }
+    }
+}
+
+/// What [`BrainService::resume_run`] did with a run a restart left `interrupted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeOutcome {
+    /// A driver goes on with it from where the cell says it is.
+    Resumed,
+    /// It is already being driven: nothing else was started.
+    AlreadyDriven,
+    /// It cannot go on here; it stays `interrupted`.
+    NotResumable,
+    /// Tamma is stopping: the restart picks it up.
+    Stopping,
+}
+
+/// The question a run waits on, as the cell lists it (`/workflows/active`), to show again.
+/// The list carries no step sequence (kept here) and none of the wait's local-fill or binding
+/// fields: a wait that needs them cannot be told apart, so it is shown as listed.
+fn resumed_wait(w: ActiveWait, step_seq: u32) -> AwaitHumanDirective {
+    AwaitHumanDirective {
+        wait_id: w.wait_id,
+        step_seq,
+        stage_id: w.stage_id,
+        kind: w.kind,
+        reason_code: w.reason_code,
+        question: w.question,
+        options: w.options,
+        action_key: w.action_key,
+        assumed: w.assumed,
+        assumption_reason: w.assumption_reason,
+        // The cell's own timer closes the wait (`0`: no deadline here).
+        expires_at_ms: w.expires_at_ms.unwrap_or(0),
+        questions: w.questions,
+        timeout: None,
+        binds: None,
+        evidence_stage_id: None,
+        question_fill: None,
+        questions_from: None,
+        reads_stages: Vec::new(),
+        answer_stays_local: None,
     }
 }
 
