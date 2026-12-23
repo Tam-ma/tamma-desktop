@@ -111,7 +111,9 @@ pub(crate) fn auto_answer_allowed(wait: &ReqWait, choice: &str) -> bool {
 /// Whether `choice` goes on past a cap the wait says the run reached, which only the person
 /// may do: another self-review round (`retry`, or a re-design, `replan`) at the round cap
 /// (`coding::ROUND_CAP_REACHED`, the runaway guard), or going on (`more_info`) at the step
-/// limit (`debug::STEP_LIMIT_REACHED`). The wire marks no option as the one that goes past a
+/// limit (`debug::STEP_LIMIT_REACHED`), the fix-round limit (`debug::FIX_ROUNDS_REACHED`),
+/// the reproduction-try limit (`debug::NOT_REPRODUCED`) or the hypothesis-round limit
+/// (`debug::NO_ROOT_CAUSE`). The wire marks no option as the one that goes past a
 /// cap, so the reason codes are the floor.
 fn goes_past_a_cap(wait: &ReqWait, choice: &str) -> bool {
     use crate::devruns::{coding, debug};
@@ -119,7 +121,12 @@ fn goes_past_a_cap(wait: &ReqWait, choice: &str) -> bool {
         Some(coding::ROUND_CAP_REACHED) => {
             choice == coding::CHOICE_RETRY || choice == coding::CHOICE_REPLAN
         }
-        Some(debug::STEP_LIMIT_REACHED) => choice == coding::CHOICE_MORE_INFO,
+        Some(
+            debug::STEP_LIMIT_REACHED
+            | debug::FIX_ROUNDS_REACHED
+            | debug::NOT_REPRODUCED
+            | debug::NO_ROOT_CAUSE,
+        ) => choice == coding::CHOICE_MORE_INFO,
         _ => false,
     }
 }
@@ -566,11 +573,18 @@ mod answer_rule_tests {
                 // The step limit: going on with a direction is the person's; a real repeat's
                 // direction stays the Orchestrator's.
                 let go_on = [(coding::CHOICE_MORE_INFO, marked)];
-                let limit = wait(debug::STEP_LIMIT_REACHED, deadline, &go_on);
-                assert!(
-                    !auto_answer_allowed(&limit, coding::CHOICE_MORE_INFO),
-                    "{deadline:?} {marked}"
-                );
+                for cap in [
+                    debug::STEP_LIMIT_REACHED,
+                    debug::FIX_ROUNDS_REACHED,
+                    debug::NOT_REPRODUCED,
+                    debug::NO_ROOT_CAUSE,
+                ] {
+                    let limit = wait(cap, deadline, &go_on);
+                    assert!(
+                        !auto_answer_allowed(&limit, coding::CHOICE_MORE_INFO),
+                        "{cap} {deadline:?} {marked}"
+                    );
+                }
                 let repeat = wait(debug::REPEATING, deadline, &go_on);
                 assert!(
                     auto_answer_allowed(&repeat, coding::CHOICE_MORE_INFO),

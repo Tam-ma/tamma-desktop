@@ -1007,6 +1007,7 @@ fn stop_not_cancelled(
             Some(
                 debug::REPEATING
                     | debug::STEP_LIMIT_REACHED
+                    | debug::FIX_ROUNDS_REACHED
                     | shell::CANNOT_RUN_COMMANDS
                     | missing_tool::MISSING_TOOL
             )
@@ -8168,9 +8169,10 @@ impl Workflows {
                             r if coding::is_review_decision(r) => "The self-review keeps finding problems the fixes have not settled. The card lists the findings and the ways on.",
                             Some(debug::REPEATING) => "Tamma got the same result again and again, so it stopped instead of trying again the same way. Tell it what to change, or stop.",
                             Some(debug::STEP_LIMIT_REACHED) => "The run reached its step limit without finishing, so Tamma stopped instead of going on the same way. Tell it what to change to go on, or stop.",
+                            Some(debug::FIX_ROUNDS_REACHED) => "The fix was sent back as many times as the run allows, so Tamma stopped instead of fixing again the same way. Tell it what to change and it fixes again, or stop.",
                             Some(missing_tool::MISSING_TOOL) => "A step needs a program Tamma could not install. The card says which and why: skip the checks that need it, use an alternative, or stop.",
-                            Some("not_reproduced") => "Tamma could not reproduce the bug. Add information, go on without a reproduction, or hand it to a person.",
-                            Some("no_root_cause") => "Tamma has not confirmed a root cause yet. Add information for one more round, or hand it to a person.",
+                            Some(debug::NOT_REPRODUCED) => "Tamma could not reproduce the bug. Add information, go on without a reproduction, or hand it to a person.",
+                            Some(debug::NO_ROOT_CAUSE) => "Tamma has not confirmed a root cause yet. Add information for one more round, or hand it to a person.",
                             _ if questions == 1 => "Tamma has a question about this bug.",
                             _ => "Tamma has questions about this bug.",
                         };
@@ -8652,6 +8654,11 @@ impl Workflows {
                     "Only the person can accept this work as done: give it a direction (if you may) or give it to the person with workflow.ask_person."
                 } else if wait.reason_code.as_deref() == Some(debug::STEP_LIMIT_REACHED) {
                     "Only the person can let the run go on past its step limit: give it to them with workflow.ask_person."
+                } else if matches!(
+                    wait.reason_code.as_deref(),
+                    Some(debug::FIX_ROUNDS_REACHED | debug::NOT_REPRODUCED | debug::NO_ROOT_CAUSE)
+                ) {
+                    "Only the person can let the run try again past its limit: give it to them with workflow.ask_person."
                 } else {
                     "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator."
                 }));
@@ -8814,6 +8821,7 @@ impl Workflows {
                 Some(
                     debug::REPEATING
                         | debug::STEP_LIMIT_REACHED
+                        | debug::FIX_ROUNDS_REACHED
                         | shell::CANNOT_RUN_COMMANDS
                         | missing_tool::MISSING_TOOL
                         | coding::REVIEW_STUCK

@@ -101,6 +101,15 @@ pub const REPEATING: &str = "repeating";
 /// The reason code of the wait a run stops at after its step limit without finishing (a
 /// coding or debugging run). Going on past it is the person's (`requirements::goes_past_a_cap`).
 pub const STEP_LIMIT_REACHED: &str = "step_limit_reached";
+/// The reason code of the wait a debug run stops at after its fix was sent back
+/// `max_fix_rounds` times. Another fix round is past that cap: the person's.
+pub const FIX_ROUNDS_REACHED: &str = "fix_rounds_reached";
+/// The reason code of the wait after `max_repro_attempts` tries without reproducing the bug.
+/// Another try is past that cap: the person's.
+pub const NOT_REPRODUCED: &str = "not_reproduced";
+/// The reason code of the wait after `max_rounds` hypothesis rounds without a confirmed root
+/// cause. Another round is past that cap: the person's.
+pub const NO_ROOT_CAUSE: &str = "no_root_cause";
 /// Stop the run (at a [`REPEATING`] wait): the one end-run option id of every wait, coding's
 /// and debugging's alike, which only the person may pick (`requirements::ENDS_RUN`).
 pub use super::coding::CHOICE_ABORT;
@@ -749,11 +758,9 @@ impl State {
             next.is_revision = true;
             return next;
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|w| w.reason_code == REPEATING || w.reason_code == STEP_LIMIT_REACHED)
-        {
+        if self.pending.as_ref().is_some_and(|w| {
+            [REPEATING, STEP_LIMIT_REACHED, FIX_ROUNDS_REACHED].contains(&w.reason_code.as_str())
+        }) {
             // The person's guidance reaches the stage's next turn as their answer; the stage
             // runs again with a fresh count, and a fix sent back too often gets one more round.
             if c != CHOICE_MORE_INFO {
@@ -874,11 +881,16 @@ impl State {
         self.rejection = reasons;
         if self.fix_rounds >= self.max_fix_rounds {
             let question = format!(
-                "The fix was sent back {} times ({}). Tamma stopped instead of trying again the same way. Tell it what to change and it fixes again, or stop.",
+                "The fix was sent back {} times ({}). Tamma stopped instead of trying again the same way.{} Tell it what to change and it fixes again, or stop.",
                 self.fix_rounds,
-                self.rejection.join(", ")
+                self.rejection.join(", "),
+                super::coding::tried_blocking_recommended(
+                    &format!("{} fix rounds", self.fix_rounds),
+                    "the fix-round limit; another round is the person's to allow",
+                    "a direction that changes the fix, or stop",
+                )
             );
-            self.pause_repeating(FIX, REPEATING, question);
+            self.pause_repeating(FIX, FIX_ROUNDS_REACHED, question);
             return self;
         }
         self.go(FIX)
@@ -974,7 +986,8 @@ impl State {
         self
     }
 
-    /// Waits for the person at `stage` (`reason`: [`REPEATING`] or [`STEP_LIMIT_REACHED`]):
+    /// Waits for the person at `stage` (`reason`: [`REPEATING`], [`STEP_LIMIT_REACHED`] or
+    /// [`FIX_ROUNDS_REACHED`]):
     /// try again with their guidance, or stop.
     fn pause_repeating(&mut self, stage: &str, reason: &str, question: String) {
         self.wait(
@@ -1093,13 +1106,18 @@ impl State {
 
     fn pause_not_reproduced(mut self, now_ms: i64) -> State {
         let question = format!(
-            "Tamma could not reproduce the bug in {} tries.",
-            self.repro_attempts
+            "Tamma could not reproduce the bug in {} tries.{}",
+            self.repro_attempts,
+            super::coding::tried_blocking_recommended(
+                &format!("{} reproduction tries", self.repro_attempts),
+                "the reproduction-try limit; another try is the person's to allow",
+                "more information to try again with, go on without a reproduction, or hand it to a person",
+            )
         );
         self.wait(
             REPRODUCE,
             "escalation",
-            "not_reproduced",
+            NOT_REPRODUCED,
             question,
             vec![
                 WaitChoice::new(CHOICE_MORE_INFO, "I added more information: try again"),
@@ -1114,13 +1132,18 @@ impl State {
 
     fn pause_no_root_cause(mut self, now_ms: i64) -> State {
         let question = format!(
-            "Tamma did not confirm a root cause in {} rounds.",
-            self.rounds
+            "Tamma did not confirm a root cause in {} rounds.{}",
+            self.rounds,
+            super::coding::tried_blocking_recommended(
+                &format!("{} hypothesis rounds", self.rounds),
+                "the round limit; another round is the person's to allow",
+                "more information for one more round, or hand it to a person",
+            )
         );
         self.wait(
             HYPOTHESIZE,
             "escalation",
-            "no_root_cause",
+            NO_ROOT_CAUSE,
             question,
             vec![
                 WaitChoice::new(
@@ -1559,6 +1582,43 @@ mod tests {
             s.pending.is_none(),
             "a fresh allowance after the person's answer"
         );
+    }
+
+    /// The fix sent back `max_fix_rounds` times stops at its own cap code, which the floor in
+    /// `requirements::auto_answer_allowed` keeps the person's; the person's "go on" allows one
+    /// more fix round.
+    #[test]
+    fn the_fix_round_cap_asks_the_person_with_its_own_reason_code() {
+        let mut s = State::initial(0);
+        s.stage = FIX.into();
+        s.fix_rounds = s.max_fix_rounds - 1;
+        let s = s.send_back_to_fix(vec!["tests still red".into()]);
+        let wait = s
+            .pending
+            .clone()
+            .expect("the fix-round cap asks the person");
+        assert_eq!(wait.reason_code, FIX_ROUNDS_REACHED);
+        assert!(
+            wait.question.contains("Tried:") && wait.question.contains("Blocking:"),
+            "{}",
+            wait.question
+        );
+        let DevDecision::Await(req) = s.decision() else {
+            panic!("the run waits: {s:?}");
+        };
+        assert!(req.options.iter().any(|o| o.id == CHOICE_MORE_INFO));
+        assert!(!crate::requirements::auto_answer_allowed(
+            &req,
+            CHOICE_MORE_INFO
+        ));
+        let rounds = s.fix_rounds;
+        let s = s.apply_human(
+            Some(CHOICE_MORE_INFO),
+            Some("Fix the parser, not the test."),
+        );
+        assert!(s.pending.is_none(), "{s:?}");
+        assert_eq!(s.stage, FIX);
+        assert_eq!(s.max_fix_rounds, rounds + 1);
     }
 
     /// The tabby-currency loop (v0.1.44, events 2418 to 2518): the fix stage stopped on "same

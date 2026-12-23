@@ -19,7 +19,7 @@ Going past the review's round cap (`retry`/`replan` at `round_cap_reached`) and 
 The supervisor's later rulings (from the cell's code):
 - The debug hand-off's automatic `abort` (`answered_by: debug_handoff`, so `auto`, with no gate since v0.1.69) is gone. With no root cause, the person gets the open wait and a main-chat question with what was tried (names only), what's blocking and a recommendation. They answer through the cell's own `needs_debug` contract: `retry` with their direction, or `abort`.
 - `known_issue*` / `tech_debt*` finish work as done, so they're the person's.
-- The step limit has its own reason code, `step_limit_reached`. Reusing `repeating` hid a cap from the floor.
+- The step limit (`step_limit_reached`) and debug's fix-round cap (`fix_rounds_reached`) have reason codes of their own. Reusing `repeating` hid a cap from the floor. Debug's reproduction-try and hypothesis-round caps (`not_reproduced`, `no_root_cause`) are floors too: a cap is about what an option does, not about which code it reuses.
 - On catalog waits the floor is the mark, not the option id.
 
 ## Keep doing
