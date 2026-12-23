@@ -241,7 +241,7 @@ impl Workflows {
             ready
         };
         for id in ready {
-            if self.run_is_live(&id) {
+            if self.run_is_live(&id).unwrap_or(false) {
                 tracing::info!(run_id = %id, "the prompts a stage waited for are here");
                 self.kick(&id);
             }
@@ -253,7 +253,7 @@ impl Workflows {
         let mut waits = lock(&self.prompt_waits.runs).clone();
         let ended: Vec<String> = waits
             .keys()
-            .filter(|id| !self.run_is_live(id))
+            .filter(|id| !self.run_is_live(id).unwrap_or(false))
             .cloned()
             .collect();
         if !ended.is_empty() {
@@ -264,23 +264,6 @@ impl Workflows {
             }
         }
         waits
-    }
-
-    /// Whether run `id`, of whichever engine, has not ended.
-    fn run_is_live(&self, id: &str) -> bool {
-        let status = self.read(|c| {
-            if id.starts_with(crate::requirements::driver::RUN_PREFIX) {
-                Ok(crate::requirements::store::load(c, id)?.status)
-            } else if crate::devruns::is_run_id(id) {
-                Ok(crate::devruns::store::load(c, id)?.status)
-            } else {
-                Ok(crate::engine::load_workflow(c, id)?.status)
-            }
-        });
-        status.is_ok_and(|s| {
-            s == crate::requirements::store::status::ACTIVE
-                || matches!(s.as_str(), "running" | "waiting" | "escalated")
-        })
     }
 
     /// Says `link`'s line in `project_id`'s chat, once per project and state.
