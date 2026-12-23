@@ -7311,6 +7311,66 @@ fn red_that_repeats(f: &Fx, work: &str, wf: &Workflows) -> String {
     id
 }
 
+/// #1109 review: a `chat.ask` naming a held coding wait (no requirements document) shows it to
+/// the person as asked, with no approval line, and their reply passed on answers it as theirs.
+#[test]
+fn a_held_coding_wait_asked_in_chat_takes_the_persons_reply() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = red_that_repeats(&f, &work, &wf);
+    let r = get(&wf, &id);
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    let wait = r["wait"]["wait_id"].as_str().unwrap().to_owned();
+    let (wake, body) = ask_wakes(&f).remove(0);
+    let text = body["text"].as_str().unwrap();
+    assert!(
+        text.contains(&format!("wait_id {wait}")) && text.contains("person_message_id"),
+        "{text}"
+    );
+    let question = "Should the coding run treat totals::existing_total as an existing test?";
+    orc_says(
+        &f,
+        "",
+        vec![call(
+            "chat.ask",
+            json!({"question": question, "workflow_id": work, "wait_id": wait}),
+        )],
+    );
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    let asked =
+        f.h.events_of("ORC.MESSAGE.APPENDED")
+            .into_iter()
+            .rfind(|e| e["asks"] == true)
+            .unwrap();
+    assert_eq!(asked["text"], question, "{asked}");
+
+    let reply = "Yes, declare totals::existing_total as an existing test that may fail.";
+    orc_says(
+        &f,
+        "",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "more_info", "note": reply,
+                "person_message_id": tamma_workflows::ports::TURN_MESSAGE_ID}),
+        )],
+    );
+    orc_says(&f, "Passed on.", vec![]);
+    let out = wf
+        .orc_project_chat_from(
+            json!({"text": reply, "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    let result = &out["tool_results"][0];
+    assert_eq!(result["status"], "completed", "{out}");
+    assert_eq!(result["result"]["answered_by"], "person", "{out}");
+}
+
 #[test]
 fn a_repeating_coding_wait_goes_to_the_orchestrator_first_and_it_answers_it() {
     let f = fx();

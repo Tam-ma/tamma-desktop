@@ -7340,7 +7340,7 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
         }],
     );
     tamma_says(&h, "Cannot approve v2 with v1 message.", vec![]);
-    let v2_chat = person_says(&wf, "Yes, approve these requirements");
+    let v2_chat = person_says(&wf, "I approve");
     assert_eq!(
         v2_chat["tool_results"][0]["status"], "failed",
         "v1 chat message must NOT approve revised v2 document: {v2_chat}"
@@ -7433,7 +7433,7 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
         "{approved_res}"
     );
     assert_eq!(
-        approved_res["result"]["person_words"], "Yes, approve these requirements",
+        approved_res["result"]["person_words"], "I approve",
         "approval receipt must keep the person's exact words: {approved_res}"
     );
 
@@ -7449,10 +7449,7 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
     let audit: Value = serde_json::from_str(&audit_raw).unwrap();
     assert_eq!(audit["choice"], "approve", "{audit}");
     assert_eq!(audit["message_id"], v2_approve_msg_id, "{audit}");
-    assert_eq!(
-        audit["person_words"], "Yes, approve these requirements",
-        "{audit}"
-    );
+    assert_eq!(audit["person_words"], "I approve", "{audit}");
 
     let final_state = get(&wf, &run);
     assert_eq!(final_state["status"], "completed", "{final_state}");
@@ -7613,8 +7610,10 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
 /// 2. Only an exact approval phrase approves from chat (#1109 changed #1073 here): an approval
 ///    with answers or any clause after it is refused, and the open points are answered once, on
 ///    the open-points card, and never asked again.
-/// 3. Bare approval wording (`"Yes, approve these requirements"`) approves but does NOT settle
-///    unanswered open points, so the `open_points` card still asks them once.
+/// 3. A bare approval word (`"I approve"`, `"موافق"`) approves but does NOT settle unanswered
+///    open points, so the `open_points` card still asks them once. Agreeing phrases ("Yes,
+///    approve these requirements", "Agreed", "Looks good to me") are not approvals any more
+///    (#1109 review): they are refused like case 1.
 #[test]
 fn roombook_open_points_settled_on_approval_are_never_asked_again() {
     let roombook_doc = || {
@@ -7641,6 +7640,9 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
         "Approve: use the original series order for already moved occurrences.",
         "Approve: use original series order. Leave the calendar client undecided.",
         "Approve: leave the export format undecided for now.",
+        "Yes, approve these requirements",
+        "Agreed",
+        "Looks good to me",
     ] {
         let h = Harness::new();
         let model = Model::new();
@@ -7719,15 +7721,9 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
         .count();
     assert_eq!(opened, 1, "settled open points are never asked again");
 
-    // Case 2: Bare approval phrasing (including "Yes, approve these requirements", "Agreed",
-    // "Looks good to me", and bare Arabic "موافق") MUST NOT settle unanswered open points even
-    // when the Orchestrator tries to attach a `note`.
-    for bare_phrase in [
-        "Yes, approve these requirements",
-        "Agreed",
-        "Looks good to me",
-        "موافق",
-    ] {
+    // Case 2: A bare approval word ("I approve", "Approved", bare Arabic "موافق") MUST NOT
+    // settle unanswered open points even when the Orchestrator tries to attach a `note`.
+    for bare_phrase in ["I approve", "Approved", "موافق"] {
         let h2 = Harness::new();
         let model2 = Model::new();
         let wf2 = open(&h2, &model2, None, 3);
@@ -7836,6 +7832,35 @@ fn a_requirements_step_reads_the_results_of_the_earlier_stages_it_names() {
     );
 }
 
+/// The last question the Orchestrator asked in the chat (`chat.ask`), as its message body.
+fn asked_in_chat(h: &Harness) -> Value {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let body: String = db
+        .query_row(
+            "SELECT body FROM orc_messages
+             WHERE channel = 'chat' AND kind = 'orc' AND json_extract(body, '$.asks') = 1
+             ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&body).unwrap()
+}
+
+/// The sha256 of run `run`'s current requirements document.
+fn document_sha(h: &Harness, run: &str) -> String {
+    use sha2::Digest;
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let doc: String = db
+        .query_row(
+            "SELECT document FROM requirements_data WHERE run_id = ?1",
+            [run],
+            |r| r.get(0),
+        )
+        .unwrap();
+    hex::encode(sha2::Sha256::digest(doc.as_bytes()))
+}
+
 /// A held approval, its wake-up and the wait it holds: (work, run, wake message, wait id).
 fn held_approval_wake(
     h: &Harness,
@@ -7861,7 +7886,7 @@ fn orc_asks_in_wake(
     text: &str,
 ) {
     let mut args = json!({"questions": [{"id": "q", "text": text,
-        "options": ["Approve as described", "I want changes (I'll explain)"]}]});
+        "options": ["Approve", "I want changes (I'll explain)"]}]});
     if let Some(wait) = wait {
         args["workflow_id"] = json!(work);
         args["wait_id"] = json!(wait);
@@ -7902,8 +7927,9 @@ fn person_reply_passed_on(
 /// Bench run s1 (orch-claude-opus-5) at 13:24:41: the Orchestrator asked about a held approval
 /// with `chat.ask`, the person replied "Approve as described" (one of the options it offered),
 /// and passing that reply on failed with "This question has not been shown to the person in
-/// main chat yet". A `chat.ask` that names the held wait shows that wait to the person, so
-/// their exact approval after it answers it, and the approval is asked once.
+/// main chat yet". A `chat.ask` that names the held wait shows that wait to the person, with
+/// how to approve and the version under it, so their exact approval after it answers it, and
+/// the approval is asked once.
 #[test]
 fn a_held_approval_asked_in_chat_takes_the_persons_reply() {
     let h = Harness::new();
@@ -7919,25 +7945,47 @@ fn a_held_approval_asked_in_chat_takes_the_persons_reply() {
         "Approve the requirements for the invoice export?",
     );
     assert_eq!(get(&wf, &run)["waiting_for_you"], false);
-    let result = person_reply_passed_on(&h, &wf, &work, "approve", "Approve as described");
+    // The person always sees what they approve: the engine adds the line and the version.
+    let asked = asked_in_chat(&h);
+    let sha = document_sha(&h, &run);
+    for text in [&asked["text"], &asked["questions"][0]["text"]] {
+        let text = text.as_str().unwrap();
+        assert!(
+            text.starts_with("Approve the requirements for the invoice export?")
+                && text.contains("reply with the single word \"approve\"")
+                && text.contains(&format!("version {}", &sha[..7]))
+                && text.contains(&format!("tamma://workflow/{work}")),
+            "{text}"
+        );
+    }
+    let result = person_reply_passed_on(&h, &wf, &work, "approve", "approve");
     assert_eq!(result["status"], "completed", "{result}");
     assert_eq!(get(&wf, &run)["status"], "completed");
     let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
     assert_eq!(answered[0]["answeredBy"], "person", "{answered:?}");
 }
 
+/// Each refusal says why, so the Orchestrator can tell the person what really happened.
+fn refused_because(result: &Value, why: &str) {
+    assert_eq!(result["status"], "failed", "{result}");
+    assert!(
+        result["reason"].as_str().unwrap_or_default().contains(why),
+        "expected a refusal naming {why:?}: {result}"
+    );
+}
+
 /// The shown record is the named wait's and its document's: a question about something else, a
 /// reply written before the question, or a document changed after it never approves.
 #[test]
 fn a_chat_reply_approves_only_the_wait_and_document_it_was_asked_about() {
-    // A question about something else: "yes, go ahead" answers it, not the held approval.
+    // A question about something else: "approve" answers it, not the held approval.
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
     let (work, run, wake, _) = held_approval_wake(&h, &model, &wf);
     orc_asks_in_wake(&h, &wf, &wake, &work, None, "Shall I also check the logs?");
-    let result = person_reply_passed_on(&h, &wf, &work, "approve", "yes, go ahead");
-    assert_eq!(result["status"], "failed", "{result}");
+    let result = person_reply_passed_on(&h, &wf, &work, "approve", "approve");
+    refused_because(&result, "not been shown");
     assert_eq!(get(&wf, &run)["status"], "active");
 
     // A reply written before the question.
@@ -7946,7 +7994,7 @@ fn a_chat_reply_approves_only_the_wait_and_document_it_was_asked_about() {
     let wf = open(&h, &model, None, 3);
     let (work, run, wake, wait) = held_approval_wake(&h, &model, &wf);
     tamma_says(&h, "I am reading the requirements.", vec![]);
-    let early = person_says(&wf, "Approve as described")["message_id"]
+    let early = person_says(&wf, "approve")["message_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -7968,7 +8016,7 @@ fn a_chat_reply_approves_only_the_wait_and_document_it_was_asked_about() {
     );
     tamma_says(&h, "Done.", vec![]);
     let out = person_says(&wf, "Did that go through?");
-    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    refused_because(&out["tool_results"][0], "sent before");
     assert_eq!(get(&wf, &run)["status"], "active");
 
     // The document changed after the question: the reply approves the version it was asked
@@ -7992,8 +8040,8 @@ fn a_chat_reply_approves_only_the_wait_and_document_it_was_asked_about() {
     )
     .unwrap();
     drop(db);
-    let result = person_reply_passed_on(&h, &wf, &work, "approve", "Approve as described");
-    assert_eq!(result["status"], "failed", "{result}");
+    let result = person_reply_passed_on(&h, &wf, &work, "approve", "approve");
+    refused_because(&result, "current version");
     assert_eq!(get(&wf, &run)["status"], "active");
 
     // A chat.ask naming a wait no run holds posts nothing.
@@ -8011,7 +8059,83 @@ fn a_chat_reply_approves_only_the_wait_and_document_it_was_asked_about() {
     );
     tamma_says(&h, "I could not ask that.", vec![]);
     let out = wf.orc_wake("proj", &wake).unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    refused_because(&out["tool_results"][0], "No run holds");
+
+    // A chat.ask naming only one of the two posts nothing either.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, _, wake, wait) = held_approval_wake(&h, &model, &wf);
+    tamma_says(
+        &h,
+        "",
+        vec![
+            ToolCall {
+                tool: "chat.ask".into(),
+                args: json!({"question": "Approve?", "workflow_id": work}),
+            },
+            ToolCall {
+                tool: "chat.ask".into(),
+                args: json!({"question": "Approve?", "wait_id": wait}),
+            },
+        ],
+    );
+    tamma_says(&h, "I could not ask that.", vec![]);
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    for result in out["tool_results"].as_array().unwrap() {
+        refused_because(result, "Name both workflow_id and wait_id");
+    }
+    assert!(
+        !h.events_of("ORC.MESSAGE.APPENDED")
+            .iter()
+            .any(|e| e["asks"] == true),
+        "nothing was asked"
+    );
+}
+
+/// #1109 review: after the person replied to an approval asked in chat and the reply did not
+/// approve, the same approval is not asked again in chat: the card is the next step.
+#[test]
+fn an_approval_the_person_replied_to_in_chat_is_never_asked_there_again() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, wake, wait) = held_approval_wake(&h, &model, &wf);
+    orc_asks_in_wake(
+        &h,
+        &wf,
+        &wake,
+        &work,
+        Some(&wait),
+        "Approve the requirements?",
+    );
+    tamma_says(
+        &h,
+        "",
+        vec![
+            ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({"workflow_id": work, "choice": "approve", "note": "looks good",
+                    "person_message_id": tamma_workflows::ports::TURN_MESSAGE_ID}),
+            },
+            ToolCall {
+                tool: "chat.ask".into(),
+                args: json!({"question": "Just to be sure: approve the requirements?",
+                    "workflow_id": work, "wait_id": wait}),
+            },
+        ],
+    );
+    tamma_says(&h, "The card is there for you.", vec![]);
+    let out = person_says(&wf, "looks good");
+    refused_because(&out["tool_results"][0], "not an exact approval");
+    refused_because(&out["tool_results"][1], "already replied");
+    let asked: Vec<Value> = h
+        .events_of("ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter(|e| e["asks"] == true)
+        .collect();
+    assert_eq!(asked.len(), 1, "asked once: {asked:?}");
+    assert_eq!(get(&wf, &run)["status"], "active");
 }
 
 /// A natural reply is never an approval by itself (only the exact phrase is). The Orchestrator
@@ -8021,6 +8145,9 @@ fn a_chat_reply_approves_only_the_wait_and_document_it_was_asked_about() {
 fn a_natural_reply_to_a_chat_approval_gets_a_card_or_a_change_never_an_approval() {
     for (reply, is_change) in [
         ("yes, looks good, go ahead", false),
+        ("yes, go ahead", false),
+        ("looks good", false),
+        ("agreed", false),
         ("تمام، كمّل", false),
         ("no, not yet", false),
         ("لا، مش الآن", false),
@@ -8098,6 +8225,19 @@ fn a_natural_reply_to_a_chat_approval_gets_a_card_or_a_change_never_an_approval(
 const LEFT_TO_TAMMA: &str =
     "No preference; the ticket doesn't specify that. Use your judgment and keep to the original request.";
 
+/// Who answers the roombook round, and how.
+#[derive(Clone, Copy, PartialEq)]
+enum RoundBy {
+    /// The person, on the card, one answer per question.
+    Card,
+    /// The Orchestrator, on its own, one answer per question.
+    Orchestrator,
+    /// The person, on the card, with one note for the whole round.
+    WholeRound,
+    /// The person in chat; the Orchestrator passes the reply on with its reading of it.
+    Relayed,
+}
+
 /// The s1 roombook run up to the open-points card: the person answers the round (`answer` for
 /// each question id, or `None` to skip it), the writer restates r1q5 and r1q2 as open points
 /// (in the stored prompt's shape, which 0.1.70 reads by `description`), and the person approves
@@ -8105,11 +8245,25 @@ const LEFT_TO_TAMMA: &str =
 fn roombook_open_points_after_card_approval(
     answer: impl Fn(&str) -> Option<&'static str>,
 ) -> Value {
+    roombook_open_points(RoundBy::Card, answer)
+}
+
+/// [`roombook_open_points_after_card_approval`], with the round answered `by`.
+fn roombook_open_points(by: RoundBy, answer: impl Fn(&str) -> Option<&'static str>) -> Value {
     let h = Harness::new();
     let model = Model::new();
-    let wf = open(&h, &model, None, 3);
+    let wf = Arc::new(open(&h, &model, None, 3));
     set_dial(&wf, 75);
     wf.set_waker(Arc::new(|_, _| {}));
+    if by == RoundBy::Orchestrator {
+        // The questions are held for the Orchestrator; the approval is the person's.
+        set_dial(&wf, 100);
+        allow_resolve_ambiguity(&wf);
+        let weak = Arc::downgrade(&wf);
+        model
+            .on_write
+            .set(move || set_dial(&weak.upgrade().unwrap(), 75));
+    }
     model.push("assess", vague());
     model.push(
         "ask",
@@ -8153,11 +8307,53 @@ fn roombook_open_points_after_card_approval(
             answer(id).map(|a| json!({"question_id": id, "answer": a}))
         })
         .collect();
-    wf.requirements_respond(
-        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
-        "local:test",
-    )
-    .unwrap();
+    let workflow_answer = |args: Value| {
+        tamma_says(
+            &h,
+            "",
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args,
+            }],
+        );
+        tamma_says(&h, "Passed on.", vec![]);
+    };
+    match by {
+        RoundBy::Card => {
+            wf.requirements_respond(
+                json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+                "local:test",
+            )
+            .unwrap();
+        }
+        RoundBy::WholeRound => {
+            wf.requirements_respond(
+                json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "note": LEFT_TO_TAMMA}),
+                "local:test",
+            )
+            .unwrap();
+        }
+        RoundBy::Orchestrator => {
+            assert_eq!(r["held_for"], "orchestrator", "{r}");
+            let (wake, _) = ask_wakes(&h).remove(0);
+            workflow_answer(json!({"workflow_id": work, "choice": "answer", "answers": answers}));
+            let out = wf.orc_wake("proj", &wake).unwrap();
+            assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+            let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
+            assert_eq!(answered[0]["answeredBy"], "orchestrator", "{answered:?}");
+        }
+        RoundBy::Relayed => {
+            assert_eq!(r["waiting_for_you"], true, "{r}");
+            workflow_answer(
+                json!({"workflow_id": work, "choice": "answer", "answers": answers,
+                "person_message_id": tamma_workflows::ports::TURN_MESSAGE_ID}),
+            );
+            let out = person_says(&wf, LEFT_TO_TAMMA);
+            assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+            // The person's own words go on with the round.
+            assert!(model.last_prompt("incorporate").contains(LEFT_TO_TAMMA));
+        }
+    }
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "approve", "{r}");
     // The person sees the points as written, without the link.
@@ -8210,4 +8406,42 @@ fn a_linked_open_point_whose_question_the_person_skipped_is_still_asked() {
             .starts_with("Is the London room open"),
         "{card}"
     );
+}
+
+/// The two linked points the roombook card asks when no answer of the person's own settled them.
+fn asks_both_linked_points(card: &Value) {
+    let questions: Vec<&str> = card["subject"]["questions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("an open-points card: {card}"))
+        .iter()
+        .map(|q| q["question"].as_str().unwrap())
+        .collect();
+    assert_eq!(questions.len(), 2, "{card}");
+    assert!(
+        questions.iter().any(|q| q.starts_with("When a later"))
+            && questions
+                .iter()
+                .any(|q| q.starts_with("Is the London room open")),
+        "{questions:?}"
+    );
+}
+
+/// #1109 review: a link settles a point only with the person's own answer to its question on
+/// the card. Answers the Orchestrator gave by itself, or a note for the whole round, settle no
+/// linked point: the card asks both.
+#[test]
+fn linked_open_points_stay_open_after_answers_that_are_not_the_persons_own() {
+    let left = |_: &str| Some(LEFT_TO_TAMMA);
+    asks_both_linked_points(&roombook_open_points(RoundBy::Orchestrator, left));
+    asks_both_linked_points(&roombook_open_points(RoundBy::WholeRound, left));
+}
+
+/// #1109 review: when the Orchestrator passes the person's chat reply on, the per-question
+/// answers are its own reading of that reply, never the person's words: the round is recorded
+/// as relayed, with the person's message as its note, and the card asks the linked points.
+#[test]
+fn a_chat_reply_passed_on_settles_no_linked_open_point() {
+    asks_both_linked_points(&roombook_open_points(RoundBy::Relayed, |_| {
+        Some(LEFT_TO_TAMMA)
+    }));
 }

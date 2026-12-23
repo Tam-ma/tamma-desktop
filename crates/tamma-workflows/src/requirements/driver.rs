@@ -331,8 +331,11 @@ fn thread_note(
     Ok(Some(id))
 }
 
-/// The digest of run `run_id`'s current document, when it has one.
-pub(crate) fn document_sha256(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+/// The digest of run `run_id`'s current document while the run waits for its approval.
+pub(crate) fn approval_document_sha256(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    if store::load(conn, run_id)?.stage != APPROVE {
+        return Ok(None);
+    }
     Ok(current_document_sha256(&store::data(conn, run_id)?))
 }
 
@@ -983,9 +986,11 @@ pub(crate) fn approved_requirements(
     }
     // An open point that restates a question of the run (`restates`) is settled by the
     // person's answer to that question, also one that left it to Tamma.
-    let links: Vec<(String, String)> = crate::inputs::kept(conn, OPEN_POINT_LINKS_SCOPE, run_id)?
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    let links: Vec<(String, String)> =
+        match crate::inputs::kept(conn, OPEN_POINT_LINKS_SCOPE, run_id)? {
+            Some(v) => serde_json::from_value(v)?,
+            None => Vec::new(),
+        };
     for round in &data.answers {
         for question in data.questions.iter().filter(|q| {
             q.id.starts_with(&format!("r{}q", round.round))
@@ -2791,13 +2796,23 @@ impl Workflows {
             if choice == policy::CHOICE_ANSWER
                 || (choice == "retry" && (!answers.is_empty() || note.is_some()))
             {
+                // A chat reply passed on (`person_message_id`) is relayed: the per-question
+                // answers are the Orchestrator's reading of it, and the person's own words are
+                // the round's note. The Orchestrator's or an agent's answers are never the
+                // person's.
+                let (note, by) = match &person_words {
+                    Some(words) => (Some(words.clone()), Some(crate::orc::asks::BY.to_owned())),
+                    None => (
+                        note,
+                        (by == crate::orc::asks::BY || is_agent_principal(by))
+                            .then(|| by.to_owned()),
+                    ),
+                };
                 data.answers.push(AnswerRound {
                     round: row.round,
                     answers,
                     note,
-                    // The Orchestrator's or an agent's answers are never the person's.
-                    by: (by == crate::orc::asks::BY || is_agent_principal(by))
-                        .then(|| by.to_owned()),
+                    by,
                     ..AnswerRound::default()
                 });
             }

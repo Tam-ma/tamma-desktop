@@ -156,10 +156,20 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
             "\nThe drafted requirements are attached below (and also readable via workflow.status under requirements.document). Review them against the person's request and answers before choosing approve or change.",
         );
     }
+    // Only a requirements or coding/debugging question takes the person's chat reply; a stopped
+    // run's card is decided on the card.
+    let in_chat = if matches!(ask.kind, REQUIREMENTS | DEVRUN) {
+        format!(
+            "ask them in chat with chat.ask (passing structured questions and suggested options, and workflow_id {wf_id} and wait_id {wait_id} so their reply can answer it) and pass their answer on with workflow.answer (person_message_id), or ",
+            wf_id = wf.workflow_id,
+            wait_id = ask.wait_id,
+        )
+    } else {
+        String::new()
+    };
     text.push_str(&format!(
-        "\nAnswer it yourself with workflow.answer (workflow_id {wf_id}, choice one of [{options}], and answers [{{question_id, answer}}] or note with your guidance) whenever the request, the run's documents or your own knowledge settle it; the run goes on at once. When answering any detail the person did not specify, never invent extra blocking or rejection rules that narrow an explicit rule or rejection list in the original request. Only when a decision is genuinely the person's (a product choice only they can make), ask them in chat with chat.ask (passing structured questions and suggested options, and workflow_id {wf_id} and wait_id {wait_id} so their reply can answer it) and pass their answer on with workflow.answer (person_message_id), or give them the card with workflow.ask_person (workflow_id {wf_id}). Never tell the person to answer a card for you.",
+        "\nAnswer it yourself with workflow.answer (workflow_id {wf_id}, choice one of [{options}], and answers [{{question_id, answer}}] or note with your guidance) whenever the request, the run's documents or your own knowledge settle it; the run goes on at once. When answering any detail the person did not specify, never invent extra blocking or rejection rules that narrow an explicit rule or rejection list in the original request. Only when a decision is genuinely the person's (a product choice only they can make), {in_chat}give them the card with workflow.ask_person (workflow_id {wf_id}). Never tell the person to answer a card for you.",
         wf_id = wf.workflow_id,
-        wait_id = ask.wait_id,
         options = ask.options.join(", ")
     ));
     let draft_document = ask
@@ -211,46 +221,95 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
     Ok(message_id)
 }
 
-/// `chat.ask` naming a held wait (`workflow_id` and `wait_id`, checked with [`is_held_wait`]
-/// in the same transaction) puts that wait to the person: it is recorded as shown by the
-/// question `asked_message_id`, with the document as it is now for an approval, so the
-/// person's reply after it can be passed on with `workflow.answer`.
-pub(crate) fn shown_by_ask(
-    tx: &Connection,
-    workflow_id: &str,
-    wait_id: &str,
-    asked_message_id: &str,
-) -> Result<()> {
-    for (_, held) in held_where(tx, "workflow_id", workflow_id)?
-        .into_iter()
-        .filter(|(_, e)| e["wait_id"].as_str() == Some(wait_id))
-    {
-        let kind = held["kind"].as_str().unwrap_or_default();
-        let id = held["id"].as_str().unwrap_or_default();
-        let project = held["project_id"].as_str().unwrap_or_default();
-        let document_sha256 = if kind == REQUIREMENTS {
-            crate::requirements::driver::document_sha256(tx, id)?
-        } else {
-            None
-        };
-        record_wait_shown(
-            tx,
-            kind,
-            id,
-            wait_id,
-            project,
-            asked_message_id,
-            document_sha256.as_deref(),
-        )?;
-    }
-    Ok(())
+/// A held wait a `chat.ask` names, ready to be put to the person ([`held_for_ask`]).
+pub(crate) struct AskedWait {
+    kind: String,
+    id: String,
+    wait_id: String,
+    workflow_id: String,
+    project_id: String,
+    /// The document digest, when the wait is a requirements approval.
+    approval: Option<String>,
 }
 
-/// Whether run `workflow_id` holds its wait `wait_id` for the Orchestrator ([`shown_by_ask`]).
-pub(crate) fn is_held_wait(tx: &Connection, workflow_id: &str, wait_id: &str) -> Result<bool> {
-    Ok(held_where(tx, "workflow_id", workflow_id)?
-        .iter()
-        .any(|(_, e)| e["wait_id"].as_str() == Some(wait_id)))
+/// What a `chat.ask` naming `workflow_id` and `wait_id` may do.
+pub(crate) enum ForAsk {
+    /// No run holds that wait for the Orchestrator.
+    NotHeld,
+    /// An approval already asked in chat that the person has replied to since: the card is
+    /// the next step, never the same question again.
+    Replied,
+    Held(AskedWait),
+}
+
+/// Whether `chat.ask` may put held wait `wait_id` of run `workflow_id` to the person.
+pub(crate) fn held_for_ask(tx: &Connection, workflow_id: &str, wait_id: &str) -> Result<ForAsk> {
+    let Some((_, held)) = held_where(tx, "workflow_id", workflow_id)?
+        .into_iter()
+        .find(|(_, e)| e["wait_id"].as_str() == Some(wait_id))
+    else {
+        return Ok(ForAsk::NotHeld);
+    };
+    let text = |field: &str| held[field].as_str().unwrap_or_default().to_owned();
+    let (kind, id, project_id) = (text("kind"), text("id"), text("project_id"));
+    let approval = if kind == REQUIREMENTS {
+        crate::requirements::driver::approval_document_sha256(tx, &id)?
+    } else {
+        None
+    };
+    if approval.is_some() {
+        if let Some(shown) = crate::inputs::kept(tx, SHOWN_SCOPE, &key(&kind, &id))?
+            .filter(|e| e["wait_id"].as_str() == Some(wait_id))
+        {
+            let replied: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orc_messages
+                 WHERE project_id = ?1 AND channel = 'chat' AND direction = 'inbound'
+                   AND kind = 'user' AND json_extract(body, '$.person') = 1 AND seq > ?2)",
+                params![project_id, shown["shown_seq"].as_i64().unwrap_or(i64::MAX)],
+                |r| r.get(0),
+            )?;
+            if replied {
+                return Ok(ForAsk::Replied);
+            }
+        }
+    }
+    Ok(ForAsk::Held(AskedWait {
+        kind,
+        id,
+        wait_id: wait_id.to_owned(),
+        workflow_id: workflow_id.to_owned(),
+        project_id,
+        approval,
+    }))
+}
+
+impl AskedWait {
+    /// What the person always sees under an approval question: how to approve, and the
+    /// version they approve with where to read it.
+    pub(crate) fn approval_line(&self) -> Option<String> {
+        self.approval.as_deref().map(|sha| {
+            format!(
+                "\n\nTo approve version {} of the requirements, reply with the single word \"approve\". Read that version here: {}",
+                &sha[..sha.len().min(7)],
+                crate::status_answer::desktop_link(Some(&self.workflow_id), None)
+            )
+        })
+    }
+
+    /// Records the wait as shown by the question `asked_message_id`, with the document as it
+    /// is now for an approval, so the person's reply after it can be passed on with
+    /// `workflow.answer`.
+    pub(crate) fn record_shown(&self, tx: &Connection, asked_message_id: &str) -> Result<()> {
+        record_wait_shown(
+            tx,
+            &self.kind,
+            &self.id,
+            &self.wait_id,
+            &self.project_id,
+            asked_message_id,
+            self.approval.as_deref(),
+        )
+    }
 }
 
 /// Whether the wait `wait_id` of `(kind, id)` is held for the Orchestrator.
@@ -548,41 +607,16 @@ fn is_pure_courtesy_or_greeting(norm: &str) -> bool {
 /// the Orchestrator does with it in the same turn (never asking the questions again).
 const NOT_AN_EXACT_APPROVAL: &str = "That chat message is not an exact approval, so it did not approve the requirements. Do not ask the questions again. In one line, tell the person what you understood from it, then: if they agreed, give them the approval card with workflow.ask_person (one click confirms); if they asked for a change (\"yes, but …\"), pass it on with workflow.answer, choice change, their words as note and the same person_message_id; if they said no or not yet, approve nothing and tell them the requirements wait for them.";
 
-/// Only an exact, whole-message approval phrase approves requirements from chat. Anything
-/// more ("Approve: no", "Approve - not yet", "Approve with …", "موافق: لا تعتمد") is not an
-/// approval as-is: the Orchestrator asks again or gives the person the card, and open points
-/// are answered on the open-points card.
+/// Only an explicit approval word, as the whole message, approves requirements from chat: a
+/// wrong approval costs more than one more click. "yes, go ahead", "looks good", "lgtm", "ship
+/// it" or "agreed", and anything more ("Approve: no", "Approve with …", "موافق: لا تعتمد"),
+/// is not an approval as-is: the Orchestrator says what it understood and gives the person
+/// the card ([`NOT_AN_EXACT_APPROVAL`]).
 fn matches_requirements_approve(norm: &str) -> bool {
     const EXACT: &[&str] = &[
         "approve",
         "approved",
         "i approve",
-        "approve it",
-        "approve them",
-        "approve this",
-        "approve the requirements",
-        "approve these requirements",
-        "approve as described",
-        "approve as written",
-        "approve the plan",
-        "yes approve",
-        "yes, approve",
-        "yes approve it",
-        "yes, approve it",
-        "yes approve them",
-        "yes, approve them",
-        "yes approve these requirements",
-        "yes, approve these requirements",
-        "yes approve the requirements",
-        "yes, approve the requirements",
-        "yes, go ahead",
-        "yes go ahead",
-        "go ahead and approve",
-        "looks good",
-        "looks good to me",
-        "lgtm",
-        "ship it",
-        "agreed",
         "موافق",
         "أوافق",
         "اعتمد",
@@ -1538,21 +1572,34 @@ mod resume_tests {
         assert!(!refused(json!({"code": not_done})));
     }
 
-    /// Only an exact whole-message phrase approves ("Approve as described", the option the
-    /// Orchestrator offers in chat, or bare "موافق"): a negation, a question, a change or any
-    /// clause after the phrase never reads as approval as-is.
+    /// Only an explicit approval word as the whole message approves ("approve", "I approve",
+    /// bare "موافق"): an agreeing phrase, a negation, a question, a change or any clause after
+    /// the word never reads as approval as-is.
     #[test]
-    fn approve_as_written_approves_only_as_the_whole_message() {
+    fn approve_approves_only_as_the_whole_message() {
         let approves =
             |t: &str| matches_person_reply_intent(t, PersonReplyIntent::RequirementsApprove);
         for yes in [
-            "Approve as described",
-            "approve as written.",
-            "  Approve as Written! ",
+            "approve",
+            "Approved.",
+            "  I Approve! ",
+            "موافق",
+            "أوافق",
+            "اعتمد",
         ] {
             assert!(approves(yes), "{yes}");
         }
         for no in [
+            // Agreeing, but no approval word on its own.
+            "Approve as described",
+            "approve as written",
+            "approve it",
+            "yes, approve",
+            "yes, go ahead",
+            "looks good",
+            "LGTM",
+            "ship it",
+            "agreed",
             "don't approve as written",
             "do not approve as described",
             "approve as written? not yet",

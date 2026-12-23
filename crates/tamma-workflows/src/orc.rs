@@ -2870,28 +2870,44 @@ impl Workflows {
                     "reason": "Name both workflow_id and wait_id of the question a run holds for you, or neither."}))
             }
         };
-        let mut body = json!({"text": question, "asks": true});
-        let mut payload = json!({
-            "projectId": project,
-            "text": question,
-            "author": "orc",
-            "failure": Value::Null,
-            "inReplyTo": message_id,
-            "asks": true,
-        });
-        if !options.is_empty() {
-            body["options"] = json!(options);
-            payload["options"] = json!(options);
-        }
-        if !questions.is_empty() {
-            body["questions"] = json!(questions);
-            payload["questions"] = json!(questions);
-        }
         let id = self.tx(|tx| {
-            if let Some((workflow_id, wait_id)) = wait {
-                if !asks::is_held_wait(tx, workflow_id, wait_id)? {
-                    return Ok(None);
+            let held = match wait {
+                None => None,
+                Some((workflow_id, wait_id)) => match asks::held_for_ask(tx, workflow_id, wait_id)? {
+                    asks::ForAsk::NotHeld => return Ok(Err(
+                        "No run holds that question for you (workflow_id and wait_id). Ask without them, or name the wait from the wake-up.",
+                    )),
+                    asks::ForAsk::Replied => return Ok(Err(
+                        "The person already replied to this approval in chat. Do not ask it again: give them the approval card with workflow.ask_person.",
+                    )),
+                    asks::ForAsk::Held(held) => Some(held),
+                },
+            };
+            // An approval always shows how to approve and which version.
+            let (mut question, mut questions) = (question, questions);
+            if let Some(line) = held.as_ref().and_then(asks::AskedWait::approval_line) {
+                question.push_str(&line);
+                if let Some(last) = questions.last_mut() {
+                    let text = format!("{}{line}", last["text"].as_str().unwrap_or_default());
+                    last["text"] = json!(text);
                 }
+            }
+            let mut body = json!({"text": question, "asks": true});
+            let mut payload = json!({
+                "projectId": project,
+                "text": question,
+                "author": "orc",
+                "failure": Value::Null,
+                "inReplyTo": message_id,
+                "asks": true,
+            });
+            if !options.is_empty() {
+                body["options"] = json!(options);
+                payload["options"] = json!(options);
+            }
+            if !questions.is_empty() {
+                body["questions"] = json!(questions);
+                payload["questions"] = json!(questions);
             }
             let id = record_message(
                 tx,
@@ -2911,14 +2927,16 @@ impl Workflows {
                 .tag("projectId", project)
                 .tag("orcId", orc_id)
                 .emit(tx)?;
-            if let Some((workflow_id, wait_id)) = wait {
-                asks::shown_by_ask(tx, workflow_id, wait_id, &id)?;
+            if let Some(held) = &held {
+                held.record_shown(tx, &id)?;
             }
-            Ok(Some(id))
+            Ok(Ok(id))
         })?;
-        let Some(id) = id else {
-            return Ok(json!({"tool": CHAT_ASK, "status": "failed",
-                "reason": "No run holds that question for you (workflow_id and wait_id). Ask without them, or name the wait from the wake-up."}));
+        let id = match id {
+            Ok(id) => id,
+            Err(reason) => {
+                return Ok(json!({"tool": CHAT_ASK, "status": "failed", "reason": reason}));
+            }
         };
         Ok(
             json!({"tool": CHAT_ASK, "status": "completed", "result": {"asked": true, "message_id": id}}),

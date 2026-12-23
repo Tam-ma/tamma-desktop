@@ -1237,6 +1237,14 @@ fn a_stopped_coding_runs_card_goes_to_the_orchestrator_which_runs_it_again_with_
         json!(["request_revision", "reject"])
     );
     assert_eq!(body["workflow_id"], work.as_str());
+    // A stopped run's card is decided on the card: its wake-up never offers a chat reply.
+    let text = body["text"].as_str().unwrap();
+    assert!(
+        text.contains("workflow.ask_person")
+            && !text.contains("wait_id")
+            && !text.contains("person_message_id"),
+        "{text}"
+    );
 
     // The Orchestrator decides: run it again, with its guidance.
     let designs = f.calls(Kind::Coding, coding::DESIGN).len();

@@ -104,9 +104,10 @@ pub struct AnswerRound {
     /// again before the person is asked to approve it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unwritten: bool,
-    /// Who gave this round's answers and note when it was not the person (`orchestrator`, …):
-    /// then they are Tamma's assumptions, never the person's words. `None` is the person (on
-    /// the card, or a chat message of theirs the app recorded).
+    /// Who gave this round's answers when it was not the person (`orchestrator`, …): then
+    /// they are Tamma's, never the person's words. A chat reply the Orchestrator passed on is
+    /// `orchestrator` too, with the person's own message as the note. `None` is the person on
+    /// the card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
 }
@@ -561,6 +562,8 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 findings.push_str("Rewrite the document with the change applied; keep everything the change does not touch.\n");
                 change_context(&mut findings);
             }
+            // The writer's output contract, read by `open_point_entries`: it stays with that code,
+            // not in the stored role prompt.
             findings.push_str("An openPoints entry that restates a question already asked is {\"point\": \"the point\", \"restates\": \"the question's id, for example r1q5\", \"description\": \"the point again\"}; any other entry is the point as a string.\n");
             if let Some(items) = inp.asked_items.brief() {
                 findings.push_str(&items);
@@ -1295,7 +1298,26 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     }
     // A writer can rephrase open points. If it returns a partial list, request a
     // complete rewrite before dropping any unsettled seeds.
-    let (mut open, open_point_links) = open_point_entries(&body["openPoints"], &inp.asked);
+    let OpenPointEntries {
+        points: mut open,
+        links: open_point_links,
+        unreadable,
+    } = open_point_entries(&body["openPoints"], &inp.asked);
+    // An entry in a shape the contract does not name goes back to be written again: its text
+    // is never guessed from whichever field it has.
+    if !unreadable.is_empty() {
+        let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_code = Some("open_points_shape");
+        out.retry_note = Some(format!(
+            "openPoints entries {} name no point. Write each open point as a string, or as {{\"point\", \"restates\", \"description\"}} when it restates a question already asked.",
+            unreadable
+                .iter()
+                .map(|i| (i + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        return out;
+    }
     let skipped = decides_open_points(inp.assumption_reason.as_deref());
     let point_keys = |points: &[String]| {
         points
@@ -1388,47 +1410,48 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     out
 }
 
+/// The writer's open points ([`open_point_entries`]).
+struct OpenPointEntries {
+    points: Vec<String>,
+    /// (point, id of the asked question it restates).
+    links: Vec<(String, String)>,
+    /// Positions (from 0) of entries that are neither a string nor an object with `point` or
+    /// `description`.
+    unreadable: Vec<usize>,
+}
+
 /// The writer's open points, and the ones that restate a question asked in this run with
 /// that question's id. An object gives its point as `point`, or as `description` (what
 /// 0.1.70 reads); a `restates` that names no question asked is ignored.
-fn open_point_entries(v: &Value, asked: &[ReqQuestion]) -> (Vec<String>, Vec<(String, String)>) {
-    let mut points = Vec::new();
-    let mut links = Vec::new();
-    for entry in v.as_array().into_iter().flatten() {
-        let named = entry
+fn open_point_entries(v: &Value, asked: &[ReqQuestion]) -> OpenPointEntries {
+    let mut out = OpenPointEntries {
+        points: Vec::new(),
+        links: Vec::new(),
+        unreadable: Vec::new(),
+    };
+    for (i, entry) in v.as_array().into_iter().flatten().enumerate() {
+        let Some(text) = entry
             .as_str()
             .or_else(|| entry["point"].as_str())
-            .or_else(|| entry["description"].as_str());
-        // An object without `point` or `description` keeps any text it has as the point: an
-        // open point is never dropped for its shape.
-        let text = match named {
-            Some(text) => Some(text),
-            None => {
-                let keys: Vec<&str> = entry
-                    .as_object()
-                    .map(|o| o.keys().map(String::as_str).collect())
-                    .unwrap_or_default();
-                tracing::warn!(?keys, "an openPoints entry names no point or description");
-                entry.as_object().and_then(|o| {
-                    o.iter()
-                        .filter(|(k, _)| k.as_str() != "restates")
-                        .find_map(|(_, v)| v.as_str().filter(|t| !t.trim().is_empty()))
-                })
-            }
-        };
-        let Some(text) = text.map(|s| clip(s, 1000)).filter(|s| !s.is_empty()) else {
+            .or_else(|| entry["description"].as_str())
+        else {
+            out.unreadable.push(i);
             continue;
         };
+        let text = clip(text, 1000);
+        if text.is_empty() {
+            continue;
+        }
         if let Some(id) = entry["restates"]
             .as_str()
             .map(str::trim)
             .filter(|id| asked.iter().any(|q| q.id == *id))
         {
-            links.push((text.clone(), id.to_owned()));
+            out.links.push((text.clone(), id.to_owned()));
         }
-        points.push(text);
+        out.points.push(text);
     }
-    (points, links)
+    out
 }
 
 /// The requirements document (Markdown). Its sha256 is the only part that leaves.
@@ -1511,19 +1534,24 @@ mod tests {
     }
 
     #[test]
-    fn an_open_point_object_with_a_description_keeps_its_point_and_link() {
+    fn an_open_point_object_keeps_its_point_and_link_and_any_other_shape_is_written_again() {
         let asked = vec![ReqQuestion {
             id: "r1q5".into(),
             text: "What happens to a moved meeting later?".into(),
             options: vec![],
         }];
-        let (points, links) = open_point_entries(
+        let OpenPointEntries {
+            points,
+            links,
+            unreadable,
+        } = open_point_entries(
             &json!([
                 {"point": "Does a moved occurrence shift too?", "restates": "r1q5",
                  "description": "Does a moved occurrence shift too?"},
                 {"description": "Does it stay where it was moved?", "restates": "r1q5"},
                 {"question": "Which calendar client?", "restates": "r1q5"},
-                {"restates": "r1q5"}
+                {"restates": "r1q5"},
+                7
             ]),
             &asked,
         );
@@ -1531,10 +1559,11 @@ mod tests {
             points,
             [
                 "Does a moved occurrence shift too?",
-                "Does it stay where it was moved?",
-                "Which calendar client?"
+                "Does it stay where it was moved?"
             ]
         );
+        // Other shapes are never guessed at: they go back to the writer.
+        assert_eq!(unreadable, [2, 3, 4]);
         assert_eq!(
             links,
             [
@@ -1545,8 +1574,7 @@ mod tests {
                 (
                     "Does it stay where it was moved?".to_owned(),
                     "r1q5".to_owned()
-                ),
-                ("Which calendar client?".to_owned(), "r1q5".to_owned())
+                )
             ]
         );
     }
@@ -1558,7 +1586,11 @@ mod tests {
             text: "Which bookings that cross midnight should London allow?".into(),
             options: vec![],
         }];
-        let (points, links) = open_point_entries(
+        let OpenPointEntries {
+            points,
+            links,
+            unreadable,
+        } = open_point_entries(
             &json!([
                 {"point": "Is London open all 24 hours?", "restates": "r1q2"},
                 {"point": "Which calendar client?", "restates": "r9q9"},
@@ -1566,6 +1598,7 @@ mod tests {
             ]),
             &asked,
         );
+        assert!(unreadable.is_empty());
         assert_eq!(
             points,
             [
@@ -1578,6 +1611,26 @@ mod tests {
             links,
             [("Is London open all 24 hours?".to_owned(), "r1q2".to_owned())]
         );
+    }
+
+    /// An open point in a shape the contract does not name sends the document back to be
+    /// written again, never to the person with a guessed text.
+    #[test]
+    fn an_open_point_in_an_unknown_shape_is_written_again() {
+        let body = json!({
+            "issueId": "local",
+            "summary": "Move a booking.",
+            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A booking can be moved."}],
+            "outOfScope": [],
+            "assumptions": [],
+            "openPoints": ["Which time zone?", {"question": "Which calendar client?"}]
+        });
+        let out = read_reply(policy::WRITE, &inputs(), Ok(body.to_string()));
+        assert_eq!(out.receipt.status, ReceiptStatus::NeedsRevision, "{out:?}");
+        assert_eq!(out.retry_code, Some("open_points_shape"));
+        let note = out.retry_note.unwrap();
+        assert!(note.contains("entries 2 name no point"), "{note}");
+        assert!(out.document.is_none());
     }
 
     fn inputs() -> StageInputs {
