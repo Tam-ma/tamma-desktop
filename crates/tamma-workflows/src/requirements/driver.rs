@@ -3716,7 +3716,6 @@ impl Workflows {
                     busy: true,
                     unwritten,
                     by: Some(crate::orc::asks::PERSON.to_owned()),
-                    ..AnswerRound::default()
                 });
                 row.updated_at_ms = now_ms;
                 store::save(tx, &row)?;
