@@ -1521,6 +1521,45 @@ mod tests {
         assert_eq!(left_to_tamma(&asked, &answers), ["r1q5"]);
     }
 
+    /// 0.1.70 reads an openPoints object by its `description`, so the stored prompt gives the
+    /// point text there too: `point` wins, `description` is the fallback, and `restates` holds.
+    #[test]
+    fn an_open_point_object_with_a_description_keeps_its_point_and_link() {
+        let asked = vec![ReqQuestion {
+            id: "r1q5".into(),
+            text: "What happens to a moved meeting later?".into(),
+            options: vec![],
+        }];
+        let (points, links) = open_point_entries(
+            &json!([
+                {"point": "Does a moved occurrence shift too?", "restates": "r1q5",
+                 "description": "Does a moved occurrence shift too?"},
+                {"description": "Does it stay where it was moved?", "restates": "r1q5"}
+            ]),
+            &asked,
+        );
+        assert_eq!(
+            points,
+            [
+                "Does a moved occurrence shift too?",
+                "Does it stay where it was moved?"
+            ]
+        );
+        assert_eq!(
+            links,
+            [
+                (
+                    "Does a moved occurrence shift too?".to_owned(),
+                    "r1q5".to_owned()
+                ),
+                (
+                    "Does it stay where it was moved?".to_owned(),
+                    "r1q5".to_owned()
+                )
+            ]
+        );
+    }
+
     #[test]
     fn an_open_point_names_the_asked_question_it_restates() {
         let asked = vec![ReqQuestion {
