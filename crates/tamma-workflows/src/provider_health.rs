@@ -110,11 +110,31 @@ fn model_or_default(model: &str) -> &str {
 
 /// The role whose steps moved, as a sentence names it: `None` for the Orchestrator's own work
 /// and for a name that is no canonical role (the sentence then names no role).
-fn steps_of(role: &str) -> Option<&str> {
-    let role = role.trim();
-    tamma_core::roles::CanonicalRole::parse(role)
-        .filter(|r| *r != tamma_core::roles::CanonicalRole::Orchestrator)
-        .map(|_| role)
+fn steps_of(role: &str) -> Option<&'static str> {
+    tamma_core::roles::CanonicalRole::parse(role.trim()).and_then(in_sentence)
+}
+
+/// A role's name inside an English sentence, as the Desktop's `roleInline.<id>` says it
+/// ("interface designer", never `ux_designer`). The Orchestrator's own work has none.
+fn in_sentence(role: tamma_core::roles::CanonicalRole) -> Option<&'static str> {
+    use tamma_core::roles::CanonicalRole as R;
+    Some(match role {
+        R::Orchestrator => return None,
+        R::ProductOwner => "product owner",
+        R::Developer => "developer",
+        R::Devops => "DevOps",
+        R::Sre => "SRE",
+        R::Tester => "tester",
+        R::Architect => "architect",
+        R::Reviewer => "reviewer",
+        R::Pentester => "pentester",
+        R::TechWriter => "tech writer",
+        R::UxDesigner => "interface designer",
+        R::Researcher => "researcher",
+        R::Dba => "DBA",
+        R::ScrumMaster => "scrum master",
+        R::Support => "support",
+    })
 }
 
 /// What moved, in a sentence: `<role> steps`, or `work` ([`steps_of`]).
@@ -736,6 +756,28 @@ pub(crate) fn chat_project(conn: &rusqlite::Connection) -> Result<Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_role_reads_in_a_sentence_as_the_desktop_names_it() {
+        // The Desktop's English catalog is the source of these names.
+        let catalog = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../apps/desktop/src/lib/i18n/catalog.en.ts"),
+        )
+        .unwrap();
+        for role in tamma_core::roles::CanonicalRole::ALL {
+            let line = format!("\"roleInline.{}\": ", role.as_str());
+            let desktop = catalog.lines().find_map(|l| {
+                l.trim()
+                    .strip_prefix(line.as_str())
+                    .map(|v| v.trim_end_matches(',').trim_matches('"').to_owned())
+            });
+            assert_eq!(in_sentence(role).map(str::to_owned), desktop, "{role}");
+        }
+        assert_eq!(moved_work("ux_designer"), "interface designer steps");
+        assert_eq!(moved_work("orchestrator"), "work");
+        assert_eq!(moved_work("ux-designer"), "work");
+    }
 
     fn named(id: &str, provider: &str, account: &str) -> NamedAccount {
         NamedAccount {

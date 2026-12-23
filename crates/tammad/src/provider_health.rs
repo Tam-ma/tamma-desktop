@@ -397,14 +397,26 @@ impl Tracker {
     /// While the chat's last move for that ranking stands, the same move in the same window
     /// (its reset time) is not news, and a move anywhere else, or in a new window, is (A → B → A
     /// tells the return; a block that outlives its reset time keeps that reset time, so it is
-    /// told once). Once its moves ended (the ranking ran its first choice, or the account was
+    /// told once). A reset time that only drifted between reads, within [`DEBOUNCE_MS`] of the
+    /// last post, is the same window. Once its moves ended (the ranking ran its first choice, or the account was
     /// back), the same move posted within [`DEBOUNCE_MS`] is not news again: a ranking whose
     /// work keeps leaving and coming back (long and short tasks taking turns) says it once.
     fn quiet_move(&mut self, key: &str, chain: &str, notice: &ProviderNotice, now: i64) -> bool {
+        let state = notice.state();
         if let Some(m) = self.last_moved.get(&(key.to_owned(), chain.to_owned())) {
-            return m.state == notice.state() && m.until == move_until(notice);
+            if m.state != state {
+                return false;
+            }
+            if m.until == move_until(notice) {
+                return true;
+            }
+            let drifted = !self.fresh(key, &state, now);
+            if drifted {
+                self.remember_move(key.to_owned(), chain, notice);
+            }
+            return drifted;
         }
-        let recent = !self.fresh(key, &notice.state(), now);
+        let recent = !self.fresh(key, &state, now);
         if recent {
             // The chat still says it, from a moment ago.
             self.remember_move(key.to_owned(), chain, notice);
@@ -471,13 +483,15 @@ impl Tracker {
     }
 
     /// Work ranked by `chain` runs on its first choice: the moves told for that ranking are
-    /// over, so the next one is news, and a queued one is no longer true. Whether a told move
-    /// ended (the store keeps that for a restart).
-    pub(crate) fn first_choice(&mut self, chain: &str) -> bool {
-        let before = self.last_moved.len();
+    /// over, so the next one is news, and a queued one is no longer true.
+    pub(crate) fn first_choice(&mut self, chain: &str) {
         self.last_moved.retain(|(_, c), _| c != chain);
         self.unposted_notices.retain(|n| n.chain() != Some(chain));
-        self.last_moved.len() < before
+    }
+
+    /// Whether a move told for `chain` stands ([`Tracker::first_choice`] would end it).
+    pub(crate) fn has_moves(&self, chain: &str) -> bool {
+        self.last_moved.keys().any(|(_, c)| c == chain)
     }
 
     /// A higher-ranked chosen account/model was skipped because its driver cannot enforce
@@ -821,6 +835,23 @@ fn post(tracker: &mut Tracker, hub: &ProviderHub, wf: &Workflows, notice: &Provi
     }
 }
 
+/// Work ranked by `chain` runs on its first choice: its told moves end, kept by `keep` for a
+/// restart first. If that fails, the tracker still holds them as the store does, and the
+/// next first choice (every turn that runs on it) tries again.
+fn end_moves<E: std::fmt::Display>(
+    tracker: &mut Tracker,
+    chain: &str,
+    keep: impl FnOnce(&str) -> Result<(), E>,
+) {
+    if tracker.has_moves(chain) {
+        if let Err(e) = keep(chain) {
+            tracing::warn!(error = %e, "could not keep that a ranking's moves ended");
+            return;
+        }
+    }
+    tracker.first_choice(chain);
+}
+
 fn decide(
     tracker: &mut Tracker,
     hub: &ProviderHub,
@@ -837,11 +868,7 @@ fn decide(
             tracker.observe(&h, switched_back, || last(&id), now)
         }
         Signal::FirstChoice { chain } => {
-            if tracker.first_choice(&chain) {
-                if let Err(e) = wf.provider_moves_ended(&chain) {
-                    tracing::warn!(error = %e, "could not keep that a ranking's moves ended");
-                }
-            }
+            end_moves(tracker, &chain, |c| wf.provider_moves_ended(c));
             None
         }
         Signal::Switched {
@@ -2011,6 +2038,8 @@ mod tests {
         factory: Arc<tamma_providers::drivers::ScriptedFactory>,
         clock: Arc<tamma_providers::clock::ManualClock>,
         seen: Arc<Mutex<Vec<ProviderEvent>>>,
+        /// What the workflows store recorded: (event type, payload).
+        recorded: Arc<Mutex<Vec<(String, Value)>>>,
         events: Vec<ProviderEvent>,
     }
 
@@ -2051,12 +2080,22 @@ mod tests {
                 })))
                 .unwrap();
             }
+            let recorded = Arc::new(Mutex::new(Vec::new()));
             let wf = Workflows::open(
                 tamma_workflows::WorkflowsConfig::new(
                     dir.path().join("workflows"),
                     tamma_core::agent_pids::AgentPidRegistry::new(),
                 ),
-                Arc::new(|_| Ok(())),
+                {
+                    let recorded = recorded.clone();
+                    Arc::new(move |e: &tamma_workflows::events::WorkflowEvent| {
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push((e.event_type.clone(), e.payload.clone()));
+                        Ok(())
+                    })
+                },
             )
             .unwrap();
             let r = Recorded {
@@ -2066,6 +2105,7 @@ mod tests {
                 factory,
                 clock,
                 seen,
+                recorded,
                 events: Vec::new(),
             };
             let first = json!({"instance_id": "claude-3", "model": "opus"});
@@ -2112,6 +2152,17 @@ mod tests {
 
         fn now(&self) -> i64 {
             tamma_providers::clock::Clock::now_ms(&*self.clock)
+        }
+
+        /// The payloads of the workflows store's `ty` events so far.
+        fn recorded(&self, ty: &str) -> Vec<Value> {
+            self.recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _)| t == ty)
+                .map(|(_, p)| p.clone())
+                .collect()
         }
     }
 
@@ -2411,9 +2462,36 @@ mod tests {
         // too: the same window is never told again, however late.
         assert_eq!(out(&mut t, 1_000, 5_000), None);
         // Next window (a new reset time): Sonnet ran out again, and that is news once.
-        assert!(out(&mut t, 2_000, 5_001).is_some());
-        assert_eq!(out(&mut t, 2_000, 5_002), None);
-        assert_eq!(out(&mut t, 2_000, 9_000), None);
+        let later = DEBOUNCE_MS + 5_000;
+        assert!(out(&mut t, 2_000, later).is_some());
+        assert_eq!(out(&mut t, 2_000, later + 1), None);
+        assert_eq!(out(&mut t, 2_000, later + 4_000), None);
+    }
+
+    #[test]
+    fn a_reset_time_that_drifts_between_reads_is_told_once() {
+        let mut t = Tracker::default();
+        let claude = health("claude", None);
+        let out = |t: &mut Tracker, resets: i64, now: i64| {
+            let n = t.model_out(
+                &claude,
+                "sonnet".into(),
+                Some(resets),
+                mv("claude", "opus", "reviewer"),
+                none,
+                now,
+            )?;
+            t.record_posted(&n, now);
+            Some(n)
+        };
+        let resets = 5 * HOUR;
+        assert!(out(&mut t, resets, 0).is_some());
+        // Each read dates the same reset a little differently: still the same window.
+        for (drift, now) in [(1_000, 60_000), (-2_000, 120_000), (3_000, 180_000)] {
+            assert_eq!(out(&mut t, resets + drift, now), None, "drift {drift}");
+        }
+        // Past the debounce, a reset time that moved is a new window.
+        assert!(out(&mut t, resets + HOUR, DEBOUNCE_MS + 1).is_some());
     }
 
     #[test]
@@ -2434,14 +2512,16 @@ mod tests {
         assert!(nearly(&mut t, "reviewer", 0).is_some());
         assert!(nearly(&mut t, "developer", 0).is_some());
         // Nothing told for a ranking that never moved.
-        assert!(!t.first_choice("tester-ranking"));
+        assert!(!t.has_moves("tester-ranking"));
         // Short and long tasks taking turns: the work leaves and comes back, but the same
         // move is told once within the debounce.
-        assert!(t.first_choice("reviewer-ranking"));
+        assert!(t.has_moves("reviewer-ranking"));
+        t.first_choice("reviewer-ranking");
         assert_eq!(nearly(&mut t, "reviewer", 60_000), None);
         assert_eq!(nearly(&mut t, "reviewer", 120_000), None);
         // Later, it is news again.
-        assert!(t.first_choice("reviewer-ranking"));
+        assert!(t.has_moves("reviewer-ranking"));
+        t.first_choice("reviewer-ranking");
         assert!(nearly(&mut t, "reviewer", DEBOUNCE_MS + 1).is_some());
         // Another ranking's move is still the one the chat says.
         assert_eq!(nearly(&mut t, "developer", DEBOUNCE_MS + 1), None);
@@ -2808,11 +2888,13 @@ mod tests {
         nearly(&mut t);
         // A short task ran the first choice; the next long one leaves it again at once: the
         // chat already says it.
-        assert!(t.first_choice("reviewer-ranking"));
+        assert!(t.has_moves("reviewer-ranking"));
+        t.first_choice("reviewer-ranking");
         r.clock.advance(60_000);
         nearly(&mut t);
         // Much later, after another first choice: news again.
-        assert!(t.first_choice("reviewer-ranking"));
+        assert!(t.has_moves("reviewer-ranking"));
+        t.first_choice("reviewer-ranking");
         r.clock.advance(DEBOUNCE_MS + 1);
         nearly(&mut t);
         nearly(&mut t);
@@ -2921,7 +3003,14 @@ mod tests {
             (&back["position"], &back["chainId"]),
             (&json!(0), &json!("desktop-reviewer"))
         );
-        tell(&mut t, &events);
+        // Its "back" is what ends the move told: the ranking's first choice then finds no
+        // move left to end.
+        let told = told_with(&mut t, &r, &events);
+        assert_eq!(
+            told.iter().map(ProviderNotice::state).collect::<Vec<_>>(),
+            vec!["back"]
+        );
+        assert!(r.recorded("PROVIDER_HEALTH.MOVES.ENDED").is_empty());
         // It runs out again, later: where the work went is news again.
         r.clock.advance(DEBOUNCE_MS + 1);
         r.factory.account("kimi-code").fail_next_turn(out());
@@ -2929,5 +3018,148 @@ mod tests {
         assert_eq!(ran["selected"]["instance_id"], "claude-api");
         tell(&mut t, &events);
         assert_eq!(moves, 2);
+    }
+
+    /// A reviewer's usage read: Sonnet's weekly window `pct` used, until `resets`.
+    fn sonnet_reads(r: &Recorded, pct: f64, resets: i64) {
+        use tamma_providers::usage::{Provenance, UsageSnapshot, UsageWindow, WindowKind};
+        let mut s = UsageSnapshot::new(r.now());
+        s.windows = vec![UsageWindow {
+            id: "weekly-sonnet".into(),
+            kind: WindowKind::Weekly,
+            label: "Weekly".into(),
+            used_percent: pct,
+            resets_at_ms: Some(resets),
+            window_duration_mins: Some(7 * 24 * 60),
+            model_scope: Some("sonnet".into()),
+            group: None,
+            provenance: Provenance::UpstreamProbe,
+        }];
+        r.factory.account("claude").set_probe(Ok(s));
+        r.hub.probe("claude").unwrap();
+    }
+
+    #[test]
+    fn a_switch_back_with_no_issue_told_ends_the_move_by_its_first_choice() {
+        let r = Recorded::new();
+        r.rank(
+            "desktop-reviewer",
+            "reviewer",
+            None,
+            &json!([
+                {"instance_id": "claude", "model": "sonnet"},
+                {"instance_id": "claude", "model": "opus"},
+            ]),
+        );
+        let resets = r.now() + 72 * HOUR;
+        let review = || {
+            r.turn(json!({
+                "workflow_id": "wf", "role": "reviewer", "input": "review", "long_task": true,
+            }))
+        };
+        let mut t = Tracker::default();
+        let moves = |t: &mut Tracker, events: &[ProviderEvent]| -> Vec<String> {
+            told_with(t, &r, events)
+                .iter()
+                .filter(|n| n.chain().is_some())
+                .map(ProviderNotice::text)
+                .collect()
+        };
+        let (ran, _) = review();
+        assert_eq!(ran["selected"]["model"], "sonnet");
+        // Sonnet is nearly used up: the review moves to Opus, which is told. The account has no
+        // issue, so it is never "back" from one.
+        sonnet_reads(&r, 95.0, resets);
+        let (ran, events) = review();
+        assert_eq!(ran["selected"]["model"], "opus");
+        let first = moves(&mut t, &events);
+        assert_eq!(first.len(), 1, "{first:?}");
+        // Sonnet has room again: the next review switches back, with nothing to tell, and only
+        // the first choice ends the move.
+        sonnet_reads(&r, 5.0, resets);
+        let (ran, events) = review();
+        assert_eq!(ran["selected"]["model"], "sonnet");
+        let back = only(&events, tamma_providers::events::SWITCHBACK_COMPLETED);
+        assert_eq!(back["position"], 0);
+        assert!(told_with(&mut t, &r, &events).is_empty());
+        let ended = r.recorded("PROVIDER_HEALTH.MOVES.ENDED");
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0]["chainId"], "desktop-reviewer");
+        // Later, the same move again (same window) is news.
+        r.clock.advance(DEBOUNCE_MS + 1);
+        sonnet_reads(&r, 95.0, resets);
+        let (ran, events) = review();
+        assert_eq!(ran["selected"]["model"], "opus");
+        assert_eq!(moves(&mut t, &events), first);
+    }
+
+    #[test]
+    fn a_first_choice_is_kept_for_a_restart_so_the_same_move_is_news_again() {
+        let r = Recorded::new();
+        r.wf.note_user_chat("shop").unwrap();
+        let kimi = r.hub.account_health("kimi-code").unwrap();
+        let nearly = |t: &mut Tracker| {
+            t.switched(
+                &kimi,
+                String::new(),
+                mv("claude", "sonnet", "reviewer"),
+                "preemptive",
+                r.now(),
+            )
+        };
+        let mut t = Tracker::default();
+        let told = nearly(&mut t).unwrap();
+        post(&mut t, &r.hub, &r.wf, &told);
+        assert_eq!(stored_moves(&r).len(), 1);
+        let restarted = || {
+            let mut t = Tracker::default();
+            t.hydrate(r.wf.provider_notice_states().unwrap());
+            t
+        };
+        // Restarted before its first choice: the chat still says where the work went.
+        assert_eq!(nearly(&mut restarted()), None);
+        let first = Signal::FirstChoice {
+            chain: "reviewer-ranking".into(),
+        };
+        assert_eq!(decide(&mut t, &r.hub, &r.wf, first), None);
+        let ended = r.recorded("PROVIDER_HEALTH.MOVES.ENDED");
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0]["chainId"], "reviewer-ranking");
+        // Restarted after it: the same move is news.
+        assert_eq!(nearly(&mut restarted()), Some(told));
+    }
+
+    #[test]
+    fn moves_a_failed_write_could_not_end_stand_until_the_next_first_choice() {
+        let mut t = Tracker::default();
+        let kimi = health("kimi-code", None);
+        let nearly = |t: &mut Tracker, now: i64| {
+            let n = t.switched(
+                &kimi,
+                String::new(),
+                mv("claude", "sonnet", "reviewer"),
+                "preemptive",
+                now,
+            )?;
+            t.record_posted(&n, now);
+            Some(n)
+        };
+        assert!(nearly(&mut t, 0).is_some());
+        let later = DEBOUNCE_MS + 1;
+        // The store could not keep it: the move stands, as the store still says.
+        let mut tried = Vec::new();
+        end_moves(&mut t, "reviewer-ranking", |c| {
+            tried.push(c.to_owned());
+            Err("disk full")
+        });
+        assert_eq!(tried, ["reviewer-ranking"]);
+        assert_eq!(nearly(&mut t, later), None);
+        // The next first choice keeps it, and the move is over.
+        end_moves(&mut t, "reviewer-ranking", |_| Ok::<(), &str>(()));
+        assert!(nearly(&mut t, later + 1).is_some());
+        // With no move told, nothing is written.
+        end_moves(&mut t, "tester-ranking", |_| -> Result<(), &str> {
+            panic!("nothing to keep")
+        });
     }
 }
