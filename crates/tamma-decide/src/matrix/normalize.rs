@@ -5713,6 +5713,14 @@ impl State {
         // Every name these may set stops holding a known value (an option word unbinds
         // nothing that was bound).
         for w in &words[idx + 1..] {
+            // `export RUN_ID=$(uuidgen)`: a plain name whose value is not known sets that name
+            // only, when nothing in the value can set another (`${X:=…}`, `$((X=1))`).
+            if let Some(n) = literal(w).is_none().then(|| assigned_name(w)).flatten() {
+                self.overrides(n);
+                self.vars.remove(n);
+                self.fns.remove(n);
+                continue;
+            }
             let Some(l) = literal(w) else {
                 self.forget_all();
                 return;
@@ -5746,6 +5754,14 @@ impl State {
         self.oldpwd = None;
         self.cdpath = true;
     }
+}
+
+/// The name a setter's word `NAME=VALUE` sets when `NAME` is plain and `VALUE`, not known here,
+/// cannot set another name: no `${…}` (`${X:=v}` assigns `X`) and no arithmetic (`$((X=1))`,
+/// `$[X=1]`).
+fn assigned_name(word: &str) -> Option<&str> {
+    let (name, value) = word.split_once('=')?;
+    (is_name(name) && !["${", "$((", "$["].iter().any(|s| value.contains(s))).then_some(name)
 }
 
 /// Whether `words[n]` is the program text of `node`, `python`, `python3` or `perl` inline

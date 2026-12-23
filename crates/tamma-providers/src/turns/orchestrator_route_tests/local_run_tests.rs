@@ -376,7 +376,18 @@ fn everyday_runs_never_ask_at_the_default_dial() {
 /// and none of them is put to the model.
 #[test]
 fn a_wrapper_script_is_read_with_the_words_it_was_run_with() {
-    let cases: [(&str, &str, bool); 8] = [
+    let cases: [(&str, &str, bool); 10] = [
+        (
+            "#!/bin/sh\nnode \"$@\"\n",
+            "export RUN_ID=$(uuidgen | tr A-Z a-z); sh x.sh tools/build.js",
+            true,
+        ),
+        // A value that sets another name keeps nothing bound: the script is not read.
+        (
+            "#!/bin/sh\nnode \"$@\"\n",
+            "export RUN_ID=${PATH:=/tmp}; sh x.sh tools/build.js",
+            false,
+        ),
         // A run of the project's file, never `node --version`: a read is summed at the turn's
         // end and leaves no audit of its own to read here.
         ("#!/bin/sh\nnode \"$@\"\n", "sh x.sh tools/build.js", true),
