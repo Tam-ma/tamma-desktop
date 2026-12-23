@@ -1308,3 +1308,127 @@ async fn one_prompt_comes_with_its_text_and_one_too_large_to_send_is_refused_by_
     assert!(list["next_after"].is_null());
     daemon.shutdown().await;
 }
+
+/// The store's refused and downloading keys come with the list. A signed index of nearly the
+/// largest size this app reads, mostly long refused keys, with entries still downloading and
+/// prompts saved, gives every `config.prompts` page inside one frame: the key sets come once,
+/// on the first page, and that page's entries take what they leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_store_key_sets_and_every_page_fit_the_frame_with_the_largest_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = tamma_threads::config::role_prompts::KNOWN_WIRE_ROLES;
+    // Saved prompts with names as long as a name may be, so the pages are as large as can be.
+    let saved: Vec<(&str, String, String)> = (0..400)
+        .map(|i| {
+            let role = roles[i % roles.len()];
+            (
+                role,
+                format!("{i:04}-{}", "s".repeat(59)),
+                format!("Prompt {i}.\n"),
+            )
+        })
+        .collect();
+    let (mut listed, files) = prompt_files(&saved);
+    // Entries the index lists whose files never come: downloading.
+    for i in 0..300 {
+        let action = format!("{i:04}-{}", "d".repeat(59));
+        let text = format!("Downloading {i}.\n");
+        let sha256 = sha(text.as_bytes());
+        listed[format!("tester/{action}")] = json!({
+            "path": format!("prompts/tester/{action}/{sha256}.md"),
+            "sha256": sha256, "size": text.len(), "version": 1,
+        });
+    }
+    // Then refused entries, each little more than its long key, until the signed index is
+    // within 4 KiB of the largest this app reads.
+    let p = Publisher::new();
+    let mut refused = 0;
+    let index = loop {
+        for _ in 0..50 {
+            listed[format!("refused-{refused:06}-{}", "r".repeat(240))] = json!(0);
+            refused += 1;
+        }
+        let index = p.publish_prompts(1, listed.clone());
+        if index.len() > MAX_INDEX_BYTES - 4096 {
+            // One batch too many: drop it again.
+            for i in refused - 50..refused {
+                listed
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(&format!("refused-{i:06}-{}", "r".repeat(240)));
+            }
+            refused -= 50;
+            break p.publish_prompts(1, listed.clone());
+        }
+    };
+    assert!(
+        index.len() > MAX_INDEX_BYTES - 64 * 1024 && index.len() <= MAX_INDEX_BYTES,
+        "the index is {} bytes",
+        index.len()
+    );
+
+    let address = dir.path().join("gone/production");
+    let config = p.config(&address.to_string_lossy());
+    let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
+    let mut store = FlowStore::open(
+        &root.path().join("flows"),
+        &config.address,
+        "production",
+        config.keys.clone(),
+    );
+    store.take_index(&index, None).unwrap();
+    let mut taken = 0;
+    for w in store.choose().wanted_prompts {
+        if let Some(bytes) = files.get(&w.path) {
+            store.take_prompt(&w, bytes).unwrap();
+            taken += 1;
+        }
+    }
+    assert_eq!(taken, saved.len(), "the saved prompts are taken");
+    drop(store);
+    let (daemon, mut client) = start_daemon(root, config, None).await;
+
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut after, mut pages) = (None::<String>, 0);
+    loop {
+        let params = match &after {
+            Some(a) => json!({"after": a}),
+            None => json!({}),
+        };
+        let page = client.call("config.prompts", params).await.unwrap();
+        pages += 1;
+        let bytes = reply_bytes(&page);
+        assert!(
+            bytes < tamma_core::MAX_FRAME_BYTES,
+            "page {pages} is {bytes} bytes"
+        );
+        if pages == 1 {
+            let count = |k: &str| page[k].as_array().map_or(0, Vec::len);
+            assert_eq!(
+                (count("refused"), count("downloading")),
+                (refused, 300),
+                "the first page carries both key sets"
+            );
+            assert!(
+                bytes > tamma_core::MAX_FRAME_BYTES / 2,
+                "page 1 is {bytes} bytes"
+            );
+        } else {
+            assert!(
+                page.get("refused").is_none() && page.get("downloading").is_none(),
+                "page {pages} repeats the key sets"
+            );
+        }
+        for entry in page["prompts"].as_array().unwrap() {
+            assert!(seen.insert(entry["key"].as_str().unwrap().to_owned()));
+        }
+        match page["next_after"].as_str() {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+        assert!(pages < 100, "paging ends");
+    }
+    assert!(seen.len() >= saved.len(), "{} listed", seen.len());
+    assert!(pages > 1, "{pages} pages");
+    daemon.shutdown().await;
+}

@@ -27,11 +27,11 @@ use crate::service::{parse, Threads};
 /// Same bound the config loader enforces on every layer file.
 const MAX_PROMPT_BYTES: usize = 256 * 1024;
 
-/// The most bytes of entries one `config.prompts` page carries: a quarter of the frame, which
-/// leaves the rest of the reply (stages, roles, the envelope) ample room.
+/// The most bytes of entries one `config.prompts` page carries: a quarter of the frame, less on
+/// the first page when the store's refused and downloading keys take more of it.
 const LIST_PAGE_BYTES: usize = tamma_core::MAX_FRAME_BYTES / 4;
 
-/// The most bytes one `config.prompt` entry may take as JSON, leaving room for the envelope.
+/// The most bytes one reply's result may take as JSON, leaving room for the envelope.
 const PROMPT_REPLY_BYTES: usize = tamma_core::MAX_FRAME_BYTES - 16 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -266,26 +266,33 @@ impl Threads {
         let p: ListParams = parse(raw)?;
         let repo = repo_of(p.repo_path.as_ref())?;
         let layers = self.prompt_layers(repo.as_deref())?;
-        let (prompts, next_after) =
-            role_prompts::list_page(&layers, p.after.as_deref(), LIST_PAGE_BYTES);
         let store = self.store_prompts();
         let stages: Vec<Value> = tamma_workflows::role_prompts::STAGE_PROMPTS
             .iter()
             .map(|s| json!({"stage": s.stage, "role": s.role, "action": s.action}))
             .collect();
-        Ok(json!({
+        let mut out = json!({
             "source": "r2_store",
             "seq": store.seq,
-            "downloading": store.downloading,
-            "refused": store.refused,
-            "prompts": prompts,
-            "next_after": next_after,
             "stages": stages,
             "wire_roles": role_prompts::WIRE_ROLES
                 .iter()
                 .map(|(from, to)| json!({"role": from, "wire_role": to}))
                 .collect::<Vec<_>>(),
-        }))
+        });
+        // The index's refused and downloading keys come once, with the first page: a signed
+        // index can make them most of a frame on their own.
+        if p.after.is_none() {
+            out["downloading"] = json!(store.downloading);
+            out["refused"] = json!(store.refused);
+        }
+        // The entries get what the rest of the reply leaves, at most a quarter frame.
+        let rest = out.to_string().len();
+        let budget = LIST_PAGE_BYTES.min(PROMPT_REPLY_BYTES.saturating_sub(rest));
+        let (prompts, next_after) = role_prompts::list_page(&layers, p.after.as_deref(), budget);
+        out["prompts"] = json!(prompts);
+        out["next_after"] = json!(next_after);
+        Ok(out)
     }
 
     /// One prompt with its text, for the editor.
