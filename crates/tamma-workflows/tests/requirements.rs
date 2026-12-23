@@ -8250,4 +8250,99 @@ fn text_shows_only_with_a_round_whose_calls_all_went_through() {
     never_shown("Approved.");
     never_shown("did not complete");
     assert_eq!(get(&wf, &run)["status"], "active");
+
+    // Withheld text beside a question posted in the same reply, then an empty last reply: the
+    // question is in front of the person, so no fallback sentence follows it.
+    tamma_says(
+        &h,
+        "I've moved the booking.",
+        vec![
+            approve(),
+            call(
+                "chat.ask",
+                json!({"question": "Which time should it move to?"}),
+            ),
+        ],
+    );
+    tamma_says(&h, "", vec![]);
+    let res = person_says(&wf, "Move it");
+    assert_eq!(res["tool_results"][0]["status"], "failed", "{res}");
+    assert_eq!(res["tool_results"][1]["status"], "completed", "{res}");
+    never_shown("I've moved the booking.");
+    assert_eq!(
+        texts().last().map(String::as_str),
+        Some("Which time should it move to?")
+    );
+    never_shown("did not complete");
+
+    // Questions count last against the reply's actions: with four other actions, the question
+    // is the one over the limit, and it is not posted.
+    tamma_says(
+        &h,
+        "",
+        vec![
+            call(
+                "chat.ask",
+                json!({"question": "Which floor is the room on?"}),
+            ),
+            approve(),
+            approve(),
+            approve(),
+            approve(),
+        ],
+    );
+    tamma_says(&h, "Only you can approve these requirements.", vec![]);
+    let res = person_says(&wf, "Try again");
+    let results = res["tool_results"].as_array().unwrap();
+    assert_eq!(results.len(), 5, "{res}");
+    for r in &results[..4] {
+        assert_eq!(r["tool"], "workflow.answer", "{res}");
+    }
+    assert_eq!(results[4]["tool"], "chat.ask", "{res}");
+    assert_eq!(results[4]["status"], "denied", "{res}");
+    assert!(
+        results[4]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("limit for actions"),
+        "{res}"
+    );
+    never_shown("Which floor is the room on?");
+
+    // The words leading to a question sit directly before it; with two questions they lead
+    // the first, once.
+    tamma_says(
+        &h,
+        "Two things before I go on:",
+        vec![
+            call("chat.ask", json!({"question": "Which room should it use?"})),
+            call(
+                "chat.ask",
+                json!({"question": "Which day should it move to?"}),
+            ),
+        ],
+    );
+    let res = person_says(&wf, "Ask me");
+    assert_eq!(res["tool_results"][0]["status"], "completed", "{res}");
+    assert_eq!(res["tool_results"][1]["status"], "completed", "{res}");
+    let texts = texts();
+    let tail: Vec<&str> = texts[texts.len() - 3..]
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "Two things before I go on:",
+            "Which room should it use?",
+            "Which day should it move to?"
+        ]
+    );
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|t| *t == "Two things before I go on:")
+            .count(),
+        1
+    );
 }

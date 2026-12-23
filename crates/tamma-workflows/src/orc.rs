@@ -2827,26 +2827,15 @@ impl Workflows {
         text: &str,
     ) -> Result<()> {
         self.tx(|tx| {
-            let step_id = record_message(
+            step_text_message(
                 tx,
-                &OrcMessage {
-                    channel: "chat",
-                    direction: "outbound",
-                    project_id: project,
-                    kind: "orc",
-                    body: json!({"text": text, "step": true}),
-                    correlation_id: command_id,
-                    causation_id: Some(message_id),
-                },
                 &self.now(),
-            )?;
-            ev(
-                "ORC.MESSAGE.APPENDED",
-                json!({"projectId": project, "text": text, "author": "orc", "failure": Value::Null, "messageId": step_id, "inReplyTo": message_id}),
+                project,
+                orc_id,
+                message_id,
+                command_id,
+                text,
             )
-            .tag("projectId", project)
-            .tag("orcId", orc_id)
-            .emit(tx)
         })
     }
 
@@ -2911,10 +2900,19 @@ impl Workflows {
             body["questions"] = json!(questions);
             payload["questions"] = json!(questions);
         }
-        if let Some(text) = lead {
-            self.record_step_text(project, orc_id, message_id, command_id, text)?;
-        }
         let id = self.tx(|tx| {
+            // The words leading to the question go in with it, or not at all.
+            if let Some(text) = lead {
+                step_text_message(
+                    tx,
+                    &self.now(),
+                    project,
+                    orc_id,
+                    message_id,
+                    command_id,
+                    text,
+                )?;
+            }
             let id = record_message(
                 tx,
                 &OrcMessage {
@@ -4508,6 +4506,8 @@ impl Workflows {
             let mut round_ok = true;
             req.prompt.push_str(&format!("\nTamma: {}\n", reply.text));
             let mut only_asked = true;
+            // A question posted this round puts words in front of the person.
+            let mut asked_this_round = false;
             let (asks, others): (Vec<&ToolCall>, Vec<&ToolCall>) =
                 reply.tool_calls.iter().partition(|c| c.tool == CHAT_ASK);
             for call in others.into_iter().chain(asks) {
@@ -4550,6 +4550,7 @@ impl Workflows {
                         // and the person has words again after any withheld text.
                         emitted_step_text = true;
                         withheld = false;
+                        asked_this_round = true;
                         if lead.is_some() {
                             step_text = None;
                         }
@@ -4636,7 +4637,9 @@ impl Workflows {
                     emitted_step_text = true;
                     withheld = false;
                 } else {
-                    withheld = true;
+                    // Only when the person has no words in front of them: a question posted in
+                    // this round is enough, so no fallback sentence follows it.
+                    withheld |= !asked_this_round;
                     req.prompt.push_str("Your text above was not shown to the person, because a tool call in that reply did not complete. Tell them what really happened.\n");
                 }
             }
@@ -4930,6 +4933,38 @@ impl Workflows {
 
 /// The reply when text was withheld for a failed call and the last reply said nothing.
 const WITHHELD_REPLY: &str = "One of my actions did not complete, so it was not done.";
+
+/// Records the text that came with a round of tool calls as a chat message, in `tx`.
+fn step_text_message(
+    tx: &Connection,
+    now: &str,
+    project: &str,
+    orc_id: &str,
+    message_id: &str,
+    command_id: Option<&str>,
+    text: &str,
+) -> Result<()> {
+    let step_id = record_message(
+        tx,
+        &OrcMessage {
+            channel: "chat",
+            direction: "outbound",
+            project_id: project,
+            kind: "orc",
+            body: json!({"text": text, "step": true}),
+            correlation_id: command_id,
+            causation_id: Some(message_id),
+        },
+        now,
+    )?;
+    ev(
+        "ORC.MESSAGE.APPENDED",
+        json!({"projectId": project, "text": text, "author": "orc", "failure": Value::Null, "messageId": step_id, "inReplyTo": message_id}),
+    )
+    .tag("projectId", project)
+    .tag("orcId", orc_id)
+    .emit(tx)
+}
 
 /// Whether a turn asked the person something in chat (`chat.ask`) that is still open.
 fn asked_in_chat(out: &Value) -> bool {
