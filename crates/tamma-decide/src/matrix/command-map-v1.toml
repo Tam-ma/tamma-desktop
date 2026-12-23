@@ -21,6 +21,9 @@ exact_programs = [
 # The project's own wrapper of a listed tool, run by its path and read by its own forms
 # (`gradlew.tasks`): not a program file the rules cannot read.
 project_wrappers = ["./gradlew"]
+# A launcher's program file on Windows (`npx.cmd`, `bunx.exe`, `pnpm.ps1`), in any case, is
+# the same launcher.
+launcher_suffixes = [".cmd", ".exe", ".ps1", ".bat"]
 
 # The flags a build or package tool takes before its subcommand that change only what it
 # prints (`cargo -q test`, `npm --silent test`, `pnpm -s exec vitest run`). None of them
