@@ -157,7 +157,7 @@ fn read_classifies_part_by_part_with_names_and_codes_only() {
 #[test]
 fn read_routing_kinds_match_the_desktop_router() {
     let mut reader = start();
-    for (command, kind) in [
+    for (i, (command, kind)) in [
         // The rules run it: no ask.
         ("ls", Value::Null),
         // A listed program the rules cannot read: the model maps it.
@@ -177,11 +177,15 @@ fn read_routing_kinds_match_the_desktop_router() {
         (github_shaped_call(), json!("always_ask")),
         // ... or one too large to show it whole.
         (TOO_LARGE_TO_SHOW, json!("always_ask")),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut request = read("k", command);
         request["dial"] = json!(DIAL);
         let answer = reader.ask(&request);
-        assert_eq!(answer["routing_kind"], kind, "{command}: {answer}");
+        // The case's index, never the command: one holds a token's shape.
+        assert_eq!(answer["routing_kind"], kind, "case {i}: {answer}");
     }
     // Above the dial for a list of every process: decided by rule, not a kind (dial 75).
     let mut request = read("ps", "ps aux");
@@ -215,7 +219,7 @@ fn judge_prompt_is_the_587_prompt_or_why_the_person_answers() {
         "the action map's ids: {prompt}"
     );
     assert!(prompt.len() <= 128 * 1024);
-    for (command, dial, why) in [
+    for (i, (command, dial, why)) in [
         // The rules run it, or it is always-ask, or above the dial by policy.
         ("ls", 75, "not_unclear"),
         ("cat ~/.ssh/id_rsa", 75, "not_unclear"),
@@ -228,9 +232,13 @@ fn judge_prompt_is_the_587_prompt_or_why_the_person_answers() {
         ("nohup echo $HOME", 75, "unseeable_value"),
         (github_shaped_call(), 75, "withheld"),
         ("nohup echo \u{202e}txt.exe", 75, "withheld"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let answer = reader.ask(&judge_prompt("2", command, dial));
-        assert_eq!(answer, json!({"id": "2", "to_person": why}), "{command}");
+        // The case's index, never the command: one holds a token's shape.
+        assert_eq!(answer, json!({"id": "2", "to_person": why}), "case {i}");
     }
     let answer = reader.ask(&judge_prompt("3", TOO_LARGE_TO_SHOW, 75));
     assert_eq!(answer, json!({"id": "3", "to_person": "too_large"}));
