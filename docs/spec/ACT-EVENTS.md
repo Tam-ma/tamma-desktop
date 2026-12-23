@@ -508,6 +508,27 @@ row, and records nothing. A rules refusal and a person's answer have their
 Tags: `projectId` and `workflowId` when the call's run is known; a held call outside a run has
 neither.
 
+### `DEVRUN.REFUSAL.UNCONFIRMED`
+
+A fault in Tamma's own check, not an act: a coding step's guarded test files hashed differently
+from the red tests the run is held to, and when Tamma compared the files themselves with red's
+snapshot (and a file red's snapshot does not name with its blob before the run), no file
+differed (Tam-ma/tamma#875). Nothing was refused: the step was judged as unedited and spent no
+attempt. Written once per pair of hashes, in the transaction that advances the run, with the
+run's common `DEVRUN.*` fields. It never carries file content, and nothing is filed in the
+project's tracker.
+
+| field | what |
+|---|---|
+| `check` | The refusal that did not stand: `red_tests_edited`. |
+| `faultStage`, `faultStepSeq` | The step whose files were checked. |
+| `heldSha256` | The red-test hash the run is held to. |
+| `stepSha256` | The hash the step's files gave. |
+| `files` | The files compared (redacted names, at most 50). |
+| `fileCount` | How many files were compared. |
+
+Tags: `projectId`, `runId`, `workflowId`, as every `DEVRUN.*` event.
+
 ## Tamma's own acts
 
 What Tamma itself does outside an agent's tool call is recorded too: every program it starts,

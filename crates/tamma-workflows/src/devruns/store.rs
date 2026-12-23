@@ -654,6 +654,14 @@ pub struct Facts {
     /// the decision on it (see [`RedEditChanges`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub red_edit_changes: Option<RedEditChanges>,
+    /// The guarded files the last step's edit of the red tests changed, as the files themselves
+    /// show it against red's record (Tam-ma/tamma#875): what the refusal names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub red_edit_differences: Vec<super::refusal_check::FileDifference>,
+    /// Refusals Tamma's check of the files did not confirm: Tamma's own faults, with names and
+    /// hashes only, each recorded once as `DEVRUN.REFUSAL.UNCONFIRMED`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refusal_faults: Vec<RefusalFault>,
     /// Every test-contract change approved by `red_review` on this run, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved_red_changes: Vec<ApprovedRedChange>,
@@ -859,6 +867,31 @@ pub struct RedEditChanges {
     /// The edit's guarded-test hash.
     pub sha256: String,
     pub text: String,
+}
+
+/// A refusal Tamma's check of the files did not confirm (Tam-ma/tamma#875): the hash a step's
+/// files gave differed from the one the run is held to, and no file differed from red's record.
+/// Names and hashes only, never content.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusalFault {
+    pub step_seq: u32,
+    pub stage: String,
+    /// The refusal that did not stand (`red_tests_edited`).
+    pub check: String,
+    /// The hash the run is held to.
+    pub held_sha256: String,
+    /// The hash the step's files gave.
+    pub step_sha256: String,
+    /// The files compared.
+    pub files: Vec<String>,
+    /// Whether its event was recorded.
+    #[serde(default)]
+    pub recorded: bool,
+}
+
+impl RefusalFault {
+    /// Faults kept per run (the oldest go first; each was recorded when it went).
+    pub const MAX_KEPT: usize = 20;
 }
 
 /// The guarded test files at one red hash: each file's git blob (`None`: the file was missing).

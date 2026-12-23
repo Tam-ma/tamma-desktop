@@ -16,9 +16,19 @@ discovery then added `data/rooms.json`, a data file the tracked tests read, to
 never changed, but the summary called it "added". `red_guarded_files` now builds the list
 once, with discovery included, before red's hash is taken. All three red sites use it.
 
+The owner then ruled that a refusal is verified before it stands (Tam-ma/tamma#875, steps 1
+and 2). Before any red-test hash is judged, `checked_red_hash` compares the files themselves
+with red's snapshot blobs. A file red's snapshot does not name is compared with its blob before
+the run. When no file differs, nothing is refused: the step is judged by red's hash and spends
+no attempt, and `DEVRUN.REFUSAL.UNCONFIRMED` records Tamma's fault once, with names and hashes
+only. When files differ, the refusal names each one (added, removed or changed) and what
+settles it. Runs whose red record predates this PR now go through this way too.
+
 ## What we learned
 - Two lists that should be one drift apart quietly. The two-session red sites extended the list
   before hashing, and the one-session site extended it after. Give the hash and the comparison
   the same function, not the same steps copied.
 - A data file in the guarded list is hashed like a test file. Once it is guarded, red has to
   record it too.
+- A hash says that something differs, not what. Before refusing on a hash, read the files it
+  covers: a disagreement only the hash shows is Tamma's fault, not the agent's.
