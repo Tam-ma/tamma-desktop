@@ -12635,6 +12635,8 @@ impl Workflows {
                             question: &summary,
                             questions: json!([]),
                             options: vec!["request_revision".into(), "reject".into()],
+                            // Stopping the work is the person's (`orc::asks::answer_escalation`).
+                            person_only: vec!["reject".into()],
                             note: &note,
                             task,
                             draft_document: None,

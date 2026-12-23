@@ -98,6 +98,9 @@ const MAX_GUIDANCE_CHARS: usize = 2000;
 
 /// The reason code of the wait a stage stops at after the same result in a row.
 pub const REPEATING: &str = "repeating";
+/// The reason code of the wait a run stops at after its step limit without finishing (a
+/// coding or debugging run). Going on past it is the person's (`requirements::goes_past_a_cap`).
+pub const STEP_LIMIT_REACHED: &str = "step_limit_reached";
 /// Stop the run (at a [`REPEATING`] wait): the one end-run option id of every wait, coding's
 /// and debugging's alike, which only the person may pick (`requirements::ENDS_RUN`).
 pub use super::coding::CHOICE_ABORT;
@@ -526,7 +529,7 @@ impl State {
                 next.steps.saturating_sub(next.steps_base)
             );
             let stage = next.stage.clone();
-            next.pause_repeating(&stage, question);
+            next.pause_repeating(&stage, STEP_LIMIT_REACHED, question);
         }
         next
     }
@@ -749,7 +752,7 @@ impl State {
         if self
             .pending
             .as_ref()
-            .is_some_and(|w| w.reason_code == REPEATING)
+            .is_some_and(|w| w.reason_code == REPEATING || w.reason_code == STEP_LIMIT_REACHED)
         {
             // The person's guidance reaches the stage's next turn as their answer; the stage
             // runs again with a fresh count, and a fix sent back too often gets one more round.
@@ -875,7 +878,7 @@ impl State {
                 self.fix_rounds,
                 self.rejection.join(", ")
             );
-            self.pause_repeating(FIX, question);
+            self.pause_repeating(FIX, REPEATING, question);
             return self;
         }
         self.go(FIX)
@@ -942,7 +945,7 @@ impl State {
         if self.same_results >= MAX_SAME_RESULTS {
             let question = repeating_question(&self, why);
             let stage = self.stage.clone();
-            self.pause_repeating(&stage, question);
+            self.pause_repeating(&stage, REPEATING, question);
         }
         self
     }
@@ -971,12 +974,13 @@ impl State {
         self
     }
 
-    /// Waits for the person at `stage`: try again with their guidance, or stop.
-    fn pause_repeating(&mut self, stage: &str, question: String) {
+    /// Waits for the person at `stage` (`reason`: [`REPEATING`] or [`STEP_LIMIT_REACHED`]):
+    /// try again with their guidance, or stop.
+    fn pause_repeating(&mut self, stage: &str, reason: &str, question: String) {
         self.wait(
             stage,
             "escalation",
-            REPEATING,
+            reason,
             question,
             vec![
                 WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
@@ -1541,7 +1545,7 @@ mod tests {
         }
         assert_eq!(s.steps, MAX_STEPS);
         let wait = s.pending.clone().expect("the backstop asks the person");
-        assert_eq!(wait.reason_code, REPEATING);
+        assert_eq!(wait.reason_code, STEP_LIMIT_REACHED);
         assert!(
             wait.question
                 .contains(&format!("{MAX_STEPS} steps without finishing")),
@@ -2027,12 +2031,12 @@ mod tests {
                 .collect()
         };
         let mut own = State::initial(0);
-        own.pause_repeating(GATHER, "again".into());
+        own.pause_repeating(GATHER, REPEATING, "again".into());
         assert_eq!(ids(&own), [CHOICE_MORE_INFO, CHOICE_ABORT]);
         let mut handoff = State::initial(0);
         handoff.handoff = true;
         let mut repeating = handoff.clone();
-        repeating.pause_repeating(GATHER, "again".into());
+        repeating.pause_repeating(GATHER, REPEATING, "again".into());
         assert_eq!(
             ids(&repeating),
             [CHOICE_MORE_INFO, CHOICE_BACK_TO_CODING, CHOICE_ABORT]

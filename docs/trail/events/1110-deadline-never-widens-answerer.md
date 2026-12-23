@@ -16,5 +16,11 @@ agent: claude-code
 
 Going past the review's round cap (`retry`/`replan` at `round_cap_reached`) and stopping a run from its stopped card (`reject`) are the person's at any dial level. Restoring edited red tests is not the person-only "undo": it puts the person's own tests back and keeps the checks strict. The debug hand-off's own `abort` is fine because the coding run stops escalated and the person gets the card.
 
+The supervisor's later rulings (from the cell's code):
+- The debug hand-off's automatic `abort` (`answered_by: debug_handoff`, so `auto`, with no gate since v0.1.69) is gone. With no root cause, the person gets the open wait and a main-chat question with what was tried (names only), what's blocking and a recommendation. They answer through the cell's own `needs_debug` contract: `retry` with their direction, or `abort`.
+- `known_issue*` / `tech_debt*` finish work as done, so they're the person's.
+- The step limit has its own reason code, `step_limit_reached`. Reusing `repeating` hid a cap from the floor.
+- On catalog waits the floor is the mark, not the option id.
+
 ## Keep doing
 List every call site of a gate and say, for each one, who can reach it (the Orchestrator's own mediated runs, the dial, a local `--answered-by auto` caller) and what other gate covers the unmarked waits. That's how the unprotected `abort` showed up.

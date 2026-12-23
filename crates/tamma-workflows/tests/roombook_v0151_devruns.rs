@@ -440,8 +440,12 @@ fn script_debug_that_escalates(f: &Fx) {
     }
 }
 
+/// A debug run that ends without a root cause does not end the coding run, and green does
+/// not run again the same way: nothing answers the `needs_debug` wait for the person. It goes
+/// to them with its card and a note naming the debug run and how it ended; their stop ends
+/// the run, answered by them.
 #[test]
-fn a_debug_run_that_escalates_ends_the_coding_run_escalated_instead_of_retrying_green() {
+fn a_debug_run_that_escalates_leaves_the_coding_run_to_the_person_instead_of_retrying_green() {
     let f = fx();
     let wf = f.open();
     script_design_red(&f);
@@ -473,18 +477,21 @@ fn a_debug_run_that_escalates_ends_the_coding_run_escalated_instead_of_retrying_
     assert_eq!(child["outcome_code"], "same_result_after_answer");
 
     let run = get(&wf, &id);
-    assert_eq!(run["status"], "escalated", "{run}");
-    assert_eq!(run["outcome_code"], coding::DEBUG_ESCALATED, "{run}");
-    assert_eq!(run["answered_by"], "debug_handoff");
-    // The hand-off answered `abort`, never `retry` with a made-up root cause.
-    let answered: Vec<Value> =
+    assert_eq!(run["status"], "active", "{run}");
+    assert_eq!(run["waiting_for_you"], true, "{run}");
+    assert_eq!(run["wait"]["reason_code"], coding::NEEDS_DEBUG, "{run}");
+    // Nothing answered the wait: no `abort`, no `retry` with a made-up root cause.
+    let answered = |f: &Fx| -> Vec<Value> {
         f.h.events_of("DEVRUN.RUN.ANSWERED")
             .into_iter()
             .filter(|e| e["runId"] == id.as_str())
-            .collect();
-    assert_eq!(answered.len(), 1, "{answered:?}");
-    assert_eq!(answered[0]["choice"], coding::CHOICE_ABORT);
-    assert_eq!(answered[0]["debugRunId"], child_id.as_str());
+            .collect()
+    };
+    assert!(answered(&f).is_empty(), "{:?}", answered(&f));
+    // Another drive does not answer it either.
+    let _ = wf.devrun_drive(&id);
+    assert!(answered(&f).is_empty(), "{:?}", answered(&f));
+    assert_eq!(get(&wf, &id)["waiting_for_you"], true);
     // Green never ran again, and nothing re-entered it as `root_cause_given`.
     assert_eq!(
         f.calls(Kind::Coding, coding::GREEN).len(),
@@ -495,23 +502,29 @@ fn a_debug_run_that_escalates_ends_the_coding_run_escalated_instead_of_retrying_
         .events_of("DEVRUN.RUN.STEPPED")
         .iter()
         .all(|e| e["rerunReason"] != "root_cause_given"));
-    // The escalation names the debug run and how it ended; it went back to the work run.
-    let escalated = f.h.events_of("DEVRUN.RUN.ESCALATED");
-    let mine = escalated
-        .iter()
-        .find(|e| e["runId"] == id.as_str())
-        .expect("the coding run escalated");
-    assert_eq!(mine["code"], coding::DEBUG_ESCALATED);
-    let notes = run["notes"].as_str().unwrap_or_default().to_owned();
-    let said = if notes.is_empty() {
-        run.to_string()
-    } else {
-        notes
-    };
+    // The person is told, in the thread, which debug run ended and how.
     assert!(
-        said.contains(&child_id) && said.contains("same_result_after_answer"),
-        "{said}"
+        f.h.events_of("ORC.MESSAGE.APPENDED").iter().any(|e| {
+            let t = e["text"].as_str().unwrap_or_default();
+            t.contains(&child_id) && t.contains("same_result_after_answer")
+        }),
+        "no note named the debug run"
     );
+    // Their stop ends the run, answered by them.
+    let wait_id = run["wait"]["wait_id"].clone();
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": wait_id, "choice": coding::CHOICE_ABORT}),
+        "local:test",
+    )
+    .unwrap();
+    let _ = wf.devrun_drive(&id);
+    let done = get(&wf, &id);
+    assert_eq!(done["status"], "escalated", "{done}");
+    assert_eq!(done["answered_by"], "person", "{done}");
+    let answered = answered(&f);
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert_eq!(answered[0]["choice"], coding::CHOICE_ABORT);
+    assert_eq!(answered[0]["answeredBy"], "person");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -617,7 +630,11 @@ fn a_debug_runs_steps_and_working_time_count_against_the_coding_run() {
     // run's: it asks the person before green runs again.
     let run = get(&wf, &id);
     assert_eq!(run["status"], "active", "{run}");
-    assert_eq!(run["wait"]["reason_code"], debug::REPEATING, "{run}");
+    assert_eq!(
+        run["wait"]["reason_code"],
+        debug::STEP_LIMIT_REACHED,
+        "{run}"
+    );
     let question = run["wait"]["question"].as_str().unwrap();
     assert!(
         question.contains("121 minutes of work, its debug runs included"),
@@ -694,7 +711,11 @@ fn the_last_step_before_a_wait_is_timed_and_pauses_between_steps_are_not() {
     f.h.clock.advance(5 * 60 * 60 * 1_000);
     respond(&wf, &child_id, "more_info", None);
     let run = get(&wf, &id);
-    assert_eq!(run["wait"]["reason_code"], debug::REPEATING, "{run}");
+    assert_eq!(
+        run["wait"]["reason_code"],
+        debug::STEP_LIMIT_REACHED,
+        "{run}"
+    );
     let question = run["wait"]["question"].as_str().unwrap();
     assert!(question.contains("(121 minutes of work"), "{question}");
 }
@@ -1051,38 +1072,10 @@ fn assert_work_escalated(wf: &Workflows, work: &str, code: &str) -> Value {
     task
 }
 
-#[test]
-fn work_run_escalates_when_its_debug_run_escalated() {
-    let f = fx();
-    let wf = f.open();
-    script_design_red(&f);
-    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
-        failing_green(&f);
-    }
-    script_debug_that_escalates(&f);
-    let work = f.start_work(&wf);
-    let child = debug_runs(&wf).pop().unwrap();
-    let child_id = child["run_id"].as_str().unwrap().to_owned();
-    respond(
-        &wf,
-        &child_id,
-        "more_info",
-        Some("Read the server log first."),
-    );
-    let _ = wf.drive(&work);
-    assert_work_escalated(&wf, &work, coding::DEBUG_ESCALATED);
-    assert!(
-        f.h.events_of("WORKFLOW.LIFECYCLE.ESCALATED")
-            .iter()
-            .any(|e| e.to_string().contains(coding::DEBUG_ESCALATED)),
-        "the escalation was recorded"
-    );
-}
-
-/// The debug hand-off that found no root cause answers the coding run's `needs_debug` wait
-/// with `abort` itself (`answered_by: debug_handoff`), but that does not decide the work: the
-/// coding run stops escalated, and the person gets the stopped run's card, with nothing held
-/// for anyone else and the work not done.
+/// The debug hand-off that found no root cause sends nothing: no `abort` (ending the run is
+/// the person's), no `retry`. The coding run's `needs_debug` wait stays open and is the
+/// person's, with its card; the work is not done and is not escalated for them. Their stop
+/// is what is sent, answered by them, and only then does the work run escalate.
 #[test]
 fn a_debug_hand_off_without_a_root_cause_leaves_the_decision_to_the_person() {
     let f = fx();
@@ -1102,12 +1095,128 @@ fn a_debug_hand_off_without_a_root_cause_leaves_the_decision_to_the_person() {
         Some("Read the server log first."),
     );
     let _ = wf.drive(&work);
+    assert_eq!(get(&wf, &child_id)["status"], "escalated");
     let coding_run = coding_runs(&wf).pop().unwrap();
-    assert_eq!(coding_run["answered_by"], "debug_handoff", "{coding_run}");
-    let task = assert_work_escalated(&wf, &work, coding::DEBUG_ESCALATED);
-    let escalated = f.h.events_of("WORKFLOW.LIFECYCLE.ESCALATED");
-    let last = escalated.last().expect("the escalation was recorded");
-    assert!(last["held_for"].is_null(), "the card went to the person: {last}");
+    let id = coding_run["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(coding_run["status"], "active", "{coding_run}");
+    assert_eq!(coding_run["waiting_for_you"], true, "{coding_run}");
+    assert!(coding_run["held_for"].is_null(), "{coding_run}");
+    assert_eq!(
+        coding_run["wait"]["reason_code"],
+        coding::NEEDS_DEBUG,
+        "{coding_run}"
+    );
+    assert!(
+        f.h.events_of("DEVRUN.RUN.ANSWERED")
+            .iter()
+            .all(|e| e["runId"] != id.as_str()),
+        "the hand-off answered the wait"
+    );
+    assert_ne!(status(&wf, &work)["status"], "completed");
+    assert!(
+        f.h.events_of("WORKFLOW.LIFECYCLE.ESCALATED").is_empty(),
+        "the work escalated before the person decided"
+    );
+    // The person has an open question in the main chat: what the debug run tried (names
+    // only), what blocks, what Tamma recommends, and the wait's own two choices.
+    let asked: Vec<String> =
+        f.h.events_of("ORC.MESSAGE.APPENDED")
+            .iter()
+            .filter(|e| e["runId"] == id.as_str())
+            .map(|e| e["text"].as_str().unwrap_or_default().to_owned())
+            .filter(|t| t.contains("Debugging ended without a confirmed root cause"))
+            .collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let q = &asked[0];
+    for part in [
+        "Tried: ",
+        "Blocking: debug run ",
+        "Recommended: ",
+        &child_id,
+        "same_result_after_answer",
+        "Continue with my direction (write it as the answer) (retry)",
+        "Stop the run (abort)",
+    ] {
+        assert!(q.contains(part), "{part}: {q}");
+    }
+    assert!(
+        !q.to_lowercase().contains("root cause as"),
+        "asks for a root cause: {q}"
+    );
+    // Another drive asks nothing more and answers nothing.
+    let _ = wf.drive(&work);
+    let _ = wf.devrun_drive(&id);
+    assert!(f
+        .h
+        .events_of("DEVRUN.RUN.ANSWERED")
+        .iter()
+        .all(|e| e["runId"] != id.as_str()));
+    // The person stops the run: that is what is sent, and the work run takes it from there.
+    respond(&wf, &id, coding::CHOICE_ABORT, None);
+    let _ = wf.drive(&work);
+    let stopped = get(&wf, &id);
+    assert_eq!(stopped["answered_by"], "person", "{stopped}");
+    let answered: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.ANSWERED")
+            .into_iter()
+            .filter(|e| e["runId"] == id.as_str())
+            .collect();
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert_eq!(answered[0]["choice"], coding::CHOICE_ABORT);
+    assert_eq!(answered[0]["answeredBy"], "person");
+    assert_work_escalated(&wf, &work, coding::NEEDS_DEBUG);
+}
+
+/// After a debug run with no root cause, the person may go on with a direction instead: it
+/// is sent as `retry` with their text, answered by them, and green runs again with it.
+#[test]
+fn after_a_debug_run_with_no_root_cause_the_persons_direction_goes_back_to_green() {
+    let f = fx();
+    let wf = f.open();
+    script_design_red(&f);
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        failing_green(&f);
+    }
+    script_debug_that_escalates(&f);
+    green(&f, &[(CODE_FILE, CODE)], None);
+    script_rest(&f);
+    let id = f.start(&wf);
+    let child_id = debug_runs(&wf).pop().unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    respond(
+        &wf,
+        &child_id,
+        "more_info",
+        Some("Read the server log first."),
+    );
+    let run = get(&wf, &id);
+    assert_eq!(run["waiting_for_you"], true, "{run}");
+    // An empty direction is asked again (refused), never sent.
+    let empty =
+        json!({"run_id": id, "wait_id": run["wait"]["wait_id"], "choice": coding::CHOICE_RETRY});
+    assert!(wf.devruns_respond(empty, "local:test").is_err());
+    let direction = "Move the booking inside one transaction.";
+    respond(&wf, &id, coding::CHOICE_RETRY, Some(direction));
+    let answered: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.ANSWERED")
+            .into_iter()
+            .filter(|e| e["runId"] == id.as_str())
+            .collect();
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert_eq!(answered[0]["choice"], coding::CHOICE_RETRY);
+    assert_eq!(answered[0]["answeredBy"], "person");
+    let greens = f.calls(Kind::Coding, coding::GREEN);
+    assert_eq!(
+        greens.len(),
+        coding::DEFAULT_MAX_GREEN_ATTEMPTS as usize + 1
+    );
+    assert!(
+        greens.last().unwrap().contains(direction),
+        "{:?}",
+        greens.last()
+    );
 }
 
 #[test]
@@ -1175,7 +1284,11 @@ fn work_run_stops_when_the_person_stops_its_coding_run_at_the_step_limit() {
     let work = f.start_work(&wf);
     let id = coding_runs(&wf)[0]["run_id"].as_str().unwrap().to_owned();
     let run = get(&wf, &id);
-    assert_eq!(run["wait"]["reason_code"], debug::REPEATING, "{run}");
+    assert_eq!(
+        run["wait"]["reason_code"],
+        debug::STEP_LIMIT_REACHED,
+        "{run}"
+    );
     respond(&wf, &id, coding::CHOICE_ABORT, None);
     let _ = wf.drive(&work);
     let runs = coding_runs(&wf);

@@ -1615,7 +1615,13 @@ fn on_an_unmarked_wait_the_dial_approves_at_each_level_as_before_deadline_or_not
     }
     assert_eq!(
         by_level,
-        [(0, false), (25, false), (50, false), (75, true), (100, true)],
+        [
+            (0, false),
+            (25, false),
+            (50, false),
+            (75, true),
+            (100, true)
+        ],
         "the dial's automatic approval by level"
     );
 }
@@ -1650,7 +1656,13 @@ fn a_marked_wait_past_its_deadline_waits_for_the_person_and_is_not_done() {
     assert_eq!(r["stage"], "approve", "{r}");
     assert_eq!(r["waiting_for_you"], true, "{r}");
     assert_eq!(r["wait"]["expires_at_ms"], 1, "{r}");
-    assert!(!r["wait"]["question"].as_str().unwrap_or_default().is_empty(), "{r}");
+    assert!(
+        !r["wait"]["question"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
+        "{r}"
+    );
     let wait_id = r["wait"]["wait_id"].as_str().unwrap().to_owned();
     assert!(wf
         .requirements_answer_as_orchestrator_for_tests(&run, &wait_id, policy::CHOICE_APPROVE)

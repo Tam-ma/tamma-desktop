@@ -3984,8 +3984,16 @@ mod tests {
                 &["raise_cap", "reset_cap", "stop"],
             ),
             (HumanWaitKind::Question, "undo", &["undo", "keep"]),
-            (HumanWaitKind::ActionApproval, "push", &["approve", "decline"]),
-            (HumanWaitKind::PlanDecision, "outside_effect", &["approve", "decline"]),
+            (
+                HumanWaitKind::ActionApproval,
+                "push",
+                &["approve", "decline"],
+            ),
+            (
+                HumanWaitKind::PlanDecision,
+                "outside_effect",
+                &["approve", "decline"],
+            ),
         ];
         for (kind, reason, options) in cases {
             for expires in [soon, past] {
@@ -4006,10 +4014,41 @@ mod tests {
                         "{kind:?} {reason} {expires} {choice}: {e:?}"
                     );
                     assert!(
-                        answer_as(d.clone(), choice, AnsweredBy::User).await.unwrap(),
+                        answer_as(d.clone(), choice, AnsweredBy::User)
+                            .await
+                            .unwrap(),
                         "{kind:?} {reason} {expires} {choice}"
                     );
                 }
+            }
+        }
+    }
+
+    /// On a catalog wait the floor goes by the mark, not the id: a flow names its own choices
+    /// and any unmarked one (a custom `stop_now`, a `deny`) is the person's, deadline or not,
+    /// for the Orchestrator and any other automatic answer alike.
+    #[tokio::test]
+    async fn an_unmarked_custom_option_on_a_catalog_wait_is_the_persons() {
+        for kind in [HumanWaitKind::ActionApproval, HumanWaitKind::Question] {
+            for expires in [0, 1_900_000_000_000, 1] {
+                let d = answer_rule_wait(
+                    kind,
+                    expires,
+                    &[("go_on", true), ("stop_now", false), ("deny", false)],
+                );
+                for choice in ["stop_now", "deny"] {
+                    let e = answer_as(d.clone(), choice, AnsweredBy::Auto)
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        matches!(e, BrainClientError::Invalid(_)),
+                        "{kind:?} {expires} {choice}: {e:?}"
+                    );
+                    assert!(answer_as(d.clone(), choice, AnsweredBy::User)
+                        .await
+                        .unwrap());
+                }
+                assert!(answer_as(d, "go_on", AnsweredBy::Auto).await.unwrap());
             }
         }
     }

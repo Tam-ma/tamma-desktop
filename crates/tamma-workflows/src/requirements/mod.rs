@@ -90,7 +90,8 @@ impl WaitChoice {
 ///   expiry path (or keeps waiting), it never has a non-person pick an option.
 /// - [`ENDS_RUN`] is never such an answer (a safety floor: the wire marks no option as the one
 ///   that ends the run, and Desktop stops a run on it as "stopped by the person").
-/// - Neither is going on past a cap ([`goes_past_a_cap`]), a safety floor too.
+/// - Neither is going on past a cap ([`goes_past_a_cap`]) nor accepting a stuck or capped
+///   review's work as done ([`accepts_as_done`]), safety floors too.
 /// - Otherwise the run's own gates decide (the dial's level, the person-only waits).
 ///
 /// These runs are never catalog flows: Tamma AI starts them only as `desktop-requirements`,
@@ -99,6 +100,7 @@ impl WaitChoice {
 pub(crate) fn auto_answer_allowed(wait: &ReqWait, choice: &str) -> bool {
     choice != ENDS_RUN
         && !goes_past_a_cap(wait, choice)
+        && !accepts_as_done(wait, choice)
         && (!wait.options.iter().any(|o| o.orchestrator)
             || wait
                 .options
@@ -106,15 +108,35 @@ pub(crate) fn auto_answer_allowed(wait: &ReqWait, choice: &str) -> bool {
                 .any(|o| o.id == choice && o.orchestrator))
 }
 
-/// Whether `choice` runs the self-review again on a wait that says it reached its round cap
-/// (the runaway guard): another round (`retry`, or a re-design, `replan`) goes past the cap,
-/// which only the person may do. Accepting the work as it is (`known_issue*`, `tech_debt*`)
-/// stays within the Orchestrator's limits. The reason code is the cell's and this computer's
-/// (`coding::ROUND_CAP_REACHED`); the wire marks no option as the one that goes past a cap.
+/// Whether `choice` goes on past a cap the wait says the run reached, which only the person
+/// may do: another self-review round (`retry`, or a re-design, `replan`) at the round cap
+/// (`coding::ROUND_CAP_REACHED`, the runaway guard), or going on (`more_info`) at the step
+/// limit (`debug::STEP_LIMIT_REACHED`). The wire marks no option as the one that goes past a
+/// cap, so the reason codes are the floor.
 fn goes_past_a_cap(wait: &ReqWait, choice: &str) -> bool {
+    use crate::devruns::{coding, debug};
+    match wait.reason_code.as_deref() {
+        Some(coding::ROUND_CAP_REACHED) => {
+            choice == coding::CHOICE_RETRY || choice == coding::CHOICE_REPLAN
+        }
+        Some(debug::STEP_LIMIT_REACHED) => choice == coding::CHOICE_MORE_INFO,
+        _ => false,
+    }
+}
+
+/// Whether `choice` finishes a stuck or capped self-review's work as done, with its findings
+/// recorded as a known issue or deferred as tech debt (`known_issue*`, `tech_debt*`): only the
+/// person accepts work as done.
+fn accepts_as_done(wait: &ReqWait, choice: &str) -> bool {
     use crate::devruns::coding;
-    wait.reason_code.as_deref() == Some(coding::ROUND_CAP_REACHED)
-        && (choice == coding::CHOICE_RETRY || choice == coding::CHOICE_REPLAN)
+    coding::is_review_decision(wait.reason_code.as_deref())
+        && [
+            coding::CHOICE_KNOWN_ISSUE,
+            coding::CHOICE_KNOWN_ISSUE_FIX_NEXT,
+            coding::CHOICE_TECH_DEBT,
+            coding::CHOICE_TECH_DEBT_FIX_NEXT,
+        ]
+        .contains(&choice)
 }
 
 /// The choice that stops a coding or debugging run (`coding::CHOICE_ABORT`, which
@@ -434,13 +456,41 @@ mod answer_rule_tests {
         vec![
             // Ending a run.
             (debug::REPEATING, ENDS_RUN, coding::CHOICE_MORE_INFO),
-            (missing_tool::MISSING_TOOL, ENDS_RUN, coding::CHOICE_MORE_INFO),
-            // Going past the review's round cap.
-            (coding::ROUND_CAP_REACHED, coding::CHOICE_RETRY, coding::CHOICE_TECH_DEBT),
+            (
+                missing_tool::MISSING_TOOL,
+                ENDS_RUN,
+                coding::CHOICE_MORE_INFO,
+            ),
+            // Going past the step limit (the round cap has no option left for a non-person:
+            // its own test below).
+            (
+                debug::STEP_LIMIT_REACHED,
+                coding::CHOICE_MORE_INFO,
+                coding::CHOICE_TECH_DEBT,
+            ),
+            // Accepting a stuck review's work as done.
+            (
+                coding::REVIEW_STUCK,
+                coding::CHOICE_KNOWN_ISSUE,
+                coding::CHOICE_RETRY,
+            ),
+            (
+                coding::REVIEW_STUCK,
+                coding::CHOICE_TECH_DEBT_FIX_NEXT,
+                coding::CHOICE_REPLAN,
+            ),
             // Undoing the red tests' edit.
-            (coding::RED_TESTS_EDITED, coding::CHOICE_RESTORE_RED_TESTS, coding::CHOICE_RETRY),
+            (
+                coding::RED_TESTS_EDITED,
+                coding::CHOICE_RESTORE_RED_TESTS,
+                coding::CHOICE_RETRY,
+            ),
             // An approval.
-            ("approve", super::policy::CHOICE_APPROVE, super::policy::CHOICE_CHANGE),
+            (
+                "approve",
+                super::policy::CHOICE_APPROVE,
+                super::policy::CHOICE_CHANGE,
+            ),
             // An outside effect that cannot be checked first (filing an issue).
             ("file_issue", "approve", "skip"),
         ]
@@ -480,25 +530,52 @@ mod answer_rule_tests {
         }
     }
 
-    /// Going past the review's round cap is never a non-person's answer, even marked, with or
-    /// without a deadline; accepting the work as it is stays open, and a stuck (not capped)
-    /// review keeps the Orchestrator's one direction.
+    /// At the round cap a non-person has no choice at all: another round goes past the cap,
+    /// and accepting the work as done is the person's, even marked, with or without a
+    /// deadline. A stuck (not capped) review keeps the Orchestrator's one direction only.
     #[test]
-    fn a_non_person_never_goes_past_the_round_cap() {
+    fn a_non_person_never_goes_past_the_round_cap_or_the_step_limit() {
+        let done = [
+            coding::CHOICE_KNOWN_ISSUE,
+            coding::CHOICE_KNOWN_ISSUE_FIX_NEXT,
+            coding::CHOICE_TECH_DEBT,
+            coding::CHOICE_TECH_DEBT_FIX_NEXT,
+        ];
         for deadline in [None, Some(SOON), Some(PAST)] {
             for marked in [false, true] {
-                let options = [
+                let mut options = vec![
                     (coding::CHOICE_RETRY, marked),
                     (coding::CHOICE_REPLAN, marked),
-                    (coding::CHOICE_TECH_DEBT, marked),
                 ];
+                options.extend(done.iter().map(|d| (*d, marked)));
                 let capped = wait(coding::ROUND_CAP_REACHED, deadline, &options);
-                for past in [coding::CHOICE_RETRY, coding::CHOICE_REPLAN] {
-                    assert!(!auto_answer_allowed(&capped, past), "{deadline:?} {marked} {past}");
+                for (choice, _) in &options {
+                    assert!(
+                        !auto_answer_allowed(&capped, choice),
+                        "{deadline:?} {marked} {choice}"
+                    );
                 }
-                assert!(auto_answer_allowed(&capped, coding::CHOICE_TECH_DEBT));
                 let stuck = wait(coding::REVIEW_STUCK, deadline, &options);
-                assert!(auto_answer_allowed(&stuck, coding::CHOICE_RETRY), "{deadline:?} {marked}");
+                assert!(
+                    auto_answer_allowed(&stuck, coding::CHOICE_RETRY),
+                    "{deadline:?} {marked}"
+                );
+                for d in done {
+                    assert!(!auto_answer_allowed(&stuck, d), "{deadline:?} {marked} {d}");
+                }
+                // The step limit: going on with a direction is the person's; a real repeat's
+                // direction stays the Orchestrator's.
+                let go_on = [(coding::CHOICE_MORE_INFO, marked)];
+                let limit = wait(debug::STEP_LIMIT_REACHED, deadline, &go_on);
+                assert!(
+                    !auto_answer_allowed(&limit, coding::CHOICE_MORE_INFO),
+                    "{deadline:?} {marked}"
+                );
+                let repeat = wait(debug::REPEATING, deadline, &go_on);
+                assert!(
+                    auto_answer_allowed(&repeat, coding::CHOICE_MORE_INFO),
+                    "{deadline:?} {marked}"
+                );
             }
         }
     }
@@ -507,7 +584,7 @@ mod answer_rule_tests {
     /// with another id for "stop" cannot get past the floor. Reads every source file of this
     /// crate (outside its test modules): each `WaitChoice::new(id, "label")` whose label stops,
     /// cancels or ends the run must name `CHOICE_ABORT` (one constant, `coding`'s), and every
-    /// label must be a literal this check can read.
+    /// label must be a literal this check can read (or a `const` of the same file holding one).
     #[test]
     fn every_wait_option_that_ends_a_run_is_the_floors_constant() {
         fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -553,13 +630,24 @@ mod answer_rule_tests {
             for (at, _) in code.match_indices("WaitChoice::new(") {
                 let call = args(&code[at + "WaitChoice::new(".len()..]);
                 let (id, label) = call.split_once(',').expect("WaitChoice::new(id, label)");
-                let label = label
-                    .split('"')
-                    .nth(1)
-                    .unwrap_or_else(|| panic!("{}: a label this check cannot read: {call}", file.display()));
+                // A literal, or a `const` of this file holding one.
+                let named = label.trim().trim_end_matches(',').trim();
+                let decl = format!("const {named}: &str = \"");
+                let label = match label.split('"').nth(1) {
+                    Some(l) => l,
+                    None => code
+                        .find(&decl)
+                        .and_then(|at| code[at + decl.len()..].split('"').next())
+                        .unwrap_or_else(|| {
+                            panic!("{}: a label this check cannot read: {call}", file.display())
+                        }),
+                };
                 builders += 1;
                 let l = label.to_lowercase();
-                if ["stop", "cancel", "abort", "end the run"].iter().any(|w| l.contains(w)) {
+                if ["stop", "cancel", "abort", "end the run"]
+                    .iter()
+                    .any(|w| l.contains(w))
+                {
                     end_run += 1;
                     assert!(
                         id.trim().ends_with("CHOICE_ABORT"),
@@ -571,7 +659,10 @@ mod answer_rule_tests {
             }
         }
         assert!(builders > 30, "the scan found the builders: {builders}");
-        assert!(end_run >= 9, "the scan found the end-run options: {end_run}");
+        assert!(
+            end_run >= 9,
+            "the scan found the end-run options: {end_run}"
+        );
         assert_eq!(ENDS_RUN, debug::CHOICE_ABORT);
     }
 

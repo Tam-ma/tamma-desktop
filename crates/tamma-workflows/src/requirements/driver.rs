@@ -2568,6 +2568,12 @@ impl Workflows {
                 question: &wait.question,
                 questions: Value::Array(questions),
                 options: wait.options.iter().map(|o| o.id.clone()).collect(),
+                person_only: wait
+                    .options
+                    .iter()
+                    .filter(|o| !super::auto_answer_allowed(wait, &o.id))
+                    .map(|o| o.id.clone())
+                    .collect(),
                 note,
                 task: Value::Null,
                 draft_document: draft_document.as_deref(),
