@@ -46,4 +46,4 @@ it was handed.
 ## Open
 
 Write roots on Linux (bwrap / Landlock) are not implemented; until they are, a Linux run with
-TAMMA_SANDBOX_WRITE_ROOTS set refuses every Claude Code turn.
+TAMMA_SANDBOX_WRITE_ROOTS set refuses every Claude Code turn (TAM-144).
