@@ -172,9 +172,16 @@ fn masking_codes_from_the_verification_reply_reach_the_rejection_reason() {
     }
 }
 
+/// A saved approval takes the exact word from chat, or a requested change; a generic yes
+/// ("Looks good!") approves nothing under the exact rule: the card stays and the person is told
+/// the word.
 #[test]
 fn a_saved_requirements_approval_accepts_chat_or_hands_the_requested_change_to_the_driver() {
-    for choice in ["approve", "change"] {
+    for (choice, text) in [
+        ("approve", "approve"),
+        ("approve", "Looks good!"),
+        ("change", ""),
+    ] {
         let h = Harness::new();
         let wf = h.open();
         wf.set_kicker(std::sync::Arc::new(|_| {}));
@@ -190,12 +197,33 @@ fn a_saved_requirements_approval_accepts_chat_or_hands_the_requested_change_to_t
         if choice == "approve" {
             let reply = wf
                 .orc_project_chat_from(
-                    json!({"project_id":"shop","text":"Looks good!"}),
+                    json!({"project_id":"shop","text":text}),
                     "local-uid:501",
                     None,
                     true,
                 )
                 .unwrap();
+            if text != "approve" {
+                assert_eq!(
+                    reply["requirements"],
+                    json!({"run_id":"requirements-invoices","route":"not_exact"})
+                );
+                let saved = h
+                    .open()
+                    .requirements_get(json!({"run_id":"requirements-invoices"}))
+                    .unwrap();
+                assert_eq!(saved["waiting_for_you"], true, "the card is still shown");
+                assert_eq!(saved["wait"]["wait_id"], "review-1");
+                let queued: Option<String> = db
+                    .query_row(
+                        "SELECT pending_choice FROM requirements_runs WHERE run_id='requirements-invoices'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(queued, None, "nothing is approved");
+                continue;
+            }
             assert_eq!(
                 reply["requirements"],
                 json!({"run_id":"requirements-invoices","route":"approve"})

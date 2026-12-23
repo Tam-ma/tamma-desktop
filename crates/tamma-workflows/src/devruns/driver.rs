@@ -8855,6 +8855,14 @@ impl Workflows {
         } else {
             "coding"
         };
+        // An issue filing is the person's, on its card: never put to them in chat.
+        let step_is_file_issue = store::data(tx, &row.run_id)?
+            .facts
+            .step_meta
+            .as_ref()
+            .is_some_and(|m| m.is_file_issue)
+            && row.stage == wait.stage_id;
+        let card_only = super::file_issue::is_approval_wait_for(wait, step_is_file_issue);
         let message_id = crate::orc::asks::hold(
             tx,
             &wf,
@@ -8872,6 +8880,7 @@ impl Workflows {
                 note,
                 task: Value::Null,
                 draft_document: None,
+                card_only,
             },
             now,
         )?;

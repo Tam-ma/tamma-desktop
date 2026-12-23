@@ -104,15 +104,20 @@ pub struct AnswerRound {
     /// again before the person is asked to approve it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unwritten: bool,
-    /// Who gave this round's answers when it was not the person (`orchestrator`, …): then
-    /// they are Tamma's, never the person's words. A chat reply the Orchestrator passed on is
-    /// `orchestrator` too, with the person's own message as the note. `None` is the person on
-    /// the card.
+    /// Who gave this round: `person` (on the card, or their own chat message, whole) or
+    /// `orchestrator` (its answers and notes, also its reading of a message it passed on).
+    /// A round that does not say (written before this was recorded) is no one's, and settles
+    /// nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
 }
 
 impl AnswerRound {
+    /// Whether the person gave this round ([`AnswerRound::by`]).
+    pub fn by_person(&self) -> bool {
+        self.by.as_deref() == Some(crate::orc::asks::PERSON)
+    }
+
     /// The note when it is the reply to the whole round (never a busy note).
     pub fn round_reply(&self) -> Option<&str> {
         self.note.as_deref().filter(|_| !self.busy)
@@ -1302,19 +1307,27 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         points: mut open,
         links: open_point_links,
         unreadable,
+        not_a_list,
     } = open_point_entries(&body["openPoints"], &inp.asked);
     // An entry in a shape the contract does not name goes back to be written again: its text
     // is never guessed from whichever field it has.
-    if !unreadable.is_empty() {
+    if not_a_list || !unreadable.is_empty() {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
         out.retry_code = Some("open_points_shape");
+        let what = if not_a_list {
+            "openPoints is not a list.".to_owned()
+        } else {
+            format!(
+                "openPoints entries {} name no point.",
+                unreadable
+                    .iter()
+                    .map(|i| (i + 1).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         out.retry_note = Some(format!(
-            "openPoints entries {} name no point. Write each open point as a string, or as {{\"point\", \"restates\", \"description\"}} when it restates a question already asked.",
-            unreadable
-                .iter()
-                .map(|i| (i + 1).to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
+            "{what} Write openPoints as a list, each open point as a string, or as {{\"point\", \"restates\", \"description\"}} when it restates a question already asked."
         ));
         return out;
     }
@@ -1415,31 +1428,42 @@ struct OpenPointEntries {
     points: Vec<String>,
     /// (point, id of the asked question it restates).
     links: Vec<(String, String)>,
-    /// Positions (from 0) of entries that are neither a string nor an object with `point` or
-    /// `description`.
+    /// Positions (from 0) of entries that are neither a string nor an object with a `point`
+    /// or `description` that says something.
     unreadable: Vec<usize>,
+    /// `openPoints` is there but is not a list.
+    not_a_list: bool,
 }
 
 /// The writer's open points, and the ones that restate a question asked in this run with
 /// that question's id. An object gives its point as `point`, or as `description` (what
-/// 0.1.70 reads); a `restates` that names no question asked is ignored.
+/// 0.1.70 reads) when `point` is missing or blank; a `restates` that names no question asked
+/// is ignored. A blank string entry is skipped.
 fn open_point_entries(v: &Value, asked: &[ReqQuestion]) -> OpenPointEntries {
     let mut out = OpenPointEntries {
         points: Vec::new(),
         links: Vec::new(),
         unreadable: Vec::new(),
+        not_a_list: !v.is_null() && !v.is_array(),
     };
     for (i, entry) in v.as_array().into_iter().flatten().enumerate() {
-        let Some(text) = entry
-            .as_str()
-            .or_else(|| entry["point"].as_str())
-            .or_else(|| entry["description"].as_str())
-        else {
-            out.unreadable.push(i);
-            continue;
+        let text = match entry.as_str() {
+            Some(text) => clip(text, 1000),
+            // An object names its point as `point`, or as `description` when `point` is blank.
+            None => match [&entry["point"], &entry["description"]]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .map(|t| clip(t, 1000))
+                .find(|t| !t.trim().is_empty())
+            {
+                Some(text) => text,
+                None => {
+                    out.unreadable.push(i);
+                    continue;
+                }
+            },
         };
-        let text = clip(text, 1000);
-        if text.is_empty() {
+        if text.trim().is_empty() {
             continue;
         }
         if let Some(id) = entry["restates"]
@@ -1544,6 +1568,7 @@ mod tests {
             points,
             links,
             unreadable,
+            not_a_list,
         } = open_point_entries(
             &json!([
                 {"point": "Does a moved occurrence shift too?", "restates": "r1q5",
@@ -1551,19 +1576,25 @@ mod tests {
                 {"description": "Does it stay where it was moved?", "restates": "r1q5"},
                 {"question": "Which calendar client?", "restates": "r1q5"},
                 {"restates": "r1q5"},
-                7
+                7,
+                {"point": "  ", "description": "Is the series end date kept?"},
+                {"point": "", "restates": "r1q5"},
+                "  "
             ]),
             &asked,
         );
+        assert!(!not_a_list);
         assert_eq!(
             points,
             [
                 "Does a moved occurrence shift too?",
-                "Does it stay where it was moved?"
+                "Does it stay where it was moved?",
+                "Is the series end date kept?"
             ]
         );
-        // Other shapes are never guessed at: they go back to the writer.
-        assert_eq!(unreadable, [2, 3, 4]);
+        // Other shapes, and an object whose point says nothing, are never guessed at: they go
+        // back to the writer. A blank string is no point.
+        assert_eq!(unreadable, [2, 3, 4, 6]);
         assert_eq!(
             links,
             [
@@ -1590,6 +1621,7 @@ mod tests {
             points,
             links,
             unreadable,
+            not_a_list,
         } = open_point_entries(
             &json!([
                 {"point": "Is London open all 24 hours?", "restates": "r1q2"},
@@ -1598,7 +1630,7 @@ mod tests {
             ]),
             &asked,
         );
-        assert!(unreadable.is_empty());
+        assert!(unreadable.is_empty() && !not_a_list);
         assert_eq!(
             points,
             [
@@ -1631,6 +1663,30 @@ mod tests {
         let note = out.retry_note.unwrap();
         assert!(note.contains("entries 2 name no point"), "{note}");
         assert!(out.document.is_none());
+    }
+
+    /// `openPoints` that is there but is not a list is written again too, never read as none.
+    #[test]
+    fn open_points_that_are_not_a_list_are_written_again() {
+        for open_points in [
+            json!("Which time zone?"),
+            json!({"point": "Which time zone?"}),
+        ] {
+            let body = json!({
+                "issueId": "local",
+                "summary": "Move a booking.",
+                "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A booking can be moved."}],
+                "outOfScope": [],
+                "assumptions": [],
+                "openPoints": open_points
+            });
+            let out = read_reply(policy::WRITE, &inputs(), Ok(body.to_string()));
+            assert_eq!(out.receipt.status, ReceiptStatus::NeedsRevision, "{out:?}");
+            assert_eq!(out.retry_code, Some("open_points_shape"));
+            let note = out.retry_note.unwrap();
+            assert!(note.contains("openPoints is not a list"), "{note}");
+            assert!(out.document.is_none());
+        }
     }
 
     fn inputs() -> StageInputs {

@@ -79,6 +79,9 @@ pub(crate) struct Ask<'a> {
     /// `stage == "approve"`. Stored locally in the wake-up context (never in events) and
     /// delivered fenced to the Orchestrator turn so it never approves blind.
     pub draft_document: Option<&'a str>,
+    /// Decided on its card only (an issue filing): the wake-up offers no chat path, and
+    /// `chat.ask` refuses to put it to the person.
+    pub card_only: bool,
 }
 
 /// The Orchestrator's run behind `work_id`, when an ask of that run goes to the Orchestrator
@@ -157,8 +160,8 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
         );
     }
     // Only a requirements or coding/debugging question takes the person's chat reply; a stopped
-    // run's card is decided on the card.
-    let in_chat = if matches!(ask.kind, REQUIREMENTS | DEVRUN) {
+    // run's card and an issue filing are decided on the card.
+    let in_chat = if matches!(ask.kind, REQUIREMENTS | DEVRUN) && !ask.card_only {
         format!(
             "ask them in chat with chat.ask (passing structured questions and suggested options, and workflow_id {wf_id} and wait_id {wait_id} so their reply can answer it) and pass their answer on with workflow.answer (person_message_id), or ",
             wf_id = wf.workflow_id,
@@ -216,6 +219,7 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
             "message_id": message_id,
             "note": ask.note,
             "task": ask.task,
+            "card_only": ask.card_only,
         }),
     )?;
     Ok(message_id)
@@ -239,17 +243,28 @@ pub(crate) enum ForAsk {
     /// An approval already asked in chat that the person has replied to since: the card is
     /// the next step, never the same question again.
     Replied,
+    /// A wait decided on its card only (an issue filing).
+    CardOnly,
     Held(AskedWait),
 }
 
-/// Whether `chat.ask` may put held wait `wait_id` of run `workflow_id` to the person.
-pub(crate) fn held_for_ask(tx: &Connection, workflow_id: &str, wait_id: &str) -> Result<ForAsk> {
+/// Whether `chat.ask` in `project` may put held wait `wait_id` of run `workflow_id` to the
+/// person.
+pub(crate) fn held_for_ask(
+    tx: &Connection,
+    project: &str,
+    workflow_id: &str,
+    wait_id: &str,
+) -> Result<ForAsk> {
     let Some((_, held)) = held_where(tx, "workflow_id", workflow_id)?
         .into_iter()
-        .find(|(_, e)| e["wait_id"].as_str() == Some(wait_id))
+        .find(|(_, e)| e["wait_id"].as_str() == Some(wait_id) && e["project_id"] == project)
     else {
         return Ok(ForAsk::NotHeld);
     };
+    if held["card_only"] == true {
+        return Ok(ForAsk::CardOnly);
+    }
     let text = |field: &str| held[field].as_str().unwrap_or_default().to_owned();
     let (kind, id, project_id) = (text("kind"), text("id"), text("project_id"));
     let approval = if kind == REQUIREMENTS {
@@ -261,10 +276,14 @@ pub(crate) fn held_for_ask(tx: &Connection, workflow_id: &str, wait_id: &str) ->
         if let Some(shown) = crate::inputs::kept(tx, SHOWN_SCOPE, &key(&kind, &id))?
             .filter(|e| e["wait_id"].as_str() == Some(wait_id))
         {
+            // A message written before the question was shown (it waited in the queue) is no
+            // reply to it.
             let replied: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM orc_messages
                  WHERE project_id = ?1 AND channel = 'chat' AND direction = 'inbound'
-                   AND kind = 'user' AND json_extract(body, '$.person') = 1 AND seq > ?2)",
+                   AND kind = 'user' AND json_extract(body, '$.person') = 1 AND seq > ?2
+                   AND (json_extract(body, '$.seen_seq') IS NULL
+                        OR json_extract(body, '$.seen_seq') >= ?2))",
                 params![project_id, shown["shown_seq"].as_i64().unwrap_or(i64::MAX)],
                 |r| r.get(0),
             )?;
@@ -284,21 +303,33 @@ pub(crate) fn held_for_ask(tx: &Connection, workflow_id: &str, wait_id: &str) ->
 }
 
 impl AskedWait {
-    /// What the person always sees under an approval question: how to approve, and the
-    /// version they approve with where to read it, in the language of the `question` it goes
-    /// under (the Orchestrator writes to the person in theirs).
+    /// What the person always sees under an approval question: how to approve, and where to
+    /// read what they approve (a reply approves only the version shown when it was asked), in
+    /// the language of the `question` it goes under (the Orchestrator writes to the person in
+    /// theirs).
     pub(crate) fn approval_line(&self, question: &str) -> Option<String> {
-        self.approval.as_deref().map(|sha| {
-            let version = &sha[..sha.len().min(7)];
+        self.approval.as_ref().map(|_| {
             let link = crate::status_answer::desktop_link(Some(&self.workflow_id), None);
             if reads_arabic(question) {
                 format!(
-                    "\n\nللموافقة على النسخة {version} من المتطلبات، ردّ بكلمة واحدة: «موافق». اقرأ هذه النسخة هنا: {link}"
+                    "\n\nللموافقة على المتطلبات كما هي الآن، ردّ بكلمة واحدة: «موافق». اقرأها هنا: {link}"
                 )
             } else {
                 format!(
-                    "\n\nTo approve version {version} of the requirements, reply with the single word \"approve\". Read that version here: {link}"
+                    "\n\nTo approve the requirements as they are now, reply with the single word \"approve\". Read them here: {link}"
                 )
+            }
+        })
+    }
+
+    /// The approving answer to suggest under an approval question, in its language: the
+    /// exact word, so the suggestion the person picks approves.
+    pub(crate) fn approving_option(&self, question: &str) -> Option<&'static str> {
+        self.approval.as_ref().map(|_| {
+            if reads_arabic(question) {
+                "موافق"
+            } else {
+                "approve"
             }
         })
     }
@@ -574,8 +605,11 @@ impl PersonReplyIntent {
 }
 
 fn normalize_chat_phrase(text: &str) -> String {
-    text.trim()
+    // Quotes and guillemets around the words ("approve", «موافق») are not part of them.
+    const QUOTES: [char; 8] = ['"', '\'', '“', '”', '‘', '’', '«', '»'];
+    text.trim_matches(|c: char| c.is_whitespace() || QUOTES.contains(&c))
         .trim_end_matches(['.', '!', '،', ','])
+        .trim_matches(|c: char| c.is_whitespace() || QUOTES.contains(&c))
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -620,15 +654,41 @@ const NOT_AN_EXACT_APPROVAL: &str = "That chat message is not an exact approval,
 /// is not an approval as-is: the Orchestrator says what it understood and gives the person
 /// the card ([`NOT_AN_EXACT_APPROVAL`]).
 fn matches_requirements_approve(norm: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "approve",
-        "approved",
-        "i approve",
-        "موافق",
-        "أوافق",
-        "اعتمد",
-    ];
-    EXACT.contains(&norm)
+    let norm = plain_alef(norm);
+    APPROVAL_WORDS.iter().any(|w| plain_alef(w) == norm)
+}
+
+/// The explicit approval words: each one, as the whole message, approves.
+const APPROVAL_WORDS: &[&str] = &[
+    "approve",
+    "approved",
+    "i approve",
+    "موافق",
+    "أوافق",
+    "اعتمد",
+];
+
+/// `text` with every alef form (أ إ آ) written as the plain alef: "اوافق" is "أوافق".
+fn plain_alef(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if matches!(c, 'أ' | 'إ' | 'آ') {
+                'ا'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Whether the suggested answer `option` starts with an approval word ("Approve as described",
+/// "موافق مع ملاحظة"): under an approval only the exact word is offered.
+pub(crate) fn starts_with_approval_word(option: &str) -> bool {
+    let norm = plain_alef(&normalize_chat_phrase(option));
+    APPROVAL_WORDS.iter().any(|w| {
+        norm.strip_prefix(&plain_alef(w))
+            .is_some_and(|rest| rest.is_empty() || !rest.starts_with(char::is_alphanumeric))
+    })
 }
 
 /// Whether the whole of `text` is an explicit approval word ([`matches_requirements_approve`]):
@@ -638,9 +698,13 @@ pub(crate) fn is_exact_approval(text: &str) -> bool {
     matches_requirements_approve(&normalize_chat_phrase(text))
 }
 
-/// Whether `text` is written in Arabic: then the words Tamma adds to it are Arabic too.
+/// Whether `text` is written in Arabic, by its first letter (a code or a name in Latin letters
+/// later in an Arabic sentence leaves it Arabic, and the other way round): then the words Tamma
+/// adds to it are Arabic too.
 pub(crate) fn reads_arabic(text: &str) -> bool {
-    text.chars().any(crate::status_answer::is_arabic_letter)
+    text.chars()
+        .find(|c| c.is_alphabetic())
+        .is_some_and(crate::status_answer::is_arabic_letter)
 }
 
 /// Strict, action-specific intent check on a person's chat message. Rejects unrelated remarks
@@ -659,31 +723,24 @@ fn matches_person_reply_intent(text: &str, intent: PersonReplyIntent) -> bool {
     if intent == PersonReplyIntent::Answer {
         return true;
     }
-    if trimmed.contains('?') || trimmed.contains('؟') {
-        return false;
-    }
     match intent {
         PersonReplyIntent::Answer => true,
         PersonReplyIntent::RequirementsApprove => matches_requirements_approve(&norm),
-        PersonReplyIntent::FileIssueApprove => matches!(
-            norm.as_str(),
-            "file it"
-                | "file the issue"
-                | "yes, file it"
-                | "yes file it"
-                | "yes, file the issue"
-                | "yes file the issue"
-                | "go ahead and file it"
-                | "go ahead and file the issue"
-                | "approve filing"
-                | "approve the issue"
-                | "approve"
-                | "approved"
-                | "i approve"
-                | "موافق"
-                | "أوافق"
-                | "اعتمد"
-        ),
+        PersonReplyIntent::FileIssueApprove => {
+            matches!(
+                norm.as_str(),
+                "file it"
+                    | "file the issue"
+                    | "yes, file it"
+                    | "yes file it"
+                    | "yes, file the issue"
+                    | "yes file the issue"
+                    | "go ahead and file it"
+                    | "go ahead and file the issue"
+                    | "approve filing"
+                    | "approve the issue"
+            ) || matches_requirements_approve(&norm)
+        }
         PersonReplyIntent::FileIssueSkip => matches!(
             norm.as_str(),
             "skip"
@@ -871,6 +928,23 @@ pub(crate) fn verify_and_consume_person_reply(
         return Err(WorkflowError::invalid(
             "That chat message was sent before this question (or this version) was shown to the person, so it cannot answer it.",
         ));
+    }
+    // A decision is the reply to the question right before it: once Tamma asked anything else in
+    // between, "approve" answers that later question, never this one.
+    if intent.requires_unambiguous_decision() {
+        let asked_since: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orc_messages
+             WHERE project_id = ?1 AND channel = 'chat' AND direction = 'outbound'
+               AND kind = 'orc' AND json_extract(body, '$.asks') = 1
+               AND seq > ?2 AND seq < ?3)",
+            params![project_id, shown_seq, msg_seq],
+            |r| r.get(0),
+        )?;
+        if asked_since {
+            return Err(WorkflowError::invalid(
+                "Tamma asked another question in chat after this one, so that chat message answers the later question, not this decision. Give the person the card with workflow.ask_person.",
+            ));
+        }
     }
     if let Some(expected_sha) = required_document_sha256 {
         let shown_sha = shown["document_sha256"].as_str();
@@ -1644,5 +1718,80 @@ mod resume_tests {
         ] {
             assert!(!approves(no), "{no}");
         }
+        // Quotes, guillemets and alef forms are not part of the word.
+        for yes in [
+            "\"approve\"",
+            "“Approved.”",
+            "«موافق»",
+            "اوافق",
+            "'I approve'",
+        ] {
+            assert!(is_exact_approval(yes), "{yes}");
+        }
+    }
+
+    /// #1109 review (Fable, LOW 9 and MEDIUM 3): the language is the first letter's, and a
+    /// suggested answer that starts with an approval word is one.
+    #[test]
+    fn language_goes_by_the_first_letter_and_options_by_their_first_word() {
+        assert!(reads_arabic("«هل توافق على متطلبات CSV؟»"));
+        assert!(reads_arabic("2. هل توافق؟"));
+        assert!(!reads_arabic("Approve the «موافق» list?"));
+        assert!(!reads_arabic("123 ؟"));
+        assert_eq!(plain_alef("أوافق إذن آخر"), "اوافق اذن اخر");
+        for yes in [
+            "Approve as described",
+            "approve",
+            "Approved.",
+            "موافق على كل شيء",
+            "اوافق",
+        ] {
+            assert!(starts_with_approval_word(yes), "{yes}");
+        }
+        for no in [
+            "Approver list",
+            "I want changes (I'll explain)",
+            "approvals later",
+            "أريد تغييرات",
+        ] {
+            assert!(!starts_with_approval_word(no), "{no}");
+        }
+    }
+
+    /// #1109 review (Fable, MEDIUM 2 and LOW 12): `chat.ask` may put a held wait to the person
+    /// only in the run's own project, and never an issue filing, which is decided on its card.
+    #[test]
+    fn a_held_wait_is_asked_in_chat_only_in_its_project_and_never_when_card_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let held = |id: &str, card_only: bool| {
+            crate::inputs::keep(
+                &conn,
+                SCOPE,
+                &key(DEVRUN, id),
+                &json!({"kind": DEVRUN, "id": id, "wait_id": format!("wait-{id}"),
+                    "workflow_id": format!("wf-{id}"), "project_id": "proj",
+                    "message_id": "m-1", "note": "", "task": null, "card_only": card_only}),
+            )
+            .unwrap();
+        };
+        held("a", false);
+        held("b", true);
+        assert!(matches!(
+            held_for_ask(&conn, "proj", "wf-a", "wait-a").unwrap(),
+            ForAsk::Held(_)
+        ));
+        assert!(matches!(
+            held_for_ask(&conn, "other", "wf-a", "wait-a").unwrap(),
+            ForAsk::NotHeld
+        ));
+        assert!(matches!(
+            held_for_ask(&conn, "proj", "wf-a", "wait-b").unwrap(),
+            ForAsk::NotHeld
+        ));
+        assert!(matches!(
+            held_for_ask(&conn, "proj", "wf-b", "wait-b").unwrap(),
+            ForAsk::CardOnly
+        ));
     }
 }

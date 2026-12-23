@@ -2873,18 +2873,43 @@ impl Workflows {
         let id = self.tx(|tx| {
             let held = match wait {
                 None => None,
-                Some((workflow_id, wait_id)) => match asks::held_for_ask(tx, workflow_id, wait_id)? {
+                Some((workflow_id, wait_id)) => match asks::held_for_ask(tx, project, workflow_id, wait_id)? {
                     asks::ForAsk::NotHeld => return Ok(Err(
                         "No run holds that question for you (workflow_id and wait_id). Ask without them, or name the wait from the wake-up.",
                     )),
                     asks::ForAsk::Replied => return Ok(Err(
                         "The person already replied to this approval in chat. Do not ask it again: give them the approval card with workflow.ask_person.",
                     )),
+                    asks::ForAsk::CardOnly => return Ok(Err(
+                        "This is an issue filing: the person decides it on its card, never in chat. Give it to them with workflow.ask_person.",
+                    )),
                     asks::ForAsk::Held(held) => Some(held),
                 },
             };
-            // An approval always shows how to approve and which version.
-            let (mut question, mut questions) = (question, questions);
+            // An approval always shows how to approve and where to read it, and its approving
+            // suggestion is the exact word: picking it approves.
+            let (mut question, mut questions, mut options) = (question, questions, options);
+            if let Some(word) = held.as_ref().and_then(|h| h.approving_option(&question)) {
+                let approving = |options: &mut Vec<String>| {
+                    options.retain(|o| !asks::starts_with_approval_word(o));
+                    options.insert(0, word.to_owned());
+                };
+                if !options.is_empty() || questions.is_empty() {
+                    approving(&mut options);
+                }
+                for q in &mut questions {
+                    let mut list: Vec<String> = q["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|o| o.as_str().map(str::to_owned))
+                        .collect();
+                    if !list.is_empty() {
+                        approving(&mut list);
+                        q["options"] = json!(list);
+                    }
+                }
+            }
             if let Some(line) = held.as_ref().and_then(|h| h.approval_line(&question)) {
                 question.push_str(&line);
                 if let Some(last) = questions.last_mut() {

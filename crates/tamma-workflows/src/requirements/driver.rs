@@ -989,50 +989,36 @@ pub(crate) fn approved_requirements(
             answer: qa.answer,
         });
     }
-    // An open point that restates a question of the run (`restates`) is settled by the
-    // person's answer to that question, also one that left it to Tamma.
+    // An open point that restates a question of the run (`restates`), by the id of the question.
     let links: Vec<(String, String)> =
         match crate::inputs::kept(conn, OPEN_POINT_LINKS_SCOPE, run_id)? {
             Some(v) => serde_json::from_value(v)?,
             None => Vec::new(),
         };
-    for round in &data.answers {
-        for question in data.questions.iter().filter(|q| {
-            q.id.starts_with(&format!("r{}q", round.round))
-                || round.answers.iter().any(|a| a.question_id == q.id)
-        }) {
-            let answer = round
-                .answers
+    // Only the person's own answer to a question, on the card, settles points: the question
+    // itself, and any open point that restates it. Never the Orchestrator's answer, a chat
+    // reply it passed on, nor a reply to the whole round.
+    for round in data.answers.iter().filter(|r| r.by_person()) {
+        for answer in &round.answers {
+            let text = answer.answer.trim();
+            let Some(question) = data
+                .questions
                 .iter()
-                .find(|a| a.question_id == question.id)
-                .map(|a| a.answer.as_str())
-                .filter(|text| !text.trim().is_empty())
-                // A busy note informs the document but settles no question of its round.
-                .or(round.round_reply())
-                .map(str::trim)
-                .filter(|t| !t.is_empty());
-            // A linked point is settled only by the person's own answer to that question: never
-            // the Orchestrator's, nor a reply to the whole round.
-            let persons = round
-                .answers
-                .iter()
-                .find(|a| a.question_id == question.id)
-                .map(|a| a.answer.trim())
-                .filter(|t| round.by.is_none() && !t.is_empty());
-            if let Some(persons) = persons {
-                for (point, _) in links.iter().filter(|(_, id)| *id == question.id) {
-                    settled.push(crate::open_points::Settled {
-                        point: point.clone(),
-                        answer: persons.to_owned(),
-                    });
-                }
-            }
-            if let Some(answer) = answer {
+                .find(|q| q.id == answer.question_id)
+                .filter(|_| !text.is_empty())
+            else {
+                continue;
+            };
+            for (point, _) in links.iter().filter(|(_, id)| *id == question.id) {
                 settled.push(crate::open_points::Settled {
-                    point: question.text.clone(),
-                    answer: answer.to_owned(),
+                    point: point.clone(),
+                    answer: text.to_owned(),
                 });
             }
+            settled.push(crate::open_points::Settled {
+                point: question.text.clone(),
+                answer: text.to_owned(),
+            });
         }
     }
     let unanswered_points = crate::open_points::unanswered(&document, &settled);
@@ -2616,6 +2602,7 @@ impl Workflows {
                 note,
                 task: Value::Null,
                 draft_document: draft_document.as_deref(),
+                card_only: false,
             },
             now,
         )?;
@@ -2801,25 +2788,41 @@ impl Workflows {
             if choice == policy::CHOICE_ANSWER
                 || (choice == "retry" && (!answers.is_empty() || note.is_some()))
             {
-                // A chat reply passed on (`person_message_id`) is relayed: the per-question
-                // answers are the Orchestrator's reading of it, and the person's own words are
-                // the round's note. The Orchestrator's or an agent's answers are never the
-                // person's.
-                let (note, by) = match &person_words {
-                    Some(words) => (Some(words.clone()), Some(crate::orc::asks::BY.to_owned())),
-                    None => (
+                // A chat reply passed on (`person_message_id`) is two rounds: the person's
+                // message, whole (as verified, redacted), as theirs, and the Orchestrator's reading of it (its answers
+                // and its note) as its own. Each round says who gave it.
+                if let Some(words) = &person_words {
+                    data.answers.push(AnswerRound {
+                        round: row.round,
+                        note: Some(clip(words, MAX_ANSWER_CHARS)),
+                        by: Some(crate::orc::asks::PERSON.to_owned()),
+                        ..AnswerRound::default()
+                    });
+                    if !answers.is_empty() || note.is_some() {
+                        data.answers.push(AnswerRound {
+                            round: row.round,
+                            answers,
+                            note,
+                            by: Some(crate::orc::asks::BY.to_owned()),
+                            ..AnswerRound::default()
+                        });
+                    }
+                } else {
+                    // The person on the card is recorded as `person`; Tamma or an agent by
+                    // its own name.
+                    let who = if by == crate::orc::asks::BY || !crate::open_points::may_answer(by) {
+                        by
+                    } else {
+                        crate::orc::asks::PERSON
+                    };
+                    data.answers.push(AnswerRound {
+                        round: row.round,
+                        answers,
                         note,
-                        (by == crate::orc::asks::BY || is_agent_principal(by))
-                            .then(|| by.to_owned()),
-                    ),
-                };
-                data.answers.push(AnswerRound {
-                    round: row.round,
-                    answers,
-                    note,
-                    by,
-                    ..AnswerRound::default()
-                });
+                        by: Some(who.to_owned()),
+                        ..AnswerRound::default()
+                    });
+                }
             }
             // When the person approves requirements that carry `## Open points` with a note on the
             // card that answers them, record ONLY the points that text actually addresses so
@@ -3709,6 +3712,7 @@ impl Workflows {
                     note: Some(clipped.clone()),
                     busy: true,
                     unwritten,
+                    by: Some(crate::orc::asks::PERSON.to_owned()),
                     ..AnswerRound::default()
                 });
                 row.updated_at_ms = now_ms;

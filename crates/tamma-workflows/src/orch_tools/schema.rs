@@ -456,6 +456,10 @@ pub fn existing_tool_schema(name: &str) -> Option<Value> {
                     json!({"type": "array", "description": "Question answers list."}),
                 ),
                 ("note", str_prop("Optional plain-language guidance.")),
+                (
+                    "person_message_id",
+                    str_prop("Optional message_id of the person's own chat reply being passed on."),
+                ),
             ],
             &["workflow_id"],
         ),

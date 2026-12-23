@@ -60,25 +60,60 @@ const NEW_REQUEST_OPENERS: &[&str] = &[
     "موضوع آخر",
 ];
 
-/// Whole messages that read as a yes to the document without approving it: an approval is
-/// only an explicit word ([`crate::orc::asks::is_exact_approval`]).
-const AGREEING: &[&str] = &[
-    "approve it",
-    "looks good",
-    "looks good to me",
-    "lgtm",
+/// Words of a message that reads as a yes to the document without approving it ("Looks good",
+/// "yes, approve", "Approve as described"): an approval is only the explicit word alone
+/// ([`crate::orc::asks::is_exact_approval`]).
+const AGREEING_WORDS: &[&str] = &[
+    "approve",
+    "approved",
+    "i",
     "yes",
-    "yes please",
+    "please",
     "ok",
     "okay",
-    "go ahead",
-    "ship it",
-    "sounds good",
+    "go",
+    "ahead",
+    "looks",
+    "good",
+    "great",
+    "to",
+    "me",
+    "lgtm",
+    "ship",
+    "it",
+    "sounds",
     "agreed",
+    "agree",
+    "as",
+    "described",
+    "written",
+    "is",
+    "the",
+    "requirements",
+    "these",
+    "this",
+    "them",
+    "plan",
+    "fine",
+    "sure",
     "نعم",
     "تمام",
     "ممتاز",
+    "موافق",
+    "أوافق",
+    "اوافق",
+    "اعتمد",
 ];
+
+/// Whether every word of `text` is an agreeing word ([`AGREEING_WORDS`]).
+fn only_agreeing_words(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let mut words = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .peekable();
+    words.peek().is_some() && words.all(|w| AGREEING_WORDS.contains(&w))
+}
 
 fn normalized(text: &str) -> String {
     text.trim()
@@ -124,7 +159,7 @@ pub fn classify_chat(text: &str, stage: &str) -> ChatRoute {
         policy::APPROVE => {
             if crate::orc::asks::is_exact_approval(text) {
                 ChatRoute::Approve
-            } else if AGREEING.contains(&normalized(text).as_str()) {
+            } else if only_agreeing_words(text) {
                 ChatRoute::NotExact
             } else {
                 ChatRoute::Change
@@ -187,10 +222,22 @@ mod tests {
             "approve it",
             "تمام",
             "نعم",
+            "yes, approve",
+            "Approve as described",
+            "I approve these requirements.",
+            "موافق تمام",
         ] {
             assert_eq!(
                 classify_chat(word, policy::APPROVE),
                 ChatRoute::NotExact,
+                "{word}"
+            );
+        }
+        // The explicit word alone approves, also in quotes or written with a plain alef.
+        for word in ["approve", "\"approve\"", "«موافق»", "اوافق", "“Approved.”"] {
+            assert_eq!(
+                classify_chat(word, policy::APPROVE),
+                ChatRoute::Approve,
                 "{word}"
             );
         }

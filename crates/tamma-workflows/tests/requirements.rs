@@ -2609,6 +2609,8 @@ fn a_generic_yes_in_the_requirements_thread_approves_nothing() {
         let wf = open(&h, &model, None, 3);
         let run = document_posted(&wf, &model, &h);
         let thread = thread_of(&wf, &run);
+        // The question round was answered on the way to the approval.
+        let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED").len();
         let r = person_says_on(&wf, &thread, yes);
         assert_eq!(r["requirements"]["route"], "not_exact", "{yes}: {r}");
         let reply = r["reply"].as_str().unwrap();
@@ -2617,7 +2619,11 @@ fn a_generic_yes_in_the_requirements_thread_approves_nothing() {
         assert_eq!(at["status"], "active", "{yes}: {at}");
         assert_eq!(at["stage"], "approve", "{yes}: {at}");
         assert_eq!(at["waiting_for_you"], true, "the card stays: {at}");
-        assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty(), "{yes}");
+        assert_eq!(
+            h.events_of("REQUIREMENTS.RUN.ANSWERED").len(),
+            answered,
+            "{yes}: nothing is answered"
+        );
     }
     for word in ["approve", "I approve", "موافق", "أوافق", "اعتمد"] {
         let h = Harness::new();
@@ -7887,20 +7893,6 @@ fn asked_in_chat(h: &Harness) -> Value {
     serde_json::from_str(&body).unwrap()
 }
 
-/// The sha256 of run `run`'s current requirements document.
-fn document_sha(h: &Harness, run: &str) -> String {
-    use sha2::Digest;
-    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
-    let doc: String = db
-        .query_row(
-            "SELECT document FROM requirements_data WHERE run_id = ?1",
-            [run],
-            |r| r.get(0),
-        )
-        .unwrap();
-    hex::encode(sha2::Sha256::digest(doc.as_bytes()))
-}
-
 /// A held approval, its wake-up and the wait it holds: (work, run, wake message, wait id).
 fn held_approval_wake(
     h: &Harness,
@@ -7985,15 +7977,14 @@ fn a_held_approval_asked_in_chat_takes_the_persons_reply() {
         "Approve the requirements for the invoice export?",
     );
     assert_eq!(get(&wf, &run)["waiting_for_you"], false);
-    // The person always sees what they approve: the engine adds the line and the version.
+    // The person always sees what they approve: the engine adds how to approve and the link
+    // to the requirements as they are now (the approval holds for that version only).
     let asked = asked_in_chat(&h);
-    let sha = document_sha(&h, &run);
     for text in [&asked["text"], &asked["questions"][0]["text"]] {
         let text = text.as_str().unwrap();
         assert!(
             text.starts_with("Approve the requirements for the invoice export?")
                 && text.contains("reply with the single word \"approve\"")
-                && text.contains(&format!("version {}", &sha[..7]))
                 && text.contains(&format!("tamma://workflow/{work}")),
             "{text}"
         );
@@ -8003,6 +7994,83 @@ fn a_held_approval_asked_in_chat_takes_the_persons_reply() {
     assert_eq!(get(&wf, &run)["status"], "completed");
     let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
     assert_eq!(answered[0]["answeredBy"], "person", "{answered:?}");
+}
+
+/// #1109 review (Fable, HIGH 1): Tamma asks about the held approval in chat, the person
+/// replies with a question of their own, the Orchestrator asks them something else (naming no
+/// wait), and the person answers «موافق». That word answers the later question, so passing it
+/// on as the approval is refused: the approval goes to its card.
+#[test]
+fn an_approval_answered_after_a_later_question_in_chat_is_never_taken_from_chat() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, wake, wait) = held_approval_wake(&h, &model, &wf);
+    // 1. The named question.
+    orc_asks_in_wake(
+        &h,
+        &wf,
+        &wake,
+        &work,
+        Some(&wait),
+        "هل توافق على متطلبات تصدير الفواتير؟",
+    );
+    // 2. The person asks something back; 3. the Orchestrator asks about something else.
+    tamma_says(
+        &h,
+        "",
+        vec![ToolCall {
+            tool: "chat.ask".into(),
+            args: json!({"question": "هل تريد التصدير بصيغة CSV أم PDF؟",
+                "options": ["CSV", "PDF"]}),
+        }],
+    );
+    person_says(&wf, "هل يشمل ذلك المرتجعات؟");
+    // 4. The person answers «موافق»; 5. the Orchestrator passes it on as the approval.
+    let result = person_reply_passed_on(&h, &wf, &work, "approve", "موافق");
+    refused_because(&result, "asked another question in chat after this one");
+    assert_eq!(get(&wf, &run)["status"], "active");
+    assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
+}
+
+/// #1109 review (Fable, MEDIUM 3): under a held approval the suggested answers offer the exact
+/// word, never an option that only starts with it ("Approve as described" is no approval when
+/// typed back), in the language of the question.
+#[test]
+fn an_approval_asked_in_chat_offers_the_exact_word_as_its_answer() {
+    for (text, options, expected) in [
+        (
+            "Approve the requirements for the invoice export?",
+            json!([
+                "Approve as described",
+                "Approve",
+                "I want changes (I'll explain)"
+            ]),
+            json!(["approve", "I want changes (I'll explain)"]),
+        ),
+        (
+            "هل توافق على متطلبات تصدير الفواتير؟",
+            json!(["موافق على كل شيء", "أريد تغييرات"]),
+            json!(["موافق", "أريد تغييرات"]),
+        ),
+    ] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        let (work, _, wake, wait) = held_approval_wake(&h, &model, &wf);
+        tamma_says(
+            &h,
+            "",
+            vec![ToolCall {
+                tool: "chat.ask".into(),
+                args: json!({"workflow_id": work, "wait_id": wait,
+                    "questions": [{"id": "q", "text": text, "options": options}]}),
+            }],
+        );
+        wf.orc_wake("proj", &wake).unwrap();
+        let asked = asked_in_chat(&h);
+        assert_eq!(asked["questions"][0]["options"], expected, "{asked}");
+    }
 }
 
 /// Each refusal says why, so the Orchestrator can tell the person what really happened.
@@ -8015,8 +8083,8 @@ fn refused_because(result: &Value, why: &str) {
 }
 
 /// #1109 review (shepherd): the approval line follows the person's language. Under a question
-/// written in Arabic it names the single word «موافق», with the same version and link, and
-/// «موافق» then approves.
+/// written in Arabic it names the single word «موافق», with the same link, and «موافق» then
+/// approves.
 #[test]
 fn an_approval_asked_in_arabic_tells_the_person_to_reply_with_the_arabic_word() {
     let h = Harness::new();
@@ -8031,11 +8099,9 @@ fn an_approval_asked_in_arabic_tells_the_person_to_reply_with_the_arabic_word() 
         Some(&wait),
         "هل توافق على متطلبات تصدير الفواتير؟",
     );
-    let sha = document_sha(&h, &run);
     let text = asked_in_chat(&h)["text"].as_str().unwrap().to_owned();
     assert!(
         text.contains("«موافق»")
-            && text.contains(&sha[..7])
             && text.contains(&format!("tamma://workflow/{work}"))
             && !text.contains("\"approve\""),
         "{text}"
@@ -8045,8 +8111,10 @@ fn an_approval_asked_in_arabic_tells_the_person_to_reply_with_the_arabic_word() 
     assert_eq!(get(&wf, &run)["status"], "completed");
 }
 
-/// The shown record is the named wait's and its document's: a question about something else, a
-/// reply written before the question, or a document changed after it never approves.
+/// Only a question that names the wait shows it, and only for its document: a reply to a
+/// question about something else, a reply written before the question, or a reply after the
+/// document changed never approves. (A reply after a later question is
+/// [`an_approval_answered_after_a_later_question_in_chat_is_never_taken_from_chat`].)
 #[test]
 fn a_chat_reply_approves_only_the_wait_and_document_it_was_asked_about() {
     // A question about something else: "approve" answers it, not the held approval.
@@ -8311,8 +8379,9 @@ enum RoundBy {
 
 /// The s1 roombook run up to the open-points card: the person answers the round (`answer` for
 /// each question id, or `None` to skip it), the writer restates r1q5 and r1q2 as open points
-/// (in the stored prompt's shape, which 0.1.70 reads by `description`), and the person approves
-/// on the card. Returns the open-points card, `Null` when none opened.
+/// (in the write step's `{point, restates, description}` output shape, which 0.1.70 reads by
+/// `description`), and the person approves on the card. Returns the open-points card, `Null`
+/// when none opened.
 fn roombook_open_points_after_card_approval(
     answer: impl Fn(&str) -> Option<&'static str>,
 ) -> Value {
@@ -8321,6 +8390,21 @@ fn roombook_open_points_after_card_approval(
 
 /// [`roombook_open_points_after_card_approval`], with the round answered `by`.
 fn roombook_open_points(by: RoundBy, answer: impl Fn(&str) -> Option<&'static str>) -> Value {
+    roombook_open_points_written(by, answer, false)
+}
+
+/// The r1q5 and r1q2 questions of the roombook round, word for word.
+const ROOMBOOK_R1Q5: &str =
+    "What should happen to a moved meeting when the series is moved or edited later?";
+const ROOMBOOK_R1Q2: &str = "Which bookings that cross midnight should London allow?";
+
+/// [`roombook_open_points`]; with `echo` the writer gives the open points as the questions'
+/// own text, as plain strings without `restates`.
+fn roombook_open_points_written(
+    by: RoundBy,
+    answer: impl Fn(&str) -> Option<&'static str>,
+    echo: bool,
+) -> Value {
     let h = Harness::new();
     let model = Model::new();
     let wf = Arc::new(open(&h, &model, None, 3));
@@ -8340,15 +8424,27 @@ fn roombook_open_points(by: RoundBy, answer: impl Fn(&str) -> Option<&'static st
         "ask",
         json!({"phase": "questions", "questions": [
             {"text": "When someone moves one meeting in a series, which meetings should move?", "options": ["Only this one", "Let the user pick"]},
-            {"text": "Which bookings that cross midnight should London allow?", "options": ["Only ones ending at midnight", "Any that cross into the next day"]},
+            {"text": ROOMBOOK_R1Q2, "options": ["Only ones ending at midnight", "Any that cross into the next day"]},
             {"text": "If a move crosses a clock change, how should the meeting's length be measured?", "options": ["Same real elapsed time"]},
             {"text": "How should the room feed show a moved meeting?", "options": ["Same UID, higher SEQUENCE"]},
-            {"text": "What should happen to a moved meeting when the series is moved or edited later?", "options": ["It keeps its moved time", "It follows the series again"]},
+            {"text": ROOMBOOK_R1Q5, "options": ["It keeps its moved time", "It follows the series again"]},
         ]}),
     );
     let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
-    let moved = "When a later 'this and following' move covers an occurrence that was moved on its own earlier, does that occurrence shift by the same amount from its moved time, or stay where it is?";
-    let london = "Is the London room open all 24 hours, so that any booking that crosses midnight is within opening hours?";
+    let (moved, london) = if echo {
+        (ROOMBOOK_R1Q5, ROOMBOOK_R1Q2)
+    } else {
+        ("When a later 'this and following' move covers an occurrence that was moved on its own earlier, does that occurrence shift by the same amount from its moved time, or stay where it is?",
+         "Is the London room open all 24 hours, so that any booking that crosses midnight is within opening hours?")
+    };
+    let open_points = if echo {
+        json!([moved, london])
+    } else {
+        json!([
+            {"point": moved, "restates": "r1q5", "description": moved},
+            {"description": london, "restates": "r1q2"}
+        ])
+    };
     model.push(
         "write",
         json!({
@@ -8357,10 +8453,7 @@ fn roombook_open_points(by: RoundBy, answer: impl Fn(&str) -> Option<&'static st
             "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A booking or a series can be moved.", "asks": asks}],
             "outOfScope": [],
             "assumptions": [],
-            "openPoints": [
-                {"point": moved, "restates": "r1q5", "description": moved},
-                {"description": london, "restates": "r1q2"}
-            ]
+            "openPoints": open_points
         }),
     );
     let (work, run) = start(
@@ -8508,11 +8601,40 @@ fn linked_open_points_stay_open_after_answers_that_are_not_the_persons_own() {
 }
 
 /// #1109 review: when the Orchestrator passes the person's chat reply on, the per-question
-/// answers are its own reading of that reply, never the person's words: the round is recorded
-/// as relayed, with the person's message as its note, and the card asks the linked points.
+/// answers are its own reading of that reply, never the person's words: the person's message is
+/// recorded whole as their round, the Orchestrator's reading as its own, and the card asks the
+/// linked points.
 #[test]
 fn a_chat_reply_passed_on_settles_no_linked_open_point() {
     asks_both_linked_points(&roombook_open_points(RoundBy::Relayed, |_| {
         Some(LEFT_TO_TAMMA)
     }));
+}
+
+/// #1109 review (Fable, MEDIUM 4): an open point written as a question's own text, with no
+/// `restates`, is settled by text only by the person's own answer to that question on the card.
+/// The Orchestrator's answers, a note for the whole round, or its reading of a chat reply settle
+/// nothing: the card asks both points.
+#[test]
+fn an_open_point_that_repeats_a_question_is_settled_only_by_the_persons_own_answer() {
+    let left = |_: &str| Some(LEFT_TO_TAMMA);
+    assert_eq!(
+        roombook_open_points_written(RoundBy::Card, left, true),
+        Value::Null
+    );
+    for by in [RoundBy::Orchestrator, RoundBy::WholeRound, RoundBy::Relayed] {
+        let card = roombook_open_points_written(by, left, true);
+        let questions: Vec<&str> = card["subject"]["questions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("an open-points card: {card}"))
+            .iter()
+            .map(|q| q["question"].as_str().unwrap())
+            .collect();
+        assert_eq!(questions.len(), 2, "{card}");
+        assert!(
+            questions.iter().any(|q| q.starts_with(ROOMBOOK_R1Q5))
+                && questions.iter().any(|q| q.starts_with(ROOMBOOK_R1Q2)),
+            "{questions:?}"
+        );
+    }
 }
