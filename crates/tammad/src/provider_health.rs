@@ -397,8 +397,9 @@ impl Tracker {
     /// While the chat's last move for that ranking stands, the same move in the same window
     /// (its reset time) is not news, and a move anywhere else, or in a new window, is (A → B → A
     /// tells the return; a block that outlives its reset time keeps that reset time, so it is
-    /// told once). A reset time that only drifted between reads, within [`DEBOUNCE_MS`] of the
-    /// last post, is the same window. Once its moves ended (the ranking ran its first choice, or the account was
+    /// told once). A new reset time is a new window once the told one has passed; before that
+    /// it only drifted between reads (or the block outlived it), and is news only past
+    /// [`DEBOUNCE_MS`] after the last post. Once its moves ended (the ranking ran its first choice, or the account was
     /// back), the same move posted within [`DEBOUNCE_MS`] is not news again: a ranking whose
     /// work keeps leaving and coming back (long and short tasks taking turns) says it once.
     fn quiet_move(&mut self, key: &str, chain: &str, notice: &ProviderNotice, now: i64) -> bool {
@@ -409,6 +410,10 @@ impl Tracker {
             }
             if m.until == move_until(notice) {
                 return true;
+            }
+            // The window it moved off has reset: this is a new one.
+            if m.until.is_some_and(|until| until <= now) {
+                return false;
             }
             let drifted = !self.fresh(key, &state, now);
             if drifted {
@@ -2461,11 +2466,11 @@ mod tests {
         // The hub keeps a block until a read or a trial shows it lifted, past its reset time
         // too: the same window is never told again, however late.
         assert_eq!(out(&mut t, 1_000, 5_000), None);
-        // Next window (a new reset time): Sonnet ran out again, and that is news once.
-        let later = DEBOUNCE_MS + 5_000;
-        assert!(out(&mut t, 2_000, later).is_some());
-        assert_eq!(out(&mut t, 2_000, later + 1), None);
-        assert_eq!(out(&mut t, 2_000, later + 4_000), None);
+        // Next window (a new reset time, the told one passed): Sonnet ran out again, and that
+        // is news once, however soon.
+        assert!(out(&mut t, 2_000, 5_001).is_some());
+        assert_eq!(out(&mut t, 2_000, 5_002), None);
+        assert_eq!(out(&mut t, 2_000, 9_000), None);
     }
 
     #[test]
@@ -2490,8 +2495,14 @@ mod tests {
         for (drift, now) in [(1_000, 60_000), (-2_000, 120_000), (3_000, 180_000)] {
             assert_eq!(out(&mut t, resets + drift, now), None, "drift {drift}");
         }
-        // Past the debounce, a reset time that moved is a new window.
-        assert!(out(&mut t, resets + HOUR, DEBOUNCE_MS + 1).is_some());
+        // Before the told reset time, even a reset an hour later is not a new window yet...
+        assert_eq!(out(&mut t, resets + HOUR, 240_000), None);
+        // ...until the debounce passed.
+        assert!(out(&mut t, resets + 2 * HOUR, DEBOUNCE_MS + 1).is_some());
+        // Once the told reset time passed, a new one is a new window at once.
+        let told = resets + 2 * HOUR;
+        assert!(out(&mut t, told + 5 * HOUR, told + 1).is_some());
+        assert_eq!(out(&mut t, told + 5 * HOUR - 3_000, told + 60_000), None);
     }
 
     #[test]
@@ -2844,9 +2855,10 @@ mod tests {
         r.wf.note_user_chat("shop").unwrap();
         let claude = r.hub.account_health("claude").unwrap();
         let mut t = Tracker::default();
-        let first = r.now() + HOUR;
+        // The first window resets between the second and third passes.
+        let first = r.now() + 90_000;
         let second = r.now() + 8 * HOUR;
-        // Each routing pass says it again; only a new window is news.
+        // Each routing pass says it again; only a new window is news, however soon.
         for resets in [first, first, second, second] {
             let planned = t.model_out(
                 &claude,

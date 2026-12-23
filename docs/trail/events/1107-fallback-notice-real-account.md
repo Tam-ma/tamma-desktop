@@ -44,7 +44,7 @@ In benchmark run s1 (orch-claude-opus), the chat said "kimi-code needs sign-in; 
 - Every durable write records an event in the same function (`tamma-store` act_sites test). Ending a ranking's moves writes a meta row, so it records `PROVIDER_HEALTH.MOVES.ENDED`, with the chain and the message seq it ends at.
 
 - A test that passes with the code under test deleted proves nothing: the first switch-back test passed without the switch-back's first-choice signal, because the account's "back" already ended the move. Each path that ends a move needs a case where only that path can end it.
-- A reset time can drift between usage reads. A move whose only change is its reset time, within the debounce of its last post, is the same window.
+- A reset time can drift between usage reads. A move whose only change is its reset time is a new window once the told reset time has passed, and is told at once. Before that it is drift, told only past the debounce. No tolerance constant is needed.
 - When the store can't keep that a ranking's moves ended, the tracker keeps them too, so memory and store agree. The next first choice tries again.
 - The English fallback names roles as the Desktop does ("interface designer"), never the wire id.
 
