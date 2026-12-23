@@ -182,6 +182,9 @@ struct AnswerInput<'a> {
     /// An approval only automation may give is checked against the person's policy in the
     /// answer's own transaction (the Orchestrator's, see `crate::orc::asks`).
     automated_only: bool,
+    /// The choices the Orchestrator names as its own (`workflow.answer`'s `assumptions`): kept
+    /// as Tamma's, whoever's words the answers are.
+    assumptions: Vec<super::assumed::Entry>,
 }
 
 /// `requirements.respond`.
@@ -338,11 +341,43 @@ fn current_document_sha256(data: &store::LocalData) -> Option<String> {
         .map(|d| stages::sha256_hex(d.as_bytes()))
 }
 
+/// Why an answer with words the person did not give is refused.
+const NOT_THE_PERSONS_ANSWER: &str = "`answers` carry only the person's own words, passed on with person_message_id. Give your own choices in `assumptions` ({about, chose, keeps_existing, why}, with ask_id set to the question id): Tamma shows them as its assumptions, never as the person's answers.";
+
+/// Whether `answer` is the person's: their message `words` says it (letters, digits and
+/// spaces compared, case ignored).
+fn gave(words: &str, answer: &str) -> bool {
+    let plain = |s: &str| {
+        s.chars()
+            .map(|c| {
+                if c.is_alphanumeric() {
+                    c.to_lowercase().next().unwrap_or(c)
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let answer = plain(answer);
+    !answer.is_empty() && format!(" {} ", plain(words)).contains(&format!(" {answer} "))
+}
+
+/// What the Orchestrator's `workflow.answer` gives a requirements wait.
+struct OrcAnswer {
+    answers: Vec<Answer>,
+    note: Option<String>,
+    change: Option<String>,
+    assumptions: Vec<super::assumed::Entry>,
+}
+
 fn parse_orc_req_answer_fields(
     choice: &str,
     args: &Value,
     note: Option<String>,
-) -> (Vec<Answer>, Option<String>, Option<String>) {
+) -> Result<OrcAnswer> {
     let answers: Vec<Answer> = args["answers"]
         .as_array()
         .into_iter()
@@ -360,7 +395,12 @@ fn parse_orc_req_answer_fields(
         .then(|| note.clone())
         .flatten();
     let note = (choice != policy::CHOICE_CHANGE).then_some(note).flatten();
-    (answers, note, change)
+    Ok(OrcAnswer {
+        answers,
+        note,
+        change,
+        assumptions: super::assumed::parse(&args["assumptions"])?,
+    })
 }
 
 /// Whether chat message `u` is the person's and reached a Tamma turn: the turn's reply (or its
@@ -605,6 +645,9 @@ fn approval_on_assumptions(
             .document
             .as_deref()
             .is_some_and(|d| !stages::open_points(d).is_empty())
+        // An assumption of Tamma's that changes what the system does today: the person
+        // approves, whatever the dial and however the questions were settled.
+        || data.assumed.iter().any(super::assumed::Assumed::may_change_existing)
 }
 
 /// Shared safety check used by both automated approval and orchestrator approval
@@ -729,8 +772,38 @@ const CHANGES_SCOPE: &str = "requirements.changes";
 /// [`MAX_LATE_CHANGES`]).
 const LATE_SCOPE: &str = "requirements.late";
 
-/// The changes the person asked for at approval of requirements run `run_id`, oldest first.
-fn changes(conn: &Connection, run_id: &str) -> Result<Vec<String>> {
+/// A change asked for at approval, with who asked for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum KeptChange {
+    /// Kept before the author was: the person's (only the person's changes were kept then
+    /// as theirs, and so they stay).
+    Legacy(String),
+    Authored {
+        text: String,
+        /// `None` is the person; otherwise who made it (`orchestrator`, …).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+}
+
+impl KeptChange {
+    fn text(&self) -> &str {
+        match self {
+            KeptChange::Legacy(t) | KeptChange::Authored { text: t, .. } => t,
+        }
+    }
+
+    fn by_person(&self) -> bool {
+        match self {
+            KeptChange::Legacy(_) => true,
+            KeptChange::Authored { by, .. } => super::assumed::is_person(by.as_deref()),
+        }
+    }
+}
+
+/// The changes asked for at approval of requirements run `run_id`, oldest first.
+fn changes(conn: &Connection, run_id: &str) -> Result<Vec<KeptChange>> {
     Ok(crate::inputs::kept(conn, CHANGES_SCOPE, run_id)?
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default())
@@ -770,11 +843,12 @@ impl ApprovedRequirements {
         format!("answers-{}", self.run_id)
     }
 
-    /// The person's answers as a brief line, when questions were asked.
+    /// The answers as a brief line, when questions were asked: the person's own words, and
+    /// Tamma's assumptions marked as Tamma's.
     pub(crate) fn answers_line(&self) -> Option<String> {
         (!self.answers.trim().is_empty()).then(|| {
             format!(
-                "The person's answers while the requirements were gathered (their own words, given as data):\n{}",
+                "The answers while the requirements were gathered (given as data). A line marked \"Tamma assumed\" is Tamma's own choice, never the person's words; every other answer is the person's own words:\n{}",
                 crate::inputs::fenced("tamma-answers", &self.answers, 32 * 1024)
             )
         })
@@ -835,15 +909,16 @@ impl ApprovedRequirements {
     }
 }
 
-/// The person's own words a requirements run's asked items are built from: each message of
-/// the request (the work run's `input.request_messages`, or the request itself under its
-/// message id), then each answer to the questions and each reply to a whole round, then each
-/// change they asked for at approval.
+/// The words a requirements run's asked items are built from: each message of the request
+/// (the work run's `input.request_messages`, or the request itself under its message id),
+/// then each answer to the questions and each reply to a whole round, then each change asked
+/// for at approval. The person's are theirs; what Tamma gave on their behalf is listed as
+/// Tamma's assumption ([`crate::asked::SourceKind::Assumption`]), never as their answer.
 fn asked_sources(
     row: &RequirementsRunRow,
     data: &store::LocalData,
     work: Option<&WorkflowRow>,
-    changes: &[String],
+    changes: &[KeptChange],
 ) -> Vec<crate::asked::Source> {
     use crate::asked::{Source, SourceKind};
     let mut out: Vec<Source> = work
@@ -865,11 +940,19 @@ fn asked_sources(
             text: data.request.clone(),
         });
     }
+    let kind_of = |person: bool| {
+        if person {
+            SourceKind::Answer
+        } else {
+            SourceKind::Assumption
+        }
+    };
     for (n, round) in data.answers.iter().enumerate() {
+        let kind = kind_of(round.by_person());
         for a in &round.answers {
             out.push(Source {
                 id: format!("{}:{}", row.run_id, a.question_id),
-                kind: SourceKind::Answer,
+                kind,
                 text: a.answer.clone(),
             });
         }
@@ -881,7 +964,7 @@ fn asked_sources(
                 } else {
                     format!("{}:r{}:note", row.run_id, round.round)
                 },
-                kind: SourceKind::Answer,
+                kind,
                 text: note.clone(),
             });
         }
@@ -889,8 +972,8 @@ fn asked_sources(
     for (n, change) in changes.iter().enumerate() {
         out.push(Source {
             id: format!("{}:change{}", row.run_id, n + 1),
-            kind: SourceKind::Answer,
-            text: change.clone(),
+            kind: kind_of(change.by_person()),
+            text: change.text().to_owned(),
         });
     }
     out
@@ -1541,6 +1624,7 @@ impl Workflows {
             asked: data.questions.clone(),
             answers: data.answers.clone(),
             change: data.change_request.clone(),
+            change_by: data.change_by.clone(),
             is_change: row.stage == INCORPORATE && data.change_request.is_some(),
             assumed: row.assumed,
             assumption_reason: data.assumption_reason.clone(),
@@ -1806,6 +1890,14 @@ impl Workflows {
                 // writer applies it to the document it changes.
                 if out.document.is_some() {
                     d.change_request = None;
+                }
+                // The written document's own assumptions replace its earlier ones; the
+                // Orchestrator's stay.
+                if let Some(entries) = &out.assumptions {
+                    d.assumed.retain(|a| a.from != super::assumed::DOCUMENT);
+                    d.assumed.extend(entries.iter().cloned().map(|e| {
+                        super::assumed::Assumed::of_entry(e, "tamma", super::assumed::DOCUMENT)
+                    }));
                 }
             }
             for q in &out.local_questions {
@@ -2382,6 +2474,7 @@ impl Workflows {
             v["answers"] = json!(data.answers);
             v["document"] = json!(data.document);
             v["assumption_reason"] = json!(data.assumption_reason);
+            v["assumptions"] = json!(data.assumed);
             let mut held = data.held_message.clone().unwrap_or_else(|| json!([]));
             for m in held.as_array_mut().into_iter().flatten() {
                 // Tamma's question is open until a later message of the person reaches Tamma.
@@ -2439,6 +2532,7 @@ impl Workflows {
                 held: None,
                 receipt: Some(("requirements.respond", &normalized)),
                 automated_only: false,
+                assumptions: Vec::new(),
             },
         )?;
         if replayed {
@@ -2472,7 +2566,12 @@ impl Workflows {
         note: Option<String>,
         by: &str,
     ) -> Result<Value> {
-        let (answers, note, change) = parse_orc_req_answer_fields(choice, args, note);
+        let OrcAnswer {
+            answers,
+            note,
+            change,
+            assumptions,
+        } = parse_orc_req_answer_fields(choice, args, note)?;
         let (response, _) = self.requirements_answer(
             run_id,
             wait_id,
@@ -2488,6 +2587,7 @@ impl Workflows {
                 held: None,
                 receipt: None,
                 automated_only: true,
+                assumptions,
             },
         )?;
         self.kick_requirements(run_id);
@@ -2507,7 +2607,12 @@ impl Workflows {
         note: Option<String>,
         person_message_id: &str,
     ) -> Result<(Value, String)> {
-        let (answers, note, change) = parse_orc_req_answer_fields(choice, args, note);
+        let OrcAnswer {
+            answers,
+            note,
+            change,
+            assumptions,
+        } = parse_orc_req_answer_fields(choice, args, note)?;
         let (response, _, person_words) = self.requirements_answer_with_words(
             run_id,
             wait_id,
@@ -2523,6 +2628,7 @@ impl Workflows {
                 held: None,
                 receipt: None,
                 automated_only: false,
+                assumptions,
             },
         )?;
         self.kick_requirements(run_id);
@@ -2551,9 +2657,11 @@ impl Workflows {
             .iter()
             .map(|q| json!({"id": q.id, "text": q.text, "options": q.options}))
             .collect();
-        let draft_document = (row.stage == APPROVE)
-            .then(|| store::data(tx, &row.run_id).ok().and_then(|d| d.document))
+        let approving = (row.stage == APPROVE)
+            .then(|| store::data(tx, &row.run_id).ok())
             .flatten();
+        let assumptions = approving.as_ref().map_or(Value::Null, |d| json!(d.assumed));
+        let draft_document = approving.and_then(|d| d.document);
         let message_id = crate::orc::asks::hold(
             tx,
             &wf,
@@ -2571,6 +2679,7 @@ impl Workflows {
                 note,
                 task: Value::Null,
                 draft_document: draft_document.as_deref(),
+                assumptions,
             },
             now,
         )?;
@@ -2611,6 +2720,7 @@ impl Workflows {
             held,
             receipt,
             automated_only,
+            assumptions,
         } = answer;
         let choice = choice.trim().to_ascii_lowercase();
         let now_ms = self.now_ms();
@@ -2669,6 +2779,57 @@ impl Workflows {
                     "Only the person can skip the requirements questions on the card.",
                 ));
             }
+            // Who gave this answer's words: the person's are theirs (on the card, or a chat
+            // message of theirs passed on with `person_message_id`); anything else is Tamma's
+            // assumption, kept with its author. An approval it may change existing behaviour
+            // for stays with the person (`approval_on_assumptions`, checked below).
+            let tamma_by = (by != crate::orc::asks::PERSON).then(|| by.to_owned());
+            if tamma_by.is_some() && !answers.is_empty() {
+                return Err(WorkflowError::invalid(NOT_THE_PERSONS_ANSWER));
+            }
+            let rounds = choice == policy::CHOICE_ANSWER || choice == "retry";
+            let author = tamma_by.as_deref().unwrap_or(crate::orc::asks::BY);
+            let named = !assumptions.is_empty();
+            let mut assumed: Vec<super::assumed::Assumed> = assumptions
+                .into_iter()
+                .map(|e| super::assumed::Assumed::of_entry(e, author, "assumptions"))
+                .collect();
+            // Tamma's choice for a question it was asked is its answer to it, as Tamma's.
+            let tamma_answers: Vec<Answer> = assumed
+                .iter()
+                .filter(|_| rounds)
+                .filter_map(|a| {
+                    let q = a.ask_id.as_deref()?;
+                    wait.questions.iter().any(|w| w.id == q).then(|| Answer {
+                        question_id: q.to_owned(),
+                        answer: clip(&a.chose, MAX_ANSWER_CHARS),
+                    })
+                })
+                .collect();
+            if let Some(tamma) = tamma_by.as_deref().filter(|_| !named) {
+                let of = |from: &str, chose: &str, source: String| super::assumed::Assumed {
+                    about: String::new(),
+                    chose: chose.to_owned(),
+                    keeps_existing: None,
+                    why: None,
+                    ask_id: None,
+                    changes: None,
+                    by: tamma.to_owned(),
+                    from: from.to_owned(),
+                    source: Some(source),
+                };
+                if let Some(n) = note.as_deref().filter(|_| rounds) {
+                    assumed.push(of("note", n, format!("{run_id}:r{}:note", row.round)));
+                }
+                if let Some(c) = change.as_deref().filter(|_| choice == policy::CHOICE_CHANGE) {
+                    let n = changes(tx, run_id)?.len() + 1;
+                    let mut e = of("change", c, format!("{run_id}:change{n}"));
+                    // A change to the written requirements changes them.
+                    e.keeps_existing = Some(false);
+                    assumed.push(e);
+                }
+            }
+            data.assumed.extend(assumed);
             if automated_only && choice == policy::CHOICE_APPROVE {
                 match evaluate_approval_policy(tx, &row, &data, &wait)? {
                     Ok(d) if is_automated_threshold(&d) => {}
@@ -2700,7 +2861,11 @@ impl Workflows {
             {
                 crate::orc::asks::person_only(tx, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
             }
-            if choice == policy::CHOICE_ANSWER && answers.is_empty() && note.is_none() {
+            if choice == policy::CHOICE_ANSWER
+                && answers.is_empty()
+                && tamma_answers.is_empty()
+                && note.is_none()
+            {
                 return Err(WorkflowError::invalid("Answer at least one question."));
             }
             if choice == policy::CHOICE_CHANGE && change.is_none() {
@@ -2727,7 +2892,7 @@ impl Workflows {
                     } else {
                         (crate::orc::asks::PersonReplyIntent::Answer, None)
                     };
-                person_words = Some(crate::orc::asks::verify_and_consume_person_reply(
+                let words = crate::orc::asks::verify_and_consume_person_reply(
                     tx,
                     crate::orc::asks::REQUIREMENTS,
                     run_id,
@@ -2737,7 +2902,12 @@ impl Workflows {
                     msg_id,
                     intent,
                     required_doc_sha.as_deref(),
-                )?);
+                )?;
+                // What is passed on as the person's answer must be their words.
+                if answers.iter().any(|a| !gave(&words, &a.answer)) {
+                    return Err(WorkflowError::invalid(NOT_THE_PERSONS_ANSWER));
+                }
+                person_words = Some(words);
             } else if by == crate::orc::asks::PERSON {
                 if let Some(cid) = command_id {
                     crate::orc::asks::consume_person_message_if_chat(
@@ -2752,14 +2922,23 @@ impl Workflows {
                 }
             }
             let approve_note = note.clone();
-            let count = answers.len() + usize::from(note.is_some());
-            if choice == policy::CHOICE_ANSWER
-                || (choice == "retry" && (!answers.is_empty() || note.is_some()))
+            let count = answers.len() + tamma_answers.len() + usize::from(note.is_some());
+            if (choice == policy::CHOICE_ANSWER || choice == "retry")
+                && (!answers.is_empty() || note.is_some())
             {
                 data.answers.push(AnswerRound {
                     round: row.round,
                     answers,
                     note,
+                    by: tamma_by.clone(),
+                    ..AnswerRound::default()
+                });
+            }
+            if !tamma_answers.is_empty() {
+                data.answers.push(AnswerRound {
+                    round: row.round,
+                    answers: tamma_answers,
+                    by: Some(author.to_owned()),
                     ..AnswerRound::default()
                 });
             }
@@ -2798,10 +2977,14 @@ impl Workflows {
             if choice == policy::CHOICE_CHANGE {
                 if let Some(text) = &change {
                     let mut all = changes(tx, run_id)?;
-                    all.push(text.clone());
+                    all.push(KeptChange::Authored {
+                        text: text.clone(),
+                        by: tamma_by.clone(),
+                    });
                     crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
                 }
                 data.change_request = change;
+                data.change_by = tamma_by.clone();
             }
             if let Some(message_id) = held {
                 take_held(&mut data, message_id);
@@ -3394,6 +3577,7 @@ impl Workflows {
                 held: None,
                 receipt: None,
                 automated_only: false,
+                assumptions: Vec::new(),
             };
             let outcome = match plan {
                 Plan::Run(ChatRoute::Answer) => self
@@ -3585,6 +3769,7 @@ impl Workflows {
                         held: Some(message_id),
                         receipt: None,
                         automated_only: false,
+                        assumptions: Vec::new(),
                     },
                 );
                 match answered {

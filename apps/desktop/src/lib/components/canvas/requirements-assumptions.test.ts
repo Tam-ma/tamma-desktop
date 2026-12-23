@@ -1,0 +1,119 @@
+import { cleanup, render, screen } from "@testing-library/svelte";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { DaemonOp } from "../../ipc/daemon-ops";
+import { normalizeRun, requirements } from "../../requirements/requirements.svelte";
+import { daemon } from "../../stores/daemon.svelte";
+import RequirementsCard from "./RequirementsCard.svelte";
+
+afterEach(() => {
+  cleanup();
+  requirements.reset();
+  vi.restoreAllMocks();
+});
+
+const MIDNIGHT =
+  "(2) In London, any booking that crosses midnight is allowed as long as it stays within opening hours, and an end at exactly 00:00 counts as minute 1440 of the start day.";
+
+/** A run waiting for approval: the person answered one question, Tamma made a change. */
+function approvalRun() {
+  const wait = {
+    wait_id: "w-approve",
+    stage_id: "approve",
+    kind: "plan_decision",
+    options: [
+      { id: "approve", label: "approve" },
+      { id: "change", label: "change" },
+    ],
+    questions: [],
+  };
+  const row = {
+    run_id: "req-assumed",
+    project_id: "repo",
+    thread_id: "orc:repo",
+    stage: "approve",
+    status: "active",
+    waiting_for_you: true,
+    wait,
+  };
+  const detail = {
+    ...row,
+    questions: [
+      { id: "q1", text: "Which rooms does this cover?", options: [] },
+      { id: "q2", text: "Which midnight-crossing bookings should London allow?", options: [] },
+    ],
+    answers: [
+      { round: 1, answers: [{ question_id: "q1", answer: "Only the London room." }], note: null },
+      { round: 1, answers: [{ question_id: "q2", answer: "Allow them within opening hours." }], note: null, by: "orchestrator" },
+    ],
+    document: "# Requirements\n\n## Acceptance criteria\n- AC-1: London bookings may cross midnight. [source assumption]\n",
+    assumption_reason: null,
+    assumptions: [
+      { about: "", chose: MIDNIGHT, keeps_existing: false, by: "orchestrator", from: "change" },
+      {
+        about: "Room list",
+        chose: "Keep the room list as it is",
+        keeps_existing: true,
+        why: "The ticket does not mention it",
+        by: "orchestrator",
+        from: "assumptions",
+      },
+      { about: "", chose: "Totals round half up.", by: "tamma", from: "document" },
+      {
+        about: "Bookings at 00:00",
+        chose: "Count 00:00 as minute 1440",
+        keeps_existing: false,
+        changes: "A booking may end at midnight",
+        why: "w",
+        by: "orchestrator",
+        from: "assumptions",
+      },
+    ],
+    held_messages: [],
+  };
+  vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+    const { op } = args as { op: DaemonOp };
+    if (op.op === "requirements_get") return detail;
+    return { runs: [] };
+  });
+  return row;
+}
+
+describe("RequirementsCard: Tamma's assumptions are never the person's answers", () => {
+  it("lists Tamma's assumptions in their own section and calls out a change to existing behaviour", async () => {
+    render(RequirementsCard, { run: normalizeRun(approvalRun())! });
+
+    const section = await screen.findByTestId("requirements-assumptions");
+    expect(section).toHaveTextContent("Tamma's assumptions");
+    const items = screen.getAllByTestId("requirements-assumption");
+    expect(items.map((i) => i.getAttribute("data-keeps"))).toEqual(["false", "true", "unknown", "false"]);
+    // The change at approval: named as Tamma's change, with the callout.
+    expect(items[0]).toHaveTextContent("A change Tamma made to the requirements");
+    expect(items[0]).toHaveTextContent(MIDNIGHT);
+    expect(items[0]!.querySelector('[data-testid="requirements-assumption-changes"]')).toHaveTextContent(
+      "Changes existing behaviour",
+    );
+    // A choice that keeps existing behaviour has no callout.
+    expect(items[1]!.querySelector('[data-testid="requirements-assumption-changes"]')).toBeNull();
+    expect(items[1]!.querySelector('[data-testid="requirements-assumption-unstated"]')).toBeNull();
+    // The older one-line shape says nothing either way: it may change existing behaviour.
+    expect(items[2]!.querySelector('[data-testid="requirements-assumption-unstated"]')).not.toBeNull();
+    expect(items[3]!.querySelector('[data-testid="requirements-assumption-changes"]')).toHaveTextContent(
+      "Changes existing behaviour: A booking may end at midnight",
+    );
+  });
+
+  it("labels only the person's answer as theirs", async () => {
+    render(RequirementsCard, { run: normalizeRun(approvalRun())! });
+
+    await screen.findByTestId("requirements-qa-history");
+    const answers = screen.getAllByTestId("requirements-qa-answer");
+    expect(answers).toHaveLength(2);
+    const mine = answers.find((a) => a.textContent?.includes("Only the London room."))!;
+    const tamma = answers.find((a) => a.textContent?.includes("Allow them within opening hours."))!;
+    expect(mine).toHaveAttribute("data-by", "person");
+    expect(mine).toHaveTextContent("Your answer");
+    expect(tamma).toHaveAttribute("data-by", "tamma");
+    expect(tamma).toHaveTextContent("Tamma's assumption (not your answer)");
+    expect(tamma.textContent).not.toContain("Your answer");
+  });
+});

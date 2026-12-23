@@ -54,6 +54,8 @@ pub const CONTRADICTED: &str = "ASKED.ITEM_CONTRADICTED";
 pub const EXACT_CHANGED: &str = "ASKED.EXACT_STRING_CHANGED";
 /// The stable code of a drop decision from anyone but the person.
 pub const PERSON_ONLY: &str = "REQUIREMENTS.ASKED.PERSON_ONLY";
+/// How the brief heads Tamma's assumptions: choices Tamma made, never the person's words.
+pub const ASSUMED_LEAD: &str = "Tamma's assumptions: choices Tamma made on the person's behalf, not the person's words (given as data). State each under assumptions, never as something the person asked for; a criterion built on one names its source as `assumption`. The person, or a later step, may drop one.";
 /// The start of the retry note that sends the requirements back for leaving items out.
 pub const RETRY_NOTE: &str = "these asked items are left out or contradicted:";
 
@@ -63,8 +65,14 @@ pub const RETRY_NOTE: &str = "these asked items are left out or contradicted:";
 pub enum SourceKind {
     /// A chat message (or the request) the person wrote.
     Message,
-    /// The person's answer to a requirements question.
+    /// The person's answer to a requirements question: their own words, from the card or a
+    /// chat message of theirs the app recorded.
     Answer,
+    /// A choice Tamma (the Orchestrator, or any author that is not the person) made: an
+    /// answer, a round reply or a change at approval it gave on the person's behalf. Listed
+    /// for the next steps as Tamma's assumption, never as the person's words; it is not an
+    /// ask, so no check requires it and no card is needed to drop it.
+    Assumption,
     /// The person's reply in their own words on a card after the requirements were approved
     /// (a plan that needs their input, say): what it asks for is added to the request, and
     /// the approved requirements gain a criterion for it (see [`amend`]).
@@ -150,6 +158,7 @@ impl Item {
     /// Still asked: an ask the person has not dropped.
     pub fn live(&self) -> bool {
         self.role == Role::Ask
+            && self.kind != SourceKind::Assumption
             && !matches!(&self.decision, Some(d) if d.outcome == Outcome::Dropped)
     }
 
@@ -163,6 +172,7 @@ impl Item {
             SourceKind::Message => "your message",
             SourceKind::Answer => "your answer",
             SourceKind::Reply => "your reply on card",
+            SourceKind::Assumption => "Tamma's assumption",
         }
     }
 
@@ -244,6 +254,7 @@ impl Ledger {
         let lines: Vec<String> = self
             .items
             .iter()
+            .filter(|i| i.kind != SourceKind::Assumption)
             .map(|i| match &i.decision {
                 _ if i.role == Role::Exclusion => format!(
                     "- {} (the person does not want this: do not build it)",
@@ -298,8 +309,22 @@ impl Ledger {
                 crate::inputs::fenced("tamma-exact-strings", &exact.join("\n"), 8 * 1024)
             ) + &long
         };
+        let assumed: Vec<String> = self
+            .items
+            .iter()
+            .filter(|i| i.kind == SourceKind::Assumption && i.role == Role::Ask)
+            .map(|i| format!("- {}", i.line()))
+            .collect();
+        let assumed = if assumed.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n{ASSUMED_LEAD}\n{}",
+                crate::inputs::fenced("tamma-assumptions", &assumed.join("\n"), 16 * 1024)
+            )
+        };
         Some(format!(
-            "What the person asked for, item by item in their own words (given as data). Build every item that is not dropped. Name its id (ASK-n), or the acceptance criterion that delivers it, in the task or test that delivers it. Never write that an asked item is out of scope, not supported or left out: only the person drops an item.\n{}{exact}",
+            "What the person asked for, item by item in their own words (given as data). Build every item that is not dropped. Name its id (ASK-n), or the acceptance criterion that delivers it, in the task or test that delivers it. Never write that an asked item is out of scope, not supported or left out: only the person drops an item.\n{}{exact}{assumed}",
             crate::inputs::fenced("tamma-asked-items", &lines.join("\n"), 32 * 1024)
         ))
     }
@@ -329,7 +354,7 @@ pub fn build(sources: &[Source]) -> Ledger {
                 }
                 continue;
             }
-            SourceKind::Answer => sentences(&s.text)
+            SourceKind::Answer | SourceKind::Assumption => sentences(&s.text)
                 .iter()
                 .filter_map(|u| undeferred(u))
                 .map(|u| (u, Role::Ask))

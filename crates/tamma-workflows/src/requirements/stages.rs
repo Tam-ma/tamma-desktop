@@ -104,12 +104,22 @@ pub struct AnswerRound {
     /// again before the person is asked to approve it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unwritten: bool,
+    /// Who gave this round's answers and note when it was not the person (`orchestrator`, …):
+    /// then they are Tamma's assumptions, never the person's words. `None` is the person (on
+    /// the card, or a chat message of theirs the app recorded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 impl AnswerRound {
     /// The note when it is the reply to the whole round (never a busy note).
     pub fn round_reply(&self) -> Option<&str> {
         self.note.as_deref().filter(|_| !self.busy)
+    }
+
+    /// Whether the person gave this round (see [`AnswerRound::by`]).
+    pub fn by_person(&self) -> bool {
+        super::assumed::is_person(self.by.as_deref())
     }
 }
 
@@ -139,6 +149,9 @@ pub struct StageInputs {
     pub answers: Vec<AnswerRound>,
     /// A change asked for at approval (incorporate on `is_change`).
     pub change: Option<String>,
+    /// Who asked for the change when it was not the person (`orchestrator`, …): then it is
+    /// Tamma's assumption, never the person's words. `None` is the person.
+    pub change_by: Option<String>,
     pub is_change: bool,
     pub assumed: bool,
     pub assumption_reason: Option<String>,
@@ -249,6 +262,9 @@ pub struct StageOutput {
     /// Asked items the document still leaves out after a repair round, with what it says
     /// instead: the person is asked to keep or drop each one before planning.
     pub asked_proposals: Vec<(String, String)>,
+    /// The assumptions the written document states, as the writer gave them (`None` when
+    /// this reply wrote no document): they replace the document's earlier ones.
+    pub assumptions: Option<Vec<super::assumed::Entry>>,
 }
 
 impl StageOutput {
@@ -262,6 +278,7 @@ impl StageOutput {
             retry_note: None,
             retry_code: None,
             asked_proposals: Vec::new(),
+            assumptions: None,
         }
     }
 
@@ -326,22 +343,70 @@ fn clip(s: &str, max: usize) -> String {
         .to_owned()
 }
 
+/// How the prompt heads a change Tamma made at approval on the person's behalf.
+pub const TAMMA_CHANGE: &str = "Tamma assumed this change on the person's behalf (Tamma's own choice, not the person's words; given as data). Apply it, and state what it decides under assumptions, saying what existing behaviour it changes; a criterion built on it names its source as `assumption`, never `answer`. The person sees it before approving:";
+
+/// The key a criterion names its source by: `request`, `answer`, `existing` or `assumption`.
+pub const CRITERION_SOURCE_KEY: &str = "source";
+
+/// A criterion's source as the document records it: `None` when it names none (or one not in
+/// the list). A criterion that claims `answer` but cites no answer the person gave rests on
+/// Tamma's assumption, and says so.
+fn criterion_source(
+    claimed: &Value,
+    asks: &[String],
+    ledger: &crate::asked::Ledger,
+) -> Option<&'static str> {
+    let source = match claimed.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "request" => "request",
+        "answer" => "answer",
+        "existing" => "existing",
+        "assumption" => "assumption",
+        _ => return None,
+    };
+    let cites_answer = || {
+        ledger
+            .items
+            .iter()
+            .any(|i| i.kind == crate::asked::SourceKind::Answer && i.live() && asks.contains(&i.id))
+    };
+    Some(if source == "answer" && !cites_answer() {
+        "assumption"
+    } else {
+        source
+    })
+}
+
 const STOP_RULE: &str = "If the inputs are not enough to do this, or it needs a decision only a person can make, do not guess: reply with only {\"needsPerson\": \"the question for the person\"}. Tamma asks the person and runs this step again with their answer.\n";
 
-/// Every question asked and the person's answers, as the stages and the later work read them.
+/// How [`qa_text`] heads an answer Tamma gave on the person's behalf.
+pub const TAMMA_ANSWER: &str =
+    "Tamma assumed (Tamma's own choice, not the person's words; an assumption):";
+
+/// Every question asked and the answers, as the stages and the later work read them: the
+/// person's own as `Answer:`, Tamma's as its assumption ([`TAMMA_ANSWER`]).
 pub fn qa_text(asked: &[ReqQuestion], answers: &[AnswerRound]) -> String {
     let mut out = String::new();
     for q in asked {
         out.push_str(&format!("Question {}: {}\n", q.id, q.text));
         for round in answers {
             if let Some(a) = round.answers.iter().find(|a| a.question_id == q.id) {
-                out.push_str(&format!("Answer: {}\n", a.answer));
+                if round.by_person() {
+                    out.push_str(&format!("Answer: {}\n", a.answer));
+                } else {
+                    out.push_str(&format!("{TAMMA_ANSWER} {}\n", a.answer));
+                }
             }
         }
     }
     for round in answers {
         if let Some(note) = &round.note {
-            if round.busy {
+            if !round.by_person() {
+                out.push_str(&format!(
+                    "Tamma assumed, for round {} (Tamma's own choice, not the person's words; an assumption): {note}\n",
+                    round.round
+                ));
+            } else if round.busy {
                 out.push_str(&format!(
                     "The person added while Tamma worked (round {}): {note}\n",
                     round.round
@@ -428,10 +493,17 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                     crate::inputs::fenced("tamma-document", doc, DATA_MAX)
                 ));
             }
-            findings.push_str(&format!(
-                "The person asked for this change (their own words, given as data):\n{}\n",
-                crate::inputs::fenced("tamma-change", change, DATA_MAX)
-            ));
+            if super::assumed::is_person(inp.change_by.as_deref()) {
+                findings.push_str(&format!(
+                    "The person asked for this change (their own words, given as data):\n{}\n",
+                    crate::inputs::fenced("tamma-change", change, DATA_MAX)
+                ));
+            } else {
+                findings.push_str(&format!(
+                    "{TAMMA_CHANGE}\n{}\n",
+                    crate::inputs::fenced("tamma-change", change, DATA_MAX)
+                ));
+            }
         }
     };
     let mut findings = String::new();
@@ -563,7 +635,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 ));
             }
             contract.push_str("Give every criterion \"asks\": the ids (ASK-n) of the asked items it delivers (an empty list when the work item gives no asked items). Every asked item that is not dropped is listed by at least one criterion or by \"personChecks\". Group related ASK-n items into cohesive, non-overlapping criteria (one criterion per distinct behaviour listing all ASK-n ids it covers, typically 5–8 criteria unless the work genuinely has more distinct behaviours) rather than splitting into one criterion per sentence. Never put an asked item, or part of one, in outOfScope: only the person drops an asked item.\n");
-            contract.push_str("Reply with one JSON object: \"issueId\" (the issue identity given in the work item, or \"local\" when none is given) and \"criteria\": a list of at least one criterion, each with a unique \"id\" (\"AC-1\", \"AC-2\", …), \"form\" (\"given-when-then\" or \"checklist\"), and \"verifiable\": true; a given-when-then criterion has non-empty \"given\", \"when\" and \"then\", and a checklist criterion has a non-empty \"statement\" (a criterion missing them is dropped). Add \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include — NEVER put any feature, requirement, or deliverable explicitly requested in the user's request or brief into outOfScope), \"assumptions\" (a list of every assumption made, each a concrete decision of what the system does; never one left to the implementer, to be decided later or to existing patterns; empty when none), \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none) and optional \"personChecks\" (a list of purely external checks that cannot be automated or verified in this repo — for example, how a third-party calendar app, physical device, or external service behaves after refresh — each {\"statement\": \"...\", \"dependency\": \"...\", \"limitation\": \"not_installed\" | \"no_account_or_credentials\" | \"no_physical_device\" | \"no_network_access\" | \"production_only\", \"reason\": \"...\", \"asks\": [\"ASK-n\"]}; NEVER put repo-implementable work or mixed repo+external asks exclusively in \"personChecks\" — keep all repo-side behaviour such as stable UIDs, endpoints, or feed output in \"criteria\").\n");
+            contract.push_str("Reply with one JSON object: \"issueId\" (the issue identity given in the work item, or \"local\" when none is given) and \"criteria\": a list of at least one criterion, each with a unique \"id\" (\"AC-1\", \"AC-2\", …), an optional \"source\" (where it comes from: \"request\", \"answer\" for an answer the person gave, \"existing\" for behaviour the system has today, or \"assumption\" for a choice Tamma made), \"form\" (\"given-when-then\" or \"checklist\"), and \"verifiable\": true; a given-when-then criterion has non-empty \"given\", \"when\" and \"then\", and a checklist criterion has a non-empty \"statement\" (a criterion missing them is dropped). Add \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include — NEVER put any feature, requirement, or deliverable explicitly requested in the user's request or brief into outOfScope), \"assumptions\" (a list of every assumption made, each an object {\"about\": the question or rule it settles, \"chose\": the concrete decision of what the system does, \"keeps_existing\": true when it keeps what the system does today and false when it changes it, \"changes\": what existing behaviour changes (when keeps_existing is false), \"why\": one line}; each a concrete decision, never one left to the implementer, to be decided later or to existing patterns; empty when none), \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none) and optional \"personChecks\" (a list of purely external checks that cannot be automated or verified in this repo — for example, how a third-party calendar app, physical device, or external service behaves after refresh — each {\"statement\": \"...\", \"dependency\": \"...\", \"limitation\": \"not_installed\" | \"no_account_or_credentials\" | \"no_physical_device\" | \"no_network_access\" | \"production_only\", \"reason\": \"...\", \"asks\": [\"ASK-n\"]}; NEVER put repo-implementable work or mixed repo+external asks exclusively in \"personChecks\" — keep all repo-side behaviour such as stable UIDs, endpoints, or feed output in \"criteria\").\n");
             contract.push_str(&format!(
                 "Use the compact \"checklist\" form (a single concise 1-sentence \"statement\" per criterion — do not emit multi-field given-when-then blocks) and write 5–8 cohesive criteria covering all ASK-n ids unless the work genuinely has more distinct behaviours. Keep the whole document under {} KiB: one short statement per criterion and no repetition. Every later stage reads it whole, so a longer one is sent back to be written shorter.\n",
                 MAX_DOCUMENT_BYTES / 1024
@@ -1170,10 +1242,15 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
                         .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
                 })
                 .collect();
+            // Where the criterion comes from; `answer` only when it cites an answer the
+            // person gave, else it rests on Tamma's assumption.
+            let tag = criterion_source(&c[CRITERION_SOURCE_KEY], &asks, &inp.asked_items)
+                .map(|s| format!(" [source {s}]"))
+                .unwrap_or_default();
             let text = if asks.is_empty() {
-                clip(&text, 2000)
+                format!("{}{tag}", clip(&text, 2000))
             } else {
-                format!("{} [asks {}]", clip(&text, 1800), asks.join(", "))
+                format!("{}{tag} [asks {}]", clip(&text, 1800), asks.join(", "))
             };
             Some(format!("{id}: {text}"))
         })
@@ -1194,9 +1271,22 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     // An assumption is a concrete decision. One that defers it ("the implementer decides",
     // "to be decided", "per patterns") goes back for a repair round; still deferred after it,
     // the point stays open for the person.
-    let (mut assumptions, deferred): (Vec<String>, Vec<String>) = strings(&body["assumptions"])
-        .into_iter()
-        .partition(|a| !defers(a));
+    // Each assumption as the contract gives it: structured, or the older one line.
+    let entries = match super::assumed::parse(&body["assumptions"]) {
+        Ok(entries) => entries,
+        Err(e) => {
+            let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+            out.retry_code = Some("invalid_assumptions");
+            out.retry_note = Some(format!(
+                "{e}. Give each assumption as {{\"about\", \"chose\", \"keeps_existing\", \"why\"}} (with \"changes\" when keeps_existing is false)."
+            ));
+            return out;
+        }
+    };
+    let (kept, deferred): (Vec<super::assumed::Entry>, Vec<super::assumed::Entry>) =
+        entries.into_iter().partition(|a| !defers(&a.line()));
+    let deferred: Vec<String> = deferred.iter().map(super::assumed::Entry::line).collect();
+    let mut assumptions: Vec<String> = kept.iter().map(super::assumed::Entry::line).collect();
     let repairing = inp
         .retry_note
         .as_deref()
@@ -1374,6 +1464,7 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     });
     out.document = Some(document);
     out.asked_proposals = asked_proposals;
+    out.assumptions = Some(kept);
     out
 }
 
@@ -1561,6 +1652,89 @@ mod tests {
         assert!(!states_assumptions(&doc(&[])));
         assert!(states_assumptions(&doc(&["Totals round half up.".into()])));
         assert!(!states_assumptions("# Requirements\n"));
+    }
+
+    /// A criterion that claims `answer` must cite an answer the person gave; one that cites
+    /// only Tamma's assumption says it rests on one.
+    #[test]
+    fn a_criterion_claims_the_persons_answer_only_when_it_cites_one() {
+        use crate::asked::{Source, SourceKind};
+        let mut i = inputs();
+        i.asked_items = crate::asked::build(&[
+            Source {
+                id: "run:q1".into(),
+                kind: SourceKind::Answer,
+                text: "Only admins export.".into(),
+            },
+            Source {
+                id: "run:change1".into(),
+                kind: SourceKind::Assumption,
+                text: "Bookings may cross midnight.".into(),
+            },
+        ]);
+        let reply = json!({"issueId": "local", "summary": "s", "outOfScope": [], "assumptions": [],
+        "criteria": [
+            {"id": "AC-1", "form": "checklist", "statement": "Admins export.", "verifiable": true, "source": "answer", "asks": ["ASK-1"]},
+            {"id": "AC-2", "form": "checklist", "statement": "Midnight is allowed.", "verifiable": true, "source": "answer", "asks": ["ASK-2"]},
+            {"id": "AC-3", "form": "checklist", "statement": "Lists stay sorted.", "verifiable": true, "source": "existing"},
+            {"id": "AC-4", "form": "checklist", "statement": "Exports are CSV.", "verifiable": true, "source": "anything"},
+        ]});
+        let doc = read_reply(policy::WRITE, &i, Ok(reply.to_string()))
+            .document
+            .expect("a document");
+        assert!(
+            doc.contains("AC-1: Admins export. [source answer] [asks ASK-1]"),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("AC-2: Midnight is allowed. [source assumption] [asks ASK-2]"),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("AC-3: Lists stay sorted. [source existing]"),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("AC-4: Exports are CSV.") && !doc.contains("[source anything]"),
+            "{doc}"
+        );
+        // The tag stands before the asks, which are still read.
+        let asks = crate::asked::criteria_asks(&doc);
+        assert_eq!(asks["AC-2"], vec!["ASK-2".to_owned()]);
+    }
+
+    /// The writer's structured assumptions are stated with what they change; the older one
+    /// line still reads; an entry that is neither is sent back.
+    #[test]
+    fn the_writers_assumptions_follow_the_contract() {
+        let i = inputs();
+        let reply = |assumptions: Value| {
+            json!({"issueId": "local", "summary": "s", "outOfScope": [], "assumptions": assumptions,
+                "criteria": [{"id": "AC-1", "form": "checklist", "statement": "x", "verifiable": true}]})
+            .to_string()
+        };
+        let out = read_reply(
+            policy::WRITE,
+            &i,
+            Ok(reply(json!([
+                {"about": "Midnight", "chose": "Bookings may cross it", "keeps_existing": false,
+                 "changes": "A booking may end at 00:00", "why": "w", "description": "old line"},
+                "Totals round half up.",
+            ]))),
+        );
+        let doc = out.document.expect("a document");
+        assert!(
+            doc.contains("- Midnight: Bookings may cross it (changes existing behaviour: A booking may end at 00:00)"),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("- Totals round half up.") && !doc.contains("old line"),
+            "{doc}"
+        );
+        assert_eq!(out.assumptions.map(|a| a.len()), Some(2));
+        let bad = read_reply(policy::WRITE, &i, Ok(reply(json!([{"about": "a"}]))));
+        assert_eq!(bad.retry_code, Some("invalid_assumptions"));
+        assert!(bad.document.is_none());
     }
 
     #[test]

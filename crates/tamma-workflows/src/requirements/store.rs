@@ -361,7 +361,14 @@ pub(crate) struct LocalData {
     pub assumption_reason: Option<String>,
     /// A chat message held while the person says whether it answers the questions.
     pub held_message: Option<Value>,
+    /// Who asked for `change_request` when it was not the person (`orchestrator`, …).
+    pub change_by: Option<String>,
+    /// Tamma's assumptions, with who made each (see [`super::assumed`]).
+    pub assumed: Vec<super::assumed::Assumed>,
 }
+
+/// Where who asked for a run's current change is kept, when it was not the person.
+const CHANGE_BY_SCOPE: &str = "requirements.change_by";
 
 /// How long after an earlier run stopped a follow-up in the same thread still inherits it.
 pub(crate) const FOLLOW_UP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
@@ -474,6 +481,17 @@ pub(crate) fn release_trouble(conn: &Connection, workflow_id: &str) -> Result<us
 }
 
 pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
+    let mut d = local_data(conn, run_id)?;
+    d.change_by = crate::inputs::kept(conn, CHANGE_BY_SCOPE, run_id)?
+        .and_then(|v| v.as_str().map(str::to_owned));
+    d.assumed = crate::inputs::kept(conn, super::assumed::SCOPE, run_id)?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    Ok(d)
+}
+
+/// The run's row of `requirements_data` (without what [`data`] adds from kept inputs).
+fn local_data(conn: &Connection, run_id: &str) -> Result<LocalData> {
     fn parse<T: serde::de::DeserializeOwned + Default>(s: String) -> T {
         serde_json::from_str(&s).unwrap_or_default()
     }
@@ -495,6 +513,8 @@ pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
                     .get::<_, Option<String>>(8)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
                 assumption_reason: r.get(9)?,
+                change_by: None,
+                assumed: Vec::new(),
             })
         },
     )
@@ -519,6 +539,22 @@ pub(crate) fn save_data(conn: &Connection, run_id: &str, d: &LocalData) -> Resul
             d.assumption_reason,
         ],
     )?;
+    match d
+        .change_by
+        .as_deref()
+        .filter(|_| d.change_request.is_some())
+    {
+        Some(by) => crate::inputs::keep(conn, CHANGE_BY_SCOPE, run_id, &Value::from(by))?,
+        None => crate::inputs::forget(conn, CHANGE_BY_SCOPE, run_id)?,
+    }
+    if !d.assumed.is_empty() {
+        crate::inputs::keep(
+            conn,
+            super::assumed::SCOPE,
+            run_id,
+            &serde_json::to_value(&d.assumed)?,
+        )?;
+    }
     Ok(())
 }
 

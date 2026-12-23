@@ -79,6 +79,9 @@ pub(crate) struct Ask<'a> {
     /// `stage == "approve"`. Stored locally in the wake-up context (never in events) and
     /// delivered fenced to the Orchestrator turn so it never approves blind.
     pub draft_document: Option<&'a str>,
+    /// Tamma's assumptions the drafted requirements rest on (`requirements::assumed`), when
+    /// `kind == REQUIREMENTS` and `stage == "approve"`: their own field, never in the text.
+    pub assumptions: Value,
 }
 
 /// The Orchestrator's run behind `work_id`, when an ask of that run goes to the Orchestrator
@@ -157,7 +160,7 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
         );
     }
     text.push_str(&format!(
-        "\nAnswer it yourself with workflow.answer (workflow_id {wf_id}, choice one of [{options}], and answers [{{question_id, answer}}] or note with your guidance) whenever the request, the run's documents or your own knowledge settle it; the run goes on at once. When answering any detail the person did not specify, never invent extra blocking or rejection rules that narrow an explicit rule or rejection list in the original request. Only when a decision is genuinely the person's (a product choice only they can make), ask them in chat with chat.ask (passing structured questions and suggested options) and pass their answer on with workflow.answer, or give them the card with workflow.ask_person (workflow_id {wf_id}). Never tell the person to answer a card for you.",
+        "\nAnswer it yourself with workflow.answer (workflow_id {wf_id}, choice one of [{options}], and assumptions [{{about, chose, keeps_existing, why, ask_id, changes}}] for each choice you make, with ask_id set to the question it answers and keeps_existing false when it changes what the system does today, or note with your guidance; answers [{{question_id, answer}}] only for the person's own words, passed on with person_message_id) whenever the request, the run's documents or your own knowledge settle it; the run goes on at once. When answering any detail the person did not specify, never invent extra blocking or rejection rules that narrow an explicit rule or rejection list in the original request. Only when a decision is genuinely the person's (a product choice only they can make), ask them in chat with chat.ask (passing structured questions and suggested options) and pass their answer on with workflow.answer, or give them the card with workflow.ask_person (workflow_id {wf_id}). Never tell the person to answer a card for you.",
         wf_id = wf.workflow_id,
         options = ask.options.join(", ")
     ));
@@ -190,6 +193,9 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
     });
     if let Some(doc) = draft_document {
         context["draft_document"] = json!(doc);
+    }
+    if ask.assumptions.as_array().is_some_and(|a| !a.is_empty()) {
+        context["assumptions"] = ask.assumptions.clone();
     }
     let message_id = crate::orc::run_wake_with(tx, wf, WAKE_KIND, text, REASON, context, now)?;
     crate::inputs::keep(
