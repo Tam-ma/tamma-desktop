@@ -1413,7 +1413,10 @@ mod tests {
 
     fn recorded() -> Recorded {
         use tamma_providers::driver::{ErrorKind, ProviderError};
-        let spec = |v: Value| serde_json::from_value(v).unwrap();
+        // Generic, unlike a closure: it builds a `RegisterSpec`, `ChainSetSpec` and `TurnSpec`.
+        fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
+            serde_json::from_value(v).unwrap()
+        }
         let dir = tempfile::tempdir().unwrap();
         let factory = tamma_providers::drivers::ScriptedFactory::new();
         let hub = Arc::new(
