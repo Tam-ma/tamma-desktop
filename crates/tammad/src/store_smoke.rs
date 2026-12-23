@@ -560,7 +560,7 @@ fn make_repo(dir: &Path) -> Result<PathBuf, Failure> {
             "init",
         ],
     ] {
-        let out = std::process::Command::new("git")
+        let out = tamma_core::process::Cmd::new("git")
             .current_dir(dir)
             .args(args)
             .env("GIT_CONFIG_NOSYSTEM", "1")
