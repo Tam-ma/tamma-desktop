@@ -43,8 +43,8 @@ use crate::protocol::{
     DocumentSummary, ErrorCode, ExactCall, ForEachOnError, ForEachSpec, HaltCode, HaltReason,
     HumanWaitKind, ItemOutcome, ItemStatus, NextFlowOffer, NextStepRequest, NextStepResponse,
     ReceiptStatus, ReportValue, RespondRequest, ReviewVotes, Role, RunEventsRequest,
-    SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective, StepReceipt,
-    SubWorkflowSpawn, TriageReceipt, WaitOption, MAX_SEATS,
+    SpawnSubWorkflows, StagePromptPart, StartRunRequest, StartRunResponse, StepDirective,
+    StepReceipt, SubWorkflowSpawn, TriageReceipt, WaitOption, MAX_SEATS, PROMPT_TEMPLATE_INVALID,
 };
 use crate::store::{status, BrainStore, NewRun, RunUpdate};
 use crate::triage::{
@@ -473,6 +473,50 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
             "child runs are driven here".into(),
         ))
     }
+
+    /// Copies requested parent stage outputs (`reads_stages`) and parent fixed inputs into a
+    /// child run's local storage before the child's first step executes.
+    fn prepare_child_inputs(
+        &self,
+        _parent_run_id: &str,
+        _child_run_id: &str,
+        _reads_stages: &[String],
+        _parent_inputs: &BTreeMap<String, ReportValue>,
+    ) {
+    }
+
+    /// Reads the final local step result (including `status`, `summary`, and `open_questions`)
+    /// recorded by a finished child run.
+    fn child_final_result(&self, _child_run_id: &str) -> Option<ChildStepResult> {
+        None
+    }
+
+    /// Records the child sub-workflow's final step result(s) as the parent calling stage's local
+    /// output so later parent steps listing `stage_id` in `reads_stages` receive the child's
+    /// `status`, `summary`, `data` (including `open_questions`), and `files`.
+    fn record_child_fan_in(
+        &self,
+        _parent_run_id: &str,
+        _stage_id: &str,
+        _step_seq: u32,
+        _results: &[ChildStepResult],
+    ) {
+    }
+}
+
+/// Local-only final step result of a completed child sub-workflow, propagated back to the
+/// parent run's calling stage for `reads_stages` without crossing the Brain wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildStepResult {
+    pub child_run_id: String,
+    /// Final step status (`"done"`, `"needs_revision"`, `"blocked"`, `"failed"`), if structured.
+    pub status: Option<String>,
+    /// Short local summary of how the child ended (never sent to Brain).
+    pub summary: Option<String>,
+    /// Full local JSON (or text) output of the child's final step.
+    pub raw_output: String,
+    /// Any `data.open_questions` emitted by the child to carry forward to the parent's next step.
+    pub open_questions: Vec<String>,
 }
 
 /// How a child run an executor drove ended.
@@ -711,8 +755,12 @@ fn is_plan_rejection_choice(choice: &str) -> bool {
 }
 
 /// Fills `directive.brief_fill` and every `ExactCall::TrackerAction { params: Some(_) }` in
-/// `calls` locally on-device before any call executes. Shared by `execute_step` and
-/// `execute_for_each_step`.
+/// `calls` locally on-device before any call executes. Shared by `execute_step`,
+/// `execute_seats_step`, and `execute_for_each_step`.
+///
+/// Engine 13 (`stage_prompts`): validates `directive.prompt` against the wire
+/// `directive.compiled_brief` byte-for-byte BEFORE applying `brief_fill`; if `brief_fill` runs,
+/// updates ONLY the `step` part inside `directive.prompt` so `role`/`action` parts stay intact.
 fn fill_step_brief_and_params(
     exec: &dyn ExactCallExecutor,
     run_id: &str,
@@ -720,6 +768,11 @@ fn fill_step_brief_and_params(
     directive: &mut StepDirective,
     calls: &mut [ExactCall],
 ) -> Result<(), &'static str> {
+    if let Some(prompt) = directive.prompt.as_ref() {
+        if prompt.validate(&directive.compiled_brief).is_err() {
+            return Err(PROMPT_TEMPLATE_INVALID);
+        }
+    }
     let mut stage_cache: HashMap<String, LocalStageOutput> = HashMap::new();
     let mut lookup_stage = |stage: &str| -> LocalStageOutput {
         stage_cache
@@ -734,7 +787,14 @@ fn fill_step_brief_and_params(
         let filled =
             render_fill_template(tmpl, run_inputs, &mut lookup_stage, MAX_FILLED_BRIEF_CHARS)
                 .map_err(crate::fill::FillError::reason_code)?;
-        directive.compiled_brief = filled;
+        directive.compiled_brief = filled.clone();
+        if let Some(prompt) = directive.prompt.as_mut() {
+            for part in &mut prompt.parts {
+                if let StagePromptPart::Step { text } = part {
+                    *text = filled.clone();
+                }
+            }
+        }
     }
     for call in calls {
         if let ExactCall::TrackerAction {
@@ -1664,7 +1724,11 @@ impl RemoteRunDriver {
                 limits::MAX_CHILD_SUMMARIES
             )));
         }
+        let parent_stage_id = spawn.stage_id.clone();
+        let parent_step_seq = spawn.step_seq;
+        let parent_inputs = self.inputs_for(parent_id);
         let mut summaries = Vec::with_capacity(spawn.children.len());
+        let mut child_results = Vec::with_capacity(spawn.children.len());
         for child in spawn.children {
             if child.depth > limits::MAX_WORKFLOW_DEPTH || child.depth != depth.saturating_add(1) {
                 return Err(BrainClientError::Protocol(format!(
@@ -1686,6 +1750,21 @@ impl RemoteRunDriver {
                 delivers_changes: None,
             })?;
             let child_id = child.child_run_id.clone();
+            // Collect requested parent stages from the spawn and the child's initial directive.
+            let mut requested_stages = child.reads_stages.clone();
+            for st in &child.directive.reads_stages {
+                if !requested_stages.contains(st) {
+                    requested_stages.push(st.clone());
+                }
+            }
+            if !requested_stages.is_empty() || !parent_inputs.is_empty() {
+                self.exec.prepare_child_inputs(
+                    parent_id,
+                    &child_id,
+                    &requested_stages,
+                    &parent_inputs,
+                );
+            }
             if self.exec.takes_child(&child.workflow_id) {
                 let exec = self.exec.clone();
                 let cancel = self.cancel.clone();
@@ -1713,6 +1792,9 @@ impl RemoteRunDriver {
                         ..Default::default()
                     },
                 )?;
+                if let Some(res) = self.exec.child_final_result(&child_id) {
+                    child_results.push(res);
+                }
                 summaries.push(ChildRunSummary {
                     child_run_id: child_id,
                     outcome: ran.outcome,
@@ -1721,18 +1803,19 @@ impl RemoteRunDriver {
                 });
                 continue;
             }
+            // Propagate parent fixed inputs into the child, with explicit child inputs overriding.
+            let mut merged_inputs = parent_inputs.clone();
             if let Some(child_inputs) = child.inputs.as_ref() {
-                let mut parsed = BTreeMap::new();
                 for (k, v) in child_inputs {
                     if let Ok(rv) = serde_json::from_value::<ReportValue>(v.clone()) {
                         if rv.is_valid() {
-                            parsed.insert(k.clone(), rv);
+                            merged_inputs.insert(k.clone(), rv);
                         }
                     }
                 }
-                if !parsed.is_empty() {
-                    self.set_run_inputs(&child_id, parsed);
-                }
+            }
+            if !merged_inputs.is_empty() {
+                self.set_run_inputs(&child_id, merged_inputs);
             }
             let outcome = self
                 .drive(
@@ -1763,6 +1846,9 @@ impl RemoteRunDriver {
                     )));
                 }
             };
+            if let Some(res) = self.exec.child_final_result(&child_id) {
+                child_results.push(res);
+            }
             summaries.push(ChildRunSummary {
                 child_run_id: child_id,
                 outcome,
@@ -1770,13 +1856,31 @@ impl RemoteRunDriver {
                 summary_id: None,
             });
         }
-        let status = if summaries
+        if !child_results.is_empty() {
+            self.exec.record_child_fan_in(
+                parent_id,
+                &parent_stage_id,
+                parent_step_seq,
+                &child_results,
+            );
+        }
+        let any_child_failed = child_results
+            .iter()
+            .any(|r| r.status.as_deref() == Some("failed"));
+        let any_child_blocked = child_results
+            .iter()
+            .any(|r| r.status.as_deref() == Some("blocked"));
+        let (status, result) = if any_child_failed {
+            (ReceiptStatus::Failed, Some("failed".to_owned()))
+        } else if any_child_blocked {
+            (ReceiptStatus::Blocked, Some("blocked".to_owned()))
+        } else if summaries
             .iter()
             .all(|s| s.outcome == ChildOutcome::Completed)
         {
-            ReceiptStatus::Succeeded
+            (ReceiptStatus::Succeeded, None)
         } else {
-            ReceiptStatus::NeedsRevision
+            (ReceiptStatus::NeedsRevision, None)
         };
         Ok(StepReceipt {
             status,
@@ -1797,7 +1901,7 @@ impl RemoteRunDriver {
             filed_issue: None,
             executed_role: None,
             acceptance: None,
-            result: None,
+            result,
             report: std::collections::BTreeMap::new(),
             hashes: std::collections::BTreeMap::new(),
             items: None,

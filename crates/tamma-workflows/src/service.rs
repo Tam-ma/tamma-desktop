@@ -198,6 +198,9 @@ impl Faults {
     }
 }
 
+/// Called with the prompts each time [`Workflows::set_store_prompts`] replaces the cache.
+pub type StorePromptsHook = Arc<dyn Fn(crate::flow_store::LoadedPrompts) + Send + Sync>;
+
 /// Construction parameters.
 #[derive(Debug, Clone)]
 pub struct WorkflowsConfig {
@@ -472,6 +475,10 @@ pub struct WorkflowState {
     /// The shared flow definitions the host provided ([`Self::set_shared_flows`]): none until
     /// it does, and the app ships none of its own.
     pub(crate) shared_flows: Mutex<Arc<crate::shared_flows::Loaded>>,
+    /// Verified prompts loaded from the R2 flow/prompt store ([`Self::set_store_prompts`]).
+    pub(crate) store_prompts: Mutex<Arc<crate::flow_store::LoadedPrompts>>,
+    /// Listener notified whenever [`Self::set_store_prompts`] updates the R2 prompt cache.
+    pub(crate) store_prompts_hook: Mutex<Option<StorePromptsHook>>,
     /// The shared flows (id, version) already reported off by this process: said once each.
     pub(crate) shared_flows_reported_off:
         Mutex<std::collections::BTreeSet<(String, Option<String>)>>,
@@ -623,6 +630,8 @@ impl Workflows {
             instance_id: uuid::Uuid::new_v4().to_string(),
             start_sweeps: Mutex::default(),
             shared_flows: Mutex::default(),
+            store_prompts: Mutex::default(),
+            store_prompts_hook: Mutex::new(None),
             shared_flows_reported_off: Mutex::default(),
             project_host: Mutex::new(None),
             kicker: Mutex::new(None),
@@ -747,6 +756,28 @@ impl Workflows {
     /// Where stages read their SaaS role+action prompts (the config catalog's layers).
     pub fn set_role_prompts(&self, source: crate::role_prompts::RolePromptSource) {
         *lock(&self.role_prompts) = Some(source);
+    }
+
+    /// Installs the verified R2 prompt store snapshot and notifies any registered listener.
+    pub fn set_store_prompts(&self, loaded: crate::flow_store::LoadedPrompts) {
+        let hook = lock(&self.store_prompts_hook).clone();
+        *lock(&self.store_prompts) = Arc::new(loaded.clone());
+        if let Some(cb) = hook {
+            cb(loaded);
+        }
+    }
+
+    /// Registers a listener invoked whenever [`Self::set_store_prompts`] updates the prompt cache
+    /// (also immediately invoked with the current snapshot).
+    pub fn on_store_prompts(&self, hook: StorePromptsHook) {
+        let current = (*lock(&self.store_prompts)).as_ref().clone();
+        *lock(&self.store_prompts_hook) = Some(hook.clone());
+        hook(current);
+    }
+
+    /// Snapshot of verified R2 store prompts currently loaded.
+    pub fn store_prompts(&self) -> Arc<crate::flow_store::LoadedPrompts> {
+        lock(&self.store_prompts).clone()
     }
 
     /// The rendered role+action prompt for a stage, or `None` when the stage has no entry in

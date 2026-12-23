@@ -209,10 +209,20 @@ fn parse_devrun_tracker_file_issue(
 /// which keeps it in memory only.
 pub(crate) fn decision(d: Decision) -> DevDecision {
     match d {
-        Decision::Execute(step) if !step.reads_stages.is_empty() => DevDecision::Halt {
-            code: "unsupported_reads_stages".into(),
-            message: "Tamma AI asked for reads_stages in a debug or coding run.".into(),
-        },
+        // The stages the step reads are checked here; their results are read on this computer
+        // when the step runs (an editing step stops without them).
+        Decision::Execute(step)
+            if tamma_workflows::cloud_inputs::validate_reads_stages(
+                &step.stage_id,
+                &step.reads_stages,
+            )
+            .is_err() =>
+        {
+            DevDecision::Halt {
+                code: "inputs.invalid_reads_stages".into(),
+                message: "Tamma AI named stages this step cannot read.".into(),
+            }
+        }
         Decision::Execute(step) => {
             let is_review_vote = step.is_review_vote();
             let verify_checks = step.exact_calls.iter().find_map(|c| match c {
@@ -304,6 +314,7 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
                 // The `file_issue` step's exact call (either `file_issue` or `tracker_action`
                 // `file_issue`): what to file, kept in memory like the brief.
                 file_issue,
+                reads_stages: step.reads_stages.clone(),
                 step_meta: declarative.then(|| tamma_workflows::devruns::StepMeta {
                     role: Some(step.role.canonical().as_str().to_owned()),
                     prompt_role: None,

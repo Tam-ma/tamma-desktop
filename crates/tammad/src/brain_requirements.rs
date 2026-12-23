@@ -287,15 +287,30 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
 /// The server's decision in the runtime's terms.
 pub(crate) fn decision(d: Decision) -> ReqDecision {
     match d {
-        Decision::Execute(step) if !step.reads_stages.is_empty() => ReqDecision::Halt {
-            code: "unsupported_reads_stages".into(),
-            message: "Tamma AI asked for reads_stages in a requirements run.".into(),
-        },
-        Decision::Execute(step) => ReqDecision::Execute {
-            stage_id: step.stage_id.clone(),
-            step_seq: step.step_seq,
-            brain_role: Some(step.role.as_str().to_owned()),
-        },
+        Decision::Execute(step) => {
+            let own_stages = step
+                .reads_stages
+                .iter()
+                .all(|s| tamma_workflows::requirements::policy::STAGES.contains(&s.as_str()));
+            if !own_stages
+                || tamma_workflows::cloud_inputs::validate_reads_stages(
+                    &step.stage_id,
+                    &step.reads_stages,
+                )
+                .is_err()
+            {
+                return ReqDecision::Halt {
+                    code: "inputs.invalid_reads_stages".into(),
+                    message: "Tamma AI asked a requirements step to read a stage that is not an earlier stage of this run.".into(),
+                };
+            }
+            ReqDecision::Execute {
+                stage_id: step.stage_id.clone(),
+                step_seq: step.step_seq,
+                brain_role: Some(step.role.as_str().to_owned()),
+                reads_stages: step.reads_stages.clone(),
+            }
+        }
         Decision::AwaitHuman(a) => ReqDecision::Await(wait(&a)),
         Decision::Complete(s) => ReqDecision::Complete {
             document: s.document.map(|d| DocRef {

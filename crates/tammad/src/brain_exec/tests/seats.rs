@@ -60,6 +60,7 @@ fn panel_directive(
         seats,
         pass: Some(pass),
         count_targets: None,
+        prompt: None,
     }
 }
 
@@ -519,6 +520,7 @@ async fn reused_author_account_id_cannot_bypass_vendor_exclusion_and_missing_sto
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        prompt: None,
     };
     let author_ctx = StepContext {
         run_id: "run-reuse",

@@ -5713,14 +5713,6 @@
       "site": "let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));"
     },
     {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-threads/build.rs",
-      "function": "main",
-      "kind": "fs_write",
-      "site": "std::fs::write(dest, out).expect(\"write saas_prompts.rs\");"
-    },
-    {
       "count": 4,
       "events": [
         "CONFIG.CHANGE.APPLIED",
@@ -6441,6 +6433,14 @@
       "function": "remember",
       "kind": "durable_state",
       "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/cloud_inputs.rs",
+      "function": "record_cloud_filed_issue",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 2,
@@ -9493,6 +9493,22 @@
     },
     {
       "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/role_prompts.rs",
+      "function": "seed_system_prompts",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(&dir)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/role_prompts.rs",
+      "function": "seed_system_prompts",
+      "kind": "fs_write",
+      "site": "std::fs::write("
+    },
+    {
+      "count": 1,
       "events": [
         "SCHEDULE.OCCURRENCE.CLAIMED",
         "SCHEDULE.OCCURRENCE.EXPIRED",
@@ -9683,6 +9699,38 @@
       "function": "status_fix_stale",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/step_result.rs",
+      "function": "parse_and_materialize",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(parent)"
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/step_result.rs",
+      "function": "parse_and_materialize",
+      "kind": "fs_write",
+      "site": "std::fs::write(&dest, content.as_bytes())"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/step_result.rs",
+      "function": "serialize_preserving_full",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(&dir)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/step_result.rs",
+      "function": "serialize_preserving_full",
+      "kind": "fs_write",
+      "site": "std::fs::write(&path, full.as_bytes())"
     },
     {
       "count": 1,

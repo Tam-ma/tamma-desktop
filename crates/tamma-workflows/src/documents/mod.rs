@@ -1246,14 +1246,19 @@ mod tests {
         }
     }
 
-    /// The diff review's prompt as a step composes it: the pinned `code-review.md` guidance
+    /// The diff review's prompt as a step composes it: sample review guidance
     /// and the review contract with the mapping that guidance needs.
     fn diff_review_prompt() -> String {
-        let guidance = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../tamma-threads/prompts/roles/senior_developer/code-review.md"),
-        )
-        .unwrap();
+        let guidance = "\
+Review the diff thoroughly.\n\
+\n\
+Reply with one JSON object:\n\
+```json\n\
+{\"decision\": \"APPROVE\", \"issues\": []}\n\
+```\n\
+List concrete issues with file and line numbers. Say what you checked in `summary.text`, and\n\
+count `filesReviewed` and `issuesBySeverity`.\n"
+            .to_owned();
         let mut request: crate::ports::AgentRequest = serde_json::from_value(serde_json::json!({
             "op_id": "op", "workflow_id": "wf", "project_id": "p", "issue_id": "i",
             "role": "reviewer", "action": "review-diff", "document_type": "review", "brief": "b",

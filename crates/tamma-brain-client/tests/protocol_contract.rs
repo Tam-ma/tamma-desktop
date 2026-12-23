@@ -137,6 +137,11 @@ fn every_step_example_optional_fields_round_trip_on_step_directive() {
 
         let parsed: StepDirective = serde_json::from_value(projected.clone())
             .unwrap_or_else(|e| panic!("steps[{idx}] failed to parse: {e}\n{projected}"));
+        if let Some(prompt) = parsed.prompt.as_ref() {
+            prompt.validate(&parsed.compiled_brief).unwrap_or_else(|e| {
+                panic!("steps[{idx}] stage_prompt failed validation against compiled_brief: {e}")
+            });
+        }
         let back = serde_json::to_value(&parsed).unwrap();
         assert_eq!(
             back, projected,

@@ -1639,6 +1639,7 @@ impl FakeBrain {
                 brief,
                 brain_role,
                 file_issue,
+                reads_stages,
                 step_meta,
                 ..
             } => DevDecision::Execute {
@@ -1648,6 +1649,7 @@ impl FakeBrain {
                 round: 0,
                 brain_role,
                 file_issue,
+                reads_stages,
                 step_meta,
             },
             d => d,
@@ -2549,6 +2551,7 @@ fn a_cancel_answer_that_is_not_an_end_keeps_the_token_for_the_next_resume() {
         round: 0,
         brain_role: None,
         file_issue: None,
+        reads_stages: Vec::new(),
         step_meta: None,
     });
     wf.devrun_stop_child("wf-none", "run-1-coding-2").unwrap();
@@ -2649,6 +2652,7 @@ fn codes_and_ids_from_tamma_ai_reach_events_only_when_they_are_closed_values() {
             round: 0,
             brain_role: None,
             file_issue: None,
+            reads_stages: Vec::new(),
             step_meta: None,
         }),
     )
@@ -12980,6 +12984,7 @@ fn file_issue_step_with(
             when: "fix_next".into(),
             finding_ids: vec!["sum_order".into()],
         }),
+        reads_stages: Vec::new(),
         step_meta: None,
     }
 }
@@ -13063,6 +13068,15 @@ fn a_file_issue_step_files_once_and_reports_the_issue_without_touching_the_workt
     assert_eq!(fi_step["executor"], "tamma", "{fi_step}");
     assert!(fi_step.get("role").is_none(), "{fi_step}");
     assert!(fi_step.get("brainRole").is_none(), "{fi_step}");
+    // The run's result lists the issue it filed.
+    let run = child_run(&wf, "run-1-coding-fi");
+    let id = run["run_id"].as_str().unwrap();
+    let full = get(&wf, id);
+    assert_eq!(full["summary"]["filed_issues"][0]["number"], n, "{full}");
+    assert_eq!(
+        full["summary"]["filed_issues"][0]["reused"], false,
+        "{full}"
+    );
 }
 
 /// The server's approval wait for a filing (Tam-ma/tamma #745's `ApprovalWait`).
@@ -15406,5 +15420,292 @@ fn interrupted_and_malformed_coding_turns_clear_round_session_before_retry() {
     assert!(
         greens[2].continue_session.is_none(),
         "retry after malformed non-JSON reply must start a fresh session"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// A step sent back reads why: the newest saved result of each stage it names
+// (`reads_stages`), here and on Tamma AI.
+
+/// Verify's reply with every check done (the tests' result is Tamma's own run).
+fn coding_verify_ok() -> Value {
+    json!({"status": "succeeded", "checks": ok_checks_coding(coding::VERIFY)})
+}
+
+/// A coding run from design to its end, its verify and self-review replies in order. Returns
+/// the run and the prompt of each green turn.
+fn coding_sent_back(
+    brain: bool,
+    runs: &[(i32, &str)],
+    verifies: Vec<Value>,
+    reviews: Vec<Value>,
+    first_verify_edits: bool,
+) -> (Value, Vec<String>) {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = if brain {
+        f.open_on_brain(&brains)
+    } else {
+        f.open()
+    };
+    script_coding_design_red(&f.agent);
+    for _ in 0..3 {
+        agent_green_refactor(&f.agent);
+    }
+    for (i, v) in verifies.into_iter().enumerate() {
+        if i == 0 && first_verify_edits {
+            // A file the first verify writes changes the code it checks, so it runs the tests
+            // itself instead of reusing green's run.
+            f.agent.on_with_files(
+                Kind::Coding,
+                coding::VERIFY,
+                v,
+                &[("verify-note.txt", "verify ran the tests itself\n")],
+            );
+        } else {
+            f.agent.on(Kind::Coding, coding::VERIFY, v);
+        }
+    }
+    for r in reviews {
+        f.agent.on(Kind::Coding, coding::SELF_REVIEW, r);
+    }
+    for (code, text) in runs {
+        f.runner.push(*code, text);
+    }
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let greens = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt)
+        .collect();
+    (get(&wf, &id), greens)
+}
+
+#[test]
+fn a_self_review_that_sends_coding_back_reaches_the_next_green_prompt() {
+    for brain in [false, true] {
+        // The review asks for changes and writes no document: its reply is its result.
+        let reject = json!({"status": "succeeded", "review_approved": false,
+            "review_issues": [{"id": "trim-input", "severity": "blocking", "category": "security",
+                "issue": "REVIEW-SAYS greet must trim the name"}],
+            "checks": ok_checks_coding(coding::SELF_REVIEW)});
+        let approve = json!({"status": "succeeded", "review_approved": true,
+            "document": "Diff summary: greet trims.", "checks": ok_checks_coding(coding::SELF_REVIEW)});
+        let (run, greens) = coding_sent_back(
+            brain,
+            &[(0, PASS4), (101, RED2)],
+            vec![coding_verify_ok(), coding_verify_ok()],
+            vec![reject, approve],
+            false,
+        );
+        assert_eq!(run["status"], "completed", "brain={brain}: {run}");
+        assert_eq!(greens.len(), 2, "brain={brain}");
+        assert!(!greens[0].contains("REVIEW-SAYS"), "brain={brain}");
+        assert!(
+            greens[1].contains("Result of the earlier stage `self_review`")
+                && greens[1].contains("REVIEW-SAYS greet must trim the name"),
+            "brain={brain}: {}",
+            greens[1]
+        );
+    }
+}
+
+/// A review that saved a document and then, sent back again, only findings: the next green
+/// reads the newer findings, not the older document.
+#[test]
+fn a_second_review_without_a_document_reaches_green_over_the_first_reviews_document() {
+    for brain in [false, true] {
+        let reject_with_doc = json!({"status": "succeeded", "review_approved": false,
+            "document": "OLD-REVIEW greet must not panic",
+            "review_issues": [{"id": "no-panic", "severity": "blocking", "category": "security",
+                "issue": "OLD-REVIEW greet must not panic"}],
+            "checks": ok_checks_coding(coding::SELF_REVIEW)});
+        let reject_no_doc = json!({"status": "succeeded", "review_approved": false,
+            "review_issues": [{"id": "trim-input", "severity": "blocking", "category": "security",
+                "issue": "NEW-REVIEW greet must trim the name"}],
+            "checks": ok_checks_coding(coding::SELF_REVIEW)});
+        let approve = json!({"status": "succeeded", "review_approved": true,
+            "document": "Diff summary: greet trims.", "checks": ok_checks_coding(coding::SELF_REVIEW)});
+        let (run, greens) = coding_sent_back(
+            brain,
+            &[(0, PASS4), (101, RED2)],
+            vec![coding_verify_ok(), coding_verify_ok(), coding_verify_ok()],
+            vec![reject_with_doc, reject_no_doc, approve],
+            false,
+        );
+        assert_eq!(run["status"], "completed", "brain={brain}: {run}");
+        assert_eq!(greens.len(), 3, "brain={brain}");
+        assert!(
+            greens[2].contains("NEW-REVIEW greet must trim the name"),
+            "brain={brain}: {}",
+            greens[2]
+        );
+    }
+}
+
+#[test]
+fn a_failed_check_that_sends_coding_back_reaches_the_next_green_prompt() {
+    for brain in [false, true] {
+        let approve = json!({"status": "succeeded", "review_approved": true,
+            "document": "Diff summary: greet added.", "checks": ok_checks_coding(coding::SELF_REVIEW)});
+        // Before red, after red, green (refactor reuses its run), then verify's own run fails.
+        let (run, greens) = coding_sent_back(
+            brain,
+            &[(0, PASS4), (101, RED2), (0, PASS4), (101, GREEN_FAIL)],
+            vec![coding_verify_ok(), coding_verify_ok()],
+            vec![approve],
+            true,
+        );
+        assert_eq!(run["status"], "completed", "brain={brain}: {run}");
+        assert_eq!(greens.len(), 2, "brain={brain}");
+        assert!(
+            greens[1].contains("Result of the earlier stage `verify`")
+                && greens[1].contains("5 passed; 1 failed"),
+            "brain={brain}: {}",
+            greens[1]
+        );
+    }
+}
+
+/// A debug run through fix, its verify and review replies in order. Returns the run and the
+/// prompt of each fix turn.
+fn debug_sent_back(brain: bool, verifies: Vec<Value>, reviews: Vec<Value>) -> (Value, Vec<String>) {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = if brain {
+        f.open_on_brain(&brains)
+    } else {
+        f.open()
+    };
+    script_debug_to_fix(&f.agent, "Root cause: greet upper-cases its output.");
+    // The second fix, after the send-back.
+    f.agent.on_with_files(
+        Kind::Debug,
+        debug::FIX,
+        json!({"status": "succeeded", "document": "Fixed again; cargo test passes.", "repro_passed": true, "checks": [
+            {"check": "error_handling", "status": "done", "commands": ["cargo test"]},
+            {"check": "logging", "status": "done", "commands": ["cargo test"]},
+            {"check": "tracing", "status": "not_applicable", "commands": []},
+            {"check": "regression_test", "status": "done", "commands": ["cargo test"]},
+            {"check": "failure_path_tests", "status": "done", "commands": ["cargo test"]}
+        ]}),
+        &[("src/greet.rs", "pub fn greet() -> &'static str { \"hi\" } // again\n")],
+    );
+    for v in verifies {
+        f.agent.on(Kind::Debug, debug::VERIFY, v);
+    }
+    for r in reviews {
+        f.agent.on(Kind::Debug, debug::REVIEW, r);
+    }
+    let mut spec = start_spec(&f, Kind::Debug, None);
+    spec.labels = vec!["bug".into()];
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let fixes = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == debug::FIX)
+        .map(|c| c.prompt)
+        .collect();
+    (get(&wf, &id), fixes)
+}
+
+#[test]
+fn a_review_that_sends_debugging_back_reaches_the_next_fix_prompt() {
+    for brain in [false, true] {
+        // The review asks for changes and writes no document: its reply is its result.
+        let reject = json!({"status": "succeeded", "review_approved": false,
+            "issues": [{"id": "R1", "description": "REVIEW-SAYS keep the caller's case"}]});
+        let approve =
+            json!({"status": "succeeded", "document": "Approved.", "review_approved": true});
+        let (run, fixes) = debug_sent_back(
+            brain,
+            vec![debug_verified(), debug_verified()],
+            vec![reject, approve],
+        );
+        assert_eq!(run["status"], "completed", "brain={brain}: {run}");
+        assert_eq!(fixes.len(), 2, "brain={brain}");
+        assert!(!fixes[0].contains("REVIEW-SAYS"), "brain={brain}");
+        assert!(
+            fixes[1].contains("REVIEW-SAYS keep the caller's case"),
+            "brain={brain}: {}",
+            fixes[1]
+        );
+    }
+}
+
+#[test]
+fn a_failed_check_that_sends_debugging_back_reaches_the_next_fix_prompt() {
+    for brain in [false, true] {
+        let failed = json!({"status": "succeeded", "document": "CHECK-SAYS the reproduction still fails.",
+            "repro_passed": false, "matches_root_cause": true, "masking": [],
+            "checks": ok_checks_debug(debug::VERIFY)});
+        let approve =
+            json!({"status": "succeeded", "document": "Approved.", "review_approved": true});
+        let (run, fixes) = debug_sent_back(brain, vec![failed, debug_verified()], vec![approve]);
+        assert_eq!(run["status"], "completed", "brain={brain}: {run}");
+        assert_eq!(fixes.len(), 2, "brain={brain}");
+        assert!(
+            fixes[1].contains("CHECK-SAYS the reproduction still fails."),
+            "brain={brain}: {}",
+            fixes[1]
+        );
+    }
+}
+
+/// An editing step that names a stage with no saved result in its run does not run: the run
+/// stops on the call, and says which stage is missing.
+#[test]
+fn an_editing_step_naming_a_stage_with_no_result_does_not_run() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    script_coding_design_red(&f.agent);
+    agent_green_refactor(&f.agent);
+    *brains[1].inject.lock().unwrap() = Some(Inject::decide(
+        tamma_workflows::devruns::DevDecision::Execute {
+            stage_id: coding::GREEN.into(),
+            step_seq: 2,
+            brief: "# Make the tests pass".into(),
+            round: 0,
+            brain_role: None,
+            file_issue: None,
+            reads_stages: vec![coding::SELF_REVIEW.into()],
+            step_meta: None,
+        },
+    ));
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert!(
+        f.agent.calls().iter().all(|c| c.stage != coding::GREEN),
+        "green ran without the result it reads"
+    );
+    let last_error: Option<String> = state_db(&f)
+        .query_row(
+            "SELECT last_error FROM dev_runs WHERE run_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let last_error = last_error.unwrap_or_default();
+    assert!(
+        last_error.contains("self_review") && last_error.contains("no saved result"),
+        "{last_error}"
     );
 }
