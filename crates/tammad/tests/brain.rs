@@ -444,7 +444,7 @@ async fn a_paid_seat_that_chose_lite_records_the_engine_of_its_run() {
     assert_not_done_locally(&run);
     assert_eq!(mock.count("/v1/lite/workflows/start"), 1);
     assert_eq!(mock.count("/v1/workflows/start"), 0);
-    // `brain.run.start` names no thread: a context of its own, still on Lite.
+    // `brain.run.start` runs as a workflow row: that row's context (origin issue), on Lite.
     let started = assert_v2_start(&mock, &[home.root.path().to_str().unwrap()]);
     assert!(
         started[0]["run_context"]["origin"] == "issue",

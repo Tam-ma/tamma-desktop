@@ -398,10 +398,22 @@ where
     }
 }
 
-/// The server holds this start's `client_request_id` for another request body
-/// (`409 conflict`; tamma-brain: "client_request_id reused with a different request").
+/// The message the full Brain and Lite send with `409 conflict` when a `client_request_id`
+/// comes back with another request body (tamma-brain `routes.rs`, Lite `seat.rs`).
+pub const REUSED_REQUEST_ID_MESSAGE: &str = "client_request_id reused with a different request";
+
+/// The server holds this start's `client_request_id` for another request body. Only that
+/// `409 conflict`: any other conflict (a cell's, a concurrent placement) is the start's answer.
 fn is_reused_request_id(e: &BrainClientError) -> bool {
-    e.http_status() == Some(409) && e.code() == Some(crate::protocol::ErrorCode::Conflict)
+    matches!(
+        e,
+        BrainClientError::Api {
+            status: 409,
+            code: Some(crate::protocol::ErrorCode::Conflict),
+            message,
+            ..
+        } if message == REUSED_REQUEST_ID_MESSAGE
+    )
 }
 
 /// The id a start retried after [`is_reused_request_id`] goes out with: bounded, opaque and
@@ -1648,8 +1660,8 @@ impl BrainService {
         }
     }
 
-    /// A chat run started from a thread, with that thread's run context (`None`: a context of
-    /// its own, [`Self::own_run_context`]) and a pre-drive gate/binding callback that runs
+    /// A chat run started from a thread, with that thread's run context (`None`, without the
+    /// workflow store: a context of its own, [`Self::own_run_context`]) and a pre-drive gate/binding callback that runs
     /// after start and before the first directive executes. It starts on the seat's engine.
     pub async fn run_from_chat_gated(
         &self,
@@ -1678,9 +1690,9 @@ impl BrainService {
             .await
     }
 
-    /// The run context of a start that names no thread (`brain.run.start`, the CLI's
-    /// `ai run start`): this device's id and a thread id of its own, origin `issue` (the start
-    /// carries an issue, not a chat message). Opaque ids only: with a `client_request_id` the
+    /// The run context of a start with no work row behind it (a chat start without the
+    /// workflow store; `brain.run.start` and the CLI's `ai run start` always have one): this
+    /// device's id and a thread id of its own, origin `issue`. Opaque ids only: with a `client_request_id` the
     /// thread id is a hash of it, so a repeated start (a restart, a retry) sends the same
     /// context and the server replays it; without one it is a new UUID.
     fn own_run_context(

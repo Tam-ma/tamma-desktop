@@ -412,8 +412,8 @@ async fn tamma_ai_free_and_paid_flows() {
     assert_eq!(v["command"], "ai.run.start");
     assert_eq!(v["status"], "completed", "{v}");
     assert_eq!(v["children"].as_array().unwrap().len(), 2);
-    // `tamma ai run start` names no thread: v2, every capability and a context of its own,
-    // opaque ids only (#1087).
+    // `tamma ai run start` goes through `brain.run.start`, which runs as a workflow row: v2,
+    // every capability and the row's context, salted opaque ids only (#1087).
     let starts: Vec<Value> = mock
         .requests()
         .into_iter()
@@ -436,9 +436,21 @@ async fn tamma_ai_free_and_paid_flows() {
     assert!(ctx.origin == tamma_brain_client::protocol::RunOrigin::Issue);
     let wire = cli_start["run_context"].to_string();
     assert!(
-        !wire.contains('/') && !wire.contains('\\') && !wire.contains("project"),
-        "the run context holds a path or a folder name"
+        !wire.contains('/') && !wire.contains('\\'),
+        "the run context holds a path"
     );
+    for (field, prefix) in [
+        ("thread_id", "t-"),
+        ("project_id", "p-"),
+        ("request_id", "r-"),
+    ] {
+        assert!(
+            cli_start["run_context"][field]
+                .as_str()
+                .is_some_and(|v| v.starts_with(prefix)),
+            "{field} is not a salted id"
+        );
+    }
     assert!(!v.to_string().contains(MARKER));
     let run_id = v["run_id"].as_str().unwrap().to_owned();
 

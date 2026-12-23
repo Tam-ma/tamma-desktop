@@ -664,6 +664,39 @@ fn orchestrator_commands_read_the_records_the_workflow_services_persist() {
 /// A Tamma AI start of work sends the origin, thread and request its requirements came from,
 /// or else the origin its start had; never `chat` for an issue or a connector, and only salted
 /// ids (#1099).
+/// A row bound to a run is never bound to another behind its back: binding again names the
+/// run the caller read on the row (a continuation's previous run), or the same run (#1099).
+#[test]
+fn a_bound_row_is_never_bound_to_another_run_behind_its_back() {
+    let (_h, _, wf, row) = cloud_run();
+    let id = row.workflow_id.as_str();
+    let bound = |wf: &tamma_workflows::Workflows| {
+        wf.workflow_row(id).unwrap().outputs["cloud_binding"]["run_id"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let before = bound(&wf);
+    wf.bind_cloud_workflow_run(id, "issue-to-pr", "run-a", true, before.as_deref())
+        .unwrap();
+    // The same run again: a replay, kept.
+    wf.bind_cloud_workflow_run(id, "issue-to-pr", "run-a", true, None)
+        .unwrap();
+    // Another run, without naming the one it replaces: refused, the row keeps its run.
+    let e = wf
+        .bind_cloud_workflow_run(id, "issue-to-pr", "run-b", true, None)
+        .unwrap_err();
+    assert_eq!(e.code, tamma_core::ErrorCode::Conflict);
+    // Naming a run the row is not bound to is refused too.
+    assert!(wf
+        .bind_cloud_workflow_run(id, "issue-to-pr", "run-b", true, Some("run-x"))
+        .is_err());
+    assert_eq!(bound(&wf).as_deref(), Some("run-a"));
+    // A continuation names the run it replaces.
+    wf.bind_cloud_workflow_run(id, "issue-to-pr", "run-b", true, Some("run-a"))
+        .unwrap();
+    assert_eq!(bound(&wf).as_deref(), Some("run-b"));
+}
+
 #[test]
 fn a_cloud_start_sends_the_origin_of_its_work_and_only_salted_ids() {
     let (h, _, wf, mut row) = cloud_run();

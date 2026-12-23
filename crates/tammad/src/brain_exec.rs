@@ -4535,11 +4535,17 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                             ));
                         }
                     }
+                    // A continuation replaces the run the row was bound to when it started.
+                    let replaces = wf_clone
+                        .outputs
+                        .get("cloud_binding")
+                        .and_then(|b| b["run_id"].as_str());
                     w.bind_cloud_workflow_run(
                         &wf_clone.workflow_id,
                         &playbook_owned,
                         run_id,
                         effective_dc,
+                        replaces,
                     )
                     .map_err(|e| tamma_brain_client::BrainClientError::Local(e.message))
                 }) as tamma_brain_client::service::RunStartedObserver

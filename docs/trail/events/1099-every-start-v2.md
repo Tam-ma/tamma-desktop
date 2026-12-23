@@ -24,6 +24,7 @@ After review:
 - A run context that can't be made fails the start.
 - A start refused with `409` for a reused `client_request_id` starts once more under a derived id. Playbook, devrun and requirements starts share this (`service::start_once_more_if_reused`), since all three bodies changed.
 - `validate_start` refuses a start without v2, a run context or capabilities, and returns the list the header repeats.
+- Third review: a repeated `brain.run.start` whose row is bound is answered from its run and sends no start, and `bind_cloud_workflow_run` refuses a row bound to another run unless the caller names the run it replaces (a continuation). The `409` re-send fires only on the server's own `client_request_id reused with a different request`. A context failure keeps its stable code (a locked keychain stays `BRAIN.KEYCHAIN_UNAVAILABLE`).
 - Second review: a `brain.run.start` sends its workflow row's thread (`cloud_run_context`), so a gate retry of the same work names the same thread. Without the workflow store the start is refused with `BRAIN.UNAVAILABLE`; the daemon has no start without a row. The `409` re-send logs only the derived id and has a dated removal note, tied to the server's 15-minute idempotency window.
 
 ## What we learned
@@ -35,6 +36,8 @@ After review:
 - No start may declare `read_only_steps`, `pr_delivery`, `preview_teardown` or `local_flows` until next-step, respond and resume send the capabilities header too (tamma-brain #119). A unit test guards it.
 - A change to the start body breaks the server's idempotency for a start that an older version sent and that crashed before its binding was saved. Plan the `409` path whenever a start body gains a field.
 - "Own context" is right only for a start that has no work behind it. A start with a workflow row must name the row's thread, or every retry of the same work looks like new work to the cell.
+- A recovery that re-sends a start under a new id can start a second run for work that already has one. Check the local binding first, and make the bind itself refuse a different run.
+- Key a retry on the server's exact refusal, not on its status code: `409 conflict` also means a cell's own conflict or a concurrent placement.
 - A conversion that returns `Option` on a start path silently changes what the start is: an unpinned hand-off, or a different context than its retry. Make it `Result`.
 
 ## Keep doing

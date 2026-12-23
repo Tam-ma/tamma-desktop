@@ -119,17 +119,26 @@ impl BrainRequirements {
 /// (`desktop-issue-cycle`) continues. An origin the wire does not know, or a device id that
 /// cannot be read, fails the start: it never goes out with another context.
 pub(crate) fn start_context(service: &BrainService, ctx: &RunContext) -> Result<WireContext> {
+    wire_start_context(service, ctx).map_err(|e| match e {
+        BrainClientError::Invalid(message) => WorkflowError::invalid(message),
+        e => remote_error(e),
+    })
+}
+
+/// [`start_context`] with Tamma AI's own error: a locked keychain stays
+/// `BRAIN.KEYCHAIN_UNAVAILABLE` for a caller that answers with it (`brain.run.start`).
+pub(crate) fn wire_start_context(
+    service: &BrainService,
+    ctx: &RunContext,
+) -> tamma_brain_client::BrainResult<WireContext> {
     let origin = match ctx.origin.as_str() {
         "chat" => RunOrigin::Chat,
         "issue" => RunOrigin::Issue,
         "connector" => RunOrigin::Connector,
-        _ => return Err(WorkflowError::invalid("unknown run origin")),
+        _ => return Err(BrainClientError::Invalid("unknown run origin".into())),
     };
     Ok(WireContext {
-        device_id: service
-            .device()
-            .map(|d| d.device_id().to_owned())
-            .map_err(remote_error)?,
+        device_id: service.device()?.device_id().to_owned(),
         thread_id: ctx.thread_id.clone(),
         project_id: ctx.project_id.clone(),
         request_id: ctx.request_id.clone(),

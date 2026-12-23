@@ -121,6 +121,17 @@ fn turn(role: Role) -> ExactCall {
     }
 }
 
+/// The next start is refused as the server refuses a `client_request_id` it holds for
+/// another request body.
+fn refuse_as_reused(mock: &MockBrain) {
+    mock.inject_with_message(
+        "/v1/workflows/start",
+        409,
+        tamma_brain_client::protocol::ErrorCode::Conflict,
+        tamma_brain_client::service::REUSED_REQUEST_ID_MESSAGE,
+    );
+}
+
 fn start_bodies(mock: &MockBrain) -> Vec<Value> {
     mock.requests()
         .into_iter()
@@ -395,11 +406,12 @@ async fn an_await_human_on_a_v1_shaped_answer_asks_the_person_the_same_way() {
     );
 }
 
-/// A start without a thread (`brain.run.start`, the CLI) makes a context of its own: this
-/// device, a thread id of its own, origin `issue`; the same `client_request_id` gives the same
-/// context, so the server can replay it.
+/// A start with no work row behind it (a chat start without the workflow store, the
+/// service's own `run_start`) makes a context of its own: this device, a thread id of its
+/// own, origin `issue`; the same `client_request_id` gives the same context, so the server
+/// can replay it. `brain.run.start` sends its row's context (`tammad` `brain_catalog`).
 #[tokio::test]
-async fn a_start_without_a_thread_sends_a_context_of_its_own() {
+async fn a_start_with_no_work_row_sends_a_context_of_its_own() {
     let s = seat("pro", Engine::Full).await;
     s.svc.run_start(start("simple.v1", true)).await.unwrap();
     s.svc
@@ -426,7 +438,7 @@ async fn a_start_without_a_thread_sends_a_context_of_its_own() {
         assert!(b["run_context"]["origin"] == "issue", "not origin issue");
         assert!(
             b["run_context"].get("project_id").is_none(),
-            "a start without a thread names a project"
+            "a start with no work row names a project"
         );
     }
     assert!(
@@ -511,18 +523,15 @@ async fn devrun_and_requirements_starts_declare_every_capability() {
 /// with another body gets `409 conflict`: it starts once more under the derived id.
 #[tokio::test]
 async fn devrun_and_requirements_starts_refused_for_a_reused_request_id_start_under_a_derived_id() {
-    use tamma_brain_client::protocol::ErrorCode;
     let s = seat("pro", Engine::Full).await;
-    s.mock
-        .inject("/v1/workflows/start", 409, ErrorCode::Conflict);
+    refuse_as_reused(&s.mock);
     if let Err(e) = s.svc.requirements_start(thread(), "req-reused").await {
         panic!(
             "the requirements start was not recovered: {}",
             e.stable_code()
         );
     }
-    s.mock
-        .inject("/v1/workflows/start", 409, ErrorCode::Conflict);
+    refuse_as_reused(&s.mock);
     // The body is what is checked; the mock runs a devrun only with a policy set.
     let _ = s
         .svc
@@ -553,8 +562,7 @@ async fn a_start_refused_for_a_reused_request_id_starts_once_under_a_derived_id(
     use tamma_brain_client::protocol::ErrorCode;
     let s = seat("pro", Engine::Full).await;
     s.mock.enable_idempotent_start_replay();
-    s.mock
-        .inject("/v1/workflows/start", 409, ErrorCode::Conflict);
+    refuse_as_reused(&s.mock);
     let v = s
         .svc
         .run_from_chat_gated(
@@ -591,8 +599,7 @@ async fn a_start_refused_for_a_reused_request_id_starts_once_under_a_derived_id(
             .count()
     };
     let steps_before = steps();
-    s.mock
-        .inject("/v1/workflows/start", 409, ErrorCode::Conflict);
+    refuse_as_reused(&s.mock);
     let mut again = start("simple.v1", true);
     again.client_request_id = Some("cid-simple.v1".into());
     let replayed = match s
@@ -615,10 +622,8 @@ async fn a_start_refused_for_a_reused_request_id_starts_once_under_a_derived_id(
     assert!(steps() == steps_before, "the replayed run was driven again");
 
     // Refused twice: the start fails.
-    s.mock
-        .inject("/v1/workflows/start", 409, ErrorCode::Conflict);
-    s.mock
-        .inject("/v1/workflows/start", 409, ErrorCode::Conflict);
+    refuse_as_reused(&s.mock);
+    refuse_as_reused(&s.mock);
     let e = s
         .svc
         .run_from_chat_gated(
@@ -630,4 +635,53 @@ async fn a_start_refused_for_a_reused_request_id_starts_once_under_a_derived_id(
         .await
         .unwrap_err();
     assert!(e.code() == Some(ErrorCode::Conflict), "not the conflict");
+}
+
+/// Any other `409 conflict` on a start (a cell's own, a concurrent placement) is the start's
+/// answer: it is not re-sent under another id.
+#[tokio::test]
+async fn another_conflict_on_a_start_is_its_answer_and_not_re_sent() {
+    use tamma_brain_client::protocol::ErrorCode;
+    let s = seat("pro", Engine::Full).await;
+    s.mock.inject_with_message(
+        "/v1/workflows/start",
+        409,
+        ErrorCode::Conflict,
+        "run already placed on another cell",
+    );
+    let e = match s
+        .svc
+        .run_from_chat_gated(
+            start("simple.v1", true),
+            Some(thread()),
+            Arc::new(Stages::default()),
+            None,
+        )
+        .await
+    {
+        Ok(_) => panic!("the conflict was not the start's answer"),
+        Err(e) => e,
+    };
+    assert!(e.code() == Some(ErrorCode::Conflict), "not the conflict");
+    assert!(
+        start_bodies(&s.mock).is_empty(),
+        "the start was sent again after another conflict"
+    );
+    s.mock.inject_with_message(
+        "/v1/workflows/start",
+        409,
+        ErrorCode::Conflict,
+        "run already placed on another cell",
+    );
+    assert!(
+        s.svc
+            .requirements_start(thread(), "req-other-conflict")
+            .await
+            .is_err(),
+        "the requirements start was recovered from another conflict"
+    );
+    assert!(
+        start_bodies(&s.mock).is_empty(),
+        "the requirements start was sent again after another conflict"
+    );
 }

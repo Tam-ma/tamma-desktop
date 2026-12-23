@@ -165,7 +165,7 @@ struct State {
     jtis: HashSet<String>,
     runs: HashMap<String, RunState>,
     next_run: u32,
-    injected: VecDeque<(String, u16, ErrorCode)>,
+    injected: VecDeque<(String, u16, ErrorCode, String)>,
     fan_in_verified: bool,
     receipts: Vec<Value>,
     request_bodies: Vec<Value>,
@@ -571,8 +571,15 @@ impl MockBrain {
 
     /// The next request to `path` fails with `status` / `code` (queued, one per call).
     pub fn inject(&self, path: &str, status: u16, code: ErrorCode) {
+        self.inject_with_message(path, status, code, "injected");
+    }
+
+    /// As [`Self::inject`], with the error's `message` (the server's wording, such as
+    /// `client_request_id reused with a different request`).
+    pub fn inject_with_message(&self, path: &str, status: u16, code: ErrorCode, message: &str) {
         if let Ok(mut s) = self.state.lock() {
-            s.injected.push_back((path.to_owned(), status, code));
+            s.injected
+                .push_back((path.to_owned(), status, code, message.to_owned()));
         }
     }
 
@@ -838,9 +845,9 @@ fn handle_with_headers(ctx: &Ctx, req: &Request) -> (u16, Value, Option<String>)
             let (s, b) = err(500, ErrorCode::Internal, "poisoned");
             return (s, b, None);
         };
-        if let Some(i) = st.injected.iter().position(|(p, _, _)| *p == req.path) {
-            if let Some((_, status, code)) = st.injected.remove(i) {
-                let (s, b) = err(status, code, "injected");
+        if let Some(i) = st.injected.iter().position(|(p, _, _, _)| *p == req.path) {
+            if let Some((_, status, code, message)) = st.injected.remove(i) {
+                let (s, b) = err(status, code, &message);
                 return (s, b, None);
             }
         }
@@ -934,9 +941,9 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
     let Ok(mut st) = ctx.state.lock() else {
         return err(500, ErrorCode::Internal, "poisoned");
     };
-    if let Some(i) = st.injected.iter().position(|(p, _, _)| *p == req.path) {
-        if let Some((_, status, code)) = st.injected.remove(i) {
-            return err(status, code, "injected");
+    if let Some(i) = st.injected.iter().position(|(p, _, _, _)| *p == req.path) {
+        if let Some((_, status, code, message)) = st.injected.remove(i) {
+            return err(status, code, &message);
         }
     }
     let auth = req
@@ -1133,9 +1140,9 @@ fn gh_handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         return err(500, ErrorCode::Internal, "poisoned");
     };
     let path = req.path.split('?').next().unwrap_or_default().to_owned();
-    if let Some(i) = st.injected.iter().position(|(p, _, _)| *p == path) {
-        if let Some((_, status, code)) = st.injected.remove(i) {
-            return err(status, code, "injected");
+    if let Some(i) = st.injected.iter().position(|(p, _, _, _)| *p == path) {
+        if let Some((_, status, code, message)) = st.injected.remove(i) {
+            return err(status, code, &message);
         }
     }
     let auth = req

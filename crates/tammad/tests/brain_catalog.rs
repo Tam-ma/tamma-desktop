@@ -1232,6 +1232,134 @@ async fn brain_run_start_idempotency_retry_conflict_and_secret_scrubbing() {
     d.shutdown().await;
 }
 
+/// A `brain.run.start` repeated for the same work never starts a second run (#1099):
+/// - in the upgrade window (an older version's start holds the id), it starts once under the
+///   derived id;
+/// - repeated once its row is bound, even if the server would refuse the id as reused, it is
+///   answered from that run and sends no start;
+/// - the same id with other inputs is refused before anything is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_brain_run_start_never_starts_a_second_run() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let seat = format!("h.{claims}.s");
+    let mock = MockBrain::start(&seat, MARKER).await.unwrap();
+    mock.set_catalog(vec![entry(
+        "repo-audit",
+        "Audit repository",
+        WorkflowCatalogTier::Lite,
+        false,
+        vec![Role::Researcher],
+        true,
+        None,
+    )]);
+    mock.set_playbook(
+        "repo-audit",
+        vec![(
+            "audit",
+            Role::Researcher,
+            vec![ExactCall::ProviderTurn {
+                role: Role::Researcher,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns: Some(2),
+                skill: None,
+                timeout_ms: None,
+            }],
+        )],
+        MARKER,
+    );
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let d = start_daemon(&home, &mock, &factory, None).await;
+    let mut c = client(&d).await;
+    let repo = init_git_repo(&home.dir.path().join("shop"), &[("README.md", "hi\n")]);
+    c.call("project.add", json!({"path": repo})).await.unwrap();
+    setup_seat_and_accounts(&mut c, &seat, "lite").await;
+    c.call("governance.dial.set", json!({"value": 100}))
+        .await
+        .unwrap();
+    c.call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+    let start_path = "/v1/lite/workflows/start";
+    let refuse_as_reused = || {
+        mock.inject_with_message(
+            start_path,
+            409,
+            ErrorCode::Conflict,
+            tamma_brain_client::service::REUSED_REQUEST_ID_MESSAGE,
+        )
+    };
+    let sent = || {
+        mock.requests()
+            .into_iter()
+            .filter(|(p, _)| p.ends_with(start_path))
+            .map(|(_, b)| {
+                b["client_request_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let start = |title: &str| {
+        json!({
+            "workflow_id": "repo-audit",
+            "client_request_id": "req-once",
+            "issue": {"title": title},
+            "wait": true,
+        })
+    };
+
+    // The upgrade window: refused as reused, it starts once under the derived id.
+    refuse_as_reused();
+    factory
+        .account("ranked")
+        .next_interactive_turn(InteractiveTurn {
+            text_after: "Audited once.".into(),
+            ..Default::default()
+        });
+    let first = c
+        .call("brain.run.start", start("Audit once"))
+        .await
+        .unwrap();
+    assert_eq!(
+        first["status"], "completed",
+        "the first start did not complete"
+    );
+    let after_first = sent();
+    assert!(
+        after_first.len() == 1 && after_first[0].starts_with("v2-"),
+        "expected one start under the derived id"
+    );
+
+    // Bound: the repeat is answered from its run, even when the id would be refused again.
+    refuse_as_reused();
+    let again = c
+        .call("brain.run.start", start("Audit once"))
+        .await
+        .unwrap();
+    assert_eq!(
+        again["run_id"], first["run_id"],
+        "the repeat named another run"
+    );
+    assert_eq!(
+        again["local_workflow_id"], first["local_workflow_id"],
+        "the repeat named other work"
+    );
+    assert_eq!(sent(), after_first, "the bound repeat sent a start");
+
+    // The same id with other inputs: refused before anything is sent.
+    assert!(
+        c.call("brain.run.start", start("Audit something else"))
+            .await
+            .is_err(),
+        "the same id with other inputs was taken"
+    );
+    assert_eq!(sent(), after_first, "the conflicting repeat sent a start");
+    d.shutdown().await;
+}
+
 /// Catalog hygiene: held playbook roles are omitted from `provider.roles.get`, `401` auth
 /// errors never fall back to stale cache, `404` clears any cached catalog for that engine,
 /// and switching seats isolates cached catalogs.
