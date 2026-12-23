@@ -4841,7 +4841,9 @@ impl Workflows {
 
     /// Sweeps workflows waiting in `cloud_backoff` and active devruns waiting in
     /// `unknown_instance` backoff whose `retry_after_ms` deadline has elapsed, resuming them
-    /// automatically. Returns the resumed workflow/devrun ids.
+    /// automatically, and asks again about requirements runs the server could not find
+    /// (`Workflows::requirements_unknown_tick`). Returns the resumed workflow/devrun/requirements
+    /// run ids.
     pub fn backoff_tick(&self) -> Result<Vec<String>> {
         let now_ms = self.now_ms();
         let wf_ids: Vec<String> = self.read(|c| {
@@ -4888,6 +4890,8 @@ impl Workflows {
             self.kick_devrun(&run_id);
             resumed.push(run_id);
         }
+        // Requirements runs the server could not find, asked again once their spacing passed.
+        resumed.extend(self.requirements_unknown_tick()?);
         Ok(resumed)
     }
 

@@ -420,15 +420,8 @@ impl RequirementsBackend for BrainRequirements {
         };
         match self.block(self.service.requirements_next_step(&req)) {
             Ok(r) => Ok(advance(r)),
-            Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
-                token: token.to_owned(),
-                decision: ReqDecision::Halt {
-                    code: "unknown_instance".into(),
-                    message: "The remote requirements run expired; continuing from local state."
-                        .into(),
-                },
-                remote_run_id: None,
-            }),
+            // `unknown_instance` fails the call (`RUN_UNKNOWN_CODE`): one is no proof the run
+            // is gone, so the runtime counts spaced tries before it continues here.
             Err(e) => Err(remote_error(e)),
         }
     }
@@ -448,15 +441,8 @@ impl RequirementsBackend for BrainRequirements {
                 .requirements_respond(run_id, token, wait_id, choice, by),
         ) {
             Ok(r) => Ok(advance(r)),
-            Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
-                token: token.to_owned(),
-                decision: ReqDecision::Halt {
-                    code: "unknown_instance".into(),
-                    message: "The remote requirements run expired; continuing from local state."
-                        .into(),
-                },
-                remote_run_id: None,
-            }),
+            // `unknown_instance` fails the call (`RUN_UNKNOWN_CODE`): one is no proof the run
+            // is gone, so the runtime counts spaced tries before it continues here.
             Err(e) => Err(remote_error(e)),
         }
     }
@@ -536,6 +522,7 @@ impl RequirementsBackend for BrainRequirements {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tamma_workflows::requirements::RUN_UNKNOWN_CODE;
 
     #[test]
     fn a_server_error_keeps_its_code_and_never_its_text() {
@@ -653,6 +640,19 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(decision(d), ReqDecision::Halt { code, .. } if code == "cancelled"));
+    }
+
+    /// The runtime counts a "not found" by this code: the cell's `unknown_instance` must map to
+    /// it.
+    #[test]
+    fn unknown_instance_fails_a_call_with_the_code_the_runtime_counts() {
+        let err = remote_error(BrainClientError::Api {
+            status: 404,
+            code: Some(ErrorCode::UnknownInstance),
+            message: "no such instance".into(),
+            retry_after_ms: None,
+        });
+        assert_eq!(err.stable_code(), Some(RUN_UNKNOWN_CODE));
     }
 
     #[test]

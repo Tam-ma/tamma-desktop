@@ -480,6 +480,18 @@ pub(crate) fn unknown_tries(conn: &Connection, run_id: &str) -> Result<UnknownTr
     )?)
 }
 
+/// Open server runs the server could not find, last asked about at or before `before_ms`.
+pub(crate) fn unknown_due(conn: &Connection, before_ms: i64) -> Result<Vec<RequirementsRunRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "{SELECT} WHERE status = ?1 AND engine != 'local' AND unknown_tries > 0
+            AND unknown_at_ms <= ?2 ORDER BY run_id"
+    ))?;
+    let rows = stmt
+        .query_map(params![status::ACTIVE, before_ms], row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 pub(crate) fn set_unknown_tries(conn: &Connection, run_id: &str, t: UnknownTries) -> Result<()> {
     conn.execute(
         "UPDATE requirements_runs SET unknown_tries = ?2, unknown_at_ms = ?3 WHERE run_id = ?1",

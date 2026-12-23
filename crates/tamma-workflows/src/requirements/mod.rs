@@ -311,6 +311,10 @@ pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// The stable code a backend's call fails with when the server could not find the run
+/// (`unknown_instance`). Counted like [`RunAsked::Unknown`]: one is no proof.
+pub const RUN_UNKNOWN_CODE: &str = "TAMMA_AI.UNKNOWN_INSTANCE";
+
 /// What the server says of one run asked by its token ([`RequirementsBackend::ended`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunAsked {

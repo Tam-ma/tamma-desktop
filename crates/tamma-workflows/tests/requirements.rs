@@ -4218,6 +4218,9 @@ struct EmptyDirectory {
     local: tamma_workflows::requirements::LocalBackend,
     asked: Option<Mutex<Result<RunAsked>>>,
     calls: Mutex<usize>,
+    /// The person's answer meets the cell's "not found".
+    answer_not_found: AtomicBool,
+    answers: Mutex<usize>,
 }
 
 impl EmptyDirectory {
@@ -4226,6 +4229,8 @@ impl EmptyDirectory {
             local: tamma_workflows::requirements::LocalBackend::default(),
             asked: asked.map(Mutex::new),
             calls: Mutex::new(0),
+            answer_not_found: AtomicBool::new(false),
+            answers: Mutex::new(0),
         })
     }
     fn set(&self, asked: Result<RunAsked>) {
@@ -4274,6 +4279,14 @@ impl RequirementsBackend for EmptyDirectory {
         by: Option<&str>,
         n: i64,
     ) -> Result<tamma_workflows::requirements::Advance> {
+        *self.answers.lock().unwrap() += 1;
+        if self.answer_not_found.load(Ordering::SeqCst) {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidRequest,
+                tamma_workflows::requirements::RUN_UNKNOWN_CODE,
+                "Tamma AI could not take this step. Tamma tries again.",
+            ));
+        }
         self.local.respond(run_id, t, w, c, by, n)
     }
     fn active(
@@ -4479,6 +4492,100 @@ fn a_run_the_server_cannot_find_continues_here_only_after_spaced_tries() {
             .as_str()
             .is_some_and(|e| e.contains(&format!("asked {tries} times"))),
         "{saved}"
+    );
+}
+
+#[test]
+/// While Tamma keeps running, a waiting run the server could not find is asked about again
+/// by the periodic sweep, a try counted only once its spacing passed, and it continues here
+/// only after enough tries: no restart or thread opening is needed.
+fn a_waiting_run_the_server_cannot_find_is_asked_again_while_tamma_runs() {
+    let h = Harness::new();
+    drop(h.open());
+    seed_requirements_wait(&h, "req-missing", "missing");
+    let backend = EmptyDirectory::answering(Some(Ok(RunAsked::Unknown)));
+    let spacing = i64::try_from(h.config().requirements.unknown_spacing_secs * 1000).unwrap();
+    let tries = h.config().requirements.unknown_tries;
+    resume_with(&h, backend.clone());
+    let wf = h.open();
+    wf.set_requirements_brain(backend.clone());
+    wf.set_kicker(Arc::new(|_| {}));
+
+    assert!(wf.backoff_tick().unwrap().is_empty(), "not yet due");
+    assert_eq!(backend.calls(), 1);
+    for n in 2..tries {
+        h.clock.advance(spacing);
+        assert_eq!(wf.backoff_tick().unwrap(), ["req-missing"]);
+        assert_eq!(backend.calls(), usize::try_from(n).unwrap());
+        assert_eq!(
+            get(&wf, "req-missing")["engine"],
+            "brain",
+            "still waiting after {n}"
+        );
+    }
+    h.clock.advance(spacing);
+    assert_eq!(wf.backoff_tick().unwrap(), ["req-missing"]);
+    let saved = get(&wf, "req-missing");
+    assert_eq!(saved["engine"], "local", "{saved}");
+    assert_eq!(
+        saved["status"], "active",
+        "never ended or cancelled: {saved}"
+    );
+    assert!(wf.backoff_tick().unwrap().is_empty(), "nothing left to ask");
+}
+
+#[test]
+/// The person's answer that meets the cell's "not found" is no proof either: the answer is
+/// kept and sent again by the periodic sweep once the spacing passed, and only enough spaced
+/// tries move the run onto local recovery (still active, never ended or cancelled).
+fn an_answer_the_server_cannot_find_is_sent_again_and_continues_here_only_after_spaced_tries() {
+    let h = Harness::new();
+    drop(h.open());
+    seed_requirements_wait(&h, "req-missing", "missing");
+    let backend = EmptyDirectory::answering(Some(Ok(RunAsked::Open)));
+    backend.answer_not_found.store(true, Ordering::SeqCst);
+    let spacing = i64::try_from(h.config().requirements.unknown_spacing_secs * 1000).unwrap();
+    let tries = h.config().requirements.unknown_tries;
+    let kicked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let wf = h.open();
+    wf.set_requirements_brain(backend.clone());
+    let k = kicked.clone();
+    wf.set_kicker(Arc::new(move |id| k.lock().unwrap().push(id)));
+
+    respond(&wf, "req-missing", "proceed");
+    wf.requirements_drive("req-missing").unwrap();
+    assert_eq!(*backend.answers.lock().unwrap(), 1);
+    let saved = get(&wf, "req-missing");
+    assert_eq!(saved["engine"], "brain", "{saved}");
+    assert!(
+        saved["last_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("asks again")),
+        "{saved}"
+    );
+    assert!(wf.backoff_tick().unwrap().is_empty(), "not yet due");
+    for n in 2..=tries {
+        h.clock.advance(spacing);
+        kicked.lock().unwrap().clear();
+        assert_eq!(wf.backoff_tick().unwrap(), ["req-missing"]);
+        assert_eq!(
+            *kicked.lock().unwrap(),
+            ["req-missing"],
+            "the answer is sent again"
+        );
+        wf.requirements_drive("req-missing").unwrap();
+        assert_eq!(
+            *backend.answers.lock().unwrap(),
+            usize::try_from(n).unwrap()
+        );
+    }
+    let saved = get(&wf, "req-missing");
+    assert_eq!(saved["engine"], "local", "{saved}");
+    assert_eq!(saved["status"], "active", "{saved}");
+    assert_eq!(events(&h, "REQUIREMENTS.RUN.CONTINUED_HERE").len(), 1);
+    assert!(
+        wf.backoff_tick().unwrap().is_empty(),
+        "nothing left to send"
     );
 }
 

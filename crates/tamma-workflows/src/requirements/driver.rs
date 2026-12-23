@@ -1393,6 +1393,26 @@ impl Workflows {
                     self.stop_work_run(&row, &e)?;
                     return Ok(status::HALTED.into());
                 }
+                // One "not found" is no proof (the cell says it for a run it only failed to
+                // load): the call is kept for the next try, and only enough spaced tries move
+                // the run onto local recovery, which this pass then drives.
+                Err(e) if e.stable_code() == Some(super::RUN_UNKNOWN_CODE) => {
+                    if !self.requirements_unknown(&row)? {
+                        return Ok(row.status);
+                    }
+                    self.requirements_apply(
+                        run_id,
+                        Advance {
+                            token,
+                            decision: ReqDecision::Halt {
+                                code: "unknown_instance".into(),
+                                message: String::new(),
+                            },
+                            remote_run_id: None,
+                        },
+                    )?;
+                    self.requirements_continues_here(run_id)?;
+                }
                 Err(e) => {
                     self.requirements_error(&row, &e)?;
                     return Ok(row.status);
@@ -1551,6 +1571,92 @@ impl Workflows {
                 None
             }
         }
+    }
+
+    /// What the server said of a run asked about by its token, applied: on to local recovery
+    /// (ended there, its token refused, or not found enough times), or kept and said why.
+    fn requirements_settle_asked(
+        &self,
+        row: &RequirementsRunRow,
+        asked: Result<RunAsked>,
+    ) -> Result<()> {
+        let wait_id = row.wait.as_ref().map(|w| w.wait_id.as_str());
+        match asked {
+            Ok(RunAsked::Ended) => self.requirements_end_missing(&row.run_id, wait_id, None),
+            Ok(RunAsked::Rejected) => {
+                self.requirements_end_missing(&row.run_id, wait_id, Some(REJECTED))
+            }
+            Ok(RunAsked::Unknown) => {
+                if self.requirements_unknown(row)? {
+                    let note = self.unknown_note();
+                    self.requirements_end_missing(&row.run_id, wait_id, Some(&note))?;
+                }
+                Ok(())
+            }
+            Ok(RunAsked::Open) => self.requirements_found(row),
+            Ok(RunAsked::WrongAccount) => {
+                self.requirements_unasked(row, WRONG_ACCOUNT, "wrong_account")
+            }
+            Ok(RunAsked::Unreachable) => self.requirements_unasked(row, UNASKED, "unreachable"),
+            Err(e) => {
+                let text = format!("{COULD_NOT_ASK}{}", e.message);
+                self.requirements_unasked(row, &text, e.stable_code().unwrap_or("unknown"))
+            }
+        }
+    }
+
+    /// What a run says once it continues here after the server could not find it enough times.
+    fn unknown_note(&self) -> String {
+        let n = self.cfg.requirements.unknown_tries;
+        format!("Tamma AI could not find this run when asked {n} times, so it continues on this computer from where it was.")
+    }
+
+    /// A run moved onto local recovery after the server could not find it enough times: it
+    /// says so, and the count goes.
+    fn requirements_continues_here(&self, run_id: &str) -> Result<()> {
+        let note = self.unknown_note();
+        let now_ms = self.now_ms();
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE requirements_runs SET last_error = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+                params![run_id, note, now_ms],
+            )?;
+            store::set_unknown_tries(tx, run_id, store::UnknownTries::default())?;
+            let row = store::load(tx, run_id)?;
+            event(tx, "REQUIREMENTS.RUN.CONTINUED_HERE", &row, json!({"code": "unknown_instance"}))
+        })
+    }
+
+    /// Requirements runs the server could not find, asked about again once their spacing has
+    /// passed, while Tamma keeps running (a resume asks too). A run waiting for the person is
+    /// asked about itself; one whose call met the "not found" makes that call again. Returns
+    /// their run ids.
+    pub(crate) fn requirements_unknown_tick(&self) -> Result<Vec<String>> {
+        let spacing_ms = i64::try_from(
+            self.cfg
+                .requirements
+                .unknown_spacing_secs
+                .saturating_mul(1000),
+        )
+        .unwrap_or(i64::MAX);
+        let before_ms = self.now_ms().saturating_sub(spacing_ms);
+        let due = self.read(|c| store::unknown_due(c, before_ms))?;
+        if due.is_empty() {
+            return Ok(Vec::new());
+        }
+        let backend = self.requirements_backend("brain")?;
+        let mut asked = Vec::new();
+        for row in due {
+            match (row.phase == phase::HUMAN && row.pending_choice.is_none())
+                .then_some(row.bookmark_token.as_deref())
+                .flatten()
+            {
+                Some(token) => self.requirements_settle_asked(&row, backend.ended(token))?,
+                None => self.kick_requirements(&row.run_id),
+            }
+            asked.push(row.run_id);
+        }
+        Ok(asked)
     }
 
     /// A run missing from the server's lists that the server could not answer for: it keeps
@@ -3129,41 +3235,8 @@ impl Workflows {
                         })
                         .collect();
                     for (row, asked) in asked {
-                        let Some(asked) = asked else { continue };
-                        let wait_id = row.wait.as_ref().map(|w| w.wait_id.as_str());
-                        match asked {
-                            Ok(RunAsked::Ended) => {
-                                self.requirements_end_missing(&row.run_id, wait_id, None)?
-                            }
-                            Ok(RunAsked::Rejected) => {
-                                self.requirements_end_missing(&row.run_id, wait_id, Some(REJECTED))?
-                            }
-                            Ok(RunAsked::Unknown) => {
-                                if self.requirements_unknown(row)? {
-                                    let n = self.cfg.requirements.unknown_tries;
-                                    let note = format!("Tamma AI could not find this run when asked {n} times, so it continues on this computer from where it was.");
-                                    self.requirements_end_missing(
-                                        &row.run_id,
-                                        wait_id,
-                                        Some(&note),
-                                    )?;
-                                }
-                            }
-                            Ok(RunAsked::Open) => self.requirements_found(row)?,
-                            Ok(RunAsked::WrongAccount) => {
-                                self.requirements_unasked(row, WRONG_ACCOUNT, "wrong_account")?
-                            }
-                            Ok(RunAsked::Unreachable) => {
-                                self.requirements_unasked(row, UNASKED, "unreachable")?
-                            }
-                            Err(e) => {
-                                let text = format!("{COULD_NOT_ASK}{}", e.message);
-                                self.requirements_unasked(
-                                    row,
-                                    &text,
-                                    e.stable_code().unwrap_or("unknown"),
-                                )?
-                            }
+                        if let Some(asked) = asked {
+                            self.requirements_settle_asked(row, asked)?;
                         }
                     }
                     // Runs ended here whose server run is still open (a cancel that did not
