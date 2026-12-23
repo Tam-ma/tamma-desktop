@@ -1871,6 +1871,36 @@ impl tamma_providers::turns::AgentChannel for AgentChannelBridge {
         let queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
         let _ = queue.send(record);
     }
+
+    fn asks_in_main_chat(&self, workflow_id: &str) -> bool {
+        self.wf
+            .upgrade()
+            .is_some_and(|wf| wf.asks_in_main_chat(workflow_id))
+    }
+
+    fn held_command(&self, ask: &tamma_providers::turns::HeldCommandAsk) -> bool {
+        let Some(wf) = self.wf.upgrade() else {
+            return false;
+        };
+        match wf.hold_step_command(ask) {
+            Ok(held) => {
+                // The Orchestrator's wake-up starts off the turn's approval path.
+                let weak = Arc::downgrade(&wf);
+                let _ = std::thread::Builder::new()
+                    .name("tamma-held-command-wake".into())
+                    .spawn(move || {
+                        if let Some(wf) = weak.upgrade() {
+                            wf.flush_ask_wakes();
+                        }
+                    });
+                held
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "keeping a step's held command for the person failed");
+                false
+            }
+        }
+    }
 }
 
 #[cfg(test)]

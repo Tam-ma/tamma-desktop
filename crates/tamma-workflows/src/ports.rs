@@ -718,6 +718,18 @@ pub trait Agent: Send + Sync + Debug {
     fn begin_drive(&self, _workflow: &str) {}
     fn end_drive(&self, _workflow: &str) {}
     fn cancel(&self, _workflow: &str) {}
+    /// The person's answer from the main chat to a workflow step's held command: resumes the
+    /// parked call `request_id` of `turn_id` (`allow`: exactly that call runs; otherwise it is
+    /// refused and the step goes on). `false` when the call no longer waits.
+    fn answer_held_command(
+        &self,
+        _turn_id: &str,
+        _request_id: &str,
+        _allow: bool,
+        _decided_by: &str,
+    ) -> bool {
+        false
+    }
     /// Whether at least one eligible account can run `req` right now (honoring
     /// `req.exclude_accounts`). Defaults to `false` for single-backend test doubles.
     fn has_eligible_account(&self, _req: &AgentRequest) -> bool {
@@ -1001,6 +1013,17 @@ impl Agent for HubAgent {
     }
     fn cancel(&self, workflow: &str) {
         self.turns.cancel_workflow(workflow);
+    }
+    fn answer_held_command(
+        &self,
+        turn_id: &str,
+        request_id: &str,
+        allow: bool,
+        decided_by: &str,
+    ) -> bool {
+        self.turns
+            .answer_in_main_chat(turn_id, request_id, allow, decided_by)
+            .is_ok()
     }
     fn has_eligible_account(&self, req: &AgentRequest) -> bool {
         self.turn_spec(req)

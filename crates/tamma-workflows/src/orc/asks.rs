@@ -8,6 +8,14 @@
 //!   (`REQUIREMENTS.RUN.WAITING`),
 //! - the card of a coding or debugging run that stopped (`WORKFLOW.LIFECYCLE.ESCALATED`).
 //!
+//! One more kind is held here but is never the Orchestrator's to answer: a workflow step's
+//! shell command the rules held ([`STEP_COMMAND`], [`hold_step_command`]). Its question goes
+//! straight to the person in the main chat (no card, in either chat), the step's call waits
+//! for their answer, and only their own reply, passed on with `workflow.answer` and its
+//! `person_message_id`, answers it. That answer is remembered as the person's decision for
+//! exactly that command (its key from [`tamma_decide::approval_memory::shape_key`]) and resumes
+//! the waiting call. The Orchestrator's own `workflow.answer` is refused.
+//!
 //! The ask is held: no card reaches the person, and the Orchestrator is woken with the
 //! question (`run.asks`). It answers with `workflow.answer` (recorded as answered by the
 //! Orchestrator, never as the person), or decides the person is needed: it asks them in chat,
@@ -35,6 +43,9 @@ pub(crate) const DEVRUN: &str = "devrun";
 pub(crate) const REQUIREMENTS: &str = "requirements";
 /// The card of a coding or debugging run that stopped (keyed by its bookmark).
 pub(crate) const ESCALATION: &str = "escalation";
+/// A workflow step's shell command the rules held, for the person in the main chat (keyed by
+/// the run, the step and the command's remembered-decision key).
+pub(crate) const STEP_COMMAND: &str = "step_command";
 /// Who answered, as events and receipts record it.
 pub(crate) const BY: &str = "orchestrator";
 /// Who answered when the Orchestrator forwards a verified person chat reply.
@@ -47,6 +58,13 @@ const USED_PERSON_REPLY_SCOPE: &str = "orc.used_person_reply";
 pub(crate) const WAKE_KIND: &str = "run.asks";
 /// Why the woken turn cannot start another run for the same work.
 const REASON: &str = "This run is still open and waits on a question held for you. Answer it with workflow.answer, or give it to the person with workflow.ask_person.";
+/// Why the woken turn cannot start another run for the same work, while a step's command
+/// waits for the person.
+const STEP_COMMAND_REASON: &str = "This run is still open: one of its steps waits on the person's answer to a command, in the main chat.";
+/// Why the Orchestrator's own answer to a step's command is refused.
+const STEP_COMMAND_PERSON_ONLY: &str = "Only the person can allow or refuse this command: it is already in the main chat. When they reply, pass their reply on with workflow.answer and person_message_id.";
+/// Why an answer to a step's command whose step moved on is refused.
+const STEP_COMMAND_MOVED_ON: &str = "The step that asked has moved on since, so this answer is not kept: nothing was remembered, and the command is asked again if a step needs it.";
 /// The most of one question's text a wake-up carries.
 const MAX_TEXT: usize = 1200;
 
@@ -210,6 +228,146 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
     Ok(message_id)
 }
 
+/// The held ask of one step's command: the same run, step and command (its remembered-decision
+/// key) is the same question, however often the step tries it.
+fn step_command_id(ask: &tamma_providers::turns::HeldCommandAsk) -> String {
+    use sha2::{Digest, Sha256};
+    let step = ask
+        .stage_id
+        .as_deref()
+        .or(ask.step_id.as_deref())
+        .unwrap_or_default();
+    let digest = Sha256::digest(format!("{}\n{step}\n{}", ask.workflow_id, ask.key.key));
+    format!("sc-{}", &hex::encode(digest)[..24])
+}
+
+/// Puts a step's held command to the person in the main chat (`ask`, its command and folder
+/// already masked) and tells the Orchestrator, which never answers it. The same step asking
+/// for the same command again (a retry, or after a restart) finds the question already there:
+/// the waiting call is bound to it, and nothing is asked twice. Returns the wake-up's message
+/// id when a new question went out, to dispatch once the transaction commits.
+pub(crate) fn hold_step_command(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    ask: &tamma_providers::turns::HeldCommandAsk,
+    now: &str,
+) -> Result<Option<String>> {
+    let id = step_command_id(ask);
+    let k = key(STEP_COMMAND, &id);
+    if let Some(mut e) = crate::inputs::kept(tx, SCOPE, &k)? {
+        if step_command_current(tx, &e)? {
+            e["turn_id"] = json!(ask.turn_id);
+            e["request_id"] = json!(ask.request_id);
+            crate::inputs::keep(tx, SCOPE, &k, &e)?;
+            return Ok(None);
+        }
+        // Its step moved on and came back: a new question.
+        settled(tx, STEP_COMMAND, &id)?;
+    }
+    let command = clip(&ask.command);
+    let folder = if ask.folder.is_empty() {
+        String::new()
+    } else {
+        format!(" (in {})", clip(&ask.folder))
+    };
+    let question = format!(
+        "A step of run {} needs to run a command that Tamma's rules do not clear:\n`{command}`{folder}\nAllow it? Your answer is remembered for exactly this command in this project, and the step goes on at once. Reply \"allow\" or \"don't allow\".",
+        wf.workflow_id
+    );
+    let shown = crate::orc::record_message(
+        tx,
+        &crate::orc::OrcMessage {
+            channel: "chat",
+            direction: "outbound",
+            project_id: &wf.project_id,
+            kind: STEP_COMMAND,
+            body: json!({"text": question, "workflow_id": wf.workflow_id, "ask_id": id}),
+            correlation_id: None,
+            causation_id: None,
+        },
+        now,
+    )?;
+    ev(
+        "ORC.MESSAGE.APPENDED",
+        json!({"projectId": wf.project_id, "text": question, "author": "orc", "messageId": shown,
+            "kind": STEP_COMMAND, "workflowId": wf.workflow_id}),
+    )
+    .tag("projectId", &wf.project_id)
+    .tag("workflowId", &wf.workflow_id)
+    .emit(tx)?;
+    record_wait_shown(tx, STEP_COMMAND, &id, &id, &wf.project_id, &shown, None)?;
+    let text = format!(
+        "Run {wf_id} is not done: one of its steps waits on a command only the person may allow, and the question is already in the main chat:\n`{command}`{folder}\nThis is the person's decision: never answer it yourself, and never tell them to answer a card. When the person replies to it, pass their reply on with workflow.answer (workflow_id {wf_id}, choice allow or deny, person_message_id the message id of their reply). Their answer is remembered for exactly this command.",
+        wf_id = wf.workflow_id
+    );
+    let context = json!({
+        "kind": STEP_COMMAND,
+        "workflow_id": wf.workflow_id,
+        "ask_id": id,
+        "command": command,
+        "folder": ask.folder,
+        "options": ["allow", "deny"],
+    });
+    let message_id =
+        crate::orc::run_wake_with(tx, wf, WAKE_KIND, text, STEP_COMMAND_REASON, context, now)?;
+    crate::inputs::keep(
+        tx,
+        SCOPE,
+        &k,
+        &json!({
+            "kind": STEP_COMMAND,
+            "id": id,
+            "wait_id": id,
+            "workflow_id": wf.workflow_id,
+            "project_id": wf.project_id,
+            "message_id": message_id,
+            "awaiting_chat": true,
+            "turn_id": ask.turn_id,
+            "request_id": ask.request_id,
+            "stage_id": ask.stage_id,
+            "step_id": ask.step_id,
+            "stage_index": wf.stage_index,
+            "key": ask.key,
+            "command": command,
+            "folder": ask.folder,
+        }),
+    )?;
+    Ok(Some(message_id))
+}
+
+/// Whether the step that held the command `e` still waits for it: its run is open and has not
+/// gone on to another stage since.
+fn step_command_current(conn: &Connection, e: &Value) -> Result<bool> {
+    let workflow_id = e["workflow_id"].as_str().unwrap_or_default();
+    let Some((status, stage_index)) = conn
+        .query_row(
+            "SELECT status, stage_index FROM workflows WHERE workflow_id = ?1",
+            [workflow_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    Ok(
+        matches!(status.as_str(), "running" | "waiting" | "escalated")
+            && e["stage_index"].as_i64() == Some(stage_index),
+    )
+}
+
+/// The held step command of `workflow_id` (`ask_id` picks among several), if one waits.
+fn step_command_of(
+    conn: &Connection,
+    workflow_id: &str,
+    ask_id: Option<&str>,
+) -> Result<Option<String>> {
+    Ok(held_where(conn, "workflow_id", workflow_id)?
+        .into_iter()
+        .filter(|(_, e)| e["kind"] == STEP_COMMAND)
+        .filter_map(|(_, e)| e["id"].as_str().map(str::to_owned))
+        .find(|id| ask_id.is_none_or(|a| a == id)))
+}
+
 /// Whether the wait `wait_id` of `(kind, id)` is held for the Orchestrator.
 pub(crate) fn held(conn: &Connection, kind: &str, id: &str, wait_id: &str) -> Result<bool> {
     Ok(crate::inputs::kept(conn, SCOPE, &key(kind, id))?
@@ -277,6 +435,13 @@ pub(crate) fn with_person(conn: &Connection, project: &str) -> Result<Vec<String
     for (kind, id, wait_id) in open {
         if put_to_person(conn, &kind, &id, &wait_id)? {
             out.push(wait_key(&kind, &id, &wait_id));
+        }
+    }
+    // A step's held command is in the main chat from the start, while its step waits.
+    for (_, e) in held_where(conn, "project_id", project)? {
+        if e["kind"] == STEP_COMMAND && step_command_current(conn, &e)? {
+            let id = e["id"].as_str().unwrap_or_default();
+            out.push(wait_key(STEP_COMMAND, id, id));
         }
     }
     Ok(out)
@@ -453,6 +618,10 @@ pub(crate) enum PersonReplyIntent {
     StopRun,
     /// Retrying after a person-only stop (`shell::CANNOT_RUN_COMMANDS` / `base_verification_unavailable`).
     RetryRun,
+    /// Allowing a step's held command ([`STEP_COMMAND`]).
+    AllowCommand,
+    /// Refusing a step's held command ([`STEP_COMMAND`]).
+    RefuseCommand,
 }
 
 impl PersonReplyIntent {
@@ -734,6 +903,45 @@ fn matches_person_reply_intent(text: &str, intent: PersonReplyIntent) -> bool {
                 | "fixed, retry"
                 | "i fixed it, try again"
                 | "أعد المحاولة"
+        ),
+        PersonReplyIntent::AllowCommand => matches!(
+            norm.as_str(),
+            "allow"
+                | "allow it"
+                | "allow this"
+                | "allow the command"
+                | "yes"
+                | "yes, allow"
+                | "yes allow"
+                | "yes, allow it"
+                | "yes allow it"
+                | "yes, run it"
+                | "yes run it"
+                | "run it"
+                | "go ahead and run it"
+                | "approve"
+                | "approved"
+                | "i approve"
+                | "موافق"
+                | "اسمح"
+        ),
+        PersonReplyIntent::RefuseCommand => matches!(
+            norm.as_str(),
+            "deny"
+                | "refuse"
+                | "no"
+                | "don't allow"
+                | "dont allow"
+                | "do not allow"
+                | "don't allow it"
+                | "do not allow it"
+                | "don't run it"
+                | "dont run it"
+                | "do not run it"
+                | "no, don't run it"
+                | "no, don't allow it"
+                | "لا"
+                | "ارفض"
         ),
     }
 }
@@ -1191,6 +1399,11 @@ impl Workflows {
     fn release(&self, tx: &Connection, entries: Vec<(String, Value)>, now: &str) -> Result<usize> {
         let mut released = 0;
         for (k, e) in entries {
+            // A step's command is the person's already, in the main chat: nothing to give
+            // them, and the question stays until they answer it.
+            if e["kind"] == STEP_COMMAND {
+                continue;
+            }
             let id = e["id"].as_str().unwrap_or_default();
             let wait_id = e["wait_id"].as_str().unwrap_or_default();
             let note = e["note"].as_str().unwrap_or_default();
@@ -1301,6 +1514,22 @@ impl Workflows {
             .as_str()
             .map(|c| c.trim().to_ascii_lowercase());
         let person_message_id = parse_person_message_id(args)?;
+        if let Some(allow) = match choice.as_deref() {
+            Some("allow") => Some(true),
+            Some("deny") => Some(false),
+            _ => None,
+        } {
+            let ask = self.read(|c| step_command_of(c, workflow_id, args["run_id"].as_str()))?;
+            if let Some(ask_id) = ask {
+                return self.answer_step_command(
+                    workflow_id,
+                    &ask_id,
+                    allow,
+                    person_message_id.as_deref(),
+                    written,
+                );
+            }
+        }
         let found = self.read(|c| {
             // Without a verified person chat message, only the Orchestrator's own run can be
             // answered here (never a person's or a schedule's occurrence). With a verified
@@ -1411,6 +1640,150 @@ impl Workflows {
                 self.answer_escalation(workflow_id, &bookmark, &choice, note, principal)
             }
         }
+    }
+
+    /// The person's answer to a step's held command, passed on from their own chat reply
+    /// (`person_message_id`, verified here: a real inbound message from the person, written
+    /// after the question was shown, that clearly allows or refuses it, used once). Without
+    /// one it is refused: only the person answers it. The answer is remembered as the
+    /// person's decision for exactly the command's key, then the waiting call resumes: allowed,
+    /// exactly that call runs; refused, the agent is told and goes on. A step that moved on
+    /// since (the run ended or went to another stage) drops the question and keeps nothing.
+    fn answer_step_command(
+        &self,
+        workflow_id: &str,
+        ask_id: &str,
+        allow: bool,
+        person_message_id: Option<&str>,
+        written: Option<&super::queue::Written>,
+    ) -> Result<Value> {
+        use tamma_decide::approval_memory::{MemoryDecision, MemorySource, NewMemory, ShapeKey};
+        let Some(msg_id) = person_message_id else {
+            return Err(WorkflowError::invalid(STEP_COMMAND_PERSON_ONLY));
+        };
+        let choice = if allow { "allow" } else { "deny" };
+        let now = self.now();
+        let answered = self.tx(|tx| {
+            let Some(e) = crate::inputs::kept(tx, SCOPE, &key(STEP_COMMAND, ask_id))? else {
+                return Err(WorkflowError::conflict("This was already answered."));
+            };
+            let wf = crate::engine::load_workflow(tx, workflow_id)?;
+            if !step_command_current(tx, &e)? {
+                settled(tx, STEP_COMMAND, ask_id)?;
+                return Ok(None);
+            }
+            if let Some(written) = written {
+                written_before(tx, &wf.project_id, written, (STEP_COMMAND, ask_id, ask_id))?;
+            }
+            let intent = if allow {
+                PersonReplyIntent::AllowCommand
+            } else {
+                PersonReplyIntent::RefuseCommand
+            };
+            let person_words = verify_and_consume_person_reply(
+                tx,
+                STEP_COMMAND,
+                ask_id,
+                ask_id,
+                choice,
+                &wf.project_id,
+                msg_id,
+                intent,
+                None,
+            )?;
+            let key: ShapeKey = serde_json::from_value(e["key"].clone())?;
+            let entry_id = crate::approval_memory::remember(
+                tx,
+                &wf.project_id,
+                &NewMemory {
+                    key: &key,
+                    decision: if allow {
+                        MemoryDecision::Allow
+                    } else {
+                        MemoryDecision::Deny
+                    },
+                    source: MemorySource::Person,
+                    decided_by: PERSON,
+                    source_request_id: e["request_id"].as_str(),
+                },
+                &now,
+            )?;
+            ev(
+                "ORC.STEP_COMMAND.ANSWERED",
+                json!({
+                    "workflowId": workflow_id,
+                    "askId": ask_id,
+                    "decision": choice,
+                    "entryId": entry_id,
+                    "answeredBy": PERSON,
+                    "messageId": msg_id,
+                }),
+            )
+            .tag("workflowId", workflow_id)
+            .tag("projectId", &wf.project_id)
+            .emit(tx)?;
+            settled(tx, STEP_COMMAND, ask_id)?;
+            Ok(Some((e, entry_id, person_words)))
+        })?;
+        let Some((e, entry_id, person_words)) = answered else {
+            return Err(WorkflowError::invalid(STEP_COMMAND_MOVED_ON));
+        };
+        // After the answer is kept: the waiting call (if it still waits) gets it.
+        let resumed = self.agent.answer_held_command(
+            e["turn_id"].as_str().unwrap_or_default(),
+            e["request_id"].as_str().unwrap_or_default(),
+            allow,
+            PERSON,
+        );
+        Ok(json!({
+            "answered": STEP_COMMAND,
+            "workflow_id": workflow_id,
+            "ask_id": ask_id,
+            "decision": choice,
+            "answered_by": PERSON,
+            "message_id": msg_id,
+            "person_words": person_words,
+            "remembered_as": entry_id,
+            "resumed": resumed,
+        }))
+    }
+
+    /// A workflow step's held command reaches the project's Tamma: when its run's asks go to
+    /// the Orchestrator ([`mediating_run`], the same gate as every other held ask), the question
+    /// goes to the person in the main chat ([`hold_step_command`]). `false` for any other run:
+    /// the call is refused as before.
+    pub(crate) fn hold_step_command(
+        &self,
+        ask: &tamma_providers::turns::HeldCommandAsk,
+    ) -> Result<bool> {
+        let now = self.now();
+        let waker = self.has_waker();
+        let held = self.tx(|tx| {
+            let Some(wf) = mediating_run(tx, waker, Some(&ask.workflow_id))? else {
+                return Ok(None);
+            };
+            if !ask.project_id.is_empty() && ask.project_id != wf.project_id {
+                return Ok(None);
+            }
+            let wake = hold_step_command(tx, &wf, ask, &now)?;
+            Ok(Some((wf.project_id, wake)))
+        })?;
+        let Some((project, wake)) = held else {
+            return Ok(false);
+        };
+        if let Some(message_id) = wake {
+            self.queue_ask_wake(&project, &message_id);
+        }
+        Ok(true)
+    }
+
+    /// Whether the asks of `workflow_id`'s steps go to the Orchestrator ([`mediating_run`]).
+    pub(crate) fn asks_in_main_chat(&self, workflow_id: &str) -> bool {
+        let waker = self.has_waker();
+        self.read(|c| mediating_run(c, waker, Some(workflow_id)))
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     /// The Orchestrator's decision on a stopped coding or debugging run's card: run it again
