@@ -424,8 +424,8 @@ impl Workflows {
                 stages: stages.to_vec(),
                 item,
             };
-            match links.iter_mut().find(|l| l.child_run_id == child_run_id) {
-                Some(known) => *known = link,
+            match links.iter().position(|l| l.child_run_id == child_run_id) {
+                Some(at) => links[at] = link,
                 None if links.len() >= MAX_CHILD_LINKS => {
                     return Err(crate::error::WorkflowError::coded(
                         tamma_core::ErrorCode::Conflict,
@@ -599,7 +599,7 @@ impl Workflows {
                     })
                     .collect::<Vec<_>>()
                     .join("\n\n");
-                let incomplete = (0..total).any(|i| part(i).map_or(true, |p| p.missing || p.cut));
+                let incomplete = (0..total).any(|i| part(i).is_none_or(|p| p.missing || p.cut));
                 (text, incomplete)
             }
         };

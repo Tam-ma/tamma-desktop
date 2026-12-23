@@ -672,7 +672,14 @@ async fn each_for_each_child_gets_its_entry_fenced_in_every_model_step() {
         &w,
         &briefs,
         &[
-            &list, "P1-T0", "P2-T0", "P1-T1", "P2-T1", "P3-T0", "P3-T1", "done",
+            list.as_str(),
+            "P1-T0",
+            "P2-T0",
+            "P1-T1",
+            "P2-T1",
+            "P3-T0",
+            "P3-T1",
+            "done",
         ],
     );
 
@@ -833,7 +840,7 @@ async fn a_child_whose_last_step_failed_makes_its_stage_fail() {
     w.mock.set_flow_child(PARENT, "parts", part("part1", false));
     let briefs: Briefs = Arc::default();
     let failed = json!({"status": "failed", "summary": "could not read the made-up file"});
-    script_answers(&w, &briefs, &[&failed.to_string(), "done"]);
+    script_answers(&w, &briefs, &[failed.to_string().as_str(), "done"]);
 
     let _ = run(&w, w.plain_executor(w.work())).await;
     let fan_in: Vec<serde_json::Value> = w
