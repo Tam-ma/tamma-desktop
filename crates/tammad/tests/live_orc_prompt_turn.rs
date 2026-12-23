@@ -66,7 +66,7 @@ impl Env {
         let signed_in = serde_json::from_slice::<Value>(&status.stdout)
             .is_ok_and(|v| v["loggedIn"] == true);
         if !signed_in {
-            return Err(format!("{} is not signed in", env.account.display()));
+            return Err("the folder TAMMA_E2E_ACCOUNT names is not signed in".into());
         }
         Ok(env)
     }
@@ -93,7 +93,7 @@ fn main() {
 
 async fn cell(env: &Env, checks: usize) -> Value {
     let dir = env.workdir.join(format!("{}-{checks}", env.label));
-    assert!(!dir.exists(), "{} already exists", dir.display());
+    assert!(!dir.exists(), "the cell's folder under TAMMA_E2E_WORKDIR already exists");
     let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
