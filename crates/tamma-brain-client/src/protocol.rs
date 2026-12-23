@@ -3516,6 +3516,31 @@ mod tests {
     }
 
     #[test]
+    fn no_start_declares_a_capability_that_needs_the_header_on_every_call() {
+        // Gateway rule (tamma-brain #119): a run whose start declares one of these is refused
+        // at its first next-step unless next-step, respond and resume also send the header.
+        // This client sends the header on start and catalog only.
+        const NEEDS_HEADER_ON_EVERY_CALL: [&str; 4] = [
+            "read_only_steps",
+            "pr_delivery",
+            "preview_teardown",
+            "local_flows",
+        ];
+        let starts = [
+            START_CAPABILITIES.as_slice(),
+            DEVRUN_CAPABILITIES.as_slice(),
+            REQUIREMENTS_CAPABILITIES.as_slice(),
+        ];
+        for list in starts {
+            assert!(
+                list.iter()
+                    .all(|cap| !NEEDS_HEADER_ON_EVERY_CALL.contains(cap)),
+                "a start list declares a capability that needs the header on every call"
+            );
+        }
+    }
+
+    #[test]
     fn every_start_declares_file_issue() {
         assert_eq!(
             start_capabilities(),
