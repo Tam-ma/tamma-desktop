@@ -3429,9 +3429,10 @@ mod tests {
             s = s.advance(Some(&green(false, SHA)), 0);
         }
         assert!(s.pending.is_some(), "the person is asked to debug");
+        // The person's text at the debug hand-off is their direction.
         let root = s.apply_human(Some(CHOICE_RETRY), Some("the cache was stale"), 0);
         assert_eq!(root.stage, GREEN);
-        assert_eq!(rerun(&root).0, Some("root_cause_given"));
+        assert_eq!(rerun(&root).0, Some("person_guidance"));
         // A repeating step the person sends back with guidance.
         let mut r = State::initial(&[], 0);
         while r.pending.is_none() {
@@ -4361,15 +4362,24 @@ mod tests {
         // A retry without the root cause asks again.
         let again = s.apply_human(Some(CHOICE_RETRY), Some("  "), 0);
         assert!(again.pending.is_some());
-        let retry = s.apply_human(
+        // The hand-off's answer names the root cause's document: green goes on with it.
+        let cause = format!("{ROOT_CAUSE_REF}abc");
+        let retry = s.apply_human(Some(CHOICE_RETRY), Some(&cause), 0);
+        assert_eq!((retry.stage.as_str(), retry.debug_rounds), (GREEN, 1));
+        assert!(retry.brief().contains(&format!("Root cause: {cause}")));
+        assert_eq!(rerun(&retry).0, Some("root_cause_given"));
+        // Any other text is the person's direction, never taken for a root cause.
+        let guided = s.apply_human(
             Some(CHOICE_RETRY),
             Some("The cache key ignores the locale."),
             0,
         );
-        assert_eq!((retry.stage.as_str(), retry.debug_rounds), (GREEN, 1));
-        assert!(retry
-            .brief()
-            .contains("Root cause: The cache key ignores the locale."));
+        assert_eq!((guided.stage.as_str(), guided.debug_rounds), (GREEN, 1));
+        assert!(guided.brief().contains(
+            "Debugging found no root cause. The person's direction: The cache key ignores the locale."
+        ));
+        assert!(!guided.brief().contains("Root cause: The cache key"));
+        assert_eq!(rerun(&guided).0, Some("person_guidance"));
         assert_eq!(
             s.apply_human(Some(CHOICE_ABORT), None, 0)
                 .reason_code
@@ -4715,9 +4725,13 @@ mod tests {
             "{:?}",
             s.pending
         );
-        let retried = s.apply_human(Some(CHOICE_RETRY), Some("null pointer in parser"), 0);
+        let cause = format!("{ROOT_CAUSE_REF}abc");
+        let retried = s.apply_human(Some(CHOICE_RETRY), Some(&cause), 0);
         assert_eq!(retried.stage, SESSION);
         assert_eq!(rerun(&retried).0, Some("root_cause_given"));
+        let guided = s.apply_human(Some(CHOICE_RETRY), Some("null pointer in parser"), 0);
+        assert_eq!(guided.stage, SESSION);
+        assert_eq!(rerun(&guided).0, Some("person_guidance"));
     }
 
     #[test]

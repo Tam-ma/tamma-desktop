@@ -1197,6 +1197,10 @@ fn after_a_debug_run_with_no_root_cause_the_persons_direction_goes_back_to_green
     let empty =
         json!({"run_id": id, "wait_id": run["wait"]["wait_id"], "choice": coding::CHOICE_RETRY});
     assert!(wf.devruns_respond(empty, "local:test").is_err());
+    // The person's text never passes for the hand-off's root-cause reference.
+    let posing = json!({"run_id": id, "wait_id": run["wait"]["wait_id"], "choice": coding::CHOICE_RETRY,
+        "note": format!("{}abc", coding::ROOT_CAUSE_REF)});
+    assert!(wf.devruns_respond(posing, "local:test").is_err());
     let direction = "Move the booking inside one transaction.";
     respond(&wf, &id, coding::CHOICE_RETRY, Some(direction));
     let answered: Vec<Value> =

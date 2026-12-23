@@ -8731,7 +8731,10 @@ impl Workflows {
             // went to the person), the person may also continue with a direction (`retry` with
             // their text, the cell's contract too).
             let debug_ended = row.waiting_for == "human";
-            let has_note = p.note.as_deref().is_some_and(|n| !n.trim().is_empty());
+            // The person's text is a direction, never the hand-off's root-cause reference.
+            let has_note = p.note.as_deref().is_some_and(|n| {
+                !n.trim().is_empty() && !n.trim_start().starts_with(coding::ROOT_CAUSE_REF)
+            });
             if wait.reason_code.as_deref() == Some(coding::NEEDS_DEBUG)
                 && choice != coding::CHOICE_ABORT
                 && !(debug_ended && by == crate::orc::asks::PERSON && choice == coding::CHOICE_RETRY && has_note)
@@ -8877,8 +8880,9 @@ impl Workflows {
                     || choice == debug::CHOICE_BACK_TO_CODING
                     || review_decision
                     || red_edit_decision;
+                // At `needs_debug` only the person's `retry` with a direction gets here (the
+                // guard above): its text is what coding goes on with.
                 if forwards
-                    && reason != Some(coding::NEEDS_DEBUG)
                     && !(person_message_id.is_some() && row.engine != "local")
                 {
                     row.pending_answer = forwarded_answer;
