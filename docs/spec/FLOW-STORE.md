@@ -110,7 +110,8 @@ not run in its place.
 
 - The work run that asked for it waits: status `waiting`, escalation
   `{"flow_off": {"run": "coding" | "debug", "flow_id"}}` (`flow_id` names the flow that is off),
-  and `WORKFLOW.RUN.WAITING` with `gate: "flow_off"`, `reason: "flow_turned_off"` and a plain
+  and `WORKFLOW.RUN.WAITING` with `gate: "flow_off"`, `bookmark_id` naming the flow that is off,
+  `reason: "flow_turned_off"` and a plain
   `message` (coding's or debugging's, after the flow that is off). The same text goes to its
   chat thread as a `run.paused` note: the work is switched off at the moment and the request is
   kept. It is neither done nor failed. Its stage reads as working, never "Waiting on you": the

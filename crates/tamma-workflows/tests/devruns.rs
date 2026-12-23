@@ -16001,6 +16001,11 @@ fn coding_needs_debug_too_so_debug_off_keeps_new_coding_work_waiting_until_debug
         json!({"flow_off": {"run": "coding", "flow_id": debug::LOCAL_WORKFLOW_ID}})
     );
     assert_eq!(flow_off_message(&f.h, &work), DEBUG_OFF_TEXT);
+    let said = f.h.events_of("WORKFLOW.RUN.WAITING");
+    assert_eq!(
+        said.last().unwrap()["bookmark_id"],
+        debug::LOCAL_WORKFLOW_ID
+    );
     assert!(devruns(&wf).is_empty());
     // A new coding run is refused at its start too, naming debug.
     let err = wf

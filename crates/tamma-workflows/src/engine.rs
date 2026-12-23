@@ -6354,6 +6354,9 @@ impl Workflows {
                         if kind == crate::devruns::FLOW_OFF_GATE {
                             // Said plainly: the work is not done and has not failed, it waits.
                             let text = flow_off_text(flow_off_id.as_deref());
+                            // What it waits on is the flow that is off (the step's own
+                            // `bookmark_id` is the kind of run it waits to start).
+                            payload["bookmark_id"] = json!(flow_off_id);
                             payload["reason"] = json!(crate::shared_flows::TURNED_OFF);
                             payload["message"] = json!(text);
                             crate::orc::thread_note_listing(tx, wf, "run.paused", stage.id(), text, None, &now)?;
