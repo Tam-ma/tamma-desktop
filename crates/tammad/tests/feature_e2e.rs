@@ -2310,9 +2310,10 @@ async fn a_lite_local_merge_after_an_approval_with_open_comments_ends() {
     );
 }
 
-/// A file written after the checks (here by the reviewer's own turn) is never delivered: the
-/// worktree no longer holds the tree the verify gate checked, so the local merge commits
-/// nothing and fails visibly, and `main` keeps neither change.
+/// A file written after the checks (here by the reviewer's own, read-only turn) is never
+/// delivered: the review step fails on the change it made (`read_only.mutated_worktree`,
+/// which the receipt carries as `step.failed`), nothing is merged, and `main` keeps neither
+/// change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lite_change_made_after_the_review_is_not_delivered() {
     let twist = LiteTwist {
@@ -2321,9 +2322,16 @@ async fn a_lite_change_made_after_the_review_is_not_delivered() {
     };
     let (run, receipts, repo, _home) =
         lite_delivery_run(false, json!({"verdict":"approve"}), twist).await;
-    let last = receipts.last().unwrap();
-    assert_eq!(last["status"], "failed", "{receipts:?}");
-    assert_eq!(last["notes"], "git_action.failed", "{receipts:?}");
+    assert!(
+        receipts
+            .iter()
+            .any(|r| r["status"] == "failed" && r["notes"] == "step.failed"),
+        "{receipts:?}"
+    );
+    assert_eq!(
+        run["outputs"]["cloud_runs"]["run-1"]["steps"]["5"]["note"], "read_only.mutated_worktree",
+        "{run}"
+    );
     assert!(
         delivery_receipts(&receipts)
             .iter()

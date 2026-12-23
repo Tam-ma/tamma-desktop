@@ -77,7 +77,46 @@ pub const OWN_RUN: &str = "own_run";
 /// The engine API version: it rises whenever the engine adds or changes an action, a node
 /// kind, an event shape or the definition schema. A definition names the lowest it needs
 /// (`requires.engine`), and a newer one than this engine is refused.
-pub const ENGINE_API_VERSION: u32 = 2;
+pub const ENGINE_API_VERSION: u32 = 3;
+
+/// Prompt cell named by a `kind: "model"` stage in an engine >=3 local flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPrompt {
+    pub role: String,
+    pub action: String,
+}
+
+/// Tool mode of a `kind: "model"` stage in an engine >=3 local flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelTools {
+    ReadOnly,
+    Edit,
+}
+
+/// Flow-level step and round bounds for an engine >=3 local flow.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowBounds {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_review_rounds: Option<u32>,
+}
+
+/// Code ceilings on flow-level bounds and per-stage attempt caps.
+pub const FLOW_BOUNDS_CEILINGS: (u32, u32, u32, u32) = (40, 10, 6, 10); // max_steps, max_rounds, max_review_rounds, max_attempts
+
+/// Parameters for the `verify_gate` action primitive (engine >=3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyGateParams {
+    #[serde(default)]
+    pub checks: Vec<String>,
+}
 
 /// How a shared flow runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +310,9 @@ pub struct SharedFlow {
     /// the person does not have (unknown or removed) is skipped (`no_project`).
     #[serde(default = "yes", skip_serializing_if = "Clone::clone")]
     pub needs_project_folder: bool,
+    /// Optional flow-level step/round bounds (engine >=3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<FlowBounds>,
     pub triggers: BTreeMap<String, TriggerRule>,
     pub stages: Vec<StageDef>,
     /// The sha256 of the file it was loaded from, kept with each run.
@@ -279,6 +321,13 @@ pub struct SharedFlow {
 }
 
 impl SharedFlow {
+    /// Whether this flow contains any `kind: "model"` stages (engine >=3).
+    pub fn has_model_stages(&self) -> bool {
+        self.stages
+            .iter()
+            .any(|s| matches!(s, StageDef::Model { .. }))
+    }
+
     pub fn definition(&self) -> WorkflowDefinition {
         WorkflowDefinition {
             id: self.id.clone(),
@@ -356,6 +405,8 @@ triggers! {
     HEAVY_HOLD = "heavy-hold", "A heavy step was held by the load gate", since 2;
     /// A person asks how busy the computer is, in chat or from the status bar.
     STATUS_REQUEST = "status-request", "The person asked for machine status", since 2;
+    /// A coding task started in the local engine (engine 3).
+    CODING_TASK = "coding-task", "A coding task started", since 3;
 }
 
 impl Trigger {
@@ -410,7 +461,22 @@ pub const PRIMITIVES: &[Primitive] = &[
     crate::machine::JUDGE,
     crate::machine::LEFTOVERS,
     crate::machine::REPORT,
+    VERIFY_GATE,
 ];
+
+/// Runs the project's confirmed checks (`test`, `lint`, `build`) with zero model turns and
+/// reuses passing results when the worktree fingerprint has not changed.
+pub const VERIFY_GATE: Primitive = Primitive {
+    id: "verify_gate",
+    level: 30,
+    action_key: "tool:test_run",
+    mutating: true,
+    title: "Run the project checks?",
+    description: "Runs the project's confirmed checks (tests, lint, build) without a model turn and reuses cached passing results when the worktree has not changed.",
+    outcomes: &["passed", "failed", "blocked"],
+    after: &[],
+    needs_own_run: false,
+};
 
 const FIND: Primitive = Primitive {
     id: "repos.find",
@@ -627,9 +693,35 @@ impl Loaded {
     }
 }
 
-/// Whether the engine itself defines `id`: no provided definition can take it.
+/// Built-in devrun flows whose declarative definitions live in the Desktop flow store starting
+/// at engine 3 (model-stage flows driven by `devruns/driver.rs`, never by `workflow.shared.run`).
+pub(crate) fn is_store_owned_devrun(id: &str) -> bool {
+    matches!(
+        id,
+        crate::devruns::coding::LOCAL_WORKFLOW_ID | crate::devruns::debug::LOCAL_WORKFLOW_ID
+    )
+}
+
+/// Whether the engine itself defines `id`: no provided definition can take it (except engine >=3
+/// model-stage definitions for [`is_store_owned_devrun`]).
 pub(crate) fn built_in(id: &str) -> bool {
     crate::engine::definition(id).is_some()
+}
+
+/// Whether `id` is refused as a built-in workflow for a definition with `has_model_stages`.
+pub(crate) fn built_in_for(id: &str, has_model_stages: bool) -> bool {
+    built_in(id) && !(has_model_stages && is_store_owned_devrun(id))
+}
+
+/// Whether a parsed flow definition JSON declares any `kind: "model"` stage.
+pub(crate) fn doc_has_model_stages(doc: &Value) -> bool {
+    doc.get("stages")
+        .and_then(Value::as_array)
+        .is_some_and(|stages| {
+            stages
+                .iter()
+                .any(|s| s.get("kind").and_then(Value::as_str) == Some("model"))
+        })
 }
 
 /// Loads the definitions in `dir`, one file per version: `<dir>/<id>/<major.minor.patch>.json`.
@@ -764,11 +856,14 @@ fn check_for_engine(
     text: &str,
     this_engine: u32,
 ) -> std::result::Result<SharedFlow, String> {
-    if built_in(id) {
+    if built_in(id) && !is_store_owned_devrun(id) {
         return Err(format!("{id} is the id of a workflow built into Tamma"));
     }
     let doc = flow_tooling::parse_json(text.as_bytes())
         .map_err(|e| format!("the definition does not parse: {e}"))?;
+    if built_in_for(id, doc_has_model_stages(&doc)) {
+        return Err(format!("{id} is the id of a workflow built into Tamma"));
+    }
     let reading =
         flow_tooling::read_definition_for_engine(&doc, &flow_tooling::features(), this_engine);
     // Once every other read check passed (or only trigger-outcome errors remain), the step rules
@@ -817,33 +912,71 @@ fn steps_fit(flow: &SharedFlow, doc: &Value) -> std::result::Result<(), String> 
     // The format schema requires each of these, so a missing one is a bug here, not a bad flow.
     let read = "read_definition read every step's stage_id and action";
     let stages = doc["stages"].as_array().expect(read);
+    let has_model = flow.has_model_stages();
+    let stage_ids: std::collections::BTreeSet<&str> =
+        flow.stages.iter().map(StageDef::id).collect();
     let mut named = std::collections::BTreeSet::new();
     let mut last: Option<(usize, &Primitive)> = None;
     for stage in stages {
         let stage_id = stage["stage_id"].as_str().expect(read);
+        let kind = stage["kind"].as_str().unwrap_or("action");
+        if let Some(on) = stage.get("on").and_then(Value::as_object) {
+            for (outcome_key, target) in on {
+                let target_str = target.as_str().unwrap_or_default();
+                if !matches!(target_str, "complete" | "escalate" | "next")
+                    && !stage_ids.contains(target_str)
+                {
+                    return Err(format!(
+                        "step {stage_id}: on.{outcome_key} routes to unknown step `{target_str}`"
+                    ));
+                }
+            }
+        }
+        if kind == "model" {
+            if runs != Runs::Workflow {
+                return Err(format!(
+                    "step {stage_id}: model steps can only run in a workflow flow"
+                ));
+            }
+            if let Some(reads) = stage.get("reads_stages").and_then(Value::as_array) {
+                for r in reads {
+                    let r_id = r.as_str().unwrap_or_default();
+                    if r_id == stage_id || !stage_ids.contains(r_id) {
+                        return Err(format!(
+                            "step {stage_id}: reads_stages names unknown or self step `{r_id}`"
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
         let action = stage["action"].as_str().expect(read);
         let (at, p) = check_params(flow.runs, action, &stage["params"])
             .map_err(|e| format!("step {stage_id}: {e}"))?;
         in_the_matrix(p).map_err(|e| format!("step {stage_id}: {e}"))?;
-        if !named.insert(p.id) {
-            return Err(format!(
-                "step {stage_id}: {action} is already a step of this flow"
-            ));
-        }
-        if let Some(missing) = p.after.iter().find(|r| !named.contains(*r)) {
-            return Err(format!(
-                "step {stage_id} ({action}) reads a {missing} step, which must come before it"
-            ));
-        }
-        if let Some((before, previous)) = last {
-            if at < before {
+        if !has_model {
+            if !named.insert(p.id) {
                 return Err(format!(
-                    "step {stage_id}: {action} runs before {}, so it must come first",
-                    previous.id
+                    "step {stage_id}: {action} is already a step of this flow"
                 ));
             }
+            if let Some(missing) = p.after.iter().find(|r| !named.contains(*r)) {
+                return Err(format!(
+                    "step {stage_id} ({action}) reads a {missing} step, which must come before it"
+                ));
+            }
+            if let Some((before, previous)) = last {
+                if at < before {
+                    return Err(format!(
+                        "step {stage_id}: {action} runs before {}, so it must come first",
+                        previous.id
+                    ));
+                }
+            }
+            last = Some((at, p));
+        } else {
+            named.insert(p.id);
         }
-        last = Some((at, p));
     }
     // A flow that answers a question gives each start its own run, on every trigger: one
     // person's question is never answered with another's run.
@@ -927,6 +1060,19 @@ fn check_params(runs: Runs, action: &str, params: &Value) -> Result<(usize, &'st
         (Runs::Workflow, "load.report") => {
             params_of::<crate::machine::ReportParams>(action, params)
                 .map(|_| (2, &crate::machine::REPORT))
+        }
+        (Runs::Workflow, "verify_gate") => {
+            let p = params_of::<VerifyGateParams>(action, params)?;
+            if p.checks.len() > 16
+                || p.checks
+                    .iter()
+                    .any(|c| !matches!(c.as_str(), "test" | "tests" | "lint" | "build"))
+            {
+                return Err(WorkflowError::invalid(
+                    "verify_gate checks must be at most 16 of test, tests, lint, build",
+                ));
+            }
+            Ok((0, &VERIFY_GATE))
         }
         (Runs::Inline, "worktree.status") => {
             params_of::<wt::StatusParams>(action, params).map(|_| (0, &WORKTREE_PRIMITIVES[0]))
@@ -1405,6 +1551,11 @@ impl Workflows {
             Some(flow) if flow.runs == Runs::Inline => {
                 return Err(WorkflowError::invalid(
                     "this shared flow runs inside a checkout, never by itself",
+                ));
+            }
+            Some(flow) if flow.has_model_stages() => {
+                return Err(WorkflowError::invalid(
+                    "this shared flow runs through the devrun driver, never workflow.shared.run",
                 ));
             }
             Some(flow) => {
@@ -1991,6 +2142,8 @@ mod tests {
             stage_id: "x".into(),
             action: "repos.unknown".into(),
             params: json!({}),
+            when: None,
+            on: BTreeMap::new(),
         };
         assert!(step.mutating());
         assert_eq!(step.action_key(), "shared-flow:repos.unknown");

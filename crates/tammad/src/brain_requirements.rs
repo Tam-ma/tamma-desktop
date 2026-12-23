@@ -40,6 +40,9 @@ pub(crate) fn remote_error(e: BrainClientError) -> WorkflowError {
             code: Some(ErrorCode::WorkflowNotAvailable),
             ..
         } => tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE_MESSAGE,
+        ref err if err.is_update_required() => {
+            tamma_brain_client::error::CLIENT_UPDATE_REQUIRED_MESSAGE
+        }
         _ => "Tamma AI could not take this step. Tamma tries again.",
     };
     WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, message)

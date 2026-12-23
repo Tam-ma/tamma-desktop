@@ -105,6 +105,106 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
         .expect("the runtime's StepReceipt has the Brain client's StepReceipt shape")
 }
 
+/// True when `version` is a semantic version with major >= 2 (e.g. `"2.0.0"`), identifying
+/// declarative Brain 2.x flows without switching on stage names.
+fn is_semver_v2_or_higher(version: &str) -> bool {
+    let mut parts = version.trim().split('.');
+    let (Some(maj), Some(min), Some(pat), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(major) = maj.parse::<u32>() else {
+        return false;
+    };
+    let pat_num = pat.split('-').next().unwrap_or(pat);
+    major >= 2 && min.parse::<u32>().is_ok() && pat_num.parse::<u32>().is_ok()
+}
+
+/// Parses Engine 12 `tracker_action` (`action: "file_issue"`) parameters for devrun steps.
+fn parse_devrun_tracker_file_issue(
+    params: Option<&serde_json::Value>,
+) -> std::result::Result<tamma_workflows::deferred_issue::DeferredIssue, &'static str> {
+    let Some(map) = params.and_then(serde_json::Value::as_object) else {
+        return Err("file_issue.invalid_call");
+    };
+    if map.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "title" | "body" | "labels" | "kind" | "when" | "finding_ids"
+        )
+    }) {
+        return Err("file_issue.invalid_call");
+    }
+    let Some(title) = map.get("title").and_then(serde_json::Value::as_str) else {
+        return Err("file_issue.invalid_call");
+    };
+    let Some(body) = map.get("body").and_then(serde_json::Value::as_str) else {
+        return Err("file_issue.invalid_call");
+    };
+    let trimmed_title = title.trim();
+    let trimmed_body = body.trim();
+    if trimmed_title.is_empty()
+        || trimmed_title.chars().count() > 200
+        || trimmed_body.is_empty()
+        || trimmed_body.chars().count() > 4_000
+    {
+        return Err("file_issue.invalid_call");
+    }
+    let labels = match map.get("labels") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err("file_issue.invalid_call");
+                };
+                out.push(s.to_owned());
+            }
+            out
+        }
+        Some(_) => return Err("file_issue.invalid_call"),
+    };
+    let kind = map
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if labels.iter().any(|l| l == "known-issue") {
+                "known-issue".into()
+            } else {
+                "tech-debt".into()
+            }
+        });
+    let when = map
+        .get("when")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("fix_next")
+        .to_owned();
+    let finding_ids = map
+        .get("finding_ids")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let issue = tamma_workflows::deferred_issue::DeferredIssue {
+        kind,
+        title: title.to_owned(),
+        body: body.to_owned(),
+        labels,
+        when,
+        finding_ids,
+    }
+    .scrubbed();
+    if issue.title.trim().is_empty() || issue.body.trim().is_empty() {
+        return Err("file_issue.invalid_call");
+    }
+    Ok(issue)
+}
+
 /// The server's decision in the runtime's terms. A directive's brief goes to the runtime,
 /// which keeps it in memory only.
 pub(crate) fn decision(d: Decision) -> DevDecision {
@@ -113,18 +213,111 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
             code: "unsupported_reads_stages".into(),
             message: "Tamma AI asked for reads_stages in a debug or coding run.".into(),
         },
-        Decision::Execute(step) => DevDecision::Execute {
-            stage_id: step.stage_id.clone(),
-            step_seq: step.step_seq,
-            brief: step.compiled_brief.clone(),
-            round: 0,
-            brain_role: Some(step.role.as_str().to_owned()),
-            // The `file_issue` step's exact call: what to file, kept in memory like the brief.
-            file_issue: step.exact_calls.iter().find_map(|c| match c {
-                ExactCall::FileIssue(f) => Some(crate::brain_exec::deferred_issue(f)),
+        Decision::Execute(step) => {
+            let is_review_vote = step.is_review_vote();
+            let verify_checks = step.exact_calls.iter().find_map(|c| match c {
+                ExactCall::VerifyGate {
+                    required_checks, ..
+                } => Some(required_checks.clone()),
                 _ => None,
-            }),
-        },
+            });
+            let mut git_action: Option<String> = None;
+            let mut file_issue: Option<tamma_workflows::deferred_issue::DeferredIssue> = None;
+            let mut has_provider_turn = false;
+            let mut provider_turn_allows_write = true;
+            for call in &step.exact_calls {
+                match call {
+                    ExactCall::ProviderTurn {
+                        role,
+                        allowed_tools,
+                        ..
+                    } => {
+                        has_provider_turn = true;
+                        match crate::brain_exec::TurnPermissions::for_call(*role, allowed_tools) {
+                            Ok(perms) => {
+                                provider_turn_allows_write &= perms.write;
+                            }
+                            Err(err) => {
+                                return DevDecision::Halt {
+                                    code: err.receipt_reason().to_owned(),
+                                    message: err.to_string(),
+                                };
+                            }
+                        }
+                    }
+                    ExactCall::GitAction { action_key, .. } => {
+                        if matches!(action_key.as_str(), "commit" | "commit_work_in_progress") {
+                            git_action = Some(action_key.clone());
+                        } else {
+                            return DevDecision::Halt {
+                                code: "git_action.unsupported".into(),
+                                message: format!(
+                                    "Unsupported git_action `{action_key}` in debug or coding run."
+                                ),
+                            };
+                        }
+                    }
+                    ExactCall::FileIssue(f) => {
+                        file_issue = Some(crate::brain_exec::deferred_issue(f));
+                    }
+                    ExactCall::TrackerAction { action, params } => {
+                        if action.trim() == "file_issue" {
+                            match parse_devrun_tracker_file_issue(params.as_ref()) {
+                                Ok(issue) => file_issue = Some(issue),
+                                Err(code) => {
+                                    return DevDecision::Halt {
+                                        code: code.to_owned(),
+                                        message: "Invalid tracker_action file_issue parameters."
+                                            .into(),
+                                    };
+                                }
+                            }
+                        } else {
+                            return DevDecision::Halt {
+                                code: "tracker_action.unsupported".into(),
+                                message: format!(
+                                    "Unsupported tracker_action `{action}` in debug or coding run."
+                                ),
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let is_file_issue = file_issue.is_some();
+            let declarative = verify_checks.is_some()
+                || git_action.is_some()
+                || is_file_issue
+                || has_provider_turn
+                || is_review_vote
+                || is_semver_v2_or_higher(&step.workflow_version);
+            let read_only = is_review_vote
+                || verify_checks.is_some()
+                || is_file_issue
+                || (has_provider_turn && !provider_turn_allows_write);
+            DevDecision::Execute {
+                stage_id: step.stage_id.clone(),
+                step_seq: step.step_seq,
+                brief: step.compiled_brief.clone(),
+                round: 0,
+                brain_role: Some(step.role.as_str().to_owned()),
+                // The `file_issue` step's exact call (either `file_issue` or `tracker_action`
+                // `file_issue`): what to file, kept in memory like the brief.
+                file_issue,
+                step_meta: declarative.then(|| tamma_workflows::devruns::StepMeta {
+                    role: Some(step.role.canonical().as_str().to_owned()),
+                    prompt_role: None,
+                    prompt_action: None,
+                    reads_stages: step.reads_stages.clone(),
+                    is_review: is_review_vote,
+                    read_only,
+                    reuse_session: !is_review_vote && verify_checks.is_none() && !is_file_issue,
+                    verify_checks,
+                    git_action,
+                    is_file_issue,
+                }),
+            }
+        }
         Decision::AwaitHuman(a) => DevDecision::Await(wait(&a)),
         Decision::Complete(s) => DevDecision::Complete {
             body: serde_json::to_value(&s).unwrap_or_default(),
@@ -549,6 +742,8 @@ mod tests {
                     tool: "wrangler".into(),
                     why: "offline".into(),
                 }),
+                worktree_changed: true,
+                ui_changed: true,
             };
             let wire = wire_receipt(&r);
             assert!(serde_json::to_value(&wire)
@@ -559,6 +754,8 @@ mod tests {
             let wire_json = serde_json::to_value(&wire).unwrap().to_string();
             assert!(!wire_json.contains("already_passing"), "{wire_json}");
             assert!(!wire_json.contains("head_red_tests_sha256"), "{wire_json}");
+            assert!(!wire_json.contains("worktree_changed"), "{wire_json}");
+            assert!(!wire_json.contains("ui_changed"), "{wire_json}");
             assert!(!wire_json.contains("ac3 sorts"), "{wire_json}");
             // The risk assessment stays on this computer; the progress measures go to the cell.
             assert!(!wire_json.contains("RISK_REASON_STAYS_HERE"), "{wire_json}");
@@ -1056,5 +1253,157 @@ mod tests {
         assert_eq!(seen, ["halt:cancelled"]);
         assert_eq!(mock.count("/v1/workflows/cancel"), 1);
         assert_eq!(mock.dev_runs()[0].3, None);
+    }
+
+    #[test]
+    fn decision_preserves_provider_turn_read_only_and_v2_declarative_meta_without_stage_names() {
+        let make_decision = |stage: &str, version: &str, calls: serde_json::Value| -> Decision {
+            serde_json::from_value(json!({
+                "kind": "execute",
+                "body": {
+                    "step_id": "s-1",
+                    "step_seq": 1,
+                    "stage_id": stage,
+                    "pack_version": "core@2026.12",
+                    "workflow_version": version,
+                    "role": "developer",
+                    "recommended_tier": "balanced",
+                    "compiled_brief": "Do the step.",
+                    "acceptance_checks": [],
+                    "exact_calls": calls,
+                    "max_retries": 2,
+                    "directive_hash": "h",
+                    "expires_at_ms": 9_999_999_999_999u64,
+                    "watermark_id": "wm"
+                }
+            }))
+            .unwrap()
+        };
+
+        // 1. ProviderTurn with allowed_tools: ["read"] MUST preserve read_only = true!
+        let ro = decision(make_decision(
+            "inspect",
+            "2.0.0",
+            json!([{"type": "provider_turn", "role": "developer", "allowed_tools": ["read"], "max_turns": 3}]),
+        ));
+        match ro {
+            DevDecision::Execute {
+                step_meta: Some(meta),
+                ..
+            } => {
+                assert!(
+                    meta.read_only,
+                    "allowed_tools=[\"read\"] must keep read_only=true"
+                );
+                assert!(!meta.is_review);
+            }
+            other => panic!("expected Execute with read_only StepMeta, got {other:?}"),
+        }
+
+        // 2. ProviderTurn with allowed_tools: ["read", "edit"] allows edits.
+        let rw = decision(make_decision(
+            "design",
+            "2.0.0",
+            json!([{"type": "provider_turn", "role": "developer", "allowed_tools": ["read", "edit"]}]),
+        ));
+        match rw {
+            DevDecision::Execute {
+                step_meta: Some(meta),
+                ..
+            } => {
+                assert!(!meta.read_only, "edit tool must allow worktree edits");
+            }
+            other => {
+                panic!("expected Execute with StepMeta even on stage_id=design, got {other:?}")
+            }
+        }
+
+        // 3. Invalid tool allowlist halts closed instead of dropping restrictions.
+        let bad = decision(make_decision(
+            "inspect",
+            "2.0.0",
+            json!([{"type": "provider_turn", "role": "developer", "allowed_tools": ["not_a_real_tool_key"]}]),
+        ));
+        assert!(
+            matches!(bad, DevDecision::Halt { .. }),
+            "invalid allowlist must fail closed: {bad:?}"
+        );
+
+        // 4. Semver 2.0.0 directive emits StepMeta regardless of legacy stage name (`gather`).
+        let v2_debug = decision(make_decision("gather", "2.0.0", json!([])));
+        assert!(
+            matches!(
+                v2_debug,
+                DevDecision::Execute {
+                    step_meta: Some(_),
+                    ..
+                }
+            ),
+            "2.0.0 Brain directive must get declarative StepMeta regardless of stage name: {v2_debug:?}"
+        );
+
+        // 5. git_action commit populates step_meta.git_action; unsupported git_action halts closed.
+        let commit_step = decision(make_decision(
+            "commit_change",
+            "2.0.0",
+            json!([{"type": "git_action", "action_key": "commit"}]),
+        ));
+        match commit_step {
+            DevDecision::Execute {
+                step_meta: Some(meta),
+                ..
+            } => assert_eq!(meta.git_action.as_deref(), Some("commit")),
+            other => panic!("expected git_action commit StepMeta, got {other:?}"),
+        }
+        let bad_git = decision(make_decision(
+            "push_step",
+            "2.0.0",
+            json!([{"type": "git_action", "action_key": "push"}]),
+        ));
+        assert!(
+            matches!(bad_git, DevDecision::Halt { ref code, .. } if code == "git_action.unsupported"),
+            "unsupported git_action in devrun must halt closed: {bad_git:?}"
+        );
+
+        // 6. tracker_action file_issue populates file_issue; invalid params or unknown key halts.
+        let file_step = decision(make_decision(
+            "file_debt",
+            "2.0.0",
+            json!([{
+                "type": "tracker_action",
+                "action": "file_issue",
+                "params": {
+                    "title": "Follow-up cleanup",
+                    "body": "Track deferred cleanup item.",
+                    "labels": ["tech-debt", "tamma:p2"]
+                }
+            }]),
+        ));
+        match file_step {
+            DevDecision::Execute {
+                file_issue: Some(issue),
+                step_meta: Some(meta),
+                ..
+            } => {
+                assert_eq!(issue.title, "Follow-up cleanup");
+                assert_eq!(issue.kind, "tech-debt");
+                assert!(
+                    meta.is_file_issue,
+                    "custom tracker_action file_issue stage must persist is_file_issue=true"
+                );
+            }
+            other => panic!(
+                "expected tracker_action file_issue with is_file_issue StepMeta, got {other:?}"
+            ),
+        }
+        let bad_tracker = decision(make_decision(
+            "other_tracker",
+            "2.0.0",
+            json!([{"type": "tracker_action", "action": "tracker.issue.create"}]),
+        ));
+        assert!(
+            matches!(bad_tracker, DevDecision::Halt { ref code, .. } if code == "tracker_action.unsupported"),
+            "unsupported tracker_action in devrun must halt closed: {bad_tracker:?}"
+        );
     }
 }
