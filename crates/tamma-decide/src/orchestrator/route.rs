@@ -356,15 +356,29 @@ fn runs_unlisted_program(ask: &Ask<'_>) -> bool {
         .unwrap_or_else(|| segments(ask.input))
         .into_iter()
         .flat_map(|seg| match seg {
-            Segment::Runs(commands) => commands,
+            // Each command, and whether it is the one the segment's wrappers run in the end.
+            Segment::Runs(commands) => {
+                let last = commands.len().saturating_sub(1);
+                commands
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, c)| (c, i == last))
+                    .collect::<Vec<_>>()
+            }
             Segment::Hidden => Vec::new(),
         })
         .collect::<std::collections::BTreeSet<_>>()
         .iter()
-        .any(|command| {
-            // The command, and its program word alone: a command the engine cannot read on its
-            // own (`frobnicate a >&2 <&0`) still names its program.
-            let program = command.split_whitespace().next().unwrap_or_default();
+        .any(|(command, innermost)| {
+            // The command, and the program word alone of the one the wrappers run: a command
+            // the engine cannot read on its own (`frobnicate a >&2 <&0`) still names its
+            // program. A wrapper's own word (`nohup`, `env`) names no program; the command it
+            // runs is checked as itself.
+            let program = command
+                .split_whitespace()
+                .next()
+                .filter(|_| *innermost)
+                .unwrap_or(command.as_str());
             [command.as_str(), program].iter().any(|c| {
                 let audit = ask
                     .policy
