@@ -399,6 +399,27 @@ fn a_script_run_by_its_path_or_by_a_shell_is_decided_by_its_body() {
     }
 }
 
+/// A script linked out of the run folder is not read as one of the run's: run by a shell or by
+/// its path, it stays a path the rules cannot read, and the person answers.
+#[cfg(unix)]
+#[test]
+fn a_script_linked_out_of_the_run_is_not_read() {
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("x.sh");
+    std::fs::write(&target, "#!/bin/sh\nls\n").unwrap();
+    for (i, command) in ["./x.sh", "sh x.sh", "bash ./x.sh"].into_iter().enumerate() {
+        let run = Run::new();
+        let judge = FakeJudge::new(LOCAL_RUN);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        std::os::unix::fs::symlink(&target, run.root_path().join("x.sh")).unwrap();
+        let id = format!("linked-{i}");
+        let req = bash(&id, command);
+        let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), "implement", true, &req);
+        assert!(!decision.is_allow(), "case {i}: {a}");
+        assert_eq!(a["routing"]["to"], "person", "case {i}: {a}");
+    }
+}
+
 /// A runner whose forms list only its local uses: any other use is a program use the map
 /// does not list, so it asks at every dial, even 100, never a rejected form at 85. A server
 /// that listens on every interface is not local either.

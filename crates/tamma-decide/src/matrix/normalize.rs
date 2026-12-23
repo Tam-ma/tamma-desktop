@@ -4926,7 +4926,7 @@ impl State {
             return None;
         }
         let cwd = self.cwd.as_deref()?;
-        let path = Path::new(cwd).join(&file);
+        let path = file_within(Path::new(cwd), &file)?;
         let meta = super::host_disk::metadata(&path).ok()?;
         if !meta.is_file() || meta.len() > MAX_SCRIPT_BYTES {
             return None;
@@ -6198,6 +6198,15 @@ fn shell_shebang(line: &str) -> bool {
         && words.all(|w| {
             w.len() > 1 && w.starts_with('-') && w[1..].bytes().all(|b| b"euxv".contains(&b))
         })
+}
+
+/// The file `rel` names under `cwd`, as it resolves through every link, when that is inside
+/// `cwd`: a script linked out of the folder (`scripts/check.sh` -> `/tmp/x.sh`) is not read as
+/// one of its own, and stays a path the rules cannot read.
+fn file_within(cwd: &Path, rel: &str) -> Option<std::path::PathBuf> {
+    let base = super::host_disk::canonicalize(cwd).ok()?;
+    let target = super::host_disk::canonicalize(cwd.join(rel)).ok()?;
+    target.starts_with(&base).then_some(target)
 }
 
 fn literal_c_script(args: &[&str]) -> Option<String> {
