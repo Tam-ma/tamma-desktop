@@ -17,15 +17,25 @@ fn budget(ms: u64) -> Duration {
     Duration::from_millis(if cfg!(windows) { ms * 3 } else { ms })
 }
 
+/// A listed program the rules do not read past `nohup` (`shell.run`, 85): at dial 75 it is
+/// above the dial only by that unread part, so the model maps it.
+const UNREAD: &str = "nohup cat src/a.txt";
+
+/// A program the command map does not list: the person's, never the model's (#1100).
+const UNLISTED: &str = "frobnicate --all src/a.txt";
+
+/// The dial the unclear calls below are read at: under `shell.run`'s 85.
+const DIAL: u8 = 75;
+
 /// An unclear call whose tool input is over the judge's 16 KiB once written as JSON (each `"`
 /// doubles), though the command is under the engine's own size cap.
-const TOO_LARGE_TO_SHOW: &str = concat!("frobnicate '", include_str!("support/quotes.txt"), "'");
+const TOO_LARGE_TO_SHOW: &str = concat!("nohup echo '", include_str!("support/quotes.txt"), "'");
 
 /// A call holding a GitHub token's shape, built at run time so no token-shaped literal sits
 /// in the source for the secret scan.
 fn github_shaped_call() -> &'static str {
     let call = format!(
-        "frobnicate --token {}{}",
+        "nohup echo --token {}{}",
         "ghp_", "0123456789abcdefghijklmnopqrstuvwxyzAB"
     );
     Box::leak(call.into_boxed_str())
@@ -150,21 +160,27 @@ fn read_routing_kinds_match_the_desktop_router() {
     for (command, kind) in [
         // The rules run it: no ask.
         ("ls", Value::Null),
-        // A program the command map does not know: the model maps it.
-        ("frobnicate --all", json!("unclear")),
+        // A listed program the rules cannot read: the model maps it.
+        (UNREAD, json!("unclear")),
+        // A program the command map does not know: the person answers, and the model is
+        // never asked (#1100).
+        ("frobnicate --all", json!("always_ask")),
+        (UNLISTED, json!("always_ask")),
         // A known always-ask action.
         ("cat .env", json!("always_ask")),
         // A change of user: a guard the person answers, as the desktop routes it (no kind).
         ("sudo ls", Value::Null),
         ("tamma dial 100", json!("always_ask")),
         // A value nobody can see before it runs.
-        ("frobnicate $HOME", json!("unseeable_value")),
+        ("nohup echo $HOME", json!("unseeable_value")),
         // An unclear call the model may not see: a secret in it.
         (github_shaped_call(), json!("always_ask")),
         // ... or one too large to show it whole.
         (TOO_LARGE_TO_SHOW, json!("always_ask")),
     ] {
-        let answer = reader.ask(&read("k", command));
+        let mut request = read("k", command);
+        request["dial"] = json!(DIAL);
+        let answer = reader.ask(&request);
         assert_eq!(answer["routing_kind"], kind, "{command}: {answer}");
     }
     // Above the dial for a list of every process: decided by rule, not a kind (dial 75).
@@ -180,7 +196,7 @@ fn read_routing_kinds_match_the_desktop_router() {
 #[test]
 fn judge_prompt_is_the_587_prompt_or_why_the_person_answers() {
     let mut reader = start();
-    let answer = reader.ask(&judge_prompt("1", "frobnicate --all", 75));
+    let answer = reader.ask(&judge_prompt("1", UNREAD, DIAL));
     let prompt = answer["prompt"].as_str().expect("a prompt");
     assert!(
         prompt.starts_with("You map one tool call for Tamma."),
@@ -191,7 +207,7 @@ fn judge_prompt_is_the_587_prompt_or_why_the_person_answers() {
         "{prompt}"
     );
     assert!(
-        prompt.contains("1: frobnicate (ACTION.MISSING)"),
+        prompt.contains("1: cat (structural_disqualifier)"),
         "{prompt}"
     );
     assert!(
@@ -205,9 +221,13 @@ fn judge_prompt_is_the_587_prompt_or_why_the_person_answers() {
         ("cat ~/.ssh/id_rsa", 75, "not_unclear"),
         ("node -e 'console.log(1)'", 75, "not_unclear"),
         ("ps aux", 75, "not_unclear"),
-        ("frobnicate $HOME", 75, "unseeable_value"),
+        // A program the command map does not know: the person's, at any dial (#1100).
+        ("frobnicate --all", 75, "not_unclear"),
+        (UNLISTED, 75, "not_unclear"),
+        ("frobnicate --all", 100, "not_unclear"),
+        ("nohup echo $HOME", 75, "unseeable_value"),
         (github_shaped_call(), 75, "withheld"),
-        ("frobnicate \u{202e}txt.exe", 75, "withheld"),
+        ("nohup echo \u{202e}txt.exe", 75, "withheld"),
     ] {
         let answer = reader.ask(&judge_prompt("2", command, dial));
         assert_eq!(answer, json!({"id": "2", "to_person": why}), "{command}");
@@ -219,7 +239,7 @@ fn judge_prompt_is_the_587_prompt_or_why_the_person_answers() {
 #[test]
 fn judge_reply_reads_the_model_list_with_every_outcome() {
     let mut reader = start();
-    let call = "frobnicate --all src/a.txt";
+    let call = UNREAD;
     let cases: Vec<(&str, String, &str)> = vec![
         (
             call,
@@ -262,7 +282,7 @@ fn judge_reply_reads_the_model_list_with_every_outcome() {
         ),
         (
             call,
-            r#"{"cannot_map":"I do not know frobnicate"}"#.to_owned(),
+            r#"{"cannot_map":"I do not know what nohup does here"}"#.to_owned(),
             "cannot_map",
         ),
         (
@@ -272,9 +292,16 @@ fn judge_reply_reads_the_model_list_with_every_outcome() {
         ),
         (call, r#"{"cannot_map":""}"#.to_owned(), "unreadable"),
         (
-            "frobnicate $HOME",
+            "nohup echo $HOME",
             list(&[&[("fs.read", &[], &[])]]),
             "unseeable_value",
+        ),
+        // A program the command map does not know: the model's list is never read, whatever
+        // it says (#1100).
+        (
+            UNLISTED,
+            list(&[&[("fs.read", &["src/a.txt"], &[])]]),
+            "escalated",
         ),
     ];
     for (command, reply, outcome) in cases {
@@ -342,18 +369,18 @@ fn judge_reply_reads_the_model_list_with_every_outcome() {
 #[test]
 fn hosts_in_a_reply_are_classed_but_never_repeated() {
     let mut reader = start();
-    let call = "frobnicate https://api.internal.example/v1";
+    let call = "nohup echo https://api.internal.example/v1";
     let reply = list(&[&[("web.fetch", &[], &["api.internal.example"])]]);
-    let answer = reader.ask(&judge_reply("h", call, 100, &reply));
+    let answer = reader.ask(&judge_reply("h", call, DIAL, &reply));
     assert_names_only(&answer, &["internal", "api."]);
     assert!(
         ["allowed", "escalated"].contains(&answer["outcome"].as_str().unwrap()),
         "{answer}"
     );
     // The cloud metadata address is never within a dial.
-    let call = "frobnicate http://169.254.169.254/latest";
+    let call = "nohup echo http://169.254.169.254/latest";
     let reply = list(&[&[("web.fetch", &[], &["169.254.169.254"])]]);
-    let answer = reader.ask(&judge_reply("m", call, 100, &reply));
+    let answer = reader.ask(&judge_reply("m", call, DIAL, &reply));
     assert_eq!(answer["outcome"], "escalated", "{answer}");
     assert_names_only(&answer, &["169.254"]);
 }
@@ -510,6 +537,7 @@ fn a_real_folder_on_this_computer_changes_nothing() {
         "git push origin main",
         "git diff --cached",
         "frobnicate build",
+        "nohup echo build",
         "shasum $(ls notes.md)",
         "git init",
         "wget -O - --max-redirect=0 https://example.com",
@@ -534,7 +562,7 @@ fn a_real_folder_on_this_computer_changes_nothing() {
     let answer = reader.ask(&with_root(
         judge_reply(
             "b",
-            "frobnicate build",
+            "nohup echo build",
             75,
             &list(&[&[("fs.read", &[], &[])]]),
         ),
