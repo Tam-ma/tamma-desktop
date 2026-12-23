@@ -4686,6 +4686,9 @@ struct Dispatch {
     /// verified sandbox and the selected driver supports command wrapping. Verified outside the
     /// hub lock right before dispatch.
     sandbox_candidate: Option<(Arc<crate::sandbox::CommandSandbox>, PathBuf, PathBuf)>,
+    /// The empty folder this attempt runs in when its turn names none ([`own_turn_folder`]),
+    /// removed when the attempt's dispatch is dropped.
+    _own_folder: Option<tamma_core::private_dir::PrivateDirGuard>,
 }
 
 impl ProviderHub {
@@ -9397,6 +9400,28 @@ impl ProviderHub {
                             && std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir())
                     })
                     .map(PathBuf::from);
+                let driver = self.factory.driver(&inst);
+                let caps = driver.capabilities(&ctx);
+                // A turn that names no folder (the Orchestrator's advisory turns: a judge, the
+                // visual check's flow planner, sizing a fix round) gets an empty one of its own
+                // for this attempt, as both its folder and its scratch folder, so the command
+                // sandbox confines it like any other turn, `TAMMA_SANDBOX_WRITE_ROOTS`
+                // included. It is removed when the attempt ends. Without a sandbox there is no
+                // folder, and a turn with write roots set still refuses to start (fail closed).
+                let own_folder = match (&cwd, &scratch_dir, exec, self.sandbox()) {
+                    (None, None, Some(_), Some(sb)) if caps.supports_command_sandbox => {
+                        own_turn_folder(&sb)
+                    }
+                    _ => None,
+                };
+                let (turn_root, scratch_dir) = match &own_folder {
+                    Some(folder) => {
+                        let dir = folder.path().to_path_buf();
+                        ctx.cwd = Some(dir.clone());
+                        (Some(dir.clone()), Some(dir))
+                    }
+                    None => (cwd.clone(), scratch_dir),
+                };
                 if let Some(dir) = &scratch_dir {
                     ctx.env = ctx.env.with_scratch_dir(dir);
                 }
@@ -9407,10 +9432,8 @@ impl ProviderHub {
                     );
                     e.record_claude_config_dir(ctx.env.get("CLAUDE_CONFIG_DIR"));
                 }
-                let driver = self.factory.driver(&inst);
-                let caps = driver.capabilities(&ctx);
                 let sandbox_candidate = if caps.supports_command_sandbox {
-                    match (self.sandbox(), &cwd, &scratch_dir) {
+                    match (self.sandbox(), &turn_root, &scratch_dir) {
                         (Some(sb), Some(run_root), Some(scratch)) => {
                             Some((sb, run_root.clone(), scratch.clone()))
                         }
@@ -9664,6 +9687,7 @@ impl ProviderHub {
                     weak,
                     executed_role,
                     sandbox_candidate,
+                    _own_folder: own_folder,
                 }
             };
 
@@ -12454,6 +12478,36 @@ fn sanitize_catalog(models: &[String]) -> Vec<String> {
 
 /// The owner supplies its authorized canonical root. Reject a removed root, a file,
 /// or a new symlink redirecting the launch outside that root.
+/// Where turns that name no folder get theirs ([`own_turn_folder`]), under the sandbox's state
+/// root (the only place outside a run a turn policy accepts as a run or scratch folder).
+const OWN_TURN_FOLDERS: &str = "turn-scratch";
+
+/// A new, empty, private (`0700` on Unix) folder for one attempt of a turn that names none, so
+/// the command sandbox can confine it. Removed, with whatever the turn left in it, when the
+/// returned guard drops. `None` (logged) when it cannot be made: the turn then runs without a
+/// sandbox, exactly as before, and with write roots set the driver refuses it.
+fn own_turn_folder(
+    sandbox: &crate::sandbox::CommandSandbox,
+) -> Option<tamma_core::private_dir::PrivateDirGuard> {
+    let made = tamma_core::private_dir::ensure_private_dir(
+        sandbox.state_root(),
+        &[OWN_TURN_FOLDERS],
+    )
+    .and_then(|parent| {
+        tamma_core::private_dir::PrivateDirGuard::create_new(
+            &parent,
+            &format!("turn-{}", uuid::Uuid::now_v7()),
+        )
+    });
+    match made {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not make a folder for a turn that names none; it runs unconfined");
+            None
+        }
+    }
+}
+
 fn validated_turn_root(root: &std::path::Path) -> Result<PathBuf, HubError> {
     let path = tamma_core::paths::canonicalize(root)
         .map_err(|e| HubError::invalid(format!("invalid turn directory: {e}")))?;
