@@ -60,7 +60,10 @@ every turn: its folder and its scratch folder, so the hub confines it and it res
 teardown already removed that path. A folder that cannot be made fails the thread
 (`THREAD.WORKSPACE_UNAVAILABLE`). An `orch` thread with no worktree path never runs a turn
 (`tree.rs` waits for its worktree), so it needs no folder. Thread turns in other modes still name
-no scratch folder, so the hub doesn't confine them; that predates this change.
+no scratch folder, so the hub doesn't confine them; that predates this change. This is a visible change: before, every tool call in a scratch thread asked the person
+(`NoCheckout`); now reads and other in-scope actions run at the thread's dial, confined to its
+folder. The Desktop host test that waited for such an ask (an `echo`) now asks for a change of
+user, which always reaches the person. The PR body has the line for the 0.1.71 release notes.
 
 ## Keep doing
 
