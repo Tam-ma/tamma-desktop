@@ -172,8 +172,15 @@ async fn the_engine_restarts_an_expired_chat_run_and_binds_the_row_to_the_new_on
     let wf = w.wf.clone();
     let drive_id = id.clone();
     let drive = tokio::task::spawn_blocking(move || wf.drive(&drive_id));
-    let driven = tokio::time::timeout(std::time::Duration::from_secs(120), drive).await;
-    assert!(driven.is_ok(), "the drive did not end");
+    let driven = tokio::time::timeout(std::time::Duration::from_secs(120), drive)
+        .await
+        .expect("the drive did not end")
+        .unwrap();
+    // B finished and the row's run is done here: the drive itself succeeded.
+    match driven {
+        Ok(status) => assert_eq!(status, "completed", "the work did not complete"),
+        Err(e) => panic!("the drive failed: {:?}", e.code),
+    }
     let started = w.started();
     assert_eq!(started.len(), 2, "expected exactly two starts");
     assert_ne!(started[0], started[1], "the continuation replayed run A");

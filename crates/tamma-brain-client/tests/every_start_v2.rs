@@ -678,13 +678,15 @@ async fn another_conflict_on_a_start_is_its_answer_and_not_re_sent() {
         ErrorCode::Conflict,
         "conflict: needs_newer_cell",
     );
-    assert!(
-        s.svc
-            .requirements_start(thread(), "req-other-conflict")
-            .await
-            .is_err(),
-        "the requirements start was recovered from another conflict"
-    );
+    let e = match s
+        .svc
+        .requirements_start(thread(), "req-other-conflict")
+        .await
+    {
+        Ok(_) => panic!("the requirements start was recovered from another conflict"),
+        Err(e) => e,
+    };
+    assert!(e.code() == Some(ErrorCode::Conflict), "not the conflict");
     assert!(
         start_bodies(&s.mock).is_empty(),
         "the requirements start was sent again after another conflict"

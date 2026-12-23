@@ -337,8 +337,14 @@ fn standalone_project(state: &ServerState) -> Option<(String, PathBuf)> {
     Some((project, folder))
 }
 
+/// A workflow error as the daemon answers it, with its structured data (its stable `code`)
+/// when it has one.
 fn wf_error(e: tamma_workflows::WorkflowError) -> RpcError {
-    RpcError::new(e.code, e.message)
+    let rpc = RpcError::new(e.code, e.message);
+    match e.data {
+        Some(data) => rpc.with_data(data),
+        None => rpc,
+    }
 }
 
 /// Before a standalone run starts. `None`: the project has a confirmed test command (or no
@@ -804,6 +810,21 @@ fn apply_brain_completion_verdict(run: &mut Value, check: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `brain.run.start` refused by its work row answers with that row's error and its
+    /// stable code (#1099).
+    #[test]
+    fn a_work_row_refusal_keeps_its_stable_code() {
+        let e = StartFailure::Work(tamma_workflows::WorkflowError::coded(
+            ErrorCode::InvalidParams,
+            "WORKFLOW.DEFINITION.UNKNOWN",
+            "unknown workflow definition",
+        ))
+        .into_rpc();
+        assert_eq!(e.kind(), Some(ErrorCode::InvalidParams));
+        let data = e.data.expect("structured error data");
+        assert_eq!(data["code"], "WORKFLOW.DEFINITION.UNKNOWN");
+    }
 
     /// A `brain.run.start` whose context cannot be made fails with that failure's own code:
     /// a locked keychain stays `BRAIN.KEYCHAIN_UNAVAILABLE`, a row that cannot be read is the

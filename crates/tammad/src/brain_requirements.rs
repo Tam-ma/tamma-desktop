@@ -698,6 +698,13 @@ mod tests {
         assert_eq!(wire.thread_id, "t-1");
         assert_eq!(wire.origin, RunOrigin::Connector);
         ctx.origin = "webhook".into();
-        assert!(start_context(&service, &ctx).is_err());
+        assert_eq!(
+            start_context(&service, &ctx).unwrap_err(),
+            WorkflowError::invalid("unknown run origin")
+        );
+        assert_eq!(
+            wire_start_context(&service, &ctx).unwrap_err(),
+            BrainClientError::Invalid("unknown run origin".into())
+        );
     }
 }
