@@ -377,7 +377,9 @@ fn everyday_runs_never_ask_at_the_default_dial() {
 #[test]
 fn a_wrapper_script_is_read_with_the_words_it_was_run_with() {
     let cases: [(&str, &str, bool); 8] = [
-        ("#!/bin/sh\nnode \"$@\"\n", "sh x.sh --version", true),
+        // A run of the project's file, never `node --version`: a read is summed at the turn's
+        // end and leaves no audit of its own to read here.
+        ("#!/bin/sh\nnode \"$@\"\n", "sh x.sh tools/build.js", true),
         (
             "#!/bin/sh\nnode \"$@\"\n",
             "sh x.sh -e 0 2>&1 | tail -1",
@@ -524,6 +526,99 @@ fn a_script_with_no_command_in_it_is_not_read() {
         let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), "implement", true, &req);
         assert!(!decision.is_allow(), "case {i}: {a}");
         assert_eq!(a["routing"]["to"], "person", "case {i}: {a}");
+    }
+}
+
+/// A dependency's program is never read by its body or its name. A dependency can change outside
+/// the run (an install script, a tampered package), so a harmless body or a test runner's name
+/// says nothing of what runs next: unpinned, the person answers. Each case is a body a read or a
+/// test run would pass for, in a dependency folder however the call reaches it: by its path,
+/// through a shell, deep in a workspace, in another case, through a link, or after a `cd`.
+#[cfg(unix)]
+#[test]
+fn a_dependency_s_program_is_never_read_by_its_body_or_its_name() {
+    let files: &[(&str, &str)] = &[
+        ("node_modules/.bin/echoer", "#!/bin/sh\necho ok\n"),
+        (
+            "node_modules/.bin/vitest",
+            "#!/usr/bin/env node\nimport('../vitest/vitest.mjs')\n",
+        ),
+        (
+            ".venv/bin/pytest",
+            "#!/usr/bin/env python3\nimport pytest\n",
+        ),
+        ("vendor/bundle/ruby/bin/rake", "#!/bin/sh\necho ok\n"),
+        (".yarn/unplugged/x/bin/run.sh", "#!/bin/sh\necho ok\n"),
+        ("packages/a/node_modules/.bin/tool", "#!/bin/sh\necho ok\n"),
+        ("Node_Modules/.bin/tool", "#!/bin/sh\necho ok\n"),
+    ];
+    for (i, command) in [
+        "./node_modules/.bin/echoer",
+        "sh node_modules/.bin/echoer",
+        "bash -e ./node_modules/.bin/echoer",
+        "node_modules/.bin/vitest run",
+        ".venv/bin/pytest -q",
+        "vendor/bundle/ruby/bin/rake",
+        "sh .yarn/unplugged/x/bin/run.sh",
+        "packages/a/node_modules/.bin/tool",
+        "./Node_Modules/.bin/tool",
+        "./tools/echoer",
+        "cd node_modules/.bin && ./echoer",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = Run::new();
+        let judge = FakeJudge::new(LOCAL_RUN);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        for (path, body) in files {
+            let full = run.root_path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, body).unwrap();
+        }
+        std::fs::create_dir_all(run.root_path().join("tools")).unwrap();
+        std::os::unix::fs::symlink(
+            run.root_path().join("node_modules/.bin/echoer"),
+            run.root_path().join("tools/echoer"),
+        )
+        .unwrap();
+        let id = format!("dep-{i}");
+        let req = bash(&id, command);
+        let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), "implement", true, &req);
+        assert!(!decision.is_allow(), "case {i}: {a}");
+        assert_eq!(a["routing"]["to"], "person", "case {i}: {a}");
+        assert_eq!(judge.calls(), 0, "case {i}: the model was asked");
+    }
+}
+
+/// A call with a part the rules cannot read (a script they cannot read, `nohup`, `xargs`) and a
+/// part they read that deploys, publishes or runs an unlisted program: the person answers, and
+/// the model is never asked, even with a reply that would call it all a local run.
+#[test]
+fn an_unread_part_beside_a_deploy_a_publish_or_an_unlisted_program_asks_the_person() {
+    for (i, command) in [
+        "nohup ./x.sh; wrangler deploy",
+        "nohup bash x.sh && npm publish",
+        "printf a | xargs sh x.sh && acme-cloud push",
+        "nohup cat README.md && wrangler deploy",
+        "printf a | xargs echo; npm publish",
+        "nohup cat README.md; acme-cloud push --all",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = Run::new();
+        let judge = FakeJudge::new(LOCAL_RUN);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        // A body the rules cannot read: not text.
+        std::fs::write(run.root_path().join("x.sh"), b"#!/bin/sh\n\0\x7fELF\n").unwrap();
+        std::fs::write(run.root_path().join("README.md"), "readme\n").unwrap();
+        let id = format!("unread-beside-{i}");
+        let req = bash(&id, command);
+        let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), "implement", true, &req);
+        assert!(!decision.is_allow(), "case {i}: {a}");
+        assert_eq!(a["routing"]["to"], "person", "case {i}: {a}");
+        assert_eq!(judge.calls(), 0, "case {i}: the model was asked");
     }
 }
 

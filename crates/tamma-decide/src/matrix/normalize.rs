@@ -4992,10 +4992,11 @@ impl State {
         SCRIPT_TRIALS.with(|t| t.set(trials + 1));
         // A body with no command in it is not read as one that does nothing: a script that
         // stands for nothing is not the run's own work (`node_modules/.bin/x` that is only a
-        // `#!` line), and stays a path the rules cannot read.
+        // `#!` line), and stays a path the rules cannot read. The reader writes an empty
+        // script as `:` ([`State::read_all`]), so a body of only `:` parts runs nothing.
         let read = matches!(
             split_from(&body, scratch, Some(Path::new(cwd)), None, &self.env),
-            Split::Parts(flat) if !flat.parts.is_empty()
+            Split::Parts(flat) if flat.parts.iter().any(|p| p.text.trim() != ":")
         );
         SCRIPT_TRIALS.with(|t| t.set(trials));
         read.then_some(body)
@@ -6327,11 +6328,17 @@ fn shell_shebang(line: &str) -> bool {
 /// `start`, the folder the call starts in: a script linked out of the folder
 /// (`scripts/check.sh` -> `/tmp/x.sh`), or one in a folder a `cd` entered outside it (the
 /// project's original checkout), is not read as one of the run's own, and stays a path the
-/// rules cannot read.
+/// rules cannot read. Nor is a file in one of the command map's dependency folders
+/// (`node_modules/.bin/vitest`, however it is reached): it is the dependency's, can change
+/// outside the run, and only a pin recorded at install lets it run without a question.
 fn file_within(start: &Path, cwd: &Path, rel: &str) -> Option<std::path::PathBuf> {
     let base = super::host_disk::canonicalize(start).ok()?;
     let target = super::host_disk::canonicalize(cwd.join(rel)).ok()?;
-    target.starts_with(&base).then_some(target)
+    let inside = target.strip_prefix(&base).ok()?;
+    if super::CommandMap::builtin_ref().in_dependency_folder(inside) {
+        return None;
+    }
+    Some(target)
 }
 
 fn literal_c_script(args: &[&str]) -> Option<String> {
