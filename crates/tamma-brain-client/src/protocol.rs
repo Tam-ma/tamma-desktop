@@ -2274,18 +2274,10 @@ pub struct AwaitHumanDirective {
     /// Questions to answer in one go (`desktop-requirements`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<WaitQuestion>,
-    /// Engine 8: `"none"` waits indefinitely until the person answers or cancels; only
-    /// `AnsweredBy::User` may end a `timeout: "none"` wait.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout: Option<String>,
     /// Optional local binding (`{"name", "sha256"}` or legacy `"plan"`) whose SHA-256 this
     /// approval binds to; if the bound local plan changes before execution, Desktop re-asks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binds: Option<WaitBinds>,
-    /// Optional explicit earlier stage id whose local output should be displayed as the plan or
-    /// proposal body for the person to review before answering.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_stage_id: Option<String>,
     /// Engine 9: client-side question template (`{"fill": "..."}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_fill: Option<serde_json::Value>,
@@ -2301,11 +2293,10 @@ pub struct AwaitHumanDirective {
 }
 
 impl AwaitHumanDirective {
-    /// True when the wait has no deadline: `expires_at_ms` is 0 (how the cell says it), or an
-    /// older `timeout: "none"`. Such a wait never expires and needs a person's answer, except
-    /// an option marked [`WaitOption::orchestrator`].
+    /// True when the wait has no deadline: `expires_at_ms` is 0. Such a wait never expires and
+    /// needs a person's answer, except an option marked [`WaitOption::orchestrator`].
     pub fn has_no_timeout(&self) -> bool {
-        self.expires_at_ms == 0 || self.timeout.as_deref() == Some("none")
+        self.expires_at_ms == 0
     }
 }
 
@@ -3794,7 +3785,7 @@ mod tests {
         let bad_wire = serde_json::to_value(&only_bad).unwrap();
         assert!(bad_wire.get("hashes").is_none(), "{bad_wire}");
 
-        // AwaitHumanDirective deserializes with or without binds / evidence_stage_id.
+        // AwaitHumanDirective deserializes with or without binds.
         let with_binds: AwaitHumanDirective = serde_json::from_value(json!({
             "wait_id": "w-bind",
             "step_seq": 4,
@@ -3803,8 +3794,7 @@ mod tests {
             "question": "Approve?",
             "options": [{"id": "approve", "label": "Approve"}],
             "expires_at_ms": 0,
-            "binds": "plan",
-            "evidence_stage_id": "plan.draft"
+            "binds": "plan"
         }))
         .unwrap();
         assert_eq!(with_binds.binds.as_ref().map(WaitBinds::name), Some("plan"));
@@ -3815,7 +3805,6 @@ mod tests {
                 .and_then(WaitBinds::expected_sha256),
             None
         );
-        assert_eq!(with_binds.evidence_stage_id.as_deref(), Some("plan.draft"));
 
         let structured_binds: AwaitHumanDirective = serde_json::from_value(json!({
             "wait_id": "w-bind-obj",
@@ -3854,6 +3843,5 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy_wait.binds, None);
-        assert_eq!(legacy_wait.evidence_stage_id, None);
     }
 }

@@ -1538,6 +1538,8 @@ struct FakeBrain {
     active: Mutex<Active>,
     /// The thread each `/workflows/active` call asked for.
     active_calls: Mutex<Vec<Option<String>>>,
+    /// The choices this server marks for the Orchestrator (`orchestrator: true`) on its waits.
+    marks: Mutex<Vec<&'static str>>,
 }
 
 /// What the fake `/workflows/active` answers.
@@ -1625,9 +1627,24 @@ impl FakeBrain {
                 cancel_hold: Mutex::new(None),
                 active: Mutex::new(Active::Unsupported),
                 active_calls: Mutex::new(Vec::new()),
+                marks: Mutex::new(Vec::new()),
             })
         };
         (vec![make(Kind::Debug), make(Kind::Coding)], sent)
+    }
+
+    /// `a` with this server's Orchestrator marks on the wait it asks.
+    fn with_marks(
+        &self,
+        mut a: tamma_workflows::devruns::DevAdvance,
+    ) -> tamma_workflows::devruns::DevAdvance {
+        if let tamma_workflows::devruns::DevDecision::Await(w) = &mut a.decision {
+            let marks = self.marks.lock().unwrap();
+            for o in &mut w.options {
+                o.orchestrator = marks.contains(&o.id.as_str());
+            }
+        }
+        a
     }
 
     fn mark(a: tamma_workflows::devruns::DevAdvance) -> tamma_workflows::devruns::DevAdvance {
@@ -1680,6 +1697,7 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
         self.local
             .start(run_id, ctx, spec, now_ms)
             .map(Self::mark)
+            .map(|a| self.with_marks(a))
             .map(|a| tamma_workflows::devruns::DevAdvance {
                 remote_run_id: Some("srv-run".into()),
                 ..a
@@ -1725,6 +1743,7 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
         self.local
             .next_step(token, step_seq, stage_id, receipt, now_ms)
             .map(Self::mark)
+            .map(|a| self.with_marks(a))
     }
     fn respond(
         &self,
@@ -1753,6 +1772,7 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
         self.local
             .respond(token, wait_id, choice, answer, answered_by, now_ms)
             .map(Self::mark)
+            .map(|a| self.with_marks(a))
     }
     fn cancel(&self, token: &str) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
         self.cancels.lock().unwrap().push(token.to_owned());
@@ -1965,6 +1985,46 @@ fn server_entry(run: &Value, round: u32) -> tamma_workflows::requirements::Activ
         round,
         thread_id: None,
         updated_at_ms: 0,
+    }
+}
+
+/// A Tamma AI debug wait has no deadline. One the cell marked nothing on (its own
+/// `desktop-debug` flow) keeps the Orchestrator's answer; one it marked takes an answer on the
+/// person's behalf only for a marked choice, refused here before any request otherwise.
+#[test]
+fn on_tamma_ai_the_orchestrator_answers_a_wait_with_no_deadline_only_as_its_marks_allow() {
+    for (marks, accepted) in [
+        (vec![], true),
+        (vec![debug::CHOICE_PROCEED], false),
+        (vec![debug::CHOICE_ESCALATE], true),
+    ] {
+        let f = fx();
+        let (brains, sent) = FakeBrain::pair();
+        *brains[0].marks.lock().unwrap() = marks.clone();
+        let (wf, id) = waiting_debug_on_brain(&f, &brains);
+        let r = get(&wf, &id);
+        assert!(r["wait"]["expires_at_ms"].is_null(), "{marks:?}: {r}");
+        let sent_before = sent.lock().unwrap().len();
+        let out = wf.devruns_answer_as_orchestrator_for_tests(json!({
+            "run_id": id, "wait_id": r["wait"]["wait_id"], "choice": debug::CHOICE_ESCALATE}));
+        let answered = sent.lock().unwrap()[sent_before..]
+            .iter()
+            .any(|s| s.contains(r#""answered_by":"orchestrator""#));
+        if accepted {
+            assert!(out.is_ok(), "{marks:?}");
+            assert!(answered, "{marks:?}: the answer did not reach Tamma AI");
+        } else {
+            assert!(out.is_err(), "{marks:?}");
+            assert!(!answered, "{marks:?}: a refused answer reached Tamma AI");
+            let still = get(&wf, &id);
+            assert_eq!(still["waiting_for_you"], true, "{still}");
+            // The person still answers it.
+            wf.devruns_respond(
+                json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": debug::CHOICE_ESCALATE}),
+                "local:test",
+            )
+            .unwrap();
+        }
     }
 }
 

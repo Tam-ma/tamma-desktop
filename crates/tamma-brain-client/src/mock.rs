@@ -124,8 +124,8 @@ struct RunState {
     human_asked: bool,
     /// `(wait_id, expires_at_ms)` of the open wait.
     waiting: Option<(String, u64)>,
-    /// The open wait's kind and options, for the cell's answer rule.
-    wait_rule: Option<(HumanWaitKind, Vec<WaitOption>)>,
+    /// Who may answer the open wait, saved with it as the cell saves it, and its options.
+    wait_rule: (AnswerRule, Vec<WaitOption>),
     events: Vec<Value>,
     /// Parent only: the human scenario its children run.
     child_human: u8,
@@ -173,6 +173,8 @@ struct State {
     playbooks: HashMap<String, VecDeque<StepDirective>>,
     /// Scripted waits per playbook (see [`MockBrain::set_playbook_waits`]).
     playbook_waits: HashMap<String, Vec<(String, AwaitHumanDirective)>>,
+    /// Approvals come from flow versions without routes (see [`MockBrain::unrouted_flows`]).
+    unrouted_flows: bool,
     routes: HashMap<String, PlaybookRoutes>,
     v1_only: bool,
     gh: GhMock,
@@ -379,10 +381,11 @@ impl MockBrain {
     }
 
     /// Script waits for a playbook: after the receipt of stage `after`, the run asks `wait`
-    /// as given (its `expires_at_ms`, `timeout`, `question_fill`, `questions_from` and
-    /// `reads_stages` untouched; `expires_at_ms: 0` never expires). `/respond` takes any choice,
-    /// or an Engine 9 `answer_not_shown` (`answered_by: auto` with a `reason_code` and no
-    /// choice), and goes on with the playbook's next step, or completes the run.
+    /// as given (its `expires_at_ms`, `question_fill`, `questions_from` and `reads_stages`
+    /// untouched; `expires_at_ms: 0` never expires). `/respond` takes any choice the cell's
+    /// answer rule allows, or an Engine 9 `answer_not_shown` (`answered_by: auto` with a
+    /// `reason_code` and no choice), and goes on with the playbook's next step, or completes
+    /// the run.
     pub fn set_playbook_waits(&self, id: &str, waits: Vec<(&str, AwaitHumanDirective)>) {
         self.state
             .lock()
@@ -395,6 +398,12 @@ impl MockBrain {
                     .map(|(after, w)| (after.to_owned(), w))
                     .collect(),
             );
+    }
+
+    /// Approvals from now on come from flow versions without routes, in runs the client
+    /// started: the cell then refuses only an automatic `approve` (`CatalogAnswerRules.Unrouted`).
+    pub fn unrouted_flows(&self) {
+        self.state.lock().expect("mock state").unrouted_flows = true;
     }
 
     /// Install where a playbook's verify stages send a failure (`verify` → `repair` in
@@ -1707,9 +1716,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         assumption_reason: None,
                         expires_at_ms,
                         questions: Vec::new(),
-                        timeout: None,
                         binds: None,
-                        evidence_stage_id: None,
                         question_fill: None,
                         questions_from: None,
                         reads_stages: Vec::new(),
@@ -1766,9 +1773,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         assumption_reason: None,
                         expires_at_ms,
                         questions: Vec::new(),
-                        timeout: None,
                         binds: None,
-                        evidence_stage_id: None,
                         question_fill: None,
                         questions_from: None,
                         reads_stages: Vec::new(),
@@ -1824,9 +1829,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 assumption_reason: None,
                 expires_at_ms,
                 questions: Vec::new(),
-                timeout: None,
                 binds: None,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -2164,38 +2167,75 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     }
 }
 
-/// Keeps the kind and options of the wait a run was just sent, for [`respond`]'s answer rule.
+/// Who may answer a wait, as the cell saves it with the wait (`CatalogAnswerRules`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum AnswerRule {
+    /// Only a person: asks, a gate's own choices, a wait with no deadline, any wait without
+    /// a rule.
+    #[default]
+    PersonOnly,
+    /// A plain approve/decline that has a deadline: also an automatic `decline`.
+    PlainApproval,
+    /// An approval in a flow version without routes: anything but an automatic `approve`.
+    Unrouted,
+    /// An ask the Orchestrator may answer too, but only with an option marked for it.
+    Orchestrator,
+}
+
+/// Saves who may answer the wait a run was just sent, as the cell does when it asks.
 fn note_wait(st: &mut State, out: &(u16, Value)) {
     let (200, reply) = out else { return };
     let Ok(Decision::AwaitHuman(w)) = serde_json::from_value::<Decision>(reply["decision"].clone())
     else {
         return;
     };
+    let approval = matches!(
+        w.kind,
+        HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
+    );
+    let rule = if w.options.iter().any(|o| o.orchestrator) {
+        AnswerRule::Orchestrator
+    } else if approval && st.unrouted_flows {
+        AnswerRule::Unrouted
+    } else if approval && w.expires_at_ms != 0 {
+        AnswerRule::PlainApproval
+    } else {
+        AnswerRule::PersonOnly
+    };
     let token = reply["run_token"].as_str().unwrap_or_default();
     if let Some(r) = st.runs.values_mut().find(|r| r.token == token) {
-        r.wait_rule = Some((w.kind, w.options));
+        r.wait_rule = (rule, w.options);
     }
 }
 
-/// The cell's rule for `answered_by: auto` on a catalog flow: an option marked
-/// `orchestrator`, or a decline of an approval that has a deadline. Anything else needs a
-/// person (`400 approval_requires_user`). An `answer_not_shown` (a reason code, no choice) is
-/// not an answer and is not checked here.
-fn auto_answer_allowed(
-    rule: Option<&(HumanWaitKind, Vec<WaitOption>)>,
-    expires_at_ms: u64,
+/// The cell's answer check (`CatalogAnswerRules.Allows`): a person may give any answer; who
+/// else may depends on the rule saved with the wait. The cell compares the choice trimmed and
+/// in lower case. `400 approval_requires_user` when refused.
+fn answer_refused(
+    r: &RunState,
+    by: Option<crate::protocol::AnsweredBy>,
     choice: &str,
-) -> bool {
-    let Some((kind, options)) = rule else {
-        return false;
-    };
-    options.iter().any(|o| o.id == choice && o.orchestrator)
-        || (expires_at_ms != 0
-            && matches!(
-                kind,
-                HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
-            )
-            && choice == "reject")
+) -> Option<(u16, Value)> {
+    use crate::protocol::AnsweredBy;
+    let choice = choice.trim().to_lowercase();
+    let (rule, options) = &r.wait_rule;
+    let marked = options
+        .iter()
+        .any(|o| o.orchestrator && o.id.eq_ignore_ascii_case(&choice));
+    let allowed = by == Some(AnsweredBy::User)
+        || match rule {
+            AnswerRule::PlainApproval => by == Some(AnsweredBy::Auto) && choice == "decline",
+            AnswerRule::Orchestrator => by == Some(AnsweredBy::Auto) && marked,
+            AnswerRule::Unrouted => by != Some(AnsweredBy::Auto) || choice != "approve",
+            AnswerRule::PersonOnly => false,
+        };
+    (!allowed).then(|| {
+        err(
+            400,
+            ErrorCode::BadRequest,
+            "bad request: approval_requires_user",
+        )
+    })
 }
 
 /// Completes a playbook run: `run.finished`, and a `complete` decision it keeps for a later
@@ -2353,7 +2393,7 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     if let Some(refused) = respond_refused_for(r, &req) {
         return refused;
     }
-    let Some((wait_id, expires_at_ms)) = r.waiting.clone() else {
+    let Some((wait_id, _)) = r.waiting.clone() else {
         return err(
             409,
             ErrorCode::Conflict,
@@ -2365,6 +2405,15 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         return err(409, ErrorCode::StaleStep, "stale wait");
     }
     if r.scripted_open {
+        if req.reason_code.is_none() {
+            if let Some(refused) = answer_refused(
+                r,
+                req.answered_by,
+                req.choice.as_deref().unwrap_or_default(),
+            ) {
+                return refused;
+            }
+        }
         r.waiting = None;
         r.scripted_open = false;
         r.event(
@@ -2385,18 +2434,10 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     if !matches!(choice.as_str(), "approve" | "reject") {
         return err(400, ErrorCode::BadRequest, "choice");
     }
-    if req.answered_by == Some(crate::protocol::AnsweredBy::Auto)
-        && req.reason_code.is_none()
-        && !auto_answer_allowed(r.wait_rule.as_ref(), expires_at_ms, &choice)
-    {
-        return err(
-            400,
-            ErrorCode::BadRequest,
-            "bad request: approval_requires_user",
-        );
+    if let Some(refused) = answer_refused(r, req.answered_by, &choice) {
+        return refused;
     }
     r.waiting = None;
-    r.wait_rule = None;
     r.event(
         json!({"kind": "run.resumed", "wait_id": wait_id, "choice": choice,
                    "answered_by": req.answered_by}),

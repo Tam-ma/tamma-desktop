@@ -751,12 +751,10 @@ async fn structured_binds_blocks_approval_before_respond_and_allows_rejection() 
         assumption_reason: None,
         expires_at_ms: 0,
         questions: Vec::new(),
-        timeout: None,
         binds: Some(WaitBinds::Structured {
             name: "draft".into(),
             sha256: "a".repeat(64),
         }),
-        evidence_stage_id: None,
         question_fill: None,
         questions_from: None,
         reads_stages: Vec::new(),

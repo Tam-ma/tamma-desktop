@@ -191,7 +191,6 @@ impl std::fmt::Debug for WaitPlanEvidence {
 pub struct ApprovedWaitBinding {
     pub action_key: Option<String>,
     pub binds: Option<String>,
-    pub evidence_stage_id: Option<String>,
     pub plan_stage_id: Option<String>,
     pub plan_sha256: Option<String>,
     pub plan_truncated: bool,
@@ -692,14 +691,9 @@ fn hash_target_list(targets: &[String]) -> String {
     sha256_hex(buf.as_bytes())
 }
 
-/// Choices that turn an approval down: the one automatic answer an approval with a deadline
-/// takes.
-fn is_decline_choice(choice: &str) -> bool {
-    matches!(
-        choice.to_ascii_lowercase().as_str(),
-        "decline" | "reject" | "deny" | "no" | "cancel" | "abort" | "stop"
-    )
-}
+/// The one automatic answer a plain approval with a deadline takes: the cell's decline
+/// (`CatalogFlowPolicy.ChoiceDecline`), exactly as the option is named.
+const DECLINE_CHOICE: &str = "decline";
 
 /// Choices that reject, cancel, defer, or request edits to a bound plan (always permitted even
 /// when local bound-plan evidence is missing, truncated, or mismatched).
@@ -1060,7 +1054,7 @@ impl PendingHuman {
             action_key: d
                 .action_key
                 .filter(|k| is_delivery_action(k) || is_wire_id(k)),
-            expires_at_ms: if no_timeout { 0 } else { d.expires_at_ms },
+            expires_at_ms: d.expires_at_ms,
             requires_user_answer: no_timeout,
             binds: d
                 .binds
@@ -1076,23 +1070,22 @@ impl PendingHuman {
         }
     }
 
-    /// True when an automatic answer (`answered_by: auto`) may pick `choice`: an option marked
-    /// `orchestrator`, or a decline of an approval that has a deadline. Any other automatic
-    /// answer needs a person instead, so a wait with no deadline takes only marked options.
+    /// True when an automatic answer (`answered_by: auto`) may pick `choice`: one of the
+    /// wait's options, and either marked `orchestrator` or the `decline` option of an
+    /// approval that has a deadline (names compared exactly, as the cell names them). Any
+    /// other automatic answer needs a person instead, so a wait with no deadline takes only
+    /// marked options.
     pub fn takes_auto(&self, choice: &str) -> bool {
-        if self
-            .options
-            .iter()
-            .any(|o| o.id == choice && o.orchestrator)
-        {
-            return true;
-        }
-        !self.requires_user_answer
-            && matches!(
-                self.kind,
-                HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
-            )
-            && is_decline_choice(choice)
+        let Some(option) = self.options.iter().find(|o| o.id == choice) else {
+            return false;
+        };
+        option.orchestrator
+            || (!self.requires_user_answer
+                && matches!(
+                    self.kind,
+                    HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
+                )
+                && option.id == DECLINE_CHOICE)
     }
 
     /// True when this wait carries a structured `{name, sha256}` cell binding whose local plan
@@ -2715,15 +2708,6 @@ impl RemoteRunDriver {
                 "await_human carries an invalid binds key".into(),
             ));
         }
-        if wait
-            .evidence_stage_id
-            .as_deref()
-            .is_some_and(|s| !is_wire_id(s))
-        {
-            return Err(BrainClientError::Protocol(
-                "await_human carries an invalid evidence_stage_id".into(),
-            ));
-        }
 
         // Engine 9: verify `reads_stages`, fill `question_fill`, and extract `questions_from`
         // strictly on-device before showing the wait. If any required stage output is missing,
@@ -2876,7 +2860,6 @@ impl RemoteRunDriver {
             (None, None) => None,
         };
         let evidence = self.exec.wait_plan_evidence(run_id, &wait);
-        let explicit_evidence_stage_id = wait.evidence_stage_id.clone();
         let pending = PendingHuman::from_directive(run_id, wait)
             .with_local_note(note.as_deref())
             .with_plan_evidence(evidence);
@@ -2886,14 +2869,11 @@ impl RemoteRunDriver {
         let wait_binding = ApprovedWaitBinding {
             action_key: pending.action_key.clone(),
             binds: pending.binds.clone(),
-            evidence_stage_id: explicit_evidence_stage_id,
             plan_stage_id: pending.plan_stage_id.clone(),
             plan_sha256: pending.plan_sha256.clone(),
             plan_truncated: pending.plan_truncated,
             plan_invalid: pending.plan_invalid,
         };
-        // `expires_at_ms == 0` means no deadline; human waits never expire locally.
-        let _has_deadline = pending.expires_at_ms > 0;
         let mut rx = self.waits.register(pending);
         let _guard = WaitGuard {
             waits: &self.waits,
@@ -3219,9 +3199,7 @@ mod tests {
             assumption_reason: None,
             expires_at_ms: 0,
             questions: Vec::new(),
-            timeout: None,
             binds: None,
-            evidence_stage_id: None,
             question_fill: None,
             questions_from: None,
             reads_stages: Vec::new(),
@@ -3281,9 +3259,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 1,
                 questions: Vec::new(),
-                timeout: None,
                 binds: None,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3395,9 +3371,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
-                timeout: None,
                 binds: None,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3423,9 +3397,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 1_900_000_000_000,
                 questions: Vec::new(),
-                timeout: None,
                 binds: None,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3491,9 +3463,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
-                timeout: None,
                 binds: None,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3517,9 +3487,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
-                timeout: None,
                 binds: None,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3530,7 +3498,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_none_wait_has_no_deadline_rejects_auto_and_accepts_user() {
+    async fn a_wait_with_no_deadline_refuses_auto_and_keeps_the_wait_for_the_person() {
         let waits = HumanWaits::default();
         let pending = PendingHuman::from_directive(
             "run-no-timeout",
@@ -3549,11 +3517,9 @@ mod tests {
                 action_key: None,
                 assumed: None,
                 assumption_reason: None,
-                expires_at_ms: 9_999_999,
+                expires_at_ms: 0,
                 questions: Vec::new(),
-                timeout: Some("none".into()),
                 binds: None,
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3645,9 +3611,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
-                timeout: None,
                 binds: Some(crate::protocol::WaitBinds::Legacy("plan".into())),
-                evidence_stage_id: Some("plan".into()),
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3707,9 +3671,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
-                timeout: None,
                 binds: Some(crate::protocol::WaitBinds::Legacy("bad\nbinds".into())),
-                evidence_stage_id: None,
                 question_fill: None,
                 questions_from: None,
                 reads_stages: Vec::new(),
@@ -3754,9 +3716,7 @@ mod tests {
             assumption_reason: None,
             expires_at_ms,
             questions: Vec::new(),
-            timeout: None,
             binds: None,
-            evidence_stage_id: None,
             question_fill: None,
             questions_from: None,
             reads_stages: Vec::new(),
@@ -3808,8 +3768,8 @@ mod tests {
             HumanWaitKind::PlanDecision,
             HumanWaitKind::Question,
         ] {
-            for choice in ["approve", "reject"] {
-                let d = answer_rule_wait(kind, 0, &[("approve", false), ("reject", false)]);
+            for choice in ["approve", "decline"] {
+                let d = answer_rule_wait(kind, 0, &[("approve", false), ("decline", false)]);
                 assert!(d.has_no_timeout(), "expires_at_ms 0 is no deadline");
                 let pending = PendingHuman::from_directive("run-rule", d.clone());
                 assert!(pending.requires_user_answer);
@@ -3833,7 +3793,7 @@ mod tests {
                 "wait_id": "w-rule", "step_seq": 4, "stage_id": "gate", "kind": kind,
                 "question": "Go on?",
                 "options": [{"id": "approve", "label": "Approve"},
-                            {"id": "reject", "label": "Reject"}]
+                            {"id": "decline", "label": "Decline"}]
             }))
             .expect("a wait without expires_at_ms parses");
             assert_eq!(d.expires_at_ms, 0, "{kind}");
@@ -3842,7 +3802,7 @@ mod tests {
                 PendingHuman::from_directive("run-rule", d.clone()).requires_user_answer,
                 "{kind}"
             );
-            for choice in ["approve", "reject"] {
+            for choice in ["approve", "decline"] {
                 let e = answer_as(d.clone(), choice, AnsweredBy::Auto)
                     .await
                     .unwrap_err();
@@ -3850,6 +3810,36 @@ mod tests {
                     matches!(e, BrainClientError::Invalid(_)),
                     "{kind} {choice}: {e:?}"
                 );
+            }
+        }
+    }
+
+    /// In 0.1.70 a wait with options marked for the Orchestrator still goes to the person:
+    /// it is listed with every option, marked or not, and a person may pick any of them.
+    #[tokio::test]
+    async fn a_wait_with_marked_options_shows_every_option_to_the_person_who_may_pick_any() {
+        for expires in [0, 1_900_000_000_000] {
+            for kind in [HumanWaitKind::ActionApproval, HumanWaitKind::Question] {
+                let options = [("approve", true), ("decline", false), ("later", true)];
+                let d = answer_rule_wait(kind, expires, &options);
+                let waits = HumanWaits::default();
+                let _rx = waits.register(PendingHuman::from_directive("run-rule", d.clone()));
+                let listed = waits.all();
+                assert_eq!(listed.len(), 1, "{kind:?} {expires}");
+                let shown: Vec<(&str, bool)> = listed[0]
+                    .options
+                    .iter()
+                    .map(|o| (o.id.as_str(), o.orchestrator))
+                    .collect();
+                assert_eq!(shown, options, "{kind:?} {expires}");
+                for (choice, _) in options {
+                    assert!(
+                        answer_as(d.clone(), choice, AnsweredBy::User)
+                            .await
+                            .unwrap(),
+                        "{kind:?} {expires} {choice}"
+                    );
+                }
             }
         }
     }
@@ -3885,14 +3875,16 @@ mod tests {
 
     #[tokio::test]
     async fn an_approval_with_a_deadline_takes_only_an_automatic_decline() {
-        for kind in [HumanWaitKind::ActionApproval, HumanWaitKind::PlanDecision] {
-            let d = answer_rule_wait(
-                kind,
-                1_900_000_000_000,
-                &[("approve", false), ("reject", false)],
-            );
+        let soon = 1_900_000_000_000;
+        // A deadline already past is still a deadline: the cell, not Desktop, closes the wait.
+        for (kind, expires) in [
+            (HumanWaitKind::ActionApproval, soon),
+            (HumanWaitKind::PlanDecision, soon),
+            (HumanWaitKind::ActionApproval, 1),
+        ] {
+            let d = answer_rule_wait(kind, expires, &[("approve", false), ("decline", false)]);
             assert!(!d.has_no_timeout());
-            assert!(answer_as(d.clone(), "reject", AnsweredBy::Auto)
+            assert!(answer_as(d.clone(), "decline", AnsweredBy::Auto)
                 .await
                 .unwrap());
             let e = answer_as(d.clone(), "approve", AnsweredBy::Auto)
@@ -3901,17 +3893,75 @@ mod tests {
             assert!(matches!(e, BrainClientError::Invalid(_)), "{kind:?}: {e:?}");
             assert!(answer_as(d, "approve", AnsweredBy::User).await.unwrap());
         }
-        // A deadline does not open a question to automation: no option of it is a decline.
-        let q = answer_rule_wait(
-            HumanWaitKind::Question,
-            1_900_000_000_000,
-            &[("yes", false), ("no", false)],
-        );
-        for choice in ["yes", "no"] {
-            let e = answer_as(q.clone(), choice, AnsweredBy::Auto)
-                .await
-                .unwrap_err();
-            assert!(matches!(e, BrainClientError::Invalid(_)), "{choice}: {e:?}");
+    }
+
+    #[tokio::test]
+    async fn an_automatic_answer_is_refused_unless_it_is_the_cells_own_decline_option() {
+        let soon = 1_900_000_000_000;
+        type Case<'a> = (HumanWaitKind, &'a [(&'a str, bool)], &'a str);
+        let cases: [Case; 9] = [
+            // Other ways of saying no are not the cell's decline.
+            (
+                HumanWaitKind::ActionApproval,
+                &[("approve", false), ("reject", false)],
+                "reject",
+            ),
+            (
+                HumanWaitKind::ActionApproval,
+                &[("approve", false), ("abort", false)],
+                "abort",
+            ),
+            // Names are compared exactly.
+            (
+                HumanWaitKind::ActionApproval,
+                &[("approve", false), ("decline", false)],
+                "DECLINE",
+            ),
+            (
+                HumanWaitKind::ActionApproval,
+                &[("APPROVE", false), ("DECLINE", false)],
+                "DECLINE",
+            ),
+            (
+                HumanWaitKind::PlanDecision,
+                &[("approve", false), ("decline", false)],
+                "REJECT",
+            ),
+            // A decline the wait does not offer.
+            (HumanWaitKind::ActionApproval, &[], "decline"),
+            (
+                HumanWaitKind::ActionApproval,
+                &[("approve", false), ("reject", false)],
+                "decline",
+            ),
+            // A deadline does not open a question or an escalation to automation.
+            (
+                HumanWaitKind::Question,
+                &[("yes", false), ("decline", false)],
+                "decline",
+            ),
+            (
+                HumanWaitKind::Escalation,
+                &[("retry", false), ("decline", false)],
+                "decline",
+            ),
+        ];
+        for (kind, options, choice) in cases {
+            let d = answer_rule_wait(kind, soon, options);
+            // The rule itself, apart from the options check `answer` makes first.
+            assert!(
+                !PendingHuman::from_directive("run-1", d.clone()).takes_auto(choice),
+                "{kind:?} {options:?} {choice}"
+            );
+            let e = answer_as(d, choice, AnsweredBy::Auto).await.unwrap_err();
+            assert!(
+                matches!(e, BrainClientError::Invalid(_)),
+                "{kind:?} {options:?} {choice}: {e:?}"
+            );
         }
+        // A marked option is matched exactly too.
+        let d = answer_rule_wait(HumanWaitKind::Question, 0, &[("Yes", true), ("no", false)]);
+        assert!(answer_as(d.clone(), "yes", AnsweredBy::Auto).await.is_err());
+        assert!(answer_as(d, "Yes", AnsweredBy::Auto).await.unwrap());
     }
 }

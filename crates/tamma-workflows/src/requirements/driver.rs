@@ -1977,6 +1977,10 @@ impl Workflows {
                     let questions = w.questions.len();
                     let wait_id = w.wait_id.clone();
                     let kind = w.kind.clone();
+                    // A Tamma AI wait the cell marked for the Orchestrator, with no deadline,
+                    // takes an answer on the person's behalf only for a marked choice.
+                    let may_approve = super::auto_answer_allowed(&w, policy::CHOICE_APPROVE);
+                    let may_change = super::auto_answer_allowed(&w, policy::CHOICE_CHANGE);
                     // Both Local and Brain approval waits follow the automation level of the
                     // action the wait names (e.g. `doc.accept.acceptance_criteria`); a wait
                     // that names no action keeps asking the person. At or above the level, the
@@ -1999,7 +2003,7 @@ impl Workflows {
                     } else {
                         0
                     };
-                    let late = unwritten && late_used < u64::from(MAX_LATE_CHANGES);
+                    let late = unwritten && late_used < u64::from(MAX_LATE_CHANGES) && may_change;
                     let ask_decision = if row.stage == ASK
                         && questions > 0
                         && w.options.iter().any(|o| o.id == policy::CHOICE_ANSWER)
@@ -2016,9 +2020,10 @@ impl Workflows {
                     } else {
                         None
                     };
-                    let automated = approve_decision
-                        .as_ref()
-                        .is_some_and(is_automated_threshold);
+                    let automated = may_approve
+                        && approve_decision
+                            .as_ref()
+                            .is_some_and(is_automated_threshold);
                     row.wait = Some(w);
                     if fresh {
                         let note: String = if late {
@@ -2639,6 +2644,11 @@ impl Workflows {
             if !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
+            if by != crate::orc::asks::PERSON && !super::auto_answer_allowed(&wait, &choice) {
+                return Err(WorkflowError::invalid(
+                    "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator.",
+                ));
+            }
             let mut data = store::data(tx, run_id)?;
             if (automated_only || person_message_id.is_some()) && choice == policy::CHOICE_PROCEED {
                 return Err(WorkflowError::invalid(
@@ -3123,6 +3133,13 @@ impl Workflows {
                     }
                     let should_approve = if r.stage == APPROVE {
                         match r.wait.as_ref() {
+                            Some(wait)
+                                if !super::auto_answer_allowed(wait,
+                                    policy::CHOICE_APPROVE,
+                                ) =>
+                            {
+                                false
+                            }
                             Some(wait) => matches!(
                                 evaluate_approval_policy_with_warn(
                                     tx,

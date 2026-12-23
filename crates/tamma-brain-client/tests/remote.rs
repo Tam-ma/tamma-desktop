@@ -2723,13 +2723,17 @@ async fn pending_human_attaches_untruncated_local_plan_and_never_sends_it_to_bra
         }))
         .unwrap()
     };
-    // Automation may not approve a plan: refused here, before any request, and the run
-    // keeps waiting. It may decline one that has a deadline.
+    // Automation may not approve a plan, and `reject` is not the cell's `decline`: both are
+    // refused here, before any request, and the run keeps waiting for the person.
     let responds = mock.count("/v1/workflows/respond");
-    let e = svc.run_respond(auto_resp("approve")).await.unwrap_err();
-    assert!(matches!(e, BrainClientError::Invalid(_)), "{e:?}");
+    for choice in ["approve", "reject"] {
+        let e = svc.run_respond(auto_resp(choice)).await.unwrap_err();
+        assert!(matches!(e, BrainClientError::Invalid(_)), "{choice}: {e:?}");
+    }
     assert_eq!(mock.count("/v1/workflows/respond"), responds);
-    svc.run_respond(auto_resp("reject")).await.unwrap();
+    let mut by_person = auto_resp("reject");
+    by_person.answered_by = tamma_brain_client::protocol::AnsweredBy::User;
+    svc.run_respond(by_person).await.unwrap();
     let done_auto = finished(&svc, &run_auto).await;
     assert_eq!(done_auto["status"], "completed", "{done_auto}");
     assert_eq!(

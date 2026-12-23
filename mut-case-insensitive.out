@@ -1,0 +1,408 @@
+   Compiling tamma-brain-client v0.1.69 (/Volumes/Big/Code/td-answer-rule/crates/tamma-brain-client)
+   Compiling tamma-workflows v0.1.69 (/Volumes/Big/Code/td-answer-rule/crates/tamma-workflows)
+   Compiling tamma-threads v0.1.69 (/Volumes/Big/Code/td-answer-rule/crates/tamma-threads)
+   Compiling tammad v0.1.69 (/Volumes/Big/Code/td-answer-rule/crates/tammad)
+   Compiling tamma-mcp v0.1.69 (/Volumes/Big/Code/td-answer-rule/crates/tamma-mcp)
+   Compiling tamma-cli v0.1.69 (/Volumes/Big/Code/td-answer-rule/crates/tamma-cli)
+warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `tamma-cli` (lib test) generated 1 warning
+warning: `tamma-cli` (test "stage_worker") generated 1 warning (1 duplicate)
+warning: `tamma-cli` (test "governance_access") generated 1 warning (1 duplicate)
+warning: `tamma-cli` (test "live") generated 1 warning (1 duplicate)
+warning: `tamma-cli` (test "accounts") generated 1 warning (1 duplicate)
+warning: `tamma-cli` (test "headless_parity") generated 1 warning (1 duplicate)
+warning: `tamma-cli` (test "chat") generated 1 warning (1 duplicate)
+warning: `tamma-cli` (test "local_failures") generated 1 warning (1 duplicate)
+warning: `tamma-cli` (test "d1") generated 1 warning (1 duplicate)
+warning: `tamma-cli` (test "ai") generated 1 warning (1 duplicate)
+warning: `tamma-cli` (test "rpc_output") generated 1 warning (1 duplicate)
+warning: `tamma-cli` (test "unattended") generated 1 warning (1 duplicate)
+warning: `tamma-cli` (bin "tamma") generated 1 warning (1 duplicate)
+warning: `tamma-cli` (test "decision_export") generated 1 warning (1 duplicate)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 39.94s
+────────────
+ Nextest run ID 872258e9-3087-4f4e-82ae-698a0d8dfac2 with nextest profile: default
+    Starting 358 tests across 21 binaries (21 binaries skipped)
+        PASS [   0.011s] (  1/358) tamma-brain-client auth_flow::auth_flow_recovery::an_interrupted_refresh_task_requires_local_recovery
+        PASS [   0.012s] (  2/358) tamma-brain-client auth_flow::auth_flow_recovery::portal_rejects_a_request_that_cannot_be_serialized
+        PASS [   0.021s] (  3/358) tamma-brain-client auth_flow::tests::a_locked_device_key_keeps_the_unused_refresh_value
+        PASS [   0.008s] (  4/358) tamma-brain-client auth_flow::tests::only_a_connect_failure_or_a_429_leaves_the_refresh_value_unused
+        PASS [   0.036s] (  5/358) tamma-brain-client auth_flow::tests::a_borrowed_device_is_never_rotated
+        PASS [   0.008s] (  6/358) tamma-brain-client auth_flow::tests::secret_bearing_dtos_never_debug_their_values
+        PASS [   0.052s] (  7/358) tamma-brain-client auth_flow::auth_flow_recovery::interrupted_device_access_preserves_the_last_published_identity
+        PASS [   0.008s] (  8/358) tamma-brain-client auth_flow::tests::verification_links_must_be_tls_and_free_of_secrets
+        PASS [   0.008s] (  9/358) tamma-brain-client client::request_encoding::an_invalid_client_configuration_yields_a_transport_failure
+        PASS [   0.008s] ( 10/358) tamma-brain-client client::tests::api_errors_preserve_code_status_and_retry
+        PASS [   0.020s] ( 11/358) tamma-brain-client client::request_encoding::a_request_with_an_unencodable_body_is_rejected_locally
+        PASS [   0.008s] ( 12/358) tamma-brain-client client::tests::brain_urls_require_tls_except_loopback
+        PASS [   0.024s] ( 13/358) tamma-brain-client client::request_encoding::invalid_header_fields_and_methods_are_reported_before_a_request
+        PASS [   0.088s] ( 14/358) tamma-brain-client auth_flow::tests::a_bearer_waiting_for_a_refresh_never_returns_another_seats_value
+        PASS [   0.009s] ( 15/358) tamma-brain-client device::device_recovery::session_generation_still_prevents_a_stale_write_after_an_interruption
+        PASS [   0.014s] ( 16/358) tamma-brain-client client::tests::read_bounded_accepts_up_to_4_mib_and_rejects_oversized_responses
+        PASS [   0.026s] ( 17/358) tamma-brain-client client::tests::every_signed_proof_is_a_valid_sensitive_header
+        PASS [   0.008s] ( 18/358) tamma-brain-client device::device_recovery::unavailable_os_randomness_never_returns_partially_initialized_bytes
+        PASS [   0.009s] ( 19/358) tamma-brain-client device::tests::a_conditional_write_is_skipped_once_the_session_changed
+        PASS [   0.008s] ( 20/358) tamma-brain-client device::tests::a_first_identity_fails_closed_without_a_keychain
+        PASS [   0.013s] ( 21/358) tamma-brain-client device::tests::a_locked_keychain_fails_closed_and_writes_no_file
+        PASS [   0.009s] ( 22/358) tamma-brain-client device::tests::dpop_proofs_follow_the_brain_format
+        PASS [   0.049s] ( 23/358) tamma-brain-client device::tests::identity_persists_and_reloads_the_same_key_from_the_keychain_only
+        PASS [   0.085s] ( 24/358) tamma-brain-client device::tests::a_legacy_device_key_moves_to_the_keychain_and_its_file_is_deleted
+        PASS [   0.083s] ( 25/358) tamma-brain-client device::tests::a_stale_device_key_never_replaces_the_keychain_seed
+        PASS [   0.009s] ( 26/358) tamma-brain-client device::tests::seat_subject_requires_stable_sub_or_user_id_and_never_uses_email
+        PASS [   0.008s] ( 27/358) tamma-brain-client device::tests::seat_tier_is_read_for_display_only
+        PASS [   0.044s] ( 28/358) tamma-brain-client device::tests::legacy_session_files_still_load_and_v2_binds_both_origins
+        PASS [   0.019s] ( 29/358) tamma-brain-client device::tests::sessions_are_private_and_clearable
+        PASS [   0.124s] ( 30/358) tamma-brain-client device::tests::a_legacy_session_file_migrates_once_and_never_beats_the_keychain
+        PASS [   0.008s] ( 31/358) tamma-brain-client device::tests::unverified_tamma_ai_enabled_reads_boolean_claim_and_fails_closed
+        PASS [   0.008s] ( 32/358) tamma-brain-client devruns::tests::hypothesis_ids_reject_zero_and_leading_zeros
+        PASS [   0.013s] ( 33/358) tamma-brain-client devruns::tests::a_start_carries_the_fixed_title_and_the_kind_labels_only
+        PASS [   0.008s] ( 34/358) tamma-brain-client devruns::tests::the_complete_bodies_carry_digests
+        PASS [   0.009s] ( 35/358) tamma-brain-client devruns::tests::receipt_parts_round_trip_and_only_closed_values_pass
+        PASS [   0.008s] ( 36/358) tamma-brain-client driver::tests::a_local_note_is_shown_under_the_question
+        PASS [   0.008s] ( 37/358) tamma-brain-client driver::driver_recovery::discontinued_waits_never_acknowledge_an_answer
+        PASS [   0.009s] ( 38/358) tamma-brain-client driver::tests::a_wait_that_leaves_out_its_deadline_waits_for_a_person
+        PASS [   0.009s] ( 39/358) tamma-brain-client driver::tests::a_wait_with_marked_options_shows_every_option_to_the_person_who_may_pick_any
+        PASS [   0.008s] ( 40/358) tamma-brain-client driver::tests::a_wait_with_no_deadline_refuses_auto_and_keeps_the_wait_for_the_person
+        PASS [   0.009s] ( 41/358) tamma-brain-client driver::tests::a_wait_with_no_deadline_and_no_marked_option_refuses_every_automatic_answer
+        PASS [   0.009s] ( 42/358) tamma-brain-client driver::tests::a_wait_with_no_deadline_takes_an_automatic_answer_only_for_its_marked_option
+        PASS [   0.008s] ( 43/358) tamma-brain-client driver::tests::an_approval_with_a_deadline_takes_only_an_automatic_decline
+        PASS [   0.065s] ( 44/358) tamma-brain-client device::tests::symlinked_legacy_files_are_unlinked_without_touching_their_targets
+        PASS [   0.007s] ( 45/358) tamma-brain-client driver::tests::delivery_outcomes_derive_from_status_and_reason
+        PASS [   0.008s] ( 46/358) tamma-brain-client driver::tests::answers_are_checked_against_the_open_wait
+        FAIL [   0.009s] ( 47/358) tamma-brain-client driver::tests::an_automatic_answer_is_refused_unless_it_is_the_cells_own_decline_option
+  stdout ───
+
+    running 1 test
+    test driver::tests::an_automatic_answer_is_refused_unless_it_is_the_cells_own_decline_option ... FAILED
+
+    failures:
+
+    failures:
+        driver::tests::an_automatic_answer_is_refused_unless_it_is_the_cells_own_decline_option
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 152 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'driver::tests::an_automatic_answer_is_refused_unless_it_is_the_cells_own_decline_option' (1067389412) panicked at crates/tamma-brain-client/src/driver.rs:3951:13:
+    ActionApproval [("approve", false), ("decline", false)] DECLINE
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   0.106s] ( 48/358) tamma-brain-client device::tests::rotate_archives_only_the_public_record
+        PASS [   0.008s] ( 49/358) tamma-brain-client driver::tests::pending_human_preserves_matrix_action_keys_and_drops_unsafe_ones
+        PASS [   0.009s] ( 50/358) tamma-brain-client driver::tests::format_escalation_message_renders_undone_and_undo_failed_plainly
+        PASS [   0.009s] ( 51/358) tamma-brain-client driver::tests::errors_map_to_graceful_states
+        PASS [   0.010s] ( 52/358) tamma-brain-client driver::tests::pending_human_shows_full_untruncated_redacted_plan_and_hides_body_from_debug
+        PASS [   0.009s] ( 53/358) tamma-brain-client driver::tests::sync_receipt_carries_changed_bool_and_strips_paths
+        PASS [   0.009s] ( 54/358) tamma-brain-client driver::tests::zero_expires_at_ms_means_no_deadline_and_sorts_after_timed_waits
+        PASS [   0.009s] ( 55/358) tamma-brain-client driver::tests::receipts_carry_digests_and_worst_status
+        PASS [   0.008s] ( 56/358) tamma-brain-client engine::tests::a_free_seat_uses_lite_through_the_ordinary_paths_whatever_the_choice
+        PASS [   0.009s] ( 57/358) tamma-brain-client engine::tests::a_paid_seat_uses_its_choice
+        PASS [   0.008s] ( 58/358) tamma-brain-client engine::tests::engines_round_trip
+        PASS [   0.008s] ( 59/358) tamma-brain-client engine::tests::the_token_key_id_names_the_engine
+        PASS [   0.008s] ( 60/358) tamma-brain-client error::tests::update_required_codes_match_protocol_and_426
+        PASS [   0.009s] ( 61/358) tamma-brain-client github::tests::cursors_are_decimal_strings
+        PASS [   0.009s] ( 62/358) tamma-brain-client fill::tests::extract_questions_from_dedupes_preserving_order
+        PASS [   0.009s] ( 63/358) tamma-brain-client fill::tests::render_fill_template_replaces_inputs_and_stage_fields_without_re_expansion
+        PASS [   0.008s] ( 64/358) tamma-brain-client github::tests::events_tolerate_unknown_fields_and_list_their_repos
+        PASS [   0.009s] ( 65/358) tamma-brain-client github_app::connect_status_tests::confirmation_checks_readiness_before_loading_the_client_and_explains_a_signout_race
+        PASS [   0.009s] ( 66/358) tamma-brain-client github::tests::install_links_must_open_github
+        PASS [   0.008s] ( 67/358) tamma-brain-client github_app::connect_status_tests::connect_response_encoding_rejects_non_textual_keys
+        PASS [   0.009s] ( 68/358) tamma-brain-client github::tests::tickets_are_normalized_or_refused
+        PASS [   0.008s] ( 69/358) tamma-brain-client github_app::connect_status_tests::plain_polling_expires_at_the_retry_deadline
+        PASS [   0.010s] ( 70/358) tamma-brain-client github_app::tests::cursor_only_moves_forward_and_state_is_kept_per_seat
+        PASS [   0.010s] ( 71/358) tamma-brain-client github_app::tests::a_finished_reader_holds_its_place_until_it_is_joined
+        PASS [   0.012s] ( 72/358) tamma-brain-client github_app::connect_status_tests::lost_loopback_listener_requests_a_code_only_for_the_active_attempt
+        PASS [   0.008s] ( 73/358) tamma-brain-client github_app::tests::gateway_errors_become_plain_english_without_server_text
+        PASS [   0.008s] ( 74/358) tamma-brain-client github_app::tests::readers_take_their_places_from_the_shared_budget_and_give_them_back_when_joined
+        PASS [   0.010s] ( 75/358) tamma-brain-client github_app::tests::past_the_limit_the_oldest_reader_goes_and_the_newest_is_the_last_to
+        PASS [   0.008s] ( 76/358) tamma-brain-client github_app::tests::seat_keys_need_tenant_and_seat_and_change_with_any_of_them
+        PASS [   0.009s] ( 77/358) tamma-brain-client github_app::tests::under_the_limit_no_reader_goes
+        PASS [   0.008s] ( 78/358) tamma-brain-client github_app::tests::with_no_place_free_and_no_reader_reading_a_connection_is_closed_unread
+        PASS [   0.009s] ( 79/358) tamma-brain-client github_app::tests::with_the_budget_spent_a_new_reader_takes_the_oldest_ones_place
+        PASS [   0.008s] ( 80/358) tamma-brain-client mock::validation_tests::a_respond_is_refused_as_the_server_refuses_it
+        PASS [   0.009s] ( 81/358) tamma-brain-client mock::validation_tests::a_target_after_its_verify_stage_costs_two_loops_a_round
+        PASS [   0.009s] ( 82/358) tamma-brain-client mock::validation_tests::an_answer_the_cell_would_refuse_gets_approval_requires_user
+        PASS [   0.009s] ( 83/358) tamma-brain-client mock::validation_tests::cycle_fan_in_distinguishes_an_unfinished_child_from_a_terminal_halt
+        PASS [   0.009s] ( 84/358) tamma-brain-client mock::validation_tests::an_unlisted_target_keeps_its_own_name
+        PASS [   0.008s] ( 85/358) tamma-brain-client mock::validation_tests::failed_done_checks_in_bugfix_fast_go_back_to_fix
+        PASS [   0.009s] ( 86/358) tamma-brain-client mock::validation_tests::failed_done_checks_go_where_verify_sends_failures_until_max_loops
+        PASS [   0.009s] ( 87/358) tamma-brain-client mock::validation_tests::failed_done_checks_without_a_verify_route_are_an_ordinary_failed_delivery
+        PASS [   0.008s] ( 88/358) tamma-brain-client mock::validation_tests::start_inputs_are_refused_as_the_server_refuses_them
+        PASS [   0.008s] ( 89/358) tamma-brain-client mock::validation_tests::the_last_verify_stage_before_the_delivery_routes_it
+        PASS [   0.008s] ( 90/358) tamma-brain-client oidc::oidc_recovery::interrupted_issuer_vault_refuses_to_return_or_replace_refresh_values
+        PASS [   0.009s] ( 91/358) tamma-brain-client mock::validation_tests::the_mocks_own_approvals_take_the_cells_answer_rule
+        PASS [   0.008s] ( 92/358) tamma-brain-client oidc::tests::a_stored_token_belongs_to_one_issuer_and_client
+        PASS [   0.008s] ( 93/358) tamma-brain-client oidc::tests::discovery_endpoints_must_share_the_constructed_issuers_origin
+        PASS [   0.008s] ( 94/358) tamma-brain-client oidc::tests::no_client_id_means_no_client
+        PASS [   0.008s] ( 95/358) tamma-brain-client oidc::tests::the_issuer_must_be_tls_and_plain
+        PASS [   0.009s] ( 96/358) tamma-brain-client oidc::tests::tokens_never_debug_their_values
+        PASS [   0.009s] ( 97/358) tamma-brain-client protocol::hygiene_receipt_tests::only_the_contract_shape_and_strings_are_accepted
+        PASS [   0.029s] ( 98/358) tamma-brain-client mock::validation_tests::the_mock_rejects_incomplete_proofs_and_keys_that_do_not_match_the_registered_device
+        PASS [   0.008s] ( 99/358) tamma-brain-client protocol::hygiene_receipt_tests::the_outcomes_are_receipt_reasons
+        PASS [   0.008s] (100/358) tamma-brain-client protocol::tests::a_filed_issue_must_have_a_number_a_known_place_and_a_web_url
+        PASS [   0.008s] (101/358) tamma-brain-client protocol::tests::a_follow_up_starts_only_with_the_run_id_its_parent_handed_out
+        PASS [   0.008s] (102/358) tamma-brain-client protocol::tests::a_root_hands_out_one_follow_up_per_issue_with_its_own_run_id
+        PASS [   0.008s] (103/358) tamma-brain-client protocol::tests::directive_debug_never_prints_the_brief
+        PASS [   0.008s] (104/358) tamma-brain-client protocol::tests::decisions_use_the_tagged_kind_body_shape
+        PASS [   0.008s] (105/358) tamma-brain-client protocol::tests::engine8_report_inputs_error_codes_and_review_progress_output_enforce_closed_shapes
+        PASS [   0.012s] (106/358) tamma-brain-client protocol::tests::a_v2_start_declares_file_issue_and_a_v1_start_does_not
+        PASS [   0.009s] (107/358) tamma-brain-client protocol::tests::error_codes_round_trip_their_wire_spelling
+        PASS [   0.008s] (108/358) tamma-brain-client protocol::tests::provider_turn_max_turns_is_optional_on_the_wire
+        PASS [   0.008s] (109/358) tamma-brain-client protocol::tests::provider_turn_skill_round_trips_and_omits_when_absent
+        PASS [   0.012s] (110/358) tamma-brain-client protocol::tests::evaluation_omits_free_text_from_receipt_metadata
+        PASS [   0.008s] (111/358) tamma-brain-client protocol::tests::start_requests_reject_custom_workflow_fields
+        PASS [   0.008s] (112/358) tamma-brain-client protocol::tests::review_issues_round_trip_and_are_left_out_when_absent
+        PASS [   0.009s] (113/358) tamma-brain-client protocol::tests::step_receipt_hashes_and_await_human_binds_enforce_closed_formats
+        PASS [   0.012s] (114/358) tamma-brain-client protocol::tests::task_signals_are_closed_and_reject_unknown_or_free_text_fields
+        PASS [   0.008s] (115/358) tamma-brain-client protocol::tests::the_no_remote_code_is_a_receipt_reason_and_reaches_the_brain
+        PASS [   0.009s] (116/358) tamma-brain-client protocol::tests::the_file_issue_call_reads_exactly_and_refuses_unknown_fields
+        PASS [   0.008s] (117/358) tamma-brain-client protocol::tests::the_premerge_failed_code_is_a_receipt_reason_and_reaches_the_brain
+        PASS [   0.008s] (118/358) tamma-brain-client protocol::tests::unknown_instance_parses_and_marks_run_missing
+        PASS [   0.008s] (119/358) tamma-brain-client requirements::tests::a_run_context_needs_v2_and_bounded_ids
+        PASS [   0.008s] (120/358) tamma-brain-client requirements::tests::requirements_receipts_and_decisions_round_trip
+        PASS [   0.013s] (121/358) tamma-brain-client protocol::tests::v2_shapes_match_the_brain_contract
+        PASS [   0.008s] (122/358) tamma-brain-client requirements::tests::respond_client_request_id_includes_run_id_and_stays_within_limit
+        PASS [   0.012s] (123/358) tamma-brain-client requirements::tests::the_start_carries_only_ids_and_the_fixed_title
+        PASS [   0.012s] (124/358) tamma-brain-client scrub::tests::a_request_is_scrubbed_before_it_is_split
+        PASS [   0.012s] (125/358) tamma-brain-client scrub::tests::clipping_keeps_the_server_limit
+        PASS [   0.008s] (126/358) tamma-brain-client seat_refresh::tests::a_definitive_failure_stops_and_success_replans
+        PASS [   0.008s] (127/358) tamma-brain-client seat_refresh::tests::only_connect_failures_and_429_are_retried
+        PASS [   0.008s] (128/358) tamma-brain-client seat_refresh::tests::retries_never_go_past_expiry_plus_grace
+        PASS [   0.008s] (129/358) tamma-brain-client seat_refresh::tests::retry_delays_follow_the_backoff_and_cap_at_the_last
+        PASS [   0.008s] (130/358) tamma-brain-client seat_vault::tests::a_folder_shares_its_vault_and_another_folder_does_not
+        PASS [   0.008s] (131/358) tamma-brain-client seat_vault::tests::a_locked_vault_fails_closed_and_keeps_its_items
+        PASS [   0.012s] (132/358) tamma-brain-client service::fallback_tests::changing_the_signin_identity_cancels_each_registered_run
+        PASS [   0.012s] (133/358) tamma-brain-client service::fallback_tests::interrupted_configuration_uses_volatile_issuer_storage_and_refuses_steps
+        PASS [   0.008s] (134/358) tamma-brain-client service::fallback_tests::invalid_response_keys_return_a_local_error
+        PASS [   0.009s] (135/358) tamma-brain-client store::tests::a_move_between_free_and_paid_voids_the_ordinary_registration
+        PASS [   0.010s] (136/358) tamma-brain-client store::store_recovery::an_interrupted_store_refuses_settings_reads_and_writes
+        PASS [   0.012s] (137/358) tamma-brain-client service::fallback_tests::run_pending_attaches_root_run_id_for_child_waits_and_omits_it_for_root_waits
+        PASS [   0.008s] (138/358) tamma-brain-client store::tests::defaults_are_free_mode
+        PASS [   0.012s] (139/358) tamma-brain-client store::tests::an_older_store_gains_the_engine_columns
+        PASS [   0.012s] (140/358) tamma-brain-client store::tests::an_older_runs_table_gains_next_flow_columns_and_round_trips
+        PASS [   0.060s] (141/358) tamma-brain-client scrub::tests::emails_and_pairing_codes_never_reach_tamma_ai
+        PASS [   0.009s] (142/358) tamma-brain-client store::tests::registrations_are_tracked_per_route_and_cleared_together
+        PASS [   0.009s] (143/358) tamma-brain-client store::tests::schema_has_no_column_for_directive_content
+        PASS [   0.009s] (144/358) tamma-brain-client store::tests::runs_round_trip_and_children_filter
+        PASS [   0.009s] (145/358) tamma-brain-client store::tests::workflow_catalog_cache_round_trips_and_clears
+        PASS [   0.008s] (146/358) tamma-brain-client triage::tests::an_unknown_cause_rides_only_on_the_decision_draft
+        PASS [   0.008s] (147/358) tamma-brain-client triage::tests::direct_triage_receipt_serialization_enforces_label_allowlist
+        PASS [   0.008s] (148/358) tamma-brain-client triage::tests::desktop_triage_receipt_never_carries_issue_text_or_paths
+        PASS [   0.008s] (149/358) tamma-brain-client triage::tests::pentester_and_split_review_stages_accept_votes_and_executed_role_while_bookkeeping_omits_it
+        PASS [   0.008s] (150/358) tamma-brain-client triage::tests::sanitize_issue_strips_title_body_and_human_labels
+        PASS [   0.008s] (151/358) tamma-brain-client triage::tests::triage_sanitizer_preserves_done_and_denied_outcomes_and_strips_needs_approval
+        PASS [   0.008s] (152/358) tamma-brain-client triage::tests::stage_allowlist_routes_each_stage_and_fails_closed_on_unknown_stage
+        PASS [   0.008s] (153/358) tamma-brain-client triage::tests::unknown_fields_and_unknown_labels_are_dropped
+        PASS [   0.015s] (154/358) tamma-brain-client::calls_and_fill outbound_validators_reject_malformed_calls_and_respond_reason_code
+        PASS [   0.023s] (155/358) tamma-brain-client::calls_and_fill brief_fill_param_fill_and_after_calls_execute_and_report_calls_accurately
+        PASS [   0.052s] (156/358) tamma-brain-client::calls_and_fill wait_fill_questions_from_answer_stays_local_and_answer_not_shown
+        PASS [   0.056s] (157/358) tamma-brain-client::calls_and_fill edge_cases_reject_triage_after_calls_oversized_calls_for_each_after_calls_and_overlong_questions
+        PASS [   0.070s] (158/358) tamma-brain-client::device_flow a_refresh_that_moves_the_seat_to_free_does_not_resend_the_start
+        PASS [   0.060s] (159/358) tamma-brain-client::device_flow borrowed_seat_refuses_sign_in_sign_out_and_unlink_without_network_or_file_changes
+        PASS [   0.060s] (160/358) tamma-brain-client::device_flow logout_revokes_the_refresh_value_and_clears_the_session
+        PASS [   0.008s] (161/358) tamma-brain-client::device_flow only_exactly_1_turns_borrowed_seat_on
+        PASS [   0.138s] (162/358) tamma-brain-client::device_flow device_flow_signs_in_registers_the_device_and_runs
+        PASS [   0.204s] (163/358) tamma-brain-client::device_flow denied_expired_and_cancelled_sign_ins
+        PASS [   0.086s] (164/358) tamma-brain-client::device_flow re_registration_after_rotation_still_requires_workflow_consent
+        PASS [   0.067s] (165/358) tamma-brain-client::device_flow real_free_user_browser_sign_in_auto_registers_on_lite_and_runs
+        PASS [   0.073s] (166/358) tamma-brain-client::device_flow seats_refresh_silently_before_expiry_and_after_a_401
+        PASS [   0.081s] (167/358) tamma-brain-client::device_flow sign_in_while_free_contacts_only_the_portal
+        PASS [   0.190s] (168/358) tamma-brain-client::device_flow revoked_device_poll_rotates_and_retries_sign_in_once_without_looping
+        PASS [   0.112s] (169/358) tamma-brain-client::device_flow sign_out_then_sign_in_succeeds_with_new_device_id_and_archives_old_files
+        PASS [   0.089s] (170/358) tamma-brain-client::device_flow untrusted_verification_links_are_rejected
+        PASS [   0.463s] (171/358) tamma-brain-client::device_flow a_borrowed_seat_never_sends_its_refresh_value_near_expiry_or_after_a_401
+        PASS [   0.060s] (172/358) tamma-brain-client::device_flow user_denial_preserves_reason_without_rotating_or_retrying
+        PASS [   0.035s] (173/358) tamma-brain-client::devruns a_debug_run_starts_with_a_fixed_title_and_sends_only_closed_values
+        PASS [   0.050s] (174/358) tamma-brain-client::devruns a_cancel_of_a_child_that_already_finished_answers_how_it_ended
+        PASS [   0.074s] (175/358) tamma-brain-client::device_flow without_borrowed_seat_a_reopened_app_signs_in_unlinks_and_signs_out_as_before
+        PASS [   0.062s] (176/358) tamma-brain-client::devruns a_gateway_that_cannot_cancel_a_child_yet_answers_not_a_root
+        PASS [   0.060s] (177/358) tamma-brain-client::devruns a_parent_cancel_ends_its_coding_child_too
+        PASS [   0.063s] (178/358) tamma-brain-client::devruns active_runs_preserve_request_identity_and_filter_each_workflow_by_thread
+        PASS [   0.053s] (179/358) tamma-brain-client::devruns an_issue_cycles_coding_child_is_driven_by_the_executor
+        PASS [   0.047s] (180/358) tamma-brain-client::devruns the_needs_debug_retry_answers_with_a_root_cause_hash_only
+        PASS [   0.065s] (181/358) tamma-brain-client::devruns the_seat_cancels_a_coding_child_and_a_repeat_cancel_answers_halt_again
+        PASS [   0.055s] (182/358) tamma-brain-client::engine12_cancel trailing_tracker_file_issue_after_calls_preserve_done_and_denied_action_outcome
+        PASS [   0.065s] (183/358) tamma-brain-client::engine12_cancel cancelled_halt_propagates_as_cancelled_across_child_and_parent_while_other_halts_stay_halted
+        PASS [   0.055s] (184/358) tamma-brain-client::engine_choice a_hand_off_stays_on_the_full_brain
+        PASS [   0.077s] (185/358) tamma-brain-client::engine_choice a_paid_seat_that_chose_lite_registers_and_starts_on_the_lite_paths
+        PASS [   0.112s] (186/358) tamma-brain-client::engine_choice a_free_seat_uses_lite_through_the_ordinary_paths_whatever_the_choice
+        PASS [   0.055s] (187/358) tamma-brain-client::engine_choice a_repeat_requirements_cancel_answers_halt_again_with_either_token
+        PASS [   0.024s] (188/358) tamma-brain-client::engine_choice choosing_an_engine_signed_out_or_with_tamma_ai_off_sends_nothing
+        PASS [   0.038s] (189/358) tamma-brain-client::engine_choice approving_requirements_hands_the_same_document_to_the_next_workflow
+        PASS [   0.034s] (190/358) tamma-brain-client::engine_choice disabling_tamma_ai_mid_lite_registration_skips_the_second_full_post
+        PASS [   0.148s] (191/358) tamma-brain-client::engine_choice a_paid_seat_on_the_full_brain_uses_the_ordinary_paths
+        PASS [   0.058s] (192/358) tamma-brain-client::engine_choice mock_brain_records_user_skipped_only_when_user_chooses_proceed
+        PASS [   0.065s] (193/358) tamma-brain-client::engine_choice free_seat_loaded_via_set_session_reports_entitlement_from_jwt_claim
+        PASS [   0.051s] (194/358) tamma-brain-client::engine_choice requirements_debug_and_coding_starts_omit_reads_stages_in_header_and_body
+        PASS [   0.084s] (195/358) tamma-brain-client::engine_choice reconciling_lists_full_brain_runs_after_choosing_lite
+        PASS [   0.060s] (196/358) tamma-brain-client::engine_choice requirements_question_is_answered_on_the_wait_that_produced_it
+        PASS [   0.009s] (197/358) tamma-brain-client::for_each capabilities_and_item_outcome_invariants_hold
+        PASS [   0.122s] (198/358) tamma-brain-client::engine_choice plain_full_and_lite_starts_including_chat_advertise_optional_max_turns_on_wire
+        PASS [   0.037s] (199/358) tamma-brain-client::engine_choice switching_the_engine_registers_on_the_new_route_once
+        PASS [   0.023s] (200/358) tamma-brain-client::for_each for_each_executes_targets_handles_denial_and_preserves_indices_on_undo
+        PASS [   0.061s] (201/358) tamma-brain-client::engine_choice set_session_and_configure_respect_entitlement_consent_and_retry
+        PASS [   0.044s] (202/358) tamma-brain-client::for_each for_each_empty_list_sends_explicit_empty_items_and_error_cases_fail_closed
+        PASS [   0.013s] (203/358) tamma-brain-client::for_each outbound_next_step_enforces_for_each_item_invariants
+        PASS [   0.008s] (204/358) tamma-brain-client::for_each parse_for_each_targets_supports_json_fences_and_lists
+        PASS [   0.036s] (205/358) tamma-brain-client::for_each for_each_rejects_reordered_empty_or_oversized_target_list_mutation_with_plan_changed
+        PASS [   0.046s] (206/358) tamma-brain-client::for_each structured_binds_blocks_approval_before_respond_and_allows_rejection
+        PASS [   0.053s] (207/358) tamma-brain-client::github_app a_borrowed_seat_refuses_disconnect_and_keeps_the_bindings
+        PASS [   0.064s] (208/358) tamma-brain-client::github_app a_flood_of_idle_connections_does_not_keep_the_real_ticket_out
+        PASS [   0.029s] (209/358) tamma-brain-client::github_app a_mistyped_code_is_explained_while_the_browser_attempt_keeps_waiting
+        PASS [   0.150s] (210/358) tamma-brain-client::github_app a_disconnect_racing_a_seat_switch_keeps_the_new_seats_state
+        PASS [   0.377s] (211/358) tamma-brain-client::github_app a_gap_reconciles_from_github
+        PASS [   0.379s] (212/358) tamma-brain-client::github_app a_refresh_into_another_seat_mid_poll_never_resends_the_old_cursor
+        PASS [   0.563s] (213/358) tamma-brain-client::github_app a_late_answer_after_a_reset_writes_nothing_and_the_held_request_stops
+        PASS [   0.182s] (214/358) tamma-brain-client::github_app a_reset_while_asking_for_the_install_link_keeps_nothing
+        PASS [   0.028s] (215/358) tamma-brain-client::github_app an_error_confirming_a_made_up_ticket_does_not_end_the_attempt
+        PASS [   0.053s] (216/358) tamma-brain-client::github_app bindings_follow_projects_and_try_every_installation
+        PASS [   0.052s] (217/358) tamma-brain-client::github_app connect_confirms_the_ticket_from_the_loopback_redirect
+        PASS [   0.854s] (218/358) tamma-brain-client::github_app a_reset_during_a_binding_sync_sends_nothing_more
+        PASS [   0.096s] (219/358) tamma-brain-client::github_app events_are_routed_by_repo_acknowledged_and_the_cursor_survives_restarts
+        PASS [   0.534s] (220/358) tamma-brain-client::github_app a_reset_while_the_browser_is_sending_the_ticket_confirms_nothing
+        PASS [   0.136s] (221/358) tamma-brain-client::github_app installation_changes_update_the_repos_and_errors_back_off
+        PASS [   0.097s] (222/358) tamma-brain-client::github_app only_ids_ever_reach_the_gateway
+        PASS [   0.855s] (223/358) tamma-brain-client::github_app a_reset_during_reconcile_sends_no_poll_with_the_old_cursor
+        PASS [   0.031s] (224/358) tamma-brain-client::github_app recovery::interrupted_host_operations_keep_the_cursor_and_can_be_retried
+        PASS [   0.041s] (225/358) tamma-brain-client::github_app recovery::transient_binding_failure_keeps_prior_ids_and_uninstallation_selects_a_remaining_installation
+        PASS [   0.054s] (226/358) tamma-brain-client::github_app refusals_are_one_line_at_once_and_a_last_line_when_the_attempt_ends
+        PASS [   0.102s] (227/358) tamma-brain-client::github_app projects_added_later_are_bound_by_the_background_loop
+        PASS [   0.029s] (228/358) tamma-brain-client::github_app rev580r4_an_idle_connection_does_not_hold_up_the_real_ticket
+        PASS [   0.045s] (229/358) tamma-brain-client::github_app rev580r6_a_reader_that_has_not_run_yet_is_not_dropped_as_silent
+        PASS [   0.679s] (230/358) tamma-brain-client::github_app disconnect_unbinds_stops_polling_and_forgets_local_state
+        PASS [   0.028s] (231/358) tamma-brain-client::github_app signing_in_as_another_seat_clears_github_state_and_the_same_seat_keeps_it
+        PASS [   0.293s] (232/358) tamma-brain-client::github_app rev580r6_readers_that_are_done_do_not_count_against_the_limit
+        PASS [   0.038s] (233/358) tamma-brain-client::github_app with_tamma_ai_off_nothing_is_sent_and_signing_out_forgets_github
+        PASS [   0.012s] (234/358) tamma-brain-client::issuer_responses device_authorization_falls_back_to_the_verification_link_and_default_poll_interval
+        PASS [   0.190s] (235/358) tamma-brain-client::github_app typed_codes_are_checked_and_attempts_expire_or_cancel
+        PASS [   0.011s] (236/358) tamma-brain-client::issuer_responses discovery_returns_only_usable_endpoints_on_the_advertised_issuer
+        PASS [   0.009s] (237/358) tamma-brain-client::issuer_responses interrupted_issuer_replies_distinguish_single_use_refresh_from_device_authorization
+        PASS [   0.009s] (238/358) tamma-brain-client::issuer_responses invalid_service_locations_are_rejected_before_any_request
+        PASS [   0.010s] (239/358) tamma-brain-client::issuer_responses the_portal_distinguishes_no_issuer_from_a_malformed_configuration
+        PASS [   0.022s] (240/358) tamma-brain-client::issuer_responses portal_brain_and_issuer_classify_unusable_local_responses
+        PASS [   0.011s] (241/358) tamma-brain-client::issuer_responses unusable_refresh_responses_distinguish_reauthentication_from_retry
+        PASS [   0.015s] (242/358) tamma-brain-client::local_contract a_fresh_store_distinguishes_absent_runs_and_absent_signin_attempts
+        PASS [   0.012s] (243/358) tamma-brain-client::local_contract configured_origins_are_trimmed_and_an_empty_override_is_ignored
+        PASS [   0.022s] (244/358) tamma-brain-client::local_contract invalid_installation_ticket_is_refused_before_transport_and_diagnostics_hide_content
+        PASS [   0.008s] (245/358) tamma-brain-client::local_contract triage_receipts_accept_only_representable_child_counts
+        PASS [   0.028s] (246/358) tamma-brain-client::local_contract reusing_a_rotated_fixture_refresh_invalidates_that_devices_current_value
+        PASS [   0.127s] (247/358) tamma-brain-client::oidc_sign_in a_busy_service_keeps_the_refresh_token_for_the_next_try
+        PASS [   0.166s] (248/358) tamma-brain-client::oidc_sign_in a_denied_or_expired_sign_in_at_the_service_ends_without_a_seat
+        PASS [   0.655s] (249/358) tamma-brain-client::github_app rev580r6_a_request_that_has_begun_survives_a_flood_of_silent_connections
+        PASS [   0.121s] (250/358) tamma-brain-client::oidc_sign_in a_revoked_device_rotates_and_trades_a_fresh_access_token_once
+        PASS [   0.025s] (251/358) tamma-brain-client::oidc_sign_in a_verification_link_off_the_service_origin_is_refused
+        PASS [   0.197s] (252/358) tamma-brain-client::oidc_sign_in a_final_denial_or_bad_token_forgets_the_token_and_a_busy_portal_keeps_it
+        PASS [   0.009s] (253/358) tamma-brain-client::oidc_sign_in an_unregistered_client_cannot_start_a_device_sign_in
+        PASS [   0.011s] (254/358) tamma-brain-client::oidc_sign_in discovery_must_name_the_same_issuer
+        PASS [   0.171s] (255/358) tamma-brain-client::oidc_sign_in a_revoked_or_reused_refresh_token_sends_the_person_back_to_sign_in
+        PASS [   0.089s] (256/358) tamma-brain-client::oidc_sign_in sign_in_at_the_service_needs_no_github_and_keeps_its_tokens_out_of_files
+        PASS [   0.012s] (257/358) tamma-brain-client::oidc_sign_in the_mock_issuer_rotates_refresh_tokens_and_revokes_a_family_on_reuse
+        PASS [   0.167s] (258/358) tamma-brain-client::oidc_sign_in an_email_in_use_refusal_forgets_the_token_so_the_next_sign_in_is_a_full_one
+        PASS [   0.101s] (259/358) tamma-brain-client::oidc_sign_in sign_out_forgets_the_service_refresh_token
+        PASS [   0.058s] (260/358) tamma-brain-client::oidc_sign_in without_a_sign_in_service_desktop_uses_todays_portal_sign_in
+        PASS [   0.100s] (261/358) tamma-brain-client::oidc_sign_in the_next_sign_in_is_silent_and_rotates_the_refresh_token
+        PASS [   0.939s] (262/358) tamma-brain-client::github_app rev580r6_slow_connections_do_not_close_the_browsers_before_it_sends
+        PASS [   0.014s] (263/358) tamma-brain-client::protocol_contract active_runs_cell_errors_and_start_requests_round_trip_verbatim
+        PASS [   0.010s] (264/358) tamma-brain-client::protocol_contract all_decisions_round_trip_verbatim
+        PASS [   0.009s] (265/358) tamma-brain-client::protocol_contract escalations_round_trip_and_undo_codes_format_plainly
+        PASS [   0.009s] (266/358) tamma-brain-client::protocol_contract every_exact_call_example_round_trips_verbatim
+        PASS [   0.009s] (267/358) tamma-brain-client::protocol_contract every_step_example_optional_fields_round_trip_on_step_directive
+        PASS [   0.008s] (268/358) tamma-brain-client::protocol_contract full_catalog_and_cell_start_response_match_contract
+        PASS [   0.008s] (269/358) tamma-brain-client::protocol_contract lite_catalog_and_start_run_response_round_trip_verbatim
+        PASS [   0.009s] (270/358) tamma-brain-client::protocol_contract receipts_and_malformed_results_match_contract
+        PASS [   0.009s] (271/358) tamma-brain-client::protocol_contract root_fixture_tolerates_unknown_top_level_keys
+        PASS [   0.008s] (272/358) tamma-brain-client::protocol_contract run_contexts_round_trip_verbatim
+        PASS [   0.008s] (273/358) tamma-brain-client::protocol_contract unknown_exact_call_is_rejected_and_error_code_round_trips
+        PASS [   0.007s] (274/358) tamma-brain-client::receipt_bounds an_unconfigured_issuer_vault_requires_a_fresh_login_after_a_write
+        PASS [   0.009s] (275/358) tamma-brain-client::protocol_contract waits_preserve_up_to_six_custom_options_and_all_kinds
+        PASS [   0.008s] (276/358) tamma-brain-client::receipt_bounds coding_receipt_reads_digest_references_and_preserves_count_limits
+        PASS [   0.007s] (277/358) tamma-brain-client::receipt_bounds debug_results_checks_and_sections_accept_only_closed_values
+        PASS [   0.007s] (278/358) tamma-brain-client::receipt_bounds local_storage_errors_do_not_trigger_remote_retries_or_run_removal
+        PASS [   0.094s] (279/358) tamma-brain-client::oidc_vault_write a_failed_vault_write_still_completes_sign_in_and_logs_no_token
+        PASS [   0.007s] (280/358) tamma-brain-client::receipt_bounds missing_executor_creates_a_blocked_receipt_and_never_claims_child_completion
+        PASS [   0.007s] (281/358) tamma-brain-client::receipt_bounds sign_in_and_answer_diagnostics_hide_the_input_while_reporting_public_state
+        PASS [   0.007s] (282/358) tamma-brain-client::receipt_bounds zero_is_not_a_valid_experiment_hypothesis
+        PASS [   0.012s] (283/358) tamma-brain-client::remote a_session_bound_to_one_origin_is_invisible_to_another
+        PASS [   0.080s] (284/358) tamma-brain-client::receipt_bounds unreadable_session_and_device_records_never_load_and_device_json_is_kept
+        PASS [   0.082s] (285/358) tamma-brain-client::remote a_call_that_did_not_run_because_tamma_is_stopping_sends_no_receipt
+        PASS [   0.096s] (286/358) tamma-brain-client::remote a_sub_workflow_tamma_stopping_turned_away_leaves_its_parent_interrupted
+        PASS [   0.050s] (287/358) tamma-brain-client::remote a_v1_only_server_runs_the_workflow_without_waits
+        PASS [   0.048s] (288/358) tamma-brain-client::remote an_interrupted_executor_persists_a_failure_for_the_person_monitoring_the_run
+        PASS [   0.076s] (289/358) tamma-brain-client::remote answering_a_child_question_completes_the_parent
+        PASS [   0.188s] (290/358) tamma-brain-client::remote a_wait_the_cell_expires_stops_the_run_through_its_events
+        PASS [   0.275s] (291/358) tamma-brain-client::remote a_key_or_home_folder_straddling_the_title_cut_never_reaches_the_wire
+        PASS [   0.169s] (292/358) tamma-brain-client::remote an_unanswered_child_question_fails_the_run_without_a_fan_in
+        PASS [   0.037s] (293/358) tamma-brain-client::remote cancellation_and_status_lookups
+        PASS [   0.073s] (294/358) tamma-brain-client::remote await_human_pauses_the_run_and_the_answer_resumes_it
+        PASS [   0.067s] (295/358) tamma-brain-client::remote cancelling_a_child_run_cancels_its_root_and_closes_the_wait
+        PASS [   0.044s] (296/358) tamma-brain-client::remote cell_run_presence_reports_exists_missing_and_unknown
+        PASS [   0.060s] (297/358) tamma-brain-client::remote cancelling_a_waiting_run_closes_its_wait
+        PASS [   0.046s] (298/358) tamma-brain-client::remote chat_consent_is_persistent_and_precedes_the_first_workflow_request
+        PASS [   0.035s] (299/358) tamma-brain-client::remote direct_driver_start_persists_the_directive_cursor_and_device_identity
+        PASS [   0.057s] (300/358) tamma-brain-client::remote compiled_brief_never_touches_disk
+        PASS [   0.061s] (301/358) tamma-brain-client::remote desktop_triage_run_strips_issue_text_and_unknown_labels_on_the_wire
+        PASS [   0.065s] (302/358) tamma-brain-client::remote delivery_receipts_carry_each_action_outcome
+        PASS [   0.027s] (303/358) tamma-brain-client::remote events_require_both_a_local_run_and_an_events_token_before_contacting_brain
+        PASS [   0.052s] (304/358) tamma-brain-client::remote every_endpoint_checks_consent_and_evaluation_receipts_are_sanitized_on_the_wire
+        PASS [   0.062s] (305/358) tamma-brain-client::remote git_commit_push_no_remote_reports_no_remote_outcome_and_keeps_other_cases_unchanged
+        PASS [   0.064s] (306/358) tamma-brain-client::remote home_folders_in_every_form_are_removed_and_ordinary_text_is_kept
+        PASS [   0.070s] (307/358) tamma-brain-client::remote free_mode_makes_zero_network_requests
+        PASS [   0.035s] (308/358) tamma-brain-client::remote paid_mode_runs_exact_calls_and_recursive_sub_workflows
+        PASS [   0.008s] (309/358) tamma-brain-client::remote run_respond_params_require_explicit_answered_by
+        PASS [   0.008s] (310/358) tamma-brain-client::remote run_start_rejects_custom_workflow_fields
+        PASS [   0.047s] (311/358) tamma-brain-client::remote repointing_the_brain_url_signs_out_and_never_forwards_the_session
+        PASS [   0.057s] (312/358) tamma-brain-client::remote provider_turns_never_call_orc_decide
+        PASS [   0.091s] (313/358) tamma-brain-client::remote pending_human_attaches_untruncated_local_plan_and_never_sends_it_to_brain
+        PASS [   0.040s] (314/358) tamma-brain-client::remote the_request_sent_never_carries_credentials_or_home_folders
+        PASS [   0.012s] (315/358) tamma-brain-client::remote urls_are_validated_on_configure
+        PASS [   0.043s] (316/358) tamma-brain-client::remote tracker_action_denial_never_attributes_to_delivery_action_and_overrides_mixed_step
+        PASS [   0.010s] (317/358) tamma-brain-client::restart fresh_settings_use_the_advertised_default_origin
+        PASS [   0.020s] (318/358) tamma-brain-client::restart recovery_interrupts_each_live_state_and_preserves_its_resume_token
+        PASS [   0.127s] (319/358) tamma-brain-client::remote structured_brain_errors_map_to_run_states
+        PASS [   0.089s] (320/358) tamma-brain-client::seat_keychain a_locked_keychain_fails_closed_and_keeps_the_legacy_files
+        PASS [   0.056s] (321/358) tamma-brain-client::seat_keychain a_new_sign_in_without_a_keychain_writes_no_file
+        PASS [   0.117s] (322/358) tamma-brain-client::remote v2_requests_and_events_never_carry_paths_names_or_emails
+        PASS [   0.096s] (323/358) tamma-brain-client::seat_keychain a_locked_keychain_is_never_reported_as_signed_out
+        PASS [   0.120s] (324/358) tamma-brain-client::seat_keychain a_stale_legacy_session_never_replaces_the_keychain_sign_in
+        PASS [   0.121s] (325/358) tamma-brain-client::seat_keychain sign_out_clears_the_keychain_sign_in_and_leaves_no_secret_file
+        PASS [   0.134s] (326/358) tamma-brain-client::seat_keychain legacy_files_move_into_the_keychain_once_and_are_never_written_again
+        PASS [   1.002s] (327/358) tamma-brain-client::seat_refresh a_dropped_caller_keeps_the_rotated_value
+        PASS [   1.056s] (328/358) tamma-brain-client::seat_refresh a_lost_answer_is_never_retried_with_the_same_value
+        PASS [   1.108s] (329/358) tamma-brain-client::seat_refresh a_busy_portal_is_retried_with_backoff
+        PASS [   1.299s] (330/358) tamma-brain-client::seat_refresh a_borrowed_seat_is_never_refreshed_in_the_background
+        PASS [   0.996s] (331/358) tamma-brain-client::seat_refresh a_seat_saved_during_a_refresh_wins_and_is_not_reported_refreshable
+        PASS [   1.238s] (332/358) tamma-brain-client::seat_refresh a_seat_without_a_refresh_value_is_never_refreshed
+        PASS [   1.856s] (333/358) tamma-brain-client::seat_refresh a_seat_minted_inside_the_refresh_window_is_not_refreshed_back_to_back
+        PASS [   2.102s] (334/358) tamma-brain-client::seat_refresh a_refused_refresh_value_is_never_sent_again_by_a_request_or_after_a_restart
+        PASS [   1.092s] (335/358) tamma-brain-client::seat_refresh a_server_error_is_never_retried_with_the_same_value
+        PASS [   0.330s] (336/358) tamma-brain-client::seat_refresh background_refresh_waits_for_workflow_consent_then_wakes
+        PASS [   1.147s] (337/358) tamma-brain-client::seat_refresh an_unreachable_portal_keeps_the_refresh_value
+        PASS [   0.950s] (338/358) tamma-brain-client::seat_refresh lazy_and_background_refresh_never_present_the_same_value_twice
+        PASS [   1.047s] (339/358) tamma-brain-client::seat_refresh refreshes_once_about_a_minute_before_expiry
+        PASS [   1.467s] (340/358) tamma-brain-client::seat_refresh invalid_grant_stops_without_a_retry
+        PASS [   1.147s] (341/358) tamma-brain-client::seat_refresh shutdown_lets_a_refresh_in_flight_finish_and_keeps_its_value
+        PASS [   0.032s] (342/358) tamma-brain-client::seats_and_next_flow all_pass_rule_rejects_when_any_seat_is_undecided_and_ignores_invalid_next_flow
+        PASS [   0.026s] (343/358) tamma-brain-client::seats_and_next_flow invalid_seat_directive_rejects_upfront_with_zero_turns_and_no_votes
+        PASS [   0.026s] (344/358) tamma-brain-client::seats_and_next_flow majority_seat_panel_tallies_votes_advertises_capability_and_offers_next_flow_without_starting
+        PASS [   0.020s] (345/358) tamma-brain-client::seats_and_next_flow next_step_client_rejects_malformed_outbound_votes
+        PASS [   0.008s] (346/358) tamma-brain-client::seats_and_next_flow pass_rule_strict_majority_and_all_edge_cases
+        PASS [   0.037s] (347/358) tamma-brain-client::test_seat a_code_signs_the_test_seat_in_binds_this_device_key_and_registers_it
+        PASS [   0.036s] (348/358) tamma-brain-client::test_seat a_free_test_seat_auto_registers_on_lite_and_starts_a_lite_run
+        PASS [   0.056s] (349/358) tamma-brain-client::test_seat a_free_test_seat_enrolled_before_enable_and_consent_registers_and_runs_on_lite
+        PASS [   0.024s] (350/358) tamma-brain-client::test_seat a_malformed_code_or_a_borrowed_seat_is_refused_before_any_request
+        PASS [   0.035s] (351/358) tamma-brain-client::test_seat a_revoked_device_id_is_rotated_once_and_the_same_code_still_works
+        PASS [   0.037s] (352/358) tamma-brain-client::test_seat a_test_seat_refreshes_with_a_key_proof_and_keeps_working
+        PASS [   0.024s] (353/358) tamma-brain-client::test_seat enroll_and_register_without_consent_never_refresh_near_expiry_seat
+        PASS [   0.008s] (354/358) tamma-brain-client::test_seat the_code_is_redacted_from_the_params_debug
+        PASS [   1.141s] (355/358) tamma-brain-client::seat_refresh signing_out_cancels_the_scheduled_refresh
+        PASS [   1.153s] (356/358) tamma-brain-client::seat_refresh tamma_ai_off_pauses_the_refresh_and_turning_it_on_wakes_it
+        PASS [   1.304s] (357/358) tamma-brain-client::seat_refresh the_refresher_wakes_when_a_requests_refresh_ends
+        PASS [   4.982s] (358/358) tamma-cli::ai tamma_ai_free_and_paid_flows
+────────────
+     Summary [  14.720s] 358 tests run: 357 passed, 1 failed, 0 skipped
+        FAIL [   0.009s] ( 47/358) tamma-brain-client driver::tests::an_automatic_answer_is_refused_unless_it_is_the_cells_own_decline_option
+error: test run failed

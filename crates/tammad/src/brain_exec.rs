@@ -2275,11 +2275,7 @@ impl ExactCallExecutor for DaemonExecutor {
             .binds
             .as_ref()
             .and_then(tamma_brain_client::protocol::WaitBinds::expected_sha256);
-        let has_explicit = wait
-            .evidence_stage_id
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
-            || bind_name.is_some_and(|s| !s.is_empty());
+        let has_explicit = bind_name.is_some_and(|s| !s.is_empty());
         let allow_latest_fallback = matches!(
             wait.kind,
             tamma_brain_client::protocol::HumanWaitKind::PlanDecision
@@ -2295,7 +2291,6 @@ impl ExactCallExecutor for DaemonExecutor {
             .latest_cloud_step_for_wait(
                 &wf.workflow_id,
                 run_id,
-                wait.evidence_stage_id.as_deref(),
                 bind_name,
                 &wait.stage_id,
                 allow_latest_fallback,
@@ -2369,14 +2364,14 @@ impl ExactCallExecutor for DaemonExecutor {
     }
 
     fn on_wait_approved(&self, run_id: &str, binding: &tamma_brain_client::ApprovedWaitBinding) {
-        let requires_evidence = binding.binds.is_some() || binding.evidence_stage_id.is_some();
+        let requires_evidence = binding.binds.is_some();
         let has_plan_hash = binding.plan_stage_id.is_some()
             && binding
                 .plan_sha256
                 .as_deref()
                 .is_some_and(tamma_brain_client::protocol::is_valid_sha256_hex);
         // Fail closed when the plan shown was truncated, failed integrity verification, or
-        // explicit evidence (`binds` or `evidence_stage_id`) could not be satisfied: never
+        // explicit evidence (`binds`) could not be satisfied: never
         // record a bound plan hash, and if this wait targeted an action, force explicit human
         // approval at execution time even at high governance dials.
         if binding.plan_truncated || binding.plan_invalid || (requires_evidence && !has_plan_hash) {
@@ -7453,9 +7448,7 @@ mod tests {
             assumption_reason: None,
             expires_at_ms: 0,
             questions: vec![],
-            timeout: None,
             binds: None,
-            evidence_stage_id: None,
             question_fill: None,
             questions_from: None,
             reads_stages: Vec::new(),

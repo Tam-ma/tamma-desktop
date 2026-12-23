@@ -379,16 +379,14 @@ impl Workflows {
     /// shown or bound.
     ///
     /// Resolution order:
-    /// 1. Explicit `evidence_stage_id` -> exact stage in `run_id` (returns `None` if absent).
-    /// 2. Explicit `binds` -> exact stage matching `binds` in `run_id`, or if `binds == "plan"`,
+    /// 1. Explicit `binds` -> exact stage matching `binds` in `run_id`, or if `binds == "plan"`,
     ///    the latest planner step (`is_plan`) in `run_id` (returns `None` if absent).
-    /// 3. Fallback when `allow_latest_fallback` is true -> latest step in `run_id` matching
+    /// 2. Fallback when `allow_latest_fallback` is true -> latest step in `run_id` matching
     ///    `wait_stage_id`, else latest `is_plan` step in `run_id`, else latest step in `run_id`.
     pub fn latest_cloud_step_for_wait(
         &self,
         workflow_id: &str,
         run_id: &str,
-        evidence_stage_id: Option<&str>,
         binds: Option<&str>,
         wait_stage_id: &str,
         allow_latest_fallback: bool,
@@ -401,9 +399,6 @@ impl Workflows {
             .into_iter()
             .filter(|s| s.run_id == run_id)
             .collect();
-        if let Some(ev) = evidence_stage_id.filter(|s| !s.is_empty()) {
-            return Ok(kept.into_iter().rev().find(|s| s.stage_id == ev));
-        }
         if let Some(bind_key) = binds.filter(|s| !s.is_empty()) {
             if let Some(exact) = kept.iter().rev().find(|s| s.stage_id == bind_key) {
                 return Ok(Some(exact.clone()));
@@ -824,27 +819,15 @@ mod plan_binding_tests {
 
         // Run-id isolation: run-3 never sees run-1 or run-2 plans.
         assert!(w
-            .latest_cloud_step_for_wait(&wf.workflow_id, "run-3", None, Some("plan"), "plan", true)
+            .latest_cloud_step_for_wait(&wf.workflow_id, "run-3", Some("plan"), "plan", true)
             .unwrap()
             .is_none());
 
-        // Explicit evidence_stage_id or binds fails closed when absent (never falls back).
+        // An explicit bind fails closed when absent (never falls back).
         assert!(w
             .latest_cloud_step_for_wait(
                 &wf.workflow_id,
                 "run-1",
-                Some("missing_stage"),
-                None,
-                "plan",
-                true
-            )
-            .unwrap()
-            .is_none());
-        assert!(w
-            .latest_cloud_step_for_wait(
-                &wf.workflow_id,
-                "run-1",
-                None,
                 Some("missing_bind"),
                 "plan",
                 true

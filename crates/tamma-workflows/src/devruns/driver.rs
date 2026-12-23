@@ -8186,6 +8186,13 @@ impl Workflows {
             if !orc_replan && !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
+            if by != crate::orc::asks::PERSON
+                && !crate::requirements::auto_answer_allowed(&wait, &choice)
+            {
+                return Err(WorkflowError::invalid(
+                    "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator.",
+                ));
+            }
             let red_edit_decision = coding::is_red_edit_decision(wait.reason_code.as_deref());
             if review_decision || red_edit_decision {
                 // Stuck-review and red-test edit settlements (`known_issue*`, `tech_debt*`,
