@@ -7321,7 +7321,7 @@ fn a_held_coding_wait_asked_in_chat_takes_the_persons_reply() {
     let work = orchestrators_run(&f, &wf);
     let id = red_that_repeats(&f, &work, &wf);
     let r = get(&wf, &id);
-    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["held_for"], "orchestrator");
     let wait = r["wait"]["wait_id"].as_str().unwrap().to_owned();
     let (wake, body) = ask_wakes(&f).remove(0);
     let text = body["text"].as_str().unwrap();
@@ -7349,7 +7349,7 @@ fn a_held_coding_wait_asked_in_chat_takes_the_persons_reply() {
             .into_iter()
             .rfind(|e| e["asks"] == true)
             .unwrap();
-    assert_eq!(asked["text"], question, "{asked}");
+    assert_eq!(asked["text"], question);
 
     let reply = "Yes, declare totals::existing_total as an existing test that may fail.";
     orc_says(
@@ -7392,7 +7392,7 @@ fn a_decision_after_the_person_wrote_something_else_is_not_taken_from_chat_once_
     let work = orchestrators_run(&f, &wf);
     let id = red_that_repeats(&f, &work, &wf);
     let r = get(&wf, &id);
-    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["held_for"], "orchestrator");
     let wait = r["wait"]["wait_id"].as_str().unwrap().to_owned();
     let (wake, _) = ask_wakes(&f).remove(0);
     orc_says(
@@ -7405,7 +7405,7 @@ fn a_decision_after_the_person_wrote_something_else_is_not_taken_from_chat_once_
         )],
     );
     let out = wf.orc_wake("proj", &wake).unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(out["tool_results"][0]["status"], "completed");
     // The person writes something else; the turn answers in plain words and asks nothing.
     orc_says(&f, "It fails on the totals test each time.", vec![]);
     wf.orc_project_chat_from(
@@ -7445,8 +7445,8 @@ fn a_decision_after_the_person_wrote_something_else_is_not_taken_from_chat_once_
         result["reason"]
     );
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{r}");
+    assert_eq!(r["status"], "active");
+    assert_eq!(r["wait"]["wait_id"], wait.as_str());
 }
 
 #[test]
@@ -13410,9 +13410,9 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
     )
     .unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["kind"], "action_approval", "{r}");
-    assert_eq!(r["held_for"], "orchestrator", "{r}");
-    assert_eq!(r["waiting_for_you"], false, "{r}");
+    assert_eq!(r["wait"]["kind"], "action_approval");
+    assert_eq!(r["held_for"], "orchestrator");
+    assert_eq!(r["waiting_for_you"], false);
     let wait = r["wait"]["wait_id"].as_str().unwrap().to_owned();
     let (wake, body) = ask_wakes(&f).pop().expect("the filing's wake-up");
     let text = body["text"].as_str().unwrap();
@@ -13471,16 +13471,16 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
         assert_eq!(refused["status"], "failed", "{}", refused["reason"]);
         assert!(
             refused["reason"].as_str().unwrap_or_default().contains(why),
-            "expected {why:?}: {out}"
+            "expected {why:?}"
         );
     }
     assert_eq!(asked(&f), questions_before, "no question was posted");
-    assert_eq!(cards(&f), 1, "{out}");
+    assert_eq!(cards(&f), 1);
     assert_eq!(get(&wf, &id)["waiting_for_you"], true);
     let again = wf
         .workflow_ask_person(&json!({"workflow_id": work}))
         .unwrap();
-    assert_eq!(again["already_with_person"], true, "{again}");
+    assert_eq!(again["already_with_person"], true);
     assert_eq!(cards(&f), 1, "the card shows once");
 
     // The person answers in chat: passing it on files nothing and skips nothing.
@@ -13514,8 +13514,8 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
             result["reason"]
         );
         let r = get(&wf, &id);
-        assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{reply}: {r}");
-        assert_eq!(r["waiting_for_you"], true, "{reply}: {r}");
+        assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{reply}");
+        assert_eq!(r["waiting_for_you"], true, "{reply}");
     }
     // Nor does the Orchestrator decide it itself, to file or to skip.
     for choice in ["approve", "skip"] {
@@ -13530,7 +13530,7 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
             e.message
         );
         let r = get(&wf, &id);
-        assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{choice}: {r}");
+        assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{choice}");
     }
     assert!(issues.creates().is_empty(), "nothing was filed");
 }

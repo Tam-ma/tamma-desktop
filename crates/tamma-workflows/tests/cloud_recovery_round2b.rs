@@ -126,7 +126,7 @@ fn a_resumed_planner_reads_legacy_question_ids_and_knows_which_decisions_are_set
     // point is still open and the planner is told to ask.
     assert!(
         !inputs.contains("The person already answered the points"),
-        "{inputs}"
+        "a legacy round settles no point"
     );
     assert!(inputs.contains("if a point has no answer from the person, stop and ask"));
     // The same answer recorded as the person's settles the point.
@@ -139,7 +139,7 @@ fn a_resumed_planner_reads_legacy_question_ids_and_knows_which_decisions_are_set
     let settled = wf.cloud_turn_inputs(&row, &step).unwrap();
     assert!(
         settled.contains("The person already answered the points"),
-        "{settled}"
+        "the person's round settles the point"
     );
     db.execute(
         "UPDATE requirements_data SET answers='[]' WHERE run_id='req-old'",

@@ -1563,7 +1563,10 @@ mod tests {
         inp.asked = asked;
         inp.answers = answers;
         let write = prompt(policy::WRITE, None, &inp);
-        assert!(!write.contains("left this to Tamma"), "{write}");
+        assert!(
+            !write.contains("left this to Tamma"),
+            "the write prompt says no answer was left to Tamma"
+        );
     }
 
     #[test]
@@ -1667,10 +1670,13 @@ mod tests {
             "openPoints": ["Which time zone?", {"question": "Which calendar client?"}]
         });
         let out = read_reply(policy::WRITE, &inputs(), Ok(body.to_string()));
-        assert_eq!(out.receipt.status, ReceiptStatus::NeedsRevision, "{out:?}");
+        assert_eq!(out.receipt.status, ReceiptStatus::NeedsRevision);
         assert_eq!(out.retry_code, Some("open_points_shape"));
         let note = out.retry_note.unwrap();
-        assert!(note.contains("entries 2 name no point"), "{note}");
+        assert!(
+            note.contains("entries 2 name no point"),
+            "the note names entry 2"
+        );
         assert!(out.document.is_none());
     }
 
@@ -1690,10 +1696,13 @@ mod tests {
                 "openPoints": open_points
             });
             let out = read_reply(policy::WRITE, &inputs(), Ok(body.to_string()));
-            assert_eq!(out.receipt.status, ReceiptStatus::NeedsRevision, "{out:?}");
+            assert_eq!(out.receipt.status, ReceiptStatus::NeedsRevision);
             assert_eq!(out.retry_code, Some("open_points_shape"));
             let note = out.retry_note.unwrap();
-            assert!(note.contains("openPoints is not a list"), "{note}");
+            assert!(
+                note.contains("openPoints is not a list"),
+                "the note says openPoints is not a list"
+            );
             assert!(out.document.is_none());
         }
     }

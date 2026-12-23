@@ -2596,7 +2596,7 @@ fn a_reply_to_tamma_reaches_tamma_while_requirements_are_gathered() {
 
     // Tamma's question was answered: the next message in the flow's sub-thread goes by the run's rules again.
     let r = person_says_on(&wf, &thread_of(&wf, &run), "approve");
-    assert_eq!(r["requirements"]["route"], "approve", "{r}");
+    assert_eq!(r["requirements"]["route"], "approve");
 }
 
 /// #1109 review (shepherd): in the requirements thread, only an explicit approval word approves
@@ -2621,13 +2621,13 @@ fn a_generic_yes_in_the_requirements_thread_approves_nothing() {
         // The question round was answered on the way to the approval.
         let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED").len();
         let r = person_says_on(&wf, &thread, yes);
-        assert_eq!(r["requirements"]["route"], "not_exact", "{yes}: {r}");
+        assert_eq!(r["requirements"]["route"], "not_exact", "{yes}");
         let reply = r["reply"].as_str().unwrap();
         assert!(reply.contains(how), "{yes}: {reply}");
         let at = get(&wf, &run);
-        assert_eq!(at["status"], "active", "{yes}: {at}");
-        assert_eq!(at["stage"], "approve", "{yes}: {at}");
-        assert_eq!(at["waiting_for_you"], true, "the card stays: {at}");
+        assert_eq!(at["status"], "active", "{yes}");
+        assert_eq!(at["stage"], "approve", "{yes}");
+        assert_eq!(at["waiting_for_you"], true, "the card stays");
         assert_eq!(
             h.events_of("REQUIREMENTS.RUN.ANSWERED").len(),
             answered,
@@ -2640,7 +2640,7 @@ fn a_generic_yes_in_the_requirements_thread_approves_nothing() {
         let wf = open(&h, &model, None, 3);
         let run = document_posted(&wf, &model, &h);
         let r = person_says_on(&wf, &thread_of(&wf, &run), word);
-        assert_eq!(r["requirements"]["route"], "approve", "{word}: {r}");
+        assert_eq!(r["requirements"]["route"], "approve", "{word}");
         assert_eq!(get(&wf, &run)["status"], "completed", "{word}");
     }
 }
@@ -2655,11 +2655,7 @@ fn an_approval_in_the_thread_after_the_person_wrote_tamma_something_else_approve
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
-    set_dial(&wf, 75);
-    let (_work, run) = start(&wf, "Let people export invoices");
-    let at = get(&wf, &run);
-    assert_eq!(at["stage"], "approve", "{at}");
-    assert_eq!(at["waiting_for_you"], true, "{at}");
+    let run = thread_document_posted(&wf, &model);
     let thread = thread_of(&wf, &run);
 
     tamma_says(
@@ -2668,33 +2664,56 @@ fn an_approval_in_the_thread_after_the_person_wrote_tamma_something_else_approve
         vec![],
     );
     let r = person_says(&wf, "Does this cover old invoices too?");
-    assert!(r["requirements"].is_null(), "a Tamma turn took it: {r}");
+    assert!(r["requirements"].is_null(), "a Tamma turn took it");
     let r = person_says_on(&wf, &thread, "approve");
-    assert_eq!(r["requirements"]["route"], "not_first", "{r}");
+    assert_eq!(r["requirements"]["route"], "not_first");
     assert!(
         r["reply"].as_str().unwrap().contains("Approve on the card"),
         "the person is told to use the card"
     );
     let at = get(&wf, &run);
-    assert_eq!(at["status"], "active", "{at}");
-    assert_eq!(at["stage"], "approve", "{at}");
-    assert_eq!(at["waiting_for_you"], true, "the card stays: {at}");
+    assert_eq!(at["status"], "active");
+    assert_eq!(at["stage"], "approve");
+    assert_eq!(at["waiting_for_you"], true, "the card stays");
     let r = person_says_on(&wf, &thread, "موافق");
-    assert_eq!(r["requirements"]["route"], "not_first", "{r}");
+    assert_eq!(r["requirements"]["route"], "not_first");
     assert!(r["reply"].as_str().unwrap().contains("البطاقة"));
 
     // The thread's own reply to a generic yes asks nothing: "approve" after it approves.
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
-    set_dial(&wf, 75);
-    let (_work, run) = start(&wf, "Let people export invoices");
+    let run = thread_document_posted(&wf, &model);
     let thread = thread_of(&wf, &run);
     let r = person_says_on(&wf, &thread, "Looks good");
-    assert_eq!(r["requirements"]["route"], "not_exact", "{r}");
+    assert_eq!(r["requirements"]["route"], "not_exact");
     let r = person_says_on(&wf, &thread, "approve");
-    assert_eq!(r["requirements"]["route"], "approve", "{r}");
+    assert_eq!(r["requirements"]["route"], "approve");
     assert_eq!(get(&wf, &run)["status"], "completed");
+}
+
+/// A run in its own sub-thread that waits for the person's approval of its document. The
+/// dial stays below the approval level (55): at or above it, a document with nothing open
+/// is approved by the dial before anyone writes (CI on fff8fc887).
+fn thread_document_posted(wf: &Workflows, model: &Arc<Model>) -> String {
+    set_dial(wf, 100);
+    model.push("assess", vague());
+    let (_work, run) = start(wf, "Let people export invoices");
+    set_dial(wf, 50);
+    answer_all(wf, &run, "Admins only");
+    let at = get(wf, &run);
+    assert_eq!(at["stage"], "approve");
+    assert_eq!(at["status"], "active");
+    assert_eq!(
+        at["waiting_for_you"], true,
+        "the approval waits for the person"
+    );
+    assert_eq!(
+        at["answers"].as_array().map(Vec::len),
+        Some(1),
+        "only the person's card answers: nothing approved it"
+    );
+    run
 }
 
 fn runs_started(h: &Harness) -> usize {
@@ -7558,9 +7577,9 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
         )
         .unwrap();
     let audit: Value = serde_json::from_str(&audit_raw).unwrap();
-    assert_eq!(audit["choice"], "approve", "{audit}");
-    assert_eq!(audit["message_id"], v2_approve_msg_id, "{audit}");
-    assert_eq!(audit["person_words"], "I approve", "{audit}");
+    assert_eq!(audit["choice"], "approve");
+    assert_eq!(audit["message_id"], v2_approve_msg_id);
+    assert_eq!(audit["person_words"], "I approve");
 
     let final_state = get(&wf, &run);
     assert_eq!(final_state["status"], "completed", "{final_state}");
@@ -7763,8 +7782,8 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
         model.push("write", roombook_doc());
         let (work, run) = start(&wf, "Let users move a room booking or recurring series");
         let at_approve = get(&wf, &run);
-        assert!(at_approve["held_for"].is_null(), "{at_approve}");
-        assert_eq!(at_approve["waiting_for_you"], true, "{at_approve}");
+        assert!(at_approve["held_for"].is_null(), "held_for should be null");
+        assert_eq!(at_approve["waiting_for_you"], true);
         tamma_says(&h, "I will record your approval.", vec![]);
         let reply_id = person_says(&wf, phrase)["message_id"]
             .as_str()
@@ -7780,13 +7799,13 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
         );
         tamma_says(&h, "It waits for your click on the card.", vec![]);
         let res = person_says(&wf, "Thanks");
-        assert_eq!(res["tool_results"][0]["status"], "failed", "{phrase}: {res}");
+        assert_eq!(res["tool_results"][0]["status"], "failed", "{phrase}");
         assert!(
             res["tool_results"][0]["reason"]
                 .as_str()
                 .unwrap()
                 .contains("not an exact approval"),
-            "{phrase}: {res}"
+            "{phrase}"
         );
         assert_eq!(get(&wf, &run)["status"], "active", "{phrase}");
     }
@@ -7807,7 +7826,7 @@ fn roombook_open_points_settled_on_approval_are_never_asked_again() {
     assert_eq!(
         task["subject"]["questions"].as_array().unwrap().len(),
         2,
-        "{task}"
+        "subject.questions should have 2 entries"
     );
     wf.task_respond(
         json!({
@@ -8058,7 +8077,7 @@ fn a_held_approval_asked_in_chat_takes_the_persons_reply() {
     assert_eq!(result["status"], "completed", "{}", brief(&result));
     assert_eq!(get(&wf, &run)["status"], "completed");
     let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
-    assert_eq!(answered[0]["answeredBy"], "person", "{answered:?}");
+    assert_eq!(answered[0]["answeredBy"], "person");
 }
 
 /// #1109 review (Fable, HIGH 1): Tamma asks about the held approval in chat, the person
@@ -8097,7 +8116,7 @@ fn an_approval_answered_after_a_later_question_in_chat_is_never_taken_from_chat(
     let r = get(&wf, &run);
     assert_eq!(r["status"], "active");
     // Never approved from chat: the turn asked nothing more, so the approval is on its card.
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true);
     assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
 }
 
@@ -8130,8 +8149,8 @@ fn an_approval_is_taken_only_from_the_persons_first_reply_to_it() {
     // The plain-text turn asked nothing in chat, so the card was given then. Showing it again
     // keeps the first showing: «موافق» is still not the first reply after it.
     let r = get(&wf, &run);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["status"], "active");
+    assert_eq!(r["waiting_for_you"], true);
     assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
 }
 
@@ -8160,12 +8179,12 @@ fn a_question_naming_no_wait_on_a_wake_up_that_holds_one_is_refused() {
         !h.events_of("ORC.MESSAGE.APPENDED")
             .iter()
             .any(|e| e["asks"] == true),
-        "no question was posted: {out}"
+        "no question was posted"
     );
     // The turn asked nothing in chat, so the approval goes to the person on its card.
     let r = get(&wf, &run);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "the card is given: {r}");
+    assert_eq!(r["status"], "active");
+    assert_eq!(r["waiting_for_you"], true, "the card is given");
 }
 
 /// #1109 review (Fable, MEDIUM 3): under a held approval the suggested answers offer the exact
@@ -8226,7 +8245,7 @@ fn an_approval_asked_in_chat_offers_the_exact_word_as_its_answer() {
             .iter()
             .map(|q| q["options"].clone())
             .collect();
-        assert_eq!(Value::Array(options), expected, "{asked}");
+        assert_eq!(Value::Array(options), expected);
     }
 }
 
@@ -8298,12 +8317,12 @@ fn a_chat_reply_approves_only_the_wait_and_document_it_was_asked_about() {
         }],
     );
     let asked = person_says(&wf, "Is anything else failing?");
-    assert_eq!(asked["tool_results"][0]["status"], "completed", "{asked}");
+    assert_eq!(asked["tool_results"][0]["status"], "completed");
     let result = person_reply_passed_on(&h, &wf, &work, "approve", "approve");
     refused_because(&result, "not been shown");
     let r = get(&wf, &run);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["waiting_for_you"], false, "still held, never shown: {r}");
+    assert_eq!(r["status"], "active");
+    assert_eq!(r["waiting_for_you"], false, "still held, never shown");
 
     // A reply written before the question.
     let h = Harness::new();
@@ -8495,7 +8514,7 @@ fn an_approval_the_person_replied_to_in_chat_is_never_asked_there_again() {
         .into_iter()
         .filter(|e| e["asks"] == true)
         .collect();
-    assert_eq!(asked.len(), 1, "asked once: {asked:?}");
+    assert_eq!(asked.len(), 1, "asked once");
     assert_eq!(get(&wf, &run)["status"], "active");
 }
 
@@ -8557,8 +8576,8 @@ fn a_natural_reply_to_a_chat_approval_gets_a_card_or_a_change_never_an_approval(
                 brief(&out["tool_results"][1])
             );
             let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
-            assert_eq!(answered[0]["choice"], "change", "{answered:?}");
-            assert_eq!(answered[0]["answeredBy"], "person", "{answered:?}");
+            assert_eq!(answered[0]["choice"], "change");
+            assert_eq!(answered[0]["answeredBy"], "person");
             continue;
         }
         assert_eq!(get(&wf, &run)["status"], "active", "{reply}");
@@ -8579,7 +8598,7 @@ fn a_natural_reply_to_a_chat_approval_gets_a_card_or_a_change_never_an_approval(
         let again = wf
             .workflow_ask_person(&json!({"workflow_id": work}))
             .unwrap();
-        assert_eq!(again["already_with_person"], true, "{again}");
+        assert_eq!(again["already_with_person"], true);
         assert_eq!(cards(&h), 1, "{reply}: one card for this approval");
         assert_eq!(get(&wf, &run)["waiting_for_you"], true);
     }
@@ -8689,7 +8708,7 @@ fn roombook_open_points_written(
         "Let people move a booking instead of cancelling and re-booking, recurring meetings included. Fix the London room, our 24-hour night desk: bookings that cross midnight are refused.",
     );
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["stage"], "ask");
     let answers: Vec<Value> = r["wait"]["questions"]
         .as_array()
         .unwrap()
@@ -8726,7 +8745,7 @@ fn roombook_open_points_written(
             .unwrap();
         }
         RoundBy::Orchestrator => {
-            assert_eq!(r["held_for"], "orchestrator", "{r}");
+            assert_eq!(r["held_for"], "orchestrator");
             let (wake, _) = ask_wakes(&h).remove(0);
             workflow_answer(json!({"workflow_id": work, "choice": "answer", "answers": answers}));
             let out = wf.orc_wake("proj", &wake).unwrap();
@@ -8737,10 +8756,10 @@ fn roombook_open_points_written(
                 brief(&out["tool_results"][0])
             );
             let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
-            assert_eq!(answered[0]["answeredBy"], "orchestrator", "{answered:?}");
+            assert_eq!(answered[0]["answeredBy"], "orchestrator");
         }
         RoundBy::Relayed => {
-            assert_eq!(r["waiting_for_you"], true, "{r}");
+            assert_eq!(r["waiting_for_you"], true);
             workflow_answer(
                 json!({"workflow_id": work, "choice": "answer", "answers": answers,
                 "person_message_id": tamma_workflows::ports::TURN_MESSAGE_ID}),
@@ -8776,11 +8795,14 @@ fn roombook_open_points_written(
         .unwrap();
     }
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve");
     // The person sees the points as written, without the link.
     let doc = r["document"].as_str().unwrap();
-    assert!(doc.contains(moved) && doc.contains(london), "{doc}");
-    assert!(!doc.contains("r1q2"), "{doc}");
+    assert!(
+        doc.contains(moved) && doc.contains(london),
+        "the document keeps both points"
+    );
+    assert!(!doc.contains("r1q2"), "the document names no question id");
     assert!(model.last_prompt("write").contains("\"restates\""));
     // The person approves on the card.
     respond(&wf, &run, "approve");
@@ -8819,13 +8841,13 @@ fn a_linked_open_point_whose_question_the_person_skipped_is_still_asked() {
         _ => Some("Let the user pick; same elapsed time; same UID with a higher SEQUENCE."),
     });
     let questions = card["subject"]["questions"].as_array().unwrap();
-    assert_eq!(questions.len(), 1, "{card}");
+    assert_eq!(questions.len(), 1);
     assert!(
         questions[0]["question"]
             .as_str()
             .unwrap()
             .starts_with("Is the London room open"),
-        "{card}"
+        "the card asks the London point"
     );
 }
 
@@ -8833,11 +8855,11 @@ fn a_linked_open_point_whose_question_the_person_skipped_is_still_asked() {
 fn asks_both_linked_points(card: &Value) {
     let questions: Vec<&str> = card["subject"]["questions"]
         .as_array()
-        .unwrap_or_else(|| panic!("an open-points card: {card}"))
+        .expect("an open-points card")
         .iter()
         .map(|q| q["question"].as_str().unwrap())
         .collect();
-    assert_eq!(questions.len(), 2, "{card}");
+    assert_eq!(questions.len(), 2);
     assert!(
         questions.iter().any(|q| q.starts_with("When a later"))
             && questions
@@ -8892,11 +8914,11 @@ fn an_open_point_that_repeats_a_question_is_settled_only_by_the_persons_own_answ
         let card = roombook_open_points_written(by, left, true);
         let questions: Vec<&str> = card["subject"]["questions"]
             .as_array()
-            .unwrap_or_else(|| panic!("an open-points card: {card}"))
+            .expect("an open-points card")
             .iter()
             .map(|q| q["question"].as_str().unwrap())
             .collect();
-        assert_eq!(questions.len(), 2, "{card}");
+        assert_eq!(questions.len(), 2);
         assert!(
             questions.iter().any(|q| q.starts_with(ROOMBOOK_R1Q5))
                 && questions.iter().any(|q| q.starts_with(ROOMBOOK_R1Q2)),
@@ -8964,7 +8986,7 @@ fn moved_meeting_open_points(linked: bool) -> Vec<String> {
         "Move a booking instead of cancelling and re-booking, recurring meetings included. A moved meeting keeps its length. Fix the London room, our 24-hour night desk.",
     );
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["stage"], "ask");
     let answers: Vec<Value> = r["wait"]["questions"]
         .as_array()
         .unwrap()
@@ -8985,14 +9007,14 @@ fn moved_meeting_open_points(linked: bool) -> Vec<String> {
     )
     .unwrap();
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve");
     respond(&wf, &run, "approve");
     assert_eq!(get(&wf, &run)["status"], "completed");
     wf.drive(&work).unwrap();
     let card = open_points_task(&wf, &work);
     card["subject"]["questions"]
         .as_array()
-        .unwrap_or_else(|| panic!("an open-points card: {card}"))
+        .expect("an open-points card")
         .iter()
         .map(|q| q["question"].as_str().unwrap().to_owned())
         .collect()
@@ -9001,10 +9023,10 @@ fn moved_meeting_open_points(linked: bool) -> Vec<String> {
 #[test]
 fn reworded_open_points_the_writer_links_are_settled_by_the_persons_card_answers() {
     let asked = moved_meeting_open_points(true);
-    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked.len(), 1);
     assert!(
         asked[0].starts_with("For a \"this and following\" move to another room"),
-        "{asked:?}"
+        "the card asks the unlinked point"
     );
     // What 0.1.70's writer gave: no link, so the rewordings are asked again.
     assert_eq!(moved_meeting_open_points(false).len(), 4);
@@ -9043,8 +9065,8 @@ fn a_chat_reply_passed_on_in_a_one_question_round_settles_no_open_point() {
     );
     let (work, run) = start(&wf, "Add an export button for invoices.");
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "ask", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["stage"], "ask");
+    assert_eq!(r["waiting_for_you"], true);
     tamma_says(
         &h,
         "",
@@ -9063,20 +9085,20 @@ fn a_chat_reply_passed_on_in_a_one_question_round_settles_no_open_point() {
         out["tool_results"][0]["reason"]
     );
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve");
     respond(&wf, &run, "approve");
     assert_eq!(get(&wf, &run)["status"], "completed");
     wf.drive(&work).unwrap();
     let card = open_points_task(&wf, &work);
     let questions = card["subject"]["questions"]
         .as_array()
-        .unwrap_or_else(|| panic!("an open-points card: {card}"));
-    assert_eq!(questions.len(), 1, "{card}");
+        .expect("an open-points card");
+    assert_eq!(questions.len(), 1);
     assert!(
         questions[0]["question"]
             .as_str()
             .unwrap()
             .starts_with(point),
-        "{card}"
+        "the card asks that point"
     );
 }
