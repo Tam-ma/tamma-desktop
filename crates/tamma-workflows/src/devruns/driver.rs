@@ -2932,6 +2932,59 @@ impl Workflows {
         }
     }
 
+    /// Verify's checks of the tests against the base commit, before anything else: the
+    /// tracked tests compared with the pre-run baseline (an edit is put back), then the run's
+    /// new tests run on the base. `None` when both pass; otherwise the refusal code and note.
+    fn verify_tests_against_base(
+        &self,
+        row: &DevRunRow,
+        root: &Path,
+        git: Option<&tamma_git::Git>,
+        base_ref: &str,
+        facts: &Facts,
+    ) -> Option<(&'static str, String)> {
+        let refused =
+            super::worktree_floors::existing_tests_floor(&super::worktree_floors::FloorCheck {
+                git,
+                root,
+                base_ref,
+                dirty_before: &facts.dirty_before,
+                before_fp: None,
+                after_fp: None,
+                read_only: false,
+                tracked_test_files: &facts.tracked_test_files,
+                base_tracked_snapshot: &facts.base_tracked_snapshot,
+                base_tracked_snapshot_incomplete: facts.base_tracked_snapshot_incomplete,
+            });
+        let found = match refused {
+            Ok(None) => None,
+            Ok(Some(edits)) => {
+                tracked_guard::restore_paths_from_baseline(
+                    git,
+                    root,
+                    base_ref,
+                    &facts.base_tracked_snapshot,
+                    facts.base_tracked_snapshot_incomplete,
+                    &edits.files,
+                );
+                Some((
+                    "existing_tests_edited",
+                    format!(
+                        "Verify refused: pre-existing tests were edited ({}). Tamma put them back as they were before the run.",
+                        edits.detail
+                    ),
+                ))
+            }
+            Err(reason) => Some((
+                "floor_unavailable",
+                format!("Verify could not check the pre-existing tests: {reason}"),
+            )),
+        };
+        // New tests that pass on the base prove nothing: a retry that changed nothing after
+        // the floor refused them must not pass verify on them either (#1153).
+        found.or_else(|| self.new_tests_pass_on_base(row, root, git, base_ref, facts))
+    }
+
     /// Verify's proof that the tests the run added since it started fail on `base_ref`, as
     /// the post-turn floor proves them for the turn that added them. A file the person had
     /// changed before the run and the run left alone is not the run's. `None` when there are
@@ -3741,49 +3794,18 @@ impl Workflows {
         // base before anything else, cache included (#1153): an existing test edited and not
         // put back never passes, and neither do new tests the base passes too. An edit is put
         // back, so the step verify sends the work to starts from the tests as they were.
-        let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
-        let refused =
-            super::worktree_floors::existing_tests_floor(&super::worktree_floors::FloorCheck {
-                git: git.as_ref(),
-                root: &root,
-                base_ref: &base_ref,
-                dirty_before: &facts.dirty_before,
-                before_fp: None,
-                after_fp: None,
-                read_only: false,
-                tracked_test_files: &facts.tracked_test_files,
-                base_tracked_snapshot: &facts.base_tracked_snapshot,
-                base_tracked_snapshot_incomplete: facts.base_tracked_snapshot_incomplete,
-            });
-        let found = match refused {
-            Ok(None) => None,
-            Ok(Some(edits)) => {
-                tracked_guard::restore_paths_from_baseline(
-                    git.as_ref(),
-                    &root,
-                    &base_ref,
-                    &facts.base_tracked_snapshot,
-                    facts.base_tracked_snapshot_incomplete,
-                    &edits.files,
-                );
-                Some((
-                    "existing_tests_edited",
-                    format!(
-                        "Verify refused: pre-existing tests were edited ({}). Tamma put them back as they were before the run.",
-                        edits.detail
-                    ),
-                ))
-            }
-            Err(reason) => Some((
+        if record_pre_run_baseline(git.as_ref(), &root, &mut facts) {
+            let saved = facts.clone();
+            self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
+        }
+        let found = match facts.base_oid.clone() {
+            None => Some((
                 "floor_unavailable",
-                format!("Verify could not check the pre-existing tests: {reason}"),
+                format!("Verify could not check the tests: {NO_BASE_COMMIT}."),
             )),
-        };
-        // New tests that pass on the base prove nothing: a retry that changed nothing after
-        // the floor refused them must not pass verify on them either (#1153).
-        let found = match found {
-            Some(found) => Some(found),
-            None => self.new_tests_pass_on_base(row, &root, git.as_ref(), &base_ref, &facts),
+            Some(base_ref) => {
+                self.verify_tests_against_base(row, &root, git.as_ref(), &base_ref, &facts)
+            }
         };
         if let Some((code, note)) = found {
             facts.verify_cache = None;
@@ -4119,16 +4141,13 @@ impl Workflows {
         };
         let mut facts = data.facts.clone();
         let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
-        if facts.base_oid.is_none() {
-            facts.base_oid = git.as_ref().and_then(|g| {
-                g.cmd(&root)
-                    .args(["rev-parse", "HEAD"])
-                    .run()
-                    .ok()
-                    .filter(|o| o.code == Some(0))
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            });
+        if record_pre_run_baseline(git.as_ref(), &root, &mut facts) {
+            let saved = facts.clone();
+            self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
         }
+        // With no base commit an editing step's floors cannot run (below): HEAD here names
+        // only what the prompt's diff is taken against, and a read-only step's floor, which
+        // reads no base.
         let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
         let dirty_before_turn = git
             .as_ref()
@@ -4333,15 +4352,21 @@ impl Workflows {
         }
         guarded.sort();
         guarded.dedup();
-        let discovery_err = ensure_base_discovery_if_needed(
-            git.as_ref(),
-            &root,
-            &base_ref,
-            &changed_since_start,
-            &guarded,
-            &mut facts,
-        )
-        .err();
+        // No base commit: the tests as they were cannot be told, and HEAD is no stand-in (the
+        // run may have committed its own edit there), so an editing step's floors cannot run.
+        let discovery_err = if facts.base_oid.is_none() && !meta.read_only {
+            Some(NO_BASE_COMMIT.to_owned())
+        } else {
+            ensure_base_discovery_if_needed(
+                git.as_ref(),
+                &root,
+                &base_ref,
+                &changed_since_start,
+                &guarded,
+                &mut facts,
+            )
+            .err()
+        };
 
         let after_fp = super::worktree_floors::worktree_fingerprint(git.as_ref(), &root);
         let floor_check = super::worktree_floors::FloorCheck {
@@ -11058,6 +11083,44 @@ fn guarded_with_changes(facts: &Facts, changed: &[String]) -> Vec<String> {
 
 /// Lazily discovers and caches base-tracked tests + transitive test helpers ONCE per run,
 /// skipping full-tree discovery completely when no base-tracked file was touched since run start.
+/// Why a flow run's tests cannot be checked when it has no base commit.
+const NO_BASE_COMMIT: &str = "the run has no base commit";
+
+/// Records what the worktree held before a flow run's first model turn or verify, as the
+/// native path does before red: the base commit (HEAD now, when the run was given none), the
+/// files already changed, and a snapshot of them. The person's own uncommitted changes are
+/// then the baseline the run is held to, never an edit of the run's, and are never put back
+/// (#1153). Once per run; `true` when it recorded now.
+fn record_pre_run_baseline(git: Option<&tamma_git::Git>, root: &Path, facts: &mut Facts) -> bool {
+    if facts.pre_run_recorded {
+        return false;
+    }
+    if facts.base_oid.is_none() {
+        facts.base_oid = git.and_then(|g| {
+            g.cmd(root)
+                .args(["rev-parse", "HEAD"])
+                .run()
+                .ok()
+                .filter(|o| o.code == Some(0))
+                .map(|o| o.text())
+                .filter(|s| !s.is_empty())
+        });
+    }
+    facts.dirty_before = git
+        .map(|g| trusted::dirty_files(g, root))
+        .unwrap_or_default();
+    let paths: Vec<String> = facts.dirty_before.iter().map(|(p, _)| p.clone()).collect();
+    if let Some(g) = git {
+        if !paths.is_empty() {
+            let (snap, incomplete) = tracked_guard::snapshot_baseline_files(g, root, &paths);
+            facts.base_tracked_snapshot = snap;
+            facts.base_tracked_snapshot_incomplete = incomplete;
+        }
+    }
+    facts.pre_run_recorded = true;
+    true
+}
+
 fn ensure_base_discovery_if_needed(
     git: Option<&tamma_git::Git>,
     root: &Path,

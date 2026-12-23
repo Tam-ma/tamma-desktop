@@ -688,6 +688,11 @@ pub struct Facts {
     /// cached in `tracked_test_files` for this run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub base_discovery_done: bool,
+    /// True once a flow run (an `adl.coding` flow or Brain 2.0.0 steps) has recorded what was
+    /// there before it: `base_oid`, `dirty_before` and the snapshot of those files. Taken once,
+    /// before its first model turn or verify (#1153).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_run_recorded: bool,
     /// Transient escalation reason when a changed existing tracked test cannot be verified
     /// against the base implementation (no runnable test command, or base fails to build).
     #[serde(skip)]
