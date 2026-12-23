@@ -206,8 +206,9 @@ export function normalizeDetail(v: unknown): RequirementsDetail | null {
           from: s(a["from"]),
         };
       })
-      // An unreadable kept list is one entry with no text: still listed, so the person sees why.
-      .filter((a) => a.chose.trim().length > 0 || a.from === "unreadable"),
+      // Only an empty one that keeps existing behaviour is left out: one that holds the approval
+      // (and an unreadable kept list, which has no text) is always listed, so the person sees it.
+      .filter((a) => a.chose.trim().length > 0 || a.keepsExisting !== true || a.from === "unreadable"),
   );
   return {
     ...run,

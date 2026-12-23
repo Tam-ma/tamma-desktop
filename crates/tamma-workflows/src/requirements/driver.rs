@@ -362,14 +362,18 @@ fn parse_orc_req_answer_fields(
         .into_iter()
         .flatten()
         .filter_map(|a| {
-            let answer = a["answer"].as_str().filter(|t| !t.trim().is_empty())?;
+            // Empty once normalised (only spaces or control characters) is no answer.
+            let answer = clip(a["answer"].as_str()?, MAX_ANSWER_CHARS);
             Some(Answer {
                 question_id: a["question_id"].as_str()?.to_owned(),
-                answer: clip(answer, MAX_ANSWER_CHARS),
+                answer,
             })
+            .filter(|a| !a.answer.is_empty())
         })
         .collect();
-    let note = note.map(|n| clip(&n, MAX_ANSWER_CHARS));
+    let note = note
+        .map(|n| clip(&n, MAX_ANSWER_CHARS))
+        .filter(|n| !n.is_empty());
     let change = (choice == policy::CHOICE_CHANGE)
         .then(|| note.clone())
         .flatten();
@@ -448,8 +452,9 @@ fn hold_message(
         Some(Value::Array(a)) => a,
         _ => Vec::new(),
     };
+    // Held as it is served (the card, `requirements.route`): normalised like every kept text.
     held.push(
-        json!({"message_id": message_id, "text": text, "person": person,
+        json!({"message_id": message_id, "text": clip(text, MAX_ANSWER_CHARS), "person": person,
         "tamma_asked": tamma_asked}),
     );
     data.held_message = Some(Value::Array(held));
@@ -2048,6 +2053,13 @@ impl Workflows {
                     let fresh = row.wait.as_ref().map(|x| x.wait_id.as_str()) != Some(w.wait_id.as_str());
                     if fresh && w.stage_id == ASK {
                         row.round += 1;
+                        // The round keeps only the questions its wait shows: one the policy
+                        // dropped (asked before) is not this round's, so a reply to the one
+                        // question shown settles it.
+                        let prefix = format!("r{}q", row.round);
+                        data.questions.retain(|q| {
+                            !q.id.starts_with(&prefix) || w.questions.iter().any(|s| s.id == q.id)
+                        });
                     }
                     overlay_local_wording(&mut w.questions, &data.questions);
                     if w.assumed {
@@ -2485,11 +2497,11 @@ impl Workflows {
         let answers: Vec<Answer> = p
             .answers
             .iter()
-            .filter(|a| !a.answer.trim().is_empty())
             .map(|a| Answer {
                 question_id: a.question_id.clone(),
                 answer: clip(&a.answer, MAX_ANSWER_CHARS),
             })
+            .filter(|a| !a.answer.is_empty())
             .collect();
         let note = p
             .note

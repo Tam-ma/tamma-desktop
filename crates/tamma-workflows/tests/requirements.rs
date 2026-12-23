@@ -9541,7 +9541,9 @@ fn a_message_passed_on_with_only_assumptions_is_kept_as_the_persons_note() {
             set_dial(&wf, 100);
         }
         let said = "Whatever you think is best.";
+        let seen = std::cell::RefCell::new(String::new());
         let results = passed_on(&h, &wf, said, |msg| {
+            *seen.borrow_mut() = msg.to_owned();
             vec![ToolCall {
                 tool: "workflow.answer".into(),
                 args: json!({"workflow_id": work, "choice": "answer", "person_message_id": msg,
@@ -9561,6 +9563,23 @@ fn a_message_passed_on_with_only_assumptions_is_kept_as_the_persons_note() {
             assert!(r["answers"].as_array().unwrap().is_empty(), "{r}");
             assert!(r["assumptions"].as_array().unwrap().is_empty(), "{r}");
             assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
+            // Their words are not lost: passed on again, as their note, they are theirs.
+            let msg = seen.borrow().clone();
+            tamma_says(
+                &h,
+                "Passing on their words.",
+                vec![ToolCall {
+                    tool: "workflow.answer".into(),
+                    args: json!({"workflow_id": work, "choice": "answer", "note": said,
+                        "person_message_id": msg}),
+                }],
+            );
+            tamma_says(&h, "Done.", vec![]);
+            let out = person_says(&wf, "Ok");
+            assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+            let r = get(&wf, &run);
+            assert_eq!(r["answers"][0]["by"], "person", "{r}");
+            assert_eq!(r["answers"][0]["note"], said, "{r}");
             continue;
         }
         assert_eq!(results[0]["status"], "completed", "{results:?}");
@@ -9635,4 +9654,120 @@ fn a_note_settles_a_question_only_when_the_round_kept_one() {
     assert_eq!(round["note"], "Admins only", "{r}");
     assert_eq!(round["informs_only"], true, "{r}");
     assert!(round["answers"].as_array().unwrap().is_empty(), "{r}");
+}
+
+/// A note or answer that is only control characters is empty once normalised: it answers
+/// nothing, from the Orchestrator or on the card, and nothing is kept.
+#[test]
+fn a_note_of_only_control_characters_is_no_answer() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, ids) = asked_in_chat(
+        &model,
+        &wf,
+        json!([{"text": "Who can export invoices?", "options": ["Admins", "Everyone"]}]),
+    );
+    allow_resolve_ambiguity(&wf);
+    set_dial(&wf, 100);
+    tamma_says(
+        &h,
+        "Answering.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer", "note": "\u{0}\u{7}",
+                "answers": [{"question_id": ids[0], "answer": "\u{0}"}]}),
+        }],
+    );
+    tamma_says(&h, "Done.", vec![]);
+    let out = person_says(&wf, "Thanks");
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["reason"], "Answer at least one question.",
+        "{out}"
+    );
+    let r = get(&wf, &run);
+    assert!(r["answers"].as_array().unwrap().is_empty(), "{r}");
+    assert!(r["assumptions"].as_array().unwrap().is_empty(), "{r}");
+
+    // On the card.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    let err = wf
+        .requirements_respond(
+            json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer",
+                "answers": [{"question_id": r["wait"]["questions"][0]["id"], "answer": "\u{0}"}],
+                "note": "\t\u{7}"}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(err.message, "Answer at least one question.");
+    assert!(get(&wf, &run)["answers"].as_array().unwrap().is_empty());
+}
+
+/// Round 2 repeats a question already asked beside a new one: the policy drops the repeat, and
+/// the round keeps only the question it shows. A free-text reply to that one question is the
+/// reply to the round, and settles it.
+#[test]
+fn a_reply_to_the_one_question_a_round_shows_settles_it_beside_a_dropped_repeat() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    model.push(
+        "incorporate",
+        json!({"phase": "resolution", "clarifiedRequirement": "Admins export invoices.",
+               "remainingAmbiguities": ["Which locale?"]}),
+    );
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [
+            {"text": "Who can export?", "options": ["Admins", "Everyone"]},
+            {"text": "Which locale?", "options": []}]}),
+    );
+    answer_all(&wf, &run, "Admins");
+    let r = get(&wf, &run);
+    assert_eq!(r["round"], 2, "{r}");
+    let shown = r["wait"]["questions"].as_array().unwrap().clone();
+    assert_eq!(shown.len(), 1, "{r}");
+    assert_eq!(shown[0]["text"], "Which locale?", "{r}");
+    let kept: Vec<&str> = r["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|q| q["id"].as_str())
+        .filter(|id| id.starts_with("r2q"))
+        .collect();
+    assert_eq!(kept, vec![shown[0]["id"].as_str().unwrap()], "{r}");
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer",
+            "note": "en-GB"}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &run);
+    let round = r["answers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["round"] == 2)
+        .cloned()
+        .unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(round["note"], "en-GB", "{r}");
+    assert!(round["informs_only"].is_null(), "{r}");
+    assert!(
+        model
+            .last_prompt("incorporate")
+            .contains("The person's reply to round 2: en-GB"),
+        "{}",
+        model.last_prompt("incorporate")
+    );
 }

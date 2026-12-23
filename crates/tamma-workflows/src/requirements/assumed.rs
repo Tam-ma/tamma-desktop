@@ -237,24 +237,17 @@ pub(crate) fn persons_answer(words: &str, answer: &str, options: &[String]) -> O
     let picked = if asks {
         None
     } else {
-        // Their exact text first; in another spelling only when one option alone reads so.
+        // The one option that reads as what they said (as written or in a spelling that
+        // cannot change its meaning); its number only when none does; two alike are no pick.
         let spelled: Vec<&String> = options
             .iter()
             .filter(|o| folded(o) == folded(said))
             .collect();
-        if spelled.len() > 1 {
-            return None;
+        match spelled.as_slice() {
+            [] => by_number(said, options),
+            [one] => Some(*one),
+            _ => return None,
         }
-        options
-            .iter()
-            .find(|o| o.trim() == said)
-            .or_else(|| spelled.first().copied())
-            .or_else(|| {
-                spelled
-                    .is_empty()
-                    .then(|| by_number(said, options))
-                    .flatten()
-            })
     };
     if let Some(option) = picked {
         return (folded(option) == folded(answer) || whole_message(said, answer))

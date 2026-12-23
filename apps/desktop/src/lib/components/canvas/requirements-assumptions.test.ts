@@ -168,4 +168,43 @@ describe("RequirementsCard: Tamma's assumptions are never the person's answers",
       "9 more assumptions that keep existing behaviour are not listed.",
     );
   });
+
+  it("lists every assumption that holds the approval even past the list's size", async () => {
+    const row = approvalRun();
+    const holding = Array.from({ length: 70 }, (_, i) => ({
+      about: `Change ${i}`,
+      chose: `Change rule ${i}`,
+      keeps_existing: false,
+      by: "orchestrator",
+      from: "assumptions",
+    }));
+    const detail = {
+      ...row,
+      questions: [],
+      answers: [],
+      document: "# Requirements\n",
+      assumption_reason: null,
+      assumptions: [
+        ...holding,
+        { about: "Keep", chose: "Keep the rest as it is", keeps_existing: true, by: "orchestrator", from: "assumptions" },
+        // Empty, but it holds the approval: still listed.
+        { about: "Empty", chose: "", keeps_existing: false, by: "orchestrator", from: "assumptions" },
+      ],
+      held_messages: [],
+    };
+    vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+      const { op } = args as { op: DaemonOp };
+      if (op.op === "requirements_get") return detail;
+      return { runs: [] };
+    });
+    render(RequirementsCard, { run: normalizeRun(row)! });
+
+    await screen.findByTestId("requirements-assumptions");
+    const items = screen.getAllByTestId("requirements-assumption");
+    expect(items).toHaveLength(71);
+    expect(items.every((i) => i.getAttribute("data-keeps") === "false")).toBe(true);
+    expect(screen.getByTestId("requirements-assumptions-more")).toHaveTextContent(
+      "1 more assumption that keeps existing behaviour is not listed.",
+    );
+  });
 });

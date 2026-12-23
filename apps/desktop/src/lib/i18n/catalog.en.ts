@@ -2373,6 +2373,7 @@ export const en = {
   "requirements.assumptions.mayChangeExisting": "Tamma did not say whether this keeps existing behaviour",
   "requirements.assumptions.why": "Why: {why}",
   "requirements.assumptions.more": "{count} more assumptions that keep existing behaviour are not listed.",
+  "requirements.assumptions.moreOne": "1 more assumption that keeps existing behaviour is not listed.",
   "requirements.assumptions.unreadable": "Tamma's assumptions for these requirements could not be read, so you approve them.",
   "requirements.answerLabel": "Your answer to: {question}",
   "requirements.suggestedLabel": "Use the suggested answer: {option}",
