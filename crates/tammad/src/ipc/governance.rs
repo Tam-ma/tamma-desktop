@@ -1260,6 +1260,7 @@ mod tests {
             Some("change agent prompts")
         );
         assert_eq!(required_action("config.prompts", None), None);
+        assert_eq!(required_action("config.prompt", None), None);
         // Reading a project's Jev reasoning switch is open; changing it is not.
         assert_eq!(
             required_action("project.jev_reasoning.set", None),
