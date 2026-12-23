@@ -104,14 +104,18 @@ fn script_turns(w: &World, briefs: &Briefs, round: &Arc<AtomicUsize>, stages: us
     }
 }
 
-/// The stage a brief is for: its first line is `## <stage>`.
+/// The stages of the made-up flows; each brief has a `## <stage>` line.
+const STAGES: [&str; 6] = ["gather", "look", "sum", "check", "write", "peek"];
+
+/// The stage a turn is for: the first `## <stage>` line of its input (earlier outputs never
+/// hold one).
 fn stage_of(input: &str) -> String {
     input
         .lines()
-        .next()
-        .and_then(|l| l.strip_prefix("## "))
+        .filter_map(|l| l.strip_prefix("## "))
+        .map(str::trim)
+        .find(|s| STAGES.contains(s))
         .unwrap_or("?")
-        .trim()
         .to_owned()
 }
 
