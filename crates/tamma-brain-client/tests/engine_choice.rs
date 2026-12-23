@@ -849,11 +849,15 @@ async fn plain_full_and_lite_starts_including_chat_advertise_optional_max_turns_
                 Some(PROTOCOL_VERSION_V2),
                 "plain start #{idx} on {start_path} negotiates v2 via header"
             );
+            // The header mirrors the body's list (as on devruns starts); a gateway ignores the
+            // tokens it does not negotiate by header (`file_issue`).
+            let mirrored = tamma_brain_client::protocol::START_CAPABILITIES.join(",");
             assert_eq!(
                 headers.get(CLIENT_CAPABILITIES_HEADER).map(String::as_str),
-                Some(HEADER_CLIENT_CAPABILITIES),
+                Some(mirrored.as_str()),
                 "plain start #{idx} on {start_path} must advertise optional_max_turns and reads_stages on wire"
             );
+            assert!(mirrored.ends_with(HEADER_CLIENT_CAPABILITIES));
         }
     }
 }
