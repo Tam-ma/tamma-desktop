@@ -2481,7 +2481,7 @@ impl Workflows {
                 "You are Tamma. Speak in everyday language. Keep tool names and internal identifiers out of your replies. \
                  {flow_instruction} \
                  The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command for human confirmation, as the start tool describes. \
-                 Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal. \
+                 Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal. Words you write with a call that needs the person's OK show beside its card, so phrase them as a request (\"I'd like to start this; approve the card if it looks right\"), never as done. \
                  Only you involve the person: when one of your runs waits on a question (a coding or debugging run's question, the requirements questions or their approval, a stopped run's card), answer it yourself with workflow.answer whenever you can, and never tell the person to answer a card for you. \
                  When the person asks for something to be built or fixed, start the run without asking what to build first: the run's requirements step asks the person what is unclear. \
                  When you need an answer from the person (a confirmation, a choice, a missing fact), ask it with chat.ask, then end your turn: their next chat message comes back to you as the answer, also while a request's requirements are being gathered. A question asked only in your reply text may be taken as an answer to those requirements instead. \
@@ -2817,10 +2817,6 @@ impl Workflows {
         }
     }
 
-    /// `chat.ask`: posts Tamma's question in the project chat as a Tamma message marked
-    /// `asks`, caused by the person message this turn answers. Carries optional suggested
-    /// `options` and structured `questions` (`[{id, text, options}]`) so Desktop renders an
-    /// interactive question card with suggested answers plus open-text input.
     /// Shows the text that came with a round of tool calls in the chat.
     fn record_step_text(
         &self,
@@ -2854,6 +2850,12 @@ impl Workflows {
         })
     }
 
+    /// `chat.ask`: posts Tamma's question in the project chat as a Tamma message marked
+    /// `asks`, caused by the person message this turn answers. Carries optional suggested
+    /// `options` and structured `questions` (`[{id, text, options}]`) so Desktop renders an
+    /// interactive question card with suggested answers plus open-text input. `lead` is the
+    /// text that came with the round: it shows just before the question, and only when the
+    /// question itself is posted.
     fn orc_chat_ask(
         &self,
         orc_id: &str,
@@ -2861,6 +2863,7 @@ impl Workflows {
         message_id: &str,
         command_id: Option<&str>,
         call: &ToolCall,
+        lead: Option<&str>,
     ) -> Result<Value> {
         let options = parse_ask_options(&call.args["options"]);
         let questions = parse_ask_questions(&call.args["questions"]);
@@ -2907,6 +2910,9 @@ impl Workflows {
         if !questions.is_empty() {
             body["questions"] = json!(questions);
             payload["questions"] = json!(questions);
+        }
+        if let Some(text) = lead {
+            self.record_step_text(project, orc_id, message_id, command_id, text)?;
         }
         let id = self.tx(|tx| {
             let id = record_message(
@@ -4495,13 +4501,16 @@ impl Workflows {
             }
             rounds += 1;
             // Text that comes with tool calls is held until they ran: it often says what the calls
-            // do ("I've approved the requirements"), so it is shown only when no call before it
-            // failed or was refused, never in the same moment a call fails.
+            // do ("I've approved the requirements"), so it is shown only when every call in the
+            // round completed or waits for the person's OK. Questions run last, so the text a
+            // question shows with has already outlived every other call of the round.
             let mut step_text = Some(reply.text.trim()).filter(|t| !t.is_empty());
             let mut round_ok = true;
             req.prompt.push_str(&format!("\nTamma: {}\n", reply.text));
             let mut only_asked = true;
-            for call in &reply.tool_calls {
+            let (asks, others): (Vec<&ToolCall>, Vec<&ToolCall>) =
+                reply.tool_calls.iter().partition(|c| c.tool == CHAT_ASK);
+            for call in others.into_iter().chain(asks) {
                 // Lookups never use up the reply's actions: checking first must not leave the
                 // action that matters undone.
                 let (used, limit, what) = if lookup_tool(&call.tool) {
@@ -4533,14 +4542,18 @@ impl Workflows {
                     json!({"tool":call.tool,"status":"denied","reason":"Work has already been started or proposed for this message."})
                 } else if call.tool == CHAT_ASK {
                     // A question shows after the words that lead to it.
-                    if let Some(text) = step_text.filter(|_| round_ok) {
-                        self.record_step_text(&project, &orc_id, &message_id, command_id, text)?;
+                    let lead = step_text.filter(|_| round_ok);
+                    let r =
+                        self.orc_chat_ask(&orc_id, &project, &message_id, command_id, call, lead)?;
+                    if r["status"] == "completed" {
+                        // The question is already in the chat: an empty final reply adds nothing,
+                        // and the person has words again after any withheld text.
                         emitted_step_text = true;
-                        step_text = None;
+                        withheld = false;
+                        if lead.is_some() {
+                            step_text = None;
+                        }
                     }
-                    let r = self.orc_chat_ask(&orc_id, &project, &message_id, command_id, call)?;
-                    // The question is already in the chat: an empty final reply adds nothing.
-                    emitted_step_text |= r["status"] == "completed";
                     r
                 } else if let (true, Some(run)) = (
                     subthreads::SIDE_QUEST_TOOLS.contains(&call.tool.as_str()),
@@ -4610,14 +4623,18 @@ impl Workflows {
                 })?;
                 }
                 // A call held for the person's OK shows its card in the chat: the words that
-                // ask for it go with it. Only a call that failed or was refused withholds them.
-                round_ok &= !matches!(r["status"].as_str(), Some("failed" | "denied") | None);
+                // ask for it go with it. Any other outcome (failed, denied, refused) withholds them.
+                round_ok &= matches!(
+                    r["status"].as_str(),
+                    Some("completed" | "approval_required")
+                );
                 tool_results.push(r);
             }
             if let Some(text) = step_text {
                 if round_ok {
                     self.record_step_text(&project, &orc_id, &message_id, command_id, text)?;
                     emitted_step_text = true;
+                    withheld = false;
                 } else {
                     withheld = true;
                     req.prompt.push_str("Your text above was not shown to the person, because a tool call in that reply did not complete. Tell them what really happened.\n");

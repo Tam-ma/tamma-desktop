@@ -2221,6 +2221,21 @@ fn gridcalc_v0160_the_first_yes_in_chat_starts_the_work() {
         .as_str()
         .unwrap()
         .contains("checks_confirmed: true"));
+    // The words that ask for the OK are shown with the card, as written.
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let shown: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orc_messages
+             WHERE project_id = 'shop' AND channel = 'chat' AND direction = 'outbound'
+               AND kind = 'orc' AND json_extract(body, '$.text') = ?1",
+            [GRIDCALC_V0160_ASK],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        shown, 1,
+        "the text with an approval_required call is shown once"
+    );
     let out = say(
         &chat,
         &wf,

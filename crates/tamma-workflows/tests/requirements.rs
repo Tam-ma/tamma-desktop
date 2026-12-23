@@ -8058,7 +8058,8 @@ fn a_claim_written_with_a_failed_tool_call_never_reaches_the_chat() {
         "{texts:?}"
     );
 
-    // Text with calls that all completed is shown, before the final answer.
+    // Text with calls that all completed is shown, before the final answer. A guard: this part
+    // passes on the code before the fix too.
     tamma_says(
         &h,
         "Let me check where the run stands.",
@@ -8080,4 +8081,173 @@ fn a_claim_written_with_a_failed_tool_call_never_reaches_the_chat() {
         .position(|t| t.contains("It waits for your approval"))
         .unwrap();
     assert!(check < answer, "{texts:?}");
+}
+
+/// The chat rows the Orchestrator wrote in `proj` as (kind, text), oldest first.
+fn orc_chat_rows(h: &Harness) -> Vec<(String, String)> {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT kind, COALESCE(json_extract(body, '$.text'), '') FROM orc_messages
+             WHERE project_id = 'proj' AND channel = 'chat' AND direction = 'outbound'
+               AND kind IN ('orc', 'orc.unavailable')
+             ORDER BY seq",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    rows
+}
+
+/// #1106 review. Only a round whose calls all completed or wait for the person's OK shows its
+/// text: a refused or denied call withholds it like a failed one. A question runs after the
+/// round's other calls, and its text shows only with a question that was posted. Withheld text
+/// stops counting once later words reach the person, and a provider failure after it never
+/// shows the claim. The denied and provider-failure parts are guards: they pass on the code
+/// before the fix too.
+#[test]
+fn text_shows_only_with_a_round_whose_calls_all_went_through() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 75);
+    wf.set_waker(Arc::new(|_, _| {}));
+    model.push(
+        "write",
+        json!({
+            "issueId": "local",
+            "summary": "Move a room booking.",
+            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A booking can be moved.",
+                "asks": (1..=20).map(|i| format!("ASK-{i}")).collect::<Vec<_>>()}],
+            "outOfScope": [],
+            "assumptions": [],
+            "openPoints": ["Is the London room open all 24 hours?"]
+        }),
+    );
+    let (work, run) = start(&wf, "Let users move a room booking");
+    assert_eq!(get(&wf, &run)["stage"], "approve");
+    let call = |tool: &str, args: Value| ToolCall {
+        tool: tool.into(),
+        args,
+    };
+    let approve = || {
+        call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "approve"}),
+        )
+    };
+    let texts = || orc_chat_texts(&h);
+    let never_shown = |claim: &str| {
+        let texts = texts();
+        assert!(
+            !texts.iter().any(|t| t.contains(claim)),
+            "{claim:?} reached the chat: {texts:?}"
+        );
+    };
+
+    // A refused call.
+    tamma_says(
+        &h,
+        "I've merged the branch.",
+        vec![call("code.owners", json!({"paths": ["../escape.rs"]}))],
+    );
+    tamma_says(&h, "Nothing was merged.", vec![]);
+    let res = person_says(&wf, "Merge the branch");
+    assert_eq!(res["tool_results"][0]["status"], "refused", "{res}");
+    never_shown("I've merged the branch.");
+
+    // A denied call.
+    tamma_says(
+        &h,
+        "Jev agreed, so I've decided.",
+        vec![call("jev.decide", json!({"question": "Go on?"}))],
+    );
+    tamma_says(&h, "I have not decided anything yet.", vec![]);
+    let res = person_says(&wf, "Decide it");
+    assert_eq!(res["tool_results"][0]["status"], "denied", "{res}");
+    never_shown("so I've decided");
+
+    // A question in the same reply as a call that fails: the call runs first, the question is
+    // still asked, and the words leading to it are not shown.
+    tamma_says(
+        &h,
+        "I've approved the requirements. One more thing:",
+        vec![
+            call("chat.ask", json!({"question": "Which room should it use?"})),
+            approve(),
+        ],
+    );
+    tamma_says(&h, "Only you can approve these requirements.", vec![]);
+    let res = person_says(&wf, "Go on");
+    assert_eq!(res["tool_results"][0]["tool"], "workflow.answer", "{res}");
+    assert_eq!(res["tool_results"][0]["status"], "failed", "{res}");
+    assert_eq!(res["tool_results"][1]["status"], "completed", "{res}");
+    never_shown("One more thing");
+    assert!(texts().iter().any(|t| t == "Which room should it use?"));
+    assert_eq!(get(&wf, &run)["status"], "active");
+
+    // A question that is not asked takes its words with it.
+    tamma_says(
+        &h,
+        "Here is what I need to know:",
+        vec![call("chat.ask", json!({"question": "  "}))],
+    );
+    tamma_says(&h, "I could not ask that.", vec![]);
+    let res = person_says(&wf, "Ask me");
+    assert_eq!(res["tool_results"][0]["status"], "failed", "{res}");
+    never_shown("Here is what I need to know");
+
+    // Withheld text, then words with a completed call and an empty last reply: the person
+    // already has words, so no "did not complete" is added.
+    tamma_says(&h, "Approved.", vec![approve()]);
+    tamma_says(
+        &h,
+        "Let me check where the run stands instead.",
+        vec![call("workflow.status", json!({"workflow_id": work}))],
+    );
+    tamma_says(&h, "", vec![]);
+    person_says(&wf, "Carry on");
+    assert_eq!(
+        texts().last().map(String::as_str),
+        Some("Let me check where the run stands instead.")
+    );
+
+    // Withheld text, then a question that ends the turn.
+    tamma_says(&h, "Approved.", vec![approve()]);
+    tamma_says(
+        &h,
+        "",
+        vec![call(
+            "chat.ask",
+            json!({"question": "Shall I check the run instead?"}),
+        )],
+    );
+    person_says(&wf, "Carry on please");
+    assert_eq!(
+        texts().last().map(String::as_str),
+        Some("Shall I check the run instead?")
+    );
+    never_shown("did not complete");
+
+    // Withheld text, then the provider fails: the person sees that, never the claim.
+    tamma_says(&h, "Approved.", vec![approve()]);
+    h.chat.push_failure();
+    let _ = wf.orc_project_chat_from(
+        json!({"text": "And now?", "project_id": "proj"}),
+        "local:test",
+        None,
+        true,
+    );
+    let rows = orc_chat_rows(&h);
+    assert_eq!(
+        rows.last().map(|(kind, _)| kind.as_str()),
+        Some("orc.unavailable"),
+        "{rows:?}"
+    );
+    never_shown("Approved.");
+    never_shown("did not complete");
+    assert_eq!(get(&wf, &run)["status"], "active");
 }
