@@ -318,9 +318,9 @@ async fn a_child_without_a_named_callers_output_never_changes_anything() {
 }
 
 /// A stop while a child runs. Today the work engine then starts a fresh continuation run on
-/// the same local work run, and so it does after #1094 too: `/workflows/active` lists no
-/// children, so a run stopped in a child is not resumed. This test starts that next run by
-/// hand (`run_from_chat`), as the engine's continuation does, and does not drive the engine.
+/// the same local work run: this client does not resume a run stopped in a child (#1094
+/// resumes only runs it finds at a step of their own). This test starts that next run by hand
+/// (`run_from_chat`), as the engine's continuation does, and does not drive the engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_a_restart_while_a_child_runs_results_still_pass_both_ways() {
     let mut w = world().await;
