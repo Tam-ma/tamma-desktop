@@ -1021,6 +1021,12 @@ async fn b6_every_supported_matrix_action_is_actually_allowed_at_high_dial() {
     // Add an untracked file and a nested worktree inside `repo_root` for `rm.untracked` and
     // `git worktree remove` tests.
     std::fs::write(repo_root.join("tmp_untracked.txt"), "scratch\n").unwrap();
+    // A plain local compose file: `docker compose up` reads it and runs as `container.run`.
+    std::fs::write(
+        repo_root.join("compose.yaml"),
+        "services:\n  web:\n    image: nginx\n",
+    )
+    .unwrap();
     run_git_in(
         &repo_root,
         &["worktree", "add", "-q", "-b", "sub-wt", "subwt"],
