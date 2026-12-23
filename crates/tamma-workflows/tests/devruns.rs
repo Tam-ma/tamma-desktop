@@ -2502,6 +2502,179 @@ fn on_tamma_ai_an_unconfirmed_red_edit_sends_the_step_s_own_hash() {
     assert_eq!(events[0]["fileCount"], 1);
 }
 
+/// The 0.1.70 benchmark's layout (`cod-01a2a395`) on Tamma AI: tracked tests that read a data
+/// file base discovery guards, a new test file from red, and a green that changes only source.
+/// With one guarded list, red's hash and green's hash Desktop sends are the same, so the server
+/// never sees a mismatch there is no edit behind (engine 21 gets no field for one).
+#[test]
+fn on_tamma_ai_the_benchmark_layout_sends_green_red_s_own_hash() {
+    let f = fx();
+    let tracked = |i: usize| {
+        format!("const test = require('node:test');\nconst rooms = require('../data/rooms.json');\ntest('base_{i}', () => {{}});\n")
+    };
+    for (i, name) in [
+        "api",
+        "bookings",
+        "ics",
+        "series-api",
+        "series",
+        "smoke",
+        "time",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let path = f.repo.join(format!("test/{name}.test.js"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, tracked(i)).unwrap();
+    }
+    std::fs::create_dir_all(f.repo.join("data")).unwrap();
+    std::fs::write(
+        f.repo.join("data/rooms.json"),
+        "[{\"id\":\"a\"},{\"id\":\"b\"}]\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(f.repo.join("src")).unwrap();
+    std::fs::write(
+        f.repo.join("src/bookings.js"),
+        "exports.book = (db, b) => db.insert(b);\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        tamma_git::Git::system()
+            .unwrap()
+            .cmd(&f.repo)
+            .args(args.iter().copied())
+            .run()
+            .unwrap()
+    };
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "base",
+    ]);
+
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: move in one transaction.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    let mut new_test = String::from("const test = require('node:test');\n");
+    for i in 1..=17 {
+        new_test.push_str(&format!("test('ac{i}_moves_a_booking', () => {{}});\n"));
+    }
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "17 failing tests.", "checks": ok_checks_coding(coding::RED)}),
+        &[("test/move.test.js", &new_test)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/bookings.js",
+            "exports.book = (db, b) => db.insert(b);\nexports.move = (db, id, to) => db.tx(() => db.move(id, to));\n",
+        )],
+    );
+    // The run stops after green: refactor has no account now.
+    f.agent.fail(
+        Kind::Coding,
+        coding::REFACTOR,
+        tamma_workflows::ports::PortError::retryable("No account for this turn now."),
+    );
+    f.runner
+        .push(0, "test result: ok. 23 passed; 0 failed; 0 ignored");
+    let failing: String = (1..=17)
+        .map(|i| format!("    move::ac{i}_moves_a_booking\n"))
+        .collect();
+    f.runner.push(
+        1,
+        &format!("failures:\n{failing}\ntest result: FAILED. 23 passed; 17 failed; 0 ignored"),
+    );
+    f.runner
+        .push(0, "test result: ok. 40 passed; 0 failed; 0 ignored");
+    let id = start_coding(&f, &wf);
+    let _ = wf.devrun_drive(&id);
+    assert_eq!(get(&wf, &id)["engine"], "brain");
+
+    let db = state_db(&f);
+    let text: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let facts: Value = serde_json::from_str(&text).unwrap();
+    let names = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.as_str().or_else(|| e[0].as_str()).map(str::to_owned))
+            .collect()
+    };
+    assert!(
+        names(&facts["guarded_test_files"])
+            .iter()
+            .any(|p| p == "data/rooms.json"),
+        "base discovery guards the data file"
+    );
+    assert!(
+        names(&facts["red_snapshots"][0]["files"])
+            .iter()
+            .any(|p| p == "data/rooms.json"),
+        "red's record has it too"
+    );
+
+    let receipts: Vec<Value> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v["coding"]["red_tests_sha256"].is_string())
+        .collect();
+    assert!(receipts.len() >= 2, "red's and green's receipts were sent");
+    let red = &receipts[0]["coding"]["red_tests_sha256"];
+    assert!(
+        receipts
+            .iter()
+            .all(|r| &r["coding"]["red_tests_sha256"] == red),
+        "green sends red's own hash"
+    );
+    assert!(
+        sent.lock()
+            .unwrap()
+            .iter()
+            .all(|s| !s.contains("red_edit_unconfirmed")),
+        "nothing new goes on the wire"
+    );
+    assert!(f
+        .h
+        .events_of("DEVRUN.RUN.STEPPED")
+        .iter()
+        .all(|e| e["rerunReason"] != "red_tests_edited"));
+    assert!(f.h.events_of("DEVRUN.REFUSAL.UNCONFIRMED").is_empty());
+    let greens = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.kind == Kind::Coding && c.stage == coding::GREEN)
+        .count();
+    assert_eq!(greens, 1, "green went on");
+}
+
 #[test]
 fn an_issue_cycles_coding_child_runs_here_from_the_step_it_was_spawned_at() {
     use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
