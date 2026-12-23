@@ -5787,6 +5787,7 @@ impl Workflows {
                     facts,
                 ) {
                     Ok((guarded, touched)) => {
+                        facts.red_guarded_files.clone_from(&guarded);
                         facts.guarded_test_files = guarded;
                         touched
                     }
@@ -6266,21 +6267,16 @@ impl Workflows {
                                     facts
                                         .changed_tracked_assertions
                                         .clone_from(&validated.changed_assertions);
-                                    if !validated.changed_files.is_empty() {
-                                        let mut added_to_guarded = false;
-                                        for p in &validated.changed_files {
-                                            if !facts.guarded_test_files.contains(p) {
-                                                facts.guarded_test_files.push(p.clone());
-                                                added_to_guarded = true;
-                                            }
-                                        }
-                                        if added_to_guarded {
-                                            facts.guarded_test_files.sort();
-                                            facts.guarded_test_files.dedup();
-                                            c.red_tests_sha256 = step_hash(facts);
-                                            checked_hash = c.red_tests_sha256.clone();
-                                            hash_changed = checked_hash != held;
-                                        }
+                                    // Red's files and the tracked ones this attempt changed:
+                                    // a change reverted leaves red's files, never a list
+                                    // wider than red's record.
+                                    let guarded =
+                                        guarded_with_changes(facts, &validated.changed_files);
+                                    if guarded != facts.guarded_test_files {
+                                        facts.guarded_test_files = guarded;
+                                        c.red_tests_sha256 = step_hash(facts);
+                                        checked_hash = c.red_tests_sha256.clone();
+                                        hash_changed = checked_hash != held;
                                     }
                                     validated_edits = validated;
                                 }
@@ -6868,7 +6864,10 @@ impl Workflows {
                 red_files_snapshot.clone(),
                 facts,
             ) {
-                Ok((guarded, _)) => facts.guarded_test_files = guarded,
+                Ok((guarded, _)) => {
+                    facts.red_guarded_files.clone_from(&guarded);
+                    facts.guarded_test_files = guarded;
+                }
                 Err(why) => {
                     facts.cached_test_run = None;
                     facts.cached_lint_run = None;
@@ -7083,6 +7082,7 @@ impl Workflows {
             ));
             return Ok(());
         }
+        facts.red_guarded_files.clone_from(&inspected.guarded);
         facts.guarded_test_files = inspected.guarded;
         if !has_held_red {
             facts.lint_red_hash = None;
@@ -10451,7 +10451,8 @@ fn pick_red_tree(
 
 /// Stores the exact bytes of `files` from `scratch` as git blobs in `root`'s object store
 /// (never in `scratch`'s temporary object store), so [`Workflows::restore_red_tests`] can
-/// still restore them after `scratch` is removed.
+/// still restore them after `scratch` is removed. A symlink is left out, as
+/// [`keep_red_snapshot`] leaves it out: one symlinked test file never drops the whole snapshot.
 fn snapshot_files_from_scratch(
     git: &tamma_git::Git,
     root: &Path,
@@ -10462,7 +10463,7 @@ fn snapshot_files_from_scratch(
     for path in files {
         let full = trusted::contained_file(scratch, path)?;
         if trusted::is_symlink(&full) {
-            return None;
+            continue;
         }
         let oid = if full.is_file() {
             let bytes = std::fs::read(&full).ok()?;
@@ -10513,6 +10514,22 @@ fn gate_refusal(e: &WorkflowError) -> &'static str {
 /// Overlays modified guarded test/helper files from `root` onto a scratch checkout of `base`.
 /// Unlike `apply_test_overlay`, this also allows tracked test helpers and fixtures (not just
 /// `is_test_path`), while rejecting unsafe paths, path traversal, and symlinks.
+/// The guarded files green checks: red's ([`red_guarded_files`], kept as
+/// `Facts::red_guarded_files`) and the tracked test files and helpers `changed` (this attempt's
+/// edits the guard passed), sorted. A run recorded before red's files were kept adds to the
+/// files it has.
+fn guarded_with_changes(facts: &Facts, changed: &[String]) -> Vec<String> {
+    let mut out = if facts.red_guarded_files.is_empty() {
+        facts.guarded_test_files.clone()
+    } else {
+        facts.red_guarded_files.clone()
+    };
+    out.extend(changed.iter().cloned());
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Lazily discovers and caches base-tracked tests + transitive test helpers ONCE per run,
 /// skipping full-tree discovery completely when no base-tracked file was touched since run start.
 fn ensure_base_discovery_if_needed(
@@ -11972,6 +11989,59 @@ mod tests {
             None
         );
         assert_eq!(allowlisted_error_data(None, Some(&raw)), None);
+    }
+
+    /// Green checks red's guarded files and the tracked ones the attempt changed: a change
+    /// reverted gives red's files back, never the wider list an earlier attempt left.
+    #[test]
+    fn green_s_guarded_files_are_red_s_and_this_attempt_s_changes() {
+        let red: Vec<String> = vec!["test/a.test.js".into(), "test/b.test.js".into()];
+        let facts = Facts {
+            red_guarded_files: red.clone(),
+            guarded_test_files: vec![
+                "data/rooms.json".into(),
+                "test/a.test.js".into(),
+                "test/b.test.js".into(),
+            ],
+            ..Facts::default()
+        };
+        assert_eq!(guarded_with_changes(&facts, &[]), red, "reverted");
+        assert_eq!(
+            guarded_with_changes(&facts, &["data/rooms.json".into()]),
+            facts.guarded_test_files,
+            "still changed"
+        );
+        // A run recorded before red's files were kept adds to the files it has.
+        let old = Facts {
+            guarded_test_files: red.clone(),
+            ..Facts::default()
+        };
+        assert_eq!(
+            guarded_with_changes(&old, &["data/rooms.json".into()]),
+            ["data/rooms.json", "test/a.test.js", "test/b.test.js"]
+        );
+    }
+
+    /// Discovery can guard a symlinked test file (the base tree lists it): red's snapshot
+    /// leaves it out and keeps the others.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_test_file_is_left_out_of_red_s_snapshot_not_the_whole_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(scratch.join("test")).unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        git.cmd(&root).args(["init", "-q"]).run().unwrap();
+        std::fs::write(scratch.join("test/a.test.js"), "test('a', () => {});\n").unwrap();
+        std::os::unix::fs::symlink("a.test.js", scratch.join("test/link.test.js")).unwrap();
+        let files: Vec<String> = vec!["test/a.test.js".into(), "test/link.test.js".into()];
+        let snap = snapshot_files_from_scratch(&git, &root, &scratch, &files)
+            .expect("a snapshot of the other files");
+        let paths: Vec<&str> = snap.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["test/a.test.js"]);
+        assert!(snap[0].1.is_some(), "its blob is kept");
     }
 
     /// The baseline checkout gets the worktree's dependency folders, through a relative root

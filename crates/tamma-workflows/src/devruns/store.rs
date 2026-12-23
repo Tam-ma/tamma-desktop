@@ -600,6 +600,12 @@ pub struct Facts {
     /// manifest would count the dependencies green rightly adds as an edit to the tests.
     #[serde(default)]
     pub guarded_test_files: Vec<String>,
+    /// `guarded_test_files` as red recorded them (`red_guarded_files` in the driver): green
+    /// adds the tracked test files and helpers it changed to this list, never to the files it
+    /// had, so a change reverted leaves the guarded files as red's again. Empty for a run
+    /// recorded before it was kept: green then adds to the files it has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub red_guarded_files: Vec<String>,
     /// Pre-existing git-tracked test files captured at `red`, kept distinct from newly written
     /// `red_files` so the tracked-test guard can enforce requirement citations and anti-weakening
     /// checks specifically on pre-existing tracked tests.

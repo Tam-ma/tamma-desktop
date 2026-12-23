@@ -132,8 +132,18 @@ fn checks(stage: &str) -> Value {
         .collect::<Vec<_>>())
 }
 
-#[test]
-fn a_data_file_base_discovery_guards_is_in_red_s_record_and_no_edit_is_reported() {
+/// What a one-session run did after its session wrote `files`.
+struct Ran {
+    h: Harness,
+    repo: std::path::PathBuf,
+    status: Option<String>,
+    run: Value,
+    sessions: usize,
+}
+
+/// The recorded base (the 7 tracked tests reading the data file, the source file), then one
+/// session that writes `files`; red's and green's runs answer as the benchmark's did.
+fn one_session(files: &[(&str, &str)]) -> Ran {
     let (mut h, repo) = Harness::new().with_git();
     for (i, path) in TRACKED_TESTS.iter().enumerate() {
         let full = repo.join(path);
@@ -151,13 +161,11 @@ fn a_data_file_base_discovery_guards_is_in_red_s_record_and_no_edit_is_reported(
     let runner = Arc::new(QueueRunner::default());
     h.dev_agent = Some(agent.clone());
     h.test_runner = Some(runner.clone());
-    // One session: the new test file and the change to the existing source file, nothing after.
-    let test_text = new_test();
     agent.on_with_files(
         Kind::Coding,
         coding::SESSION,
         json!({"status": "succeeded", "fail_reason": "assertion", "checks": checks(coding::SESSION)}),
-        &[(NEW_TEST_FILE, &test_text), (SOURCE_FILE, SOURCE_CHANGED)],
+        files,
     );
     {
         let mut q = runner.queue.lock().unwrap();
@@ -189,24 +197,204 @@ fn a_data_file_base_discovery_guards_is_in_red_s_record_and_no_edit_is_reported(
             direct_fix_reason: None,
         })
         .unwrap();
-    let status = wf.devrun_drive(&id).unwrap();
-
+    // A second session has no scripted reply: the drive may end in an error then.
+    let status = wf.devrun_drive(&id).ok();
     let run = wf.devruns_get(json!({"run_id": id})).unwrap();
     let sessions = agent
         .calls()
         .into_iter()
         .filter(|c| c.kind == Kind::Coding && c.stage == coding::SESSION)
         .count();
+    Ran {
+        h,
+        repo,
+        status,
+        run,
+        sessions,
+    }
+}
+
+#[test]
+fn a_data_file_base_discovery_guards_is_in_red_s_record_and_no_edit_is_reported() {
+    let test_text = new_test();
+    let r = one_session(&[(NEW_TEST_FILE, &test_text), (SOURCE_FILE, SOURCE_CHANGED)]);
     assert_eq!(
-        sessions, 1,
-        "the step must go on to verify after its first attempt, not be sent back: status {status}"
+        r.sessions, 1,
+        "the step must go on to verify after its first attempt, not be sent back"
     );
-    assert_eq!(status, "completed", "the run must complete from verify");
-    assert_eq!(run["summary"]["tests_failed"], 17, "red's measurement");
-    assert_eq!(run["summary"]["tests_passed"], true, "green's measurement");
     assert_eq!(
-        std::fs::read_to_string(repo.join(DATA_FILE)).unwrap(),
+        r.status.as_deref(),
+        Some("completed"),
+        "the run must complete from verify"
+    );
+    assert_eq!(r.run["summary"]["tests_failed"], 17, "red's measurement");
+    assert_eq!(
+        r.run["summary"]["tests_passed"], true,
+        "green's measurement"
+    );
+    assert_eq!(
+        std::fs::read_to_string(r.repo.join(DATA_FILE)).unwrap(),
         DATA,
         "the data file is left as the base has it"
+    );
+}
+
+/// The same session also rewrites the data file the tracked tests read: that is an edit of
+/// the guarded files, refused as `red_tests_edited`, and the run does not complete.
+#[test]
+fn a_session_that_rewrites_the_guarded_data_file_is_refused_as_red_tests_edited() {
+    let test_text = new_test();
+    let r = one_session(&[
+        (NEW_TEST_FILE, &test_text),
+        (SOURCE_FILE, SOURCE_CHANGED),
+        (DATA_FILE, "[]\n"),
+    ]);
+    let stepped = r.h.events_of("DEVRUN.RUN.STEPPED");
+    assert!(
+        stepped
+            .iter()
+            .any(|e| e["rerunReason"] == "red_tests_edited" && e["attempt"] == 1),
+        "the first attempt is sent back as red_tests_edited"
+    );
+    assert_ne!(r.status.as_deref(), Some("completed"));
+    assert!(r.sessions >= 2, "the session runs again");
+}
+
+/// Two sessions: green changes the tracked data file with a reason, base verification confirms
+/// it, the review of a test change rejects it, and the next green puts the data file back. The
+/// guarded files are red's again, so that green passes and the run completes, instead of every
+/// later hash covering a file red's record never had.
+#[test]
+fn a_tracked_helper_edit_green_reverts_leaves_red_s_guarded_files() {
+    let (mut h, repo) = Harness::new().with_git();
+    for (i, path) in TRACKED_TESTS.iter().enumerate() {
+        let full = repo.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, tracked_test(&format!("base_{i}"))).unwrap();
+    }
+    std::fs::create_dir_all(repo.join("data")).unwrap();
+    std::fs::write(repo.join(DATA_FILE), DATA).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join(SOURCE_FILE), SOURCE).unwrap();
+    commit_all(&repo, "base");
+
+    let agent = ScriptedDevAgent::new();
+    let runner = Arc::new(QueueRunner::default());
+    h.dev_agent = Some(agent.clone());
+    h.test_runner = Some(runner.clone());
+    let test_text = new_test();
+    agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: move in one transaction.", "checks": checks(coding::DESIGN)}),
+    );
+    agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "17 failing tests.", "checks": checks(coding::RED)}),
+        &[(NEW_TEST_FILE, &test_text)],
+    );
+    agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "red_change_reason": "AC-3 requires a third room, Room C, so data/rooms.json lists it.",
+            "checks": checks(coding::GREEN)
+        }),
+        &[
+            (SOURCE_FILE, SOURCE_CHANGED),
+            (
+                DATA_FILE,
+                "[{\"id\":\"a\",\"name\":\"Room A\"},{\"id\":\"b\",\"name\":\"Room B\"},{\"id\":\"c\",\"name\":\"Room C\"}]\n",
+            ),
+        ],
+    );
+    agent.on(
+        Kind::Coding,
+        coding::RED_REVIEW,
+        json!({"status": "succeeded", "review_approved": false, "document": "Rejected: AC-3 does not ask for the fixture to change.", "checks": checks(coding::RED_REVIEW)}),
+    );
+    // The next green puts the data file back as the base has it.
+    agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": checks(coding::GREEN)}),
+        &[(SOURCE_FILE, SOURCE_CHANGED), (DATA_FILE, DATA)],
+    );
+    agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": checks(coding::REFACTOR)}),
+    );
+    agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "npm run build: done"},
+            {"id": "tests", "status": "done", "evidence": "npm test: all passed"},
+            {"id": "lint", "status": "n/a", "evidence": "the project declares no linter"},
+            {"id": "run", "status": "done", "evidence": "moved a booking on the page"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "done", "evidence": "read the data file back after the move"}
+        ]}),
+    );
+    agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Diff summary: move added.", "checks": checks(coding::SELF_REVIEW)}),
+    );
+    {
+        let mut q = runner.queue.lock().unwrap();
+        q.push_back((0, BASE.into()));
+        q.push_back((1, red_run()));
+        q.push_back((0, PASS.into())); // green 1
+                                       // Base verification: the base code fails a tracked test with the changed data file.
+        q.push_back((
+            1,
+            "failures:\n    api::base_0\n\ntest result: FAILED. 22 passed; 1 failed; 0 ignored"
+                .into(),
+        ));
+        // Every later run passes.
+    }
+
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let id = wf
+        .devrun_start(&DevStart {
+            kind: Kind::Coding,
+            project_id: "proj".into(),
+            thread_id: None,
+            work_workflow_id: "wf-roombook".into(),
+            work_stage: "implement/devrun".into(),
+            parent_run_id: None,
+            request: "AC-1: Move a booking instead of cancelling and re-booking. AC-3: Room C can be booked.".into(),
+            labels: vec!["tamma:feature".into()],
+            worktree: repo.clone(),
+            origin: "chat".into(),
+            request_id: None,
+            test_command: Some(vec!["npm".into(), "test".into()]),
+            lint_command: None,
+            base_oid: None,
+            single_session: false,
+            direct_fix_reason: None,
+        })
+        .unwrap();
+    let status = wf.devrun_drive(&id).ok();
+    let calls = agent.calls();
+    let count = |stage: &str| {
+        calls
+            .iter()
+            .filter(|c| c.kind == Kind::Coding && c.stage == stage)
+            .count()
+    };
+    assert_eq!(count(coding::RED_REVIEW), 1, "the edit went to its review");
+    assert_eq!(count(coding::GREEN), 2, "one green after the rejection");
+    assert_eq!(
+        status.as_deref(),
+        Some("completed"),
+        "the green that reverted the data file goes on"
     );
 }
