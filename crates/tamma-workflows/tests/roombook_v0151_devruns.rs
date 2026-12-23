@@ -1223,6 +1223,54 @@ fn after_a_debug_run_with_no_root_cause_the_persons_direction_goes_back_to_green
     );
 }
 
+/// Only Tamma's own debug hand-off answers as `debug_handoff` (the one sender whose answer is
+/// a root cause). An answer from outside never names its sender: one that tries is refused,
+/// whether it carries a direction or the hand-off's root-cause reference.
+#[test]
+fn an_outside_answer_can_never_claim_to_be_the_debug_hand_off() {
+    let f = fx();
+    let wf = f.open();
+    script_design_red(&f);
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        failing_green(&f);
+    }
+    script_debug_that_escalates(&f);
+    let id = f.start(&wf);
+    let child_id = debug_runs(&wf).pop().unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    respond(
+        &wf,
+        &child_id,
+        "more_info",
+        Some("Read the server log first."),
+    );
+    let run = get(&wf, &id);
+    assert_eq!(run["wait"]["reason_code"], coding::NEEDS_DEBUG, "{run}");
+    for field in ["by", "answered_by", "answeredBy"] {
+        for note in [
+            "Move the booking inside one transaction.".to_owned(),
+            format!("{}{}", coding::ROOT_CAUSE_REF, "a".repeat(64)),
+        ] {
+            let mut req = json!({"run_id": id, "wait_id": run["wait"]["wait_id"],
+                "choice": coding::CHOICE_RETRY, "note": note});
+            req[field] = json!("debug_handoff");
+            assert!(wf.devruns_respond(req, "local:test").is_err(), "{field}");
+        }
+    }
+    assert!(f
+        .h
+        .events_of("DEVRUN.RUN.ANSWERED")
+        .iter()
+        .all(|e| e["runId"] != id.as_str()));
+    assert_eq!(
+        f.calls(Kind::Coding, coding::GREEN).len(),
+        coding::DEFAULT_MAX_GREEN_ATTEMPTS as usize
+    );
+    assert_eq!(get(&wf, &id)["waiting_for_you"], true);
+}
+
 #[test]
 fn work_run_escalates_on_a_repeating_debug_hand_off_and_reject_stops_it() {
     let f = fx();
