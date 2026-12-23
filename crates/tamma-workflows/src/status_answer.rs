@@ -84,7 +84,7 @@ pub const SHARED_FLOW_ID: &str = "status.report";
 /// status step of the built-in definition), whatever its flow is called. The gather leaves
 /// status runs out: their own rows and events would answer the question with itself. The ids
 /// are constants without quotes, so they are safe as literals.
-pub(crate) fn status_run_sql(table: &str) -> String {
+fn status_run_sql(table: &str) -> String {
     let ids = OWN_IDS
         .iter()
         .map(|id| format!("'{id}'"))
@@ -4286,6 +4286,23 @@ mod tests {
             assert_eq!(again["claims"], first["claims"]);
             assert_eq!(again["stale_items"], first["stale_items"]);
         }
+
+        // An Orchestrator turn records its prompt's sizes: the check does not read them, so
+        // each turn would otherwise make the next check a new run.
+        wfs.tx(|tx| {
+            ev(
+                crate::orc::subthreads::PROMPT_SIZED,
+                json!({"projectId": "proj-1", "orcId": "orc-1", "totalChars": 10, "sections": []}),
+            )
+            .tag("projectId", "proj-1")
+            .tag("orcId", "orc-1")
+            .emit(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        let after_sizes = check();
+        assert_eq!(after_sizes["unchanged"], true, "{after_sizes}");
+        assert_eq!(stored(), (after_first.0, after_first.1 + 1));
 
         // Something the check reads changed: a new run answers.
         stage("wf-other");

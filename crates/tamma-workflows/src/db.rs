@@ -822,16 +822,20 @@ fn migrate_23(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
 }
 
 /// Status checks stored before their flow marked them (`status_check`, #1111) are marked
-/// now, by what they are (the status runs' own ids or a status step), so a project's old
-/// checks leave the Orchestrator's prompt too.
+/// now: the runs of the built-in definition that declares it, under its id or its alias. A
+/// shared flow's runs keep what they were: a 0.1.70 flow could not declare it, and one with a
+/// status step may go on to do work the Orchestrator must still see.
 fn migrate_24(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     tx.execute(
         &format!(
-            "UPDATE workflows SET params = json_set(params, '$.{}', json('true')) WHERE {}",
-            crate::engine::STATUS_CHECK,
-            crate::status_answer::status_run_sql("workflows")
+            "UPDATE workflows SET params = json_set(params, '$.{}', json('true'))
+             WHERE definition_id IN (?1, ?2)",
+            crate::engine::STATUS_CHECK
         ),
-        [],
+        rusqlite::params![
+            crate::status_answer::DEFINITION_ID,
+            crate::status_answer::DEFINITION_ALIAS
+        ],
     )?;
     Ok(())
 }
@@ -1021,6 +1025,7 @@ mod tests {
             .unwrap();
         };
         row("wf-check", "status-answer", "[]");
+        row("wf-alias", "adl.status-answer", "[]");
         row(
             "wf-flow",
             "some.flow",
@@ -1044,7 +1049,9 @@ mod tests {
             .unwrap()
         };
         assert_eq!(marked("wf-check"), Some(1));
-        assert_eq!(marked("wf-flow"), Some(1));
+        assert_eq!(marked("wf-alias"), Some(1));
+        // A shared flow with a status step is not a status check by that alone.
+        assert_eq!(marked("wf-flow"), None);
         assert_eq!(marked("wf-work"), None);
         let title: String = conn
             .query_row(
@@ -1054,6 +1061,52 @@ mod tests {
             )
             .unwrap();
         assert_eq!(title, "t", "the rest of the params stay");
+    }
+
+    /// A 0.1.70 store flow that reads the status first and then does model work, waiting when
+    /// the app upgrades, is still in the Orchestrator's prompt after migration 24.
+    #[test]
+    fn a_waiting_store_flow_that_starts_with_a_status_step_stays_in_the_orchestrators_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+        conn.execute(
+            "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                graph, accepted, outputs, created_at, updated_at)
+             VALUES ('wf-store', 'team.triage', 1, 'wf-store', 'p', 'c', 'waiting', 1, 1, 0,
+                '{\"title\": \"Triage the open bugs\"}',
+                '[{\"stage_id\": \"read\", \"action\": \"status.gather\"},
+                  {\"stage_id\": \"triage\", \"kind\": \"model\"}]',
+                '{}', NULL, 'now', 'now')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '23' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        let reading = crate::orc::subthreads::reading(
+            &conn,
+            "p",
+            crate::orc::subthreads::reading_budget(1_000_000),
+        )
+        .unwrap();
+        assert!(
+            reading
+                .text
+                .contains("- run wf-store (team.triage): active (waiting)"),
+            "{}",
+            reading.text
+        );
+        assert!(reading
+            .text
+            .contains("- run wf-store: Triage the open bugs"));
+        assert_eq!(reading.runs, vec!["wf-store".to_owned()]);
     }
 
     #[test]

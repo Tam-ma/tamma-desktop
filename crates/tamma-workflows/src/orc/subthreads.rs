@@ -1394,6 +1394,18 @@ mod tests {
         coding_run(&wfs, r#"{"implement": {"summary": "Fixed the redirect"}}"#);
         let before = prompt(&wfs);
         status_checks(&wfs, 1_000);
+        // One check still running: the prompt's count of running work leaves it out too.
+        let running = wfs
+            .tx(|tx| {
+                Ok(tx.execute(
+                    "UPDATE workflows SET status = 'running'
+                     WHERE workflow_id = (SELECT workflow_id FROM workflows
+                                          WHERE issue_id LIKE 'status-overview-%' LIMIT 1)",
+                    [],
+                )?)
+            })
+            .unwrap();
+        assert_eq!(running, 1);
         let after = prompt(&wfs);
         assert!(
             before == after,
@@ -1401,6 +1413,29 @@ mod tests {
             before.len(),
             after.len()
         );
+    }
+
+    /// The sizes an Orchestrator turn records never come back as events in the next prompt.
+    #[test]
+    fn the_prompt_sizes_a_turn_records_stay_out_of_the_next_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = service(dir.path());
+        coding_run(&wfs, r#"{"implement": {"summary": "Fixed the redirect"}}"#);
+        let before = prompt(&wfs);
+        wfs.tx(|tx| {
+            ev(
+                PROMPT_SIZED,
+                json!({"projectId": "proj", "orcId": "orc-1", "totalChars": 10, "sections": []}),
+            )
+            .tag("projectId", "proj")
+            .tag("orcId", "orc-1")
+            .emit(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        let after = prompt(&wfs);
+        assert!(!after.contains(PROMPT_SIZED), "the sizes are in the prompt");
+        assert!(before == after, "the prompt changed");
     }
 
     /// Leaving status checks out leaves real work in: a coding run, its task and its events.

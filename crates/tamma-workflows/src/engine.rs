@@ -2432,6 +2432,9 @@ pub(crate) fn wf_event(
         "project_id": wf.project_id,
         "generation": wf.generation,
         "origin": run_origin(wf),
+        // Every run event says it, from the run's own params, so Desktop trusts the mark over
+        // the flow id and a replay that starts mid-run still knows a status check.
+        STATUS_CHECK: wf.params[STATUS_CHECK].as_bool().unwrap_or(false),
     });
     if let (Some(o), Value::Object(e)) = (payload.as_object_mut(), extra) {
         o.extend(e);
@@ -3037,8 +3040,6 @@ impl Workflows {
             if let Some(record) = &design_skip {
                 started["design_step"] = record.clone();
             }
-            // Always said, so Desktop trusts the mark over the flow id for every new run.
-            started[STATUS_CHECK] = json!(def.status_check);
             // The folders only: where the run's commands may write.
             if let Some(roots) = &write_roots {
                 started["sandbox_write_roots"] =

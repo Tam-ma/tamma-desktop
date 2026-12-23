@@ -539,3 +539,52 @@ fn a_shared_flow_with_status_check_loads_at_engine_4_and_its_runs_carry_the_mark
     assert_eq!(starts[0]["status_check"], true, "{}", starts[0]);
     assert_eq!(starts[1]["status_check"], false, "{}", starts[1]);
 }
+
+/// Every run event says whether the run is a status check, from the run's own params, so a
+/// replay that starts after `WORKFLOW.RUN.STARTED` still knows.
+#[test]
+fn every_run_event_of_a_status_check_carries_the_mark() {
+    let marked = edited(|f| {
+        f["requires"]["engine"] = json!(">=4");
+        f["status_check"] = json!(true);
+    });
+    let h = Harness::new();
+    let wf = open(&h);
+    wf.set_shared_flows(load(&[(SAMPLE_ID, &marked)]));
+    ask(&wf, "What is waiting?");
+    wf.set_shared_flows(sample());
+    ask(&wf, "What is done now?");
+    let later = [
+        "WORKFLOW.STAGE.STARTED",
+        "WORKFLOW.STAGE.COMPLETED",
+        "WORKFLOW.RUN.COMPLETED",
+    ];
+    let events = h.events.lock().unwrap().clone();
+    let runs: Vec<String> = events
+        .iter()
+        .filter(|e| {
+            e.event_type == "WORKFLOW.RUN.STARTED" && e.payload["definition_id"] == SAMPLE_ID
+        })
+        .map(|e| e.payload["workflow_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    for (run, mark) in runs.iter().zip([true, false]) {
+        let seen: Vec<&str> = events
+            .iter()
+            .filter(|e| {
+                later.contains(&e.event_type.as_str()) && e.payload["workflow_id"] == run.as_str()
+            })
+            .map(|e| {
+                assert_eq!(
+                    e.payload["status_check"], mark,
+                    "{} {}",
+                    e.event_type, e.payload
+                );
+                e.event_type.as_str()
+            })
+            .collect();
+        for ty in later {
+            assert!(seen.contains(&ty), "{run}: no {ty} in {seen:?}");
+        }
+    }
+}
