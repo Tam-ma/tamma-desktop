@@ -582,7 +582,7 @@ fn routing_a_held_message_consumes_only_that_message_and_persists_its_text_in_th
     seed_wait(&h, "req-a", "invoices");
     wf.set_kicker(Arc::new(|_| {}));
     let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
-    let held = json!([{"message_id":"scope","text":"For billing admins only"},{"message_id":"next","text":"Add a separate report"}]);
+    let held = json!([{"message_id":"scope","text":"For billing admins only","person":true},{"message_id":"next","text":"Add a separate report","person":true}]);
     db.execute(
         "UPDATE requirements_data SET held_message=?1 WHERE run_id='req-a'",
         [held.to_string()],

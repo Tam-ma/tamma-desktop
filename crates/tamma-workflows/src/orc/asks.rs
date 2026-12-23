@@ -171,7 +171,7 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
         String::new()
     };
     text.push_str(&format!(
-        "\nAnswer it yourself with workflow.answer (workflow_id {wf_id}, choice one of [{options}], and answers [{{question_id, answer}}] or note with your guidance) whenever the request, the run's documents or your own knowledge settle it; the run goes on at once. When answering any detail the person did not specify, never invent extra blocking or rejection rules that narrow an explicit rule or rejection list in the original request. Only when a decision is genuinely the person's (a product choice only they can make), {in_chat}give them the card with workflow.ask_person (workflow_id {wf_id}). Never tell the person to answer a card for you.",
+        "\nAnswer it yourself with workflow.answer (workflow_id {wf_id}, choice one of [{options}], and assumptions [{{about, chose, keeps_existing, why, ask_id, changes}}] for each choice you make (with an answer or a change, never with approve), with ask_id set to the open question it answers and keeps_existing false when it changes what the system does today, or note with your guidance; answers [{{question_id, answer}}] only for the person's own words, passed on with person_message_id) whenever the request, the run's documents or your own knowledge settle it; the run goes on at once. When answering any detail the person did not specify, never invent extra blocking or rejection rules that narrow an explicit rule or rejection list in the original request. Only when a decision is genuinely the person's (a product choice only they can make), {in_chat}give them the card with workflow.ask_person (workflow_id {wf_id}). Never tell the person to answer a card for you.",
         wf_id = wf.workflow_id,
         options = ask.options.join(", ")
     ));
@@ -948,21 +948,6 @@ pub(crate) fn is_exact_approval(text: &str) -> bool {
     matches_requirements_approve(&normalize_chat_phrase(text))
 }
 
-/// The person's chat message `message_id`, redacted, up to `max` characters: what their own
-/// round keeps (the tool receipt keeps less, [`MAX_TEXT`]).
-pub(crate) fn person_reply_text(tx: &Connection, message_id: &str, max: usize) -> Result<String> {
-    let body: String = tx.query_row(
-        "SELECT body FROM orc_messages WHERE message_id = ?1",
-        [message_id],
-        |r| r.get(0),
-    )?;
-    let body: Value = serde_json::from_str(&body)?;
-    Ok(tamma_core::redact::sanitize_history_text(
-        body["text"].as_str().unwrap_or_default(),
-        max,
-    ))
-}
-
 /// Whether `text` is written in Arabic, by its first letter (a code or a name in Latin letters
 /// later in an Arabic sentence leaves it Arabic, and the other way round): then the words Tamma
 /// adds to it are Arabic too.
@@ -1099,7 +1084,7 @@ pub(crate) fn verify_and_consume_person_reply(
     message_id: &str,
     intent: PersonReplyIntent,
     required_document_sha256: Option<&str>,
-) -> Result<String> {
+) -> Result<PersonReply> {
     let person_text = verify_person_reply(
         tx,
         kind,
@@ -1127,10 +1112,19 @@ pub(crate) fn verify_and_consume_person_reply(
             "person_words": person_text,
         }),
     )?;
-    Ok(tamma_core::redact::sanitize_history_text(
-        &person_text,
-        MAX_TEXT,
-    ))
+    let receipt = tamma_core::redact::sanitize_history_text(&person_text, MAX_TEXT);
+    Ok(PersonReply {
+        words: person_text,
+        receipt,
+    })
+}
+
+/// A person's chat message verified to answer a wait ([`verify_and_consume_person_reply`]).
+pub(crate) struct PersonReply {
+    /// Their exact words, as recorded: compared and kept on this computer.
+    pub words: String,
+    /// The sanitized, clipped copy for the outward tool receipt.
+    pub receipt: String,
 }
 
 /// Every check of [`verify_and_consume_person_reply`], consuming nothing: the person's words

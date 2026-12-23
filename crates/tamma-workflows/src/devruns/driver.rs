@@ -8656,7 +8656,8 @@ impl Workflows {
                     msg_id,
                     intent,
                     None,
-                )?);
+                )?
+                .receipt);
             }
             let count = answers.len() + usize::from(note.is_some());
             let forwarded_answer = note
