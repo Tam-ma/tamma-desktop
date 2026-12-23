@@ -75,8 +75,8 @@ pub fn differences(
                 .copied()
                 .or_else(|| base.get(path).map(Option::as_deref));
             let change = match (expected, blob.as_deref()) {
-                (Some(e), n) if e == n => return None,
-                (None, None) => return None,
+                (Some(Some(e)), Some(n)) if e == n => return None,
+                (None | Some(None), None) => return None,
                 (Some(None) | None, Some(_)) => FileChange::Added,
                 (Some(Some(_)), None) => FileChange::Removed,
                 (Some(Some(_)), Some(_)) => FileChange::Changed,
