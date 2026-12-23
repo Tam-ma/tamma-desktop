@@ -531,6 +531,31 @@ fn an_etag_that_cannot_be_saved_or_dropped_does_not_fail_the_index() {
     );
 }
 
+/// `enabled: false` is the person's switch: a version under it that fails to load leaves the
+/// flow broken and still off, never back on the built-in path. Coding and debug read only
+/// "turned off" to refuse new work (`devrun_start`), as the explicit-off devruns test pins.
+#[test]
+fn a_flow_turned_off_whose_version_fails_to_load_stays_off() {
+    const CODING: &str = tamma_workflows::devruns::coding::LOCAL_WORKFLOW_ID;
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::new();
+    p.add_bytes(CODING, "1.0.0", b"{".to_vec(), json!({"engine": ">=1"}));
+    p.payload["flows"][CODING]["enabled"] = json!(false);
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    assert!(versions(&chosen).is_empty());
+    assert_eq!(
+        chosen.loaded.broken(CODING).unwrap().reason,
+        "this app can run none of its published versions"
+    );
+    assert!(chosen.loaded.is_turned_off(CODING));
+    assert_eq!(
+        chosen.loaded.turned_off,
+        BTreeSet::from([CODING.to_owned()])
+    );
+}
+
 #[test]
 fn a_version_that_is_not_text_gives_way_to_the_next_older_one() {
     let root = tempfile::tempdir().unwrap();

@@ -124,7 +124,9 @@ its place.
 - A run already going finishes, and a debug hand-off inside a coding run already going is
   part of that run.
 - With no entry for these ids, or a broken one, the built-in path runs as before. Only an
-  explicit `false` refuses.
+  explicit `false` refuses. `enabled: false` is the person's switch and wins: an entry that
+  says `false` but whose versions fail to load is listed as broken and stays off, so new work
+  is still refused and never falls back to the built-in path.
 - A run on Tamma AI follows Tamma AI's own index, not this one.
 
 ## Which version runs
