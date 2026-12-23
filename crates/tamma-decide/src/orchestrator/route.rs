@@ -347,7 +347,10 @@ fn runs_unlisted_program(ask: &Ask<'_>) -> bool {
     if unlisted(ask.rules.shape.iter().flat_map(|s| s.parts.iter())) {
         return true;
     }
-    segments(ask.input)
+    // The commands as the engine's parser reads them, so a quoted `(a|b)` or `{print $2}`
+    // is never taken for a command of its own; the text split only where it cannot read them.
+    super::shell::parsed_segments(ask.input, ask.root)
+        .unwrap_or_else(|| segments(ask.input))
         .into_iter()
         .flat_map(|seg| match seg {
             Segment::Runs(commands) => commands,
@@ -357,8 +360,7 @@ fn runs_unlisted_program(ask: &Ask<'_>) -> bool {
         .iter()
         .any(|command| {
             // The command, and its program word alone: a command the engine cannot read on its
-            // own (`frobnicate a >&2 <&0` once the split drops its quotes) still names its
-            // program.
+            // own (`frobnicate a >&2 <&0`) still names its program.
             let program = command.split_whitespace().next().unwrap_or_default();
             [command.as_str(), program].iter().any(|c| {
                 let audit = ask

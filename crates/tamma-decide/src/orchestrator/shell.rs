@@ -112,6 +112,43 @@ pub fn segments(input: &serde_json::Value) -> BTreeSet<Segment> {
         .collect()
 }
 
+/// The commands a shell call runs as the engine's own parser reads them
+/// ([`crate::matrix::shell_parts`]: quotes kept whole, so `grep -E "(a|b)"` and
+/// `awk '{print $2}'` are one command each; wrappers like `bash -c '…'` opened, branches
+/// unrolled), each with its wrappers peeled as [`segments`] peels them. `None` when the call
+/// has no command or the parser cannot read it part by part: the caller falls back to
+/// [`segments`]' split, which reads more commands than run, never fewer.
+pub fn parsed_segments(
+    input: &serde_json::Value,
+    cwd: Option<&std::path::Path>,
+) -> Option<BTreeSet<Segment>> {
+    let command = input.get("command")?.as_str()?;
+    let parts = crate::matrix::shell_parts(command, cwd, &crate::matrix::InheritedEnv::unknown())?;
+    Some(
+        parts
+            .iter()
+            .filter(|p| !p.argv.is_empty())
+            .map(|p| {
+                // Quoted again where the shell would read a word as more than itself, so the
+                // command decided is the one the parser read.
+                let words = p.argv.iter().map(|w| quoted(w)).collect::<Vec<_>>();
+                peel(&words.iter().map(String::as_str).collect::<Vec<_>>())
+            })
+            .collect(),
+    )
+}
+
+/// `word` as one shell word: as it is when every character is plain, otherwise in single
+/// quotes (a `'` in it written `'\''`).
+fn quoted(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_./=:,@%+-".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
 /// Whether `command`, one of [`segments`]' commands, is a piece the split makes of the shell's
 /// own grammar rather than a command: a bare `fi`, `done` or `esac` (anything after one, such
 /// as a redirection, is not passed over), or a `for`, `select` or `case` header with no `do`
@@ -411,6 +448,47 @@ mod tests {
             Segment::Runs(runs) => runs,
             Segment::Hidden => panic!("{command}: hidden"),
         }
+    }
+
+    /// The parser's commands keep quoted text whole: no operator inside quotes starts one,
+    /// and each word is quoted again as written. Wrappers still come off.
+    #[test]
+    fn parsed_segments_keep_quoted_text_whole() {
+        let segs = |command: &str| {
+            parsed_segments(&bash(command), None)
+                .unwrap_or_else(|| panic!("{command}: not parsed"))
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            segs(r#"grep -E "(pass|fail)" out.txt"#),
+            [Segment::Runs(vec![
+                "grep -E '(pass|fail)' out.txt".to_owned()
+            ])]
+        );
+        assert_eq!(
+            segs("awk '{print $2}' out.txt"),
+            [Segment::Runs(vec!["awk '{print $2}' out.txt".to_owned()])]
+        );
+        // Two commands; the wrapper comes off the second.
+        let two = segs("ls; nohup frobnicate a");
+        assert_eq!(two.len(), 2, "{two:?}");
+        assert!(
+            two.contains(&Segment::Runs(vec!["ls".to_owned()])),
+            "{two:?}"
+        );
+        assert!(
+            two.iter().any(|s| matches!(s, Segment::Runs(r) if r.last().map(String::as_str) == Some("frobnicate a"))),
+            "{two:?}"
+        );
+        assert_eq!(quoted("it's"), r#"'it'\''s'"#);
+        assert_eq!(quoted(""), "''");
+        assert_eq!(quoted("src/a.txt"), "src/a.txt");
+        // No command to read.
+        assert_eq!(
+            parsed_segments(&serde_json::json!({"file_path": "a"}), None),
+            None
+        );
     }
 
     /// Each wrapper comes off, with its flags in every form, and the command it runs is read.

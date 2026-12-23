@@ -180,6 +180,54 @@ fn the_persons_answer_covers_the_same_command_only() {
     assert!(turn.lock().pending.is_empty());
 }
 
+/// An unlisted program's remembered answer pins every word and value in order: commands that
+/// share a shape and their words get keys of their own. A pipe, joined command, redirect or
+/// substitution brings in what the program acts on from outside its words, and is never
+/// remembered.
+#[test]
+fn an_unlisted_programs_key_pins_every_value_and_refuses_compound_calls() {
+    let run = Run::new();
+    let policy = crate::approvals::ReadPolicy {
+        dial: 75,
+        worktree_edits: true,
+        sandbox_verified: true,
+        scratch_dir: Some(run.scratch.path().to_path_buf()),
+        workflow_step: true,
+        ..Default::default()
+    };
+    let key_of = |command: &str| {
+        let req = bash("k", command);
+        let classified = policy.classify("proj", "wf-key", Some(run.root.path()), &req);
+        policy.memory_key(Some(run.root.path()), &req, &classified.request)
+    };
+    for (a, b) in [
+        (
+            "acme-cloud sync --from staging --to prod",
+            "acme-cloud sync --to prod --from staging",
+        ),
+        ("acme-cloud rollback -1", "acme-cloud rollback -9"),
+        (
+            "acme-cloud deploy --env=staging",
+            "acme-cloud deploy --env=prod",
+        ),
+    ] {
+        let (ka, kb) = (key_of(a), key_of(b));
+        assert!(ka.is_ok() && kb.is_ok(), "{a} / {b}: not rememberable");
+        assert_ne!(ka.unwrap().key, kb.unwrap().key, "{a} / {b}");
+    }
+    for command in [
+        "echo staging | acme-cloud apply -",
+        "echo prod | acme-cloud apply -",
+        "acme-cloud apply < a.sql",
+        "acme-cloud apply < b.sql",
+        "acme-cloud apply > out.txt",
+        "acme-cloud apply $(cat env.txt)",
+        "acme-cloud status && ls",
+    ] {
+        assert!(key_of(command).is_err(), "{command} was rememberable");
+    }
+}
+
 /// Everyday build, run and test commands the command map lists. Each runs at the default dial
 /// with no question and no model call, in a step with edit tools and in one without, as
 /// written, behind a package manager's launcher that runs the project's own binary, or with

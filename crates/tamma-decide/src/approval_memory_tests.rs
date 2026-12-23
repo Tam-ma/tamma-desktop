@@ -638,20 +638,37 @@ fn the_action_level_and_each_part_level_are_in_the_key() {
 /// words keep theirs, and the shape shown holds no value.
 #[test]
 fn an_unlisted_programs_answer_is_kept_for_its_words_only() {
-    let unlisted = |words: &[&str], options: &[&str]| {
-        let mut p = part("acme-cloud", None, options, &[], "shell.run");
-        p.reason = crate::matrix::ACTION_MISSING.into();
-        p.arg_kinds = options
+    // One part per command, as the engine writes it: its text as written, its words split.
+    let part_of = |text: &str| {
+        let words: Vec<&str> = text.split_whitespace().skip(1).collect();
+        let options: Vec<&str> = words
             .iter()
-            .map(|_| "option")
-            .chain(words.iter().map(|_| "positional"))
+            .copied()
+            .filter(|w| w.starts_with('-'))
+            .collect();
+        let mut p = part("acme-cloud", None, &options, &[], "shell.run");
+        p.reason = crate::matrix::ACTION_MISSING.into();
+        p.arg_kinds = words
+            .iter()
+            .map(|w| {
+                if w.starts_with('-') {
+                    "option"
+                } else {
+                    "positional"
+                }
+            })
             .map(str::to_owned)
             .collect();
-        p.positionals = words.iter().map(|w| (*w).to_owned()).collect();
-        let mut req = request(
-            ActionEntry::known("shell.run", "Run a command", 85),
-            vec![p],
-        );
+        p.positionals = words
+            .iter()
+            .filter(|w| !w.starts_with('-'))
+            .map(|w| (*w).to_owned())
+            .collect();
+        p.text = Some(text.to_owned());
+        p
+    };
+    let held = |parts: Vec<PartDecision>| {
+        let mut req = request(ActionEntry::known("shell.run", "Run a command", 85), parts);
         req.action.primary = req
             .action
             .primary
@@ -659,15 +676,67 @@ fn an_unlisted_programs_answer_is_kept_for_its_words_only() {
             .with_force_human(true, Some(DecisionReason::new(ReasonCode::ActionMissing)));
         req
     };
-    let status = unlisted(&["status"], &[]);
+    let unlisted = |text: &str| held(vec![part_of(text)]);
+    let status = unlisted("acme-cloud status");
     assert_eq!(rules_reason(&status), ReasonCode::ActionMissing);
     let key = ok(&status);
-    assert_eq!(key, ok(&unlisted(&["status"], &[])));
-    assert_ne!(key.key, ok(&unlisted(&["push"], &[])).key);
-    assert_ne!(key.key, ok(&unlisted(&["status"], &["--all"])).key);
+    assert_eq!(key, ok(&unlisted("acme-cloud status")));
+    assert_ne!(key.key, ok(&unlisted("acme-cloud push")).key);
+    assert_ne!(key.key, ok(&unlisted("acme-cloud status --all")).key);
     assert_eq!(key.shape, "acme-cloud <1 arg>");
+    // Every word and value, in order: pairs that share a shape and the same words.
+    for (a, b) in [
+        (
+            "acme-cloud sync --from staging --to prod",
+            "acme-cloud sync --from prod --to staging",
+        ),
+        (
+            "acme-cloud sync --from staging --to prod",
+            "acme-cloud sync --to prod --from staging",
+        ),
+        ("acme-cloud rollback -1", "acme-cloud rollback -9"),
+        (
+            "acme-cloud deploy --env=staging",
+            "acme-cloud deploy --env=prod",
+        ),
+        ("acme-cloud scale web 2", "acme-cloud scale web 20"),
+    ] {
+        assert_ne!(ok(&unlisted(a)).key, ok(&unlisted(b)).key, "{a} / {b}");
+    }
+    // The folder it runs in is its own key.
+    let req = unlisted("acme-cloud status");
+    let top = shape_key(&req, CwdClass::Run, "").unwrap();
+    let sub = shape_key(&req, CwdClass::Run, "services/api").unwrap();
+    assert_ne!(top.key, sub.key);
+    // A pipe, a joined command, a redirect or a substitution is never remembered: what it
+    // acts on comes from outside its words (`echo staging | …` and `echo prod | …`, `< a.sql`
+    // and `< b.sql`).
+    let mut echo = part("echo", None, &[], &["positional"], "fs.read");
+    echo.text = Some("echo prod".into());
+    let piped = held(vec![echo, part_of("acme-cloud apply -")]);
+    assert_eq!(refused_because(&piped), NotRememberable::UnlistedCompound);
+    for text in [
+        "acme-cloud apply < a.sql",
+        "acme-cloud apply < b.sql",
+        "acme-cloud apply > out.txt",
+        "acme-cloud apply 2>&1",
+        "acme-cloud apply `cat env`",
+        "acme-cloud apply (x)",
+        "acme-cloud apply a; ls",
+        "acme-cloud apply a\nls",
+    ] {
+        assert_eq!(
+            refused_because(&unlisted(text)),
+            NotRememberable::UnlistedCompound,
+            "{text}"
+        );
+    }
+    // No text to pin: never remembered.
+    let mut blank = unlisted("acme-cloud status");
+    blank.action.parts[0].text = None;
+    assert_eq!(refused_because(&blank), NotRememberable::UnlistedCompound);
     // Held for an unlisted program, with no part that names one: nothing to pin.
-    let mut bare = unlisted(&["status"], &[]);
+    let mut bare = unlisted("acme-cloud status");
     bare.action.parts[0].reason = "rule".into();
     assert_eq!(refused_because(&bare), NotRememberable::ActionMissing);
 }

@@ -935,6 +935,55 @@ fn only_a_shell_command_the_engine_could_not_read_reaches_the_judge() {
     }
 }
 
+/// Quoted text is never a command of its own: `grep -E "(pass|fail)"` and `awk '{print $2}'`
+/// hold no unlisted program, so a call with them and an unread part goes to the judge, as
+/// the same call without them does. Only a real unlisted command sends it to the person.
+#[test]
+fn quoted_operators_are_not_unlisted_programs() {
+    let f = Fixture::new();
+    let route = |command: &str| {
+        let req = bash(command);
+        let audit = rules(&f.policy, f.root.path(), &req);
+        let ask = Ask::from_rules(
+            &f.policy,
+            Some(f.root.path()),
+            &req,
+            &audit,
+            AskedBy::default(),
+        );
+        crate::orchestrator_route::route(&ask)
+    };
+    for command in [
+        format!(r#"grep -E "(pass|fail)" src/a.txt; {UNREAD}"#),
+        format!("awk '{{print $2}}' src/a.txt; {UNREAD}"),
+        format!(r#"grep -c "a;b|c&d" src/a.txt; {UNREAD}"#),
+    ] {
+        let routing = route(&command);
+        assert_eq!(
+            (routing.to, routing.rule),
+            (
+                tamma_decide::decision::RouteTo::Judge,
+                tamma_decide::decision::RouteRule::Unclear
+            ),
+            "{command}"
+        );
+    }
+    for command in [
+        format!(r#"grep -E "(pass|fail)" src/a.txt; frobnicate --all; {UNREAD}"#),
+        format!("awk '{{print $2}}' src/a.txt | frobnicate; {UNREAD}"),
+    ] {
+        let routing = route(&command);
+        assert_eq!(
+            (routing.to, routing.rule),
+            (
+                tamma_decide::decision::RouteTo::Person,
+                tamma_decide::decision::RouteRule::AlwaysAsk
+            ),
+            "{command}"
+        );
+    }
+}
+
 /// A call whose words the engine cannot place is never shown to the model: it could not map
 /// a value it cannot see, so the person answers at once.
 #[test]

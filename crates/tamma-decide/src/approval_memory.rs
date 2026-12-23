@@ -111,6 +111,10 @@ pub enum NotRememberable {
     /// to its stdin (`… | python3 -`): the code is a value the shape can't see, so
     /// `python3 -c 'print(1)'` must not answer any other program.
     InlineCode,
+    /// A program the command map does not list, in a call that pipes, joins, redirects or
+    /// substitutes (`echo prod | acme-cloud apply -`, `acme-cloud apply < b.sql`, `$(…)`):
+    /// what it acts on comes from outside its own words, so the words cannot stand for it.
+    UnlistedCompound,
 }
 
 impl NotRememberable {
@@ -129,6 +133,7 @@ impl NotRememberable {
             Self::Unmapped => "unmapped",
             Self::WideArgument => "wide_argument",
             Self::InlineCode => "inline_code",
+            Self::UnlistedCompound => "unlisted_compound",
         }
     }
 }
@@ -331,20 +336,12 @@ pub fn shape_key(
         "part_levels": levels,
     });
     // A program the command map does not list has no form to say which of its words matter:
-    // `acme-cloud status` and `acme-cloud push` share a shape. Its words are pinned as written
-    // (the shape already orders them and names its options), so a yes to one command never
-    // answers another of the same program. Only the digest holds them; the shape shown stays
-    // value-free. Keys with no such part are as before.
-    let unlisted = req
-        .action
-        .parts
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.reason == crate::matrix::ACTION_MISSING)
-        .map(|(i, p)| serde_json::json!([i, p.positionals]))
-        .collect::<Vec<_>>();
-    if !unlisted.is_empty() {
-        canonical["unlisted_words"] = serde_json::Value::Array(unlisted);
+    // `acme-cloud status` and `acme-cloud push` share a shape, and so do `rollback -1` and
+    // `rollback -9`. The person answered the command as written, in its folder (already in the
+    // key), so the key pins its whole text: every word and value, in order. Only the digest
+    // holds it; the shape shown stays value-free. Keys with no such part are as before.
+    if let Some(text) = unlisted_text(&req.action.parts)? {
+        canonical["unlisted_text"] = serde_json::Value::String(text.to_owned());
     }
     let digest = Sha256::digest(canonical.to_string().as_bytes());
     Ok(ShapeKey {
@@ -353,6 +350,31 @@ pub fn shape_key(
         action_id: primary.action_id.clone(),
     })
 }
+
+/// The text of a call that runs a program the command map does not list: `Ok(None)` when it
+/// runs none. Such a call is remembered only as one plain command: a pipe or joined command,
+/// a redirect or a substitution brings in what it acts on from outside its own words, so it is
+/// never remembered ([`NotRememberable::UnlistedCompound`]). Quoted operators count too: the
+/// check reads the text, never the shell's quoting.
+fn unlisted_text(parts: &[crate::matrix::PartDecision]) -> Result<Option<&str>, NotRememberable> {
+    if !parts
+        .iter()
+        .any(|p| p.reason == crate::matrix::ACTION_MISSING)
+    {
+        return Ok(None);
+    }
+    let [part] = parts else {
+        return Err(NotRememberable::UnlistedCompound);
+    };
+    match part.text.as_deref() {
+        Some(text) if !text.contains(UNLISTED_COMPOUND_CHARS) => Ok(Some(text)),
+        _ => Err(NotRememberable::UnlistedCompound),
+    }
+}
+
+/// What makes a plain command more than its words: operators, redirects, substitutions,
+/// grouping, backquotes and line breaks.
+const UNLISTED_COMPOUND_CHARS: &[char] = &['|', '&', ';', '<', '>', '(', ')', '$', '`', '\n', '\r'];
 
 fn describe(req: &DecisionRequest, cwd: CwdClass, folder: &str, read_only_turn: bool) -> String {
     let mut out = if req.action.parts.is_empty() {
