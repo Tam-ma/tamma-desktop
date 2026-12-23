@@ -1989,7 +1989,7 @@ async fn open_brain(
         Ok(Ok(svc)) => {
             // The sign-in service's refresh token lives in the OS keychain; a hermetic daemon
             // keeps it in memory.
-            svc.set_issuer_vault(issuer_vault(&config));
+            svc.set_issuer_vault(issuer_vault(config));
             let workflows = state
                 .workflows
                 .as_ref()
