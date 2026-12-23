@@ -1187,9 +1187,24 @@ fn not_fetched() -> Loaded {
 
 /// A start of the sample flow on `trigger` by `principal`, kept while the flows download.
 fn kept_start(wf: &tamma_workflows::Workflows, trigger: &str, principal: &str) -> String {
-    let ask = json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": trigger});
+    kept_start_in(wf, "proj", trigger, principal)
+}
+
+/// [`kept_start`] for `project`. A start of a project whose run of the flow is still going
+/// joins that run and is not kept.
+fn kept_start_in(
+    wf: &tamma_workflows::Workflows,
+    project: &str,
+    trigger: &str,
+    principal: &str,
+) -> String {
+    let ask = json!({"flow_id": SAMPLE, "project_id": project, "trigger": trigger});
     let answer = wf.shared_flow_start(ask, principal).unwrap();
-    assert_eq!(answer["held"], true, "{answer}");
+    assert_eq!(
+        answer["held"], true,
+        "joined: {}, reason: {}",
+        answer["joined"], answer["reason"]
+    );
     answer["held_id"].as_str().unwrap().to_owned()
 }
 
@@ -1292,20 +1307,21 @@ fn a_kept_start_ages_out_only_when_its_flow_says_how_long_it_may_wait() {
     assert_eq!(held_lines(&h), Vec::<String>::new());
     assert_eq!(sample_runs_and_kept(&h), (1, 0));
 
-    // The flow says 60 s: one kept 61 s ends, one kept 59 s runs.
+    // The flow says 60 s: one kept 61 s ends, one kept 59 s runs. Another project: the run made
+    // above may still be going, and a start of its project would join it.
     let mut doc = sample_value();
     doc["requires"]["engine"] = json!(">=3");
     doc["triggers"]["person-request"]["held_start_max_age_secs"] = json!(60);
     let sixty = load(&[(SAMPLE, &doc.to_string())]);
     assert!(sixty.broken.is_empty(), "{:?}", sixty.broken);
     wf.set_shared_flows(not_fetched());
-    kept_start(&wf, "person-request", "local:test");
+    kept_start_in(&wf, "other", "person-request", "local:test");
     h.clock.advance(2_000);
-    kept_start(&wf, "person-request", "local:test");
+    kept_start_in(&wf, "other", "person-request", "local:test");
     h.clock.advance(59_000);
     wf.set_shared_flows(sixty);
     assert_eq!(held_lines(&h), [HeldStartEnd::Expired.kind()]);
-    assert_eq!(sample_runs_and_kept(&h).1, 0);
+    assert_eq!(sample_runs_and_kept(&h), (2, 0));
 }
 
 /// Review of #1124 (M3, M5): the code floors on kept starts. A project keeps at most
