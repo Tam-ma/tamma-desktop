@@ -1,0 +1,27 @@
+---
+schema: 1
+kind: pr
+pr: 1112
+title: Red-edit card choices come from one list; refused reasons reach green and the person
+date: 2026-12-23
+session: 50e26aec-1b13-4ce0-a50c-f21fde7eef52
+agent: claude-code
+---
+
+## What happened
+In a 0.1.71 benchmark run (roombook move), green changed two existing tracked assertions and cited AC-5. Tamma's tracked-test guard refused the reason twice, and the run then waited at `red_tests_edited`. The card offered restore or stop. The chat note was a fixed string that still offered to have the change reviewed. `red_review` ran 3m23s after the first restore.
+
+The guard's refusal came from `reason_clause_for_target`. When more than one existing test changed, it kept only the sentences that named the test. The reason cited AC-5 in one sentence and named both tests in the next, so neither test's clause held a requirement ID. Three of the four reasons were refused that way. The accepted one happened to put AC-5 and the test names in the same sentence.
+
+Now:
+- A sentence that names no changed test counts for the whole change.
+- The note and the card question are built from the wait's final options, and give the refusal's first line (names only).
+- The refusal becomes green's next revision note, not "edited without a stated reason".
+
+## What we learned
+The sentence rule was only about wording. A reason that cited AC-5 and named a test in the same sentence passed, and the same facts split across two sentences failed. The safety floor is the per-test relevance check, the weakening checks, the base-fail run and `red_review`, and all of them still run. The refusal did reach green through "Notes from the previous step", but after the agent's own notes. The revision note said the opposite ("edited without a stated reason"), so green kept giving the same kind of reason.
+
+Refusal messages now carry the plain reason on line 1, and the instructions or quoted lines for the agent on the lines after it. Only line 1 goes to the person.
+
+## Keep doing
+Build any choice text a person reads from the same options list the card renders, after every filter has run.
