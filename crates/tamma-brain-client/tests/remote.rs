@@ -2750,9 +2750,9 @@ async fn pending_human_attaches_untruncated_local_plan_and_never_sends_it_to_bra
     );
 }
 
-/// A child flow that names its caller's stages (`SubWorkflowSpawn.reads_stages`).
-fn install_reading_child(mock: &MockBrain, workflow: &str) {
-    let step = |seq: u32, stage: &str| {
+/// A made-up researcher step `stage` with one read-only provider turn.
+fn made_up_step(seq: u32, stage: &str) -> tamma_brain_client::protocol::StepDirective {
+    {
         let mut d: tamma_brain_client::protocol::StepDirective = serde_json::from_value(json!({
             "step_id": format!("{stage}-{seq}"), "step_seq": seq, "stage_id": stage,
             "pack_version": "made-up@1.0.0", "workflow_version": "1", "role": "researcher",
@@ -2770,7 +2770,12 @@ fn install_reading_child(mock: &MockBrain, workflow: &str) {
             skill: None,
         }];
         d
-    };
+    }
+}
+
+/// A child flow that names its caller's stages (`SubWorkflowSpawn.reads_stages`).
+fn install_reading_child(mock: &MockBrain, workflow: &str) {
+    let step = made_up_step;
     mock.set_playbook_directives(workflow, vec![step(1, "gather"), step(2, "understand")]);
     mock.set_flow_child(
         workflow,
@@ -2907,5 +2912,172 @@ async fn the_driver_links_a_child_before_it_runs_and_keeps_its_result_under_the_
     assert_eq!(
         *exec.inner.calls.lock().unwrap(),
         ["provider_turn", "provider_turn"]
+    );
+}
+
+/// The caller `made-up-parent` lists in `gather`, then its `parts` stage starts one child of
+/// `made-up-part` per entry, in `mode`.
+fn install_for_each_children(mock: &MockBrain, mode: tamma_brain_client::protocol::ForEachMode) {
+    let child = tamma_brain_client::mock::MockChildFlow {
+        workflow_id: "made-up-part".into(),
+        inputs: None,
+        reads_stages: Vec::new(),
+        escalates: false,
+        steps: vec![made_up_step(1, "look")],
+    };
+    mock.set_playbook_directives(
+        "made-up-parent",
+        vec![made_up_step(1, "gather"), made_up_step(2, "parts")],
+    );
+    mock.set_flow_children(
+        "made-up-parent",
+        "parts",
+        tamma_brain_client::mock::MockSubFlowStage {
+            children: vec![child.clone(), child],
+            continue_on_error: false,
+            for_each: Some(tamma_brain_client::protocol::ForEachSpec {
+                from_stage: "gather".into(),
+                max: 10,
+                mode,
+                on_error: tamma_brain_client::protocol::ForEachOnError::Stop,
+            }),
+        },
+    );
+}
+
+/// Hands the driver a target list per read (the last one again once used up), and records the
+/// entries children are linked with and the children it was asked to drive itself.
+#[derive(Default)]
+struct ForEachChildren {
+    inner: Recorder,
+    takes: bool,
+    lists: Mutex<std::collections::VecDeque<Vec<String>>>,
+    items: Mutex<Vec<String>>,
+    driven: Mutex<Vec<String>>,
+}
+
+impl ExactCallExecutor for ForEachChildren {
+    fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+        self.inner.execute(ctx, call)
+    }
+
+    fn for_each_targets(
+        &self,
+        _run_id: &str,
+        _from_stage: &str,
+    ) -> tamma_brain_client::ForEachTargetSource {
+        let mut lists = self.lists.lock().unwrap();
+        let list = if lists.len() > 1 {
+            lists.pop_front().unwrap()
+        } else {
+            lists.front().cloned().unwrap_or_default()
+        };
+        tamma_brain_client::ForEachTargetSource::Targets(list)
+    }
+
+    fn link_child_reads(
+        &self,
+        _parent_run_id: &str,
+        _child_run_id: &str,
+        _stages: &[String],
+        item: Option<&tamma_brain_client::ChildItem>,
+    ) -> tamma_brain_client::BrainResult<()> {
+        self.items
+            .lock()
+            .unwrap()
+            .extend(item.map(|i| i.text.clone()));
+        Ok(())
+    }
+
+    fn takes_child(&self, _workflow_id: &str) -> bool {
+        self.takes
+    }
+
+    fn run_child(
+        &self,
+        _parent_run_id: &str,
+        child: tamma_brain_client::protocol::SubWorkflowSpawn,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> tamma_brain_client::BrainResult<tamma_brain_client::ChildRun> {
+        self.driven.lock().unwrap().push(child.child_run_id);
+        Err(BrainClientError::Local("made-up child driver".into()))
+    }
+}
+
+fn targets(entries: &[&str]) -> std::collections::VecDeque<Vec<String>> {
+    [entries.iter().map(|e| (*e).to_owned()).collect()].into()
+}
+
+#[tokio::test]
+async fn a_child_this_computer_drives_itself_is_never_started_for_a_target() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    install_for_each_children(&mock, tamma_brain_client::protocol::ForEachMode::Parallel);
+    let dir = tempfile::tempdir().unwrap();
+    let exec = Arc::new(ForEachChildren {
+        takes: true,
+        lists: Mutex::new(targets(&["alpha", "beta"])),
+        ..Default::default()
+    });
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    svc.set_executor(exec.clone());
+
+    let v = svc
+        .run_start(start_params("made-up-parent", true))
+        .await
+        .unwrap();
+    assert_ne!(v["status"], "completed", "{v}");
+    assert!(
+        exec.driven.lock().unwrap().is_empty(),
+        "the executor never drove a child that has a target"
+    );
+    let runs = svc.run_list(RunListParams::default()).unwrap();
+    let children: Vec<&serde_json::Value> = runs["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["depth"] == 1)
+        .collect();
+    assert_eq!(
+        children.len(),
+        1,
+        "it stopped at the first child: {children:?}"
+    );
+    assert_eq!(children[0]["status"], "failed", "{}", children[0]);
+    assert_eq!(
+        children[0]["last_error_code"], "BRAIN.PROTOCOL",
+        "{}",
+        children[0]
+    );
+}
+
+#[tokio::test]
+async fn a_target_list_that_changes_between_answers_stops_the_stage() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    install_for_each_children(&mock, tamma_brain_client::protocol::ForEachMode::Sequential);
+    let dir = tempfile::tempdir().unwrap();
+    // The first answer reads `alpha, beta`; by the second the list says `alpha, gamma`.
+    let lists = [
+        vec!["alpha".to_owned(), "beta".to_owned()],
+        vec!["alpha".to_owned(), "gamma".to_owned()],
+    ];
+    let exec = Arc::new(ForEachChildren {
+        lists: Mutex::new(lists.into()),
+        ..Default::default()
+    });
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    svc.set_executor(exec.clone());
+
+    let v = svc
+        .run_start(start_params("made-up-parent", true))
+        .await
+        .unwrap();
+    assert_ne!(v["status"], "completed", "{v}");
+    assert_eq!(v["last_error_code"], "for_each.target_missing", "{v}");
+    assert_eq!(
+        *exec.items.lock().unwrap(),
+        ["alpha"],
+        "only the first answer's child started; none for `gamma`"
     );
 }

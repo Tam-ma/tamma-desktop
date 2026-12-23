@@ -317,6 +317,22 @@ async fn a_child_without_a_named_callers_output_never_changes_anything() {
     );
 }
 
+/// Stops the daemon once `started` says a turn runs, and lets that turn end (`release`) only
+/// after the stop has begun, so the run always sees the stop and never goes on past the turn.
+async fn stop_during_turn(
+    w: &World,
+    started: tokio::sync::oneshot::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+) {
+    started.await.unwrap();
+    let shutdown = w.svc.shutdown(std::time::Duration::from_secs(20));
+    let mut shutdown = std::pin::pin!(shutdown);
+    // Its first poll stops every run; it then waits for them to end.
+    let _ = tokio::time::timeout(std::time::Duration::ZERO, &mut shutdown).await;
+    release.send(()).unwrap();
+    shutdown.await;
+}
+
 /// A stop while a child runs. Today the work engine then starts a fresh continuation run on
 /// the same local work run: this client does not resume a run stopped in a child (#1094
 /// resumes only runs it finds at a step of their own). This test starts that next run by hand
@@ -333,6 +349,7 @@ async fn after_a_restart_while_a_child_runs_results_still_pass_both_ways() {
     // Run 1: `gather`, then the daemon stops while the child's first turn runs.
     script_turns(&w, &briefs, &round, 1);
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     {
         let (briefs, round) = (briefs.clone(), round.clone());
         w.account.next_turn_from(move |req| {
@@ -343,15 +360,12 @@ async fn after_a_restart_while_a_child_runs_results_still_pass_both_ways() {
                 .push((stage.clone(), req.input.clone()));
             let _ = started_tx.send(());
             // The turn is still running when the daemon stops.
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            let _ = release_rx.recv();
             reply(out(&stage, round.load(Ordering::SeqCst)))
         });
     }
     let exec = w.plain_executor(row.clone());
-    let (first, ()) = tokio::join!(run(&w, exec), async {
-        started_rx.await.unwrap();
-        w.svc.shutdown(std::time::Duration::from_secs(20)).await;
-    });
+    let (first, ()) = tokio::join!(run(&w, exec), stop_during_turn(&w, started_rx, release_tx));
     assert_ne!(first["status"], "completed", "{first}");
     assert_eq!(
         briefs
@@ -485,15 +499,16 @@ async fn a_later_parent_step_stopped_by_a_restart_reads_the_children_under_the_s
     script_turns(&w, &briefs, &round, 4);
     // The daemon stops while the parent's `write` runs, after both children ended.
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     w.account.next_turn_from(move |_| {
         let _ = started_tx.send(());
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        let _ = release_rx.recv();
         reply("cut off".into())
     });
-    let (first, ()) = tokio::join!(run(&w, w.plain_executor(row.clone())), async {
-        started_rx.await.unwrap();
-        w.svc.shutdown(std::time::Duration::from_secs(20)).await;
-    });
+    let (first, ()) = tokio::join!(
+        run(&w, w.plain_executor(row.clone())),
+        stop_during_turn(&w, started_rx, release_tx)
+    );
     assert_ne!(first["status"], "completed", "{first}");
     let parent = first["run_id"]
         .as_str()
@@ -558,6 +573,8 @@ fn an_executor_without_a_store_never_hands_a_child_its_callers_stages() {
     let err = exec
         .link_child_reads("p", "c", &[], Some(&item))
         .unwrap_err();
+    assert_eq!(err.stable_code(), "BRAIN.LOCAL_STATE");
+    let err = exec.unlink_child("c").unwrap_err();
     assert_eq!(err.stable_code(), "BRAIN.LOCAL_STATE");
     // Nothing to keep the result in: a later step that names the stage finds it missing.
     exec.keep_child_result("p", "understand", 2, &[], None)
@@ -725,11 +742,34 @@ async fn each_for_each_child_gets_its_entry_fenced_in_every_model_step() {
         assert!(!wire.contains(text), "{text} left this computer");
     }
 
-    // After a restart, a new executor still gives a child's step its entry: it is kept with
-    // the child's run on this computer.
+    // Each child's entry is dropped once its stage is done with it, so a work run that starts
+    // children all its life never fills the table.
     let parent = result["run_id"].as_str().expect("the parent's run id");
     let children = w.mock.child_runs(parent);
     assert_eq!(children.len(), 4, "{children:?}");
+    for child in &children {
+        assert_eq!(
+            w.wf.cloud_child_item(&row.workflow_id, child).unwrap(),
+            None
+        );
+    }
+
+    // A child still running at a restart keeps its entry: after it, a new executor still
+    // gives the child's step its entry, kept with the child's run on this computer.
+    let running = "run-made-up-running-child";
+    w.plain_executor(row.clone())
+        .link_child_reads(
+            parent,
+            running,
+            &[],
+            Some(&tamma_brain_client::ChildItem {
+                index: 1,
+                total: 2,
+                id: "target-1".into(),
+                text: ENTRIES[1].into(),
+            }),
+        )
+        .unwrap();
     w.restart_brain().await;
     let exec = w.plain_executor(row);
     let seen: Briefs = Arc::default();
@@ -739,7 +779,7 @@ async fn each_for_each_child_gets_its_entry_fenced_in_every_model_step() {
     let outcome = tokio::task::block_in_place(|| {
         exec.execute(
             &tamma_brain_client::driver::StepContext {
-                run_id: &children[1],
+                run_id: running,
                 depth: 1,
                 directive: &step,
                 cancel: &cancel,
@@ -825,6 +865,63 @@ async fn a_for_each_work_steps_target_stays_inside_its_fence() {
         outcome.note
     );
     assert_target(brief(&briefs.lock().unwrap(), "part1"), 1);
+}
+
+/// A `for_each` child whose own step is a `for_each` work step gets both: the caller's entry
+/// it runs for, then the step's own target, each fenced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_for_each_childs_own_for_each_step_gets_both_targets() {
+    let w = world().await;
+    enable_researcher_and_devops_roles(&w.hub);
+    let exec = w.plain_executor(w.work());
+    exec.link_child_reads(
+        "run-made-up-parent",
+        "run-made-up-child",
+        &[],
+        Some(&tamma_brain_client::ChildItem {
+            index: 0,
+            total: 2,
+            id: "target-0".into(),
+            text: ENTRIES[0].into(),
+        }),
+    )
+    .unwrap();
+    let briefs: Briefs = Arc::default();
+    script_answers(&w, &briefs, &["done"]);
+    let step = directive_for(1, "part1", Role::Researcher, &["read"], &[]);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let outcome = tokio::task::block_in_place(|| {
+        exec.execute_for_target(
+            &tamma_brain_client::driver::StepContext {
+                run_id: "run-made-up-child",
+                depth: 1,
+                directive: &step,
+                cancel: &cancel,
+            },
+            &step.exact_calls[0],
+            &tamma_brain_client::ForEachTarget {
+                id: "target-1",
+                index: 1,
+                total: 2,
+                value: ENTRIES[1],
+                prior_outcomes: &[],
+            },
+        )
+    });
+    assert_eq!(
+        outcome.status,
+        tamma_brain_client::driver::CallStatus::Succeeded,
+        "{:?}",
+        outcome.note
+    );
+    let briefs = briefs.lock().unwrap().clone();
+    let part1 = brief(&briefs, "part1");
+    assert_target(part1, 0);
+    assert_target(part1, 1);
+    assert!(
+        part1.find(&target_of(0)) < part1.find(&target_of(1)),
+        "the caller's entry comes first:\n{part1}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

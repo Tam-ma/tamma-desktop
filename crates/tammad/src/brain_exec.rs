@@ -2171,6 +2171,16 @@ impl DaemonExecutor {
         })
     }
 
+    /// The store a child flow's links are kept in: none, and a child is never linked.
+    fn child_store(&self) -> tamma_brain_client::BrainResult<(Arc<Workflows>, &WorkflowRow)> {
+        match (self.workflows.upgrade(), self.workflow.as_ref()) {
+            (Some(w), Some(wf)) => Ok((w, wf)),
+            _ => Err(tamma_brain_client::BrainClientError::Local(
+                "cannot hand the calling flow's stage outputs or target to a child without an attached workflow store".into(),
+            )),
+        }
+    }
+
     /// The target list entry the run `run_id` is for, when it is a `for_each` child. `Err`
     /// when the store cannot be read: the step does not run without the target it may be for.
     fn child_item(
@@ -2504,11 +2514,7 @@ impl ExactCallExecutor for DaemonExecutor {
         stages: &[String],
         item: Option<&tamma_brain_client::ChildItem>,
     ) -> tamma_brain_client::BrainResult<()> {
-        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
-            return Err(tamma_brain_client::BrainClientError::Local(
-                "cannot hand the calling flow's stage outputs or target to a child without an attached workflow store".into(),
-            ));
-        };
+        let (w, wf) = self.child_store()?;
         let item = item.map(|i| tamma_workflows::cloud_inputs::ChildItem {
             index: i.index,
             total: i.total,
@@ -2516,6 +2522,12 @@ impl ExactCallExecutor for DaemonExecutor {
             text: i.text.clone(),
         });
         w.link_cloud_child(wf, parent_run_id, child_run_id, stages, item)
+            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
+    }
+
+    fn unlink_child(&self, child_run_id: &str) -> tamma_brain_client::BrainResult<()> {
+        let (w, wf) = self.child_store()?;
+        w.unlink_cloud_child(&wf.workflow_id, child_run_id)
             .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
     }
 
@@ -3385,9 +3397,10 @@ Return a JSON object with:
         {
             return CallOutcome::failed("for_each.unsupported_call");
         }
-        // A `for_each` child's model steps get its target as a work step gets its own.
-        let item = match (target, call) {
-            (None, ExactCall::ProviderTurn { .. }) => match self.child_item(ctx.run_id) {
+        // A `for_each` child's model steps get its target as a work step gets its own; a
+        // child's own `for_each` work step gets both, the child's first.
+        let item = match call {
+            ExactCall::ProviderTurn { .. } => match self.child_item(ctx.run_id) {
                 Ok(item) => item,
                 Err(()) => return CallOutcome::failed("step.failed"),
             },

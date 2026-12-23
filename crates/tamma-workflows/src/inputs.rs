@@ -1058,14 +1058,18 @@ pub(crate) fn keep(conn: &Connection, scope: &str, key: &str, value: &Value) -> 
 
 /// What [`keep`] kept under `(scope, key)`.
 pub(crate) fn kept(conn: &Connection, scope: &str, key: &str) -> Result<Option<Value>> {
-    let raw: Option<String> = conn
+    Ok(kept_raw(conn, scope, key)?.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+/// What is kept under `scope` and `key`, as it was written.
+pub(crate) fn kept_raw(conn: &Connection, scope: &str, key: &str) -> Result<Option<String>> {
+    Ok(conn
         .query_row(
             "SELECT response FROM receipts WHERE scope = ?1 AND command_id = ?2",
             params![format!("{KEEP_PREFIX}{scope}"), key],
             |r| r.get(0),
         )
-        .optional()?;
-    Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+        .optional()?)
 }
 
 /// Everything kept under `scope`, as `(key, value)` pairs.
