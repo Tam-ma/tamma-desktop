@@ -2888,6 +2888,8 @@ mod tests {
         assert_eq!(ran["selected"]["instance_id"], "claude");
         tell(&mut t, &events);
         // `kimi-code` recovers while the review is idle: it switches back to its first choice.
+        // Only a reading taken after the error can clear the block it caused.
+        r.clock.advance(60_000);
         let mut read = UsageSnapshot::new(r.now());
         read.full = true;
         read.windows = vec![UsageWindow {
