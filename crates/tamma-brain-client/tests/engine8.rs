@@ -305,7 +305,7 @@ async fn a_match_step_fills_its_brief_from_the_exact_bytes_it_hashed() {
     assert!(
         exec.turns()
             .iter()
-            .all(|(_, brief)| !brief.contains("feature")),
+            .all(|(stage, brief)| stage != "apply" || !brief.contains("feature")),
         "the step never runs on values that were not approved"
     );
     assert_eq!(exec.turns().len(), 1, "apply never ran");

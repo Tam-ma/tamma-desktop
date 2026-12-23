@@ -375,10 +375,16 @@ async fn a_gate_whose_evidence_already_differs_from_its_bound_hash_refuses_appro
             refused.is_err(),
             "approval of mismatched evidence: {refused:?}"
         );
+        // The refusal leaves the wait open for the person (it has no deadline): the same wait
+        // is still pending, and a change request ends it.
+        let still = open_wait(&w).await;
+        assert_eq!(still["wait_id"], wait["wait_id"], "{still}");
+        answer(&w, &still, "edit").await;
     };
     let (result, ()) = tokio::join!(run, gate);
     let result = result.unwrap();
-    assert_ne!(result["status"], "completed", "{result}");
+    assert_eq!(result["status"], "escalated", "{result}");
+    assert!(result.to_string().contains("declined"), "{result}");
     let receipts = w.mock.receipts();
     assert_eq!(receipts.len(), 2, "apply never ran: {receipts:?}");
     assert_eq!(w.account.requests().len(), 2, "draft and notes only");
