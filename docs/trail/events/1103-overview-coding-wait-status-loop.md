@@ -24,6 +24,13 @@ events. #909 left status runs out of the fingerprint, but each run's five sub-th
 gather, reconcile, answer, fix-stale) still counted, so every answer asked again after the
 1.5 s debounce. The fingerprint now leaves out sub-threads of status-answer runs.
 
+Review round 1 found that the run's flags alone hide real person-waits that only the stage
+sub-thread carries: a tool approval of the coding run, or the Orchestrator asking the person.
+The Overview now reads the stage sub-thread, which is tammad's `sub_thread_wait_status`
+decision, with live approvals added. It found a backend mismatch too. A stage-failure park
+(`pause_for_retry`) sent its stage `waiting`, while a bookmarked `cloud_backoff` wait sent it
+`running`. Both now use `sub_thread_wait_status`.
+
 ## What we learned
 Leaving a status check's run out of the fingerprint is not enough: leave out everything the run
 produces. Here that was its sub-threads, keyed by the run's `workflowId`. The tests replay the

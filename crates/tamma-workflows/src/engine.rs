@@ -4585,8 +4585,11 @@ impl Workflows {
                 json!({"stage_id": stage_id, "gate": "cloud_backoff", "reason": "stage_failures",
                     "retry_after_ms": retry_after_ms, "message": text}),
             )?;
+            // A timed retry waits on no one: the stage says what a bookmarked `cloud_backoff`
+            // wait says (`sub_thread_wait_status`).
             if let Some(stage) = wf.graph.get(wf.stage_index) {
-                sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
+                let status = sub_thread_wait_status("cloud_backoff", None);
+                sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", status, None)?;
             }
             crate::orc::thread_note_listing(tx, wf, "run.paused", &stage_id, text, None, &now)?;
             Ok(true)

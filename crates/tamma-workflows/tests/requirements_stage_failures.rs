@@ -218,6 +218,12 @@ fn generic_stage_failures_pause_with_a_chat_note_and_retry_after_a_delay() {
     assert_eq!(turns(&script), 3, "three tries, then a pause");
     let run = status(&wf, &work);
     assert_eq!(run["status"], "waiting", "{run}");
+    // A timed retry waits on no one: its stage works on, the same as a bookmarked
+    // `cloud_backoff` wait's (cloud_delivery_round2.rs), so Desktop does not say "Waiting on you".
+    assert_eq!(
+        h.cloud_backoff_sub_thread(&work),
+        (json!("running"), Value::Null)
+    );
     let notes = chat_notes(&h);
     assert!(
         notes
