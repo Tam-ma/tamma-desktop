@@ -4214,13 +4214,14 @@ fn seed_requirements_wait(h: &Harness, id: &str, thread: &str) {
 #[test]
 /// A run missing from the server's lists (the device's and its own thread's) is not ended
 /// for that alone: the server leaves out a run it cannot read. Only the run itself, asked,
-/// ends it here, onto local recovery. Live on the server, or when the server cannot tell,
-/// it keeps its server run, its question and the person's request.
+/// ends it here, onto local recovery. Live on the server, or when the server cannot tell or
+/// cannot be asked, it keeps its server run, its question and the person's request; a
+/// server that cannot be asked is said in the run's status.
 fn a_run_missing_from_the_server_lists_goes_local_only_when_the_server_ended_it() {
     use tamma_workflows::requirements::LocalBackend;
 
     #[derive(Debug)]
-    struct EmptyDirectory(LocalBackend, Option<bool>);
+    struct EmptyDirectory(LocalBackend, Option<Option<bool>>);
     impl RequirementsBackend for EmptyDirectory {
         fn workflow_id(&self) -> &'static str {
             "desktop-requirements"
@@ -4271,13 +4272,20 @@ fn a_run_missing_from_the_server_lists_goes_local_only_when_the_server_ended_it(
         {
             Ok(Some(vec![]))
         }
+        /// `None`: the server cannot be asked now.
         fn ended(&self, token: &str) -> tamma_workflows::Result<Option<bool>> {
             assert_eq!(token, "saved-token");
-            Ok(self.1)
+            self.1
+                .ok_or_else(|| tamma_workflows::WorkflowError::internal("Tamma AI is unreachable."))
         }
     }
 
-    for (ended, local) in [(Some(true), true), (Some(false), false), (None, false)] {
+    for (ended, local) in [
+        (Some(Some(true)), true),
+        (Some(Some(false)), false),
+        (Some(None), false),
+        (None, false),
+    ] {
         let h = Harness::new();
         let wf = h.open();
         seed_requirements_wait(&h, "req-expired", "expired");
@@ -4311,6 +4319,13 @@ fn a_run_missing_from_the_server_lists_goes_local_only_when_the_server_ended_it(
             assert_eq!(saved["wait"]["wait_id"], "wait-1", "{ended:?}: {saved}");
             assert_eq!(remote.as_deref(), Some("req-expired"), "{ended:?}");
         }
+        // A server that cannot be asked is said on the run, not only in the log.
+        let said = saved["last_error"].as_str().unwrap_or_default();
+        assert_eq!(
+            said.contains("could not be reached"),
+            ended.is_none(),
+            "{ended:?}: {saved}"
+        );
     }
 }
 

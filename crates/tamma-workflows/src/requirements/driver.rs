@@ -534,6 +534,10 @@ fn saw_wait(written: &Written, row: &RequirementsRunRow) -> bool {
     })
 }
 
+/// What a run says while the server cannot be asked whether it ended.
+const UNASKED: &str =
+    "Tamma AI could not be reached to check this run. It keeps waiting, and Tamma checks again when it starts or the thread opens.";
+
 /// The view of a run the Desktop list and thread show.
 fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
     let mut v = serde_json::to_value(row)?;
@@ -1498,6 +1502,25 @@ impl Workflows {
                 None
             }
         }
+    }
+
+    /// A run missing from the server's lists that the server could not be asked about: it
+    /// keeps waiting as it is, and its status says why (the next call that goes through
+    /// clears it).
+    fn requirements_unasked(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
+        tracing::warn!(
+            run_id = %row.run_id,
+            code = e.stable_code().unwrap_or_default(),
+            "could not ask Tamma AI whether a requirements run ended"
+        );
+        let now_ms = self.now_ms();
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE requirements_runs SET last_error = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+                params![row.run_id, UNASKED, now_ms],
+            )?;
+            Ok(())
+        })
     }
 
     fn requirements_error(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
@@ -2980,13 +3003,20 @@ impl Workflows {
                                 backend.as_ref().map(|b| b.active(Some(&row.wire_thread_id))),
                                 Ok(Ok(Some(list))) if !list.iter().any(|a| Some(a.remote_run_id.as_str()) == row.remote_run_id.as_deref())
                             );
-                        let gone = unlisted
-                            && row.bookmark_token.as_deref().is_some_and(|token| {
-                                matches!(
-                                    backend.as_ref().map(|b| b.ended(token)),
-                                    Ok(Ok(Some(true)))
-                                )
-                            });
+                        let asked = match (unlisted, row.bookmark_token.as_deref()) {
+                            (true, Some(token)) => backend.as_ref().map(|b| b.ended(token)).ok(),
+                            _ => None,
+                        };
+                        let gone = match asked {
+                            Some(Ok(ended)) => ended == Some(true),
+                            // Kept, and said on the run: a run the server never answers for
+                            // is not left waiting without a word.
+                            Some(Err(e)) => {
+                                self.requirements_unasked(row, &e)?;
+                                false
+                            }
+                            None => false,
+                        };
                         if gone {
                             ended.push((
                                 row.run_id.clone(),

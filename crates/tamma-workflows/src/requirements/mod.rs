@@ -304,8 +304,8 @@ pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
     }
     /// Whether the server ended the run `token` names, asked of the run itself: a run left out
     /// of [`Self::active`] may only be one the server could not read. `Some(true)`: it ended
-    /// there, or the server no longer knows it. `None`: it cannot tell now, and the run is
-    /// kept as it is.
+    /// there, or the server no longer knows it. `None`, or an error (the server could not be
+    /// asked now): the run is kept as it is.
     fn ended(&self, _token: &str) -> Result<Option<bool>> {
         Ok(None)
     }
