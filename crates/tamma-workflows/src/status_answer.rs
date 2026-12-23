@@ -2989,7 +2989,7 @@ impl Workflows {
             )
             .optional()?)
         })?;
-        if let Some((last_id, _)) = last.filter(|(_, f)| f.as_deref() == Some(&fingerprint)) {
+        if let Some((last_id, _)) = last.filter(|(_, f)| f.as_deref() == Some(fingerprint.as_str())) {
             let wf = self.read(|c| crate::engine::load_workflow(c, &last_id))?;
             return Ok(self.overview_answer(&project_id, &wf, true));
         }
