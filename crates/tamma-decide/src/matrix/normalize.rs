@@ -4912,7 +4912,9 @@ impl State {
             }
             file?
         } else {
-            if !program.contains('/') || program.rsplit('/').next() == Some("gradlew") {
+            if !program.contains('/')
+                || super::CommandMap::builtin_ref().is_project_wrapper(program)
+            {
                 return None;
             }
             program.to_owned()

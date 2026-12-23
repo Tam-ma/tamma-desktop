@@ -3,6 +3,8 @@
 //! (`env`, `nohup`, `xargs`, `bash -c`, ...), and whether it raises privilege anywhere.
 use std::collections::BTreeSet;
 
+use crate::matrix::command_map::Launched;
+
 /// The programs whose job is to change the user or the privileges a command runs with.
 /// Always-ask at every dial wherever they appear (supervisor's ruling): alone, behind a
 /// wrapper, in a script, in a function, in any case (a macOS volume is case-insensitive, and
@@ -265,33 +267,13 @@ fn unwrap_at(words: &[&str], i: usize) -> Result<Option<usize>, Hidden> {
         return Ok(Some(i + 1));
     }
     let name = program(w);
-    // A package manager's launcher runs the program after it (`npx vercel deploy`, `pnpm exec
-    // wrangler deploy`): two words for `pnpm`/`yarn`/`npm`/`bun`, with the launcher's quiet and
-    // yes flags; any other flag (`npx -p pkg`, `npm exec -c`) hides the program.
-    let launcher: Option<(usize, &[&str])> = match (name, words.get(i + 1).copied()) {
-        ("npx", _) => Some((
-            1,
-            &[
-                "-y",
-                "--yes",
-                "--no",
-                "--no-install",
-                "-q",
-                "--quiet",
-                "--silent",
-                "-s",
-                "--offline",
-            ],
-        )),
-        ("bunx", _) => Some((1, &["--bun", "-b", "--silent"])),
-        ("pnpm", Some("exec" | "dlx")) => Some((2, &["--silent", "-s"])),
-        ("yarn", Some("exec" | "dlx")) => Some((2, &["-q", "--quiet"])),
-        ("npm", Some("exec")) => Some((2, &["--offline", "-q", "--quiet", "--no", "--yes", "-y"])),
-        ("bun", Some("x")) => Some((2, &["--bun", "--silent"])),
-        _ => None,
-    };
-    if let Some((skip, plain)) = launcher {
-        return skip_flags(words, i + skip, name, plain, &[]).map(Some);
+    // A package manager's launcher runs the program after it (`npx vercel deploy`, `pnpm -s
+    // exec wrangler deploy`), read from the command map's one table, as the matcher reads it;
+    // any flag the table does not list (`npx -p pkg`, `npm exec -c`) hides the program.
+    match crate::matrix::CommandMap::builtin_ref().launched(words, i) {
+        Launched::Runs { at, .. } => return Ok(Some(at)),
+        Launched::Hidden => return Err(Hidden),
+        Launched::NotLauncher => {}
     }
     // The flags a wrapper takes before its program: (no value, with a value).
     let (plain, valued): (&[&str], &[&str]) = match name {
@@ -538,6 +520,10 @@ mod tests {
             "yarn dlx -q ssh host ls",
             "npm exec --offline -- ssh host ls",
             "bun x ssh host ls",
+            // The launcher's output flags come off as the matcher takes them off (#1100).
+            "pnpm -s exec ssh host ls",
+            "npm --silent exec --offline -- ssh host ls",
+            "npx --no -- ssh host ls",
         ] {
             let runs = runs(command);
             assert_eq!(runs.first().map(String::as_str), Some(command));

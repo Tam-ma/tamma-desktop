@@ -13,7 +13,7 @@ use crate::state::ToolKind;
 
 use super::command_map::{
     build_command_shape, ArgKind, CommandMap, CommandShape, FormGuard, FormValidationHost,
-    MapRejectionReason, SegmentMapOutcome,
+    Launched, MapRejectionReason, SegmentMapOutcome,
 };
 use super::git_write::{GitWriteKind, ShellGitWrite};
 use super::inherited_env::InheritedEnv;
@@ -4395,150 +4395,36 @@ struct StrippedCommand {
     npm_exec: bool,
 }
 
-/// A program, its output flags with no value, and those with one of a fixed list of values.
-type OutputFlags = (&'static str, &'static [&'static str], &'static [ValuedFlag]);
-
-/// A flag and the values it may take.
-type ValuedFlag = (&'static str, &'static [&'static str]);
-
-/// The flags a build or package tool takes before its subcommand that change only what it
-/// prints (`cargo -q test`, `npm --silent test`, `pnpm -s dev`): `(program, plain, valued)`,
-/// a valued flag's value one of a fixed list. None of them chooses what runs, where, or against
-/// which host (`docker -H`, `docker --context`, `pnpm --dir`, `go -C` are not here, and stay
-/// as written).
-const OUTPUT_FLAGS: &[OutputFlags] = &[
-    (
-        "cargo",
-        &["-q", "--quiet", "-v", "-vv", "--verbose"],
-        &[("--color", &["auto", "always", "never"])],
-    ),
-    (
-        "npm",
-        &["-s", "--silent", "-q", "--quiet", "-d", "--verbose"],
-        &[(
-            "--loglevel",
-            &[
-                "silent", "error", "warn", "notice", "http", "info", "verbose", "silly",
-            ],
-        )],
-    ),
-    (
-        "pnpm",
-        &["-s", "--silent"],
-        &[(
-            "--reporter",
-            &["silent", "default", "append-only", "ndjson"],
-        )],
-    ),
-    ("yarn", &["-s", "--silent", "--verbose"], &[]),
-    ("bun", &["--silent"], &[]),
-    (
-        "docker",
-        &[],
-        &[("--log-level", &["debug", "info", "warn", "error", "fatal"])],
-    ),
-];
-
-/// `argv` with the [`OUTPUT_FLAGS`] right after a trusted program taken off, so the command
-/// map reads its subcommand (`cargo -q test` as `cargo test`). Any other word ends them.
+/// `argv` with the output flags right after a trusted program taken off
+/// ([`CommandMap::output_flags_end`]), so the command map reads its subcommand (`cargo -q
+/// test` as `cargo test`). Any other word ends them.
 fn drop_output_flags(mut argv: Vec<String>) -> Vec<String> {
-    let Some(word) = argv.first().filter(|w| is_trusted_command_path(w)) else {
+    if !argv.first().is_some_and(|w| is_trusted_command_path(w)) {
         return argv;
-    };
-    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
-    let Some((_, plain, valued)) = OUTPUT_FLAGS.iter().find(|(p, _, _)| *p == base) else {
-        return argv;
-    };
-    let mut end = 1;
-    while let Some(flag) = argv.get(end) {
-        if plain.contains(&flag.as_str()) {
-            end += 1;
-            continue;
-        }
-        let value_ok = |name: &str, value: &str| {
-            valued
-                .iter()
-                .any(|(n, values)| *n == name && values.contains(&value))
-        };
-        if let Some((name, value)) = flag.split_once('=') {
-            if value_ok(name, value) {
-                end += 1;
-                continue;
-            }
-        } else if argv.get(end + 1).is_some_and(|v| value_ok(flag, v)) {
-            end += 2;
-            continue;
-        }
-        break;
     }
+    let end = CommandMap::builtin_ref().output_flags_end(&argv, 0);
     argv.drain(1..end);
     argv
 }
 
 /// Where the command a package manager's launcher at `argv[at]` runs starts, for a launcher
-/// that never downloads: `npx --no CMD` (or `--no-install`, `--offline`), `pnpm exec CMD`,
-/// `yarn exec CMD`, each with only the launcher's quiet flags besides, or `npm exec --offline
-/// -- CMD` ([`npm_exec_offline_args`]). Each runs the project's own binary (or `PATH`'s).
+/// that cannot fetch it ([`CommandMap::launched`]): `npx --no CMD`, `pnpm -s exec CMD`, `yarn
+/// exec CMD`, `npm exec --offline -- CMD`. Each runs the project's own binary (or `PATH`'s).
 /// A launcher that may fetch a package and run it (`npx CMD`, `npx -y`, `bunx`, `bun x`,
-/// `pnpm dlx`, `yarn dlx`), or any other launcher option (`--package`, `-c`, `--call`, a config
-/// such as `--registry`), is not read: the launcher stays as written (an opaque wrapper, or a
-/// program the map does not list). `CMD` is then classified as the program it names, never
-/// below a local run, and only inside a verified sandbox.
+/// `pnpm dlx`, `yarn dlx`), or one with a flag the map does not list (`--package`, `-c`,
+/// `--call`, a config such as `--registry`), is not read: the launcher stays as written (an
+/// opaque wrapper, or a program the map does not list). `CMD` is then classified as the
+/// program it names, never below a local run, and only inside a verified sandbox.
 fn launcher_args(argv: &[String], at: usize) -> Option<usize> {
-    let word = argv.get(at)?;
-    if !is_trusted_command_path(word) {
+    if !argv.get(at).is_some_and(|w| is_trusted_command_path(w)) {
         return None;
     }
-    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
-    let (skip, flags): (usize, &[&str]) = match (base, argv.get(at + 1).map(String::as_str)) {
-        ("npm", _) => return npm_exec_offline_args(argv, at),
-        ("npx", _) => (
-            1,
-            &[
-                "--no",
-                "--no-install",
-                "--offline",
-                "-q",
-                "--quiet",
-                "--silent",
-                "-s",
-            ],
-        ),
-        ("pnpm", Some("exec")) => (2, &["--silent", "-s"]),
-        ("yarn", Some("exec")) => (2, &["-q", "--quiet"]),
-        _ => return None,
-    };
-    let mut i = at + skip;
-    let mut no_download = skip == 2;
-    while let Some(flag) = argv.get(i).filter(|w| flags.contains(&w.as_str())) {
-        no_download |= matches!(flag.as_str(), "--no" | "--no-install" | "--offline");
-        i += 1;
-    }
-    argv.get(i)
-        .filter(|cmd| no_download && !cmd.starts_with('-') && !cmd.contains('@'))
-        .map(|_| i)
-}
-
-/// Where the command of `npm exec --offline [-q|--no] -- CMD …` starts, after `argv[at] ==
-/// "npm"`: the run's own binaries (or `PATH`'s), never a package fetched from the registry.
-/// `--offline` is required (it refuses any network request) and `--` must end npm's own options;
-/// any other option (`--package`, `--call`, `--yes`, a config like `--registry`) is not read.
-fn npm_exec_offline_args(argv: &[String], at: usize) -> Option<usize> {
-    if argv.get(at + 1).map(String::as_str) != Some("exec") {
-        return None;
-    }
-    let mut offline = false;
-    let mut i = at + 2;
-    while let Some(word) = argv.get(i) {
-        i += 1;
-        match word.as_str() {
-            "--" => return (offline && i < argv.len()).then_some(i),
-            "--offline" => offline = true,
-            "--no" | "-q" | "--quiet" | "--silent" | "-s" => {}
-            _ => return None,
+    match CommandMap::builtin_ref().launched(argv, at) {
+        Launched::Runs { at, fetches: false } => {
+            argv.get(at).filter(|cmd| !cmd.starts_with('-')).map(|_| at)
         }
+        _ => None,
     }
-    None
 }
 
 /// A `NAME=value` word, or a `NAME+=value` one, which appends to the variable: its value is
@@ -15796,14 +15682,14 @@ fn classify_bash_segment_inner(
     // Structural rule A2: command words containing `/` or `\` outside trusted system bin dirs
     // (`./ls`, `src/ls`, `/tmp/ls`, `bin/rg`, `./git`) floor at `shell.run` (85) unless they are
     // an explicitly confirmed project test/preview command.
-    // `./gradlew` is the project's Gradle wrapper: a script of the run's, as `node x.js` runs
-    // one, read by its own forms (`gradlew.tasks`).
+    // The project's own wrapper of a listed tool (`./gradlew`, the map's `project_wrappers`)
+    // is a script of the run's, as `node x.js` runs one, read by its own forms.
     // A shell running a script file (`bash scripts/x.sh`) is read the same way: the
     // part-by-part pass opens a script whose body it reads whole, so one left here is a program
     // the rules cannot read, as `./x.sh` is (owner's rule for #1100).
     let untrusted_command_path = ((!raw_argv0_full.is_empty()
         && !is_trusted_command_path(raw_argv0_full)
-        && raw_argv0_full != "./gradlew")
+        && !CommandMap::builtin_ref().is_project_wrapper(raw_argv0_full))
         || shell_runs_script_file(&stripped.argv))
         && !is_confirmed_project_command;
 
@@ -25047,8 +24933,8 @@ mod tests {
     }
 
     /// A launcher is peeled only when it never downloads: `npx` with `--no`, `--no-install` or
-    /// `--offline`, `pnpm exec`, `yarn exec`, `npm exec --offline --`. Its program starts at the
-    /// index returned.
+    /// `--offline`, `pnpm exec`, `yarn exec`, `npm exec --offline --` (the command map's
+    /// `launchers`). Its program starts at the index returned.
     #[test]
     fn only_a_launcher_that_never_downloads_is_peeled() {
         for (command, at) in [
@@ -25063,7 +24949,14 @@ mod tests {
             ("npx -y vite", None),
             ("npx --no -p pkg vite", None),
             ("npx --no @scope/pkg", None),
-            ("npx --no -- vite", None),
+            ("npx --no -- vite", Some(3)),
+            // The launcher's own output flags come off first: the same table the router reads.
+            ("pnpm -s exec vitest run", Some(3)),
+            ("pnpm --reporter=silent exec vitest", Some(3)),
+            ("npm --silent exec --offline -- vitest run", Some(5)),
+            ("npx --no vite@5", None),
+            ("npm exec --offline --yes -- vite", None),
+            ("pnpm --dir ../x exec vitest", None),
             ("pnpm dlx vite", None),
             ("yarn dlx vite", None),
             ("npm exec vite", None),
