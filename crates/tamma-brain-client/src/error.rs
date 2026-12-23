@@ -6,6 +6,10 @@ use crate::protocol::ErrorCode;
 /// callers handle "Tamma AI is off" and "the seat is not entitled" with one branch).
 pub const ENTITLEMENT_REQUIRED: &str = "ENTITLEMENT.TAMMA_AI_REQUIRED";
 
+/// The code of a `for_each` child whose target its caller's target list does not hold
+/// ([`BrainClientError::TargetMissing`]).
+pub const TARGET_MISSING: &str = "for_each.target_missing";
+
 /// Stable code for an action refused because this app uses another computer's sign-in
 /// (`TAMMA_BORROWED_SEAT=1`).
 pub const BORROWED_SEAT: &str = "BRAIN.BORROWED_SEAT";
@@ -77,6 +81,11 @@ pub enum BrainClientError {
     /// prove completion with, so it fails instead of reporting a halt.
     #[error("nobody answered a sub-workflow's question before it expired")]
     WaitExpired,
+    /// A `for_each` child names a target (`target-N`) that its caller's target list does not
+    /// hold: the list stage has no complete output, or has fewer entries. The child does not
+    /// start, since it would run without the item it is for.
+    #[error("the child's target is not in its calling flow's target list: {0}")]
+    TargetMissing(String),
     #[error("cancelled")]
     Cancelled,
     /// A step did not run because Tamma is stopping (the machine-load gate closed): the run
@@ -121,6 +130,7 @@ impl BrainClientError {
             BrainClientError::RestrictionsUnenforced => "BRAIN.RESTRICTIONS_UNENFORCED".to_owned(),
             BrainClientError::NoWorkspace => "BRAIN.NO_WORKSPACE".to_owned(),
             BrainClientError::WaitExpired => "BRAIN.WAIT_EXPIRED".to_owned(),
+            BrainClientError::TargetMissing(_) => TARGET_MISSING.to_owned(),
             BrainClientError::Cancelled => "BRAIN.CANCELLED".to_owned(),
             BrainClientError::Stopping => "BRAIN.STOPPING".to_owned(),
             BrainClientError::BorrowedSeat => BORROWED_SEAT.to_owned(),

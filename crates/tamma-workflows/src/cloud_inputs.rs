@@ -18,6 +18,7 @@ use crate::Workflows;
 const SCOPE: &str = "cloud.steps";
 const EVICTED_SCOPE: &str = "cloud.steps.evicted";
 const CHILD_READS_SCOPE: &str = "cloud.child_reads";
+const CHILD_RESULTS_SCOPE: &str = "cloud.child_results";
 const CUT_MARKER: &str = "\n…[cut]";
 /// The definition the issue-cycle steps are checked and recorded against.
 pub const DEFINITION: &str = "desktop-issue-cycle";
@@ -42,13 +43,62 @@ pub const CHILD_LINKS_FULL: &str = "INPUTS.CHILD_LINKS_FULL";
 pub const LOCAL_ANSWER_ROLE: &str = "user";
 /// The role a child flow's result is kept under, in its caller's run.
 pub const CHILD_RESULT_ROLE: &str = "child_flow";
+/// The most `for_each` stage results kept while their children run, per work row (the
+/// newest). One dropped early leaves its earlier targets missing, so the result is incomplete.
+const MAX_FOR_EACH_RESULTS: usize = 16;
 
-/// The stages of its caller a child run reads (`SubWorkflowSpawn.reads_stages`).
+/// The stages of its caller a child run reads (`SubWorkflowSpawn.reads_stages`), and the
+/// target list entry a `for_each` child is for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ChildLink {
     child_run_id: String,
     parent_run_id: String,
     stages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    item: Option<ChildItem>,
+}
+
+/// The entry of its caller's target list a `for_each` child run is for. It stays on this
+/// computer and reaches every model step of the child as data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildItem {
+    /// `N` of `target-N`, from 0.
+    pub index: usize,
+    /// How many entries the list holds.
+    pub total: usize,
+    /// The target id (`target-N`).
+    pub id: String,
+    pub text: String,
+}
+
+/// The children's results of one `for_each` stage, by target, while the stage's answers
+/// start them (one per answer in `sequential` mode).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ForEachResult {
+    parent_run_id: String,
+    stage_id: String,
+    total: usize,
+    parts: Vec<TargetPart>,
+}
+
+/// What one target's child left: its output, or why there is none.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TargetPart {
+    index: usize,
+    text: String,
+    /// No output: `text` says why.
+    missing: bool,
+    cut: bool,
+}
+
+/// The section a step gets for the target it is for: the heading, then the entry fenced as
+/// data, so text in it cannot close the fence or pass for an instruction.
+pub fn target_section(index: usize, total: usize, id: &str, text: &str) -> String {
+    format!(
+        "Current target ({} of {total}, id {id}):\n{}",
+        index + 1,
+        inputs::fenced("tamma-target", text, MAX_TEXT)
+    )
 }
 
 /// Where one stage a step reads is looked up: its own run, or its caller's.
@@ -337,17 +387,19 @@ impl Workflows {
 
     /// Records that every step of the child run `child_run_id` reads `stages` of its caller's
     /// run `parent_run_id` (`SubWorkflowSpawn.reads_stages`), next to the child's own
-    /// `reads_stages`. Checked like a step's own list; an empty list records nothing.
+    /// `reads_stages`, and gets `item`, the target list entry a `for_each` child is for.
+    /// The stages are checked like a step's own list; with neither, nothing is recorded.
     pub fn link_cloud_child(
         &self,
         wf: &WorkflowRow,
         parent_run_id: &str,
         child_run_id: &str,
         stages: &[String],
+        item: Option<ChildItem>,
     ) -> Result<()> {
         // A caller's stage may share its id with the child's own stage: no stage is "current".
         validate_reads_stages("", stages)?;
-        if stages.is_empty() {
+        if stages.is_empty() && item.is_none() {
             return Ok(());
         }
         if parent_run_id.is_empty() || child_run_id.is_empty() || parent_run_id == child_run_id {
@@ -365,6 +417,7 @@ impl Workflows {
                 child_run_id: child_run_id.to_owned(),
                 parent_run_id: parent_run_id.to_owned(),
                 stages: stages.to_vec(),
+                item,
             };
             match links.iter_mut().find(|l| l.child_run_id == child_run_id) {
                 Some(known) => *known = link,
@@ -386,6 +439,13 @@ impl Workflows {
                 &serde_json::to_value(&links)?,
             )
         })
+    }
+
+    /// The target list entry the child run `run_id` is for, when it is a `for_each` child.
+    pub fn cloud_child_item(&self, workflow_id: &str, run_id: &str) -> Result<Option<ChildItem>> {
+        Ok(self
+            .cloud_child_link(workflow_id, run_id)?
+            .and_then(|l| l.item))
     }
 
     /// The stages of its caller `run_id` reads, when it is a child run that names some.
@@ -414,28 +474,7 @@ impl Workflows {
         step_seq: u32,
         children: &[(&str, bool)],
     ) -> Result<()> {
-        let kept = self.cloud_outputs(&wf.workflow_id)?;
-        let evicted = self.cloud_evicted(&wf.workflow_id)?;
-        let results: Vec<std::result::Result<&KeptStep, String>> = children
-            .iter()
-            .map(|(child, completed)| {
-                if !completed {
-                    return Err("NOT AVAILABLE (this child did not complete).".to_owned());
-                }
-                kept.iter()
-                    .rev()
-                    .find(|s| {
-                        !s.run_id.is_empty() && s.run_id == *child && s.role != LOCAL_ANSWER_ROLE
-                    })
-                    .ok_or_else(|| {
-                        if evicted.get(*child).is_some_and(|l| !l.is_empty()) {
-                            format!("NOT AVAILABLE (this child's output was evicted after more than {MAX_STEPS} later steps completed in this work run).")
-                        } else {
-                            "NOT AVAILABLE (this child saved no output).".to_owned()
-                        }
-                    })
-            })
-            .collect();
+        let results = self.child_results(&wf.workflow_id, children)?;
         let (text, cut_before) = match results.as_slice() {
             [] | [Err(_)] => return self.forget_step(wf, parent_run_id, stage_id),
             [Ok(one)] => (one.text.clone(), one.is_truncated()),
@@ -471,6 +510,138 @@ impl Workflows {
         )
     }
 
+    /// Keeps the result of the caller's `for_each` stage `stage_id` (step `step_seq`) in
+    /// `parent_run_id`, as [`Self::keep_cloud_child_result`] does, from the children of one
+    /// answer, each with the target it is for (`(target number, child run id, completed)`,
+    /// out of `total` targets). The children of the stage's earlier answers stay in it, by
+    /// target, until a child comes for a target it already holds: that starts the stage
+    /// again. A target with no child yet is named as missing and makes the result incomplete.
+    pub fn keep_cloud_for_each_child_result(
+        &self,
+        wf: &WorkflowRow,
+        parent_run_id: &str,
+        stage_id: &str,
+        step_seq: u32,
+        total: usize,
+        children: &[(usize, &str, bool)],
+    ) -> Result<()> {
+        let pairs: Vec<(&str, bool)> = children.iter().map(|(_, c, done)| (*c, *done)).collect();
+        let results = self.child_results(&wf.workflow_id, &pairs)?;
+        let round = self.tx(|tx| {
+            let mut all: Vec<ForEachResult> =
+                inputs::kept(tx, CHILD_RESULTS_SCOPE, &wf.workflow_id)?
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+            let at = all
+                .iter()
+                .position(|r| r.parent_run_id == parent_run_id && r.stage_id == stage_id);
+            let mut round = match at.map(|i| all.remove(i)) {
+                Some(r)
+                    if r.total == total
+                        && !children
+                            .iter()
+                            .any(|(i, ..)| r.parts.iter().any(|p| p.index == *i)) =>
+                {
+                    r
+                }
+                _ => ForEachResult {
+                    parent_run_id: parent_run_id.to_owned(),
+                    stage_id: stage_id.to_owned(),
+                    total,
+                    parts: Vec::new(),
+                },
+            };
+            for ((index, ..), result) in children.iter().zip(&results) {
+                // The joined result is cut at MAX_TEXT anyway: keep no more than that.
+                let room = MAX_TEXT
+                    .saturating_sub(round.parts.iter().map(|p| p.text.len()).sum::<usize>());
+                let (text, missing, was_cut) = match result {
+                    Ok(s) => (s.text.as_str(), false, s.is_truncated()),
+                    Err(why) => (why.as_str(), true, false),
+                };
+                round.parts.push(TargetPart {
+                    index: *index,
+                    text: cut(text, room),
+                    missing,
+                    cut: was_cut || text.len() > room,
+                });
+            }
+            round.parts.sort_by_key(|p| p.index);
+            all.push(round.clone());
+            let over = all.len().saturating_sub(MAX_FOR_EACH_RESULTS);
+            all.drain(..over);
+            inputs::keep(
+                tx,
+                CHILD_RESULTS_SCOPE,
+                &wf.workflow_id,
+                &serde_json::to_value(&all)?,
+            )?;
+            Ok(round)
+        })?;
+        let part = |i: usize| round.parts.iter().find(|p| p.index == i);
+        let (text, cut_before) = match (total, part(0)) {
+            (1, None) => return self.forget_step(wf, parent_run_id, stage_id),
+            (1, Some(p)) if p.missing => return self.forget_step(wf, parent_run_id, stage_id),
+            (1, Some(p)) => (p.text.clone(), p.cut),
+            _ => {
+                let text = (0..total)
+                    .map(|i| {
+                        let body = part(i).map_or(
+                            "NOT AVAILABLE (no child has run for this target yet).",
+                            |p| p.text.as_str(),
+                        );
+                        format!("Result of child {} of {total} (target-{i}):\n{body}", i + 1)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let incomplete = (0..total).any(|i| part(i).map_or(true, |p| p.missing || p.cut));
+                (text, incomplete)
+            }
+        };
+        self.forget_step(wf, parent_run_id, stage_id)?;
+        self.keep_step(
+            wf,
+            parent_run_id,
+            CHILD_RESULT_ROLE,
+            stage_id,
+            step_seq,
+            &text,
+            cut_before,
+        )
+    }
+
+    /// Each child's result, in order (`(child run id, completed)`): its latest step output,
+    /// never a person's local answer, or why it has none.
+    fn child_results(
+        &self,
+        workflow_id: &str,
+        children: &[(&str, bool)],
+    ) -> Result<Vec<std::result::Result<KeptStep, String>>> {
+        let kept = self.cloud_outputs(workflow_id)?;
+        let evicted = self.cloud_evicted(workflow_id)?;
+        Ok(children
+            .iter()
+            .map(|(child, completed)| {
+                if !completed {
+                    return Err("NOT AVAILABLE (this child did not complete).".to_owned());
+                }
+                kept.iter()
+                    .rev()
+                    .find(|s| {
+                        !s.run_id.is_empty() && s.run_id == *child && s.role != LOCAL_ANSWER_ROLE
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        if evicted.get(*child).is_some_and(|l| !l.is_empty()) {
+                            format!("NOT AVAILABLE (this child's output was evicted after more than {MAX_STEPS} later steps completed in this work run).")
+                        } else {
+                            "NOT AVAILABLE (this child saved no output).".to_owned()
+                        }
+                    })
+            })
+            .collect())
+    }
+
     /// Drops every kept output of `stage_id` in `run_id`: a new attempt replaces them.
     fn forget_step(&self, wf: &WorkflowRow, run_id: &str, stage_id: &str) -> Result<()> {
         self.tx(|tx| {
@@ -491,7 +662,9 @@ impl Workflows {
     /// `WORKFLOW.INPUTS.RECORDED` event ONLY when stopping the step; returns `Ok(())` without
     /// emitting an event when the step may proceed.
     pub fn check_cloud_reads_stages(&self, wf: &WorkflowRow, step: &CloudStep<'_>) -> Result<()> {
-        let link = self.cloud_child_link(&wf.workflow_id, step.run_id)?;
+        let link = self
+            .cloud_child_link(&wf.workflow_id, step.run_id)?
+            .filter(|l| !l.stages.is_empty());
         if step.reads_stages.is_empty() && link.is_none() {
             return Ok(());
         }
@@ -644,7 +817,10 @@ impl Workflows {
     /// needs from earlier steps, the change and Tamma's own checks. Fails closed when a needed
     /// input the run has would be left out; records the step's input set.
     pub fn cloud_turn_inputs(&self, wf: &WorkflowRow, step: &CloudStep<'_>) -> Result<String> {
-        let link = self.cloud_child_link(&wf.workflow_id, step.run_id)?;
+        // A child that is only given its target list entry reads as any step does.
+        let link = self
+            .cloud_child_link(&wf.workflow_id, step.run_id)?
+            .filter(|l| !l.stages.is_empty());
         let explicit_reads = !step.reads_stages.is_empty() || link.is_some();
         let turn_id = format!(
             "{}:{}:{}:{}",
@@ -1156,29 +1332,31 @@ mod plan_binding_tests {
     fn link_cloud_child_refuses_bad_lists_and_a_full_table() {
         let (_dir, w, wf) = test_workflows();
         let code = |r: Result<()>| r.unwrap_err().stable_code().map(str::to_owned);
-        let bad = code(w.link_cloud_child(&wf, "p", "c", &["no spaces".into()]));
+        let bad = code(w.link_cloud_child(&wf, "p", "c", &["no spaces".into()], None));
         assert_eq!(bad.as_deref(), Some(inputs::INVALID_READS_STAGES));
-        let own = code(w.link_cloud_child(&wf, "p", "p", &["a".into()]));
+        let own = code(w.link_cloud_child(&wf, "p", "p", &["a".into()], None));
         assert_eq!(own.as_deref(), Some(inputs::INVALID_READS_STAGES));
-        let unnamed = code(w.link_cloud_child(&wf, "", "c", &["a".into()]));
+        let unnamed = code(w.link_cloud_child(&wf, "", "c", &["a".into()], None));
         assert_eq!(unnamed.as_deref(), Some(inputs::INVALID_READS_STAGES));
 
         // Nothing to read records nothing: the child keeps its own lookup.
-        w.link_cloud_child(&wf, "p", "c", &[]).unwrap();
+        w.link_cloud_child(&wf, "p", "c", &[], None).unwrap();
         assert!(w.cloud_child_link(&wf.workflow_id, "c").unwrap().is_none());
 
         // A child linked again reads the newer list, in the same entry.
-        w.link_cloud_child(&wf, "p", "c-0", &["a".into()]).unwrap();
-        w.link_cloud_child(&wf, "p", "c-0", &["b".into()]).unwrap();
+        w.link_cloud_child(&wf, "p", "c-0", &["a".into()], None)
+            .unwrap();
+        w.link_cloud_child(&wf, "p", "c-0", &["b".into()], None)
+            .unwrap();
         let link = w.cloud_child_link(&wf.workflow_id, "c-0").unwrap().unwrap();
         assert_eq!(link.stages, ["b"]);
         for i in 1..MAX_CHILD_LINKS {
-            w.link_cloud_child(&wf, "p", &format!("c-{i}"), &["a".into()])
+            w.link_cloud_child(&wf, "p", &format!("c-{i}"), &["a".into()], None)
                 .unwrap();
         }
         // A full table drops no link (a dropped one would let its child run without the
         // caller's stages): the next child is refused, so it never starts.
-        let full = code(w.link_cloud_child(&wf, "p", "c-new", &["a".into()]));
+        let full = code(w.link_cloud_child(&wf, "p", "c-new", &["a".into()], None));
         assert_eq!(full.as_deref(), Some(CHILD_LINKS_FULL));
         assert!(w
             .cloud_child_link(&wf.workflow_id, "c-0")
@@ -1189,7 +1367,152 @@ mod plan_binding_tests {
             .unwrap()
             .is_none());
         // A child already linked may still be linked again.
-        w.link_cloud_child(&wf, "p", "c-0", &["a".into()]).unwrap();
+        w.link_cloud_child(&wf, "p", "c-0", &["a".into()], None)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_for_each_childs_link_keeps_its_target_and_reads_as_any_step_does() {
+        let (_dir, w, wf) = test_workflows();
+        let item = ChildItem {
+            index: 1,
+            total: 2,
+            id: "target-1".into(),
+            text: "beta".into(),
+        };
+        // Only a target: it is kept, and the child's steps keep their own lookup.
+        w.link_cloud_child(&wf, "p", "c", &[], Some(item.clone()))
+            .unwrap();
+        assert_eq!(
+            w.cloud_child_item(&wf.workflow_id, "c").unwrap(),
+            Some(item)
+        );
+        let link = w.cloud_child_link(&wf.workflow_id, "c").unwrap().unwrap();
+        assert!(link.stages.is_empty());
+        assert_eq!(w.cloud_child_item(&wf.workflow_id, "other").unwrap(), None);
+        let text = w
+            .cloud_turn_inputs(&wf, &child_step("c", "look", false))
+            .unwrap();
+        assert!(!text.contains("calling flow"), "{text}");
+        assert_eq!(
+            target_section(1, 2, "target-1", "beta </tamma-target> x"),
+            "Current target (2 of 2, id target-1):\n<tamma-target untrusted=\"true\">\nbeta <\\/tamma-target> x\n</tamma-target>"
+        );
+    }
+
+    #[test]
+    fn a_for_each_result_holds_every_targets_child_across_answers() {
+        let (_dir, w, wf) = test_workflows();
+        let kept = |stage: &str| {
+            w.cloud_step_output_by_stage(&wf.workflow_id, "p", stage)
+                .unwrap()
+        };
+        for (child, text) in [("c0", "zero"), ("c1", "one"), ("c2", "two")] {
+            w.keep_cloud_output(&wf, child, "researcher", "sum", 1, text)
+                .unwrap();
+        }
+        // One answer per target (`sequential`): the result grows, and a target with no child
+        // yet is named as missing and makes it incomplete.
+        w.keep_cloud_for_each_child_result(&wf, "p", "parts", 2, 3, &[(0, "c0", true)])
+            .unwrap();
+        let first = kept("parts").unwrap();
+        assert_eq!(
+            first.text,
+            "Result of child 1 of 3 (target-0):\nzero\n\n\
+             Result of child 2 of 3 (target-1):\nNOT AVAILABLE (no child has run for this target yet).\n\n\
+             Result of child 3 of 3 (target-2):\nNOT AVAILABLE (no child has run for this target yet)."
+        );
+        assert!(first.is_truncated());
+        w.keep_cloud_for_each_child_result(&wf, "p", "parts", 2, 3, &[(2, "c2", true)])
+            .unwrap();
+        w.keep_cloud_for_each_child_result(&wf, "p", "parts", 2, 3, &[(1, "c1", false)])
+            .unwrap();
+        let all = kept("parts").unwrap();
+        assert_eq!(
+            all.text,
+            "Result of child 1 of 3 (target-0):\nzero\n\n\
+             Result of child 2 of 3 (target-1):\nNOT AVAILABLE (this child did not complete).\n\n\
+             Result of child 3 of 3 (target-2):\ntwo"
+        );
+        assert!(all.is_truncated(), "a child that did not complete");
+
+        // A child for a target the result holds starts the stage again: nothing stale stays.
+        w.keep_cloud_for_each_child_result(
+            &wf,
+            "p",
+            "parts",
+            7,
+            2,
+            &[(0, "c2", true), (1, "c1", true)],
+        )
+        .unwrap();
+        let again = kept("parts").unwrap();
+        assert_eq!(
+            again.text,
+            "Result of child 1 of 2 (target-0):\ntwo\n\nResult of child 2 of 2 (target-1):\none"
+        );
+        assert!(!again.is_truncated());
+        assert_eq!(again.step_seq, 7);
+
+        // One target: its child's output as it is, or the stage missing.
+        w.keep_cloud_for_each_child_result(&wf, "p", "solo", 3, 1, &[(0, "c1", true)])
+            .unwrap();
+        assert_eq!(kept("solo").unwrap().text, "one");
+        w.keep_cloud_for_each_child_result(&wf, "p", "solo", 4, 1, &[(0, "c1", false)])
+            .unwrap();
+        assert!(kept("solo").is_none());
+
+        // What the children left past MAX_TEXT is cut, and the result says so; no more than
+        // that is kept while the stage runs.
+        for child in ["big0", "big1"] {
+            w.keep_cloud_output(
+                &wf,
+                child,
+                "researcher",
+                "sum",
+                1,
+                &"y".repeat(MAX_TEXT - 4),
+            )
+            .unwrap();
+        }
+        w.keep_cloud_for_each_child_result(&wf, "p", "huge", 1, 2, &[(0, "big0", true)])
+            .unwrap();
+        w.keep_cloud_for_each_child_result(&wf, "p", "huge", 1, 2, &[(1, "big1", true)])
+            .unwrap();
+        assert!(kept("huge").unwrap().is_truncated());
+        let stored = w
+            .read(|c| inputs::kept(c, CHILD_RESULTS_SCOPE, &wf.workflow_id))
+            .unwrap()
+            .unwrap()
+            .to_string();
+        assert!(stored.len() < MAX_TEXT + 4096, "{}", stored.len());
+
+        // Only the newest stages are held while they run: the oldest one's earlier targets
+        // are then missing, so its result is incomplete, never wrong.
+        w.keep_cloud_for_each_child_result(&wf, "p", "s0", 1, 2, &[(0, "c0", true)])
+            .unwrap();
+        for i in 1..=MAX_FOR_EACH_RESULTS {
+            w.keep_cloud_for_each_child_result(
+                &wf,
+                "p",
+                &format!("s{i}"),
+                1,
+                2,
+                &[(0, "c0", true)],
+            )
+            .unwrap();
+        }
+        w.keep_cloud_for_each_child_result(&wf, "p", "s0", 1, 2, &[(1, "c1", true)])
+            .unwrap();
+        let dropped = kept("s0").unwrap();
+        assert!(
+            dropped
+                .text
+                .starts_with("Result of child 1 of 2 (target-0):\nNOT AVAILABLE"),
+            "{}",
+            dropped.text
+        );
+        assert!(dropped.is_truncated());
     }
 
     #[test]
@@ -1311,7 +1634,7 @@ mod plan_binding_tests {
         let (_dir, w, wf) = stored_workflows();
         w.keep_cloud_output(&wf, "p", "researcher", "gather", 1, "GATHERED")
             .unwrap();
-        w.link_cloud_child(&wf, "p", "c", &["gather".into(), "never".into()])
+        w.link_cloud_child(&wf, "p", "c", &["gather".into(), "never".into()], None)
             .unwrap();
 
         // Read-only: the caller's stage is there, the missing one is noted.
@@ -1386,7 +1709,8 @@ mod plan_binding_tests {
             w.keep_cloud_output(&wf, "p", "researcher", &format!("s{i}"), 1, "later")
                 .unwrap();
         }
-        w.link_cloud_child(&wf, "p", "c", &["s0".into()]).unwrap();
+        w.link_cloud_child(&wf, "p", "c", &["s0".into()], None)
+            .unwrap();
         let text = w
             .cloud_turn_inputs(&wf, &child_step("c", "look", false))
             .unwrap();

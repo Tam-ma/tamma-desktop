@@ -144,6 +144,13 @@ struct RunState {
     open_flow_children: Option<(String, Vec<String>)>,
     /// A child that ends `escalate` instead of `complete` once its steps are done.
     escalates_at_end: bool,
+    /// The `sub_flow` stage whose children are still to start, one per answer
+    /// (`sequential`): the stage's step, the stage, and the children left with their number.
+    pending_flow: Option<(
+        StepDirective,
+        MockSubFlowStage,
+        VecDeque<(usize, MockChildFlow)>,
+    )>,
     /// Waits the test scripted (see [`MockBrain::set_playbook_waits`]): `(after stage, wait)`.
     scripted_waits: VecDeque<(String, AwaitHumanDirective)>,
     /// The open wait is a scripted one: `respond` takes any choice and goes on with the
@@ -158,6 +165,9 @@ struct RunState {
 pub struct MockSubFlowStage {
     pub children: Vec<MockChildFlow>,
     pub continue_on_error: bool,
+    /// A `for_each` stage: the spec its answers carry. In `sequential` mode each answer
+    /// starts one child, and the report on it gets the next one.
+    pub for_each: Option<crate::protocol::ForEachSpec>,
 }
 
 /// A `sub_flow` stage of a made-up flow: the child the stage starts, its fixed inputs, the
@@ -453,6 +463,7 @@ impl MockBrain {
             MockSubFlowStage {
                 children: vec![child],
                 continue_on_error: false,
+                for_each: None,
             },
         );
     }
@@ -485,6 +496,17 @@ impl MockBrain {
 
     pub fn count(&self, path: &str) -> usize {
         self.seen().iter().filter(|s| s.path == path).count()
+    }
+
+    /// The child runs `run_id` started, in order.
+    pub fn child_runs(&self, run_id: &str) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .runs
+            .get(run_id)
+            .map(|r| r.children.clone())
+            .unwrap_or_default()
     }
 
     /// Whether the parent fan-in arrived with valid completion proofs for every child.
@@ -1693,13 +1715,29 @@ fn flow_child_report(st: &mut State, run_id: &str, req: &NextStepRequest) -> Opt
 /// `spawn_sub_workflows`. `None` otherwise.
 fn flow_child_spawn(st: &mut State, run_id: &str) -> Option<(u16, Value)> {
     let r = st.runs.get_mut(run_id)?;
-    let stage = r.steps.front()?.clone();
-    let sub = r.flow_children.get(&stage.stage_id)?.clone();
-    r.steps.pop_front();
+    let (stage, sub, mut left) = match r.pending_flow.take() {
+        Some(pending) => pending,
+        None => {
+            let stage = r.steps.front()?.clone();
+            let sub = r.flow_children.get(&stage.stage_id)?.clone();
+            r.steps.pop_front();
+            let left = sub.children.iter().cloned().enumerate().collect();
+            (stage, sub, left)
+        }
+    };
+    let sequential = sub
+        .for_each
+        .as_ref()
+        .is_some_and(|f| f.mode == crate::protocol::ForEachMode::Sequential);
+    let now: Vec<(usize, MockChildFlow)> = if sequential {
+        left.pop_front().into_iter().collect()
+    } else {
+        left.drain(..).collect()
+    };
     let (parent_v2, depth) = (r.protocol_v2, 1 + st.depth_of(run_id));
-    let many = sub.children.len() > 1;
+    let per_target = sub.children.len() > 1 || sub.for_each.is_some();
     let mut spawns = Vec::new();
-    for (i, child) in sub.children.into_iter().enumerate() {
+    for (i, child) in now {
         st.next_run += 1;
         let child_id = format!("run-{}-{}", st.next_run, stage.stage_id);
         let mut steps: VecDeque<StepDirective> = child.steps.into();
@@ -1724,13 +1762,17 @@ fn flow_child_spawn(st: &mut State, run_id: &str) -> Option<(u16, Value)> {
             directive: first,
             inputs: child.inputs,
             reads_stages: child.reads_stages,
-            target: many.then(|| format!("target-{i}")),
+            target: per_target.then(|| format!("target-{i}")),
         });
     }
     let ids: Vec<String> = spawns.iter().map(|c| c.child_run_id.clone()).collect();
+    let for_each = sub.for_each.clone();
     if let Some(r) = st.runs.get_mut(run_id) {
         r.children.extend(ids.iter().cloned());
         r.open_flow_children = Some((stage.stage_id.clone(), ids));
+        if !left.is_empty() {
+            r.pending_flow = Some((stage.clone(), sub, left));
+        }
     }
     let token = mint(st, run_id);
     let d = Decision::SpawnSubWorkflows(SpawnSubWorkflows {
@@ -1739,7 +1781,7 @@ fn flow_child_spawn(st: &mut State, run_id: &str) -> Option<(u16, Value)> {
         await_all: true,
         children: spawns,
         child_states: Vec::new(),
-        for_each: None,
+        for_each,
         output: None,
         count_targets: None,
     });

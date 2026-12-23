@@ -227,6 +227,28 @@ pub enum ForEachTargetSource {
     Truncated,
 }
 
+/// The entry of its caller's target list a `for_each` child is for (its `target-N`). It stays
+/// on this computer: the Brain names the target only by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildItem {
+    /// `N` of `target-N`, from 0.
+    pub index: usize,
+    /// How many entries the list holds.
+    pub total: usize,
+    /// The target id the Brain gave the child (`target-N`).
+    pub id: String,
+    /// The entry itself.
+    pub text: String,
+}
+
+/// Where each child of a `for_each` stage sits in its caller's target list: `indexes[i]` is
+/// the target of the stage's `i`-th child in this answer, out of `total`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildTargets {
+    pub total: usize,
+    pub indexes: Vec<usize>,
+}
+
 /// Extracts an ordered list of local target items from a completed earlier stage's output text.
 ///
 /// Supports:
@@ -462,31 +484,36 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
     }
 
     /// Records that every step of the child run `child_run_id` reads `stages` of its caller's
-    /// run `parent_run_id` (`SubWorkflowSpawn.reads_stages`), before the child's first step.
-    /// The outputs stay on this computer; a step then gets them, or stops as for its own
-    /// `reads_stages` when one is missing. An executor that keeps no step outputs cannot hand
-    /// them over, so by default the child does not start.
+    /// run `parent_run_id` (`SubWorkflowSpawn.reads_stages`) and, for a `for_each` child, the
+    /// target list entry `item` it is for, before the child's first step. They stay on this
+    /// computer; a step then gets them, or stops as for its own `reads_stages` when a stage is
+    /// missing. An executor that keeps no step outputs cannot hand them over, so by default
+    /// the child does not start.
     fn link_child_reads(
         &self,
         _parent_run_id: &str,
         _child_run_id: &str,
         _stages: &[String],
+        _item: Option<&ChildItem>,
     ) -> BrainResult<()> {
         Err(BrainClientError::Local(
             "this computer cannot hand the calling flow's stage outputs to a child flow".into(),
         ))
     }
 
-    /// Keeps what `children` (every child the stage started, in spawn order, with how each
-    /// ended) left as the result of the caller's stage `stage_id` (step `step_seq`) in
-    /// `parent_run_id`, for later stages and later children that name it. An executor that
-    /// keeps no step outputs keeps nothing: a step that names the stage then finds it missing.
+    /// Keeps what `children` (every child the stage started in this answer, in spawn order,
+    /// with how each ended) left as the result of the caller's stage `stage_id` (step
+    /// `step_seq`) in `parent_run_id`, for later stages and later children that name it. For
+    /// a `for_each` stage `targets` says which target each child is for, and the result holds
+    /// every target's child, those of earlier answers too. An executor that keeps no step
+    /// outputs keeps nothing: a step that names the stage then finds it missing.
     fn keep_child_result(
         &self,
         _parent_run_id: &str,
         _stage_id: &str,
         _step_seq: u32,
         _children: &[ChildRunSummary],
+        _targets: Option<&ChildTargets>,
     ) -> BrainResult<()> {
         Ok(())
     }
@@ -712,6 +739,30 @@ struct ForEachStageHistory {
     is_for_each_stage_alias: bool,
     /// Per-target prior outcomes recorded by earlier `for_each` stages (`index -> [(stage_id, ItemOutcome)]`).
     prior_outcomes_by_index: Vec<Vec<(String, ItemOutcome)>>,
+}
+
+/// The entry of `list` (the caller's target list, `None` when it has no complete output) that
+/// the child with target id `target` (`target-N`) is for.
+fn child_item(list: &Option<Vec<String>>, target: Option<&str>) -> BrainResult<ChildItem> {
+    let id = target.unwrap_or_default();
+    let missing = |why: &str| BrainClientError::TargetMissing(format!("{id:?}: {why}"));
+    let list = list
+        .as_ref()
+        .ok_or_else(|| missing("the target list stage has no complete output"))?;
+    let index = id
+        .strip_prefix("target-")
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<usize>().ok())
+        .ok_or_else(|| missing("not a target id"))?;
+    let text = list
+        .get(index)
+        .ok_or_else(|| missing(&format!("the target list holds {} entries", list.len())))?;
+    Ok(ChildItem {
+        index,
+        total: list.len(),
+        id: id.to_owned(),
+        text: text.clone(),
+    })
 }
 
 fn hash_target_list(targets: &[String]) -> String {
@@ -1545,7 +1596,9 @@ impl RemoteRunDriver {
                         },
                     )?;
                     let (seq, stage) = (spawn.step_seq, spawn.stage_id.clone());
-                    let receipt = self.fan_out(run_id, depth, spawn).await?;
+                    let receipt = self
+                        .fan_out(run_id, depth, spawn, &mut for_each_history)
+                        .await?;
                     let resp = self
                         .next(NextStepRequest {
                             run_token: run_token.clone(),
@@ -1687,6 +1740,7 @@ impl RemoteRunDriver {
         parent_id: &str,
         depth: u8,
         spawn: SpawnSubWorkflows,
+        for_each_history: &mut HashMap<String, ForEachStageHistory>,
     ) -> BrainResult<StepReceipt> {
         if spawn.children.is_empty() || spawn.children.len() > limits::MAX_CHILD_SUMMARIES {
             return Err(BrainClientError::Protocol(format!(
@@ -1694,8 +1748,27 @@ impl RemoteRunDriver {
                 limits::MAX_CHILD_SUMMARIES
             )));
         }
+        // A `for_each` stage's children each get their entry of the caller's target list,
+        // found as a `for_each` work step finds its targets. One the list does not hold stops
+        // the stage before any child starts.
+        let target_list = spawn
+            .for_each
+            .as_ref()
+            .map(|spec| self.child_target_list(parent_id, &spawn.stage_id, spec, for_each_history));
+        let items: Vec<Option<ChildItem>> = match &target_list {
+            None => vec![None; spawn.children.len()],
+            Some(list) => spawn
+                .children
+                .iter()
+                .map(|c| child_item(list, c.target.as_deref()).map(Some))
+                .collect::<BrainResult<_>>()?,
+        };
+        let targets = target_list.map(|list| ChildTargets {
+            total: list.map_or(0, |l| l.len()),
+            indexes: items.iter().flatten().map(|i| i.index).collect(),
+        });
         let mut summaries = Vec::with_capacity(spawn.children.len());
-        for child in spawn.children {
+        for (child, item) in spawn.children.into_iter().zip(items) {
             if child.depth > limits::MAX_WORKFLOW_DEPTH || child.depth != depth.saturating_add(1) {
                 return Err(BrainClientError::Protocol(format!(
                     "child depth {} is not allowed under depth {depth} (max {})",
@@ -1717,6 +1790,14 @@ impl RemoteRunDriver {
             })?;
             let child_id = child.child_run_id.clone();
             if self.exec.takes_child(&child.workflow_id) {
+                if item.is_some() {
+                    return Err(self.child_not_started(
+                        &child_id,
+                        BrainClientError::Protocol(
+                            "a child this computer drives itself takes no target list entry".into(),
+                        ),
+                    )?);
+                }
                 let exec = self.exec.clone();
                 let cancel = self.cancel.clone();
                 let parent = parent_id.to_owned();
@@ -1751,21 +1832,14 @@ impl RemoteRunDriver {
                 });
                 continue;
             }
-            if !child.reads_stages.is_empty() {
-                if let Err(e) =
-                    self.exec
-                        .link_child_reads(parent_id, &child_id, &child.reads_stages)
-                {
-                    let code = e.stable_code();
-                    self.store.update_run(
-                        &child_id,
-                        &RunUpdate {
-                            status: Some(status::FAILED),
-                            last_error_code: Some(&code),
-                            ..Default::default()
-                        },
-                    )?;
-                    return Err(e);
+            if !child.reads_stages.is_empty() || item.is_some() {
+                if let Err(e) = self.exec.link_child_reads(
+                    parent_id,
+                    &child_id,
+                    &child.reads_stages,
+                    item.as_ref(),
+                ) {
+                    return Err(self.child_not_started(&child_id, e)?);
                 }
             }
             if let Some(child_inputs) = child.inputs.as_ref() {
@@ -1817,8 +1891,13 @@ impl RemoteRunDriver {
                 summary_id: None,
             });
         }
-        self.exec
-            .keep_child_result(parent_id, &spawn.stage_id, spawn.step_seq, &summaries)?;
+        self.exec.keep_child_result(
+            parent_id,
+            &spawn.stage_id,
+            spawn.step_seq,
+            &summaries,
+            targets.as_ref(),
+        )?;
         let status = if summaries
             .iter()
             .all(|s| s.outcome == ChildOutcome::Completed)
@@ -1855,6 +1934,74 @@ impl RemoteRunDriver {
             votes: None,
             targets: None,
         })
+    }
+
+    /// The caller's target list of the `for_each` stage `stage_id`, read from the stage that
+    /// made it: `spec.from_stage`, or, when that is an earlier `for_each` stage, the listing
+    /// stage it read. `stage_id` is then indexed as such a stage too, for a later one that
+    /// names it. `None` when the list has no complete output.
+    fn child_target_list(
+        &self,
+        parent_id: &str,
+        stage_id: &str,
+        spec: &ForEachSpec,
+        for_each_history: &mut HashMap<String, ForEachStageHistory>,
+    ) -> Option<Vec<String>> {
+        let prior = for_each_history
+            .get(&spec.from_stage)
+            .filter(|h| h.is_for_each_stage_alias)
+            .cloned();
+        let listing = prior
+            .as_ref()
+            .map_or(spec.from_stage.clone(), |h| h.source_listing_stage.clone());
+        let source = if is_wire_id(&listing) {
+            self.exec.for_each_targets(parent_id, &listing)
+        } else {
+            ForEachTargetSource::Missing
+        };
+        let ForEachTargetSource::Targets(targets) = source else {
+            return None;
+        };
+        if stage_id != listing {
+            let alias = for_each_history
+                .get(&listing)
+                .cloned()
+                .or(prior)
+                .unwrap_or_else(|| ForEachStageHistory {
+                    original_count: targets.len(),
+                    targets_digest: hash_target_list(&targets),
+                    source_listing_stage: listing.clone(),
+                    is_for_each_stage_alias: true,
+                    prior_outcomes_by_index: vec![Vec::new(); targets.len()],
+                });
+            for_each_history.insert(
+                stage_id.to_owned(),
+                ForEachStageHistory {
+                    is_for_each_stage_alias: true,
+                    ..alias
+                },
+            );
+        }
+        Some(targets)
+    }
+
+    /// Marks the child run `child_id` failed with `e`'s code before it starts, and hands `e`
+    /// back for the caller to stop on.
+    fn child_not_started(
+        &self,
+        child_id: &str,
+        e: BrainClientError,
+    ) -> BrainResult<BrainClientError> {
+        let code = e.stable_code();
+        self.store.update_run(
+            child_id,
+            &RunUpdate {
+                status: Some(status::FAILED),
+                last_error_code: Some(&code),
+                ..Default::default()
+            },
+        )?;
+        Ok(e)
     }
 
     /// Executes one directive's calls on a blocking thread. The directive is moved into that
@@ -3106,6 +3253,36 @@ mod driver_recovery;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_for_each_child_gets_the_entry_of_its_target_or_none_at_all() {
+        let list = Some(vec!["alpha".to_owned(), "beta".to_owned()]);
+        let item = child_item(&list, Some("target-1")).unwrap();
+        assert_eq!(
+            item,
+            ChildItem {
+                index: 1,
+                total: 2,
+                id: "target-1".into(),
+                text: "beta".into(),
+            }
+        );
+        for (list, target) in [
+            (list.clone(), Some("target-2")),
+            (list.clone(), Some("target-")),
+            (list.clone(), Some("target-+1")),
+            (list.clone(), Some("1")),
+            (list.clone(), None),
+            (None, Some("target-0")),
+        ] {
+            let e = child_item(&list, target).unwrap_err();
+            assert_eq!(
+                e.stable_code(),
+                "for_each.target_missing",
+                "{target:?}: {e}"
+            );
+        }
+    }
 
     #[test]
     fn receipts_carry_digests_and_worst_status() {

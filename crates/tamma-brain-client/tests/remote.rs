@@ -2829,6 +2829,7 @@ impl ExactCallExecutor for ChildLinks {
         parent_run_id: &str,
         child_run_id: &str,
         stages: &[String],
+        _item: Option<&tamma_brain_client::ChildItem>,
     ) -> tamma_brain_client::BrainResult<()> {
         self.links.lock().unwrap().push((
             parent_run_id.into(),
@@ -2844,6 +2845,7 @@ impl ExactCallExecutor for ChildLinks {
         stage_id: &str,
         step_seq: u32,
         children: &[tamma_brain_client::protocol::ChildRunSummary],
+        _targets: Option<&tamma_brain_client::ChildTargets>,
     ) -> tamma_brain_client::BrainResult<()> {
         self.results.lock().unwrap().push((
             parent_run_id.into(),
