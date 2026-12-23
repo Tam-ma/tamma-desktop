@@ -4336,38 +4336,55 @@ fn a_run_missing_from_the_server_lists_goes_local_only_when_the_server_says_so()
             "Sign in to Tamma AI to continue.",
         ))
     };
-    // (what the server says, continues here, what the run says)
-    let cases: [(Option<Result<RunAsked>>, bool, Option<&str>); 8] = [
-        (Some(Ok(RunAsked::Ended)), true, None),
-        (
-            Some(Ok(RunAsked::Rejected)),
-            true,
-            Some("no longer accepts this run"),
-        ),
-        (Some(Ok(RunAsked::Open)), false, None),
-        (None, false, None),
-        (
-            Some(Ok(RunAsked::Unknown)),
-            false,
-            Some("could not find this run"),
-        ),
-        (
-            Some(Ok(RunAsked::WrongAccount)),
-            false,
-            Some("another account or computer"),
-        ),
-        (
-            Some(Ok(RunAsked::Unreachable)),
-            false,
-            Some("could not be reached"),
-        ),
-        (
-            Some(refused()),
-            false,
-            Some("Sign in to Tamma AI to continue."),
-        ),
+    /// What the server says, whether the run continues here, and what the run says.
+    struct Case {
+        asked: Option<Result<RunAsked>>,
+        local: bool,
+        said: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            asked: Some(Ok(RunAsked::Ended)),
+            local: true,
+            said: None,
+        },
+        Case {
+            asked: Some(Ok(RunAsked::Rejected)),
+            local: true,
+            said: Some("no longer accepts this run"),
+        },
+        Case {
+            asked: Some(Ok(RunAsked::Open)),
+            local: false,
+            said: None,
+        },
+        Case {
+            asked: None,
+            local: false,
+            said: None,
+        },
+        Case {
+            asked: Some(Ok(RunAsked::Unknown)),
+            local: false,
+            said: Some("could not find this run"),
+        },
+        Case {
+            asked: Some(Ok(RunAsked::WrongAccount)),
+            local: false,
+            said: Some("another account or computer"),
+        },
+        Case {
+            asked: Some(Ok(RunAsked::Unreachable)),
+            local: false,
+            said: Some("could not be reached"),
+        },
+        Case {
+            asked: Some(refused()),
+            local: false,
+            said: Some("Sign in to Tamma AI to continue."),
+        },
     ];
-    for (asked, local, said) in cases {
+    for Case { asked, local, said } in cases {
         let label = format!("{asked:?}");
         let h = Harness::new();
         drop(h.open());
