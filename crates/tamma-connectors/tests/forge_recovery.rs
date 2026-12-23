@@ -289,12 +289,11 @@ fn a_merge_reply_that_did_not_merge_is_refused_and_leaves_the_pull_request_open(
     let err = fx.err("forge.pr.merge", merge(number));
     assert_eq!(
         err.stable_code(),
-        Some(tamma_connectors::error::codes::NOT_MERGEABLE),
-        "{err:?}"
+        Some(tamma_connectors::error::codes::NOT_MERGEABLE)
     );
     fx.fake.set_offline(true);
     let cached = fx.call("forge.pr.read", json!({"repo":REPO,"number":number}));
-    assert!(cached["pr"]["merged"] != true, "{cached}");
+    assert!(cached["pr"]["merged"] != true);
 }
 
 const OTHER_HEAD: &str = "2222222222222222222222222222222222222222";
@@ -311,8 +310,7 @@ fn a_pull_request_merged_at_another_head_is_not_the_reviewed_merge() {
     let err = fx.err("forge.pr.merge", merge(number));
     assert_eq!(
         err.stable_code(),
-        Some(tamma_connectors::error::codes::HEAD_MISMATCH),
-        "{err:?}"
+        Some(tamma_connectors::error::codes::HEAD_MISMATCH)
     );
 }
 
@@ -330,10 +328,7 @@ fn a_lost_merge_reconciles_only_at_the_head_it_asked_for() {
     fx.fake.gh_set_pr_head(REPO, number, OTHER_HEAD);
     fx.restart();
     let reconciled = fx.svc.reconcile_workflow_effect("merge-1");
-    assert!(
-        reconciled.as_ref().is_none_or(|r| r["merged"] != true),
-        "{reconciled:?}"
-    );
+    assert!(reconciled.as_ref().is_none_or(|r| r["merged"] != true));
 }
 
 /// A receipt kept by an earlier version for an answer that merged nothing replays as a
@@ -359,7 +354,6 @@ fn a_kept_receipt_that_did_not_merge_replays_as_a_refusal() {
     let err = fx.err("forge.pr.merge", merge(number));
     assert_eq!(
         err.stable_code(),
-        Some(tamma_connectors::error::codes::NOT_MERGEABLE),
-        "{err:?}"
+        Some(tamma_connectors::error::codes::NOT_MERGEABLE)
     );
 }
