@@ -842,6 +842,7 @@ fn live_stage_turn_drives_mcp_server_from_agent_config_with_built_in_levels() {
                     model_usage: Vec::new(),
                     usage_reported: None,
                     usage_from_session_log: false,
+                    session_report: None,
                     single_request: false,
                     tool_activity: false,
                 });
@@ -982,6 +983,7 @@ fn live_stage_turn_drives_mcp_server_from_agent_config_with_built_in_levels() {
                 model_usage: Vec::new(),
                 usage_reported: None,
                 usage_from_session_log: false,
+                session_report: None,
                 single_request: false,
                 tool_activity: false,
             })

@@ -1256,9 +1256,10 @@ impl Default for SessionLimits {
 }
 
 /// Folds a follow-up result (from a steer queued before the first result) into the outcome.
+/// Public so tests can build a multi-result turn the way the driver does.
 /// `reported_cost_is_incremental` distinguishes Claude's running session `total_cost_usd`
 /// (`false`, replace with latest) from incremental assistant/per-model `costUSD` (`true`, sum).
-fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
+pub fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
     let output = match (prev.output.is_empty(), next.output.is_empty()) {
         (_, true) => prev.output,
         (true, false) => next.output,
@@ -1337,6 +1338,14 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
             (a, b) => a.or(b),
         },
         usage_from_session_log: false,
+        // Each result reports the session's running totals: the last one has them all.
+        session_report: match (prev.session_report, next.session_report) {
+            (Some(prev), Some(next)) => Some(crate::driver::SessionReport {
+                results: prev.results.saturating_add(next.results),
+                ..next
+            }),
+            (prev, next) => next.or(prev),
+        },
         single_request: false,
         tool_activity: prev.tool_activity || next.tool_activity,
     }

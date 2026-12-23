@@ -2858,7 +2858,10 @@ impl HubState {
         let changed = resumed.is_some_and(|resumed| resumed != session);
         let reported = ClaudeBaseline::reported(outcome, resumed.is_none() || changed);
         let totals = match resumed {
-            None => SessionTotals::TurnOwn,
+            None => {
+                crate::claude_totals::own_session(outcome);
+                SessionTotals::TurnOwn
+            }
             // Claude can answer under another session (a fork or a reset), which may carry
             // history: its numbers seed that session's baseline, and the turn is an estimate.
             Some(resumed) if changed => {
@@ -10870,6 +10873,7 @@ impl ProviderHub {
                     model_usage: Vec::new(),
                     usage_reported: None,
                     usage_from_session_log: false,
+                    session_report: None,
                     single_request: false,
                     tool_activity,
                 },

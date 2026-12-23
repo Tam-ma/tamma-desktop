@@ -2844,3 +2844,55 @@ fn write_roots_without_a_sandbox_launcher_refuse_the_turn() {
     );
     assert!(!err.outcome_uncertain, "nothing ran");
 }
+
+/// Two `result` frames recorded from ONE real Claude process (a second user message queued
+/// mid-turn, as a steer), scrubbed of ids. `total_cost_usd` and every `modelUsage` entry are
+/// the session's running totals across results; top-level `usage` is per result.
+const TWO_RESULTS: &str = include_str!("../../tests/fixtures/claude-two-results.jsonl");
+
+fn recorded_results() -> Vec<serde_json::Value> {
+    TWO_RESULTS
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_processs_results_report_cumulative_model_usage_and_the_last_report_is_the_sessions() {
+    let frames = recorded_results();
+    assert_eq!(frames.len(), 2);
+    let haiku = |frame: &serde_json::Value, key: &str| {
+        frame["modelUsage"]["claude-haiku-4-5"][key]
+            .as_u64()
+            .unwrap()
+    };
+    // The recorded fact: the second result's `modelUsage` holds the first's tokens too, while
+    // its top-level `usage` is its own.
+    assert_eq!(haiku(&frames[0], "outputTokens"), 153);
+    assert_eq!(haiku(&frames[1], "outputTokens"), 193);
+    assert_eq!(haiku(&frames[1], "cacheCreationInputTokens"), 7_302 + 200);
+    assert_eq!(frames[1]["usage"]["output_tokens"], 40);
+    assert!(frames[1]["total_cost_usd"].as_f64() > frames[0]["total_cost_usd"].as_f64());
+
+    let first = crate::drivers::harness::claude_result_from_value(&frames[0]).unwrap();
+    let second = crate::drivers::harness::claude_result_from_value(&frames[1]).unwrap();
+    let merged = merge_outcome(first, second.clone());
+    let report = merged.session_report.clone().unwrap();
+    // The session totals are the last result's, never a sum of results.
+    assert_eq!(report.results, 2);
+    assert_eq!(report.cost_micros, second.reported_cost_micros);
+    assert_eq!(
+        report.models,
+        second.session_report.as_ref().unwrap().models
+    );
+    let in_report = |model: &str| {
+        report
+            .models
+            .iter()
+            .find(|e| e.model == model)
+            .unwrap()
+            .usage
+    };
+    assert_eq!(in_report("claude-haiku-4-5").output_tokens, 193);
+    assert_eq!(merged.reported_cost_micros, second.reported_cost_micros);
+}

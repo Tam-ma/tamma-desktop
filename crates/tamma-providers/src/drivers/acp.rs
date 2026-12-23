@@ -1757,6 +1757,7 @@ impl AcpDriver {
                 model_usage: st.model_usage(),
                 usage_reported: st.reported().any().then(|| st.reported()),
                 usage_from_session_log: false,
+                session_report: None,
                 single_request: false,
                 tool_activity: false,
             };

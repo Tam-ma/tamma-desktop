@@ -43,6 +43,7 @@ fn outcome(model: Option<&str>, usage: TokenUsage, reported: Option<UsageReporte
         model_usage: Vec::new(),
         usage_reported: reported,
         usage_from_session_log: false,
+        session_report: None,
         single_request: false,
         tool_activity: false,
     }
@@ -960,6 +961,67 @@ fn the_claude_session_cap_evicts_the_oldest_session_not_the_first_by_id() {
     assert_eq!(cost(&resumed), reported(250_000));
 }
 
+/// A turn whose Claude process gave two results (a queued steer ran as a follow-up), recorded
+/// from a real process: both report the session's running totals. The turn's own tokens are
+/// the last result's, and the session's next resume is charged the exact difference.
+#[test]
+fn a_turn_with_two_claude_results_keeps_the_last_as_the_session_totals() {
+    let fx = Fixture::with_billing(Billing::Api);
+    let frames: Vec<Value> = include_str!("fixtures/claude-two-results.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let first = claude_result_from_value(&frames[0]).unwrap();
+    let second = claude_result_from_value(&frames[1]).unwrap();
+    let turn = tamma_providers::drivers::claude::merge_outcome(first, second);
+    let record = fx.claude_step(turn, None);
+    let haiku = |r: &TurnUsageRecord| {
+        r.trace
+            .model_usage
+            .iter()
+            .find(|e| e.model == "claude-haiku-4-5")
+            .map(|e| e.usage)
+    };
+    // 153 + 40 output tokens across the two results, not 153 + 193.
+    assert_eq!(haiku(&record).unwrap().output_tokens, 193);
+    assert_eq!(haiku(&record).unwrap().cache_write_input_tokens, 7_502);
+    let total = |frame: &Value| (frame["total_cost_usd"].as_f64().unwrap() * 1e6).round() as i64;
+    assert_eq!(cost(&record), reported(total(&frames[1])));
+
+    // The next turn resumes the session: its result's totals hold this turn's on top.
+    let mut next = frames[1].clone();
+    next["total_cost_usd"] = json!(frames[1]["total_cost_usd"].as_f64().unwrap() + 0.002);
+    let line = &mut next["modelUsage"]["claude-haiku-4-5"];
+    for (key, more) in [
+        ("inputTokens", 10),
+        ("outputTokens", 60),
+        ("cacheReadInputTokens", 7_502),
+    ] {
+        line[key] = json!(line[key].as_u64().unwrap() + more);
+    }
+    let resumed = fx.claude_step(
+        claude_result_from_value(&next).unwrap(),
+        Some("session-placeholder"),
+    );
+    assert!(
+        !has_note(&resumed, cost_note::SESSION_BASELINE_UNKNOWN),
+        "{:?}",
+        resumed.cost_notes
+    );
+    assert_eq!(cost(&resumed), reported(total(&next) - total(&frames[1])));
+    let share = haiku(&resumed).unwrap();
+    assert_eq!(
+        (
+            share.input_tokens,
+            share.output_tokens,
+            share.cached_input_tokens
+        ),
+        (10, 60, 7_502)
+    );
+    // The helper model that did nothing this turn has no share.
+    assert_eq!(resumed.trace.model_usage.len(), 1);
+}
+
 /// `claude_cost_totals` as builds up to 0.1.70 read it: plain costs, and any other shape fails
 /// the whole state.
 #[derive(serde::Deserialize)]
@@ -1731,6 +1793,7 @@ fn ambiguous_multi_model_turn_records_unknown_and_keeps_launched_model_separate(
         model_usage: Vec::new(),
         usage_reported: Some(UsageReported::all()),
         usage_from_session_log: false,
+        session_report: None,
         single_request: false,
         tool_activity: false,
     });
@@ -1787,6 +1850,7 @@ fn ambiguous_multi_model_turn_records_unknown_and_keeps_launched_model_separate(
         model_usage: Vec::new(),
         usage_reported: Some(UsageReported::all()),
         usage_from_session_log: false,
+        session_report: None,
         single_request: false,
         tool_activity: false,
     });
@@ -1881,6 +1945,7 @@ fn unreported_model_and_launch_only_opus_stay_unknown_with_estimated_cost() {
         model_usage: Vec::new(),
         usage_reported: Some(UsageReported::all()),
         usage_from_session_log: false,
+        session_report: None,
         single_request: false,
         tool_activity: false,
     });
@@ -2404,6 +2469,7 @@ fn unattributed_remainder_stays_its_own_entry_and_matches_ledger_and_finish_even
         }],
         usage_reported: Some(UsageReported::all()),
         usage_from_session_log: false,
+        session_report: None,
         single_request: false,
         tool_activity: false,
     });
@@ -2747,6 +2813,7 @@ fn contentless_failed_attempt_preserves_reported_model_cost_and_finish_roles() {
         model_usage: Vec::new(),
         usage_reported: Some(UsageReported::all()),
         usage_from_session_log: false,
+        session_report: None,
         single_request: true,
         tool_activity: false,
     });
@@ -2767,6 +2834,7 @@ fn contentless_failed_attempt_preserves_reported_model_cost_and_finish_roles() {
         model_usage: Vec::new(),
         usage_reported: Some(UsageReported::all()),
         usage_from_session_log: false,
+        session_report: None,
         single_request: true,
         tool_activity: false,
     });
@@ -2798,6 +2866,7 @@ fn contentless_failed_attempt_preserves_reported_model_cost_and_finish_roles() {
         model_usage: Vec::new(),
         usage_reported: Some(UsageReported::all()),
         usage_from_session_log: false,
+        session_report: None,
         single_request: true,
         tool_activity: false,
     });
@@ -3105,6 +3174,7 @@ fn failed_attempt_with_partial_outcome_on_error_settles_model_and_charge() {
         }],
         usage_reported: Some(UsageReported::all()),
         usage_from_session_log: false,
+        session_report: None,
         single_request: false,
         tool_activity: true,
     };

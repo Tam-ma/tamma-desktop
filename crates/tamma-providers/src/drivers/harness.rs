@@ -1401,6 +1401,13 @@ fn claude_result_outcome(
         model,
         launched_model: launched,
         aux_models,
+        session_report: (cost.is_some() || !model_usage.is_empty()).then(|| {
+            crate::driver::SessionReport {
+                cost_micros: cost,
+                models: model_usage.clone(),
+                results: 1,
+            }
+        }),
         model_usage,
         usage_reported: Some(total_reported),
         usage_from_session_log: false,
@@ -1650,6 +1657,7 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
         model_usage: Vec::new(),
         usage_reported: Some(reported),
         usage_from_session_log: false,
+        session_report: None,
         single_request: false,
         tool_activity: false,
     })

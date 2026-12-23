@@ -643,6 +643,7 @@ impl ProviderDriver for ScriptedDriver {
             model_usage: Vec::new(),
             usage_reported: None,
             usage_from_session_log: false,
+            session_report: None,
             single_request: false,
             tool_activity: false,
         })
@@ -814,6 +815,7 @@ impl ScriptedDriver {
             model_usage: Vec::new(),
             usage_reported: None,
             usage_from_session_log: false,
+            session_report: None,
             single_request: false,
             tool_activity: exec.saw_tool_activity(),
         };

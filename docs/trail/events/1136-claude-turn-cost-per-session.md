@@ -68,9 +68,16 @@ notes turns whose session totals were lost.
 - A model can have several `model_usage` entries (a costed one and an uncovered remainder, or
   one that only streamed). Baselines and shares sum them per model, and a model missing from a
   turn is no counter restart.
-- No recorded real Claude frame in the repo shows whether `modelUsage` is cumulative across
-  several results in one process, so the driver's sum across results (`merge_outcome`) was
-  left alone (TAM-156).
+- One Claude process can emit several `result` frames in one turn (a queued steer runs as a
+  follow-up). A real capture (`tests/fixtures/claude-two-results.jsonl`) shows that
+  `total_cost_usd` and every `modelUsage` entry are running totals across those results, while
+  top-level `usage` is per result. The driver keeps the last result's raw totals as
+  `TurnOutcome::session_report`, and baselines come only from it; summing results' `modelUsage`
+  inflated the baseline. The CLI also reports `model_usage_since_last_result` and
+  `result_index`. Exact per-model cost differences are TAM-156.
+- The capture needed a real account: a throwaway `CLAUDE_CONFIG_DIR` has no sign-in. It ran on
+  the account folder by a recorded exception, with `--no-session-persistence`, no tools, no MCP
+  servers and one process. The command line is kept with the raw capture.
 - `state.json` is pretty-printed: 4096 baselines are 1.4–2.3 MiB per account. Baselines are
   dropped after 30 days untouched (Claude Code's default transcript retention); moving them
   out of `state.json` is TAM-157.

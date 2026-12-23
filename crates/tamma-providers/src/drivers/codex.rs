@@ -1218,6 +1218,7 @@ impl CodexTurn {
             model_usage,
             usage_reported: Some(self.usage_reported),
             usage_from_session_log: false,
+            session_report: None,
             single_request: false,
             tool_activity: false,
         }

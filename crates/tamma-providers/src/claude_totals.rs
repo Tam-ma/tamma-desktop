@@ -59,11 +59,10 @@ impl ClaudeBaseline {
     /// numbers are its totals whichever way the cost was reported; a resumed session keeps only
     /// a reported `total_cost_usd`, since summed per-message costs do not say what came before.
     pub(crate) fn reported(outcome: &TurnOutcome, new_session: bool) -> Option<Self> {
-        let cost_micros = outcome
-            .reported_cost_micros
-            .filter(|_| new_session || !outcome.reported_cost_is_incremental)?;
-        let models = (!outcome.model_usage.is_empty()).then(|| {
-            per_model(&outcome.model_usage)
+        let (total, models) = session_numbers(outcome);
+        let cost_micros = total.or_else(|| outcome.reported_cost_micros.filter(|_| new_session))?;
+        let models = (!models.is_empty()).then(|| {
+            models
                 .into_iter()
                 .map(|(model, (usage, _))| (model, usage))
                 .collect()
@@ -93,6 +92,39 @@ fn per_model(entries: &[ModelTokenUsage]) -> ModelTotals {
     models
 }
 
+/// The session's running totals as `outcome` reports them: the last result's raw totals when the
+/// driver kept them ([`TurnOutcome::session_report`]), else the outcome's own numbers. A turn
+/// with several results sums them in `model_usage`, so that is never a session total then.
+fn session_numbers(outcome: &TurnOutcome) -> (Option<Micros>, ModelTotals) {
+    match &outcome.session_report {
+        Some(report) => (report.cost_micros, per_model(&report.models)),
+        None => (
+            outcome
+                .reported_cost_micros
+                .filter(|_| !outcome.reported_cost_is_incremental),
+            per_model(&outcome.model_usage),
+        ),
+    }
+}
+
+/// A new session's numbers are the turn's own. With several results in the turn, the last
+/// result's running totals are the turn's per-model numbers, not the sum of every result's.
+/// A single result's numbers stay as the driver reconciled them with the streamed messages.
+pub(crate) fn own_session(outcome: &mut TurnOutcome) {
+    let Some(report) = outcome
+        .session_report
+        .as_ref()
+        .filter(|r| r.results > 1 && !r.models.is_empty())
+    else {
+        return;
+    };
+    outcome.model_usage = report.models.clone();
+    outcome.usage = outcome
+        .model_usage
+        .iter()
+        .fold(TokenUsage::default(), |sum, entry| plus(sum, entry.usage));
+}
+
 /// Turns a continued session's numbers into this turn's share of them, given the session's
 /// baseline. The cost share needs a reported `total_cost_usd` at least the baseline's; the
 /// token share needs a per-model baseline that no counter has gone below. A turn with no
@@ -108,10 +140,8 @@ pub(crate) fn take_share(
         forget(outcome);
         return SessionTotals::BaselineUnknown;
     };
-    let Some(total) = outcome
-        .reported_cost_micros
-        .filter(|_| !outcome.reported_cost_is_incremental)
-    else {
+    let (total, now) = session_numbers(outcome);
+    let Some(total) = total else {
         forget(outcome);
         return SessionTotals::TotalNotReported;
     };
@@ -119,8 +149,7 @@ pub(crate) fn take_share(
         forget(outcome);
         return SessionTotals::BaselineUnknown;
     };
-    if !outcome.model_usage.is_empty() {
-        let now = per_model(&outcome.model_usage);
+    if !now.is_empty() {
         match &prior.models {
             None => forget_tokens(outcome),
             Some(before) if counters_restarted(before, &now) => {
