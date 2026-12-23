@@ -186,7 +186,7 @@ export function normalizeDetail(v: unknown): RequirementsDetail | null {
         round: n(round["round"]),
         answers: arr(round["answers"]).map((a) => ({ questionId: s(obj(a)["question_id"]), answer: s(obj(a)["answer"]) })),
         note: sOrNull(round["note"]),
-        byPerson: round["by"] === undefined || round["by"] === null || round["by"] === "person",
+        byPerson: round["by"] === undefined || round["by"] === null,
       };
     }),
     document: sOrNull(o["document"]),

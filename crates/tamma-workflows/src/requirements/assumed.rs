@@ -177,9 +177,6 @@ pub struct Assumed {
     /// What it came from: `assumptions` (named by the Orchestrator), `document` (the
     /// requirements writer's), or an Orchestrator's `answer`, `note` or `change`.
     pub from: String,
-    /// The id its words go by in the asked items, when they are listed there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
 }
 
 impl Assumed {
@@ -206,7 +203,6 @@ impl Assumed {
             changes,
             by: by.to_owned(),
             from: from.to_owned(),
-            source: None,
         }
     }
 
@@ -233,6 +229,15 @@ pub(crate) fn persons_words(words: &str, answer: &str, options: &[String]) -> bo
         return said == answer || number(&said) == Some(n + 1);
     }
     format!(" {said} ").contains(&format!(" {answer} "))
+}
+
+/// Whether `text` is the person's whole message `words` (letters and digits compared as
+/// [`persons_words`] does): an excerpt can say the opposite of what they meant ("allow
+/// bookings that cross midnight" out of "Do not allow bookings that cross midnight"), so only
+/// the whole message counts as theirs.
+pub(crate) fn whole_message(words: &str, text: &str) -> bool {
+    let text = plain(text);
+    !text.is_empty() && plain(words) == text
 }
 
 /// `s` as a whole number written in ASCII or Arabic-Indic digits (`2`, `٢`, `۲`).
@@ -289,10 +294,17 @@ pub(crate) fn read_kept(v: Option<Value>) -> Vec<Assumed> {
                 changes: None,
                 by: "tamma".into(),
                 from: UNREADABLE.into(),
-                source: None,
             }]
         }),
     }
+}
+
+/// What of Tamma's assumptions is left once the person asks for a change of their own at
+/// approval: the writer's (the rewrite replaces them with its own) and every one that may
+/// change existing behaviour, which stays until the person approves it (the unreadable marker
+/// among them). Only those that keep existing behaviour are settled by the person's change.
+pub(crate) fn after_persons_change(assumed: &mut Vec<Assumed>) {
+    assumed.retain(|a| a.from == DOCUMENT || a.may_change_existing());
 }
 
 /// Whether Tamma's assumptions keep a requirements approval with the person, whatever the
@@ -481,6 +493,62 @@ mod tests {
             ..kept
         };
         assert!(hold_for_person(&[orc], true));
+    }
+
+    #[test]
+    fn only_the_whole_message_is_the_persons() {
+        let words = "Do not allow bookings that cross midnight.";
+        assert!(whole_message(
+            words,
+            "do not allow bookings that cross midnight"
+        ));
+        assert!(!whole_message(words, "allow bookings that cross midnight"));
+        assert!(!whole_message(words, ""));
+        assert!(whole_message(
+            "لا تسمح بالحجز بعد منتصف الليل",
+            "لا تسمح بالحجز بعد منتصف الليل."
+        ));
+        assert!(!whole_message(
+            "لا تسمح بالحجز بعد منتصف الليل",
+            "تسمح بالحجز بعد منتصف الليل"
+        ));
+    }
+
+    #[test]
+    fn the_persons_change_settles_only_what_keeps_existing_behaviour() {
+        let entry = |from: &str, keeps: Option<bool>| Assumed {
+            about: String::new(),
+            chose: format!("{from} {keeps:?}"),
+            keeps_existing: keeps,
+            why: None,
+            ask_id: None,
+            changes: None,
+            by: "orchestrator".into(),
+            from: from.into(),
+        };
+        let mut assumed = vec![
+            entry("assumptions", Some(true)),
+            entry("assumptions", Some(false)),
+            entry("change", Some(false)),
+            entry("note", None),
+            entry(UNREADABLE, None),
+            entry(DOCUMENT, Some(true)),
+        ];
+        after_persons_change(&mut assumed);
+        let left: Vec<(&str, Option<bool>)> = assumed
+            .iter()
+            .map(|a| (a.from.as_str(), a.keeps_existing))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                ("assumptions", Some(false)),
+                ("change", Some(false)),
+                ("note", None),
+                (UNREADABLE, None),
+                (DOCUMENT, Some(true)),
+            ]
+        );
     }
 
     #[test]

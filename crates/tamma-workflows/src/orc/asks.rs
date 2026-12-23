@@ -79,9 +79,6 @@ pub(crate) struct Ask<'a> {
     /// `stage == "approve"`. Stored locally in the wake-up context (never in events) and
     /// delivered fenced to the Orchestrator turn so it never approves blind.
     pub draft_document: Option<&'a str>,
-    /// Tamma's assumptions the drafted requirements rest on (`requirements::assumed`), when
-    /// `kind == REQUIREMENTS` and `stage == "approve"`: their own field, never in the text.
-    pub assumptions: Value,
 }
 
 /// The Orchestrator's run behind `work_id`, when an ask of that run goes to the Orchestrator
@@ -193,9 +190,6 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
     });
     if let Some(doc) = draft_document {
         context["draft_document"] = json!(doc);
-    }
-    if ask.assumptions.as_array().is_some_and(|a| !a.is_empty()) {
-        context["assumptions"] = ask.assumptions.clone();
     }
     let message_id = crate::orc::run_wake_with(tx, wf, WAKE_KIND, text, REASON, context, now)?;
     crate::inputs::keep(

@@ -312,7 +312,7 @@ impl Ledger {
         let assumed: Vec<String> = self
             .items
             .iter()
-            .filter(|i| i.kind == SourceKind::Assumption && i.role == Role::Ask)
+            .filter(|i| i.kind == SourceKind::Assumption)
             .map(|i| format!("- {}", i.line()))
             .collect();
         let assumed = if assumed.is_empty() {

@@ -8872,7 +8872,6 @@ impl Workflows {
                 note,
                 task: Value::Null,
                 draft_document: None,
-                assumptions: Value::Null,
             },
             now,
         )?;

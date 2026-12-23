@@ -8539,19 +8539,30 @@ fn a_forwarded_no_preference_keeps_the_orchestrators_change_its_assumption() {
         ORC_MIDNIGHT_CHANGE,
     );
 
-    // The person's own change at approval replaces Tamma's: the rewrite states its own
-    // assumptions (none here), and a clean draft is approved at this dial.
+    // Scenario A: the person's own change at approval does not approve Tamma's change, which
+    // may change existing behaviour: it stays, and the rewrite still waits for them.
     model.push("write", export_draft(json!([])));
     let wait = get(&wf, &run)["wait"]["wait_id"].clone();
     wf.requirements_respond(
         json!({"run_id": run, "wait_id": wait, "choice": "change",
-            "change": "Keep midnight bookings as they are today."}),
+            "change": "Also show the export button on the dashboard."}),
         "local:test",
     )
     .unwrap();
     let r = get(&wf, &run);
-    assert!(r["assumptions"].as_array().unwrap().is_empty(), "{r}");
-    assert_eq!(r["status"], "completed", "{r}");
+    assert!(
+        r["assumptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["from"] == "change" && a["chose"] == ORC_MIDNIGHT_CHANGE),
+        "{r}"
+    );
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    // Their approval settles it.
+    respond(&wf, &run, "approve");
+    assert_eq!(get(&wf, &run)["status"], "completed");
 }
 
 #[test]
@@ -8566,4 +8577,370 @@ fn a_forwarded_arabic_no_preference_keeps_the_orchestrators_change_its_assumptio
         "لا تفضيل لدي؛ التذكرة لا تحدد ذلك. استخدم حكمك والتزم بالطلب الأصلي.",
         "(٢) في لندن، يُسمح بأي حجز يتجاوز منتصف الليل ما دام ضمن ساعات العمل.",
     );
+}
+
+/// An excerpt of the person's message can say the opposite of what they meant: a change passed
+/// on that is not their whole message is Tamma's assumption, beside their own words.
+#[test]
+fn an_excerpted_change_is_tammas_not_the_persons() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    forwarded_change(
+        &h,
+        &model,
+        &wf,
+        "Do not allow bookings that cross midnight",
+        "allow bookings that cross midnight",
+    );
+}
+
+/// "not CSV" contains "CSV": an excerpted answer may be passed on, but the person's whole
+/// message is kept beside it as their note, and a whole option they did not pick is refused.
+#[test]
+fn an_excerpted_answer_keeps_the_persons_whole_message() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    set_dial(&wf, 75);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Which export format?", "options": ["CSV export", "PDF export"]}]}),
+    );
+    let started = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Invoice export",
+                "brief": "Let people export invoices",
+                "input": {"original_request": "Let people export invoices"},
+                "requirements": {"origin": "chat", "request_id": "msg-1"}}),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    let qid = r["wait"]["questions"][0]["id"].as_str().unwrap().to_owned();
+
+    tamma_says(&h, "Thanks.", vec![]);
+    let msg = person_says(&wf, "not CSV")["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let forward = |answer: &str| ToolCall {
+        tool: "workflow.answer".into(),
+        args: json!({"workflow_id": work, "choice": "answer",
+            "answers": [{"question_id": qid, "answer": answer}], "person_message_id": msg}),
+    };
+    tamma_says(
+        &h,
+        "Passing it on.",
+        vec![forward("CSV export"), forward("CSV")],
+    );
+    tamma_says(&h, "Done.", vec![]);
+    let out = person_says(&wf, "Thanks");
+    let results = out["tool_results"].as_array().unwrap();
+    assert_ne!(results[0]["status"], "completed", "{out}");
+    assert_eq!(results[1]["status"], "completed", "{out}");
+
+    let r = get(&wf, &run);
+    let round = &r["answers"][0];
+    assert!(round["by"].is_null(), "{r}");
+    assert_eq!(round["note"], "not CSV", "{r}");
+    let incorporate = model.last_prompt("incorporate");
+    assert!(incorporate.contains("not CSV"), "{incorporate}");
+}
+
+/// At a dial that keeps resolving ambiguity for the person, the Orchestrator cannot answer the
+/// round's other questions itself beside the one answer the person gave.
+#[test]
+fn the_orchestrator_cannot_answer_the_rest_of_a_round_the_person_is_given() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    set_dial(&wf, 75);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [
+            {"text": "Who can export invoices?", "options": ["Admins", "Everyone"]},
+            {"text": "Which format?", "options": ["CSV", "PDF"]},
+            {"text": "Which date range?", "options": ["This month", "Any"]}]}),
+    );
+    let started = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Invoice export",
+                "brief": "Let people export invoices",
+                "input": {"original_request": "Let people export invoices"},
+                "requirements": {"origin": "chat", "request_id": "msg-1"}}),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert!(r["held_for"].is_null(), "{r}");
+    let ids: Vec<String> = r["wait"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids.len(), 3, "{r}");
+
+    tamma_says(&h, "Thanks.", vec![]);
+    let msg = person_says(&wf, "Admins")["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mine = |id: &str, chose: &str| {
+        json!({"about": "Export", "chose": chose, "keeps_existing": true,
+            "why": "The ticket does not say", "ask_id": id})
+    };
+    tamma_says(
+        &h,
+        "Passing it on.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer",
+                "answers": [{"question_id": ids[0], "answer": "Admins"}],
+                "assumptions": [mine(&ids[1], "CSV"), mine(&ids[2], "Any")],
+                "person_message_id": msg}),
+        }],
+    );
+    tamma_says(&h, "Done.", vec![]);
+    let out = person_says(&wf, "Thanks");
+    assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(r["answers"].as_array().unwrap().is_empty(), "{r}");
+}
+
+/// The Orchestrator answered a question of its round; the writer still lists it as an open
+/// point. Tamma's choice settles nothing for the person: after they approve, the point is
+/// still asked before planning.
+#[test]
+fn a_question_tamma_answered_stays_an_open_point_the_person_settles() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    set_dial(&wf, 100);
+    allow_resolve_ambiguity(&wf);
+    model.push("assess", vague());
+    let (work, run) = start(&wf, "Let people export invoices");
+    assert_eq!(get(&wf, &run)["held_for"], "orchestrator");
+    let (wake, body) = ask_wakes(&h).pop().unwrap();
+    let question = body["ask"]["questions"][0].clone();
+    let text = question["text"].as_str().unwrap().to_owned();
+    model.push(
+        "write",
+        json!({"issueId": "local", "criteria": [
+            {"id": "AC-1", "form": "checklist", "statement": "Invoices can be exported as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]},
+        ], "summary": "Invoice export.", "outOfScope": [], "assumptions": [],
+        "openPoints": [text]}),
+    );
+    tamma_says(
+        &h,
+        "Answering.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer",
+                "note": "Admins only, as today.",
+                "assumptions": [{"about": text, "chose": "Admins only", "keeps_existing": true,
+                    "why": "Only admins see invoices today", "ask_id": question["id"]}]}),
+        }],
+    );
+    tamma_says(&h, "Answered.", vec![]);
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+
+    respond(&wf, &run, "approve");
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    wf.drive(&work).unwrap();
+    assert_eq!(work_status(&wf, &work), "waiting");
+    let task = open_points_task(&wf, &work);
+    let asked: Vec<&str> = task["subject"]["questions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the point is still the person's: {task}"))
+        .iter()
+        .filter_map(|q| q["question"].as_str())
+        .collect();
+    assert!(asked.iter().any(|q| q.contains(&text)), "{asked:?}");
+}
+
+/// Scenario B: Tamma's choice that keeps existing behaviour is settled by the person's own
+/// change at approval, and the clean rewrite is approved at the dial.
+#[test]
+fn the_persons_change_settles_tammas_choice_that_keeps_existing_behaviour() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    set_dial(&wf, 100);
+    allow_resolve_ambiguity(&wf);
+    model.push("assess", vague());
+    let (work, run) = start(&wf, "Let people export invoices");
+    let (wake, body) = ask_wakes(&h).pop().unwrap();
+    let qid = body["ask"]["questions"][0]["id"].clone();
+    // The writer leaves a point open, so the person sees the draft.
+    model.push(
+        "write",
+        json!({"issueId": "local", "criteria": [
+            {"id": "AC-1", "form": "checklist", "statement": "Admins can export invoices.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]},
+        ], "summary": "Invoice export.", "outOfScope": [], "assumptions": [],
+        "openPoints": ["Which date range can be exported?"]}),
+    );
+    tamma_says(
+        &h,
+        "Answering.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer", "assumptions": [
+                {"about": "Who can export?", "chose": "Admins only", "keeps_existing": true,
+                 "why": "Only admins see invoices today", "ask_id": qid}]}),
+        }],
+    );
+    tamma_says(&h, "Answered.", vec![]);
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    let r = get(&wf, &run);
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(
+        r["assumptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["chose"] == "Admins only"),
+        "{r}"
+    );
+
+    model.push("write", export_draft(json!([])));
+    let wait = r["wait"]["wait_id"].clone();
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": wait, "choice": "change",
+            "change": "Any date range can be exported."}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &run);
+    assert!(r["assumptions"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(r["status"], "completed", "{r}");
+}
+
+/// Scenario C: a kept list of assumptions this build cannot read stays unreadable through the
+/// person's change, and every draft waits for the person.
+#[test]
+fn an_unreadable_assumptions_list_survives_the_persons_change() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push(
+        "write",
+        export_draft(json!([{"about": "Totals", "chose": "Totals round half up.",
+            "keeps_existing": false, "changes": "Totals rounded down today", "why": "Ticket"}])),
+    );
+    let (_, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    assert_eq!(get(&wf, &run)["waiting_for_you"], true);
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let n = db
+        .execute(
+            "UPDATE receipts SET response = '\"broken\"' WHERE scope = 'inputs.kept.requirements.assumed' AND command_id = ?1",
+            [&run],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    drop(db);
+    let r = get(&wf, &run);
+    assert!(
+        r["assumptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["from"] == "unreadable"),
+        "{r}"
+    );
+
+    model.push("write", export_draft(json!([])));
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "change",
+            "change": "Also show the export button on the dashboard."}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &run);
+    assert!(
+        r["assumptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["from"] == "unreadable"),
+        "{r}"
+    );
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+}
+
+/// A kept list of changes this build cannot read refuses the next change rather than reading
+/// it as empty and writing over it.
+#[test]
+fn an_unreadable_changes_list_is_not_written_over() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    model.push("write", export_draft(json!([])));
+    let (_, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    model.push("write", export_draft(json!([])));
+    let r = get(&wf, &run);
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "change",
+            "change": "Also show the export button on the dashboard."}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let corrupt = |db: &rusqlite::Connection| {
+        db.execute(
+            "UPDATE receipts SET response = '\"broken\"' WHERE scope = 'inputs.kept.requirements.changes' AND command_id = ?1",
+            [&run],
+        )
+        .unwrap()
+    };
+    assert_eq!(corrupt(&db), 1);
+    let err = wf
+        .requirements_respond(
+            json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "change",
+                "change": "And a PDF export."}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert!(err.message.contains("could not be read"), "{}", err.message);
+    let kept: String = db
+        .query_row(
+            "SELECT response FROM receipts WHERE scope = 'inputs.kept.requirements.changes' AND command_id = ?1",
+            [&run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, "\"broken\"");
+    assert_eq!(get(&wf, &run)["stage"], "approve");
 }

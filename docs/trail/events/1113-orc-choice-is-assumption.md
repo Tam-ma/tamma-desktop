@@ -20,6 +20,10 @@ Now every round and change keeps its author. Tamma's text becomes `SourceKind::A
 - ENGINE_API_VERSION went to 4 here, once for all of 0.1.71 (structured assumptions, criterion `source`, `workflow.answer` `assumptions`, #1086's step report and hash locks, #1109's `restates`). Flows gate on `requires.engine: ">=4"`.
 - Matching forwarded answers against the person's words has to work in any script: NFKC, case folded, combining marks (Arabic harakat) and tatweel left out, never folded to ASCII. A picked option counts by its text or its number.
 - 0.1.70 reads the writer's assumptions as a string or `x["description"]`. Keeping `description` accepted lets the stored flows send one shape to both engines.
+- Only the person's whole message is theirs. An excerpt can invert it: "allow bookings that cross midnight" out of "Do not allow bookings that cross midnight", or "CSV" out of "not CSV". A change or note passed on counts as the person's only when it is the whole message, and the whole message is always kept beside an excerpted answer.
+- An author tag has to be checked everywhere a round is read, not only in prompts. `approved_requirements` let a Tamma round note settle open points until it filtered on `by_person()`.
+- The person's change at approval settles only Tamma's assumptions that keep existing behaviour. Anything that may change it stays until they approve it, and so does the unreadable marker.
+- Kept lists that cannot be read fail closed. The assumptions list reads as an "unreadable" entry that keeps the approval with the person. The changes list refuses the next change rather than being read as empty and written over.
 
 ## Keep doing
 - Decide attribution in the app from what it recorded (card, verified person message). Never take a step's own label for its text.

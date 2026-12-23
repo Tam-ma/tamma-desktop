@@ -482,11 +482,19 @@ pub(crate) fn release_trouble(conn: &Connection, workflow_id: &str) -> Result<us
 
 pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
     let mut d = local_data(conn, run_id)?;
-    d.change_by = crate::inputs::kept(conn, CHANGE_BY_SCOPE, run_id)?
-        .and_then(|v| v.as_str().map(str::to_owned));
+    d.change_by = change_author(crate::inputs::kept(conn, CHANGE_BY_SCOPE, run_id)?);
     d.assumed =
         super::assumed::read_kept(crate::inputs::kept(conn, super::assumed::SCOPE, run_id)?);
     Ok(d)
+}
+
+/// Who asked for the run's change, as kept: `None` is the person. Kept but not a name is an
+/// author this build cannot read, never the person.
+fn change_author(kept: Option<Value>) -> Option<String> {
+    kept.map(|v| {
+        v.as_str()
+            .map_or_else(|| super::assumed::UNREADABLE.to_owned(), str::to_owned)
+    })
 }
 
 /// The run's row of `requirements_data` (without what [`data`] adds from kept inputs).
@@ -597,4 +605,25 @@ pub(crate) fn save(conn: &Connection, r: &RequirementsRunRow) -> Result<()> {
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_change_author_that_is_not_a_name_is_never_the_person() {
+        assert_eq!(change_author(None), None);
+        assert_eq!(
+            change_author(Some(json!("orchestrator"))).as_deref(),
+            Some("orchestrator")
+        );
+        for unreadable in [json!(42), json!(null), json!({"by": "person"})] {
+            assert_eq!(
+                change_author(Some(unreadable)).as_deref(),
+                Some(super::super::assumed::UNREADABLE)
+            );
+        }
+    }
 }

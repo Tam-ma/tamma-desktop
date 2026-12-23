@@ -757,10 +757,17 @@ const LATE_SCOPE: &str = "requirements.late";
 use super::assumed::KeptChange;
 
 /// The changes asked for at approval of requirements run `run_id`, oldest first.
+/// A kept list that cannot be read fails here: read as empty, it would lose the person's
+/// changes and be written over by the next.
 fn changes(conn: &Connection, run_id: &str) -> Result<Vec<KeptChange>> {
-    Ok(crate::inputs::kept(conn, CHANGES_SCOPE, run_id)?
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default())
+    match crate::inputs::kept(conn, CHANGES_SCOPE, run_id)? {
+        None => Ok(Vec::new()),
+        Some(v) => serde_json::from_value(v).map_err(|_| {
+            WorkflowError::internal(
+                "The changes asked for at approval of these requirements could not be read.",
+            )
+        }),
+    }
 }
 
 /// The approved document of a work run whose requirements were accepted; `None` when the
@@ -911,12 +918,15 @@ fn asked_sources(
             });
         }
         if let Some(note) = &round.note {
-            // Several busy notes can share a round: each keeps its own id.
+            // Several busy notes can share a round: each keeps its own id, and Tamma's note
+            // beside the person's in the same round has its own.
             out.push(Source {
                 id: if round.busy {
                     format!("{}:r{}:note{n}", row.run_id, round.round)
-                } else {
+                } else if round.by_person() {
                     format!("{}:r{}:note", row.run_id, round.round)
+                } else {
+                    format!("{}:r{}:tamma-note", row.run_id, round.round)
                 },
                 kind,
                 text: note.clone(),
@@ -1010,7 +1020,9 @@ pub(crate) fn approved_requirements(
             answer: qa.answer,
         });
     }
-    for round in &data.answers {
+    // Only the person's rounds settle points: what Tamma chose for a question it was asked is
+    // its assumption, and a point the document still leaves open stays open for the person.
+    for round in data.answers.iter().filter(|r| r.by_person()) {
         for question in data.questions.iter().filter(|q| {
             q.id.starts_with(&format!("r{}q", round.round))
                 || round.answers.iter().any(|a| a.question_id == q.id)
@@ -2611,11 +2623,9 @@ impl Workflows {
             .iter()
             .map(|q| json!({"id": q.id, "text": q.text, "options": q.options}))
             .collect();
-        let approving = (row.stage == APPROVE)
-            .then(|| store::data(tx, &row.run_id).ok())
+        let draft_document = (row.stage == APPROVE)
+            .then(|| store::data(tx, &row.run_id).ok().and_then(|d| d.document))
             .flatten();
-        let assumptions = approving.as_ref().map_or(Value::Null, |d| json!(d.assumed));
-        let draft_document = approving.and_then(|d| d.document);
         let message_id = crate::orc::asks::hold(
             tx,
             &wf,
@@ -2633,7 +2643,6 @@ impl Workflows {
                 note,
                 task: Value::Null,
                 draft_document: draft_document.as_deref(),
-                assumptions,
             },
             now,
         )?;
@@ -2759,14 +2768,6 @@ impl Workflows {
                     })
                 })
                 .collect();
-            // The person asks for a change having seen Tamma's assumptions on the approval: their
-            // change replaces Tamma's earlier choices, and the rewrite states its own.
-            if by == crate::orc::asks::PERSON
-                && row.stage == APPROVE
-                && choice == policy::CHOICE_CHANGE
-            {
-                data.assumed.retain(|a| a.from == super::assumed::DOCUMENT);
-            }
             data.assumed.extend(assumed);
             if automated_only && choice == policy::CHOICE_APPROVE {
                 match evaluate_approval_policy(tx, &row, &data, &wait)? {
@@ -2874,25 +2875,34 @@ impl Workflows {
             // passes on a message of the person's, unless that message says it. Then the
             // person's text is their message's own words, and the Orchestrator's is its
             // assumption, which keeps the approval with the person.
+            // Only the person's whole message is theirs: an excerpt can say the opposite.
             let theirs = |t: &str| {
                 person_words
                     .as_deref()
-                    .is_some_and(|w| super::assumed::persons_words(w, t, &[]))
+                    .is_some_and(|w| super::assumed::whole_message(w, t))
             };
             let tammas = |t: Option<&str>| {
                 t.filter(|t| tamma_by.is_some() || (person_message_id.is_some() && !theirs(t)))
                     .map(str::to_owned)
             };
             let tamma_note = tammas(note.as_deref()).filter(|_| rounds);
-            let tamma_change =
-                tammas(change.as_deref()).filter(|_| choice == policy::CHOICE_CHANGE);
-            let person_note = match (&tamma_by, &tamma_note) {
+            let tamma_change = tammas(change.as_deref()).is_some();
+            // Tamma answering questions of the round, whoever passes it on, is resolving the
+            // ambiguity itself: only where the person's settings let it.
+            if row.stage == ASK && (!tamma_answers.is_empty() || tamma_note.is_some()) {
+                crate::orc::asks::person_only(tx, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
+            }
+            // A message passed on is kept whole as the person's note whenever what was passed
+            // on beside it is not that whole message (an excerpted answer, Tamma's note).
+            let person_note = match (&tamma_by, &person_words) {
                 (Some(_), _) => None,
-                (None, Some(_)) => person_words.clone(),
+                (None, Some(words)) => (note.is_some()
+                    || answers.iter().any(|a| !theirs(&a.answer)))
+                .then(|| words.clone()),
                 (None, None) => note,
             };
             let mut assumed = Vec::new();
-            let tamma = |from: &str, chose: &str, source: String| super::assumed::Assumed {
+            let tamma = |from: &str, chose: &str| super::assumed::Assumed {
                 about: String::new(),
                 chose: chose.to_owned(),
                 keeps_existing: None,
@@ -2901,7 +2911,6 @@ impl Workflows {
                 changes: None,
                 by: author.to_owned(),
                 from: from.to_owned(),
-                source: Some(source),
             };
             if rounds && (!answers.is_empty() || person_note.is_some()) {
                 data.answers.push(AnswerRound {
@@ -2912,7 +2921,7 @@ impl Workflows {
                 });
             }
             if let Some(n) = &tamma_note {
-                assumed.push(tamma("note", n, format!("{run_id}:r{}:note", row.round)));
+                assumed.push(tamma("note", n));
             }
             if !tamma_answers.is_empty() || tamma_note.is_some() {
                 data.answers.push(AnswerRound {
@@ -2955,39 +2964,38 @@ impl Workflows {
                     }
                 }
             }
-            if choice == policy::CHOICE_CHANGE {
+            if let Some(text) = change.as_deref().filter(|_| choice == policy::CHOICE_CHANGE) {
                 let mut all = changes(tx, run_id)?;
-                match (&tamma_change, &change) {
-                    (Some(text), _) => {
-                        // The person's message, when one was passed on, is theirs.
-                        if let Some(words) = person_words.as_deref().filter(|w| !w.trim().is_empty()) {
-                            all.push(KeptChange::Authored {
-                                text: words.to_owned(),
-                                by: None,
-                            });
-                        }
+                if tamma_change {
+                    // The person's message, when one was passed on, is theirs.
+                    if let Some(words) = &person_words {
                         all.push(KeptChange::Authored {
-                            text: text.clone(),
-                            by: Some(author.to_owned()),
-                        });
-                        // A change to the written requirements changes them, whether or not
-                        // its author named other assumptions.
-                        let mut e = tamma("change", text, format!("{run_id}:change{}", all.len()));
-                        e.keeps_existing = Some(false);
-                        assumed.push(e);
-                        data.change_by = Some(author.to_owned());
-                    }
-                    (None, Some(text)) => {
-                        all.push(KeptChange::Authored {
-                            text: text.clone(),
+                            text: words.clone(),
                             by: None,
                         });
-                        data.change_by = None;
                     }
-                    (None, None) => {}
+                    all.push(KeptChange::Authored {
+                        text: text.to_owned(),
+                        by: Some(author.to_owned()),
+                    });
+                    // A change to the written requirements changes them, whether or not
+                    // its author named other assumptions.
+                    let mut e = tamma("change", text);
+                    e.keeps_existing = Some(false);
+                    assumed.push(e);
+                    data.change_by = Some(author.to_owned());
+                } else {
+                    all.push(KeptChange::Authored {
+                        text: text.to_owned(),
+                        by: None,
+                    });
+                    data.change_by = None;
+                    // The person's own change settles what of Tamma's keeps existing
+                    // behaviour; the rest stays until they approve it.
+                    super::assumed::after_persons_change(&mut data.assumed);
                 }
                 crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
-                data.change_request = change;
+                data.change_request = Some(text.to_owned());
             }
             data.assumed.extend(assumed);
             if let Some(message_id) = held {
