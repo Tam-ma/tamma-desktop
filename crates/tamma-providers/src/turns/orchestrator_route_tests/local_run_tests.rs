@@ -540,6 +540,37 @@ fn a_script_with_no_command_in_it_is_not_read() {
     }
 }
 
+/// A call with a part the rules cannot read (a script they cannot read, `nohup`, `xargs`) and a
+/// part they read that deploys, publishes or runs an unlisted program: the person answers, and
+/// the model is never asked, even with a reply that would call it all a local run.
+#[test]
+fn an_unread_part_beside_a_deploy_a_publish_or_an_unlisted_program_asks_the_person() {
+    for (i, command) in [
+        "nohup ./x.sh; wrangler deploy",
+        "nohup bash x.sh && npm publish",
+        "printf a | xargs sh x.sh && acme-cloud push",
+        "nohup cat README.md && wrangler deploy",
+        "printf a | xargs echo; npm publish",
+        "nohup cat README.md; acme-cloud push --all",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = Run::new();
+        let judge = FakeJudge::new(LOCAL_RUN);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        // A body the rules cannot read: not text.
+        std::fs::write(run.root_path().join("x.sh"), b"#!/bin/sh\n\0\x7fELF\n").unwrap();
+        std::fs::write(run.root_path().join("README.md"), "readme\n").unwrap();
+        let id = format!("unread-beside-{i}");
+        let req = bash(&id, command);
+        let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), "implement", true, &req);
+        assert!(!decision.is_allow(), "case {i}: {a}");
+        assert_eq!(a["routing"]["to"], "person", "case {i}: {a}");
+        assert_eq!(judge.calls(), 0, "case {i}: the model was asked");
+    }
+}
+
 /// A runner whose forms list only its local uses: any other use is a program use the map
 /// does not list, so it asks at every dial, even 100, never a rejected form at 85. A server
 /// that listens on every interface is not local either.
