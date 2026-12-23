@@ -138,6 +138,20 @@ struct RunState {
     spent: Vec<String>,
     /// Optional `not_delivered` reason_code to emit on terminal `Complete` (Engine 9 test hook).
     not_delivered_reason: Option<String>,
+    /// The `sub_flow` stages of a made-up flow, by stage id (see [`MockBrain::set_flow_child`]).
+    flow_children: HashMap<String, MockChildFlow>,
+    /// The child runs the open `sub_flow` stage started, with their stage id.
+    open_flow_children: Option<(String, Vec<String>)>,
+}
+
+/// A `sub_flow` stage of a made-up flow: the child the stage starts, its fixed inputs, the
+/// earlier stages of the caller it reads, and the child's own steps in order.
+#[derive(Debug, Clone)]
+pub struct MockChildFlow {
+    pub workflow_id: String,
+    pub inputs: Option<std::collections::BTreeMap<String, Value>>,
+    pub reads_stages: Vec<String>,
+    pub steps: Vec<StepDirective>,
 }
 
 impl RunState {
@@ -177,6 +191,8 @@ struct State {
     /// Workflows configured to spawn a `desktop-coding` child after `plan` and run `review`
     /// (`Role::Reviewer`) after `fan-in`.
     coding_child_workflows: HashSet<String>,
+    /// The `sub_flow` stages of made-up flows: workflow id -> stage id -> child.
+    flow_children: HashMap<String, HashMap<String, MockChildFlow>>,
     /// Optional explicit playbook catalog served by `GET /v1/lite/workflows/catalog` and
     /// `GET /v1/workflows/catalog`. `None` uses the default built-in test catalog.
     catalog_entries: Option<Vec<WorkflowCatalogEntry>>,
@@ -386,6 +402,19 @@ impl MockBrain {
             .expect("mock state")
             .routes
             .insert(id.into(), routes);
+    }
+
+    /// Makes the playbook step `stage_id` of `workflow_id` a `sub_flow` stage: the run answers
+    /// it with `spawn_sub_workflows` for one `child`, which runs the child's steps and
+    /// completes; the parent goes on with its next step once the report names that child.
+    pub fn set_flow_child(&self, workflow_id: &str, stage_id: &str, child: MockChildFlow) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .flow_children
+            .entry(workflow_id.into())
+            .or_default()
+            .insert(stage_id.into(), child);
     }
 
     /// Mark a workflow id (such as `"issue-to-pr"`) as spawning a `desktop-coding` child after
@@ -1430,6 +1459,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             review_after_fan_in: coding_child_with_review,
             not_delivered_reason: (workflow == "not-delivered-undo-failed.v2")
                 .then(|| "undo_failed".to_owned()),
+            flow_children: st.flow_children.get(workflow).cloned().unwrap_or_default(),
             ..Default::default()
         },
     );
@@ -1520,6 +1550,108 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
         }
     }
     (200, out)
+}
+
+/// The report on an open `sub_flow` stage: it must name each child the stage started, as
+/// completed with the child's last token; anything else escalates `child_not_completed`.
+/// `None` when the run has no open `sub_flow` stage.
+fn flow_child_report(st: &mut State, run_id: &str, req: &NextStepRequest) -> Option<(u16, Value)> {
+    let (stage, children) = st.runs.get_mut(run_id)?.open_flow_children.take()?;
+    if req.stage_id != stage {
+        return Some(err(409, ErrorCode::StaleStep, "stale step"));
+    }
+    let completed = req.receipt.child_summaries.len() == children.len()
+        && req.receipt.child_summaries.iter().all(|s| {
+            s.outcome == ChildOutcome::Completed
+                && children.contains(&s.child_run_id)
+                && st
+                    .runs
+                    .get(&s.child_run_id)
+                    .is_some_and(|c| c.token == s.completion_proof && c.ended.is_some())
+        });
+    if completed {
+        st.fan_in_verified = true;
+        return None;
+    }
+    let token = mint(st, run_id);
+    let d = Decision::Escalate(EscalationDirective {
+        stage_id: stage,
+        reason_code: "child_not_completed".into(),
+        message: "A child run ended without completing.".into(),
+    });
+    if let Some(r) = st.runs.get_mut(run_id) {
+        r.ended = serde_json::to_value(&d).ok();
+    }
+    Some((
+        200,
+        json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+    ))
+}
+
+/// When the run's next step is a `sub_flow` stage: starts its child and answers
+/// `spawn_sub_workflows`. `None` otherwise.
+fn flow_child_spawn(st: &mut State, run_id: &str) -> Option<(u16, Value)> {
+    let r = st.runs.get_mut(run_id)?;
+    let stage = r.steps.front()?.clone();
+    let child = r.flow_children.get(&stage.stage_id)?.clone();
+    r.steps.pop_front();
+    let (parent_v2, depth) = (r.protocol_v2, 1 + st.depth_of(run_id));
+    st.next_run += 1;
+    let child_id = format!("run-{}-{}", st.next_run, stage.stage_id);
+    let mut steps: VecDeque<StepDirective> = child.steps.into();
+    let first = steps.pop_front()?;
+    st.runs.insert(
+        child_id.clone(),
+        RunState {
+            parent: Some(run_id.to_owned()),
+            protocol_v2: parent_v2,
+            steps,
+            ..Default::default()
+        },
+    );
+    let child_token = mint(st, &child_id);
+    if let Some(r) = st.runs.get_mut(run_id) {
+        r.children.push(child_id.clone());
+        r.open_flow_children = Some((stage.stage_id.clone(), vec![child_id.clone()]));
+    }
+    let token = mint(st, run_id);
+    let d = Decision::SpawnSubWorkflows(SpawnSubWorkflows {
+        step_seq: stage.step_seq,
+        stage_id: stage.stage_id,
+        await_all: true,
+        children: vec![SubWorkflowSpawn {
+            child_run_id: child_id,
+            child_run_token: child_token,
+            workflow_id: child.workflow_id,
+            role: stage.role,
+            depth,
+            directive: first,
+            inputs: child.inputs,
+            reads_stages: child.reads_stages,
+            target: None,
+        }],
+        child_states: Vec::new(),
+        for_each: None,
+        output: None,
+        count_targets: None,
+    });
+    Some((
+        200,
+        json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+    ))
+}
+
+impl State {
+    /// How many parents `run_id` has.
+    fn depth_of(&self, run_id: &str) -> u8 {
+        let mut depth = 0;
+        let mut at = self.runs.get(run_id).and_then(|r| r.parent.clone());
+        while let Some(p) = at {
+            depth += 1;
+            at = self.runs.get(&p).and_then(|r| r.parent.clone());
+        }
+        depth
+    }
 }
 
 fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
@@ -1837,6 +1969,12 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 }
             }
         }
+    }
+    if let Some(answer) = flow_child_report(st, &run_id, &req) {
+        return answer;
+    }
+    if let Some(answer) = flow_child_spawn(st, &run_id) {
+        return answer;
     }
     if let Some(step) = st.runs.get_mut(&run_id).and_then(|r| {
         let next = r.steps.pop_front()?;

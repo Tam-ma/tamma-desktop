@@ -15,7 +15,7 @@ use tamma_brain_client::driver::{CallStatus, ExactCallExecutor, StepContext};
 use tamma_brain_client::protocol::{ExactCall, ModelTier, Role, StepDirective};
 use tokio_util::sync::CancellationToken;
 
-fn directive_for(
+pub(super) fn directive_for(
     step_seq: u32,
     stage_id: &str,
     role: Role,
@@ -65,7 +65,7 @@ fn directive_for(
     }
 }
 
-fn enable_researcher_and_devops_roles(hub: &ProviderHub) {
+pub(super) fn enable_researcher_and_devops_roles(hub: &ProviderHub) {
     let entries = json!([{"instance_id": "local", "model": "opus"}]);
     hub.set_roles(
         serde_json::from_value(json!({"roles": [

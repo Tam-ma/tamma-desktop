@@ -8541,6 +8541,7 @@ mod tests {
     }
 
     mod check_results;
+    mod child_flows;
     mod file_issue_run;
     mod full_cycle_tools;
     mod held_inherited_env;
