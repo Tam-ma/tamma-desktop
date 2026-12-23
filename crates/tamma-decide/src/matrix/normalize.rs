@@ -4981,7 +4981,7 @@ impl State {
         if !meta.is_file() || meta.len() > MAX_SCRIPT_BYTES {
             return None;
         }
-        let body = super::host_disk::read_to_string(&path).ok()?;
+        let body = lf_body(super::host_disk::read_to_string(&path).ok()?)?;
         if body.contains('\0') || (!is_shell && !shell_shebang(body.lines().next().unwrap_or(""))) {
             return None;
         }
@@ -5985,6 +5985,17 @@ pub(crate) const PROCESS_PIPE: &str = "/dev/fd/tamma-process-pipe";
 /// for a process substitution's pipe, whatever its spelling.
 pub(crate) fn spells_process_pipe(command: &str) -> bool {
     command.contains("tamma-process-pipe")
+}
+
+/// `body` with Windows line ends (`\r\n`, a checkout with `core.autocrlf`) read as the line
+/// ends they stand for, so `set -e\r\n` is `set -e`. `None` for a `\r` anywhere else: the
+/// shell reads that as part of a word, and the body is not read.
+fn lf_body(body: String) -> Option<String> {
+    if !body.contains('\r') {
+        return Some(body);
+    }
+    let lf = body.replace("\r\n", "\n");
+    (!lf.contains('\r')).then_some(lf)
 }
 
 /// The words a script read by its body runs with, `$1` first: the words after the file for a

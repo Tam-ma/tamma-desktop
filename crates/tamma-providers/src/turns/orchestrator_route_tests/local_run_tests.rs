@@ -458,6 +458,18 @@ fn a_wrapper_script_is_read_with_the_words_it_was_run_with() {
 fn a_script_run_by_its_path_or_by_a_shell_is_decided_by_its_body() {
     let bodies = [
         ("plain", "#!/bin/sh\nset -e\nnode tools/build.js\n", true),
+        // A Windows checkout's line ends (`core.autocrlf`): the same script.
+        (
+            "crlf",
+            "#!/bin/sh\r\nset -e\r\nnode tools/build.js\r\n",
+            true,
+        ),
+        // `set --` replaces only the script's words: it runs nothing.
+        (
+            "words",
+            "#!/bin/sh\nset -euo pipefail\nset -- a b\nnode tools/build.js\n",
+            true,
+        ),
         (
             "deploy",
             "#!/bin/sh\nset -e\nnode tools/build.js\nflyctl deploy\n",
