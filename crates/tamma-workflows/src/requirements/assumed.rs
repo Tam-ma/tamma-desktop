@@ -154,7 +154,7 @@ pub fn parse(v: &Value) -> Result<Vec<Entry>> {
 }
 
 fn clip(s: &str) -> String {
-    s.trim().chars().take(FIELD_MAX).collect()
+    super::stages::clip(s, FIELD_MAX)
 }
 
 /// One kept assumption: what Tamma chose, who chose it and what it came from.
@@ -225,7 +225,11 @@ impl Assumed {
 ///
 /// An option is picked only by a spelling that cannot change its meaning ([`folded`]): "C#" is
 /// not "C++", "-5" is not "5", and a question ("PDF export?") picks nothing. Then only their
-/// whole message is theirs, kept as they wrote it.
+/// whole message is theirs, kept as they wrote it. The picked option is passed on as it
+/// reads or as what they said ("2" for the second option), compared the same way. Their
+/// exact text of one option picks it before any reading as a number ("1" among "2" and "1").
+/// Two options of the question that read alike are no pick, and nothing of theirs, even when
+/// they typed one exactly: which one they meant is not known.
 pub(crate) fn persons_answer(words: &str, answer: &str, options: &[String]) -> Option<String> {
     let said = words.trim();
     if plain(answer).is_empty() || plain(said).is_empty() {
@@ -235,24 +239,24 @@ pub(crate) fn persons_answer(words: &str, answer: &str, options: &[String]) -> O
     let picked = if asks {
         None
     } else {
-        // Their exact text first; in another spelling only when one option alone reads so.
+        // The one option that reads as what they said (as written or in a spelling that
+        // cannot change its meaning); its number only when none does; two alike are no pick.
         let spelled: Vec<&String> = options
             .iter()
             .filter(|o| folded(o) == folded(said))
             .collect();
-        options
-            .iter()
-            .find(|o| o.trim() == said)
-            .or_else(|| (spelled.len() == 1).then(|| spelled[0]))
-            .or_else(|| {
-                spelled
-                    .is_empty()
-                    .then(|| by_number(said, options))
-                    .flatten()
-            })
+        match spelled.as_slice() {
+            [] => by_number(said, options),
+            [one] => Some(*one),
+            _ => return None,
+        }
     };
     if let Some(option) = picked {
-        return (folded(option) == folded(answer)).then(|| option.clone());
+        // Passed on as the option or as what they said, in a spelling that cannot change its
+        // meaning: "5" passed on for their "-5" is neither (letter-and-digit matching would
+        // drop the sign).
+        let as_said = folded(answer);
+        return (folded(option) == as_said || folded(said) == as_said).then(|| option.clone());
     }
     whole_message(said, answer).then(|| said.to_owned())
 }
@@ -264,7 +268,7 @@ pub(crate) fn picks_option(said: &str, option: &str) -> bool {
     !said.contains('?')
         && !said.contains('\u{061F}')
         && !plain(said).is_empty()
-        && (option.trim() == said || folded(option) == folded(said))
+        && folded(option) == folded(said)
 }
 
 /// The option the person picked by its number, when `said` is only a number (a trailing full
@@ -541,6 +545,10 @@ mod tests {
         assert_eq!(pick("٢", "pdf export").as_deref(), Some("PDF export"));
         assert_eq!(pick("۲", "PDF export").as_deref(), Some("PDF export"));
         assert_eq!(pick("2", "CSV export"), None);
+        // Their whole message passed on is the option it picked, as the option reads.
+        assert_eq!(pick("2", "2").as_deref(), Some("PDF export"));
+        assert_eq!(pick("٢", "٢").as_deref(), Some("PDF export"));
+        assert_eq!(pick("1.", "1.").as_deref(), Some("CSV export"));
         assert_eq!(pick("3", "PDF export"), None);
         // Containing an option, or part of one, is not picking it.
         assert_eq!(pick("not CSV", "CSV"), None);
@@ -585,6 +593,25 @@ mod tests {
         assert_eq!(
             persons_answer("2.", "PDF", &formats).as_deref(),
             Some("PDF")
+        );
+    }
+
+    #[test]
+    fn two_options_that_read_alike_are_no_pick_and_nothing_of_theirs() {
+        let options = vec!["PDF".to_owned(), "pdf".to_owned(), "CSV".to_owned()];
+        for said in ["PDF", "pdf", "Pdf", "«PDF»"] {
+            for answer in ["PDF", "pdf", said] {
+                assert_eq!(
+                    persons_answer(said, answer, &options),
+                    None,
+                    "{said} {answer}"
+                );
+            }
+            assert!(options[..2].iter().all(|o| picks_option(said, o)));
+        }
+        assert_eq!(
+            persons_answer("csv", "CSV", &options).as_deref(),
+            Some("CSV")
         );
     }
 

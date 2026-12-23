@@ -97,9 +97,24 @@ export interface RequirementsDetail extends RequirementsRun {
   answers: { round: number; answers: { questionId: string; answer: string }[]; note: string | null; byPerson: boolean }[];
   document: string | null;
   assumptionReason: string | null;
-  /** Tamma's assumptions, listed apart from the person's answers. */
+  /** Tamma's assumptions, listed apart from the person's answers: every one that holds the
+   *  approval for the person, then those that keep existing behaviour, up to the list's size. */
   assumptions: RequirementsAssumption[];
+  /** How many that keep existing behaviour are not listed. */
+  assumptionsNotShown: number;
   heldMessages: HeldMessage[];
+}
+
+/** How many assumptions that keep existing behaviour the card lists. */
+const SHOWN_ASSUMPTIONS = 64;
+
+/** Every assumption that holds the approval for the person (it may change existing behaviour,
+ *  or says nothing either way, or the list was unreadable) is listed, never cut; those that
+ *  keep existing behaviour fill the list up to its size, in order, and the rest are counted. */
+function shownAssumptions(all: RequirementsAssumption[]): { shown: RequirementsAssumption[]; notShown: number } {
+  let room = SHOWN_ASSUMPTIONS - all.filter((a) => a.keepsExisting !== true).length;
+  const shown = all.filter((a) => a.keepsExisting !== true || room-- > 0);
+  return { shown, notShown: all.length - shown.length };
 }
 
 function normalizeWait(v: unknown): RequirementsWait | null {
@@ -177,6 +192,24 @@ export function normalizeDetail(v: unknown): RequirementsDetail | null {
   const run = normalizeRun(v);
   if (!run) return null;
   const o = obj(v);
+  const assumptions = shownAssumptions(
+    arr(o["assumptions"])
+      .map((x) => {
+        const a = obj(x);
+        const keeps = a["keeps_existing"];
+        return {
+          about: s(a["about"]).slice(0, 2000),
+          chose: s(a["chose"]).slice(0, 2000),
+          keepsExisting: typeof keeps === "boolean" ? keeps : null,
+          changes: sOrNull(a["changes"]),
+          why: sOrNull(a["why"]),
+          from: s(a["from"]),
+        };
+      })
+      // Only an empty one that keeps existing behaviour is left out: one that holds the approval
+      // (and an unreadable kept list, which has no text) is always listed, so the person sees it.
+      .filter((a) => a.chose.trim().length > 0 || a.keepsExisting !== true || a.from === "unreadable"),
+  );
   return {
     ...run,
     questions: normalizeQuestions(o["questions"]),
@@ -191,22 +224,8 @@ export function normalizeDetail(v: unknown): RequirementsDetail | null {
     }),
     document: sOrNull(o["document"]),
     assumptionReason: sOrNull(o["assumption_reason"]),
-    assumptions: arr(o["assumptions"])
-      .map((x) => {
-        const a = obj(x);
-        const keeps = a["keeps_existing"];
-        return {
-          about: s(a["about"]).slice(0, 2000),
-          chose: s(a["chose"]).slice(0, 2000),
-          keepsExisting: typeof keeps === "boolean" ? keeps : null,
-          changes: sOrNull(a["changes"]),
-          why: sOrNull(a["why"]),
-          from: s(a["from"]),
-        };
-      })
-      // An unreadable kept list is one entry with no text: still listed, so the person sees why.
-      .filter((a) => a.chose.trim().length > 0 || a.from === "unreadable")
-      .slice(0, 64),
+    assumptions: assumptions.shown,
+    assumptionsNotShown: assumptions.notShown,
     heldMessages: uniqueBy(
       arr(o["held_messages"])
         .map((m) => ({

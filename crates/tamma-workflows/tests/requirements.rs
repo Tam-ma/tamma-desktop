@@ -9385,64 +9385,77 @@ fn the_persons_exact_words_are_kept() {
 /// A held message the person did not write is never routed as their answer or change.
 #[test]
 fn a_held_message_that_is_not_the_persons_is_not_routed_as_an_answer() {
-    let h = Harness::new();
-    let model = Model::new();
-    let brain = FakeBrain::new();
-    let wf = open(&h, &model, Some(&brain), 3);
-    set_dial(&wf, 100);
-    model.push("assess", vague());
-    let (_, run) = start(&wf, "Let people export invoices");
-    brain.offline.store(true, Ordering::SeqCst);
-    respond(&wf, &run, "proceed");
-    let thread = thread_of(&wf, &run);
-    let r = wf
-        .orc_project_chat_from(
-            json!({"text": LATE, "project_id": "proj", "thread_id": thread}),
-            "local:test",
-            None,
-            true,
+    // Marked as someone else's, or with no mark at all (held before messages named it).
+    for mark in [Some(json!(false)), None] {
+        let h = Harness::new();
+        let model = Model::new();
+        let brain = FakeBrain::new();
+        let wf = open(&h, &model, Some(&brain), 3);
+        set_dial(&wf, 100);
+        model.push("assess", vague());
+        let (_, run) = start(&wf, "Let people export invoices");
+        brain.offline.store(true, Ordering::SeqCst);
+        respond(&wf, &run, "proceed");
+        let thread = thread_of(&wf, &run);
+        let r = wf
+            .orc_project_chat_from(
+                json!({"text": LATE, "project_id": "proj", "thread_id": thread}),
+                "local:test",
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(r["requirements"]["route"], "ask", "held: {r}");
+        let message_id = held_of(&wf, &run)
+            .iter()
+            .find(|m| m["text"] == LATE)
+            .unwrap()["message_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        let held: String = db
+            .query_row(
+                "SELECT held_message FROM requirements_data WHERE run_id = ?1",
+                [&run],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut held: Value = serde_json::from_str(&held).unwrap();
+        for m in held.as_array_mut().unwrap() {
+            match &mark {
+                Some(v) => m["person"] = v.clone(),
+                None => {
+                    m.as_object_mut().unwrap().remove("person");
+                }
+            }
+        }
+        db.execute(
+            "UPDATE requirements_data SET held_message = ?2 WHERE run_id = ?1",
+            rusqlite::params![run, held.to_string()],
         )
         .unwrap();
-    assert_eq!(r["requirements"]["route"], "ask", "held: {r}");
-    let message_id = held_of(&wf, &run)
-        .iter()
-        .find(|m| m["text"] == LATE)
-        .unwrap()["message_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    // The held record says someone else wrote it.
-    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
-    let held: String = db
-        .query_row(
-            "SELECT held_message FROM requirements_data WHERE run_id = ?1",
-            [&run],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let mut held: Value = serde_json::from_str(&held).unwrap();
-    for m in held.as_array_mut().unwrap() {
-        m["person"] = json!(false);
+        drop(db);
+        let err = wf
+            .requirements_route(
+                json!({"run_id": run, "message_id": message_id, "route": "answer"}),
+                "local:test",
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.message,
+            "That message is not the person's own, so it cannot answer their questions or change their requirements.",
+            "{mark:?}"
+        );
+        assert!(held_of(&wf, &run)
+            .iter()
+            .any(|m| m["message_id"] == message_id.as_str()));
+        assert!(get(&wf, &run)["answers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["note"] != LATE));
     }
-    db.execute(
-        "UPDATE requirements_data SET held_message = ?2 WHERE run_id = ?1",
-        rusqlite::params![run, held.to_string()],
-    )
-    .unwrap();
-    drop(db);
-    let err = wf
-        .requirements_route(
-            json!({"run_id": run, "message_id": message_id, "route": "answer"}),
-            "local:test",
-        )
-        .unwrap_err();
-    assert_eq!(
-        err.message,
-        "That message is not the person's own, so it cannot answer their questions or change their requirements."
-    );
-    assert!(held_of(&wf, &run)
-        .iter()
-        .any(|m| m["message_id"] == message_id.as_str()));
 }
 
 /// A change kept before changes named their author is not known to be the person's: it may
@@ -9976,4 +9989,312 @@ fn a_wait_kept_for_the_person_stays_theirs_when_it_is_delivered_again() {
         )
         .is_err());
     assert_eq!(responds(), 1);
+}
+
+/// The person's words are stored with the one normaliser: a tab is a space and CRLF a
+/// newline, on the card and in a message passed on, in the stored answer and in what the
+/// next step reads.
+#[test]
+fn the_persons_words_never_glue_on_the_card_or_passed_on() {
+    for (said, kept) in [("a\tb", "a b"), ("x\r\ny", "x\ny")] {
+        // On the card: an answer and a note to a round of one question.
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        set_dial(&wf, 0);
+        model.push("assess", vague());
+        let (_, run) = start(&wf, "Let people export invoices");
+        let r = get(&wf, &run);
+        wf.requirements_respond(
+            json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer",
+                "answers": [{"question_id": r["wait"]["questions"][0]["id"], "answer": said}],
+                "note": said}),
+            "local:test",
+        )
+        .unwrap();
+        let r = get(&wf, &run);
+        assert_eq!(r["answers"][0]["answers"][0]["answer"], kept, "{r}");
+        assert_eq!(r["answers"][0]["note"], kept, "{r}");
+        let read = model.last_prompt("incorporate");
+        assert!(read.contains(&format!("Answer: {kept}\n")), "{read}");
+        assert!(
+            read.contains(&format!("The person's reply to round 1: {kept}\n")),
+            "{read}"
+        );
+
+        // Passed on from chat, as their whole message.
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        let (work, run, ids) = asked_in_chat(
+            &model,
+            &wf,
+            json!([{"text": "Who can export invoices?", "options": []}]),
+        );
+        let results = passed_on(&h, &wf, said, |msg| {
+            vec![forward_answers(
+                &work,
+                msg,
+                json!([{"question_id": ids[0], "answer": said}]),
+            )]
+        });
+        assert_eq!(results[0]["status"], "completed", "{results:?}");
+        let r = get(&wf, &run);
+        assert_eq!(r["answers"][0]["answers"][0]["answer"], kept, "{r}");
+        let read = model.last_prompt("incorporate");
+        assert!(read.contains(&format!("Answer: {kept}\n")), "{read}");
+    }
+}
+
+/// The Orchestrator passes on the person's message with only its own assumptions. Where the
+/// person's settings let it resolve the question (dial 100 with `orc.resolve.ambiguity`
+/// allowed), the message is still the person's, kept whole as their note that informs the
+/// document and answers no question; Tamma's choice is its own. At the dial the person's
+/// settings keep the question for them (75), their words do not make Tamma's choice theirs:
+/// it is refused, and nothing is kept.
+#[test]
+fn a_message_passed_on_with_only_assumptions_is_kept_as_the_persons_note() {
+    for allowed in [true, false] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        let (work, run, ids) = asked_in_chat(
+            &model,
+            &wf,
+            json!([{"text": "Who can export invoices?", "options": ["Admins", "Everyone"]}]),
+        );
+        allow_resolve_ambiguity(&wf);
+        if allowed {
+            set_dial(&wf, 100);
+        }
+        let said = "Whatever you think is best.";
+        let seen = std::cell::RefCell::new(String::new());
+        let results = passed_on(&h, &wf, said, |msg| {
+            *seen.borrow_mut() = msg.to_owned();
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({"workflow_id": work, "choice": "answer", "person_message_id": msg,
+                    "assumptions": [{"about": "Who can export invoices?", "chose": "Admins",
+                        "keeps_existing": true, "why": "Only admins see invoices today",
+                        "ask_id": ids[0]}]}),
+            }]
+        });
+        if !allowed {
+            assert_eq!(results[0]["status"], "failed", "{results:?}");
+            assert_eq!(
+                results[0]["reason"],
+                "Only the person can decide this: their settings keep it for them. Give them the question with workflow.ask_person.",
+                "{results:?}"
+            );
+            let r = get(&wf, &run);
+            assert!(r["answers"].as_array().unwrap().is_empty(), "{r}");
+            assert!(r["assumptions"].as_array().unwrap().is_empty(), "{r}");
+            assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
+            // Their words are not lost: passed on again, as their note, they are theirs.
+            let msg = seen.borrow().clone();
+            tamma_says(
+                &h,
+                "Passing on their words.",
+                vec![ToolCall {
+                    tool: "workflow.answer".into(),
+                    args: json!({"workflow_id": work, "choice": "answer", "note": said,
+                        "person_message_id": msg}),
+                }],
+            );
+            tamma_says(&h, "Done.", vec![]);
+            let out = person_says(&wf, "Ok");
+            assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+            let r = get(&wf, &run);
+            assert_eq!(r["answers"][0]["by"], "person", "{r}");
+            assert_eq!(r["answers"][0]["note"], said, "{r}");
+            continue;
+        }
+        assert_eq!(results[0]["status"], "completed", "{results:?}");
+        let r = get(&wf, &run);
+        let rounds = r["answers"].as_array().unwrap();
+        let theirs = rounds
+            .iter()
+            .find(|a| a["by"] == "person")
+            .unwrap_or_else(|| panic!("{r}"));
+        assert_eq!(theirs["note"], said, "{r}");
+        assert_eq!(theirs["informs_only"], true, "{r}");
+        assert!(theirs["answers"].as_array().unwrap().is_empty(), "{r}");
+        let tammas = rounds
+            .iter()
+            .find(|a| a["by"] == "orchestrator")
+            .unwrap_or_else(|| panic!("{r}"));
+        assert_eq!(tammas["answers"][0]["answer"], "Admins", "{r}");
+        let answered: Vec<_> = h
+            .events_of("REQUIREMENTS.RUN.ANSWERED")
+            .into_iter()
+            .filter(|e| e["choice"] == "answer")
+            .collect();
+        assert_eq!(answered.len(), 1, "{answered:?}");
+        assert_eq!(answered[0]["answeredBy"], "person", "{answered:?}");
+        let read = model.last_prompt("incorporate");
+        assert!(
+            read.contains(&format!("The person's message for round 1 (their own words; it answers only the questions answered above): {said}")),
+            "{read}"
+        );
+        assert!(
+            !read.contains(&format!("The person's reply to round 1: {said}")),
+            "{read}"
+        );
+    }
+}
+
+/// The wait shows one question, but the round kept two: the person's note settles neither,
+/// since a reply to the round settles every question kept for it.
+#[test]
+fn a_note_settles_a_question_only_when_the_round_kept_one() {
+    let h = Harness::new();
+    let wf = h.open();
+    seed_requirements_wait(&h, "req-two", "invoices");
+    wf.set_kicker(Arc::new(|_| {}));
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let wait = json!({
+        "wait_id": "wait-1", "stage_id": "ask", "kind": "question", "question": "Who uses this?",
+        "questions": [{"id": "r1q1", "text": "Who uses this?"}],
+        "options": [{"id": "answer", "label": "Answer"}, {"id": "proceed", "label": "Proceed"}]
+    });
+    db.execute(
+        "UPDATE requirements_runs SET round = 1, wait = ?1 WHERE run_id = 'req-two'",
+        [wait.to_string()],
+    )
+    .unwrap();
+    let kept = json!([{"id": "r1q1", "text": "Who uses this?"},
+        {"id": "r1q2", "text": "Which formats?", "options": ["CSV", "PDF"]}]);
+    db.execute(
+        "UPDATE requirements_data SET questions = ?1 WHERE run_id = 'req-two'",
+        [kept.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    wf.requirements_respond(
+        json!({"run_id": "req-two", "wait_id": "wait-1", "choice": "answer",
+            "note": "Admins only"}),
+        "local:test",
+    )
+    .unwrap();
+    let r = wf.requirements_get(json!({"run_id": "req-two"})).unwrap();
+    let round = &r["answers"][0];
+    assert_eq!(round["note"], "Admins only", "{r}");
+    assert_eq!(round["informs_only"], true, "{r}");
+    assert!(round["answers"].as_array().unwrap().is_empty(), "{r}");
+}
+
+/// A note or answer that is only control characters is empty once normalised: it answers
+/// nothing, from the Orchestrator or on the card, and nothing is kept.
+#[test]
+fn a_note_of_only_control_characters_is_no_answer() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let (work, run, ids) = asked_in_chat(
+        &model,
+        &wf,
+        json!([{"text": "Who can export invoices?", "options": ["Admins", "Everyone"]}]),
+    );
+    allow_resolve_ambiguity(&wf);
+    set_dial(&wf, 100);
+    tamma_says(
+        &h,
+        "Answering.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer", "note": "\u{0}\u{7}",
+                "answers": [{"question_id": ids[0], "answer": "\u{0}"}]}),
+        }],
+    );
+    tamma_says(&h, "Done.", vec![]);
+    let out = person_says(&wf, "Thanks");
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["reason"], "Answer at least one question.",
+        "{out}"
+    );
+    let r = get(&wf, &run);
+    assert!(r["answers"].as_array().unwrap().is_empty(), "{r}");
+    assert!(r["assumptions"].as_array().unwrap().is_empty(), "{r}");
+
+    // On the card.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    let err = wf
+        .requirements_respond(
+            json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer",
+                "answers": [{"question_id": r["wait"]["questions"][0]["id"], "answer": "\u{0}"}],
+                "note": "\t\u{7}"}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(err.message, "Answer at least one question.");
+    assert!(get(&wf, &run)["answers"].as_array().unwrap().is_empty());
+}
+
+/// Round 2 repeats a question already asked beside a new one: the policy drops the repeat, and
+/// the round keeps only the question it shows. A free-text reply to that one question is the
+/// reply to the round, and settles it.
+#[test]
+fn a_reply_to_the_one_question_a_round_shows_settles_it_beside_a_dropped_repeat() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    model.push(
+        "incorporate",
+        json!({"phase": "resolution", "clarifiedRequirement": "Admins export invoices.",
+               "remainingAmbiguities": ["Which locale?"]}),
+    );
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [
+            {"text": "Who can export?", "options": ["Admins", "Everyone"]},
+            {"text": "Which locale?", "options": []}]}),
+    );
+    answer_all(&wf, &run, "Admins");
+    let r = get(&wf, &run);
+    assert_eq!(r["round"], 2, "{r}");
+    let shown = r["wait"]["questions"].as_array().unwrap().clone();
+    assert_eq!(shown.len(), 1, "{r}");
+    assert_eq!(shown[0]["text"], "Which locale?", "{r}");
+    let kept: Vec<&str> = r["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|q| q["id"].as_str())
+        .filter(|id| id.starts_with("r2q"))
+        .collect();
+    assert_eq!(kept, vec![shown[0]["id"].as_str().unwrap()], "{r}");
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer",
+            "note": "en-GB"}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &run);
+    let round = r["answers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["round"] == 2)
+        .cloned()
+        .unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(round["note"], "en-GB", "{r}");
+    assert!(round["informs_only"].is_null(), "{r}");
+    assert!(
+        model
+            .last_prompt("incorporate")
+            .contains("The person's reply to round 2: en-GB"),
+        "{}",
+        model.last_prompt("incorporate")
+    );
 }

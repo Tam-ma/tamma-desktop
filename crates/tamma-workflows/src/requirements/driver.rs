@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use super::policy::{self, APPROVE, ASK, ASSESS, INCORPORATE, WRITE};
 use super::routing::{route_chat, ChatRoute, ChatTarget};
-use super::stages::{self, Answer, AnswerRound, RequirementsTurn, StageInputs};
+use super::stages::{self, clip, Answer, AnswerRound, RequirementsTurn, StageInputs};
 use super::store::{self, phase, status, NewRun, RequirementsRunRow};
 use super::{
     Advance, LocalBackend, ReqDecision, ReqQuestion, ReqReceipt, RequirementsBackend, RunContext,
@@ -139,10 +139,6 @@ pub(crate) fn salt(conn: &Connection) -> Result<String> {
     )?;
     // The insert stored `fresh` or kept another writer's row; nothing deletes this key.
     Ok(conn.query_row("SELECT value FROM meta WHERE key = ?1", [KEY], |r| r.get(0))?)
-}
-
-fn clip(text: &str, max: usize) -> String {
-    text.trim().chars().take(max).collect()
 }
 
 /// What a finished requirements run does to its work run (after the transaction).
@@ -366,14 +362,18 @@ fn parse_orc_req_answer_fields(
         .into_iter()
         .flatten()
         .filter_map(|a| {
-            let answer = a["answer"].as_str().filter(|t| !t.trim().is_empty())?;
+            // Empty once normalised (only spaces or control characters) is no answer.
+            let answer = clip(a["answer"].as_str()?, MAX_ANSWER_CHARS);
             Some(Answer {
                 question_id: a["question_id"].as_str()?.to_owned(),
-                answer: clip(answer, MAX_ANSWER_CHARS),
+                answer,
             })
+            .filter(|a| !a.answer.is_empty())
         })
         .collect();
-    let note = note.map(|n| clip(&n, MAX_ANSWER_CHARS));
+    let note = note
+        .map(|n| clip(&n, MAX_ANSWER_CHARS))
+        .filter(|n| !n.is_empty());
     let change = (choice == policy::CHOICE_CHANGE)
         .then(|| note.clone())
         .flatten();
@@ -452,8 +452,9 @@ fn hold_message(
         Some(Value::Array(a)) => a,
         _ => Vec::new(),
     };
+    // Held as it is served (the card, `requirements.route`): normalised like every kept text.
     held.push(
-        json!({"message_id": message_id, "text": text, "person": person,
+        json!({"message_id": message_id, "text": clip(text, MAX_ANSWER_CHARS), "person": person,
         "tamma_asked": tamma_asked}),
     );
     data.held_message = Some(Value::Array(held));
@@ -2228,6 +2229,13 @@ impl Workflows {
                     w.person_only |= !fresh && row.wait.as_ref().is_some_and(|x| x.person_only);
                     if fresh && w.stage_id == ASK {
                         row.round += 1;
+                        // The round keeps only the questions its wait shows: one the policy
+                        // dropped (asked before) is not this round's, so a reply to the one
+                        // question shown settles it.
+                        let prefix = format!("r{}q", row.round);
+                        data.questions.retain(|q| {
+                            !q.id.starts_with(&prefix) || w.questions.iter().any(|s| s.id == q.id)
+                        });
                     }
                     overlay_local_wording(&mut w.questions, &data.questions);
                     if w.assumed {
@@ -2684,11 +2692,11 @@ impl Workflows {
         let answers: Vec<Answer> = p
             .answers
             .iter()
-            .filter(|a| !a.answer.trim().is_empty())
             .map(|a| Answer {
                 question_id: a.question_id.clone(),
                 answer: clip(&a.answer, MAX_ANSWER_CHARS),
             })
+            .filter(|a| !a.answer.is_empty())
             .collect();
         let note = p
             .note
@@ -3104,7 +3112,6 @@ impl Workflows {
                         &a.answer,
                         &options(&a.question_id),
                     )
-                    .map(|t| clip(&t, MAX_ANSWER_CHARS))
                     .ok_or_else(|| WorkflowError::invalid(NOT_THE_PERSONS_ANSWER))?;
                 }
                 person_words = Some(words);
@@ -3152,39 +3159,63 @@ impl Workflows {
             // Tamma's note). It is their reply to the round only when it is the note itself,
             // with no answers: beside answers, or Tamma's note, it informs the document and
             // settles only the questions answered (they may have answered one of two).
+            // The round's questions: those the wait shows and those kept for its round (a reply
+            // to the round settles every kept one, `approved_requirements`), so a note settles a
+            // question only when the round has exactly one.
+            let round_prefix = format!("r{}q", row.round);
+            let mut round_questions: Vec<ReqQuestion> = wait.questions.clone();
+            for q in &data.questions {
+                if q.id.starts_with(&round_prefix) && !round_questions.iter().any(|w| w.id == q.id) {
+                    round_questions.push(q.clone());
+                }
+            }
+            let one_question = round_questions.len() == 1;
+            let several = round_questions.len() > 1;
             let (person_note, informs_only) = match (&tamma_by, &person_words) {
                 (Some(_), _) => (None, false),
                 (None, Some(words)) => {
                     // A reply to a round of several questions answers none of them.
-                    let reply = answers.is_empty()
-                        && wait.questions.len() == 1
-                        && note.as_deref().is_some_and(theirs);
-                    let kept = note.is_some() || answers.iter().any(|a| !theirs(&a.answer));
+                    let reply =
+                        answers.is_empty() && one_question && note.as_deref().is_some_and(theirs);
+                    // Their message is kept whole unless what was passed on is that whole
+                    // message as their answers; passed on with only Tamma's assumptions it
+                    // informs the document as theirs, beside Tamma's choices.
+                    let kept = note.is_some()
+                        || answers.is_empty()
+                        || answers.iter().any(|a| !theirs(&a.answer));
                     (kept.then(|| words.clone()), !reply)
                 }
                 // The person's own note (on the card, or their chat message routed here) to a
                 // round of several questions settles none of them: it informs the document,
                 // and alone it answers one only when it is the whole option of exactly that one.
                 (None, None) => match note {
-                    Some(n) if rounds && wait.questions.len() > 1 && !answers.is_empty() => {
-                        (Some(n), true)
-                    }
-                    Some(n) if rounds && wait.questions.len() > 1 => {
-                        let picks: Vec<(&str, &str)> = wait
-                            .questions
+                    Some(n) if rounds && several && !answers.is_empty() => (Some(n), true),
+                    Some(n) if rounds && several => {
+                        // Each question's options the note reads as: one question (one the
+                        // wait shows) with one such option is its answer; two options alike
+                        // are no pick.
+                        let picks: Vec<(&str, Vec<&str>)> = round_questions
                             .iter()
-                            .filter_map(|q| {
-                                q.options
+                            .map(|q| {
+                                let alike: Vec<&str> = q
+                                    .options
                                     .iter()
-                                    .find(|o| super::assumed::picks_option(&n, o))
-                                    .map(|o| (q.id.as_str(), o.as_str()))
+                                    .filter(|o| super::assumed::picks_option(&n, o))
+                                    .map(String::as_str)
+                                    .collect();
+                                (q.id.as_str(), alike)
                             })
+                            .filter(|(_, alike)| !alike.is_empty())
                             .collect();
                         match picks.as_slice() {
-                            [(question, option)] => {
+                            [(question, alike)]
+                                if alike.len() == 1
+                                    && wait.questions.iter().any(|w| w.id == *question) =>
+                            {
+                                let option = alike[0];
                                 answers.push(Answer {
                                     question_id: (*question).to_owned(),
-                                    answer: (*option).to_owned(),
+                                    answer: option.to_owned(),
                                 });
                                 (None, false)
                             }
